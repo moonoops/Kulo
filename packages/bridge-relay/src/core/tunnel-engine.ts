@@ -86,12 +86,12 @@ export class BridgeTunnelEngine {
     if (existing && existing !== ws) {
       try { existing.close(WS_CLOSE_REPLACED, "replaced"); } catch { /* ignore */ }
     }
-    ws.serializeAttachment?.({ routeId: meta.routeId, hubId: meta.hubId, connectedAt: this.#now() });
     if (this.opts.acceptWebSocket) {
       this.opts.acceptWebSocket(ws, ["hub", meta.routeId]);
     } else {
       ws.accept?.();
     }
+    ws.serializeAttachment?.({ routeId: meta.routeId, hubId: meta.hubId, connectedAt: this.#now() });
   }
 
   handleClose(ws: BridgeTunnelWebSocket): void {

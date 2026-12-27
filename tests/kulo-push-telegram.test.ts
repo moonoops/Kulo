@@ -1,3 +1,4 @@
+import type { AuthorizePushQuiet } from "../packages/hub/src/push-quiet.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -204,6 +205,55 @@ describe("verified Telegram notifications", () => {
     await f.store.deleteChannel(ch.id, paused.updatedAt);
     expect(await f.vault.vault.refs()).toEqual([]);
     expect(await f.rt.dispatchAlert(f.alert("deleted"), modes)).toEqual([]);
+  });
+
+  it("blocks verification sends, tests and direct task completions during quiet hours", async () => {
+    let quiet = true;
+    const authorizeQuiet = vi.fn<AuthorizePushQuiet>(async () => ({ allowed: !quiet, version: quiet ? 4 : 3 }));
+    const f = await createPushCoordinatorFixture({ authorizeQuiet, bindTicketPush: () => async () => true });
+    f.request.mockImplementation(provider);
+    await expect(f.chRt.beginTelegram("owner", target)).rejects.toMatchObject({ code: "quiet_hours" });
+    expect(f.request).not.toHaveBeenCalled();
+    quiet = false;
+    const challenge = await f.chRt.beginTelegram("owner", target);
+    const ch = P.TelegramChannelViewSchema.parse(await f.chRt.confirmTelegram("owner", {
+      challengeId: challenge.challengeId, code: otp(f.request.mock.calls.at(-1)![0].body), remark: "", allAgentsAvailable: false,
+    }));
+    quiet = true;
+    f.request.mockClear();
+    expect((await f.chRt.sendTest(ch.id, ch.updatedAt)).ok).toBe(false);
+    expect(authorizeQuiet.mock.calls.every(([e]) => e.test === true && !e.title && !e.summary && !e.destination)).toBe(true);
+    expect(JSON.stringify(authorizeQuiet.mock.calls)).not.toContain(target.botToken);
+    authorizeQuiet.mockClear();
+    const t = makeTicketCard("release", "ready", { createdAt: f.clock.now, completedAt: f.clock.now, resultDelivery: "submitted" });
+    f.events.onTicketDelta({ upsert: [t], removed: [] });
+    await vi.waitFor(() => expect(authorizeQuiet).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: "completed.release." + f.clock.now }), "push", false));
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it("uses the smart grant only on the originally authorized Telegram chat for a committed result", async () => {
+    const authorizeQuiet = vi.fn<AuthorizePushQuiet>(async e => ({ allowed: true, singleUse: !e.test, version: 4 }));
+    const onQuietOutcome = vi.fn();
+    const f = await createPushCoordinatorFixture({
+      authorizeQuiet, onQuietOutcome, bindTicketPush: card => async () => card.id === "release",
+    });
+    f.request.mockImplementation(provider);
+    const pending = await f.chRt.beginTelegram("owner", target);
+    const ch = P.TelegramChannelViewSchema.parse(await f.chRt.confirmTelegram("owner", { challengeId: pending.challengeId,
+      code: otp(f.request.mock.calls.at(-1)![0].body), remark: "", allAgentsAvailable: false }));
+    authorizeQuiet.mockClear();
+    f.request.mockClear();
+    const t = makeTicketCard("release", "ready", { createdAt: f.clock.now, completedAt: f.clock.now, resultDelivery: "submitted" });
+    f.events.onTicketDelta({ upsert: [t, { ...t, id: "revoked" }, t], removed: [] });
+    await vi.waitFor(() => expect(onQuietOutcome).toHaveBeenCalledTimes(1));
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(f.request.mock.calls[0]![0].body).chat_id).toBe(privateChat);
+    const id = "completed.release." + f.clock.now;
+    expect(authorizeQuiet.mock.calls.every(([e]) => e.eventId === id && !e.notificationId)).toBe(true);
+    expect(authorizeQuiet.mock.calls.filter(([, dest]) => dest === "push")).toHaveLength(1);
+    expect(authorizeQuiet.mock.calls.filter(([, , final]) => final).map(([, dest]) => dest)).toEqual(["telegram:" + ch.id]);
+    expect(onQuietOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: id }), "accepted", expect.any(Number));
   });
 
   it("only publishes authorized submitted task completion once, leaving other channels untouched", async () => {

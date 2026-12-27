@@ -102,12 +102,9 @@ describe("shared control appearance ownership", () => {
     expect(audit('<Button style={{ marginInlineStart: "auto" }}/>')).toEqual([]);
   });
 
-  it("limits transparent identity document editor utilities to its real owner and exact properties", () => {
+  it("rejects transparent repainting utilities on TextArea outside shared appearance", () => {
     const editor = '<TextArea variant="secondary" className="kulo-identity-textarea border-0 bg-transparent shadow-none"/>';
-    expect(audit(editor, "packages/web/src/identity-document-editor.tsx")).toEqual([]);
     expect(audit(editor)).toHaveLength(1);
-    expect(audit(editor.replace("TextArea", "Input"), "packages/web/src/identity-document-editor.tsx")).toHaveLength(1);
-    expect(audit(editor.replace("shadow-none", "rounded-full"), "packages/web/src/identity-document-editor.tsx")).toHaveLength(1);
   });
 
   it("detects feature CSS repainting through BEM, custom classes and apply", () => {

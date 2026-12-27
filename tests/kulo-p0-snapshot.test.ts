@@ -110,9 +110,9 @@ async function seedLegacyState(hub: KuloHub, workspaceDir: string) {
     topicId: topic.id, boundConversationId: topic.conversationId, schedule: { kind: "interval", everySeconds: 3600 },
   });
   await hub.mainCheckins.pause(checkin.id);
-  const file = "relationship.md";
-  await hub.identityFiles.saveRelationship({
-    file, expected: (await hub.identityFiles.read(file)).version, content: "# P0 relationship", summary: "P0",
+  const file = "proactive-preferences.md";
+  await hub.identityFiles.saveProactivePreferences({
+    expected: (await hub.identityFiles.read(file)).version, content: "# P0 preferences", summary: "P0",
   });
   // Exercise the two lazily created side databases in the same generation as the conversation state.
   await hub.assistantLedger.recordDigest({
@@ -128,7 +128,7 @@ async function inventory(hub: KuloHub, conversationId: number) {
   const [state, settings, projects, memory, checkins, identity] = await Promise.all([
     hub.harness.snapshot(KuloStateDoc, BG), hub.harness.snapshot(KuloSettingsDoc, BG),
     hub.harness.snapshot(KuloProjectsDoc, BG), hub.harness.snapshot(BuiltinMemoryDoc, BG),
-    hub.mainCheckins.list(), hub.identityFiles.read("relationship.md"),
+    hub.mainCheckins.list(), hub.identityFiles.read("proactive-preferences.md"),
   ]);
   const conversation = await hub.harness.conversation(conversationId as ConversationId, BG);
   if (!state?.topics || !settings || !projects || !memory || !conversation) throw new Error("Incomplete P0 sample");
@@ -227,7 +227,7 @@ it("P0.1 restores a v0.2.0 Hub twice, preserving grants, paused plans and memory
   await expect(source.mainCheckins.resume(planId)).rejects.toThrow("active primary Hub");
   const manifest = await c.service.flushNow();
   expect(manifest.sqlite.map((db) => db.name)).toEqual(CLUSTER_SYNC_SQLITE_DBS);
-  expect(manifest.files.map((f) => f.path)).toEqual(expect.arrayContaining(["devices.json", "identity/relationship.md"]));
+  expect(manifest.files.map((f) => f.path)).toEqual(expect.arrayContaining(["devices.json", "identity/proactive-preferences.md"]));
   expect(manifest.builtinMemoryMeta).toEqual(memory.getClusterMeta());
   const replica = await c.peer.syncForHandover(manifest.generation);
   expect(replica).toMatchObject({

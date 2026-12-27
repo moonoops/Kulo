@@ -1,5 +1,5 @@
 /** Typed REST client, auth/media helpers, and provider catalog cache for KuloHub. */
-import { normalizeKuloLanguage } from "@kulo/protocol";
+import { isEffectiveQuietHours, normalizeKuloLanguage } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { getLanguage, translate as t, type KuloLanguage } from "./kulo-i18n";
 import { ProviderCatalogCache } from "./features/settings/provider-catalog";
@@ -17,7 +17,7 @@ export interface MediaSession {
 export interface TicketDeliverable { id: string; name: string; mimeType: string; size: number; url: string; previewable: boolean }
 export interface ApiRequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-  body?: unknown; signal?: AbortSignal; transitionId?: string; redirect?: RequestRedirect;
+  body?: unknown; signal?: AbortSignal; transitionId?: string; redirect?: RequestRedirect; cache?: RequestCache;
 }
 export class KuloApiError extends Error {
   constructor(
@@ -112,6 +112,7 @@ export async function apiRequest<T>(path: string, opts: ApiRequestOptions = {}):
   if (transitionId) headers["X-Kulo-Transition-Id"] = transitionId;
   const res = await fetch(path, {
     method, headers, ...(redirect ? { redirect } : {}), ...(signal ? { signal } : {}),
+    ...(opts.cache ? { cache: opts.cache } : {}),
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const data = await res.json().catch(() => null);
@@ -138,6 +139,7 @@ type CapS = P.CapabilitiesWorkspaceSnapshot;
 type SrchS = P.SearchSnapshot;
 type SklS = P.SkillSnapshot;
 type IdS = P.IdentitySaved;
+type SoulChange<T> = T & { file: "SOUL.md"; commandId: string };
 type PrjV = P.ProjectView;
 type TopS = P.TopicSummary;
 
@@ -220,7 +222,7 @@ async function uploadFile(
 const API = {
   c: "/api/connections", ast: "/api/assistant", cap: "/api/capabilities", img: "/api/capabilities/image",
   prov: "/api/providers", ec: "/api/external-clients", per: "/api/personality",
-  id: "/api/identity", top: "/api/topics", prj: "/api/projects", tkt: "/api/tickets", srch: "/api/search",
+  id: "/api/identity", soul: "/api/soul", top: "/api/topics", prj: "/api/projects", tkt: "/api/tickets", srch: "/api/search",
   sk: "/api/skills", sd: "/api/side-questions", set: "/api/settings", sh: "/api/scheduled-tasks",
 };
 
@@ -245,9 +247,31 @@ export async function getAvatarCatalog(etag?: string, signal?: AbortSignal): Pro
   return { notModified: false, etag: res.headers.get("etag") ?? undefined, catalog: data as P.KuloAvatarCatalogResponse };
 }
 
+export const QUIET_HOURS_CHANGED = "kulo:quiet-hours-changed";
+
+function quietHours(value: unknown) {
+  if (!isEffectiveQuietHours(value)) throw new KuloApiError(502, t("免打扰设置无效，请重新加载", "Invalid quiet hours. Reload and try again."));
+  return value;
+}
+
 export const kuloRest = {
   ensureMediaSession, uploadFile, getAvatarCatalog,
+  getQuietHours: async (signal?: AbortSignal) => quietHours(await rest.get("/api/quiet-hours", { signal, cache: "no-store", redirect: "error" })),
+  claimQuietNotification: (eventId: string, topicId: string, signal: AbortSignal) =>
+    rest.post<{ allowed: boolean; revision: number; expiresAt: number }>("/api/quiet-hours/claim",
+      { eventId, topicId }, { signal, cache: "no-store", redirect: "error" }),
+  saveQuietHours: async (draft: P.EffectiveQuietHours, signal?: AbortSignal) => {
+    const { enabled, start, end, mode, timezone, revision: expectedRevision } = quietHours(draft);
+    const response = await rest.post<P.EffectiveQuietHours & { affectedSchedules?: number }>("/api/quiet-hours",
+      { enabled, start, end, mode, timezone, expectedRevision }, { signal, redirect: "error" });
+    const saved = quietHours(response);
+    signal?.throwIfAborted();
+    window.dispatchEvent(new CustomEvent(QUIET_HOURS_CHANGED, { detail: saved }));
+    return response;
+  },
   getConnectionsWorkspace: qCli<P.ConnectionWorkspaceSnapshot>(API.c),
+  listSshConfigHosts: (envId?: string, signal?: AbortSignal) =>
+    rest.get<P.DeviceSshConfigHostsResponse>(`${API.c}/ssh-hosts${qs({ envId: envId || undefined })}`, { signal }),
   discoverConnections: g<{ candidates: P.ConnectionCandidate[] }>(`${API.c}/discover`),
   bindConnection: pB<P.ConnectionBindRequest, ConnRes>(`${API.c}/bind`),
   updateConnectionAccess: idB<P.ConnectionAccessUpdate, ConnRes>(API.c, "", "patch"),
@@ -383,20 +407,22 @@ export const kuloRest = {
   resolveComputerHandoff: (id: string, action: "done" | "cancel", note?: string) =>
     rest.post<{ ok: boolean; status: string }>(`${API.tkt}/${enc(id)}/computer-handoff`, { action, ...(note ? { note } : {}) }),
   savePersonalitySettings: pB<P.PersonalitySettingsRequest, P.PersonalitySnapshot>(`${API.per}/settings`),
-  readIdentityAgreement: () => rest.get<P.IdentityRead>(`${API.per}/identity?lang=${lang()}`),
-  readIdentityPreset: (l?: KuloLanguage) => rest.get<{ content: string }>(`${API.per}/identity/preset?lang=${lang(l)}`),
-  dismissIdentityProposal: (id: string) => rest.post<P.PersonalitySnapshot>(`${API.per}/identity/dismiss`, { id }),
-  saveRelationship: pB<P.RelationshipWriteRequest, IdS>(`${API.per}/relationship`),
-  rollbackRelationship: pB<P.RelationshipRollbackRequest, IdS>(`${API.per}/relationship/rollback`),
+  readSoul: () => rest.get<P.IdentityRead>(`${API.soul}?lang=${lang()}`),
+  readSoulPreset: (l?: KuloLanguage) => rest.get<{ content: string }>(`${API.soul}/preset?lang=${lang(l)}`),
+  dismissSoulProposal: (id: string) => rest.post<P.PersonalitySnapshot>(`${API.soul}/dismiss`, { id }),
+  readSoulBackup: (backupId: string) =>
+    rest.get<P.IdentityBackup & { content: string }>(`${API.soul}/backup?file=SOUL.md&backupId=${enc(backupId)}`),
+  saveSoul: pB<SoulChange<P.IdentityWriteRequest>, IdS>(`${API.soul}/save`),
+  rollbackSoul: pB<SoulChange<P.IdentityRollbackRequest>, IdS>(`${API.soul}/rollback`),
   getRecentWork: (topicId?: string, signal?: AbortSignal) =>
     rest.get<P.RecentWorkSnapshot>(`${API.per}/recent-work${qs({ topicId: topicId || undefined })}`, { signal }),
   refreshRecentWork: (topicId?: string, signal?: AbortSignal) =>
     rest.post<P.RecentWorkSnapshot>(`${API.per}/recent-work/refresh`, { topicId }, { signal }),
-  readIdentityFile: (file: P.IdentityFile, l?: KuloLanguage) => rest.get<P.IdentityRead>(`${API.id}/file?file=${enc(file)}&lang=${lang(l)}`),
-  readIdentityBackup: (file: P.IdentityFile, backupId: string) =>
+  readIdentityFile: (file: "proactive-preferences.md", l?: KuloLanguage) => rest.get<P.IdentityRead>(`${API.id}/file?file=${enc(file)}&lang=${lang(l)}`),
+  readIdentityBackup: (file: "proactive-preferences.md", backupId: string) =>
     rest.get<P.IdentityBackup & { content: string }>(`${API.id}/backup?file=${enc(file)}&backupId=${enc(backupId)}`),
-  saveIdentityFile: pB<P.IdentityWriteRequest, IdS>(`${API.id}/save`),
-  rollbackIdentityFile: pB<P.IdentityRollbackRequest, IdS>(`${API.id}/rollback`),
+  saveIdentityFile: pB<P.IdentityWriteRequest & { file: "proactive-preferences.md" }, IdS>(`${API.id}/save`),
+  rollbackIdentityFile: pB<P.IdentityRollbackRequest & { file: "proactive-preferences.md" }, IdS>(`${API.id}/rollback`),
   probeModel: (body?: P.ModelProbeRequest) => rest.post<P.ModelProbeResult>("/api/model/probe", body ?? {}),
   listProviders: g<{ providers: P.ProviderCatalogItem[]; presets?: Array<{ id: string; name: string; api: P.CustomProviderApi; baseUrl: string }> }>(API.prov),
   setProviderApiKey: (id: string, apiKey: string) =>

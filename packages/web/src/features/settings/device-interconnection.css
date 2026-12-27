@@ -1,8 +1,7 @@
 @reference "../../kulo.css";
 
 /* A map and inspector need more space than a single settings form. */
-.kulo-settings-board[data-settings-module="machines"] .kulo-settings-page { max-width: 1080px; }
-.kulo-workbench[data-layout="settings"]:has(.kulo-settings-board[data-settings-module="machines"]) .kulo-workbench-header { max-width: 1144px; }
+.kulo-workbench[data-layout="settings"]:has(.kulo-settings-board[data-settings-module="machines"]) { --kulo-settings-width: 1080px; }
 .kulo-device-topology {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(278px, 32.5%);
@@ -100,7 +99,7 @@
   line-height: var(--kulo-leading-caption);
   margin-top: 2px;
 }
-.kulo-node-status { white-space: nowrap; }
+.kulo-node-status { white-space: nowrap; font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); }
 .kulo-node-status[data-status="online"] { color: var(--foreground); }
 .kulo-node-status[data-status="pending"] .kulo-device-presence-dot { background: var(--warning); }
 .kulo-topology-inspector {
@@ -109,21 +108,20 @@
   padding: var(--kulo-space-4);
   background: var(--kulo-list-background);
   gap: var(--kulo-space-3);
-  min-height: min(100%, 550px);
+  min-height: min(100%, 390px);
   position: sticky;
   top: var(--kulo-space-3);
 }
 .kulo-device-detail-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--kulo-space-2); }
-.kulo-device-detail-head h3 { overflow-wrap: anywhere; margin-bottom: var(--kulo-space-1); }
-.kulo-device-last, .kulo-device-hops { display: flex; flex-direction: column; gap: var(--kulo-space-1); border-top: 1px solid var(--separator); padding-top: var(--kulo-space-3); }
-.kulo-device-specs > div { display: flex; min-width: 0; justify-content: space-between; gap: var(--kulo-space-3); align-items: center; min-height: 36px; padding-block: var(--kulo-space-1); border-top: 1px solid var(--separator); }
-.kulo-device-specs dt { flex: none; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); }
-.kulo-device-specs dd { min-width: 0; overflow-wrap: anywhere; text-align: end; }
+.kulo-device-detail-head h3 { overflow-wrap: anywhere; margin-bottom: 2px; }
+.kulo-device-hops { display: flex; flex-direction: column; gap: var(--kulo-space-1); border-top: 1px solid var(--separator); padding-top: var(--kulo-space-3); }
+.kulo-device-specs > div { display: flex; min-width: 0; justify-content: space-between; gap: var(--kulo-space-3); align-items: center; min-height: 40px; padding-block: var(--kulo-space-2); border-top: 1px solid var(--separator); }
+.kulo-device-specs dt { flex: none; color: var(--muted); }
+.kulo-device-specs dd { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; text-align: end; }
 .kulo-device-hops li { display: flex; position: relative; gap: var(--kulo-space-3); align-items: center; padding-block: var(--kulo-space-2); overflow-wrap: anywhere; }
 .kulo-device-hops li:not(:last-child)::after { content: ""; position: absolute; inset-inline-start: 10px; top: calc(50% + 12px); bottom: -6px; border-inline-start: 1px solid var(--muted); }
 .kulo-device-topology[data-single="true"] .kulo-topology-inspector { position: static; min-height: 0; }
 .kulo-device-topology[data-single="true"] .kulo-device-specs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: var(--kulo-space-8); }
-.kulo-device-topology[data-single="true"] .kulo-device-last { flex-direction: row; align-items: center; justify-content: space-between; }
 .kulo-device-address-scroll {
   @apply scrollbar;
   min-height: 0;
@@ -145,8 +143,6 @@
   .kulo-topology-node > .mc-icon { width: 32px; height: 32px; }
   .kulo-topology-inspector { padding: 20px; }
   .kulo-device-detail-head { gap: var(--kulo-space-3); }
-  .kulo-device-last > :last-child { font-size: var(--kulo-text-heading); line-height: var(--kulo-leading-heading); }
-  .kulo-device-specs dt, .kulo-topology-edge, .kulo-node-status { font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 }
 @container kulo-settings (max-width: 830px) {
   .kulo-device-topology { grid-template-columns: minmax(0, 1fr); }

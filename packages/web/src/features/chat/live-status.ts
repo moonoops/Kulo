@@ -11,6 +11,7 @@ kulo_steer|更新任务指令|Updating task
 kulo_stop|正在更新任务状态|Updating task status|停止任务|Stopped task
 kulo_close|正在更新任务状态|Updating task status|收口任务|Closed task
 kulo_status|查看任务状态|Checking task status
+kulo_report|汇报进展|Reporting progress
 kulo_inspect|正在查看任务状态|Checking task status|检查任务详情|Inspected task
 kulo_task_board|查看任务看板|Checking task board
 kulo_inspect_staged_diff|审查改动|Reviewing diff
@@ -70,8 +71,10 @@ kulo_assistant_read|查看助理状态|Checking assistant status
 kulo_assistant_configure|配置个人助理|Configuring assistant
 assistant_watch_read|查看关注规则|Listing watch rules
 assistant_watch_write|更新关注规则|Updating watch rules
-kulo_identity_read|查阅身份设置|Reading identity
-kulo_identity_propose|提议身份更新|Proposing identity update
+kulo_soul_read|查阅 SOUL.md|Reading SOUL.md
+kulo_soul_propose|提议修改 SOUL.md|Proposing SOUL.md changes
+kulo_proactive_preferences_read|查看主动提醒偏好|Reading reminder preferences
+kulo_proactive_preferences_write|更新主动提醒偏好|Updating reminder preferences
 kulo_ui_show|展示交互卡片|Showing card
 kulo_ui_update|更新交互卡片|Updating card
 kulo_ui_diagram|生成图表|Creating diagram
@@ -82,7 +85,7 @@ generic_action|执行操作|Running action
 `.trim().split("\n");
 
 const parsePairs = (s: string): Record<string, string> => Object.fromEntries(s.split(" ").map((p) => p.split(":")));
-const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access kulo_memory_recall:memory_recall kulo_memory_retain:memory_retain");
+const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_report_progress:kulo_report kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access kulo_memory_recall:memory_recall kulo_memory_retain:memory_retain");
 const IRREG = parsePairs("Reading:Read Running:Ran Showing:Shown Using:Used Updating:Updated Saving:Saved Removing:Removed Preparing:Prepared Generating:Generated Synthesizing:Synthesized Configuring:Configured Proposing:Proposed Deciding:Decided Creating:Created Handling:Handled Applying:Applied Controlling:Controlled");
 const toPast = (en: string) => en.replace(/^(\w+)/, (w) => (Object.hasOwn(IRREG, w) ? IRREG[w]! : w.endsWith("ing") ? `${w.slice(0, -3)}ed` : w));
 

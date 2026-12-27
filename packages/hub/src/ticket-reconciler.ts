@@ -9,6 +9,7 @@ import { assertExactWorkerAccess } from "./agent-routing.js";
 import type { AndroidCalls } from "./capability-kernel.js";
 import { externalPermissionFingerprint } from "./action-confirmations.js";
 import { checkWorkerModelInTx, ensureConfirmedWorker } from "./worker-model-runtime.js";
+import { skipScheduledAlarmInTx } from "./workspace-schedule.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import { privateMetadata } from "./orchestrator-tool-overflow.js";
@@ -35,6 +36,7 @@ import { reconcileWorkspaceRestores, sealMemberCheckpoint } from "./workspace-ch
 import { memberRequestId } from "./member-execution-tools.js";
 import { canAnswerWorkerPermission, isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
+import { reportDelegatedProgressInTx } from "./work-progress.js";
 import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
 import { formatWorkerInitialPrompt } from "./prompts/external-agent.js";
 import { spillOversizedReport } from "./report-overflow.js";
@@ -204,7 +206,7 @@ export class TicketReconciler {
       if (live.tickets[t.id]?.waiting?.waitToken !== req.id || !await isWorkerRelayOriginCurrent(tx, t)) return;
       const record = connectionManager.getConnectionRecord(req.connectionId);
       if (!currentConnectionRequest(t, req) || connectionManager.getRequest(req.id)?.status !== "pending" || !record ||
-          !privateConnectionChat(live, TD.originConvIdOf(t)) || !connectionPermitted(record, privateConnectionExecutor(t.memberExecution), true)) return false;
+          !privateConnectionChat(live, TD.originConvIdOf(t)) || !connectionPermitted(record, privateConnectionExecutor(t.memberExecution))) return false;
       return TD.submitOriginEventInTx(tx, origin, {
         content: connectionManager.redact(formatConnectionRequestMessage(payload, { acpMainBrain })),
         requestId: `kulo:connection-request:${req.id}`, entryKind: S.CoordinatorEventEntry.kind,
@@ -407,6 +409,19 @@ export class TicketReconciler {
     const now = Date.now();
     if (t.schedule?.nextRunAt != null && t.schedule.nextRunAt > now) return;
     if (!t.wakePending && t.waiting?.until !== undefined && t.waiting.until > now) return;
+    if (t.schedule?.reminder && t.schedule.nextRunAt != null && await harness.commit(async tx => {
+      const live = (await tx.doc(S.KuloStateDoc)).tickets[ticketId], schedule = live?.schedule;
+      if (!live || live.runEpoch !== t.runEpoch || schedule?.nextRunAt !== t.schedule?.nextRunAt) return true;
+      const next = schedule?.repeatEverySeconds ? TD.computeNextRepeatRunAt({ ...schedule, nextRunAt: null }, now) : undefined;
+      if (!await skipScheduledAlarmInTx(tx, live, now, next)) return false;
+      if (next && !live.activeTaskId) {
+        live.activeTaskId = await TD.spawnWorkerTaskInTx(tx, ports.workerTicketTask, live, { runEpoch: live.runEpoch, promptOverride: null });
+      }
+      return true;
+    }, ctx)) {
+      await runtimeGates.broadcastTickets(ctx);
+      return;
+    }
     if (TD.missedScheduledWrite(t, now, !this.#online(t))) {
       await this.#editTicket(ticketId, ctx, (live) => {
         if (live.runEpoch === t.runEpoch && TD.missedScheduledWrite(live, now, !this.#online(live))) TD.pauseMissedWrite(live, now);
@@ -620,6 +635,7 @@ export class TicketExternalRuntime {
       },
       report: async (scope, report, files) => {
         const t = await snapT(scope);
+        const proof = report.state === "progress" ? await output(scope)?.progressEvidence() : undefined;
         const stagedAtts = files?.length ? await this.#stageReportFiles(scope, files) : undefined;
         if (stagedAtts) await this.#requireGrant(t);
         const { finalized, nextVer } = this.#finalizeReport(t, report, stagedAtts);
@@ -628,7 +644,13 @@ export class TicketExternalRuntime {
           await checkWorkerModelInTx(tx, d.envManager, live, true);
           if (!matchesWorkerRelayRun(live, t) || !await isWorkerProjectGrantCurrent(tx, live)
             || (live.externalExecution?.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx))) throw new Error("任务或目录访问权限已变更。");
+          if (live.latestReport && live.latestReport.state !== "progress" && finalized.state === "progress") {
+            throw new ExternalAgentToolError("external_task_scope_expired", "本次任务已经提交结果。");
+          }
           applyExternalReportInTx(live, finalized, nextVer);
+          if (finalized.state === "progress" && !await publishMemberUpdate(tx, live)) {
+            await reportDelegatedProgressInTx(tx, live, { kind: "external", proof });
+          }
         }, BG);
         await d.runtimeGates.broadcastTickets(BG);
         const terminal = finalized.state === "ready" || finalized.state === "blocked" || finalized.state === "failed";

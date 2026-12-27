@@ -10,6 +10,7 @@ import { pauseControl, pauseScope, type ResumeInput } from "./ongoing-pause.js";
 import { approvedCheckinId, checkApprovedOrigin, KuloRecurringRunsDoc, runEvidence, type ApprovedBindings, type ApprovedRecurringPlan } from "./recurring-plan.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { KuloStateDoc, transitionTicketStatus } from "./state.js";
+import { confirmScheduleInTx, ticketSlot } from "./schedule-quiet.js";
 import { computeNextRepeatRunAt, spawnWorkerTaskInTx } from "./ticket-dispatch.js";
 import { admitTicketStopInTx, finalizeTicketStop, type AdmittedTicketStop, type FinalizeTicketStopDeps } from "./ticket-stop.js";
 import { controlCheckBackInTx, notifyCheckBackScheduleChanged, WorkContinuityDoc } from "./work-continuity.js";
@@ -271,6 +272,7 @@ export class OngoingTasks {
       else delete s.onceFor;
       delete plan.pausedSlot;
       if (!s.repeatEverySeconds) s.executeAt = until;
+      if (action === "resume" || action === "reschedule") await confirmScheduleInTx(tx, ticketSlot(s, until));
       delete plan.pauseReason;
       await this.#scheduleTicket(tx, ticket, until, now);
     }

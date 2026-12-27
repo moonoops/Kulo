@@ -103,18 +103,16 @@ describe("connections, credentials, MCP, and Composio", () => {
   });
 
   it("renders tabs, vault lock, categories, loading/error, native/token apps", async () => {
-    const info = makeConnection({ id: "i1", name: "Wi-Fi", kind: "custom", category: "information", secretFields: ["credential"] });
     const legacy = makeConnection({ id: "l1", name: "旧自定义", kind: "custom", status: "incomplete", hasCredential: false, secretFields: [] });
-    const html = modHtml(snap({ connections: [sshConn, info, legacy], applications: [nativeApp, tokenApp] }));
-    has(html, ["w-fit max-w-full min-w-0 shrink-0", "data-[inert=true]:hidden", "连接器", "我的连接", "添加连接", "部署服务器", "所有Agent可用"], ["Wi-Fi", "实时感知", "GitHub", "添加应用"]);
-    has(modHtml(snap({ connections: [info, sshConn] }), { informationOnly: true }), ["参考信息", "Wi-Fi"], ["部署服务器", "所有Agent可用"]);
+    const html = modHtml(snap({ connections: [sshConn, legacy], applications: [nativeApp, tokenApp] }));
+    has(html, ["w-fit max-w-full min-w-0 shrink-0", "data-[inert=true]:hidden", "连接器", "我的连接", "添加连接", "部署服务器", "所有Agent可用"], ["实时感知", "GitHub", "添加应用"]);
     expect(html.match(/<table\b/g)).toHaveLength(1);
-    eq([cm.connectionCategory(legacy), cm.connectionCategory(info), cm.connectionStatusLabel(legacy)], ["credential", "information", "待补全"]);
+    eq([cm.connectionCategory(legacy), cm.connectionStatusLabel(legacy)], ["credential", "待补全"]);
     eq([
       cm.connectionAddress(makeConnection({ kind: "ssh", host: "h.local", port: 2222 })),
       cm.connectionAddress(makeConnection({ kind: "account", username: "alice", url: "https://ex.com" })),
       cm.connectionAddress(makeConnection({ kind: "api-key", url: "https://api.ex.com/v1" })),
-      cm.connectionAddress(info),
+      cm.connectionAddress(legacy),
     ], ["h.local:2222", "alice", "api.ex.com", ""]);
 
     has(modHtml(snap({ applications: [nativeApp, tokenApp], vault: { available: false, error: "locked" } })),

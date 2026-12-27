@@ -28,7 +28,6 @@ import "./features/tasks/task-detail.css";
 
 export { relativeTime, TaskDispatchCard, TaskStatus } from "./features/tasks/task-rail";
 export { ticketStatusLabel, ticketTone, ticketWaitLabel, type TaskTone } from "./features/tasks/task-model";
-export { KuloTaskRail, TaskRailClearAllAction, useTaskRailClearAllHost } from "./features/tasks/task-rail";
 
 const STOPPABLE = new Set(["running", "queued", "pausing", "waiting", "blocked"]);
 type PendingOp = { kind: "answer" | "retry" | "close" | "stop"; optionId?: string };

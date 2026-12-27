@@ -51,8 +51,6 @@ const splitSentences = (text: string): string[] => {
   return out;
 };
 
-export const splitVoiceBriefSentences = splitSentences;
-
 export const isLowSignalVoiceUserSentence = (text: string): boolean => {
   const parts = splitSentences(text);
   if (!parts.length) return micCheck.test(text) || goodbye.test(text) || filler.test(text);

@@ -459,6 +459,39 @@ export class AuthorizedHistory {
       return frame + end;
     }, ctx);
   }
+  /** The caller supplies the authenticated turn boundary. Never infer one from a model argument. */
+  async recent(caller: number, beforeEntryId: number, limit = 8, ctx: Context = BG): Promise<P.MemoryHistoryResult> {
+    if (!uint(caller, 1) || !uint(beforeEntryId, 1) || !uint(limit, 1, 20)) invalid();
+    return this.#tx(async (tx, access) => {
+      const scope = "conversation" as const;
+      const { here, readers } = historyView(access, caller, scope, "search");
+      const { hits, last } = this.#index.recent(here, beforeEntryId, limit);
+      // Indexing pauses during a live response. Only pre-request backlog counts as missing.
+      const from = Math.max(last ?? 0, here.floor) + 1;
+      const pending = from < beforeEntryId && !!(await tx.scanEntries({
+        conversationId: caller as ConversationId, minEntryId: from as EntryId, maxEntryId: (beforeEntryId - 1) as EntryId,
+      }, 1)).items.length;
+      if (pending) this.schedule(caller);
+      const excluded = Number((!here.selected && here.grant.through > here.grant.floor) || !!here.grant.gaps?.length);
+      const matches: P.MemoryHistoryMatch[] = [];
+      const binding = quoteOnlyPolicy(policy(access, here, here, scope, readers[0]!));
+      for (const hit of hits.reverse()) {
+        ctx.abortSignal?.throwIfAborted();
+        const item = await currentText(tx, access, here, hit);
+        if (!item || item.end >= beforeEntryId) continue;
+        const { excerpt, offset } = sliceSpeakerSafeExcerpt(item.text, 0, 600, false, true);
+        const ref = this.#index.link(hit, caller, scope, binding, offset);
+        matches.push(compact({ ref, citation: citation(ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
+          offset, excerpt, totalLength: item.text.length, source: provenance(access, here, item) }));
+      }
+      if (!this.isActive()) denied();
+      return {
+        matches, coverage: { scope, eligible: 1, indexed: pending ? 0 : 1, pending, excluded },
+        hint: "仅当前会话本轮之前可读的近期消息，按时间正序。原话仅供参考，区分发言人，按需用 ref 读全文。"
+          + (pending ? "部分消息尚未索引，说明缺口，本轮勿重查。" : "") + (excluded ? "部分记录未授权。" : ""),
+      };
+    }, ctx);
+  }
   // Batch queries use only the currently available lexical index. Do not
   // backfill, mint persistent links, retain query cursors or call RawRAG.
   async searchLocal(caller: number, input: Omit<P.MemoryHistorySearch, "cursor">, ctx: Context) {

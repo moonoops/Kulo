@@ -76,7 +76,8 @@ describe("AgentProfileCard, AgentTerminal, and layout CSS", () => {
     expect(css).toMatch(/\.kulo-agent-profile-header\s*\{[^}]*\bdisplay:\s*grid\b/);
     expect(css).toMatch(/\.kulo-agent-profile-header\s*>\s*\.kulo-cat-picker-trigger\s*\{[^}]*\bz-index:\s*1\b/);
     has(css, [
-      "padding-inline-start: calc(var(--kulo-space-3) * 2 + 64px)",
+      "margin-inline-start: var(--profile-inset)",
+      "padding-inline-start: calc(var(--profile-inset) * 2 + var(--profile-trigger))",
       '.kulo-agent-profile-header:has(> .kulo-agent-profile-overview[data-hovered="true"])',
     ]);
     expect(css).not.toMatch(/\.kulo-agent-profile-header:has\([^)]*kulo-cat-picker-trigger/);

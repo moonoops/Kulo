@@ -64,8 +64,8 @@ export function AgentModelField({ settings, envs, value, onChange, onSettingsUpd
   const unavailable = [picker?.missing ?? (value?.mainBrain && settings ? t("型号已失效", "Model unavailable")
     : loading ? t("正在加载", "Loading") : t("不可用", "Unavailable")), currentModel].filter(Boolean).join(" · ");
   const source = picker?.selected;
-  const currentLabel = model && source && [source.label,
-    distinctLabels(source.models, m => m.name || m.id, m => m.id).get(model.id)].join(" · ");
+  const currentLabel = model && source && [source.label, source.accountLabel,
+    distinctLabels(source.models, m => m.name || m.id, m => m.id).get(model.id)].filter(Boolean).join(" · ");
   const empty = t("未选择", "Not selected");
   const follow = t("跟随 Kulo", "Follow Kulo");
   const label = selectedKey === "follow" ? follow : selectedKey === null ? empty : currentLabel ?? unavailable;

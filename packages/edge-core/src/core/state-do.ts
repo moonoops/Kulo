@@ -142,6 +142,9 @@ export class BaseInMemoryAttestStore<E extends string = string, P extends string
 export interface CfDurableObjectId { toString(): string }
 export interface CfDurableObjectStub { fetch(request: Request): Promise<Response> }
 export interface CfDurableObjectNamespace { idFromName(name: string): CfDurableObjectId; get(id: CfDurableObjectId): CfDurableObjectStub }
+export interface CfRateLimitOutcome { readonly success: boolean }
+export interface CfRateLimiter { limit(options: { key: string }): Promise<CfRateLimitOutcome> }
+export interface EdgeRateLimitRule { readonly limiter: CfRateLimiter; readonly retryAfterMs?: number }
 export interface CfDurableObjectTransaction {
   get<T>(key: string): Promise<T | undefined>; put<T>(key: string, value: T): Promise<void>; setAlarm(time: number): Promise<void>;
 }
@@ -237,11 +240,27 @@ export const runTemporaryExpiryAlarm = (ctx: CfDurableObjectState) => ctx.blockC
   await ctx.storage.deleteAlarm();
   await ctx.storage.deleteAll();
 });
+export function resolveEdgeRateLimitRule(
+  rules: ReadonlyMap<string, EdgeRateLimitRule> | undefined,
+  bucket: string,
+): EdgeRateLimitRule | undefined {
+  if (!rules || rules.size === 0) return undefined;
+  let best: EdgeRateLimitRule | undefined;
+  let bestLen = -1;
+  for (const [prefix, rule] of rules) {
+    if ((bucket === prefix || bucket.startsWith(`${prefix}:`)) && prefix.length > bestLen) {
+      best = rule;
+      bestLen = prefix.length;
+    }
+  }
+  return best;
+}
 export abstract class BaseCloudflareAttestStore<E extends string = string, P extends string = string, B extends string = string>
   implements BaseAttestStateStore<E, P, B> {
   constructor(
     protected readonly objects: CfDurableObjectNamespace, protected readonly rpcUrl: string,
     protected readonly rpcLimit: number, protected readonly unavailableError: string,
+    protected readonly edgeRateLimiters?: ReadonlyMap<string, EdgeRateLimitRule>,
   ) {}
   protected callRpc<T>(shard: string, cmd: object, validate?: (v: unknown) => boolean) {
     return callDoRpc<T>(this.objects, shard, this.rpcUrl, cmd, { rpcLimit: this.rpcLimit, unavailableError: this.unavailableError, validate });
@@ -251,5 +270,13 @@ export abstract class BaseCloudflareAttestStore<E extends string = string, P ext
   getAttestRecord(k: string) { return this.callRpc<BaseAttestKeyRecord<E, P, B> | undefined>(`key:${k}`, { op: "getAttestRecord" }); }
   saveAttestRecord(r: BaseAttestKeyRecord<E, P, B>) { return this.callRpc<SaveAttestResult>(`key:${r.keyId}`, { op: "saveAttestRecord", record: projectAttestRecord(r) }); }
   advanceAssertionCounter(u: BaseAssertionCounterUpdate<E, P, B>) { return this.callRpc<AdvanceAssertionResult>(`key:${u.keyId}`, { op: "advanceAssertionCounter", update: u }); }
-  checkRateLimit(b: string, limit: number, windowMs: number, now: number) { return this.callRpc<RateLimitResult>(`rate:${b}`, { op: "checkRateLimit", limit, windowMs, now }); }
+  async checkRateLimit(b: string, limit: number, windowMs: number, now: number): Promise<RateLimitResult> {
+    const edgeRule = resolveEdgeRateLimitRule(this.edgeRateLimiters, b);
+    if (edgeRule) {
+      checkStateTime(now);
+      const { success } = await edgeRule.limiter.limit({ key: b });
+      return success ? { allowed: true, remaining: 1 } : { allowed: false, remaining: 0, retryAfterMs: edgeRule.retryAfterMs ?? windowMs };
+    }
+    return this.callRpc<RateLimitResult>(`rate:${b}`, { op: "checkRateLimit", limit, windowMs, now });
+  }
 }

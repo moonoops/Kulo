@@ -109,6 +109,7 @@ export interface HaSecurityLookupContext {
   entities: ReadonlyMap<string, HomeAssistantEntityView>;
   stale?: boolean;
   fetchScriptConfig?: (scriptSlug: string) => Promise<Record<string, unknown> | undefined>;
+  onAnnouncement?: (action: HaServiceCallCheckInput) => void;
 }
 export interface HaServiceCallCheckInput {
   domain: string; service: string; entityId?: string; deviceClass?: string;
@@ -136,6 +137,15 @@ export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
     throw secErr(`物理安防红线：禁止执行高危服务「${key}」。`);
   }
   const t = extractHaTargets(input.entityId, input.serviceData, input.target);
+  // Inspect the same normalized service calls inside scripts and nested branches.
+  // A title or word in a message can never authorize an alert.
+  if (domain === "notify" || domain === "tts" || key === "persistent_notification.create" ||
+      key === "media_player.play_media" || key === "xiaomi_miot.intelligent_speaker" ||
+      key === "automation.trigger" || key === "text.set_value" &&
+      (!t.entityIds.length || t.entityIds.some(id => SPEAKER_TEXT_PATTERN.test(id) ||
+        SPEAKER_TEXT_PATTERN.test(lookupHaEntity(input.context?.entities, id)?.name ?? "")))) {
+    input.context?.onAnnouncement?.(input);
+  }
   if ([...t.entityIds, ...t.areaIds, ...t.deviceIds, ...t.labelIds, ...t.floorIds].some((r) => JINJA_RE.test(r))) {
     throw secErr("物理安防红线：目标实体或区域禁止模板表达式。");
   }

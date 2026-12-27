@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { defineDoc, type JsonObject } from "@earendil-works/pi-durable";
 import {
-  APPLE_HEALTH_CATEGORIES, AppleHealthExtConfigSchema, compareAssistantItems, defaultAssistantItemTtlMs,
+  APPLE_HEALTH_CATEGORIES, AppleHealthExtConfigSchema, compareAssistantItems, defaultAssistantItemTtlMs, defaultQuietHours,
   isAssistantDecisionItem, isAssistantItemExpired, MAX_ASSISTANT_WATCH_RULES,
   type AmbientLocalEngine, type AppleHealthExtConfig, type AppleHealthOwnerConfig,
   type AssistantBackgroundModelStatus, type AssistantDismissTarget, type AssistantItemKind, type AssistantItemView,
@@ -170,7 +170,7 @@ export const isAssistantAppActive = (doc: Readonly<AssistantDurableState> | unde
 export const AssistantDoc = defineDoc<AssistantDurableState & JsonObject>({
   kind: "kulo.assistant", version: 1, scope: "session",
   initial: (): AssistantDurableState & JsonObject => ({
-    revision: 1, enabled: false, appleHealth: defaultAppleHealthConfig(), mutedApps: [],
+    revision: 1, enabled: false, quietHours: defaultQuietHours(), appleHealth: defaultAppleHealthConfig(), mutedApps: [],
     backgroundModel: { mode: "off", revision: 1 }, assistantRevision: 1, situations: {}, items: [],
   }) as unknown as AssistantDurableState & JsonObject,
   checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,

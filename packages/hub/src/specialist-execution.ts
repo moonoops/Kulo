@@ -232,12 +232,12 @@ export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kin
         }
       : undefined;
     const saved = await hub.ongoingTasks.createApproved(d.plan, d, verifyCreateInTx);
-    return "已登记 " + saved.title;
+    return "已登记 " + saved.title + (saved.quietWarning ? "。" + saved.quietWarning : "");
   }
   if (d.kind === "change") {
     const expectedEpoch = readScheduleDecisionAuthEpoch(d);
     let verifiedTitle = d.change.id;
-    await hub.ongoingTasks.act(d.change, async (tx) => {
+    const saved = await hub.ongoingTasks.act(d.change, async (tx) => {
       const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
       const tp = st.topics?.[d.origin];
       if (st.conversationToTopic?.[String(cid)] !== d.origin || !tp || tp.conversationId !== cid || tp.deletedAt || tp.archived || tp.archivedFromRoot) {
@@ -262,7 +262,8 @@ export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kin
         verifiedTitle = st.tickets[d.change.id.slice("ticket:".length)]?.title ?? verifiedTitle;
       }
     });
-    return "已更新 " + verifiedTitle;
+    const warning = saved.tasks.find(t => t.id === d.change.id)?.quietWarning;
+    return "已更新 " + verifiedTitle + (warning ? "。" + warning : "");
   }
   if (d.kind === "pause") {
     const expectedEpoch = readScheduleDecisionAuthEpoch(d);

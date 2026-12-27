@@ -3,7 +3,9 @@ import type { Conversation, ConversationId, Cursor, Harness, JsonObject } from "
 import { redactSecrets, type TicketRecord, type VoiceCallEvent, type VoiceCallTranscriptTurn } from "@kulo/protocol";
 import { compact } from "./core/validation.js";
 import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, workerRelayKey } from "./scheduler-relay.js";
-import { KuloStateDoc, summarizeTopicPreview } from "./state.js";
+import { KuloStateDoc } from "./state.js";
+import { ticketVoiceRoute } from "./voice-delivery.js";
+import { formatLocalIsoTimestamp } from "./turn-aborted.js";
 import type { VoiceCallSummaryInput } from "./voice-calls.js";
 import { buildVoiceBrief, type VoiceBriefInput } from "./voice-brief.js";
 import {
@@ -21,6 +23,8 @@ export async function canAnnounceTicketUpdate(harness: Pick<Harness, "commit">, 
   return harness.commit(async (tx) => {
     const t = (await tx.doc(KuloStateDoc)).tickets[expected.id];
     if (!t || t.status !== expected.status || t.runEpoch !== runEpoch || workerRelayKey(t) !== workerRelayKey(expected)) return false;
+    // The delegated reply returns to the originating call after review, never as a raw ticket broadcast.
+    if (await ticketVoiceRoute(tx, t)) return false;
     if (receipt) return t.finalRelay?.state === "submitted" && isWorkerRelayCommitted(tx, t.id, receipt.key);
     return t.status === "running" && isWorkerRelayOriginCurrent(tx, expected);
   }, BACKGROUND_CONTEXT);
@@ -65,7 +69,7 @@ export async function resolveBoundVoiceConversation(
 export async function persistVoiceTranscript(
   deps: {
     target: ResolvedVoiceConversation; event: Extract<VoiceCallEvent, { type: "transcript" }>; callId: string;
-    callGroupId?: string; projectScope?: string | null;
+    callGroupId?: string; projectScope?: string | null; video?: boolean;
     processUserText: (text: string) => Promise<string>; redact: (text: string) => string;
     refreshConversation: (conversationId: number) => void;
     recordTopicActivity: (topicId: string, preview: { preview: string; at?: number }, conversationId: number) => void;
@@ -79,20 +83,21 @@ export async function persistVoiceTranscript(
   const cleanGroupId = typeof deps.callGroupId === "string" ? cleanId(deps.callGroupId, deps.redact, 240) : "";
   const data: VoiceTranscriptData = compact({
     callId: deps.redact(redactSecrets(callId)), callGroupId: cleanGroupId || undefined,
-    role: ev.role, text, createdAt, itemId: ev.id || undefined, incomplete: ev.incomplete ? true : undefined,
+    role: ev.role, text, createdAt, video: deps.video, itemId: ev.id || undefined, incomplete: ev.incomplete ? true : undefined,
   });
+  const medium = deps.video ? "视频通话" : "语音通话";
+  const speaker = ev.role === "user" ? "用户" : "Kulo";
   await target.conversation.submit({
     type: "write",
     entry: {
       kind: VoiceTranscriptEntry.kind,
       data: compact({ ...data, projectScope: deps.projectScope }) as VoiceTranscriptData & JsonObject,
-      model: [{ role: "user", content: `[KULO_VOICE_CONTEXT: ${ev.role === "user" ? "用户" : "Kulo"}在通话中说]\n${text}`, timestamp: createdAt }],
+      model: [{ role: "user", content: `[KULO_VOICE_CONTEXT: ${formatLocalIsoTimestamp(createdAt).iso} ${speaker}在${medium}中说]\n${text}`, timestamp: createdAt }],
     },
     ...(ev.id ? { requestId: `voice-transcript:${callId}:${ev.role}:${ev.id}` } : {}),
   }, ctx);
   deps.refreshConversation(target.conversationId);
-  const preview = summarizeTopicPreview([{ role: ev.role, text, createdAt }]);
-  if (preview && !target.archived) deps.recordTopicActivity(target.topicId, preview, target.conversationId);
+  if (!target.archived) deps.recordTopicActivity(target.topicId, { preview: medium, at: createdAt }, target.conversationId);
   return true;
 }
 export async function persistVoiceCallSummary(
@@ -106,6 +111,7 @@ export async function persistVoiceCallSummary(
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((t) => t.id)
     : [];
   const data = buildVoiceCallSummaryData({ ...deps.input, delegatedTicketIds: [...deps.input.delegatedTicketIds, ...fromState] }, deps.redact);
+  if (!data.turnCount && !data.delegatedTicketIds.length && (deps.input.hadDelegations || data.brief)) data.hasActivity = true;
   await deps.target.conversation.submit({
     type: "write", entry: { kind: VoiceCallSummaryEntry.kind,
       data: compact({ ...data, projectScope: deps.input.projectScope }) as VoiceCallSummaryData & JsonObject }, requestId: `voice-summary:${data.callId}`,

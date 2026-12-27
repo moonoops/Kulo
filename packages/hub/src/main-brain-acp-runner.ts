@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
+import { feedbackGuide } from "./interaction-feedback.js";
 import { clearNativeInputs } from "./native-input-cards.js";
 import { applyPiNativeMediaPatchCapabilities, type EnvManager, type MainBrainEffectiveCapabilityHints } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { AssistantDoc } from "./assistant-state.js";
-import { getObservedConnectorEpoch } from "./connector-epochs.js";
+import { declaresSpeech, holdsSpeechPrefix, parseSpeech } from "./speech-format.js";
+import { prepareSpeech, publishAfterFirst, type SpeechAnswer } from "./speech-publication.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -18,21 +19,16 @@ import {
   type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
+import { voiceRouteForEntry, voiceReplyInstructions, voiceSummaryAnswer } from "./voice-delivery.js";
 import * as DS from "./main-brain-delta-sync.js";
-import { PersonalityDoc } from "./personality-doc.js";
 import {
-  consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc, selectPendingAttachNext,
+  consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc,
   wakeConsumptionRef, type PrivateAttachConsumeToken,
 } from "./proactive-delivery.js";
 import {
-  classifyExplicitWorkTransferText, extractUserEntryPlainText, isNaturalForegroundUserTurnEntries,
-} from "./schedule-authority.js";
-import { KuloSettingsDoc } from "./settings.js";
-import { WorkContinuityDoc } from "./work-continuity-doc.js";
-import {
-  consumeDeferredMailbox, selectPendingDeferredMailbox, tryApplyExplicitWorkTransferFromTurnInTx,
-  WorkHandoffDoc, type DeferredMailboxConsumeToken,
+  consumeDeferredMailbox, type DeferredMailboxConsumeToken,
 } from "./work-handoff.js";
+import { prepareAcpNaturalTurn } from "./main-brain-acp-input.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
@@ -136,7 +132,7 @@ export class MainBrainAcpRunner {
     const item: QueuedTurn = { ...input, receivedAt: input.receivedAt ?? Date.now(), whenBusy: input.whenBusy ?? "steer", turnId, resolveDone };
     const a = this.#active.get(cid);
     // Automatic wakes & UI card action turns must never coalesce with natural user turns.
-    if (item.whenBusy !== "followUp" && !isAutoTurnItem(item) && a && !a.isWake && !a.cancelled && !a.committing
+    if (item.whenBusy !== "followUp" && !item.voiceReply && !isAutoTurnItem(item) && a && !a.voiceReply && !a.isWake && !a.cancelled && !a.committing
         && !a.turnId.startsWith("kulo:")) {
       if (!a.dispatched) a.preLaunchSteers.push(item);
       else a.steerChain = a.steerChain.then(() => this.#steer(a, item));
@@ -144,10 +140,9 @@ export class MainBrainAcpRunner {
     }
     const q = this.#queue(cid, [item]);
     const cur = this.#overlays.get(cid);
-    const activeCancelled = Boolean(a?.cancelled);
     this.#overlay(input.topicId, cid, {
-      busy: true, responseId: !activeCancelled && cur?.responseId ? cur.responseId : turnId,
-      ...(!activeCancelled && cur?.busy ? { streamingText: cur.streamingText, streamingThinking: cur.streamingThinking, activeTools: cur.activeTools } : {}),
+      busy: true, responseId: !a?.cancelled && cur?.responseId ? cur.responseId : turnId,
+      ...(!a?.cancelled && cur?.busy ? { streamingText: cur.streamingText, streamingThinking: cur.streamingThinking, activeTools: cur.activeTools } : {}),
       queuedCount: this.#active.has(cid) ? q.length : Math.max(0, q.length - 1),
     }, true);
     if (!this.#draining.has(cid)) {
@@ -202,9 +197,10 @@ export class MainBrainAcpRunner {
     if (!await relayIsCurrent(this.#d.harness, relay.conversationId, relay.requestId)) return undefined;
     const sub = await this.#d.harness.submission(relay.submissionId as D.SubmissionId, ctx);
     const rec = sub ? await sub.status(ctx) : undefined;
+    const entry = rec?.status === "done" && rec.entry != null ? await this.#d.harness.commit(tx => tx.entry(rec.entry!), ctx) : undefined;
     return this.enqueueTurn(compact({
       topicId: relay.topicId, conversationId: relay.conversationId, relayRequestId: relay.requestId,
-      inputEntryId: rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined,
+      inputEntryId: entry ? Number(entry.id) : undefined, voiceReply: entry && voiceRouteForEntry(entry),
       promptText: relay.promptText, requestId: relay.requestId, whenBusy: "followUp" as const, receivedAt: relay.receivedAt,
     }));
   }
@@ -220,7 +216,7 @@ export class MainBrainAcpRunner {
         if (ext?.text) {
           this.#overlays.delete(cid);
           this.enqueueTurn(compact({
-            topicId, conversationId: cid, inputEntryId: Number(entry.id), promptText: ext.text,
+            topicId, conversationId: cid, inputEntryId: Number(entry.id), voiceReply: voiceRouteForEntry(entry), promptText: ext.text,
             whenBusy: "followUp" as const, receivedAt: typeof entry.data.at === "number" ? entry.data.at : typeof entry.data.createdAt === "number" ? entry.data.createdAt : undefined,
             requestId: `retry-${randomUUID()}`, relayRequestId: entry.data.requestId ?? "internal",
           }));
@@ -231,8 +227,10 @@ export class MainBrainAcpRunner {
       const ext = DS.extractMainBrainEntryPlainText(entry, { uploads: this.#d.uploads, redact: this.#redact });
       if (!ext || (!ext.retryPromptText && !ext.attachmentIds?.length && !ext.text)) continue;
       this.#overlays.delete(cid);
+      const voiceReply = voiceRouteForEntry(entry);
       this.enqueueTurn(compact({
-        topicId, conversationId: cid, inputEntryId: Number(entry.id), promptText: ext.retryPromptText ?? ext.text,
+        topicId, conversationId: cid, inputEntryId: Number(entry.id), voiceReply,
+        promptText: [ext.retryPromptText ?? ext.text, voiceReply && voiceReplyInstructions(voiceReply.delivery)].filter(Boolean).join("\n"),
         expectedProjectScope: entryProjectScope(entry), attachmentIds: ext.attachmentIds?.length ? ext.attachmentIds : undefined,
         receivedAt: ext.createdAt, source: ext.source, sourceDeviceId: ext.source?.deviceId, requestId: `retry-${randomUUID()}`,
       }));
@@ -269,6 +267,8 @@ export class MainBrainAcpRunner {
   #overlay(tid: string, cid: number, patch: Partial<DS.MainBrainLiveOverlay> & { busy: boolean }, imm = false) {
     const overlay = { streamingText: "", streamingThinking: "", activeTools: [], queuedCount: this.#qLen(cid), ...patch };
     const active = this.#active.get(cid);
+    const turn = active?.turnId === patch.responseId ? active : this.#queues.get(cid)?.find(t => t.turnId === patch.responseId);
+    if (turn?.voiceReply) Object.assign(overlay, { voiceDelegation: true, streamingText: "", streamingThinking: "", activeTools: [] });
     this.#overlays.publish(cid, { topic: tid, overlay, check: active?.assertScope ? () => active.assertScope!(true) : undefined }, imm);
   }
   #cancelRemote(envId: string, runId: string, a: ActiveTurn) {
@@ -317,7 +317,7 @@ export class MainBrainAcpRunner {
     cid: number, client: P.ExternalClientConnection, posture: P.MainBrainPosture,
     sessionId?: string, synced?: number, prev?: P.MainBrainSessionBinding,
     instructionState?: P.MainBrainInstructionDeliveryState, projectScope?: string, memoryScope?: string,
-    pubWatermarks?: { consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number },
+    pubWatermarks?: { consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number }, suppressReuse = false,
   ) {
     if (!sessionId) return;
     const active = this.#active.get(cid);
@@ -329,7 +329,8 @@ export class MainBrainAcpRunner {
       toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION, posture, instructionState, projectScope, memoryScope, workspaceEpoch: active?.workspaceEpoch,
     });
     if (!active) throw memoryChanged();
-    await saveMainBrainBinding(this.#d.harness, cid, prev, next, active.detached, active, tx => assertTurnAuthority(tx, active));
+    const prior = active.topicId === "root" && !active.detached ? undefined : prev;
+    await saveMainBrainBinding(this.#d.harness, cid, prior, next, active.detached, active, tx => assertTurnAuthority(tx, active), suppressReuse);
   }
   async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind) {
     const fb = await DS.generateMainBrainFallback({
@@ -347,10 +348,16 @@ export class MainBrainAcpRunner {
       busy: false, responseId: item.turnId, runFailure: compact({ reason: fb.reason, message: fb.message, provider, at: Date.now() }),
     }, true);
   }
+  #speechHost(a: ActiveTurn) {
+    return {
+      harness: this.#d.harness, refresh: () => this.#d.onLiveChange(a.topicId, a.conversationId),
+      voice: () => this.#d.getIdentityDocuments?.(a.projectScope),
+    };
+  }
   async #commitAssistant(
     a: ActiveTurn, text: string, suffix: string, usage: DS.MainBrainReplyUsage,
     consumeAttachTokens?: readonly PrivateAttachConsumeToken[],
-    consumeMailboxTokens?: readonly DeferredMailboxConsumeToken[],
+    consumeMailboxTokens?: readonly DeferredMailboxConsumeToken[], draft?: SpeechAnswer["draft"],
   ) {
     const trimmed = text.trim(), cid = a.conversationId;
     const conv = trimmed ? await this.#conv(cid) : undefined;
@@ -358,7 +365,7 @@ export class MainBrainAcpRunner {
     const data = compact({
       projectScope: a.projectScope ?? null, memoryScope: a.memoryScope, authorityEpoch: a.authorityEpoch, privateHealth: a.privateHealth || undefined,
       detachedReview: a.detached || undefined, relayRequestIds: a.relayIds.size ? [...a.relayIds] : undefined,
-      wakeRequestId: a.relayRequestId,
+      wakeRequestId: a.relayRequestId, voiceReply: a.voiceReply ?? null, speech: draft?.speech,
     });
     const admittedSubId = await this.#d.harness.commit(async (tx) => {
       await assertSpecialistTurn(tx, a);
@@ -378,10 +385,11 @@ export class MainBrainAcpRunner {
       }
       return conv.admit(tx, { type: "write", requestId, entry });
     }, BG);
-    if (!a.detached && admittedSubId !== undefined && (consumeAttachTokens?.length || consumeMailboxTokens?.length)) {
+    if (!a.detached && admittedSubId !== undefined && (draft || consumeAttachTokens?.length || consumeMailboxTokens?.length)) {
       const sub = await this.#d.harness.submission(admittedSubId, BG).catch(() => undefined);
       const st = await sub?.status(BG).catch(() => undefined);
       if (st?.status === "done" && st.entry !== undefined) {
+        if (draft) publishAfterFirst(this.#speechHost(a), draft, st.entry);
         if (consumeAttachTokens?.length) await consumePrivateAttachNext(this.#d.harness, cid, consumeAttachTokens, BG).catch(() => {});
         if (consumeMailboxTokens?.length) await consumeDeferredMailbox(this.#d.harness, cid, consumeMailboxTokens, BG).catch(() => {});
       }
@@ -401,7 +409,7 @@ export class MainBrainAcpRunner {
     const entryIds = [...new Set([...(item.carriedInputEntryIds ?? []), ...items.map((s) => s.inputEntryId)].filter((id): id is number => Boolean(id && id > 0)))];
     const { promise: finished, resolve: resolveFinished } = deferred();
     const a: ActiveTurn = {
-      turnId: item.turnId, turnToken: randomUUID().replace(/-/g, ""), topicId: tid, conversationId: cid, envId: "", runId: "",
+      voiceReply: item.voiceReply, turnId: item.turnId, turnToken: randomUUID().replace(/-/g, ""), topicId: tid, conversationId: cid, envId: "", runId: "",
       inputEntryIds: entryIds, sourceDeviceId: [...items].reverse().map((s) => s.source?.deviceId ?? s.sourceDeviceId).find(Boolean),
       privateHealth: Boolean(item.carriedPrivateHealth), cancelled: false, dispatched: false, committing: false,
       relayIds: new Set(), relayRequestId: item.relayRequestId, isWake: Boolean(item.relayRequestId), preLaunchSteers: [], steerChain: Promise.resolve(), deferredSteers: [],
@@ -598,44 +606,12 @@ export class MainBrainAcpRunner {
       }
       if (stopped()) return;
       const hasAutoTurnMeta = a.detached || a.isWake || [...items, ...absorbedSteers].some(isAutoTurnItem);
-      let turnNatural: { pendingAttach: { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string }; pendingMailbox: { tokens: DeferredMailboxConsumeToken[]; block: string } } | undefined;
-      if (!hasAutoTurnMeta && a.inputEntryIds.length > 0) {
-        const turnConv = await this.#conv(cid);
-        const recentMap = new Map<number, D.EntryRecord>();
-        if (turnConv) {
-          for (const e of (await turnConv.entries({ order: "descending" }, Math.max(32, a.inputEntryIds.length + 8), undefined, BG)).items) {
-            recentMap.set(Number(e.id), e);
-          }
-        }
-        const turnEntries = a.inputEntryIds.every((id) => recentMap.has(id))
-          ? a.inputEntryIds.map((id) => recentMap.get(id)!)
-          : await harness.commit((tx) => Promise.all(a.inputEntryIds.map((id) => tx.entry(id as D.EntryId))), BG);
-        if (turnEntries.every((e): e is D.EntryRecord => Boolean(e && Number(e.conversationId) === cid))
-            && isNaturalForegroundUserTurnEntries(turnEntries)) {
-          a.batchForeground = true;
-          if (turnEntries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
-            await harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, cid, turnEntries), BG);
-          }
-          const [liveState, assistantDoc, continuityDoc, handoffDoc, freshDelivery, settingsDoc, personalDoc] = await Promise.all([
-            harness.snapshot(KuloStateDoc, BG), harness.snapshot(AssistantDoc, BG), harness.snapshot(WorkContinuityDoc, BG),
-            harness.snapshot(WorkHandoffDoc, BG), harness.snapshot(ProactiveDeliveryDoc, BG),
-            harness.snapshot(KuloSettingsDoc, BG), harness.snapshot(PersonalityDoc, BG),
-          ]);
-          const mappedTid = liveState?.conversationToTopic?.[String(cid)] ?? "root";
-          const pendingAttach = !profile.scoped && freshDelivery && liveState
-            ? selectPendingAttachNext(freshDelivery, cid, projectScope ?? null, this.#redact, liveState, settingsDoc?.model, {
-                assistantDoc, personalityDoc: personalDoc, projectId: liveState.topics?.[mappedTid]?.projectId ?? null,
-                observedConnectorEpoch: (src) => getObservedConnectorEpoch(harness, assistantDoc, src),
-              })
-            : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
-          const mbx = handoffDoc
-            ? selectPendingDeferredMailbox(handoffDoc, cid, projectScope ?? null, this.#redact, profile.author?.id || "kulo", {
-                state: liveState, assistantDoc, continuityDoc,
-              })
-            : { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
-          turnNatural = { pendingAttach, pendingMailbox: { tokens: mbx.tokens, block: mbx.block } };
-        }
-      }
+      const turnNatural = hasAutoTurnMeta || !a.inputEntryIds.length ? undefined :
+        await prepareAcpNaturalTurn({
+          cid, inputEntryIds: a.inputEntryIds, projectScope: projectScope ?? null, scoped: profile.scoped,
+          authorId: profile.author?.id || "kulo", redact: this.#redact, harness,
+        });
+      if (turnNatural) a.batchForeground = true;
       turnPrepared = true;
       const pendingAttach = turnNatural?.pendingAttach ?? { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
       const pendingMailbox = turnNatural?.pendingMailbox ?? { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
@@ -652,7 +628,7 @@ export class MainBrainAcpRunner {
       const identityDocuments = [...(globalDocs ?? []), ...profile.docs];
       if (stopped()) return;
       const promptCtx = {
-        conversationId: cid,
+        conversationId: cid, historyEnabled: route.historyEnabled, speech: tid === "root" && !profile.scoped,
         agentName: profile.author?.name ?? settings.presentation?.agentName, userName: settings.presentation?.userName, language: settings.presentation?.language,
         kind: client.kind, posture, enabledMcpTools, identityDocuments, envs: profile.scoped ? [] : envs, localEnvId: envMgr.localEnvId,
         executionTrustMode: P.resolveEffectiveExecutionMode({ hubTrustMode: settings.executor?.executionTrustMode ?? "sandboxed",
@@ -671,9 +647,17 @@ export class MainBrainAcpRunner {
         && enabledMcpTools.includes("kulo_tool_output_read")) {
         a.output = this.#d.openOutputs?.(a, route.authority.clearTargetEpoch, topicMeta?.projectId);
       }
+      // An in-flight native transcript may already contain unpublished text if
+      // the process exits. Keep the delivery watermarks and pin it again only
+      // after an ordinary answer commits.
+      if (prevSessionId && tid === "root" && turnNatural && !a.detached) {
+        await harness.commit(tx => forgetMainBrainSession(tx, cid, prevSessionId!), BG);
+      }
+      const feedback = turnNatural && !a.privateHealth && !a.relayIds.size && promptCtx.speech && enabledMcpTools.includes("kulo_schedule")
+        ? feedbackGuide(steerTexts.at(-1) ?? items.at(-1)?.promptText ?? "", "acp") : undefined;
       const startRes = await this.#req(client.envId, compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
-        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, restore.prompt, ...promptParts].filter(Boolean).join("\n\n"),
+        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, restore.prompt, feedback, ...promptParts].filter(Boolean).join("\n\n"),
         ...workspace, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
         modelRequirement: client.kind === "codex" ? { modelId: mb.modelId, version: client.version!, accountRef: client.accountRef! } : undefined,
         sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: 600_000,
@@ -695,7 +679,7 @@ export class MainBrainAcpRunner {
       const joinCarried = (t: string) => (item.carriedText ? [item.carriedText, t].filter(Boolean).join("\n\n") : t);
       const stream = createExternalRunStreamController({
         initialRun: startRes.run, active: a, client, chosenModelId: chosen.modelId, turnId: item.turnId,
-        joinCarried, redact: this.#redact,
+        joinCarried: t => joinCarried(holdsSpeechPrefix(t) ? "" : t), redact: this.#redact,
         isEnvOffline: () => envMgr.getEnvDescriptor(client.envId)?.online === false,
         pollIntervalMs: this.#d.pollIntervalMs, pushPollIntervalMs: this.#d.pushPollIntervalMs,
         publishOverlay: (patch, imm) => this.#overlay(tid, cid, patch, imm),
@@ -805,7 +789,8 @@ export class MainBrainAcpRunner {
         const cr = a.cancelSnapshot ?? run;
         if (submitted || DS.wasMainBrainRunSubmitted(cr)) {
           const effSid = cr.sessionId || run.sessionId || prevSessionId;
-          await this.#persistBinding(cid, client, posture, effSid, syncedId, prev, nextInstrState(cr), projectScope, a.memoryScope, pubWatermarks).catch(() => {});
+          const unsafe = !!cr.text && holdsSpeechPrefix(cr.text) || !!run.text && holdsSpeechPrefix(run.text);
+          await this.#persistBinding(cid, client, posture, effSid, syncedId, prev, nextInstrState(cr), projectScope, a.memoryScope, pubWatermarks, unsafe).catch(() => {});
           await syncOutOfOrderInputs(effSid);
         }
         if (!a.cancelled && !this.#closed && a.deferredSteers.length) {
@@ -819,13 +804,16 @@ export class MainBrainAcpRunner {
       await a.assertScope(true);
       hadRunText = Boolean(run.text.trim());
       if (run.state !== "completed") throw new Error(run.error || `Main brain turn ended with state: ${run.state}`);
-      let combined = joinCarried(this.#redact(run.text).trim()).trim() || (a.deferredSteers.length ? ""
+      const raw = this.#redact(run.text).trim();
+      const declared = declaresSpeech(raw);
+      const safe = !declared ? raw : a.deferredSteers.length ? "" : item.carriedText ? parseSpeech(raw, false).first : raw;
+      let combined = joinCarried(safe).trim() || (a.deferredSteers.length ? ""
         : DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1)));
       const sessionId = run.sessionId || prevSessionId;
       const ownRun = run.id === a.runId && run.runEpoch === a.runEpoch && run.taskId === `main-brain-conv-${cid}`;
       const usage = DS.mainBrainReplyUsage(client, envMgr.getEnvDescriptor(client.envId)?.name, mb.modelId, ownRun ? run.tokenUsage : undefined, item.carriedUsage, ownRun ? run.contextUsage : undefined);
       if (a.deferredSteers.length) {
-        await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
+        await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks, declared);
         await syncOutOfOrderInputs(sessionId);
         const [first, ...rest] = a.deferredSteers.splice(0);
         const q = this.#queue(cid, [compact({
@@ -838,15 +826,22 @@ export class MainBrainAcpRunner {
       }
       a.committing = true; unsubDelta?.(); unsubDelta = undefined;
       combined = await checkedNativeAnswer(this.#d, a, combined);
-      await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens);
+      const answer = declared && declaresSpeech(combined)
+        ? await prepareSpeech(this.#speechHost(a), cid, a.inputEntryIds, combined, tid === "root" && !!turnNatural
+          && !profile.scoped && !a.voiceReply && !a.privateHealth && !a.relayIds.size && !item.carriedText && !attachments.length
+          && !pendingAttach.block && !pendingMailbox.block && !run.events.some(e => e.type === "tool") && !run.permissions.length)
+        : { text: combined };
+      combined = answer.text;
+      await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens, answer.draft);
       if (combined && !a.privateHealth && !stopped()) await a.output?.finish();
-      await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
+      await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks, declared);
       await syncOutOfOrderInputs(sessionId);
-      if (!profile.scoped && this.#d.updateLivingSummary && (turnNatural || (!hasAutoTurnMeta && !a.inputEntryIds.length)) && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
+      const summaryAnswer = voiceSummaryAnswer(combined, a.voiceReply);
+      if (!profile.scoped && summaryAnswer && this.#d.updateLivingSummary && (turnNatural || (!hasAutoTurnMeta && !a.inputEntryIds.length)) && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
         const userSummaryText = [...items.map((s) => s.promptText), ...steerTexts].map(DS.stripVoiceDelegationScaffolding).filter(Boolean).join("\n");
         void this.#d.updateLivingSummary({
           conversationId: cid, inputEntryIds: [...a.inputEntryIds],
-          assertAccess: a.assertScope, projectId: topicMeta?.projectId, userText: userSummaryText, assistantText: combined, privateHealth: a.privateHealth,
+          assertAccess: a.assertScope, projectId: topicMeta?.projectId, userText: userSummaryText, assistantText: summaryAnswer, privateHealth: a.privateHealth,
         }).catch(() => {});
       }
       await Promise.resolve();

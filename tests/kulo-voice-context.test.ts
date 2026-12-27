@@ -190,6 +190,37 @@ describe("Voice startup context injection", () => {
     expect(pausedVc.instructions).toContain("Current local time:");
   });
 
+  it("reports memory and history settings independently without probing the archive in a call", async () => {
+    const { hub } = await createHubFixture({ enableLocalEnv: false });
+    const memory = hub.memoryRuntime.builtinMemory;
+    const { history } = memory;
+    const search = vi.spyOn(history, "search");
+    const recall = vi.fn(async () => ({ privateText: "", sharedText: "" }));
+    const target = (await resolveBoundVoiceConversation(hub.harness, Number(hub.rootConversation.id), false, BG))!;
+    const context = async () => (await createVoiceContext({
+      conversation: target.conversation, harness: hub.harness, state: await hub.harness.snapshot(KuloStateDoc, BG),
+      agentName: "Kulo", liveMode: "video", redact, builtinMemoryRecall: recall,
+    }, BG)).instructions;
+    const on = await context();
+    expect(on).toContain("History search is enabled for authorized messages");
+    expect(on).toContain("No notes loaded at call startup");
+    expect(on).toContain("Never delegate just to check access");
+
+    await history.setEnabled(false, (await history.options()).revision);
+    const noHistory = await context();
+    expect(noHistory).toContain("Built-in long-term memory is active");
+    expect(noHistory).toContain("History search is unavailable");
+    expect(noHistory).not.toContain("History search is enabled");
+
+    await memory.setEnabled(false, (await memory.getStateView()).revision);
+    recall.mockClear();
+    const off = await context();
+    expect(off).toContain("Long-term memory is currently disabled");
+    expect(off).not.toContain("History search is enabled");
+    expect(recall).not.toHaveBeenCalled();
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("supports cold-start and Chinese memory recall in recallForVoice with strict scope, clearEpoch, and forgotten-term guards", async () => {
     const f = await createHubFixture({ enableLocalEnv: false, fallback: "收到偏好" });
     const bm = f.hub.memoryRuntime.builtinMemory;
@@ -314,14 +345,14 @@ describe("Voice startup context injection", () => {
     await seedKuloTicket(f.hub, "local", "T-LIVE-9", { originTopicId: "root", originConversationId: rootCid });
 
     const hugeIdentity = `身份约定头部\n${"身份规则😀".repeat(8000)}`;
-    const hugeRelationship = `关系约定头部\n${"协作细节😀".repeat(8000)}\n不要抢答，等我说完再回答`;
+    const hugePreferences = `偏好头部\n${"协作细节😀".repeat(8000)}\n不要抢答，等我说完再回答`;
     const fakeConv = {
       id: target.conversation.id,
       context: (ctx: typeof BG) => target.conversation.context(ctx),
       agent: async () => ({
         sections: [
-          { key: "kulo_identity", render: async () => hugeIdentity },
-          { key: "kulo_relationship", render: async () => hugeRelationship },
+          { key: "kulo_soul", render: async () => hugeIdentity },
+          { key: "kulo_preferences", render: async () => hugePreferences },
         ],
       }),
     } as unknown as Conversation;
@@ -345,7 +376,7 @@ describe("Voice startup context injection", () => {
     expect(vc.instructions).toContain("in a live video call");
     expect(vc.instructions).toContain(`Current local time: ${formatMainBrainLocalTimestamp(fixedMs)}`);
     expect(vc.instructions).toContain("身份约定头部");
-    expect(vc.instructions).toContain("关系约定头部");
+    expect(vc.instructions).toContain("偏好头部");
     expect(vc.instructions).toContain("## Active Scope & Backend Capabilities");
     expect(vc.instructions).toContain("桌面路由器电源口旁边的橙色网线对应客厅 AP");
     expect(vc.instructions).toContain("Continuing an interrupted call");
@@ -354,8 +385,9 @@ describe("Voice startup context injection", () => {
     expect(vc.instructions).toContain("用户习惯先看结论再看细节");
     expect(vc.instructions).toContain("线上监控地址在运维看板");
     expect(vc.instructions).toContain("## Live Call & Backend Delegation");
-    expect(vc.instructions).toContain("Keep private Identity Agreement, Working Relationship, and personal memory out of delegated tasks");
-    // Turn-taking preference near tail of relationship.md was detected prior to truncation
+    expect(vc.instructions).toContain("Keep private SOUL.md and personal memory out of delegated tasks");
+    expect(vc.instructions).toContain("Never delegate just to check access");
+    // Turn-taking preference near the end of the preferences was detected before truncation.
     expect(vc.speechEagerness).toBe("low");
     // No broken UTF-16 surrogates
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(vc.instructions)).toBe(false);

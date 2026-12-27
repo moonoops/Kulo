@@ -652,12 +652,13 @@ describe("APNs HTTP routes", () => {
     const desktop = makePairedPeer("desktop", "desktop", { clientToken: cToks.desktop });
     const ssh = makePairedPeer("ssh", "ssh", { clientToken: cToks.ssh });
     writeDevicesJson(stateDir, [desktop, ssh], [], hubId);
+    writeJson(path.join(stateDir, "kulo-cloud-p2p.json"), { version: 1, enabled: false });
     fx = await createHubFixture({ autoCleanup: false, http: true, config: { stateDir } });
   });
 
   afterEach(async () => {
     for (const id of pairedIds.splice(0).reverse()) await req("/api/devices/" + id, "DELETE", { force: true }).catch(() => {});
-    await push("config", "PUT", { pushRelayEnabled: false, contentPreview: "title" }).catch(() => {});
+    await push("config", "PUT", { pushRelayEnabled: true, contentPreview: "title" }).catch(() => {});
     delivered.mockClear();
   });
 
@@ -701,7 +702,8 @@ describe("APNs HTTP routes", () => {
     const sshRoutes = [["status", "GET"], ["test", "POST", {}], ["register", "POST", regFix], ["register", "DELETE"], ["live-activity", "POST", {}], ["live-activity/ticket", "DELETE"]] as const;
     for (const [r, m, b] of sshRoutes) await jsonRes(push(r, m, b, cToks.ssh, connH()), 403);
     mo(await jsonRes(push("config", "GET", undefined, cToks.desktop)), {
-      canManageApnsCredentials: true, contentPreview: "title", vaultAvailable: true, pushRelayEnabled: false, relayPolicy: { enabled: false }, registeredDevices: [],
+      canManageApnsCredentials: true, contentPreview: "title", vaultAvailable: true,
+      pushRelayEnabled: true, relayPolicy: { enabled: true, origin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN }, registeredDevices: [],
     });
     const badCfg = [
       { enabled: true }, { keyId: "A123456789", teamId: "B123456789" },

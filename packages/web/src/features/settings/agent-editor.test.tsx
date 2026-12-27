@@ -225,6 +225,11 @@ describe("Agent settings", () => {
     const calls = mockHttp({
       ["POST " + agents]: { ...agent, id: "kulo", topicId: "root", revision: 4 },
       "GET /api/settings": () => disconnected ? Response.json({ error: "Offline" }, { status: 503 }) : makeSettings(),
+      "GET /api/soul?lang=zh-CN": {
+        file: "SOUL.md", content: "# SOUL.md\n", exists: false, configured: true,
+        version: { directoryRevision: 1, sha256: null }, lastBackup: null,
+      },
+      "GET /api/personality": { revision: 1, settings: { recentWorkEnabled: true }, soulProposal: null },
     });
     const close = await openEditor("kulo");
     await fill("名称", "助理");
@@ -233,7 +238,9 @@ describe("Agent settings", () => {
     expect(document.body.textContent).toContain("已保存 Agent");
     disconnected = false;
     await click("重试");
-    expect(calls.map((c) => c.method)).toEqual(["POST", "GET", "GET"]);
+    expect(calls.map(c => c.key)).toEqual([
+      "GET /api/soul?lang=zh-CN", "GET /api/personality", "POST " + agents, "GET /api/settings", "GET /api/settings",
+    ]);
     expect(close).toHaveBeenCalledOnce();
   });
 
@@ -432,5 +439,84 @@ describe("Third-party Agent settings", () => {
     expect(calls.map((c) => c.method)).toEqual(["GET"]);
     await click("保存");
     expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([{ enabled: false }]);
+  });
+});
+
+describe("Kulo SOUL.md tab", () => {
+  it("keeps the SOUL.md backup separate from the current draft and rolls it back only after review", async () => {
+    const version = { directoryRevision: 3, sha256: "abc" };
+    const backupId = "SOUL.md.20260101.bak";
+    const calls = mockHttp({
+      "GET /api/providers": { providers: [] },
+      "GET /api/soul?lang=zh-CN": {
+        file: "SOUL.md", content: "current", exists: true, configured: true, version, lastBackup: { backupId },
+      },
+      "GET /api/personality": { soulProposal: null },
+      ["GET /api/soul/backup?file=SOUL.md&backupId=" + backupId]: { content: "previous", previouslyMissing: false },
+      "POST /api/soul/rollback": { file: "SOUL.md" },
+    });
+    await openEditor("kulo", { settings: makeSettings() });
+    await click("SOUL.md", '[role="tab"]');
+    await writeNote("unsaved draft");
+    expect(named("恢复备份").hasAttribute("disabled")).toBe(true);
+    await writeNote("current");
+    await click("恢复备份");
+    expect(document.body.textContent).toContain("previous");
+    expect(calls.some(c => c.method === "POST")).toBe(false);
+    await click("确认恢复");
+    expect(calls.filter(c => c.method === "POST")).toMatchObject([{
+      key: "POST /api/soul/rollback", body: { file: "SOUL.md", backupId, expected: version, dualSignConfirmed: true, commandId: expect.any(String) },
+    }]);
+  });
+
+  it("loads default SOUL.md, supports restore default, unified save, and AI proposal review/dismiss", async () => {
+    const initialSoul = "# SOUL.md\n\nCustom soul line.\n";
+    const defaultSoul = "# SOUL.md\n\n_You're not a chatbot. You're becoming someone._\n";
+    const proposal = {
+      id: "prop-1",
+      content: "# SOUL.md\n\nProposed soul line.\n",
+      summary: "Sharper voice",
+      expected: { directoryRevision: 1, sha256: "abc" },
+    };
+    const calls = mockHttp({
+      "GET /api/providers": { providers: [] },
+      "GET /api/soul?lang=zh-CN": {
+        file: "SOUL.md", content: initialSoul, exists: true, configured: true,
+        version: { directoryRevision: 1, sha256: "abc" }, lastBackup: null,
+      },
+      "GET /api/soul/preset?lang=zh-CN": { content: defaultSoul },
+      "GET /api/personality": { revision: 2, settings: { recentWorkEnabled: true }, soulProposal: proposal },
+      "POST /api/soul/save": {
+        file: "SOUL.md", version: { directoryRevision: 1, sha256: "def" }, backupId: "b1", unchanged: false,
+        metadata: { operation: "save", summary: "Update SOUL.md", savedAt: new Date().toISOString(), restoredMissing: false },
+      },
+      "POST /api/soul/dismiss": { revision: 3, settings: { recentWorkEnabled: true }, soulProposal: null },
+    });
+    const close = await openEditor("kulo", { settings: makeSettings() });
+    expect(qa('[role="tab"]').map(el => el.textContent?.trim())).toEqual(["基本信息", "SOUL.md", "AGENT.md", "MEMORY.md"]);
+    await click("SOUL.md", '[role="tab"]');
+    expect(textarea().value).toBe(initialSoul);
+    expect(document.body.textContent).toContain("Kulo 提出了 SOUL.md 修改");
+
+    // Dismiss proposal
+    await click("忽略");
+    expect(calls.some(c => c.key === "POST /api/soul/dismiss")).toBe(true);
+
+    // Restore default marks dirty and enables unified Save without calling save yet
+    await click("恢复默认");
+    expect(textarea().value).toBe(defaultSoul);
+    expect(named("保存").hasAttribute("disabled")).toBe(false);
+
+    // Unified save writes SOUL.md via /api/soul/save without touching agent record when agent fields are clean
+    await click("保存");
+    const saveCall = calls.find(c => c.key === "POST /api/soul/save");
+    expect(saveCall?.body).toMatchObject({
+      file: "SOUL.md",
+      content: defaultSoul,
+      expected: { directoryRevision: 1, sha256: "abc" },
+      dualSignConfirmed: true,
+    });
+    expect(calls.some(c => c.key === "POST /api/collaboration/agents")).toBe(false);
+    expect(close).toHaveBeenCalledOnce();
   });
 });

@@ -218,6 +218,7 @@ export interface UseChatSubmissionParams {
   waitForPendingTargetDevice?: (topicId: string) => Promise<void>;
   checkTarget?: CheckChatTarget;
   viewingHistory: boolean; clearMessageWindow: () => void;
+  captureSeenSpeech?: () => number[];
   nearBottomRef: MutableRefObject<boolean>; setShowToBottom: Dispatch<SetStateAction<boolean>>;
   setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>; setReplyDrafts: Dispatch<SetStateAction<ReplyDrafts>>;
   removeAttachment: (draftKey: string, localId: string) => void;
@@ -234,11 +235,12 @@ export interface UseChatSubmissionParams {
 
 const notReady = () => t("待发队列尚未就绪，输入草稿已保留", "The send queue is not ready. Your draft is saved.");
 const errMsg = (e: unknown, fb: string) => (e instanceof Error ? e.message : fb);
-const chatEnv = (topicId: string, content: string, ex?: { expectedConversationId?: number; expectedAssistantRevision?: number; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; targetDeviceId?: string; workspace?: WorkspaceDraft }) => ({
+const chatEnv = (topicId: string, content: string, ex?: { expectedConversationId?: number; expectedAssistantRevision?: number; replyTo?: ChatReplyReference; seenSpeechIds?: number[]; attachments?: ChatAttachment[]; targetDeviceId?: string; workspace?: WorkspaceDraft }) => ({
   ...ex?.workspace,
   type: "chat.send" as const, topicId, content, requestId: newDeliveryId("web"), whenBusy: "steer" as const,
   ...(ex?.expectedConversationId !== undefined ? { expectedConversationId: ex.expectedConversationId } : {}),
   ...(ex?.expectedAssistantRevision !== undefined ? { expectedAssistantRevision: ex.expectedAssistantRevision } : {}),
+  ...(ex?.seenSpeechIds?.length ? { seenSpeechIds: ex.seenSpeechIds } : {}),
   ...(ex?.replyTo ? { replyTo: ex.replyTo } : {}),
   ...(ex?.attachments?.length ? { attachments: ex.attachments } : {}),
   ...(ex?.targetDeviceId !== undefined ? { targetDeviceId: ex.targetDeviceId } : {}),
@@ -349,6 +351,9 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     const intent = JSON.stringify([p.currentDraftKey, p.draftEditRevisionRef.current, isDraft ? null : raw, readyDrafts.map((i) => i.localId), replyTo ?? null, p.selectedTargetDeviceId]);
     if (refs.current.intent === intent) return;
     if (!p.outboxReady) return setActionError(notReady());
+    // Capture before scrolling, switching topics or waiting on any network work.
+    const seenSpeechIds = isDraft && p.activeTopicId === "root" && !p.projectedTicketId && !p.viewingHistory
+      ? p.captureSeenSpeech?.() : undefined;
     if (!p.projectedTicketId) {
       if (p.viewingHistory) p.clearMessageWindow();
       p.nearBottomRef.current = true;
@@ -364,7 +369,7 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       const topic = topicId === p.activeTopicId ? p.activeTopic : p.topics?.find(t => t.id === topicId);
       const prior = isDraft && !p.projectedTicketId && topicId === p.activeTopicId ? previous() : undefined;
       const workspace = verifyDraftTargets(workspaceDraft(text, topic, p.workspaceAgents, prior), topic, p.workspaceAgents);
-      return dispatchSubmissionWithAck({ ...draftMeta(topicId, text, composerDraftKey(topicId), readyDrafts), state: "sending", envelope: chatEnv(topicId, text, { expectedConversationId, replyTo, attachments, targetDeviceId,
+      return dispatchSubmissionWithAck({ ...draftMeta(topicId, text, composerDraftKey(topicId), readyDrafts), state: "sending", envelope: chatEnv(topicId, text, { expectedConversationId, replyTo, seenSpeechIds, attachments, targetDeviceId,
         workspace, expectedAssistantRevision: topic?.assistantRevision ?? 0,
       }) });
     };

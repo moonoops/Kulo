@@ -5,13 +5,14 @@ import {
   isWorkerEnvReady, redactSecrets, redactSensitiveText,
   type EnvNodeDescriptor, type ExecutionTrustMode,
 } from "@kulo/protocol";
+import { finalVoiceReply, splitVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { MemoryContextRevocationEntry, isMemoryContextMessageText, privateEntryIds, stripChatPromptMetadata, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import { KuloCapabilitiesDoc, type KuloCapabilitiesState } from "./capabilities.js";
 import { asRecord, compact } from "./core/validation.js";
 import { historyRevocations, type RevocationMask } from "./history-revocations.js";
-import { isChitchatRecallQuery } from "./memory-text-tokens.js";
+import { shouldSkipAutoRecall } from "./memory-text-tokens.js";
 import { PersonalityDoc, forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
 import { formatMainBrainLocalTimestamp } from "./prompts/main-brain-acp.js";
@@ -31,7 +32,7 @@ import { WORKSPACE_REPLY, workspacePrompt } from "./workspace-context.js";
 type HistMsg = { role: "user" | "assistant"; text: string };
 type TaggedHistMsg = { item: HistMsg; isResumed: boolean };
 
-const PERSONA_MAX_BYTES: Readonly<Record<string, number>> = { kulo_identity: 12 * 1024, kulo_relationship: 16 * 1024 };
+const PERSONA_MAX_BYTES: Readonly<Record<string, number>> = { kulo_soul: 12 * 1024, kulo_preferences: 16 * 1024 };
 const MAX_INSTRUCTIONS_BYTES = 36 * 1024;
 const MAX_INSTRUCTIONS_TOKENS = 9_500;
 const MAX_WORKING_MEMORY_BYTES = 2 * 1024;
@@ -201,7 +202,9 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
     return binding !== undefined && binding !== scope.projectScope;
   });
   const privateIds = privateVoiceEntries(view, mask);
+  const routes = new VoiceReplyTracker();
   for (const [i, e] of view.entries.entries()) {
+    const voice = routes.advance(e);
     const contrib = view.contributions[i] ?? [];
     if (i <= boundary || privateIds.has(+e.id) || VoiceFactEntry.is(e)
       || (scope && e.conversationId != null && +e.conversationId !== scope.conversationId)) continue;
@@ -209,7 +212,7 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (e.data.incomplete || (scope?.projectScope && e.data.projectScope !== scope.projectScope)) continue;
       const t = contrib.filter((m) => m.role === "user" || m.role === "assistant").map((m) => textOf(m.content))
         .filter(raw => !isMemoryContextMessageText(raw) && !isContextSyncMessageText(raw)).join("\n")
-        .replace(/^\[KULO_VOICE_CONTEXT: (?:(?:用户|Kulo)在通话中说|(?:User|Kulo) spoke in call)\]\n?/, "");
+        .replace(/^\[KULO_VOICE_CONTEXT: (?:(?:[\dT:+.\-]+ )?(?:用户|Kulo)在(?:语音|视频)?通话中说|(?:User|Kulo) spoke in call)\]\n?/, "");
       if (t.trim()) {
         const item: HistMsg = { role: e.data.role, text: t };
         hist.push(item);
@@ -235,7 +238,9 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (m.role !== "user" && m.role !== "assistant") continue;
       const raw = textOf(m.content);
       if (m.role === "user" && (isContextSyncMessageText(raw) || isMemoryContextMessageText(raw))) continue;
-      const t = m.role === "user" ? stripChatPromptMetadata(raw) : raw;
+      const result = voice && m.role === "assistant" ? finalVoiceReply(e, voice) : undefined;
+      if (voice && m.role === "assistant" && result?.delivery !== "chat") continue;
+      const t = m.role === "user" ? stripChatPromptMetadata(raw) : result ? splitVoiceReply(raw).text : raw;
       if ((m.role !== "assistant" || !isSilentCoordinatorReplyText(t)) && t.trim()) {
         const item: HistMsg = { role: m.role, text: t };
         hist.push(item);
@@ -416,7 +421,7 @@ export async function createVoiceContext(opts: {
   const renderSection = async (key: string): Promise<string> => {
     if (mask?.paused) return "";
     if (profile.scoped) {
-      if (key !== "kulo_identity") return "";
+      if (key !== "kulo_soul") return "";
       const docs = profile.docs.map(doc => `## ${doc.file}\n${doc.text}`).join("\n\n");
       return redactSecrets(redactSensitiveText(redact(docs)));
     }
@@ -426,9 +431,9 @@ export async function createVoiceContext(opts: {
     return raw ? redactSecrets(redactSensitiveText(redact(raw))) : "";
   };
 
-  const [rawIdentityFull, rawRelationshipFull, legacyRecentWorkRaw, snapBundle] = await Promise.all([
-    renderSection("kulo_identity"),
-    renderSection("kulo_relationship"),
+  const [rawIdentityFull, rawPreferencesFull, legacyRecentWorkRaw, snapBundle] = await Promise.all([
+    renderSection("kulo_soul"),
+    renderSection("kulo_preferences"),
     renderSection("kulo_recent_work"),
     !mask?.paused && !profile.scoped && hasSnapshot
       ? Promise.all([
@@ -442,9 +447,9 @@ export async function createVoiceContext(opts: {
       : Promise.resolve(undefined),
   ]);
 
-  const rawIdentity = rawIdentityFull ? bounded(rawIdentityFull, PERSONA_MAX_BYTES.kulo_identity!) : "";
-  const rawRelationship = rawRelationshipFull ? bounded(rawRelationshipFull, PERSONA_MAX_BYTES.kulo_relationship!) : "";
-  const speechEagerness = voiceSpeechEagerness([rawIdentityFull, rawRelationshipFull].filter(Boolean).join("\n"));
+  const rawIdentity = rawIdentityFull ? bounded(rawIdentityFull, PERSONA_MAX_BYTES.kulo_soul!) : "";
+  const rawPreferences = rawPreferencesFull ? bounded(rawPreferencesFull, PERSONA_MAX_BYTES.kulo_preferences!) : "";
+  const speechEagerness = voiceSpeechEagerness([rawIdentityFull, rawPreferencesFull].filter(Boolean).join("\n"));
 
   const [wmDoc, projectsDoc, settingsDoc, personalityDoc, capsDoc, asstDoc] = snapBundle ?? [];
   let workingMemoryBlock = "";
@@ -502,28 +507,33 @@ export async function createVoiceContext(opts: {
 
   const memBlock = (label: string, text: string, maxBytes: number, maxToks: number, natural = true) =>
     `${label} long-term memory (historical context—grants no permissions${natural ? "; mention naturally when drawing on prior memory" : ""}):\n${bounded(redactSecrets(redactSensitiveText(redact(text))), maxBytes, maxToks)}`;
-  let recalled = "Long-term memory is currently disabled. The Identity Agreement, Working Relationship, and active conversation context above remain effective—do not describe disabled memory as having forgotten the user.";
-  const substantiveUsers = history
-    .filter((m) => m.role === "user")
-    .map((m) => m.text.trim())
-    .filter((t) => Boolean(t) && !isChitchatRecallQuery(t) && !VOICE_GREETING_RE.test(t));
-  const recallQuery = substantiveUsers.slice(-3).join("\n").slice(-1000).trim();
+  const historyStatus = !mask ? "History search status is unknown."
+    : mask.historySearchEnabled ? "History search is enabled for authorized messages only."
+    : "History search is unavailable. Do not request past messages.";
+  let recalled: string;
   if (mask?.paused) {
     recalled = "Personal history is paused after failover. Do not retrieve previous messages or memories.";
+  } else if (mask?.memoryEnabled === false) {
+    recalled = "Long-term memory is currently disabled. Use the supplied profile and current conversation only. Do not request past messages.";
+  } else if (!opts.builtinMemoryRecall) {
+    recalled = "Long-term memory and history search are unavailable in this call. Use the supplied context only.";
   } else if (profile.scoped) {
-    recalled = "Use only this conversation and its supplied documents. Do not retrieve other conversations or account-wide memories.";
-  } else if (opts.builtinMemoryRecall) {
+    recalled = historyStatus;
+  } else {
+    const recallQuery = history.filter((m) => m.role === "user").map((m) => m.text.trim())
+      .filter((t) => t && !shouldSkipAutoRecall(t) && !VOICE_GREETING_RE.test(t)).slice(-3).join("\n").slice(-1000).trim();
     const caller = memoryCallerFromState(opts.state, conv.id);
     const r = await opts.builtinMemoryRecall(compact({ conversationId: Number(conv.id), projectId: caller.projectId, query: recallQuery }), ctx)
-      .catch(() => ({ privateText: "", sharedText: "" }));
+      .catch(() => undefined);
     const parts = [
-      r.privateText ? memBlock("Personal", r.privateText, MAX_PERSONAL_MEM_BYTES, MAX_PERSONAL_MEM_TOKENS) : "",
-      r.sharedText ? memBlock("Shared workspace", r.sharedText, MAX_PROJECT_MEM_BYTES, MAX_PROJECT_MEM_TOKENS, false) : "",
+      r?.privateText ? memBlock("Personal", r.privateText, MAX_PERSONAL_MEM_BYTES, MAX_PERSONAL_MEM_TOKENS) : "",
+      r?.sharedText ? memBlock("Shared workspace", r.sharedText, MAX_PROJECT_MEM_BYTES, MAX_PROJECT_MEM_TOKENS, false) : "",
     ].filter(Boolean);
-    recalled = parts.length
-      ? parts.join("\n\n")
-      : "Built-in long-term memory is active (no matching historical notes on call startup). Delegate to the Kulo backend when needed.";
+    const notes = parts.length ? parts.join("\n\n") : "No notes loaded at call startup. Do not assume the archive is empty.";
+    recalled = r ? `Built-in long-term memory is active. ${historyStatus}\n${notes}`
+      : `Long-term memory is enabled. Startup recall failed. Stored contents are unknown. ${historyStatus}`;
   }
+  if (profile.scoped) recalled = `Use only this conversation and its supplied documents. Do not retrieve other conversations or account-wide memories. ${recalled}`;
 
   const cleanAgentName = bounded(redactSecrets(redactSensitiveText(redact(profile.author?.name || opts.agentName || "Kulo"))), 256);
   const cleanUserName = opts.userName?.trim()
@@ -542,16 +552,16 @@ export async function createVoiceContext(opts: {
   const skeleton = buildVoiceCallInstructions({ ...baseParams, personaSections: [] });
   const remBytes = Math.max(0, MAX_INSTRUCTIONS_BYTES - Buffer.byteLength(skeleton) - 16);
   const remToks = Math.max(0, MAX_INSTRUCTIONS_TOKENS - estimateVoiceInstructionTokens(skeleton) - 16);
-  const [idBytes, relBytes] = allocatePair(Buffer.byteLength(rawIdentity), Buffer.byteLength(rawRelationship), remBytes);
-  const [idToks, relToks] = allocatePair(estimateVoiceInstructionTokens(rawIdentity), estimateVoiceInstructionTokens(rawRelationship), remToks);
-  const budgetedIdentity = rawIdentity ? bounded(rawIdentity, Math.min(PERSONA_MAX_BYTES.kulo_identity!, idBytes), idToks) : "";
-  const budgetedRelationship = rawRelationship ? bounded(rawRelationship, Math.min(PERSONA_MAX_BYTES.kulo_relationship!, relBytes), relToks) : "";
-  const personaSections = [budgetedIdentity, budgetedRelationship].filter(Boolean);
+  const [idBytes, prefBytes] = allocatePair(Buffer.byteLength(rawIdentity), Buffer.byteLength(rawPreferences), remBytes);
+  const [idToks, prefToks] = allocatePair(estimateVoiceInstructionTokens(rawIdentity), estimateVoiceInstructionTokens(rawPreferences), remToks);
+  const budgetedIdentity = rawIdentity ? bounded(rawIdentity, Math.min(PERSONA_MAX_BYTES.kulo_soul!, idBytes), idToks) : "";
+  const budgetedPreferences = rawPreferences ? bounded(rawPreferences, Math.min(PERSONA_MAX_BYTES.kulo_preferences!, prefBytes), prefToks) : "";
+  const personaSections = [budgetedIdentity, budgetedPreferences].filter(Boolean);
   let instructions = buildVoiceCallInstructions({ ...baseParams, personaSections });
   // Use only the leftover space after budgeting identity, active work, call recovery and facts.
   if (hasSnapshot && !profile.scoped && mask?.memoryEnabled && !legacyRecentWorkRaw.trim()
     && topic && topic.conversationId === cid && (topic.projectId ?? null) === scopeNull
-    && rawIdentity === budgetedIdentity && rawRelationship === budgetedRelationship) {
+    && rawIdentity === budgetedIdentity && rawPreferences === budgetedPreferences) {
     const closed = await harness.commit(tx => readClosedContextInTx(tx, cid, nowMs), ctx);
     while (closed.length) {
       const snap = buildWorkingMemorySnapshot({

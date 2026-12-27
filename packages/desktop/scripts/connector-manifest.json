@@ -4,19 +4,19 @@
   "binaries": {
     "darwin-arm64": {
       "filename": "kulo-connector-darwin-arm64",
-      "sha256": "c583686333b79a5aeef49c71c330a87fd62f416bd273264fc7a4a45417a1f8d7"
+      "sha256": "818f0423b4b0c3d6c4ace322d09a74b5528c084719cfbac0032f3aa4ade18bea"
     },
     "win32-x64": {
       "filename": "kulo-connector-win32-x64.exe",
-      "sha256": "a0c3f04f9b6bf9287c7d27e41bf63cda32f5f3bf0659deb0c6c9db6d7d036a95"
+      "sha256": "fdf98cf373d1bf8882dc1defc86a2eab3e408a60719627503bf0caf23156471e"
     },
     "linux-x64": {
       "filename": "kulo-connector-linux-x64",
-      "sha256": "db4fa98e7a46d46eb073ce4bf847fc5143467a7db9ab97fffee555f32f5dac59"
+      "sha256": "15ceb778b20184d2cc1d5acc06756e41f77ebb969f7b372342fae06052a9404a"
     },
     "linux-arm64": {
       "filename": "kulo-connector-linux-arm64",
-      "sha256": "6738f76bbcd4fd524559443f9500ec9c582a82741736815ad9f08c279eb7f906"
+      "sha256": "bcb33d5feabaed7d5c3f223d86cd2c44553ee28cd02cbf8f163accc979a2d161"
     }
   }
 }

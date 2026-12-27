@@ -1,7 +1,10 @@
 /* Plan C adaptive chat bubble layout, avatar rail, and breakout alignment. */
-.kulo-chat-row {
+:root {
   --kulo-chat-avatar-size: 32px;
   --kulo-chat-avatar-gap: 10px;
+}
+
+.kulo-chat-row {
   display: flex;
   align-items: flex-start;
   gap: var(--kulo-chat-avatar-gap);
@@ -133,7 +136,7 @@
   width: fit-content;
   max-width: min(100%, 660px);
   min-width: 0;
-  padding: 10px 14px;
+  padding: 9px 14px;
   border-radius: 18px 18px 18px 5px;
   background: var(--kulo-assistant-bubble-bg, var(--surface-secondary));
   color: var(--kulo-assistant-bubble-fg, var(--foreground));
@@ -145,6 +148,7 @@
   width: auto;
   color: inherit;
 }
+.kulo-assistant-bubble .kulo-chat-markdown p { text-wrap: pretty; }
 
 .kulo-assistant-bubble .kulo-chat-inline-code {
   background: color-mix(in oklab, var(--foreground) 9%, transparent);
@@ -214,7 +218,7 @@
 }
 
 @media (max-width: 480px) {
-  .kulo-chat-row {
+  :root {
     --kulo-chat-avatar-size: 28px;
     --kulo-chat-avatar-gap: 8px;
   }

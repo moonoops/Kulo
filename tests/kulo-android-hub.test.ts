@@ -547,11 +547,11 @@ describe("Hub-hosted Android member tasks", () => {
 });
 
 describe("kulo_android replay and scope", () => {
-  function fixture() {
+  function fixture(canNotify?: () => Promise<boolean>, prepareDeviceAlert?: import("../packages/hub/src/device-alert.js").PrepareDeviceAlert) {
     const execute = vi.fn(async (_d: string, r: AndroidRequest) => okReceipt(r, { ok: true }));
     const resolveAssets = vi.fn(async () => ({ stagedAssets: [] }));
     const assertActive = vi.fn(async () => {});
-    const kernel = createCapabilityKernel({ android: { hubId: () => "hub-a", execute, resolveAssets, assertActive } });
+    const kernel = createCapabilityKernel({ android: { hubId: () => "hub-a", execute, resolveAssets, assertActive, canNotify, prepareDeviceAlert } });
     const scope: CapabilityCallContext = {
       ticketId: "T-1", workerConversationId: 7, runEpoch: 2, envId: "local", runId: "r1", callId: "c1",
       androidDeviceIds: [PH], androidCalls: new Map(),
@@ -559,6 +559,62 @@ describe("kulo_android replay and scope", () => {
     const call = (action: string, args = {}) => kernel.android(scope, { action, args_json: js(args) });
     return { scope, kernel, execute, resolveAssets, assertActive, call };
   }
+
+  it("silences Android notifications before execution for every priority and on retries", async () => {
+    const notify = { operation: "send", noticeKey: "event", text: "urgent", destinations: [{ channel: "system" }] };
+    for (const attention of ["quiet", "normal", "urgent"]) {
+      let allowed = false;
+      const f = fixture(async () => allowed);
+      mo(await f.call("notify", { ...notify, attention }), { status: "cancelled", data: { sent: false, skippedReason: "quiet_hours" } });
+      allowed = true;
+      mo(await f.call("notify", { ...notify, attention }), { status: "cancelled" });
+      expect(f.execute).not.toHaveBeenCalled();
+      f.scope.callId = "later";
+      mo(await f.call("notify", { ...notify, attention }), { status: "completed" });
+      expect(f.execute).toHaveBeenCalledOnce();
+    }
+    for (const f of [fixture(), fixture(async () => { throw new Error("policy unavailable"); })]) {
+      mo(await f.call("notify", notify), { status: "cancelled" });
+      expect(f.execute).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reviews each eligible device alert once and sends only a Hub-bound smart ID", async () => {
+    const args = { operation: "send", noticeKey: "one", text: "important message", destinations: [{ channel: "system" }] };
+    const eventId = "quiet-urgent:" + "a".repeat(64);
+    const permit = { eventId, isCurrent: () => true, recheck: async () => true };
+    for (const attention of ["quiet", "normal", "urgent"]) {
+      const review = vi.fn(async () => permit);
+      const f = fixture(async () => false, review);
+      await rejCode(f.call("notify", { ...args, quietEventId: eventId }), "invalid_arguments");
+      expect(review).not.toHaveBeenCalled();
+      await Promise.all([f.call("notify", { ...args, attention }), f.call("notify", { ...args, attention })]);
+      expect(f.execute).toHaveBeenCalledOnce();
+      const r = f.execute.mock.calls[0]![1];
+      eq(r.quietEventId, eventId);
+      expect(review).toHaveBeenCalledWith({
+        eventId: r.operationId, target: PH, kind: "android_notify", text: args.text,
+        createdAt: r.deadline - 120_000, expiresAt: r.deadline,
+      });
+      await f.call("notify", { ...args, attention });
+      expect(review).toHaveBeenCalledOnce();
+      eq(f.execute.mock.calls[1]![1], r);
+    }
+    for (const decision of [
+      undefined, { ...permit, eventId: "forged" }, { ...permit, recheck: async () => false },
+      { ...permit, isCurrent: () => false },
+    ]) {
+      const review = vi.fn(async () => decision);
+      const f = fixture(async () => true, review);
+      mo(await f.call("notify", args), { status: "cancelled" });
+      mo(await f.call("notify", args), { status: "cancelled" });
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(review).toHaveBeenCalledOnce();
+    }
+    const f = fixture(async () => false, async () => ({ ...permit, eventId: undefined }));
+    mo(await f.call("notify", args), { status: "completed" });
+    expect(f.execute.mock.calls[0]![1]).not.toHaveProperty("quietEventId");
+  });
 
   it("checks replay scope, arguments, original deadline, concurrency and independent operations", async () => {
     const f = fixture();
@@ -657,6 +713,39 @@ describe("kulo_android replay and scope", () => {
 });
 
 describe("Android notification classifier", () => {
+  it("limits smart reviews to current, paired replacement and reminder sources", async () => {
+    const sample = notifReq();
+    const current = Date.now();
+    const notices = mkClassifier(JSON.stringify({ action: "notify", text: "New alert" }));
+    const raw = { ...sample.notification, text: "current user detail", postedAtMs: current };
+    const n = await notices.run({ defaultRule: false, notification: raw });
+    const notice = notices.service.reviewAlert(PH, n.decisionId, "replacement");
+    expect(notice?.text).toContain("current user detail");
+    expect(notice?.target).toBe(PH);
+    expect(notice?.current?.()).toBe(true);
+    expect(notices.service.reviewAlert("other", n.decisionId, "replacement")).toBeUndefined();
+    expect(notices.service.reviewAlert(PH, n.decisionId, "reminder")).toBeUndefined();
+    expect(notices.open().reviewAlert(PH, n.decisionId, "replacement")).toBeUndefined();
+    expect(fs.readFileSync(notices.file, "utf8")).not.toContain("current user detail");
+    await notices.run({ defaultRule: false, notification: raw, notificationVersion: "c".repeat(64) });
+    expect(notice?.current?.()).toBe(false);
+    expect(notices.service.reviewAlert(PH, n.decisionId, "replacement")).toBeUndefined();
+    const reminders = mkClassifier(JSON.stringify({ action: "retain", important: true }));
+    const waiting = await reminders.run({ defaultRule: false, notification: raw });
+    expect(reminders.service.reviewAlert(PH, waiting.decisionId, "reminder")).toBeUndefined();
+    const r = await reminders.run({ defaultRule: false, notification: { ...raw, postedAtMs: current - 301_000 },
+      notificationVersion: "d".repeat(64) });
+    expect(reminders.service.reviewAlert(PH, r.decisionId, "reminder")?.text).toContain("current user detail");
+    expect(reminders.service.reviewAlert(PH, r.decisionId, "replacement")).toBeUndefined();
+    let finish!: (value: string) => void;
+    const delayed = mkClassifier("", vi.fn().mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }))
+      .mockResolvedValue(JSON.stringify({ action: "retain" })));
+    const old = delayed.run({ defaultRule: false, notification: raw });
+    await delayed.run({ defaultRule: false, notification: raw, notificationVersion: "d".repeat(64) });
+    finish(JSON.stringify({ action: "notify" }));
+    expect(delayed.service.reviewAlert(PH, (await old).decisionId, "replacement")).toBeUndefined();
+  });
+
   it("validates notification contracts, OTP protection, no model fallback, and aborts", async () => {
     const [RET, CLR] = ['{"action":"retain"}', '{"action":"clear","advertisement":true}'];
     const sample = notifReq();
@@ -887,6 +976,22 @@ describe("Android Env protocol and deferred tool catalog (v3)", () => {
 });
 
 describe("native Android Env WebSocket transport", () => {
+  it("rechecks the Hub gate before writing an Android alert to the device", async () => {
+    const f = await openEnvFx();
+    const node = await f.connect();
+    const r = f.req({ action: "notify", args: { operation: "send", noticeKey: "notice", text: "urgent",
+      attention: "urgent", destinations: [{ channel: "system" }] } });
+    mo(await f.manager.requestAndroid(PH, r, undefined, () => false), { status: "cancelled" });
+    mo(await f.reqA(r), { status: "cancelled" });
+    eq(node.messages.some(m => m.type === "hub.android_request"), false);
+    r.quietEventId = "quiet-urgent:" + "a".repeat(64);
+    expect(isReq({ ...r, action: "capabilities", args: {} })).toBe(false);
+    expect(isReq({ ...r, quietEventId: "invalid" })).toBe(false);
+    const delivered = f.manager.requestAndroid(PH, r, undefined, () => true);
+    eq((await node.replyReq(1, f.rec(r))).request, r);
+    eq(await delivered, f.rec(r));
+  });
+
   it("enforces catalog, budget, bad receipts, cancel quiescence, park, abort, and expiry", async () => {
     const f = await openEnvFx();
     f.status.resources = [{ ticketId: "T-1", kind: "audio_capture", id: "c1", state: "recording" }];

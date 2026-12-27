@@ -104,6 +104,8 @@ export type VoiceCallEvent =
 export interface VoiceCallTranscriptTurn { id?: string; role: "user" | "assistant"; text: string; createdAt?: number; incomplete?: boolean }
 export interface VoiceCallSummaryView {
   callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[];
+  /** A confirmed note or request without a transcribed turn or ticket. */
+  hasActivity?: true;
   startedAt?: number; endedAt?: number; turns?: VoiceCallTranscriptTurn[];
   video?: true; brief?: string; usage?: VoiceCallUsage; resumed?: true;
   callIds?: string[]; callGroupId?: string; segmentCount?: number;
@@ -133,7 +135,7 @@ export type ClientToHubMessage =
   | { type: "settings.assistant.action"; actionId: string; decision: SettingsAssistantDecision; clientId: string; error?: string; expectedTopicId?: string | null; requestId?: string }
   | { type: "topic.select"; topicId: string; selectionVersion?: number; requestId?: string }
   | { type: "topic.read"; topicId: string; readAt: number; requestId?: string }
-  | { type: "chat.send"; content: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; workspaceMentions?: { id: string; name: string; start: number; end: number }[]; expectedWorkspaceRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
+  | { type: "chat.send"; content: string; seenSpeechIds?: number[]; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; workspaceMentions?: { id: string; name: string; start: number; end: number }[]; expectedWorkspaceRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
   | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string; originDeviceId?: string }
   | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string }
   | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string; originDeviceId?: string }
@@ -163,6 +165,7 @@ export interface LiveTaskProjection {
 }
 
 export type HubToClientMessage =
+  | { type: "quiet_hours_changed"; quietHours: import("./quiet-hours.js").EffectiveQuietHours }
   | { type: "hub.live_task"; task: LiveTaskProjection }
   | { type: "hub.capabilities"; snapshot: CapabilitiesWorkspaceSnapshot }
   | { type: "hub.voice"; snapshot: VoiceSnapshot }

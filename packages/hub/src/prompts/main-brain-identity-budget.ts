@@ -15,11 +15,11 @@ const PROACTIVE_PREF_TEMPLATE_LINES = new Set<string>(
     .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
 );
 const HIGH_PRIORITY_SAFETY_CLAUSE_RE =
-  /绝不越权|绝不执行|严禁执行|禁止执行|不得执行|未授权外部变更|未授权|未经确认|未经授权|外发或高危|高危操作|正式承诺须有收据|真实工具凭据|真实工具收据|伪造[^\n，,。；;]{0,12}(?:回执|收据|凭据)|不装懂|unauthorized\s+external|without\s+explicit\s+confirmation|without\s+authorization|never\s+fabricate|never\s+execute\s+unauthorized|never\s+bluff|confirm\s+destructive|outbound\s+actions|promises\s+with\s+receipts|verify\s+tool\s+receipts/i;
+  /绝不越权|绝不执行|严禁执行|禁止执行|不得执行|未授权外部变更|未授权|未经确认|未经授权|外发或高危|高危操作|正式承诺须有收据|真实工具凭据|真实工具收据|伪造[^\n，,。；;]{0,12}(?:回执|收据|凭据)|不装懂|unauthorized\s+external|without\s+explicit\s+confirmation|without\s+authorization|never\s+fabricate|never\s+execute\s+unauthorized|never\s+bluff|confirm\s+destructive|outbound\s+actions|outbound,\s+destructive,\s+or\s+costly|promises\s+with\s+receipts|verify\s+tool\s+receipts|real\s+recorded\s+schedule|never\s+promise\s+a\s+reminder/i;
 const PROHIBITION_SPAN_RE =
   /(?:(?:未经|未获|在未)[^\n，,、。！？.!?;；]{0,24}?(?:绝不|决不|切勿|严禁|禁止|不得|不可|千万不要|切记不要|不要|不能|勿)|(?:绝不|决不|切勿|严禁|禁止|不得|不可|千万不要|切记不要|未获授权不得|未经授权不得|未经确认不得))[^\n，,、。！？.!?;；]{1,80}[，,、。！？.!?;；]?|\b(?:without\s+[^.!?;,\n]{1,32}\s+)?(?:never|must\s+not|mustn't|do\s+not|don't|shall\s+not|cannot|can't|prohibited\s+from)\s+(?:execute|run|perform|modify|mutate|delete|fabricate|bypass|expose|send|share|leak|override|disclose|bluff)[^.!?;,\n]{0,120}[,.!?;]?/giu;
 const SECONDARY_CORE_CLAUSE_RE =
-  /第一人称|始终以[“"']?我|核实|核验|收据|凭据|高危|外发|确认|Speak\s+naturally\s+as\s+"I"|Speak\s+directly\s+in\s+first\s+person|first[- ]person|verified\s+results|verify|receipt|destructive|outbound|confirm/i;
+  /第一人称|始终以[“"']?我|核实|核验|收据|凭据|高危|外发|确认|Match\s+the\s+user's\s+language|Speak\s+naturally\s+as\s+"I"|Speak\s+directly\s+in\s+first\s+person|first[- ]person|verified\s+results|verify|receipt|destructive|outbound|confirm|becoming\s+someone/i;
 const ZH_NEG_LEAD_SUFFIX_RE =
   /(?:(?:未经|未获|在未)[^\n，,、。！？.!?;；]{0,24}?(?:绝不|决不|切勿|严禁|禁止|不得|不可|千万不要|切记不要|不要|不能|勿)?|(?:绝不|决不|切勿|严禁|禁止|不得|不可|千万不要|切记不要|不要|不能|勿))[^\n，,、。！？.!?;；]{0,28}$/u;
 const EN_NEG_LEAD_SUFFIX_RE =
@@ -265,7 +265,7 @@ function adjustCutBeforeNegation(rem: string, proposedCut: number): number {
   return dangling && dangling.index > 0 ? dangling.index : cut;
 }
 
-export function prioritizeIdentityAgreementBody(
+export function prioritizeSoulBody(
   body: string, maxChars: number, priorBody?: string, explicitDiff?: { p: number; endNext: number },
 ): string {
   const clean = body.trim();
@@ -474,7 +474,7 @@ function renderIdentityDocWithTracking(opts: {
     if (nextRange && nextRange[0] < nextRange[1] && nextCursorOut) nextCursorOut[file] = nextRange;
     return renderedBody;
   };
-  const defRender = () => (file === "identity-agreement.md" ? prioritizeIdentityAgreementBody(body, cap) : clipEllipsis(body, cap));
+  const defRender = () => (file === "SOUL.md" ? prioritizeSoulBody(body, cap) : clipEllipsis(body, cap));
   if (cap <= 0) return rec("", docDiff?.status === "unchanged", [], [0, body.length]);
   if (!docDiff) { const rb = defRender(); return rec(rb, rb === body, rb ? [rb.slice(-Math.min(32, rb.length)).trim()] : []); }
   if (docDiff.status === "unchanged") return rec(defRender(), true);
@@ -485,8 +485,8 @@ function renderIdentityDocWithTracking(opts: {
   }
   if (body.length <= cap) return rec(body, true, [computeDiffAnchorSnippet(body, docDiff.changeStart, docDiff.changeEnd)]);
   if (docDiff.status === "unknown_baseline") {
-    if (file === "identity-agreement.md" && reanchor) {
-      const prio = prioritizeIdentityAgreementBody(body, cap);
+    if (file === "SOUL.md" && reanchor) {
+      const prio = prioritizeSoulBody(body, cap);
       return rec(prio, prio === body, [prio.slice(-Math.min(32, prio.length)).trim()], prio === body ? undefined : [0, body.length]);
     }
     if (cap >= 12) {
@@ -502,9 +502,9 @@ function renderIdentityDocWithTracking(opts: {
     const w = extractSpanWindow(body, 0, body.length, cap);
     return rec(w.excerpt || clipEllipsis(body, cap), w.complete, w.requiredSnippets, w.nextRange);
   }
-  if (file === "identity-agreement.md") {
+  if (file === "SOUL.md") {
     const anchor = computeDiffAnchorSnippet(body, docDiff.changeStart, docDiff.changeEnd);
-    const prio = prioritizeIdentityAgreementBody(body, cap, docDiff.prevBody, { p: docDiff.changeStart, endNext: docDiff.changeEnd });
+    const prio = prioritizeSoulBody(body, cap, docDiff.prevBody, { p: docDiff.changeStart, endNext: docDiff.changeEnd });
     if (!anchor || prio.includes(anchor)) return rec(prio, true, anchor ? [anchor] : []);
   }
   const w = extractSpanWindow(body, docDiff.changeStart, docDiff.changeEnd, cap);
@@ -578,7 +578,7 @@ export function buildMainBrainIdentityDelta(
   const cleanUserName = ctx.userName?.replace(/[\r\n\0]+/g, " ").trim() ?? "";
   const redactedName = cleanUserName ? clipEllipsis(redact(cleanUserName), 80) : "";
   const docs = (ctx.identityDocuments ?? []).filter((d) => !isUneditedIdentityPlaceholder(d.file, d.text));
-  const heading = isEn ? "# Identity & Relationship Agreements" : "# 身份与关系约定";
+  const heading = "# SOUL.md";
   const userNameBlock = redactedName
     ? (isEn ? `- User preferred name: ${redactedName} (use naturally when appropriate; do not repeat every turn).` : `- 用户约定称呼：${redactedName}（日常自然使用即可，不必每条重复）。`) : "";
   const compactUserNameBlock = redactedName ? (isEn ? `- User preferred name: ${redactedName}.` : `- 用户约定称呼：${redactedName}。`) : "";
@@ -639,7 +639,7 @@ export function buildMainBrainSurgicalIdentityDelta(
 ): { text: string; complete: boolean; renderedBlocks: RenderedIdentityDocBlock[]; nextCursorRanges?: Record<string, [number, number]> } {
   const renderedBlocks = tracking?.renderedBlocksOut ?? [], nextCursorRanges = tracking?.nextCursorOut ?? {};
   const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
-  const heading = isEn ? "# Identity & Relationship Agreements" : "# 身份与关系约定";
+  const heading = "# SOUL.md";
   const cur = captureMainBrainIdentitySnapshot(ctx);
   if (!cur.userName && cur.docs.size === 0) {
     const cleared = `${heading}\n${isEn ? "(cleared)" : "（已清空）"}`;
@@ -664,7 +664,7 @@ export function buildMainBrainSurgicalIdentityDelta(
       const cr = tracking?.syncCursor?.ranges[file];
       return cr ? cr[0] < cr[1] : !tracking?.syncCursor && diff.docs.get(file)?.status !== "unchanged";
     })
-    .sort(([a], [b]) => (a === "identity-agreement.md" ? 1 : b === "identity-agreement.md" ? -1 : 0))
+    .sort(([a], [b]) => (a === "SOUL.md" ? 1 : b === "SOUL.md" ? -1 : 0))
     .map(([file, body]) => ({ file, header: `## ${file}\n`, body, docDiff: diff.docs.get(file) }));
 
   if (changedDocs.length) {

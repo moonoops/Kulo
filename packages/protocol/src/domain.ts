@@ -117,7 +117,14 @@ export type ToolActionCategory = "read" | "write" | "confirm" | "other";
 export type ToolActionStatus = "running" | "ok" | "error" | "awaiting_confirm";
 export interface ToolActionMeta { category: ToolActionCategory; labelKey: string; targetLabel?: string; status: ToolActionStatus; errorBrief?: string }
 
+export interface SpeechSegment {
+  groupId: string;
+  index: number;
+  kind: "reply" | "progress" | "followup" | "result";
+}
+
 export interface ChatDisplayItem {
+  speech?: SpeechSegment;
   author?: import("./collaboration.js").WorkspaceAuthor;
   workspaceMentions?: Array<{ id: string; name: string; start: number; end: number }>;
   id: number; responseId?: number; requestId?: string; submissionId?: number;
@@ -136,6 +143,9 @@ export interface ChatDisplayItem {
 }
 
 export interface LiveStreamState {
+  speech?: SpeechSegment;
+  /** Busy with a call request. Do not render a chat reply placeholder. */
+  voiceDelegation?: true;
   author?: import("./collaboration.js").WorkspaceAuthor;
   workspaceTurnId?: string;
   busy: boolean; responseId?: number; streamingText?: string; streamingThinking?: string;
@@ -149,8 +159,8 @@ export interface LiveStreamState {
 export type AgentFace = "idle" | "thinking" | "working" | "happy" | "waiting" | "error";
 export interface AgentExpressionState { face: AgentFace; cue?: string; updatedAt: number; expiresAt: number }
 
-// --- Identity & Relationship Documents ---
-export const IDENTITY_FILES = ["identity-agreement.md", "relationship.md", "proactive-preferences.md"] as const;
+// --- Identity & Proactive Preference Documents ---
+export const IDENTITY_FILES = ["SOUL.md", "proactive-preferences.md"] as const;
 export type IdentityFile = (typeof IDENTITY_FILES)[number];
 export interface IdentityVersion { directoryRevision: number; sha256: string | null; preferencesRevision?: number }
 export interface IdentityDirectoryState { directory: string; directoryRevision: number }
@@ -367,7 +377,7 @@ export interface DiscoverModelsResponse {
 export interface ProviderCatalogItem {
   id: string; name: string; builtin: boolean; preset?: string; isGateway?: boolean; baseUrl?: string;
   api?: CustomProviderApi; vertexProject?: string; vertexLocation?: string;
-  supportsApiKey: boolean; supportsOAuth: boolean; oauthProviderId?: string; oauthName?: string; oauthLoginLabel?: string;
+  supportsApiKey: boolean; supportsOAuth: boolean; oauthProviderId?: string; oauthName?: string; oauthLoginLabel?: string; oauthAccountLabel?: string;
   authenticated: boolean; authType?: "api_key" | "oauth"; authSource?: string; supportsModelDiscovery?: boolean;
   modelCatalogSource?: "remote" | "configured" | "preset" | "official-documentation";
   configuredModels?: ProviderModelItem[]; models: ProviderModelItem[];

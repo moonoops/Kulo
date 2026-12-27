@@ -100,6 +100,10 @@ export async function createHubWsHub(
     if (clientEvents.hasChannels) clientEvents.broadcast(msg, encoded);
   };
 
+  const offerUrgent = (event: P.MainSessionNotificationEvent) => sendMatching(JSON.stringify({
+    type: "hub.notification", event: { ...event, kind: "assistant_alert", privateContext: true },
+  } satisfies P.HubToClientMessage), m => devices.isPersonalClient(m.principal) &&
+    (!devices.isMobilePrincipal(m.principal) || devices.mobileIdentity(m.principal)?.platform === "android"));
   const unsubscribeHub = hub.subscribe({
     onVoice: (snapshot) => bc({ type: "hub.voice", snapshot }),
     onCapabilities: (snapshot) => bc({ type: "hub.capabilities", snapshot: { ...snapshot, inputs: [] } }),
@@ -147,6 +151,9 @@ export async function createHubWsHub(
         if (hasSse) clientEvents.broadcast(frame, (encoded ??= JSON.stringify(frame)));
       }
     },
+    onQuietHours: quietHours => sendMatching(JSON.stringify({ type: "quiet_hours_changed", quietHours } satisfies P.HubToClientMessage),
+      m => devices.isPersonalClient(m.principal)),
+    onUrgentPush: offerUrgent, onUrgentLocal: offerUrgent,
     onNotification: (event) => {
       bc({ type: "hub.notification", event });
       if (event.kind === "assistant_alert" || event.urgency === "high" || event.urgency === "critical") sendSse("assistant_alert", { event });

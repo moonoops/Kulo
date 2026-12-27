@@ -33,10 +33,10 @@ function invitation(qr: MobileInvitation): MobileInvitationData {
 }
 
 /** A real paired iPhone and a separately authenticated Watch, behind the bundled TLS connector. */
-export async function openWatchTestHub({ enableLocalEnv = false } = {}) {
+export async function openWatchTestHub({ enableLocalEnv = false, replies = [] as readonly string[] } = {}) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-watch-"));
   const provider = fauxProvider({ provider: "openai", models: [{ id: "watch-test" }] });
-  provider.setResponses(Array.from({ length: 8 }, () => () => fauxAssistantMessage([fauxText("Received")])));
+  provider.setResponses(Array.from({ length: 8 }, (_, i) => () => fauxAssistantMessage([fauxText(replies[i] ?? "Received")])));
   const models = createModels();
   models.setProvider(provider.provider);
   let hub: Awaited<ReturnType<typeof openTestHub>> | undefined;
@@ -48,7 +48,7 @@ export async function openWatchTestHub({ enableLocalEnv = false } = {}) {
   };
   try {
     hub = await openTestHub({ models, providerId: "openai", config: {
-      stateDir, authToken: HUB_TEST_ADMIN_TOKEN, envTokens: {}, enableLocalEnv, localEnvRoot: path.join(stateDir, "workspace"),
+      stateDir, identityDir: path.join(stateDir, "identity"), authToken: HUB_TEST_ADMIN_TOKEN, envTokens: {}, enableLocalEnv, localEnvRoot: path.join(stateDir, "workspace"),
       workerEnvIds: enableLocalEnv ? ["local"] : [],
       memory: { enabled: false }, model: { defaultProvider: "openai", defaultModel: "watch-test", thinkingLevel: "off" },
     } });
@@ -58,6 +58,7 @@ export async function openWatchTestHub({ enableLocalEnv = false } = {}) {
     const admin = (pathname: string, method = "GET", body?: unknown) =>
       fetch(new URL(pathname, hubUrl), init(method, body, HUB_TEST_ADMIN_TOKEN));
     await json(await admin("/api/devices", "PATCH", { enabled: true }), 200);
+    await json(await admin("/api/mobile/cloud/p2p/config", "PUT", { enabled: false }), 200);
     const seed = invitation(await json<MobileInvitation>(await admin("/api/mobile/invitations", "POST"), 201));
     const lan = new URL(seed.candidates.find(candidate => candidate.route === "lan")!.origin);
     const origin = `https://127.0.0.1:${lan.port}`;

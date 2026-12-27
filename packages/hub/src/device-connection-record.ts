@@ -4,6 +4,7 @@ import {
   type DeviceConnection, type DeviceConnectionDriver,
 } from "@kulo/protocol";
 import { raiseHttp } from "./capability-helpers.js";
+import type { ConnectionHostScan, SshOrHttpTestOutcome } from "./connection-execution.js";
 import type { StoredConnection } from "./connection-fields.js";
 import { compact } from "./core/validation.js";
 import { textField } from "./mcp-presets.js";
@@ -19,6 +20,11 @@ export interface DeviceConnectionHost {
     readOnly?: boolean; signal: AbortSignal; assertGrant: () => void;
     onOutwardAction?: (label: string) => void | Promise<void>;
   }): Promise<ConnectionUseResult>;
+  assertSshDevice?(deviceId: string): void;
+  testSsh?(record: StoredConnection, options: { rescan?: boolean; signal?: AbortSignal }): Promise<SshOrHttpTestOutcome>;
+  trustSsh?(record: StoredConnection, scan: ConnectionHostScan, signal?: AbortSignal): Promise<void>;
+  clearSshTrust?(record: StoredConnection): Promise<void>;
+  executeSsh?(record: StoredConnection, operation: Extract<ConnectionUseOperation, { kind: "ssh" }>, options: { signal: AbortSignal; assertGrant: () => void }): Promise<ConnectionUseResult>;
 }
 const drivers: Record<DeviceConnectionDriver, [string, ConnectionRecordView["transport"], string?]> = {
   gh: ["GitHub", "cli", "list_issues(owner,repo,state?,limit?)、read_issue(owner,repo,issue_number)"],

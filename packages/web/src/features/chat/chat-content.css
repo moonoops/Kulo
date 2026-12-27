@@ -90,7 +90,7 @@ html[data-theme="dark"] .kulo-chat-code-token { color: var(--code-token-dark, va
 .kulo-chat-preview-events { display: contents; }
 .kulo-chat-media { width: min(100%, 384px); min-width: 0; gap: var(--kulo-space-3); border: 1px solid var(--kulo-card-edge); border-radius: var(--kulo-card-radius); box-shadow: none; }
 .kulo-chat-media-header { flex-direction: row; justify-content: space-between; align-items: center; gap: var(--kulo-control-gap); }
-.kulo-chat-media-heading { min-width: 0; display: flex; flex-direction: column; gap: var(--kulo-space-1); }
+.kulo-chat-media-heading { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--kulo-space-1); }
 .kulo-chat-media-title { font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); font-weight: 500; }
 .kulo-chat-media-content { display: flex; flex-direction: column; gap: var(--kulo-space-3); }
 .kulo-chat-playback-row { display: flex; align-items: center; gap: var(--kulo-control-gap); }

@@ -9,6 +9,7 @@ import { AssetImageGallery, AssetPreview, formatAssetSize, resolveImageThumbUrl,
 import { useComposerMentions } from "./features/chat/composer-mentions";
 import { DirectEffortMenu } from "./features/chat/effort-menu";
 import { chooseAIButton, FirstChatAIButton, type FirstChatSetup } from "./features/chat/first-chat-ai";
+import { FileIcon } from "./features/chat/file-icon";
 import { formatMediaTime, MediaMessage } from "./features/chat/media-message";
 import { MessageReply } from "./features/chat/message-actions";
 import type { ComposerDeviceJoin } from "./features/chat/use-chat-submission";
@@ -507,7 +508,7 @@ export function KuloComposer(p: KuloComposerProps) {
                   <CtrlBtn variant="ghost" className="kulo-composer-thumbnail" aria-label={tr(`预览 ${i.name}`, `Preview ${i.name}`)} onPress={() => p.onPreviewImage?.({ src: imgSrc, name: i.name, size: i.size })}><img src={resolveImageThumbUrl(imgSrc)} alt={i.name} /></CtrlBtn>
                 ) : (
                   <span className="kulo-composer-type" aria-hidden="true">
-                    {i.kind === "audio" ? <MicrophoneGlyph /> : <KuloIcon name={i.kind === "image" ? "image" : i.kind === "video" ? "video" : "document"} size={20} />}
+                    <FileIcon file={i} size={32} />
                   </span>
                 )}
                 <div className="kulo-composer-media-info">

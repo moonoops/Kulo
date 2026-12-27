@@ -6,6 +6,7 @@ import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { UserAttachmentList } from "../../kulo-composer";
 import { MAX_OFFICE_PREVIEW_BYTES } from "./file-actions";
 import { FileMessage } from "./asset-preview";
+import { fileIconType } from "./file-icon";
 import { MessageContent } from "./connected-message-content";
 import { getFrozenTargetUnavailableReason, PreviewCommandProvider } from "./modal-footer-composer";
 
@@ -23,6 +24,17 @@ const lacks = (s: string, ...parts: string[]) => parts.forEach((p) => expect(s).
 
 describe("message artifacts", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it("recognizes file categories with or without preview metadata", () => {
+    const types = ["合同.PDF", "方案.doc", "表格.csv", "汇报.pptx", "材料.tar.gz", "原型.HTML",
+      "说明.md", "截图.heic", "剪辑.mov", "录音.m4a", "日志.txt", "无后缀", "未知.bin"];
+    expect(types.map(name => fileIconType({ name, kind: "file" }))).toEqual([
+      "pdf", "document", "spreadsheet", "presentation", "archive", "code",
+      "markdown", "image", "video", "audio", "text", "file", "file",
+    ]);
+    expect(fileIconType({ name: "录音.webm", kind: "audio" })).toBe("audio");
+    expect(fileIconType({ name: "报告", kind: "file", mimeType: "application/pdf" })).toBe("pdf");
+  });
 
   it("renders HTML/Office/binary controls, desktop actions, oversized fallback, and CSP", () => {
     has(render(<FileMessage asset={html} />), "card--secondary", 'data-kind="html"', "放大预览：报告.html",
@@ -59,18 +71,18 @@ describe("message artifacts", () => {
   });
 
   it.each([
-    ["报告.html", "text/html", "html"], ["报告.pdf", "application/pdf", "pdf"],
-    ["说明.md", "text/markdown", "markdown"], ["记录.txt", "text/plain", "text"],
-    ["报表.xlsx", `${O}spreadsheetml.sheet`, "xlsx"],
-    ["汇报.pptx", `${O}presentationml.presentation`, "pptx"],
-    ["纪要.docx", `${O}wordprocessingml.document`, "docx"],
-  ])("renders assistant %s inline and user %s compact without nested buttons", (name, mimeType, kind) => {
+    ["报告.html", "text/html", "html", "code"], ["报告.pdf", "application/pdf", "pdf", "pdf"],
+    ["说明.md", "text/markdown", "markdown", "markdown"], ["记录.txt", "text/plain", "text", "text"],
+    ["报表.xlsx", `${O}spreadsheetml.sheet`, "xlsx", "spreadsheet"],
+    ["汇报.pptx", `${O}presentationml.presentation`, "pptx", "presentation"],
+    ["纪要.docx", `${O}wordprocessingml.document`, "docx", "document"],
+  ])("renders %s inline for the assistant and compact for the user without nested buttons", (name, mimeType, kind, icon) => {
     const asset = mk({ id: `a-${kind}`, name, mimeType });
     const aM = msg("assistant", [asset]);
-    has(aM, `data-kind="${kind}"`, `放大预览：${name}`, `展开阅读：${name}`);
+    has(aM, `data-kind="${kind}"`, `data-file-type="${icon}"`, `放大预览：${name}`, `展开阅读：${name}`);
     lacks(aM, 'data-compact="true"', 'class="kulo-artifact-inline-stage" hidden=""');
     const uM = msg("user", [asset]);
-    has(uM, 'data-compact="true"', 'class="kulo-artifact-inline-stage" hidden=""', `预览文件：${name}`);
+    has(uM, 'data-compact="true"', `data-file-type="${icon}"`, 'class="kulo-artifact-inline-stage" hidden=""', `预览文件：${name}`);
     lacks(uM, `展开阅读：${name}`);
     for (const btn of uM.match(/<button\b[\s\S]*?<\/button>/g) ?? []) expect(btn.match(/<button\b/g)).toHaveLength(1);
   });

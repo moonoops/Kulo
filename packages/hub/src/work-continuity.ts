@@ -11,6 +11,7 @@ import {
   type ProactivePreferenceEvaluation, type ProactivePreferencesCommandLookupInput,
   type ProactivePreferencesCommandLookupResult, type ProactivePreferencesPendingRecord,
 } from "./identity-files.js";
+import { isPersonalFeedbackEntry, matchesInteractionFeedback } from "./interaction-feedback-scope.js";
 import { watchSources } from "./ongoing-plan.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { findMatchingForgottenTerm } from "./personality.js";
@@ -20,6 +21,7 @@ import {
   verifyRealPublicationOrReceiptInTx, type ProactiveDeliveryRecord,
 } from "./proactive-delivery.js";
 import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
+import { confirmCheckBack } from "./schedule-quiet.js";
 import { KuloMainCheckinsDoc } from "./recurring-calendar.js";
 import {
   computeWorkTargetAuthEpoch, detectAutomaticTurnFromDescendingEntries, extractUserEntryPlainText,
@@ -298,7 +300,7 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
   return out;
 }
 
-async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explicitEntryId: number | undefined, ctx: Context): Promise<EntryRecord> {
+async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explicitEntryId: number | undefined, ctx: Context) {
   const conv = await harness.conversation(cid as ConversationId, ctx).catch(() => undefined);
   const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
   if (!page?.items.length || (explicitEntryId === undefined && detectAutomaticTurnFromDescendingEntries(page.items))) {
@@ -307,10 +309,10 @@ async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explic
   const cand = explicitEntryId !== undefined
     ? (page.items.find((e) => Number(e.id) === explicitEntryId) ?? await harness.commit((tx) => tx.entry(explicitEntryId as EntryId), ctx).catch(() => undefined))
     : page.items.find((e) => (KuloUserEntry.is(e) || UserEntry.is(e)) && !isAutomaticScheduleTurnEntry(e));
-  if (!cand || Number(cand.conversationId) !== cid || !(KuloUserEntry.is(cand) || UserEntry.is(cand)) || isAutomaticScheduleTurnEntry(cand)) {
+  if (!cand || Number(cand.conversationId) !== cid || !(KuloUserEntry.is(cand) || UserEntry.is(cand)) || isAutomaticScheduleTurnEntry(cand) || !isPersonalFeedbackEntry(cand)) {
     throw scheduleAuthorityDenied("仅允许在真实用户发言回合修改主动提醒偏好。");
   }
-  return cand;
+  return { userEntry: cand, previous: page.items.filter(e => Number(e.id) < Number(cand.id)) };
 }
 
 export interface CommitProactivePreferencesOperationInput {
@@ -396,12 +398,13 @@ export async function mutateProactivePreferencesWithRevision(
 ): Promise<IdentitySaved & { proactivePreferencesRevision: number }> {
   const stSnap = await harness.snapshot(KuloStateDoc, ctx);
   const cid = Number(input.conversationId ?? stSnap?.activeRootConversationId ?? stSnap?.topics?.root?.conversationId ?? 1);
-  if ((stSnap && !isActiveRootConversation(cid, stSnap)) || stSnap?.conversationToTicket?.[String(cid)] || stSnap?.conversationToSubagent?.[String(cid)]) {
+  if ((stSnap && !isActiveRootConversation(cid, stSnap)) || stSnap?.topics?.root?.archived || stSnap?.conversationToTicket?.[String(cid)] || stSnap?.conversationToSubagent?.[String(cid)]) {
     throw scheduleAuthorityDenied("仅允许在 Kulo 主会话中更新主动提醒偏好。");
   }
   const act = input.action ?? "write";
-  const userEntry = await resolveCurrentUserTurnEntry(harness, cid, input.userEntryId, ctx);
-  if (!hasExplicitProactivePreferenceIntent(extractUserEntryPlainText(userEntry).trim(), act)) {
+  const { userEntry, previous } = await resolveCurrentUserTurnEntry(harness, cid, input.userEntryId, ctx);
+  const userText = extractUserEntryPlainText(userEntry).trim();
+  if (!hasExplicitProactivePreferenceIntent(userText, act)) {
     throw scheduleAuthorityDenied("当前用户消息未包含明确的主动提醒或静默免打扰偏好设置意图，禁止永久改写偏好。");
   }
   const uid = Number(userEntry.id);
@@ -422,7 +425,7 @@ export async function mutateProactivePreferencesWithRevision(
     opDigest,
     reconcilePendingInLock: (pending: ProactivePreferencesPendingRecord & { content: string }) =>
       reconcileProactivePreferencesPendingRecord(harness, pending, ctx),
-    beforeCommitInLock: async (info: { currentRevision: number; currentVersion: IdentityVersion; exists: boolean; lastBackupId: string | null }) => {
+    beforeCommitInLock: async (info: { currentRevision: number; currentContent: string; currentVersion: IdentityVersion; exists: boolean; lastBackupId: string | null }) => {
       const snap = await harness.snapshot(WorkContinuityDoc, ctx);
       const authRev = Math.max(snap?.proactivePreferencesRevision ?? 0, info.currentRevision);
       identityFiles.syncProactivePreferencesRevisionFloor(authRev);
@@ -456,6 +459,9 @@ export async function mutateProactivePreferencesWithRevision(
       }
       if (authRev > 0 ? expRev !== authRev : (expRev !== undefined && expRev !== 0)) {
         throw new IdentityFilesError(409, "identityConflict", "主动提醒偏好版本已发生变更（ABA 冲突），请重新读取后再保存。");
+      }
+      if (act === "write" && !matchesInteractionFeedback(userText, info.currentContent, input.content ?? "", previous)) {
+        throw scheduleAuthorityDenied("只可调整本人所指的互动偏好，用「原话中的具体话题」限定范围，保留其他条目。若不确定请先问清，未保存。");
       }
     },
     commitInLock: (c: {
@@ -729,7 +735,7 @@ export async function drainDeferredQuietHoursObligationsInTx(
     Object.assign(rec, { deliveryStatus: nextStatus, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: effNow });
   }
   if (dirty) doc.revision++;
-  const defaultQuietNow = qh?.allowWatchRules !== true && evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, timezone: qh?.timezone }).quiet;
+  const defaultQuietNow = evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, timezone: qh?.timezone }).quiet;
   return { stillQuiet: (deferredByQuiet || defaultQuietNow) && !drained.length && !cancelledIds.length, drained, cancelledIds };
 }
 
@@ -738,7 +744,7 @@ export async function scheduleCheckBackInTx(tx: Tx, input: ScheduleCheckBackInpu
     tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
   ]);
   ensureWorkHandoffState(handoff);
-  return scheduleCheckBackInDoc(cont, input, { stateDoc: st, asstDoc: asst, grants: handoff.grants });
+  return confirmCheckBack(scheduleCheckBackInDoc(cont, input, { stateDoc: st, asstDoc: asst, grants: handoff.grants }), cont, asst.quietHours);
 }
 
 export async function rescheduleCheckBackInTx(
@@ -765,7 +771,8 @@ export async function rescheduleCheckBackInTx(
   if (input.expectedRevision === undefined && input.expectedGeneration === undefined) {
     throw new KuloHttpError(409, "check_back_version_required", "改期单次复查必须提供 expectedRevision 或 expectedGeneration 核验旧记录版本。");
   }
-  return rescheduleCheckBackInDoc(cont, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
+  const record = rescheduleCheckBackInDoc(cont, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
+  return confirmCheckBack(record, cont, asst.quietHours);
 }
 
 export async function controlCheckBackInTx(
@@ -773,7 +780,8 @@ export async function controlCheckBackInTx(
 ): Promise<CheckBackRecord> {
   const [cont, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoff);
-  return controlCheckBackInDoc(cont, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
+  const record = controlCheckBackInDoc(cont, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
+  return confirmCheckBack(record, cont, (await tx.doc(AssistantDoc)).quietHours, input.action);
 }
 
 export async function claimCheckBackInTx(tx: Tx, input: Omit<ClaimCheckBackInput, "asstDoc" | "grants" | "pendingWakes">): Promise<ClaimCheckBackResult> {
@@ -859,7 +867,8 @@ export async function scheduleAuthorizedCheckBack(
   const record = await harness.commit(async (tx) => {
     const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
     ensureWorkHandoffState(handoff);
-    return authorizeScheduleCheckBackInDocs(cont, st, asst, handoff.grants, caller, input);
+    const cb = authorizeScheduleCheckBackInDocs(cont, st, asst, handoff.grants, caller, input);
+    return confirmCheckBack(cb, cont, asst.quietHours);
   }, ctx);
   await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
   return record;
@@ -874,7 +883,8 @@ export async function controlAuthorizedCheckBack(
   const record = await harness.commit(async (tx) => {
     const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
     ensureWorkHandoffState(handoff);
-    return authorizeControlCheckBackInDocs(cont, st, asst, handoff.grants, caller, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
+    const cb = authorizeControlCheckBackInDocs(cont, st, asst, handoff.grants, caller, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
+    return confirmCheckBack(cb, cont, asst.quietHours, input.action);
   }, ctx);
   await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
   return record;

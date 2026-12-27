@@ -852,9 +852,5 @@ export async function auditConvergenceInvariantsInTx(tx: Tx): Promise<string[]> 
       }
     }
   }
-  for (const p of Object.values(doc.relationshipProposals)) {
-    if (p.status === "applied" && (!p.confirmedByEntryId || p.confirmedByEntryId <= (p.minConfirmEntryId ?? 0))) violations.push(`relProposal:${p.id}:unconfirmed_apply`);
-    if (p.status === "applying" && (!p.applyingByEntryId || p.applyingByEntryId <= (p.minConfirmEntryId ?? 0))) violations.push(`relProposal:${p.id}:unconfirmed_applying`);
-  }
   return violations;
 }

@@ -302,57 +302,22 @@ describe("KuloTurnErrorCard recovery and clipboard", () => {
   });
 });
 
-describe("VoiceCallSummaryCard transcript refresh and seam loading", () => {
-  it("refreshes expanded transcript on in-place update with the same callId and fetches seam segments when needed", async () => {
-    const loadTranscript = vi.fn(async (callId: string) => (
-      callId === "c1"
-        ? { callId, turns: [{ id: "t1", role: "user" as const, text: "第一段", createdAt: 1000 }] }
-        : { callId, turns: [{ id: "t2", role: "assistant" as const, text: "第二段", createdAt: 2000 }] }
-    ));
+describe("VoiceCallSummaryCard", () => {
+  it("stays static and never fetches transcripts when more call segments arrive", async () => {
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
     const initial = { callId: "c1", durationMs: 10_000, turnCount: 1, delegatedTicketIds: [], startedAt: 1000, endedAt: 11_000 };
-    renderWithHooks(() => VoiceCallSummaryCard({ summary: initial, topicId: "root", defaultExpanded: true, loadTranscript }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(loadTranscript).toHaveBeenCalledTimes(1);
-    expect(loadTranscript).toHaveBeenLastCalledWith("c1", "root", expect.any(AbortSignal));
-
+    const first = renderWithHooks(() => VoiceCallSummaryCard({ summary: initial }));
+    expect(visibleText(first)).toContain("语音通话 · 10秒");
     const updated = {
-      ...initial,
-      durationMs: 30_000,
-      turnCount: 2,
-      endedAt: 31_000,
-      callIds: ["c1", "c2"],
-      segmentCount: 2,
+      ...initial, durationMs: 30_000, turnCount: 2, endedAt: 31_000, callIds: ["c1", "c2"], segmentCount: 2,
+      video: true as const, delegatedTicketIds: ["T-9"], brief: "用户提到 通话内容",
     };
-    renderWithHooks(() => VoiceCallSummaryCard({ summary: updated, topicId: "root", defaultExpanded: true, loadTranscript }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(loadTranscript.mock.calls.map(([cid]) => cid)).toEqual(["c1", "c1", "c2"]);
-    const refreshed = renderWithHooks(() => VoiceCallSummaryCard({ summary: updated, topicId: "root", defaultExpanded: true, loadTranscript }));
-    expect(visibleText(refreshed)).toContain("第一段");
-    expect(visibleText(refreshed)).toContain("第二段");
-  });
-
-  it("never fetches transcripts for non-expandable 0-turn summaries or 0-turn delegated-ticket cards", async () => {
-    const loadTranscript = vi.fn(async () => ({ callId: "c0", turns: [] }));
-    const tree = renderWithHooks(() => VoiceCallSummaryCard({
-      summary: { callId: "c0", durationMs: 3000, turnCount: 0, delegatedTicketIds: [] },
-      topicId: "root",
-      defaultExpanded: true,
-      loadTranscript,
-    }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(loadTranscript).not.toHaveBeenCalled();
-    expect(findElements(tree, Disclosure)).toHaveLength(0);
-
-    resetReactHarness();
-    const ticketTree = renderWithHooks(() => VoiceCallSummaryCard({
-      summary: { callId: "c-ticket", durationMs: 5000, turnCount: 0, delegatedTicketIds: ["T-9"] },
-      topicId: "root",
-      defaultExpanded: true,
-      loadTranscript,
-    }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(loadTranscript).not.toHaveBeenCalled();
-    expect(findElements(ticketTree, Disclosure)).toHaveLength(1);
-    expect(visibleText(ticketTree)).toContain("T-9");
+    const merged = renderWithHooks(() => VoiceCallSummaryCard({ summary: updated }));
+    expect(visibleText(merged)).toContain("视频通话 · 30秒");
+    expect(visibleText(merged)).not.toMatch(/T-9|通话内容/);
+    for (const tree of [first, merged]) expect(findElements(tree, Disclosure)).toHaveLength(0);
+    await Promise.resolve();
+    expect(request).not.toHaveBeenCalled();
   });
 });

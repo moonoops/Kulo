@@ -88,7 +88,7 @@ export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathChecker
     const canon = safeCanonicalPath(candidate);
     if (!trusted && (isApplicationPrivatePath(candidate) || isApplicationPrivatePath(canon))) return "请通过已授权的消息或邮件应用读取内容。";
     if (withinResolved(canon, safeCanonicalPath(cfg.getLiveIdentityDir())) || withinResolved(canon, safeCanonicalPath(cfg.defaultIdentityDir))) {
-      return "禁止直接读写私有身份目录。请用 kulo_identity_read 读取，身份约定变更用 kulo_identity_propose 提议。协作关系由用户在设置中编辑并保存。";
+      return "禁止直接读写私有身份目录。请用 kulo_soul_read 读取，SOUL.md 变更用 kulo_soul_propose 提议。";
     }
     const inMain = mainInState && withinResolved(canon, mainWs);
     if (trusted) {

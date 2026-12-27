@@ -26,9 +26,9 @@ export interface ResumeModelScope {
 type ScopeProps = ResumeModelScope & { ticket: TkView; canQueueActions?: boolean; onResumeOverride: TicketResumeOverrideAction };
 const MUTED = "text-xs text-muted";
 
-export function useTaskClock(): number {
+export function useTaskClock(enabled = true): number {
   const [now, setNow] = useState(Date.now);
-  usePolling(() => setNow(Date.now()), 15_000);
+  usePolling(() => setNow(Date.now()), 15_000, { enabled, runImmediately: true });
   return now;
 }
 

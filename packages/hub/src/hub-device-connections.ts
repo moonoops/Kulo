@@ -5,7 +5,12 @@ import { AssistantDoc } from "./assistant-state.js";
 import { disconnectAssistantDeviceConnection, readAssistantDeviceConnection } from "./assistant-device-connections.js";
 import { sha256 } from "./capability-helpers.js";
 import { getConnectionApplication } from "./connection-applications.js";
-import { accessFields, isInfoCard, textHasSecret, type StoredConnection } from "./connection-fields.js";
+import type { ConnectionHostScan } from "./connection-execution.js";
+import { accessFields, textHasSecret, type StoredConnection } from "./connection-fields.js";
+import {
+  clearDeviceSshTrust, discoverDeviceSshHosts, executeDeviceSshConnection, resolveSshEnvStatus,
+  testDeviceSshConnection, trustDeviceSshConnection, type DeviceSshHostDeps,
+} from "./device-ssh-credentials.js";
 import { KuloHttpError } from "./core/errors.js";
 import type { HubRuntime } from "./core/hub-runtime.js";
 import { SerialQueue } from "./core/json-store.js";
@@ -41,6 +46,39 @@ export class HubDeviceConnections implements DeviceConnectionHost {
   constructor(private readonly hub: HubRuntime) { hub.connectionManager.setDeviceHost(this); }
   get cm() { return this.hub.connectionManager; }
   get em() { return this.hub.envManager; }
+  #sshDeps = (): DeviceSshHostDeps => ({
+    em: this.em,
+    isClusterDeviceOnline: (envId) => {
+      const cluster = this.hub._rt.deviceController?.view();
+      return !cluster || (cluster.enabled && cluster.devices.some((d) => d.id === envId && d.status === "online"));
+    },
+    listSshRecords: () => this.cm.listSshConnectionRecords(),
+    assertHubOpen: () => {
+      if (this.hub._rt.closed || this.hub.isHandoverBarrierActive) throw stale();
+    },
+  });
+  discoverSshHosts(envId?: string, signal?: AbortSignal) {
+    return discoverDeviceSshHosts(this.#sshDeps(), envId, signal);
+  }
+  assertSshDevice(deviceId: string): void {
+    const st = resolveSshEnvStatus(this.#sshDeps(), deviceId);
+    if (st.status) {
+      throw error(st.status === "offline" ? "device_offline" : "device_unsupported",
+        st.status === "offline" ? "所在设备当前离线，请联网后重试。" : "所在设备暂不支持读取 ~/.ssh 配置，请更新该设备上的 Kulo。");
+    }
+  }
+  testSsh(record: StoredConnection, options: { rescan?: boolean; signal?: AbortSignal }) {
+    return testDeviceSshConnection(this.#sshDeps(), record, options);
+  }
+  trustSsh(record: StoredConnection, scan: ConnectionHostScan, signal?: AbortSignal) {
+    return trustDeviceSshConnection(this.#sshDeps(), record, scan, signal);
+  }
+  clearSshTrust(record: StoredConnection) {
+    return clearDeviceSshTrust(this.#sshDeps(), record);
+  }
+  executeSsh(record: StoredConnection, operation: Extract<P.ConnectionUseOperation, { kind: "ssh" }>, options: { signal: AbortSignal; assertGrant: () => void }) {
+    return executeDeviceSshConnection(this.#sshDeps(), record, operation, options);
+  }
   #log(deviceId: string, driver: string, code?: string, stage = "execute") {
     console.warn("[KuloConnector]", new Date().toISOString(), stage, sha256(deviceId).slice(0, 12), driver, code && safeCodes.has(code) ? code : "unavailable");
   }
@@ -68,7 +106,11 @@ export class HubDeviceConnections implements DeviceConnectionHost {
     if (sensor?.enabled && sensor.permission !== "granted") return "needs_auth";
   }
   decorate(rec: StoredConnection, view: P.ConnectionRecordView, pausedOwner?: string): P.ConnectionRecordView {
-    if (isInfoCard(rec)) return view;
+    if (P.isDeviceConfigSsh(rec)) {
+      const st = resolveSshEnvStatus(this.#sshDeps(), rec.sshDeviceId);
+      const deviceName = this.#label(st.deviceName, 256) || st.envId;
+      return compact({ ...view, deviceId: st.envId, deviceName, transport: "ssh" as const, deviceStatus: st.status });
+    }
     const deviceId = pausedOwner ?? view.deviceId ?? this.em.localEnvId, env = this.em.getEnvDescriptor(deviceId);
     const deviceName = this.#label(env?.name, 256) || view.deviceName || (deviceId === this.em.localEnvId ? "Hub" : deviceId);
     const transport = view.transport ?? (rec.kind === "mcp" ? "mcp" : rec.kind === "ssh" ? "ssh" : native(rec.appId ?? "") ? "native" : "api");

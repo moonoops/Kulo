@@ -43,6 +43,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     member?: string;
     project?: ProjectView;
     targetDeviceId?: string;
+    captureSeenSpeech?: () => number[];
     onSideQuestionSubmit?: (q: string) => Promise<boolean> | boolean;
   } = {}) {
     const enqueued: Array<{ envelope: ClientToHubMessage; metadata?: unknown }> = [];
@@ -104,6 +105,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         setTopics,
         projects: activeProject ? [activeProject] : [],
         messages: [],
+        assistantItems: [], tickets: [],
         newMessageIds: new Set<number>(),
         conversationLoaded: true,
         canLoadHistory: false,
@@ -151,6 +153,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       const member = topics.find(t => t.id === "team")?.collaboration?.members[1];
       const sub = useChatSubmission({
         ...conv.submissionSlice, onEdit: conv.composerProps.onDraftTextChange,
+        ...(opts.captureSeenSpeech ? { captureSeenSpeech: opts.captureSeenSpeech } : {}),
         workspaceAgents: member ? [{ id: member, name: "Coder" }, { id: "kulo", name: "Kulo" }] : [],
         ...(opts.onSideQuestionSubmit ? { onSideQuestionSubmit: opts.onSideQuestionSubmit } : {}),
         projectedTicketId: undefined,
@@ -252,10 +255,23 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     revision: 1, grantRevision: 1, notes: "", availability: "ready", createdAt: 1, updatedAt: 1,
   };
 
+  it("captures only the rendered speech at send time in the durable envelope", async () => {
+    const captureSeenSpeech = vi.fn(() => [10, 11]);
+    const h = await mountWorkbench({ captureSeenSpeech });
+    await h.typeText("慢一点");
+    expect(captureSeenSpeech).not.toHaveBeenCalled();
+    await h.pressEnter();
+    expect(captureSeenSpeech).toHaveBeenCalledOnce();
+    expect(h.enqueued[0]?.envelope).toMatchObject({
+      type: "chat.send", requestId: expect.any(String), content: "慢一点", seenSpeechIds: [10, 11],
+    });
+  });
+
   it("pins group mentions to UTF-16 positions and the membership at composition", async () => {
-    const h = await mountWorkbench({ member: "original" });
+    const h = await mountWorkbench({ member: "original", captureSeenSpeech: () => [11] });
     await h.typeText("  👋 @Kulo 让 ＠Coder 再看看 ");
     await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).not.toHaveProperty("seenSpeechIds");
     expect(h.enqueued[0]?.envelope).toMatchObject({
       type: "chat.send", topicId: "team", content: "👋 @Kulo 让 ＠Coder 再看看", expectedWorkspaceRevision: 1,
       workspaceMentions: [{ id: "kulo", name: "Kulo", start: 3, end: 8 }, { id: "original", name: "Coder", start: 11, end: 17 }],

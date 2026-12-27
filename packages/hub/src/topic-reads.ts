@@ -6,7 +6,7 @@ import { ProjectError } from "./projects.js";
 
 type Cursors = Record<string, number>;
 type ReadState = { hubId: string; topicReadAt: Cursors } & JsonObject;
-const TopicReadsDoc = defineDoc<ReadState>({
+export const TopicReadsDoc = defineDoc<ReadState>({
   kind: "kulo.topic_reads", version: 1, scope: "session",
   initial: () => ({ hubId: "", topicReadAt: {} }),
   checkpointWhen: (_value, _op, i) => i.deltasSinceBase >= 16,

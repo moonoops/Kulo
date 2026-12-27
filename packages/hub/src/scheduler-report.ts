@@ -4,6 +4,7 @@ import type * as P from "@kulo/protocol";
 import { isEffectiveExternalReadOnly } from "@kulo/protocol";
 import { evaluateInlineClaim } from "./android-delivery.js";
 import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
+import { ticketVoiceRoute, voiceReplyInstructions, type VoiceReplyRoute } from "./voice-delivery.js";
 import { compact } from "./core/validation.js";
 import { isDetachedOwner } from "./main-brain-state.js";
 import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
@@ -67,7 +68,7 @@ export function openWorkerRelayWindow(st: S.KuloDurableState, t: P.TicketRecord,
   }
 }
 
-async function collectReadyPeers(tx: Tx, st: S.KuloDurableState, cur: P.TicketRecord) {
+async function collectReadyPeers(tx: Tx, st: S.KuloDurableState, cur: P.TicketRecord, voiceReply?: VoiceReplyRoute) {
   const others: P.TicketRecord[] = [];
   const until = cur.finalRelay?.batchUntil;
   if (until === undefined || !ordinaryReport(cur) || cur.latestReport?.overflowAsset) return others;
@@ -89,6 +90,8 @@ async function collectReadyPeers(tx: Tx, st: S.KuloDurableState, cur: P.TicketRe
     // ticket. File publication and ordered replies bind to the user's request.
     if (t.latestReport?.overflowAsset || ((ordered || cur.latestReport?.attachments?.length || t.latestReport?.attachments?.length)
       && source(cur) !== source(t))) continue;
+    // Never combine another request with a call's private result or written deliverable.
+    if (source(cur) !== source(t) && (voiceReply || await ticketVoiceRoute(tx, t))) continue;
     others.push(t);
   }
   return others;
@@ -170,7 +173,8 @@ export async function deliverWorkerRelay(
     const handover = cur.memberExecution ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
     if (handover === "busy") { retryAt = rt.now() + 500; return; }
     if (handover === "withheld") { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
-    const others = await collectReadyPeers(tx, st, cur);
+    const voiceReply = await ticketVoiceRoute(tx, cur);
+    const others = await collectReadyPeers(tx, st, cur, voiceReply);
     let preparedAdvance: PreparedSequentialAdvanceOutcome = { kind: "none" };
     if (!paused && report.state === "ready" && spawnNextWorkerTaskInTx) {
       // Preflight only (never commit T2 before main-brain review completes without rework/steer).
@@ -240,13 +244,13 @@ export async function deliverWorkerRelay(
         : peers.length ? "Review these results together. Reply once, distinguishing completed, pending approval and blocked work." : "";
     const reporter = cur.memberExecution && workspaceMember(st, cur.memberExecution.authorId, (await tx.doc(KuloSettingsDoc)).presentation.agentName);
     const submitted = await submitAutomaticChatInputWithMeta(tx, targetConv, {
-      type: "input", content: [relayText, ...peers, reviewInstruction, next].filter(Boolean).join("\n"), whenBusy: "followUp", requestId,
+      type: "input", content: [relayText, ...peers, reviewInstruction, next, voiceReply && voiceReplyInstructions(voiceReply.delivery)].filter(Boolean).join("\n"), whenBusy: "followUp", requestId,
       entry: {
         kind: S.WorkerRelayEntry.kind,
         data: compact({
           ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter, cur.memberExecution?.authorThinkingLevelOverride, cur.memberExecution?.authorThinkingLevelLabel) } }),
           requestId, ticketId, runEpoch: cur.runEpoch, relayKey: key, deliverableRevision: primaryDelivRev,
-          combinedMembers, ordinaryRelay: ordinary || undefined,
+          voiceReply, combinedMembers, ordinaryRelay: ordinary || undefined,
           title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
           pendingAssets: pendingAssets.length ? pendingAssets : undefined,
           question: report.question ?? null, sources: batchSources.length ? batchSources : undefined,

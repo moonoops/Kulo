@@ -133,6 +133,7 @@ export const ApprovedRecurringPlanSchema = z.strictObject({
 export type ApprovedRecurringPlan = z.infer<typeof ApprovedRecurringPlanSchema>;
 
 export const MainCheckinSchema = z.strictObject({
+  quietWarning: nonempty.max(512).optional(),
   id: nonempty.max(64), version: z.int().min(1), domain: MainCheckinDomainSchema, title: nonempty.max(120),
   delivery: z.enum(["always", "lark_changes"]).optional(),
   sources: CheckinSourcesSchema.optional(), preferenceIds: PlanPreferenceIdsSchema.optional(),

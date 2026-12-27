@@ -22,6 +22,7 @@ import type { ContentToolsOptions } from "./tools-content.js";
 import type { KuloUploadStore } from "./uploads.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
+import { reportDelegatedProgressInTx } from "./work-progress.js";
 import { splitShellArgs } from "./worker-permission-policy.js";
 
 type Ticket = Readonly<TicketRecord>;
@@ -45,7 +46,7 @@ export const memberRequestId = (t: Ticket) => `kulo:worker-run:${t.id}:${t.runEp
 // it before delivery. Persist the tool receipt privately until the scheduler
 // can publish the report and its delivery checkpoint in the same commit.
 export const MemberReportDoc = defineDoc<{
-  runEpoch?: number; report?: WorkerReportRecord; missing?: string[]; verified?: string[];
+  runEpoch?: number; report?: WorkerReportRecord; missing?: string[]; verified?: string[]; progressReads?: string[];
 } & JsonObject>({
   kind: "kulo.member-report", version: 1, scope: "conversation", history: "latest", fork: "initial",
   checkpointWhen: () => true, initial: () => ({}),
@@ -162,7 +163,7 @@ async function activeMember(tx: Tx, cid: ConversationId, opts: MemberExecutionOp
   if (!input || input.status !== "placed" || live?.inputs.length !== 1 || live.inputs[0] !== input.id
     || (pending.report && pending.runEpoch === t.runEpoch)) throw new MemberExpired();
   if (t.reviewTicketId) await currentReviewSource(tx, t);
-  return { t, state, live, pending };
+  return { t, state, live, pending, input };
 }
 
 export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
@@ -181,15 +182,17 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
     }, ctx);
   }
 
-  async function recordRead(api: ToolExecutionApi, ctx: Context, key: string, ok: boolean) {
+  async function recordRead(api: ToolExecutionApi, ctx: Context, key: string, ok: boolean, original = false) {
     await api.commit(async tx => {
       const { t, pending } = await activeMember(tx, api.conversationId, opts);
       if (pending.runEpoch !== t.runEpoch) {
         pending.runEpoch = t.runEpoch;
         delete pending.missing;
         delete pending.verified;
+        delete pending.progressReads;
       }
       if (ok) {
+        if (original) pending.progressReads = [...(pending.progressReads ?? []).slice(-15), api.callId];
         pending.verified = [...new Set([...(pending.verified ?? []), key])];
         pending.missing = (pending.missing ?? []).filter(id => id !== key);
       } else if (!pending.verified?.includes(key)) {
@@ -309,7 +312,12 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           if (name === "read") required = requiredFile(t, path, platform);
           await check(api, ctx, name);
           const result = await tool.execute({ ...a, path }, api, ctx);
-          if (required) await recordRead(api, ctx, required, !result.isError);
+          if (required) {
+            const fp = filePaths(t, platform);
+            const original = name === "read" && !!t.projectId && !!t.readOnly && !a.offset && !a.limit
+              && isInsideDir(fp.path, fp.cwd, path) && !asRecord(result.structuredOutput)?.truncated;
+            await recordRead(api, ctx, required, !result.isError, original);
+          }
           return result;
         } catch (err) {
           ctx.abortSignal?.throwIfAborted();
@@ -328,7 +336,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
     description: "Report this task's evidence. Use progress for a material milestone, blocked with one question when input is needed, failed for unresolved errors, ready after checking results. Files go to the original recipient for review. A final report ends this turn.",
     parameters: toolObj({
       state: strEnum(["progress", "blocked", "failed", "ready"]), summary: reqStr("Concise factual result in the user's language."),
-      question: optStr("Required for blocked."), deliverable: optStr("Evidence, actual checks and remaining limits."),
+      question: optStr("Required for blocked."), deliverable: optStr("Evidence, checks, limits. For progress, quote a complete sentence from a verified read in both summary and deliverable."),
       files: opt(arr(obj({ path: str({ minLength: 1, maxLength: 4096 }), name: optStr() }), { maxItems: 16 })),
     }),
     execute: async (a, api, ctx) => {
@@ -349,7 +357,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           await opts.publishAsset(compact({ path, name: file.name }), { ...api, callId: `${api.callId}:file:${idx}` }, ctx);
         }
         await api.commit(async tx => {
-          const { t: cur, pending } = await activeMember(tx, api.conversationId, opts);
+          const { t: cur, pending, input } = await activeMember(tx, api.conversationId, opts);
           if (cur.runEpoch !== t.runEpoch || (cur.latestReport && cur.latestReport.state !== "progress")) throw new MemberExpired();
           const result = memberReport(cur, opts.uploads, api.callId, compact({
             state: a.state, summary: opts.redact(a.summary.trim()), at: api.now(),
@@ -359,7 +367,12 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           if (a.state === "progress") {
             cur.latestReport = result;
             cur.updatedAt = api.now();
-            await publishMemberUpdate(tx, cur);
+            if (!await publishMemberUpdate(tx, cur) && input.entry && !pending.missing?.length) {
+              await reportDelegatedProgressInTx(tx, cur, {
+                kind: "builtin", sourceEntryId: Number(input.entry), redact: opts.redact,
+                reads: pending.runEpoch === cur.runEpoch ? pending.progressReads : undefined,
+              }, api.now());
+            }
           } else {
             pending.runEpoch = t.runEpoch;
             pending.report = result;

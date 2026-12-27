@@ -71,9 +71,9 @@ it("blocks a stale request after projection and before fetch, then sends a fresh
     shouldRevoke = false;
     revoked = (await hub.personality.addForgottenTerm(marker)).added;
   });
-  await hub.personality.saveRelationship({
-    expected: (await hub.identityFiles.read("relationship.md")).version,
-    content: "- Project nickname " + marker, summary: "Fixture",
+  await hub.identityFiles.saveProactivePreferences({
+    expected: (await hub.identityFiles.read("proactive-preferences.md")).version,
+    content: "# 主动提醒偏好\n- 免打扰话题：" + marker, summary: "Fixture",
   });
   await sendAndWait(hub, "First request");
   expect(captures).toHaveLength(1);
@@ -138,7 +138,7 @@ it("replays the image and signed reasoning chain byte-for-byte until revocation 
   await hub.harness.commit(async tx => {
     (await tx.doc(TurnContextDoc, hub.rootConversation.id)).lease!.lastSuccessfulAt = Date.now() - 31 * 60_000;
   }, BG);
-  const file = "identity-agreement.md";
+  const file = "SOUL.md";
   await hub.identityFiles.save({
     file, expected: (await hub.identityFiles.read(file)).version,
     content: "# Updated identity fixture", summary: "Update", dualSignConfirmed: true,
@@ -213,9 +213,9 @@ it("reinjects a once-only block when an installed compaction head folds its last
   const { hub, captures } = await transportFixture(index => respond(index));
   const root = hub.rootConversation;
   const marker = "OnceCatalogMarker";
-  await hub.personality.saveRelationship({
-    expected: (await hub.identityFiles.read("relationship.md")).version,
-    content: "- Project nickname " + marker, summary: "Fixture",
+  await hub.identityFiles.saveProactivePreferences({
+    expected: (await hub.identityFiles.read("proactive-preferences.md")).version,
+    content: "# 主动提醒偏好\n- 免打扰话题：" + marker, summary: "Fixture",
   });
   for (let i = 0; i < 4; i++) await sendAndWait(hub, `Entry ${i} ${"context ".repeat(100)}`);
   await root.waitForIdle(BG);

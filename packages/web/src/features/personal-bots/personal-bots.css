@@ -57,8 +57,8 @@
   position: relative;
   display: flex;
   align-items: center;
-  height: max(var(--kulo-control-height), var(--kulo-navigation-row-height, 36px));
-  min-height: max(var(--kulo-control-height), var(--kulo-navigation-row-height, 36px));
+  height: var(--kulo-nav-entry-height, var(--kulo-control-height));
+  min-height: var(--kulo-nav-entry-height, var(--kulo-control-height));
 }
 
 .kulo-personal-bot-nav-row:not([data-selected="true"]):is(:focus-within, [data-menu-open="true"]) {
@@ -76,12 +76,13 @@
   justify-content: flex-start;
   gap: var(--kulo-control-gap);
   padding: 0 10px;
+  padding-inline-start: var(--kulo-nav-leading, 10px);
   text-align: left;
   font-weight: 400;
 }
 
 .kulo-personal-bot-nav-row[data-selected="true"] .kulo-personal-bot-select {
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .kulo-personal-bot-nav-status {

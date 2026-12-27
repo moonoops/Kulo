@@ -5,6 +5,7 @@ import {
   type Provider, type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { extractOAuthAccountLabelFromCredential } from "./oauth-account-identity.js";
 import { oauthAccountBase } from "./subscription-accounts.js";
 import * as P from "@kulo/protocol";
 import { DEFAULT_MAX_TOKENS, effectiveContextWindow, tokenLimit, type KuloModelConfig } from "./config.js";
@@ -504,6 +505,7 @@ export function serializeProviderCatalogItem(
     modelCatalogSource: opts.modelCatalogSource ?? (opts.builtin ? "preset" : "configured"),
     oauthProviderId: p.auth.oauth ? oauthAccountBase(p.id) : undefined,
     oauthName: p.auth.oauth?.name, oauthLoginLabel: p.auth.oauth?.loginLabel,
+    oauthAccountLabel: opts.authType === "oauth" ? extractOAuthAccountLabelFromCredential(opts.credential) : undefined,
     authenticated: opts.authenticated, authType: opts.authType, authSource: opts.authSource,
     models: allItems.filter((m) => !opts.modelIds || opts.modelIds.has(m.id)),
     configuredModels: opts.configuredModelIds ? allItems.filter((m) => opts.configuredModelIds!.has(m.id)) : undefined,

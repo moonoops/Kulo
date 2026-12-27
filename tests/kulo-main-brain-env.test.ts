@@ -874,7 +874,7 @@ async function createHubCtx(opts: {
     prefix: "kulo-mbp-", provider: "mbp-test", modelId: "mbp-model", enableLocalEnv: true,
     config: { inlineDispatchWaitMs: 0 },
       respond: () => ((apiCalls += 1), textTurn("API reply")),});
-  fs.writeFileSync(path.join(identityDir, "identity-agreement.md"), "# Test Identity\n");
+  fs.writeFileSync(path.join(identityDir, "SOUL.md"), "# Test Identity\n");
   if (opts.mockEnvs !== false)
     stubLocalEnvs(hub, [compEnv(hub.envManager.localEnvId, "MacMini", localEnvRoot),
     compEnv("macbook", "MacBookPro", td("kulo-b4-rem-"), "reverse-ws")], true);
@@ -1248,7 +1248,7 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
           thinkingLevel: "medium", mainBrain: mb() }, roles: {},
             externalClients: { [agyCli.id]: agyCli },
           presentation: { agentName: "Kulo" },}), listProjects: async () => [],
-            readIdentity: async () => ({}),
+            readSoul: async () => ({}),
         onLiveChange: noop, pollIntervalMs: 10,}));
 
     const userId = await appendU(fxAcp.root, "最近有什么新提醒吗？", "req-next-user");
@@ -1683,7 +1683,12 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     await f.send("empty");
     mo((await f.waitF("Antigravity")).live,
       { busy: false, runFailure: { reason: "main_brain" } });
-    is((await f.mbSession(afterAb.conversationId))?.syncedThroughEntryId, beforeEmpty);
+    // A failed in-flight native session cannot be reused. The prior delivery
+    // watermark survives independently and must not advance on empty output.
+    const afterEmpty = await f.hub.harness.snapshot(MainBrainStateDoc, ctx);
+    expect(afterEmpty?.sessions[String(afterAb.conversationId)]).toBeUndefined();
+    expect(beforeEmpty).toBeGreaterThan(0);
+    is(afterEmpty?.watermarks?.[String(afterAb.conversationId)]?.syncedThroughEntryId, beforeEmpty);
 
     let commitRejects = 0;
     const origConv = f.hub.harness.conversation.bind(f.hub.harness);
@@ -2056,7 +2061,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
 
     const zhPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh",
       projects, roles });
-    hasAll(zhPrompt, ["# 动态运行上下文（Kulo）", "默认使用中文回复", "Kulo Monorepo(proj-moco@device-mbp)",
+    hasAll(zhPrompt, ["# 动态运行上下文（Kulo）", "默认使用中文，若用户使用其他语言则严格跟随", "Kulo Monorepo(proj-moco@device-mbp)",
       "isolated_brain", 'kulo_tasks(action="environment")']);
     eq([zhPrompt.length < 32_000], [true]);});
 

@@ -87,8 +87,8 @@ export function echoesForgottenPreference(
 // null removal affects the final merged section, not copies in older deltas.
 export function stripStaleMemory(messages: readonly Message[], active: boolean, clearedAt?: number | null,
   forgotten: readonly ForgottenTermEntry[] = []) {
-  const relationship = messages.findLastIndex(m => m.role === "system" && m.sections?.kulo_relationship !== undefined);
-  const identity = messages.findLastIndex(m => m.role === "system" && m.sections?.kulo_identity !== undefined);
+  const preferences = messages.findLastIndex(m => m.role === "system" && m.sections?.kulo_preferences !== undefined);
+  const identity = messages.findLastIndex(m => m.role === "system" && m.sections?.kulo_soul !== undefined);
   const lastUser = messages.findLastIndex(m => m.role === "user");
   // Lookup results and arguments are private to the request. On a follow-up
   // keep the visible answer, but require a fresh, authorized lookup for raw data.
@@ -130,11 +130,12 @@ export function stripStaleMemory(messages: readonly Message[], active: boolean, 
     // The next tool call may quote the lookup in its intermediate text or
     // reasoning. Keep its invocation and result, and the visible final answer.
     if (m.role === "user" || (m.role === "assistant" && !m.content.some(p => p.type === "toolCall"))) derived = false;
-    if (m.role === "system" && ((i < relationship && m.sections?.kulo_relationship) || (i < identity && m.sections?.kulo_identity))) {
+    if (m.role === "system" && (m.sections?.kulo_relationship !== undefined || (i < preferences && m.sections?.kulo_preferences) || (i < identity && m.sections?.kulo_soul))) {
       result ??= messages.slice(0, i);
       const sections = { ...m.sections };
-      if (i < relationship) delete sections.kulo_relationship;
-      if (i < identity) delete sections.kulo_identity;
+      delete sections.kulo_relationship;
+      if (i < preferences) delete sections.kulo_preferences;
+      if (i < identity) delete sections.kulo_soul;
       result.push({ ...m, sections });
     } else if (hiddenResults.has(i)) {
       derived = true;
@@ -169,15 +170,22 @@ export function withoutForgottenPreferences(messages: readonly Message[], terms:
       changed = true;
       return { ...m, content };
     }
-    if (m.role !== "system" || !m.sections?.kulo_relationship) return m;
-    const original = m.sections.kulo_relationship;
-    const cleaned = original.split("\n").filter(line => {
-      const text = plain(line);
-      return !values.some(v => text.includes(v));
-    }).join("\n");
-    if (cleaned === original) return m;
+    if (m.role !== "system" || (!m.sections?.kulo_preferences && !m.sections?.kulo_relationship)) return m;
+    const sections = { ...m.sections };
+    let localChanged = false;
+    for (const key of ["kulo_preferences", "kulo_relationship"] as const) {
+      const original = sections[key];
+      if (!original) continue;
+      if (key === "kulo_relationship") { delete sections.kulo_relationship; localChanged = true; continue; }
+      const cleaned = original.split("\n").filter(line => {
+        const text = plain(line);
+        return !values.some(v => text.includes(v));
+      }).join("\n");
+      if (cleaned !== original) { sections[key] = cleaned; localChanged = true; }
+    }
+    if (!localChanged) return m;
     changed = true;
-    return { ...m, sections: { ...m.sections, kulo_relationship: cleaned } };
+    return { ...m, sections };
   });
   const kept: Message[] = [];
   for (let i = 0; i < last;) {

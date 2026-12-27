@@ -4,7 +4,7 @@ import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { echoesForgottenPreference } from "./preference-replay.js";
 import { KuloStateDoc } from "./state.js";
-import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, historySearchEnabled } from "./summary-source-doc.js";
 
 /** Applies even to the legacy current-chat tools and voice context. The owner may
  * still manually open the original transcript through the separate chat APIs. */
@@ -20,6 +20,7 @@ export async function historyRevocations(harness: Pick<Harness, "snapshot">, con
   return {
     paused: !!memory?.unverifiedReplica,
     memoryEnabled: memory?.enabled !== false && !memory?.unverifiedReplica,
+    historySearchEnabled: historySearchEnabled(memory),
     revision: [memory?.unverifiedReplica, memory?.clearTargetEpoch, memory?.engineEpoch, consent?.revision,
       personality?.forgottenTerms?.map(t => t.addedAt), Object.keys(revoked), personality?.forgottenPreferences?.length],
     echo(e: EntryRecord, answer: string, question?: string) {

@@ -12,7 +12,10 @@ import { ErrAlert, icon, TopicRow, type TopicRowProps } from "./topic-row";
 import { mergeSavedTopic } from "./topic-tree";
 import "./topic-navigation.css";
 
-export function AgentNavigation({ agents, activeId, activity }: {
+const sidebarAvatarSize = 26;
+
+export function AgentNavigation({ agents, activeId, activity, notices }: {
+  notices?: ReadonlyMap<string, { attentionCount: number; failureCount: number }>;
   agents: WorkspaceAgent[]; activeId: string; activity: SidebarSharedProps["topicActivity"];
 }) {
   const { t } = useI18n();
@@ -21,14 +24,19 @@ export function AgentNavigation({ agents, activeId, activity }: {
     {agents.map((agent) => {
       const selected = activeId === agent.topicId;
       const unread = activity?.[agent.topicId]?.unread;
+      const notice = notices?.get(agent.topicId);
+      const failed = !!notice?.failureCount;
+      const waiting = !!notice?.attentionCount;
       return <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true"
         key={agent.id} data-selected={selected || undefined}>
         <Button variant="ghost" className="kulo-personal-bot-select" onPress={() => openTopic(agent.topicId)}
           aria-current={selected ? "page" : undefined}
-          aria-label={unread ? t(`${agent.name}，有新进度`, `${agent.name}, new progress`) : agent.name}>
-          <WorkspaceAvatar agentId={agent.id} avatar={agent.avatar} size={22} name={agent.name} />
+          aria-label={failed ? t(`${agent.name}，有任务失败`, `${agent.name}, failed task`)
+            : waiting ? t(`${agent.name}，有待处理事项`, `${agent.name}, needs attention`)
+            : unread ? t(`${agent.name}，有新进度`, `${agent.name}, new progress`) : agent.name}>
+          <WorkspaceAvatar agentId={agent.id} avatar={agent.avatar} size={sidebarAvatarSize} name={agent.name} />
           <span className="min-w-0 flex-1 truncate text-left" title={agent.name}>{agent.name}</span>
-          {unread && <span className="kulo-topic-unread" />}
+          {failed ? icon("error", 12, "kulo-topic-failure") : waiting ? icon("schedule", 14, "kulo-topic-attention") : unread && <span className="kulo-topic-unread" />}
         </Button>
         <div className="kulo-personal-bot-nav-actions">
           <Button size="sm" isIconOnly variant="ghost" onPress={() => editAgent(agent.id)}
@@ -74,7 +82,7 @@ export const TopicTreeRow = memo(function TopicTreeRow({
       {icon(expanded ? "chevron-down" : "chevron-right", 14)}
     </Button>
   ) : <span className="kulo-topic-disclosure" aria-hidden="true" />;
-  const portrait = !item && <TopicAvatar title={topic.title} avatar={c?.avatar} members={c?.members ?? ["kulo"]} agents={agents} size={26} />;
+  const portrait = !item && <TopicAvatar title={topic.title} avatar={c?.avatar} members={c?.members ?? ["kulo"]} agents={agents} size={sidebarAvatarSize} />;
   return <>
     <TopicRow {...row} control={control} portrait={portrait} onEdit={() => editTopic(topic.id)}
       onAddItem={item || topic.draft ? undefined : () => editTopic(undefined, topic.id)} />

@@ -4,7 +4,7 @@ import type { EnvManager } from "@kulo/env";
 import { isEffectiveExternalReadOnly, type ConnectionAccessUpdate, type ConnectionDescribeRequest, type ConnectionUseOperation, type TicketRecord } from "@kulo/protocol";
 import type { KuloConnections } from "./connections.js";
 import { getConnectionApplication } from "./connection-applications.js";
-import { assignmentConnections, connectionPermitted, connectionSpeaker, currentConnectionRequest, editableInformation, liveTicketConnections, privateConnectionChat, privateConnectionExecutor, requireAllowedConnection } from "./connection-access.js";
+import { assignmentConnections, connectionPermitted, connectionSpeaker, currentConnectionRequest, liveTicketConnections, privateConnectionChat, privateConnectionExecutor, requireAllowedConnection } from "./connection-access.js";
 import type { getTelegramStatus } from "./push-telegram-status.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import type { McpAppBridgeService } from "./mcp-app-bridge.js";
@@ -94,7 +94,7 @@ export class HubConnectionsBridge {
   async list(caller: ConnectionCaller, context: Context) {
     const { state, scope, privileged, isSettings } = await this.assertCaller(caller, context);
     const mgr = this.#deps.connectionManager, ticket = scope?.ticket;
-    const visible = mgr.listConnectionRecords().filter(e => (isSettings ? editableInformation(e) : connectionPermitted(e, privileged, !!ticket && !scope?.isSubagent)) &&
+    const visible = isSettings ? [] : mgr.listConnectionRecords().filter(e => connectionPermitted(e, privileged) &&
       (!ticket || (ticket.connectionIds?.includes(e.id) && ticket.connectionRevisions?.[e.id] === e.revision)));
     const connections = visible.map(({ mcpTools = [], mcpArgs, mcpCwd, error, ...e }) => {
       if (e.kind !== "mcp") return e;
@@ -105,7 +105,7 @@ export class HubConnectionsBridge {
     const requests = !ticket && privileged ? mgr.listConnectionRequests().filter(r => {
       const t = state?.tickets[r.ticketId];
       return t && ticketOrigin(t) === caller.conversationId && currentConnectionRequest(t, r) && isTicketUnfinished(t)
-        && r.status === "pending" && visible.some(e => e.id === r.connectionId && connectionPermitted(e, privateConnectionExecutor(t.memberExecution), true));
+        && r.status === "pending" && visible.some(e => e.id === r.connectionId && connectionPermitted(e, privateConnectionExecutor(t.memberExecution)));
     }) : [];
     return { connections, applications, requests, grantedConnectionIds: ticket ? visible.map(e => e.id) : [],
       channels: ticket || isSettings ? [] : this.#deps.telegramStatus?.(privileged) ?? [] };
@@ -115,9 +115,7 @@ export class HubConnectionsBridge {
     const verified = await this.#assertMain(caller, context, "只有主模型可以整理连接卡片。", true);
     context.abortSignal?.throwIfAborted();
     if (!verified.isSettings) return this.#deps.connectionManager.describe(input);
-    const record = this.#deps.connectionManager.getConnectionRecord(input.id);
-    check(editableInformation(record) && (!input.category || input.category === "information"), "设置助手只能整理普通资料。");
-    return this.#deps.settingsAssistant.describeConnection(input);
+    bad("设置助手不能修改连接。");
   }
 
   // The storage layer invalidates grants and pending requests atomically.
@@ -159,14 +157,14 @@ export class HubConnectionsBridge {
     const { scope, speaker, privileged, isSettings } = initial;
     check(!isSettings, "设置助手不能读取连接数据。");
     const ticket = scope?.ticket, id = input.connectionId;
-    const conn = requireAllowedConnection(mgr, id, privileged, !!ticket && !scope?.isSubagent);
+    const conn = requireAllowedConnection(mgr, id, privileged);
     if (ticket) {
       check(ticket.connectionIds?.includes(id), "尚未获得这个连接的任务授权。");
       check(ticket.connectionRevisions?.[id] === conn.revision, "任务连接授权已变更。");
     }
     const assertActive = async () => {
       const cur = await this.assertCaller(caller, context);
-      const live = requireAllowedConnection(mgr, id, cur.privileged, !!cur.scope && !cur.scope.isSubagent);
+      const live = requireAllowedConnection(mgr, id, cur.privileged);
       check(cur.speaker === speaker && !cur.isSettings && live.revision === conn.revision && (!cur.scope ||
         cur.scope.ticket.connectionIds?.includes(id) && cur.scope.ticket.connectionRevisions?.[id] === conn.revision), "连接授权已失效。");
     };
@@ -185,7 +183,7 @@ export class HubConnectionsBridge {
     check(caller.kind === "worker" && !caller.isSubagent, "连接权限申请只能由顶层 Worker 发起。");
     const { scope, state, privileged } = await this.assertCaller(caller, context), mgr = this.#deps.connectionManager;
     check(scope && !scope.isSubagent && privateConnectionChat(state, ticketOrigin(scope.ticket)), "只有主对话可以分配连接。");
-    const conn = requireAllowedConnection(mgr, input.connectionId, privileged, true);
+    const conn = requireAllowedConnection(mgr, input.connectionId, privileged);
     if (conn && scope!.ticket.connectionIds?.includes(input.connectionId) && scope!.ticket.connectionRevisions?.[input.connectionId] === conn.revision) {
       return { status: "approved", connectionId: input.connectionId };
     }
@@ -218,7 +216,7 @@ export class HubConnectionsBridge {
       if (!cur || !isTicketUnfinished(cur) || cur.waiting?.waitToken !== req.id) return;
       const conn = mgr.getConnectionRecord(req.connectionId);
       const ok = approved && mgr.getRequest(req.id)?.status === "approved" && currentConnectionRequest(cur, req) &&
-        conn && connectionPermitted(conn, privateConnectionExecutor(cur.memberExecution), true) && privateConnectionChat(live, ticketOrigin(cur));
+        conn && connectionPermitted(conn, privateConnectionExecutor(cur.memberExecution)) && privateConnectionChat(live, ticketOrigin(cur));
       if (ok && conn) {
         await attachTicketConns(tx, mgr, cur, [req.connectionId], { [req.connectionId]: conn.revision });
         if (cur.workerConversationId) await injectEventToolsInTx(tx, cur.workerConversationId, ["kulo_connections", "kulo_connection_use"]);

@@ -1,5 +1,5 @@
 /**
- * Kulo Identity & Relationship Document Storage & Context Reader (`identity-agreement.md`, `relationship.md`).
+ * Kulo Identity & Proactive Preference Document Storage & Context Reader (`SOUL.md`, `proactive-preferences.md`).
  * Strictly private to the Root Kulo Orchestrator; background Workers never read or receive these documents.
  */
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
@@ -48,7 +48,7 @@ interface Snapshot { bytes: Buffer; exists: boolean; sha256: string | null }
 class InvalidBackup extends Error {}
 
 const LIMIT = 65_536, META_LIMIT = 8192, DEFAULT_BACKUP_LIMIT = 200, DEFAULT_BACKUP_BYTES = 16_777_216;
-const BACKUP_RE = /^(identity-agreement|relationship|proactive-preferences)\.md\.(\d{8}T\d{9}Z)\.([a-f0-9]{64})\.([a-f0-9]{32})\.bak$/;
+const BACKUP_RE = /^(SOUL|proactive-preferences)\.md\.(\d{8}T\d{9}Z)\.([a-f0-9]{64})\.([a-f0-9]{32})\.bak$/;
 const OPEN_DIR = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const OPEN_FILE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
@@ -79,7 +79,7 @@ function decodeUtf8(bytes: Buffer): string {
   catch { throw unavailable(); }
 }
 
-type DirectSaveIdentityFile = "relationship.md" | "proactive-preferences.md";
+type DirectSaveIdentityFile = "proactive-preferences.md";
 
 function parseMutationBase(value: unknown, kind: "write" | "rollback", directFile?: DirectSaveIdentityFile) {
   if (!isRecord(value)) throw invalid();
@@ -599,10 +599,8 @@ export class KuloIdentityFiles {
   }
 
   save = (value: unknown) => this.#saveInternal(value);
-  saveRelationship = (value: unknown) => this.#saveInternal(value, "relationship.md");
   saveProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) => this.#saveInternal(value, "proactive-preferences.md", lockHooks);
   rollback = (value: unknown) => this.#rollbackInternal(value);
-  rollbackRelationship = (value: unknown) => this.#rollbackInternal(value, "relationship.md");
   rollbackProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) => this.#rollbackInternal(value, "proactive-preferences.md", lockHooks);
 
   async #saveInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {

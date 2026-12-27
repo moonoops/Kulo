@@ -3,6 +3,7 @@ import { Button, Spinner } from "@heroui/react";
 import type { ChatDisplayItem } from "@kulo/protocol";
 import { useI18n } from "../../kulo-i18n";
 import { sameResponseAuthor } from "./chat-bubble-layout";
+import { sameSpeechSegment } from "./speech-segments";
 import "./chat-ui.css";
 
 export interface ConversationDestination { topicId: string; messageId?: number; assetId?: string }
@@ -28,6 +29,7 @@ export function visibleMessageId(
   }
   if ((original?.role !== "assistant" && original?.role !== "dispatch") || original.responseId === undefined) return undefined;
   return rendered.find((item) => item.role === "assistant" && item.responseId === original.responseId
+    && sameSpeechSegment(original.speech, item.speech)
     && (original.role === "dispatch" || sameResponseAuthor(item.author, original.author)))?.id;
 }
 

@@ -7,7 +7,6 @@ import { CollaborationContext } from "../collaboration/context";
 import { BuiltinMemorySection, MemorySettingsPanel } from "./builtin-memory-section";
 import * as card from "./external-agent-connect-card";
 import { ExternalClientsList, ExternalClientsModule } from "./external-agents-list";
-import { IdentityModule } from "./identity-module";
 import { advanceSettingsAssistantPageScope, getSettingsAssistantShortcuts } from "./settings-assistant-actions";
 import { SETTINGS_MODULES } from "./settings-helpers";
 
@@ -214,8 +213,8 @@ describe("external agents, connect cards, and Agent settings", () => {
   });
 });
 
-describe("built-in memory settings and IdentityModule", () => {
-  it("renders built-in memory controls, failover/loading states, MemorySettingsPanel & IdentityModule", () => {
+describe("built-in memory settings", () => {
+  it("renders built-in memory controls, failover/loading states, and MemorySettingsPanel", () => {
     const activeSt: P.BuiltinMemoryStateView = {
       enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null,
     };
@@ -284,10 +283,5 @@ describe("built-in memory settings and IdentityModule", () => {
 
     const panelHtml = ssr(<MemorySettingsPanel connected initialState={activeSt} />);
     has(panelHtml, ["记忆选项", "启用记忆", "清除记忆"], ["长期偏好", "还没有保存的偏好", "Hindsight"]);
-
-    const idHtml = ssr(<IdentityModule settings={makeSettings()} onSettingsUpdated={noop} />);
-    has(idHtml, ["身份约定", "协作关系", "主动提醒偏好", "长期记忆", "近期工作", "记忆选项"], ["工作台名称", "Hindsight"]);
-    cnt(idHtml, /data-inert="true"/g, 4);
-    has(idHtml, [], ["自动更新协作关系", "更新间隔"]);
   });
 });

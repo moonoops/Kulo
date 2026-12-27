@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Api, AssistantMessageEvent, Credential, CredentialStore, Model, Provider, StreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { lazyStream } from "@earendil-works/pi-ai/api/lazy";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { extractOAuthAccountLabelFromCredential, persistedOAuthAccountLabel } from "./oauth-account-identity.js";
 
 // Existing subscriptions keep their original provider ID. Additional accounts have
 // a distinct provider ID everywhere pi-ai keys credentials, models and caches.
@@ -21,7 +22,13 @@ export function withOAuthAccountNames(store: CredentialStore, initialName: (id: 
       const next = await update(current);
       if (next?.type !== "oauth") return next;
       const name = oauthAccountName(current) ?? initialName(id);
-      return name ? { ...next, kuloConnectionName: name } : next;
+      const freshLabel = extractOAuthAccountLabelFromCredential(next, { includePersisted: false });
+      const accountLabel = freshLabel ?? persistedOAuthAccountLabel(next) ?? persistedOAuthAccountLabel(current);
+      return {
+        ...next,
+        ...(name ? { kuloConnectionName: name } : {}),
+        ...(accountLabel ? { kuloAccountLabel: accountLabel } : {}),
+      };
     }, options),
   };
 }

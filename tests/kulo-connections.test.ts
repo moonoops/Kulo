@@ -519,68 +519,48 @@ describe("custom & ordinary information cards", () => {
     eq(fs.existsSync(path.join(uf.stateDir, "connections.json")), false);
   });
 
-  it("ordinary information provenance, reclassification & secret filtering", async () => {
+  it("retires ordinary information cards while safely migrating legacy records", async () => {
     const f = connFx();
     const m = f.mgr;
-    const read = (mgr: KuloConnections, t: string, ep: number, id: string, readOnly?: boolean) =>
-      mgr.use(t, ep, id, { kind: "information", action: "read" }, readOnly ? { readOnly } : undefined);
-    const submit = async (prep: Parameters<KuloConnections["prepare"]>[0], body: CSave) =>
-      m.submitInput((await m.prepare(prep)).id, prep.clientId, body);
-    const i1 = await submit({ clientId: "hw", kind: "custom", category: "information", name: "资料" }, {
-      name: "资料", kind: "custom", credentialFields: cf(["addr", "地址"], ["pref", "偏好"]),
-      secrets: { addr: "合成路 123 号", pref: "不放辣椒" },
-    });
-    const i2 = await submit({ clientId: "hw", connectionId: i1.id }, { ...i1, expectedRevision: i1.revision, secrets: { pref: "少放盐" } });
-    m.grant("Ti", 1, [i1.id]);
-    eq([i2.canReadInformation, m.redact("少放盐")], [true, "少放盐"]);
-    expect((await read(m, "Ti", 1, i1.id)).output).toMatch(/合成路 123 号.*少放盐/s);
-    const prot = await m.save({ name: "受保护", kind: "custom", secrets: { proof: "opq-prot-sec" } });
-    const mv = await submit(
-      { clientId: "hw", connectionId: prot.id },
-      { ...prot, category: "information", credentialFields: cf(["proof", "内容"]), secrets: {} },
-    );
-    const b64 = await submit(
-      { clientId: "hw", connectionId: prot.id },
-      { ...mv, secrets: { proof: Buffer.from("opq-prot-sec").toString("base64") } },
-    );
-    eq([mv.canReadInformation, b64.canReadInformation], [false, false]);
+    await rThr(m.save({ name: "资料", kind: "custom", category: "information" as never, secrets: { content: "x" } }));
+    await rThr(m.prepare({ clientId: "hw", kind: "custom", category: "information" as never, name: "资料" }));
+    const prot = await m.save({ name: "自定义", kind: "custom", secrets: { proof: "opq-prot-sec" } });
+    await rThr(m.describe({ id: prot.id, expectedRevision: prot.revision, category: "information" as never }));
+
+    const fact = "上海市合成路 123 号 8 楼";
+    eq((await m.processText(`请记住我的办公室地址是${fact}`, { requestId: "rem1" })).saved, false);
+    for (const msg of [
+      "请记住我的要求：把代码保存到 app.ts", "请记住我的设置是修改项目配置文件", "请把这段代码保存到 app.ts",
+    ]) eq((await m.processText(msg)).saved, false);
+    m.rememberSecrets(["opq-known-cred"]);
+    expect((await m.processText("请记住我的备注是opq-known-cred", { requestId: "u1" })).text).not.toContain("opq-known-cred");
+
+    const legacyId = "connection-11111111-1111-4111-8111-111111111111";
     const meta = path.join(f.stateDir, "connections.json");
-    const doc = readJson<{ connections: Record<string, Rec> }>(meta);
-    doc.connections[prot.id]!.canReadInformation = true;
-    delete doc.connections[i1.id]!.category;
+    const doc = readJson<{ connections: Record<string, Rec>; inputs: Record<string, Rec> }>(meta);
+    doc.connections[legacyId] = {
+      id: legacyId, revision: 1, name: "旧资料", kind: "custom", category: "information",
+      canReadInformation: true, status: "saved", hasCredential: true, secretFields: ["content"],
+      credentialRef: `connection:${legacyId}`, createdAt: 1, updatedAt: 1,
+    };
+    doc.inputs["connection-input-legacy"] = {
+      id: "connection-input-legacy", clientId: "hw", category: "information", kind: "custom",
+      status: "pending", createdAt: Date.now(),
+    };
     writeJson(meta, doc);
+    await f.vault.set(`connection:${legacyId}`, {
+      content: "合成路旧备注 opq-legacy-sec", __binding: JSON.stringify(["custom", "", ""]), __informationReadable: "1",
+    });
+
     const re = f.reopen();
     await re.initialize();
     const rs = (await re.snapshot()).connections;
-    eq([rs.find((c) => c.id === prot.id)?.canReadInformation, rs.find((c) => c.id === i1.id)?.category], [false, "credential"]);
-    re.grant("Ti", 2, [prot.id]);
-    await rej(read(re, "Ti", 2, prot.id), "information_protected");
-    await rThr(re.save({
-      name: "伪造", kind: "custom", category: "information", secrets: { __informationReadable: "1", content: "x" },
-    }), "凭据字段无效");
-    const f2 = connFx();
-    const m2 = f2.mgr;
-    const fact = "上海市合成路 123 号 8 楼";
-    await m2.processText(`请记住我的办公室地址是${fact}`, { requestId: "rem1" });
-    const fc = (await m2.snapshot()).connections[0]!;
-    mo(fc, { category: "information", name: "办公室地址", canReadInformation: true });
-    eq((await f2.vGet(fc.id))?.__informationReadable, "1");
-    await rej(read(m2, "Tf", 1, fc.id), "access_denied");
-    m2.grant("Tf", 1, [fc.id]);
-    expect((await read(m2, "Tf", 1, fc.id, true)).output).toContain(fact);
-    const d2 = await desc(m2, fc, { name: "地址2", credentialFields: cf(["content", "内容"]) });
-    const unch = await upd(m2, d2, { secrets: {} });
-    const man = await upd(m2, unch, { secrets: { content: "manual-val" } });
-    eq([unch.canReadInformation, man.canReadInformation], [true, false]);
-    for (const msg of [
-      "请记住我的要求：把代码保存到 app.ts", "请记住我的设置是修改项目配置文件", "请把这段代码保存到 app.ts",
-    ]) eq((await m2.processText(msg)).saved, false);
-    m2.rememberSecrets(["opq-known-cred"]);
-    expect((await m2.processText("请记住我的备注是opq-known-cred", { requestId: "u1" })).text).not.toContain("opq-known-cred");
-    const lat = await m2.processText("请记住我的备注是opq-later-val", { requestId: "l1" });
-    m2.grant("Tf", 2, [lat.connectionIds[0]!]);
-    m2.rememberSecrets(["opq-later-val"]);
-    expect((await read(m2, "Tf", 2, lat.connectionIds[0]!)).output).not.toContain("opq-later-val");
+    const legacy = rs.find((c) => c.id === legacyId)!;
+    eq([legacy.category, "canReadInformation" in legacy], ["credential", false]);
+    eq((await re.snapshot("hw")).inputs, []);
+    eq(re.redact("合成路旧备注"), "合成路旧备注");
+    re.grant("Ti", 1, [legacyId]);
+    await rej(re.use("Ti", 1, legacyId, { kind: "information", action: "read" } as never), "adapter_unavailable");
   });
 });
 

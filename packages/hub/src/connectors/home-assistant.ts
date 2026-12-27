@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type dns from "node:dns";
 import WebSocket from "ws";
 import type {
@@ -6,15 +6,16 @@ import type {
   HomeAssistantSentinelConfig, HomeAssistantSnapshot, RawConnectorEvent,
 } from "@kulo/protocol";
 import type { AssistantLedger } from "../assistant-ledger.js";
+import type { DeviceAlertInput, DeviceAlertPermit, PrepareDeviceAlert } from "../device-alert.js";
 import type { LocalConnectionVault } from "../connection-vault.js";
 import { SerialQueue } from "../core/json-store.js";
 import { KuloHttpError } from "../core/errors.js";
 import { asRecord, compact, readNonEmptyString } from "../core/validation.js";
 import { isPrivateIpAddress, isPrivateIpv4, isPrivateIpv6 } from "../net-policy.js";
 import {
-  assertSafeHaServiceCall, assertSafeHaServiceCallDeep, curateHomeAssistantEntities, isBlockedPhysicalEntity,
+  assertSafeHaServiceCall, assertSafeHaServiceCallDeep, curateHomeAssistantEntities, extractHaTargets, isBlockedPhysicalEntity,
   isSomeoneHome, sanitizeServiceData, SPEAKER_TEXT_PATTERN, validateHaAutomationDraft,
-  type HaRegistryMetadata, type RawHaState, type ValidatedAutomationDraft,
+  type HaRegistryMetadata, type HaServiceCallCheckInput, type RawHaState, type ValidatedAutomationDraft,
 } from "./ha-automation.js";
 import {
   adviseHaMigration, deployHaLocalContainer, directLanRequestRaw, HaLanAudioRelay,
@@ -42,11 +43,12 @@ export const DEFAULT_HA_ANNOUNCE_CONFIG: HomeAssistantAnnounceConfig = {
   overrideQuietForCritical: true, quietHours: { start: "23:00", end: "08:00" }, minUrgency: "high",
 };
 
-export function normalizeHaAnnounceConfig(raw?: Partial<HomeAssistantAnnounceConfig>): HomeAssistantAnnounceConfig {
+export function normalizeHaAnnounceConfig(raw?: Partial<HomeAssistantAnnounceConfig>, hubSchedule = false): HomeAssistantAnnounceConfig {
   const hhmm = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  // Only an explicitly configured speaker schedule can further limit the Hub policy.
   const quietHours = raw?.quietHours && hhmm.test(raw.quietHours.start) && hhmm.test(raw.quietHours.end)
     ? { start: raw.quietHours.start, end: raw.quietHours.end }
-    : raw?.quietHours === undefined ? DEFAULT_HA_ANNOUNCE_CONFIG.quietHours : undefined;
+    : !hubSchedule && raw?.quietHours === undefined ? DEFAULT_HA_ANNOUNCE_CONFIG.quietHours : undefined;
   return compact({
     enabled: raw?.enabled !== false,
     defaultSpeakerEntityId: typeof raw?.defaultSpeakerEntityId === "string" && raw.defaultSpeakerEntityId.includes(".") ? raw.defaultSpeakerEntityId.trim() : undefined,
@@ -66,6 +68,8 @@ export interface HomeAssistantServiceHost {
   rememberToken?: (token: string) => void;
   actionBinding?: () => Promise<AssistantPendingActionBinding | undefined>;
   onStatusChanged?: () => Promise<void>;
+  canAnnounce?: () => Promise<boolean>;
+  prepareDeviceAlert?: PrepareDeviceAlert;
   redact(text: string): string;
   onAlertEvent?: (event: RawConnectorEvent) => void;
   onSituationResolved?: (situationKey: string) => void;
@@ -98,6 +102,12 @@ const assertConfigId = (raw: string, pre = false, msg = "自动化配置 ID 无�
 
 interface PendingWs { resolve: (v: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
 
+class AnnouncementSilenced extends Error {
+  readonly preDispatch = true;
+  readonly code = "quiet_hours";
+  constructor() { super("处于免打扰时段或无法确认设置，未发送提醒。"); }
+}
+
 export class HomeAssistantService {
   readonly #host: HomeAssistantServiceHost;
   readonly #configQueue = new SerialQueue();
@@ -105,7 +115,6 @@ export class HomeAssistantService {
   readonly #sentinel: HomeAssistantSentinel | null;
   readonly #registry: HaRegistryMetadata = { areas: new Map(), devices: new Map(), entities: new Map() };
   readonly #wsPending = new Map<number, PendingWs>();
-  readonly #announceTs: number[] = [];
   readonly #announceBySit = new Map<string, number>();
   #entities = new Map<string, HomeAssistantEntityView>();
   #sync = { total: 0, filtered: 0, mcp: false, at: undefined as number | undefined, err: undefined as string | undefined };
@@ -136,6 +145,9 @@ export class HomeAssistantService {
 
   get sentinel(): HomeAssistantSentinel | null { return this.#sentinel; }
   #now() { return this.#host.now?.() ?? Date.now(); }
+  #announceConfig(raw?: Partial<HomeAssistantAnnounceConfig>) {
+    return normalizeHaAnnounceConfig(raw, !!this.#host.prepareDeviceAlert);
+  }
   async #readToken(cfg: HomeAssistantPersistedConfig): Promise<string | undefined> {
     if (!cfg.baseUrl) return;
     try {
@@ -233,7 +245,7 @@ export class HomeAssistantService {
       await this.#host.saveConfig(compact({
         enabled: nextEnabled, baseUrl: nextBaseUrl, bindingId,
         sentinel: input.sentinel ? normalizeHaSentinelConfig({ ...normalizeHaSentinelConfig(prev.sentinel), ...input.sentinel }) : prev.sentinel,
-        announce: input.announce ? normalizeHaAnnounceConfig({ ...normalizeHaAnnounceConfig(prev.announce), ...input.announce }) : prev.announce,
+        announce: input.announce ? this.#announceConfig({ ...this.#announceConfig(prev.announce), ...input.announce }) : prev.announce,
       }));
     } catch (error) {
       if (changing) await (before ? vault!.set(HA_VAULT_KEY, before) : vault!.delete(HA_VAULT_KEY));
@@ -311,20 +323,26 @@ export class HomeAssistantService {
     triggerSource: "user_direct" | "user_confirmed_l2" | "external_untrusted";
   }): Promise<{ ok: boolean; states?: unknown }> {
     const generation = this.#generation;
+    const announcements: HaServiceCallCheckInput[] = [];
     const cleanData = sanitizeServiceData(input.serviceData);
     const normEntityId = input.entityId?.trim() ? input.entityId.trim().toLowerCase() : undefined;
     await assertSafeHaServiceCallDeep({
       domain: input.domain, service: input.service, entityId: normEntityId,
       deviceClass: normEntityId ? (this.#entities.get(normEntityId) ?? this.#entities.get(input.entityId!.trim()))?.deviceClass : undefined,
       serviceData: cleanData, triggerSource: input.triggerSource,
-      context: { entities: this.#entities, stale: this.#entities.size > 0 ? this.isStale() : false, fetchScriptConfig: (s) => this.#fetchScriptConfig(s) },
+      context: {
+        entities: this.#entities, stale: this.#entities.size > 0 ? this.isStale() : false,
+        fetchScriptConfig: (s) => this.#fetchScriptConfig(s), onAnnouncement: action => announcements.push(action),
+      },
     });
     const { baseUrl, token } = await this.#requireConnection();
     if (this.#closed || generation !== this.#generation) throw preDispatchError("Home Assistant 连接已变更。");
     const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
     if (!/^[a-z0-9_]{1,40}$/.test(domain) || !/^[a-z0-9_]{1,64}$/.test(service)) throw preDispatchError("Home Assistant 服务名格式无效。");
+    const beforeDispatch = announcements.length ? await this.#prepareServiceAlert(generation, announcements) : undefined;
     const res = await this.#lanReq(baseUrl, `/api/services/${domain}/${service}`, {
       method: "POST", token, body: compact({ ...(cleanData ?? {}), entity_id: normEntityId }), timeoutMs: 10_000,
+      beforeDispatch,
     });
     if (!isOk(res.status)) throw new KuloHttpError(res.status, "ha_service_failed", `Home Assistant 执行失败 (HTTP ${res.status})`);
     let states: unknown;
@@ -494,27 +512,76 @@ export class HomeAssistantService {
       (e) => e.domain === "media_player" || (e.domain === "text" && (SPEAKER_TEXT_PATTERN.test(e.entityId) || SPEAKER_TEXT_PATTERN.test(e.name))),
     );
   }
+  async #prepareServiceAlert(generation: number, actions: HaServiceCallCheckInput[]) {
+    const call = actions[0]!, data = call.serviceData;
+    const key = call.domain.trim().toLowerCase() + "." + call.service.trim().toLowerCase();
+    const targets = extractHaTargets(call.entityId, data, call.target);
+    const speakers = extractHaTargets(undefined, { entity_id: data?.media_player_entity_id }).entityIds;
+    const recipients = extractHaTargets(undefined, { entity_id: data?.target }).entityIds;
+    const ids = speakers.length ? speakers : [...targets.entityIds, ...targets.deviceIds];
+    const target = ids.length === 1 && /^[a-z0-9_.-]{1,160}$/i.test(ids[0]!) ? ids[0]! : key;
+    // Never pass through URLs, raw service payloads, script parameters or credentials.
+    const plain = [data?.title, data?.message, data?.text, data?.value].filter(v => typeof v === "string").join(" ");
+    const text = sanitizeAnnounceText(plain, s => this.#host.redact(s)) || key;
+    const auth = await this.#prepareAnnouncement(generation, { eventId: randomUUID(), target, kind: "ha_service", text });
+    if (auth.smart && (actions.length > 1 || ids.length > 1 || ids.includes("all") ||
+        targets.areaIds.length || targets.floorIds.length || targets.labelIds.length ||
+        recipients.length > 1 || recipients.includes("all"))) throw new AnnouncementSilenced();
+    return auth.beforeDispatch;
+  }
+
+  async #prepareAnnouncement(generation: number, alert: Omit<DeviceAlertInput, "createdAt" | "expiresAt">) {
+    const current = () => !this.#closed && this.#generation === generation;
+    const review = this.#host.prepareDeviceAlert;
+    let permit: DeviceAlertPermit | undefined;
+    if (!current()) throw new AnnouncementSilenced();
+    if (review) {
+      const createdAt = this.#now();
+      try { permit = await review({ ...alert, createdAt, expiresAt: createdAt + 90_000 }); }
+      catch { console.warn("[HomeAssistant] Notification policy could not be verified."); }
+      if (!permit || !current()) throw new AnnouncementSilenced();
+    }
+    // Recheck the same grant after DNS and synthesis, and before serving each LAN audio range.
+    const beforeDispatch = async () => {
+      try {
+        const allowed = permit ? await permit.recheck() && permit.isCurrent() : await this.#host.canAnnounce?.();
+        if (allowed === true && current()) return;
+      } catch { console.warn("[HomeAssistant] Notification policy could not be verified."); }
+      throw new AnnouncementSilenced();
+    };
+    await beforeDispatch();
+    return { smart: permit?.eventId !== undefined, beforeDispatch };
+  }
+
   async announce(input: {
     text: string; speakerEntityId?: string; urgency?: "low" | "normal" | "high"; critical?: boolean; situationId?: string; force?: boolean;
   }): Promise<{ ok: boolean; skippedReason?: string; channel?: "kulo_tts_lan" | "ha_text" | "ha_tts"; speakerEntityId?: string }> {
+    try { return await this.#announce(input); }
+    catch (error) {
+      if (error instanceof AnnouncementSilenced) return { ok: false, skippedReason: error.code };
+      throw error;
+    }
+  }
+
+  async #announce(input: Parameters<HomeAssistantService["announce"]>[0]): ReturnType<HomeAssistantService["announce"]> {
+    const generation = this.#generation;
     const cfg = await this.#host.persistedConfig();
     if (!cfg.enabled || !cfg.baseUrl) return { ok: false, skippedReason: "ha_disabled" };
-    const acfg = normalizeHaAnnounceConfig(cfg.announce), now = this.#now();
+    const acfg = this.#announceConfig(cfg.announce), now = this.#now();
     if (!input.force) {
       const urgency = input.urgency ?? (input.critical ? "high" : "normal");
-      while (this.#announceTs.length && now - this.#announceTs[0]! >= 60_000) this.#announceTs.shift();
+      for (const [id, sent] of this.#announceBySit) if (now - sent >= 300_000) this.#announceBySit.delete(id);
       const hit = ([
         [!acfg.enabled, "announce_disabled"],
         [!input.critical && acfg.minUrgency === "high" && urgency !== "high", "below_urgency_threshold"],
         [!input.critical && acfg.onlyWhenHome && !isSomeoneHome(this.#entities.values()), "nobody_home"],
         [(!input.critical || !acfg.overrideQuietForCritical) && isWithinQuietHours(now, acfg.quietHours), "quiet_hours"],
-        [Boolean(input.situationId && now - (this.#announceBySit.get(input.situationId) ?? 0) < 300_000), "situation_cooldown"],
-        [this.#announceTs.length >= 2, "rate_limited"],
       ] as Array<[boolean, string]>).find(([c]) => c);
       if (hit) return { ok: false, skippedReason: hit[1] };
     }
     const cleanText = sanitizeAnnounceText(input.text, (s) => this.#host.redact(s));
     if (!cleanText) return { ok: false, skippedReason: "empty_text" };
+    const dedupe = input.situationId && createHash("sha256").update(JSON.stringify([input.situationId, cleanText])).digest("hex");
     const speakers = this.#listSpeakers(), media = speakers.filter((s) => s.domain === "media_player"), texts = speakers.filter((s) => s.domain === "text");
     const exp = input.speakerEntityId?.trim() || acfg.defaultSpeakerEntityId;
     const chosenMedia = exp?.startsWith("media_player.")
@@ -525,26 +592,43 @@ export class HomeAssistantService {
       : texts.length === 1 ? texts[0] : texts.find((s) => chosenMedia?.deviceId && s.deviceId === chosenMedia.deviceId) ?? texts[0];
     if (!chosenMedia && !chosenText) return { ok: false, skippedReason: "no_speaker_found" };
     const { baseUrl, token } = await this.#requireConnection();
-    const postOk = (p: string, body: Record<string, unknown>) =>
-      this.#lanReq(baseUrl, p, { method: "POST", token, body, timeoutMs: 8_000 }).then((r) => isOk(r.status), () => false);
-    const succeed = (channel: "kulo_tts_lan" | "ha_text" | "ha_tts", speakerEntityId: string) => {
-      this.#announceTs.push(now);
-      if (input.situationId) this.#announceBySit.set(input.situationId, now);
-      return { ok: true, channel, speakerEntityId };
-    };
     const lanEp = this.#host.lanHttpEndpoint?.();
     const lanIp = acfg.useKuloVoiceTts && chosenMedia && this.#host.synthesizeTts && this.#host.lanAudioRelay && lanEp?.lanReachable && lanEp.port > 0
       ? selectPhysicalLanIpv4(cfg.baseUrl) : undefined;
-    if (lanIp && chosenMedia) {
+    const target = exp || (lanIp && chosenMedia ? chosenMedia.entityId : chosenText?.entityId ?? chosenMedia!.entityId);
+    const { smart, beforeDispatch } = await this.#prepareAnnouncement(generation, {
+      eventId: input.situationId ? "situation:" + input.situationId : randomUUID(), target, kind: "ha_announce", text: cleanText,
+    });
+    // Smart permits already deduplicate the source event, even when two events have identical private previews.
+    if (!smart && dedupe && !input.force && this.#announceBySit.has(dedupe)) return { ok: false, skippedReason: "situation_cooldown" };
+    let attempted = false;
+    const postOk = (speaker: string, p: string, body: Record<string, unknown>) => {
+      // A smart exception is for one speaker and one POST. A network failure might still mean it played.
+      if (smart && (attempted || speaker !== target)) return false;
+      attempted = true;
+      return this.#lanReq(baseUrl, p, { method: "POST", token, body, timeoutMs: 8_000, beforeDispatch })
+        .then((r) => isOk(r.status), (error) => {
+          if (error instanceof AnnouncementSilenced) throw error;
+          return false;
+        });
+    };
+    const succeed = (channel: "kulo_tts_lan" | "ha_text" | "ha_tts", speakerEntityId: string) => {
+      if (dedupe) this.#announceBySit.set(dedupe, now);
+      return { ok: true, channel, speakerEntityId };
+    };
+    if (lanIp && chosenMedia && (!smart || chosenMedia.entityId === target)) {
       try {
         const synth = await this.#host.synthesizeTts!(cleanText);
         if (synth && synth.bytes.byteLength > 0) {
-          const clipId = this.#host.lanAudioRelay!.store(synth.bytes, synth.mimeType);
-          if (await postOk("/api/services/media_player/play_media", {
+          const clipId = this.#host.lanAudioRelay!.store(synth.bytes, synth.mimeType, beforeDispatch);
+          if (await postOk(chosenMedia.entityId, "/api/services/media_player/play_media", {
             entity_id: chosenMedia.entityId, media_content_id: `http://${lanIp}:${lanEp!.port}/_ha-tts/${clipId}`, media_content_type: "music",
           })) return succeed("kulo_tts_lan", chosenMedia.entityId);
         }
-      } catch { /* fallback */ }
+      } catch (error) {
+        if (error instanceof AnnouncementSilenced) throw error;
+        // An unavailable LAN relay may fall back to the HA speaker services.
+      }
     }
     type Attempt = ["ha_text" | "ha_tts", string, string, Record<string, unknown>];
     const attempts: Attempt[] = [
@@ -554,7 +638,7 @@ export class HomeAssistantService {
         ["ha_tts", chosenMedia.entityId, "/api/services/tts/speak", { media_player_entity_id: chosenMedia.entityId, message: cleanText, cache: false }] as Attempt,
       ] : []),
     ];
-    for (const [channel, speakerId, endpoint, body] of attempts) if (await postOk(endpoint, body)) return succeed(channel, speakerId);
+    for (const [channel, speakerId, endpoint, body] of attempts) if (await postOk(speakerId, endpoint, body)) return succeed(channel, speakerId);
     return { ok: false, skippedReason: "speaker_service_failed" };
   }
 
@@ -574,7 +658,7 @@ export class HomeAssistantService {
       automationCount: pos(this.listAutomations().length), speakerCount: pos(this.#listSpeakers().length),
       wsConnected: this.#wsConnected, stale: stale ? true : undefined, staleReason: stale ? this.#staleReason() : undefined,
       lastSyncAt: this.#sync.at, error: this.#sync.err,
-      sentinel: normalizeHaSentinelConfig(cfg.sentinel), announce: normalizeHaAnnounceConfig(cfg.announce),
+      sentinel: normalizeHaSentinelConfig(cfg.sentinel), announce: this.#announceConfig(cfg.announce),
       migration: options.includeMigration ? await this.adviseMigration() : undefined,
     });
   }

@@ -41,7 +41,6 @@ export async function restorationScope(tx: Tx) {
     || Object.keys(continuity.commitments ?? {}).length > 0
     || Object.keys(convergence.plans ?? {}).length > 0
     || Object.keys(convergence.externalEffects ?? {}).length > 0
-    || Object.keys(convergence.relationshipProposals ?? {}).length > 0
     || Object.keys(convergence.frozenPendingWakes ?? {}).length > 0
     || Object.keys(handoff.grants ?? {}).length > 0
     || Object.keys(handoff.pendingWakes ?? {}).length > 0
@@ -90,7 +89,6 @@ export async function pauseRestoredAutomation(tx: Tx, unverified: boolean) {
     revisePlan(check).pauseReason = reason;
     delete check.activeTaskId;
     delete check.nextRunAt;
-    delete check.quietDeferredForOccurrenceKey;
     checks.revision++;
   }
   const assistant = await tx.doc(AssistantDoc);

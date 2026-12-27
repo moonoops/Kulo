@@ -447,7 +447,7 @@ describe("ACP compatibility, forget/scrub, HTTP guards & cluster failover", () =
       host: {
         addForgottenTerm: async (t) => ({ added: true, entry: { term: t, normalized: t.toLowerCase(), addedAt: 1 },
           total: 1 }),
-        forgetFromRelationship: async () => ({ removedLines: 0 }),
+        forgetFromPersonalDocs: async () => ({ removedLines: 0 }),
         forgetFromBuiltinMemory: async (t) => ({ removedRecords: (await store.forgetPrivateTerm(t)).removedRecords }),
       },
     });

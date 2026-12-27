@@ -516,6 +516,16 @@ export class AssistantLedger {
   eventsAvailable(ids: readonly string[]) {
     return this.#run(() => !this.#exists() || !this.#unavailable(ids).size);
   }
+  /** An edit, recall, follow-up or reply in this same conversation invalidates a time-critical alert. */
+  verifyCurrentUrgencyEvent(ev: StoredAssistantEvent) {
+    return this.#run(() => {
+      if (!this.#exists() || this.#unavailable([ev.id]).size) return false;
+      const latest = this.#get(`SELECT id,event_version FROM events WHERE driver_id=? AND stream_id=?
+        AND (native_event_id=? OR thread_hint=?) AND received_at>=? ORDER BY received_at DESC,rowid DESC LIMIT 1`,
+      ev.driverId, ev.streamId, ev.nativeEventId, ev.messageMeta?.chatId || ev.threadHint || null, ev.receivedAt);
+      return latest?.id === ev.id && latest.event_version === ev.eventVersion;
+    });
+  }
   verifySourceEvents(ids: readonly string[], versions?: Readonly<Record<string, string>>) {
     return this.#run(() => {
       if (!ids.length || !this.#exists()) return true;

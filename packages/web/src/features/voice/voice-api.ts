@@ -25,8 +25,6 @@ export const voiceApi = {
     post<P.VoiceCallSession>("/api/voice/calls", body, signal),
   closeCall: (id: string, clientId: string) =>
     apiRequest<void>(`/api/voice/calls/${encodeURIComponent(id)}`, { method: "DELETE", body: { clientId } }),
-  getCallTranscript: (callId: string, topicId: string, signal?: AbortSignal) =>
-    apiRequest<{ callId: string; turns: P.VoiceCallTranscriptTurn[] }>(`/api/voice/calls/${encodeURIComponent(callId)}/transcript?${new URLSearchParams({ topicId })}`, { signal }),
   synthesize: async (text: string, clientId: string, signal?: AbortSignal, preview = false): Promise<Blob> => {
     await ensureMediaSession();
     const token = getAuthTokenFromUrl();

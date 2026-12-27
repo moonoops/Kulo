@@ -35,6 +35,7 @@ export interface MainBrainMemoryDeps {
   memoryRecall(input: MainBrainMemoryRecallInput): Promise<unknown>;
   memoryRetain(input: MainBrainMemoryRetainInput): Promise<unknown>;
   historySearch(convId: number, query: string, opts?: MainBrainHistorySearchOptions, turnEntries?: readonly number[]): Promise<unknown>;
+  historyRecent?(convId: number, beforeEntryId: number, limit?: number): Promise<unknown>;
   historyRead?(convId: number, input: MemoryHistoryRead): Promise<unknown>;
   redact(t: string): string;
 }
@@ -63,6 +64,12 @@ export async function dispatchMainBrainMemory(
 ): Promise<unknown> {
   const a = h.argsObj(rawArgs, MAIN_BRAIN_MEMORY_FIELDS);
   const caller: MainBrainMemoryCaller = { conversationId: turn.conversationId, topicId: turn.topicId };
+  if (a.action === "history_recent") {
+    if (Object.keys(a).some(k => k !== "action" && k !== "limit")) return h.badArg("history_recent 只支持 limit，范围为当前会话。");
+    const limit = h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max);
+    if (!deps.historyRecent || !turn.inputEntryIds?.length) throw new KuloHttpError(403, "history_forbidden", "本轮不可读取近期消息。");
+    return deps.historyRecent(caller.conversationId, Math.min(...turn.inputEntryIds), limit);
+  }
   if (a.action === "history_read") {
     if (!deps.historyRead || Object.keys(a).some(k => !["action", "ref", "offset", "max_chars"].includes(k))) return h.badArg("请使用有效的原话引用。");
     const ref = parseHistoryCitationRef(a.ref);
@@ -107,14 +114,14 @@ export async function dispatchMainBrainMemory(
     }
     return Object.keys(opts).length ? deps.historySearch(turn.conversationId, query, opts) : deps.historySearch(turn.conversationId, query);
   }
-  return h.badArg("仅支持 recall/retain/history_search/history_read。");
+  return h.badArg("仅支持 recall/retain/history_recent/history_search/history_read。");
 }
 
 export interface MainBrainMemoryBridgeDeps {
   harness: Pick<Harness, "snapshot">;
   builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">;
   history: Pick<KuloConversationHistory, "search">;
-  authorizedHistory?: Pick<BuiltinMemoryService["history"], "search" | "read">;
+  authorizedHistory?: Pick<BuiltinMemoryService["history"], "search" | "read" | "recent">;
 }
 
 /** Resolves the live Main Brain caller (real conversation id + topic project) for memory scoping and boosts. */
@@ -171,6 +178,7 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       }), BG);
       return { engine: "builtin", ...res };
     },
+    historyRecent: async (convId, beforeEntryId, limit) => d.authorizedHistory?.recent(convId, beforeEntryId, limit) ?? memOff,
     historyRead: async (convId, input) => d.authorizedHistory?.read(convId, input) ?? memOff,
     historySearch: async (convId, query, o, turnEntries) => {
       const limit = o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default;

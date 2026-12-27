@@ -40,6 +40,10 @@ describe("live wait status and tool action labels", () => {
     [KM, { labelKey: MA, status: "ok" as const }, false, ZH, "访问记忆"],
     [KM, { labelKey: MA, status: "ok" as const }, false, EN, "Accessed memory"],
     ["kulo_tasks", undefined, true, EN, "Checking task status"],
+    ["kulo_report_progress", undefined, true, ZH, "正在汇报进展"],
+    ["kulo_present", { labelKey: "kulo_report", status: "ok" as const }, false, EN, "Reported progress"],
+    ["kulo_soul_read", undefined, false, ZH, "查阅 SOUL.md"],
+    ["kulo_soul_propose", undefined, true, EN, "Proposing SOUL.md changes"],
     ["kulo_projects_read", undefined, true, ZH, "正在查看目录信息"],
     ["kulo_projects_write", undefined, false, EN, "Updated folder details"],
   ] as const)("tool label %#", (name, actionMeta, running, language, want) => {

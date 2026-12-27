@@ -362,7 +362,7 @@ describe("daily-quality behavioral evals (W4.2)", () => {
     expect(buildMainBrainSessionSeed({ language: "en", localEnvId: "env-studio", envs, projects, roles })).toContain("Kulo(proj-kulo@env-mbp)");
 
     const zhP = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", localEnvId: "env-studio", envs, projects, roles });
-    has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文回复", "Kulo(proj-kulo@env-mbp)"]);
+    has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文，若用户使用其他语言则严格跟随", "Kulo(proj-kulo@env-mbp)"]);
     const fx = await openEvalHub({ onAcpTurn: reply("agent-assigned-ok") });
     const coder = await saveFixtureMember(fx.hub, "Coder", "codex");
     await fx.send("@Coder check build", "e-at");

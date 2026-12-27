@@ -5,11 +5,12 @@ import { syncPresentationAvatar } from "../../components/avatar-sync";
 import { isCatAppearance } from "../../components/cat-catalog";
 import { saveCatPreferences, useCatPreferences } from "../../components/cat-preferences";
 import { SelectField, StatusAlert, SwitchRow, type SelectOption } from "../../components/ui-primitives";
-import { CHAT_FONT_SIZE_OPTIONS, useKuloAppearance, type KuloModePreference } from "../../kulo-appearance";
+import { CHAT_FONT_SIZE_OPTIONS, useKuloAppearance } from "../../kulo-appearance";
 import { LANGUAGE_OPTIONS, translate as t, useI18n, type KuloLanguage } from "../../kulo-i18n";
-import { useSettingsBlockDraft } from "../../lib/async-hooks";
+import { useDirtyEffect, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { useChatDisplayPreferences, type ChatDisplayStyle } from "../chat/chat-display-preferences";
 import { useNotificationPreferences } from "../notifications/notification-preferences";
+import { ThemeColorRow } from "./appearance-color-row";
 import { AssistantBubbleColorRow, ChatDisplayPreview, UserBubbleColorRow } from "./chat-bubble-settings";
 import { useDesktopPreferences } from "./desktop-preferences";
 import { formatDesktopUpdateSummary, useDesktopUpdater } from "./desktop-updater";
@@ -17,6 +18,7 @@ import { syncDesktopLocale, syncPresentationLanguage } from "./language-sync";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { biOpts } from "./settings-shared-utils";
 import { UserProfileSection } from "./user-profile-section";
+import { QuietHoursSettings } from "./quiet-hours-settings";
 
 const sw = (label: string, p: Omit<ComponentProps<typeof SwitchRow>, "label" | "ariaLabel">) =>
   <SwitchRow key={label} ariaLabel={label} label={label} {...p} />;
@@ -29,29 +31,27 @@ const group = (zh: string, en: string, children: ReactNode, extra?: ReactNode) =
   </SettingsSection>
 );
 const EMPTY_PRES: KuloSettingsView["blocks"]["presentation"]["value"] = { agentName: "Kulo", workbenchName: "Kulo" };
-const MODES: ReadonlyArray<readonly [KuloModePreference, string, string]> = [
-  ["system", "跟随系统", "System"],
-  ["light", "浅色", "Light"],
-  ["dark", "深色", "Dark"],
-];
 const CHAT_STYLES: ReadonlyArray<readonly [ChatDisplayStyle, string, string]> = [
-  ["document", "文档", "Document"],
   ["bubble", "气泡", "Bubble"],
+  ["document", "文档", "Document"],
 ];
 const FONT_LBL = [["小", "Small"], ["中", "Medium"], ["大", "Large"], ["超大", "Extra large"]] as const;
 
-export function AppearanceModule({ settings, connected = true, onSettingsUpdated, onDirtyChange }: {
-  settings?: KuloSettingsView | null; connected?: boolean;
+export function AppearanceModule({ settings, connected = true, deliveryScope, onSettingsUpdated, onDirtyChange }: {
+  settings?: KuloSettingsView | null; connected?: boolean; deliveryScope?: string;
   onSettingsUpdated?: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
 } = {}) {
   const {
-    mode, resolved, setMode, chatFontSize, setChatFontSize, customization: cust, resetCustomization, appearanceError,
+    mode, resolved, preset, setTheme, chatFontSize, setChatFontSize, customization: cust, resetCustomization, appearanceError,
   } = useKuloAppearance();
   const {
     chatStyle, userBubbleColor, assistantBubbleColor,
     setChatStyle, setUserBubbleColor, setAssistantBubbleColor, error: chatDisplayError,
   } = useChatDisplayPreferences();
   const [previewUserName, setPreviewUserName] = useState<string | undefined>();
+  const [profileDirty, setProfileDirty] = useState(false);
+  const [quietDirty, setQuietDirty] = useState(false);
+  useDirtyEffect(profileDirty || quietDirty, onDirtyChange);
   const { language, setLanguage } = useI18n();
   const cat = useCatPreferences();
   const desktop = useDesktopPreferences();
@@ -101,16 +101,17 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
   return (
     <>
       {group("外观", "Appearance", <>
-        {sel(t("明暗模式", "Theme"), mode, biOpts(MODES), setMode)}
         {sel(t("语言", "Language"), language, LANGUAGE_OPTIONS, onLang)}
         {sel(t("对话字号", "Chat font size"), String(chatFontSize), fontOpts, (v) => setChatFontSize(Number(v)))}
         {sel(t("对话样式", "Chat style"), chatStyle, biOpts(CHAT_STYLES), setChatStyle)}
+        <ThemeColorRow mode={mode} preset={preset} customization={cust} onChange={setTheme} />
         <UserBubbleColorRow value={userBubbleColor} resolvedTheme={resolved} onChange={setUserBubbleColor} />
         {chatStyle === "bubble" && (
           <AssistantBubbleColorRow value={assistantBubbleColor} resolvedTheme={resolved} onChange={setAssistantBubbleColor} />
         )}
       </>, <>
         <ChatDisplayPreview chatStyle={chatStyle} agentName={agentName} userNameOverride={previewUserName} />
+        {appearanceError && <p className="text-sm text-danger" role="alert">{appearanceError}</p>}
         {chatDisplayError && (
           <p className="text-sm text-danger" role="alert">
             {t(`无法${chatDisplayError === "read" ? "读取" : "保存"}对话样式偏好，请检查浏览器存储权限。`,
@@ -122,7 +123,7 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
         settings={settings}
         connected={connected}
         onSettingsUpdated={onSettingsUpdated}
-        onDirtyChange={onDirtyChange}
+        onDirtyChange={setProfileDirty}
         onPreviewNameChange={setPreviewUserName}
       />
       {group("Kulo 形象", "Kulo appearance", <>
@@ -135,13 +136,15 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
         </p>
       ))}
       {group("通知", "Notifications",
-        ([
+        <>{([
           [t("系统通知", "System notifications"), np.enabled, nOff, nl || ns, setEnabled],
           [t("提示音", "Sound"), np.sound, nOff || !np.enabled, false, setSound],
           [t("应用角标", "App badge"), np.badge, nOff, false, setBadge],
         ] as const).map(([label, isSelected, isDisabled, isPending, set]) => sw(label, {
           isSelected, isDisabled, isReadOnly: ns, isPending: isPending || undefined, onChange: (on) => void set(on),
-        })),
+        }))}
+          <QuietHoursSettings key={deliveryScope} connected={connected} onDirtyChange={setQuietDirty} />
+        </>,
         <>
           {!isDesktop && np.enabled && browserPermission === "denied" && (
             <StatusAlert status="warning" role="status">
@@ -210,7 +213,6 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
           </div>
         </SettingsSection>
       )}
-      {appearanceError && <p className="text-sm text-danger" role="alert">{appearanceError}</p>}
     </>
   );
 }

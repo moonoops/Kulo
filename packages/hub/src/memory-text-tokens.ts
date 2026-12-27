@@ -181,10 +181,31 @@ export function buildSafeFtsMatchQuery(query: string, opts?: { expandEnglish?: b
   return expanded.map((t) => `"${t}"`).join(" OR ");
 }
 
-export function isChitchatRecallQuery(raw: string): boolean {
-  const clean = normalizeMemoryText(stripStructuredQueryPrefixes(raw));
+function isChitchat(clean: string): boolean {
   return !clean || PURE_CHITCHAT_RE.test(clean) || [...clean].length < 2
     || !/[a-z0-9\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/iu.test(clean);
+}
+
+export function isChitchatRecallQuery(raw: string): boolean {
+  return isChitchat(normalizeMemoryText(stripStructuredQueryPrefixes(raw)));
+}
+
+// Capability comes from current settings. A general recap has its own bounded
+// read. Skip speculative retrieval only if every clause is self-contained.
+const noPreviewClauses = [
+  /^(?:你(?:现在)?)?(?:有|有没有|是否有)(?:一个|个)?(?:长期)?记忆(?:系统|功能)?(?:(?:能|可以)(?:读取|检索)(?:历史信息|聊天记录|历史对话))?(?:吗|么)?$/u,
+  /^(?:你|你现在)?(?:能|可以|能不能|可不可以|是否能)(?:读取|读|看|访问|检索)(?:到)?(?:我们|咱们)?(?:两个)?(?:之间|之前|过去)?的?(?:记忆|聊天记录|历史信息|历史对话|对话历史)(?:吗|么)?$/u,
+  /^(?:do you have (?:a )?(?:long[ -]term )?memory(?: system)?|can you (?:read|access|search) (?:our |my |the )?(?:chat history|past conversations|previous chats))$/i,
+  /^(?:我们|咱们)?(?:最近|刚才)聊了(?:什么|啥)$/u,
+  /^what (?:did we (?:talk about|discuss)|have we (?:talked about|discussed)) recently$/i,
+];
+
+export function shouldSkipAutoRecall(raw: string): boolean {
+  const text = normalizeMemoryText(stripStructuredQueryPrefixes(raw));
+  if (isChitchat(text)) return true;
+  if (text.length > 200) return false;
+  const clauses = text.split(/[,.!?。]+/u).map(s => s.trim()).filter(Boolean);
+  return clauses.length > 0 && clauses.every(s => noPreviewClauses.some(re => re.test(s)));
 }
 
 export function l2Normalize(vec: Float32Array): Float32Array | null {

@@ -41,9 +41,9 @@ async function access(f: HubFixture, cid = +f.hub.rootConversation.id) {
 }
 
 describe("Local voice briefs and consent", () => {
-  it("preserves old display and omits untrusted metadata, media, inferred observations and credentials", () => {
+  it("keeps the display brief and omits untrusted metadata, media, inferred observations and credentials", () => {
     expect(buildVoiceCallSummaryData(base, redact)).toEqual(base);
-    expect(formatVoiceCallSummaryText(base)).toBe("语音通话 · 1分2秒 · 2 句交流 · 1 项任务");
+    expect(formatVoiceCallSummaryText(base)).toBe("语音通话 · 1分2秒");
     const data = buildVoiceCallSummaryData(input, redact);
     expect(data).toMatchObject({ video: true, resumed: true, usage: input.usage });
     for (const text of ["请检查路由器状态", "建议更换网线", "已委派", "整理验收表", "已确认", note]) expect(data.brief).toContain(text);
@@ -54,7 +54,7 @@ describe("Local voice briefs and consent", () => {
     expect(JSON.stringify(msg)).not.toMatch(/base64|supersecret/);
   });
 
-  it("round-trips concise display data without injecting the summary back into chat", async () => {
+  it("keeps the private brief in the call log and exposes only metadata to chat", async () => {
     const f = await createHubFixture();
     const d = await access(f);
     await persistVoiceCallSummary({ ...d, input: {
@@ -63,13 +63,21 @@ describe("Local voice briefs and consent", () => {
     } });
     const cv = await d.target.conversation.context(BG);
     const msg = extractDisplayMessages(cv.entries).find(m => m.voiceSummary?.callId === base.callId)!;
-    expect(msg.voiceSummary).toMatchObject({ video: true, resumed: true, usage: input.usage, brief: expect.stringContaining(note) });
-    expect(msg.text).toContain("视频通话 · 已续接");
-    expect(msg.text).toContain("Live 预估 $0.0104");
-    expect(msg.text).toContain(note);
+    expect(cv.entries.find(VoiceCallSummaryEntry.is)?.data.brief).toContain(note);
+    expect(msg.voiceSummary).toMatchObject({ video: true, resumed: true, usage: input.usage });
+    expect(msg.text).toBe("视频通话 · 1分2秒");
+    expect(msg.voiceSummary).not.toHaveProperty("brief");
+    expect(JSON.stringify(msg)).not.toContain(note);
     expect(JSON.stringify(msg)).not.toMatch(/projectScope|vault|sk-test|base64/);
     expect(JSON.stringify(cv.messages)).not.toContain(note);
     expect(await d.facts()).toBeUndefined();
+  });
+
+  it("retains a static note for a call with only a saved fact or request", () => {
+    const [card] = extractDisplayMessages([{ id: 1, kind: VoiceCallSummaryEntry.kind,
+      data: { ...base, turnCount: 0, delegatedTicketIds: [], brief: note } } as unknown as EntryRecord]);
+    expect(card!.voiceSummary).toMatchObject({ turnCount: 0, hasActivity: true });
+    expect(JSON.stringify(card)).not.toContain(note);
   });
 
   it("saves reviewed text immediately and reads it only for the authorized topic after restart", async () => {

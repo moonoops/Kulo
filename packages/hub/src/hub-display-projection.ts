@@ -1,3 +1,4 @@
+import { holdsSpeechPrefix, readSpeech } from "./speech-format.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/chord/context";
@@ -7,6 +8,7 @@ import type { KuloActionConfirmations } from "./action-confirmations.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS as RED_TOOLS, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
 import { kset, safeInt, vals } from "./capability-helpers.js";
 import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
+import { collectVoiceReplies, finalVoiceReply, isPrivateVoicePublication, isReplyBoundary, voiceRouteForEntry, VoiceReplyTracker } from "./voice-delivery.js";
 import { chatReceiptData, chatRoutingData, chatWorkspaceMentions, queuedChatEntries } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubContextGuard } from "./context-compaction.js";
@@ -29,7 +31,7 @@ import { TurnAbortedEntry, formatTurnAbortedDisplayText } from "./turn-aborted.j
 import { ContentPublicationEntry, KuloUserEntry, UiActionEntry, type KuloUiCards } from "./ui-cards.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 import {
-  VoiceCallSummaryEntry, consolidateVoiceCallSummaries, formatVoiceCallSummaryText, type OrderedVoiceTurn,
+  VoiceCallSummaryEntry, consolidateVoiceCallSummaries, formatVoiceCallSummaryText,
 } from "./voice-call-projection.js";
 import { readWorkspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnAnchor, workspaceTurnId } from "./workspace-context.js";
 import { voiceBriefFields } from "./voice-brief.js";
@@ -259,13 +261,15 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   let mcps: P.McpAppInlineMeta[] = [];
   let recov = false, automatic: boolean | undefined;
   const cmds = new Map(es.filter(UiActionEntry.is).map((e) => [String(e.data.commandId), e.data.receipt as unknown as P.UiActionReceipt]));
-  const vTurns = new Map<string, OrderedVoiceTurn[]>();
   const vScopes = new Map<number, string | null>();
   const addSrc = (s: unknown) => { srcs = cleanSrcs([...srcs, ...cleanSrcs(s)]); };
   const addSug = (s: readonly string[]) => { sugs = [...new Set([...sugs, ...s])].slice(-4); };
   const cite = (c: P.WebSource[]) => ({ sources: c.length ? c : undefined, searchSuggestions: c.length && sugs.length ? sugs : undefined });
 
+  const routes = new VoiceReplyTracker();
   for (const e of es) {
+    const voice = routes.advance(e);
+    if (voice && S.isRecoveryInputBoundary(e)) srcs.length = sugs.length = mcps.length = 0;
     if (KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY) {
       author = readWorkspaceAuthor(e.data);
       if (e.kind === WORKSPACE_REPLY) {
@@ -303,33 +307,25 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       note(red(String(e.data.text ?? "")), { createdAt: e.data.createdAt });
       continue;
     }
-    if (VoiceTranscriptEntry.is(e)) {
-      const text = red(String(e.data.text ?? "")).trim();
-      const cid = nonEmpty(e.data.callId);
-      if (text && cid) {
-        if (!vTurns.has(cid)) vTurns.set(cid, []);
-        const role = e.data.role === "assistant" ? ("assistant" as const) : ("user" as const);
-        vTurns.get(cid)!.push({
-          entryId: id,
-          turn: compact({ id: nonBlank(e.data.itemId), role, text, createdAt: num(e.data.createdAt), incomplete: e.data.incomplete === true ? true : undefined }),
-        });
-      }
-    } else if (VoiceCallSummaryEntry.is(e)) {
+    if (VoiceTranscriptEntry.is(e)) continue;
+    if (VoiceCallSummaryEntry.is(e)) {
       const d = e.data;
       const callId = isStr(d.callId) ? d.callId : "";
       const callGroupId = nonEmpty(d.callGroupId);
       const durationMs = nonNeg(d.durationMs);
       const turnCount = nonNeg(d.turnCount);
       const delegatedTicketIds = Array.isArray(d.delegatedTicketIds) ? d.delegatedTicketIds.filter((x): x is string => isStr(x) && x.trim().length > 0) : [];
-      const fields = voiceBriefFields(d, red);
+      const fields = voiceBriefFields({ video: d.video, resumed: d.resumed, usage: d.usage }, red);
+      const hasActivity = d.hasActivity || (!turnCount && !delegatedTicketIds.length && nonBlank(d.brief) ? true : undefined);
       vScopes.set(id, isStr(d.projectScope) && d.projectScope ? d.projectScope : null);
-      note(formatVoiceCallSummaryText({ durationMs, turnCount, delegatedTicketIds, ...fields }), {
+      note(formatVoiceCallSummaryText({ durationMs, video: fields.video }), {
         voiceCallId: callId || undefined, createdAt: at ?? num(d.endedAt),
-        voiceSummary: compact({ callId, callGroupId, durationMs, turnCount, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), ...fields }),
+        voiceSummary: compact({ callId, callGroupId, durationMs, turnCount, hasActivity, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), ...fields }),
       });
     } else if (ContentPublicationEntry.is(e)) {
+      if (isPrivateVoicePublication(voice)) continue;
       const md = e.data.parts.filter((p) => p.type === "markdown").map((p) => p.text).join("\n");
-      push("assistant", { text: e.data.fallbackText, parts: e.data.parts, ...cite(selectCitedSources(md || e.data.fallbackText, srcs)) });
+      push("assistant", { text: e.data.fallbackText, parts: e.data.parts, speech: readSpeech(e.data), responseId: e.data.responseId, ...cite(selectCitedSources(md || e.data.fallbackText, srcs)) });
     } else if (S.WorkerRelayEntry.is(e)) {
       addSrc(e.data.sources);
       if (e.data.searchSuggestions) addSug(e.data.searchSuggestions.filter((v) => isStr(v) && v.length <= 24_000));
@@ -370,7 +366,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
           addSrc(m.details?.sources);
           if (isStr(m.details?.searchSuggestions) && m.details.searchSuggestions.length <= 64_000) addSug([m.details.searchSuggestions]);
         }
-        if (m.toolName === "kulo_connection_use" && m.details?.mcpApp) {
+        if (!voice && m.toolName === "kulo_connection_use" && m.details?.mcpApp) {
           const mcp = parseMcpApp(m.details.mcpApp, red);
           if (mcp) mcps.push(mcp);
         }
@@ -380,7 +376,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
           try {
             const p = JSON.parse(tp.text) as { ticket?: { id?: string; title?: string; userSummary?: string }; inline_delivery?: { sources?: P.WebSource[] } };
             if (p.inline_delivery?.sources?.length) addSrc(p.inline_delivery.sources);
-            else if (!p.inline_delivery && p.ticket?.id && p.ticket.title) {
+            else if (!voice && !p.inline_delivery && p.ticket?.id && p.ticket.title) {
               push("dispatch", { text: p.ticket.title, dispatch: compact({ actionLabel: label, ticketId: p.ticket.id, title: p.ticket.title, userSummary: p.ticket.userSummary }) });
             }
           } catch { /* ignore */ }
@@ -408,6 +404,14 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       const nat = nativeSearchEvidence(m);
       addSrc(nat.sources);
       addSug(nat.searchSuggestions);
+      if (voice) {
+        const final = finalVoiceReply(e, voice);
+        if (final?.delivery === "chat") {
+          const cited = cleanSrcs([...nat.sources, ...selectCitedSources(final.text, srcs)]);
+          push("assistant", { text: final.text, ...cite(cited) });
+        }
+        continue;
+      }
       const txts: string[] = [];
       const thk: string[] = [];
       const calls: NonNullable<Msg["toolCalls"]> = [];
@@ -439,12 +443,12 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       ] : undefined;
       if (hasText || calls.length || thk.length || parts?.length) {
         push("assistant", {
-          text, parts, ...cite(cited), thinking: thk.length ? thk.join("\n") : undefined, toolCalls: calls.length ? calls : undefined,
+          text, parts, speech: readSpeech(e.data) ?? readSpeech(m), ...cite(cited), thinking: thk.length ? thk.join("\n") : undefined, toolCalls: calls.length ? calls : undefined,
         });
       }
     }
   }
-  const consolidated = consolidateVoiceCallSummaries(items, { vTurns, scopes: vScopes, redact: red });
+  const consolidated = consolidateVoiceCallSummaries(items, { scopes: vScopes });
   const { responseIds } = resolveResponseContext(es);
   return consolidated.map((it) => (responseIds.has(it.id) ? { ...it, responseId: responseIds.get(it.id) } : it));
 }
@@ -468,8 +472,9 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
   const inbox = v.docs["pi.inbox"] as { items?: unknown[] } | undefined;
   const queuedCount = Array.isArray(inbox?.items) ? inbox.items.length : 0;
   let lastIdx = respEs.length - 1;
-  while (lastIdx >= 0 && !S.isRecoveryInputBoundary(respEs[lastIdx]!) && respEs[lastIdx]!.kind !== WORKSPACE_REPLY) lastIdx--;
+  while (lastIdx >= 0 && !isReplyBoundary(respEs[lastIdx]!)) lastIdx--;
   if (lastIdx >= 0 && S.WorkerRecoveryEntry.is(respEs[lastIdx]!)) return { busy: Boolean(live?.run), activeTools: [], queuedCount };
+  const voice = lastIdx >= 0 && voiceRouteForEntry(respEs[lastIdx]!);
   const tx: string[] = [];
   const th: string[] = [];
   for (const b of Array.isArray(live?.generation?.message?.content) ? live.generation.message.content : []) {
@@ -486,9 +491,10 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
   const busy = Boolean(live?.run);
   const rf = live?.runFailure;
   return compact({
+    voiceDelegation: busy && voice ? true as const : undefined,
     busy, responseId: busy ? resolveCurrentResponseId(respEs, lastIdx) : undefined,
-    streamingText: raw && !isAck ? P.sanitizeMarkdownTrackingLinks(raw) : undefined,
-    streamingThinking: th.length ? th.join("") : undefined, activeTools, queuedCount,
+    streamingText: !voice && raw && !isAck && !holdsSpeechPrefix(raw) ? P.sanitizeMarkdownTrackingLinks(raw) : undefined,
+    streamingThinking: !voice && th.length ? th.join("") : undefined, activeTools: voice ? [] : activeTools, queuedCount,
     retrying: busy && live?.generation?.retry ? { attempt: live.generation.attempt, at: live.generation.retry.at } : undefined,
     runFailure: rf ? compact({
       taskId: typeof rf.taskId === "number" ? Number(rf.taskId) : undefined, reason: rf.reason, detail: rf.detail,
@@ -508,7 +514,7 @@ export class HubMessageProjection {
   readonly #d: HubMessageProjectionDeps;
   readonly #cards = new Map<string, P.UiCardSnapshot>();
   readonly #hist = new Map<number, SearchEvidenceHistory>();
-  readonly #cache = new Map<number, { ref: readonly Entry[]; res: readonly Entry[] }>();
+  readonly #cache = new Map<number, { ref: readonly Entry[]; res: readonly Entry[]; replies?: ReturnType<typeof collectVoiceReplies> }>();
   constructor(deps: HubMessageProjectionDeps) { this.#d = deps; }
   #red = (t: string) => this.#d.connectionManager.redact(t);
   rememberCard(c: P.UiCardSnapshot) { this.#cards.set(c.cardId, c); }
@@ -549,6 +555,10 @@ export class HubMessageProjection {
   projectSettingsDisplay(v: View, cid?: number) {
     const messages = cid != null ? this.projectMessages(v.entries, cid) : redactData(extractDisplayMessages(v.entries, this.#opts()), this.#red);
     return { messages, live: redactData(extractLiveState(v), this.#red) };
+  }
+  voiceReplies(v: View, cid: number) {
+    const entries = this.#proj(cid, v.entries);
+    return this.#cache.get(cid)!.replies ??= collectVoiceReplies(entries, this.#red);
   }
   projectTopicMessages(v: View, cid: number): Msg[] {
     const q = queuedChatEntries(v);

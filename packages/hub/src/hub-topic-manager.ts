@@ -7,8 +7,7 @@ import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { findReplyWakeAttribution, isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
-import { hasAuthorizedWakeWatchRule } from "./assistant-send-lease.js";
-import { AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
+import { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
 import { HEALTH_PRIVATE_TOOL_NAMES as HEALTH_TOOLS, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
 import { isErrCode, own, safeInt, sha256, vals } from "./capability-helpers.js";
 import { startApiContext } from "./topic-api-handover.js";
@@ -23,15 +22,12 @@ import { abortConversationSafely } from "./conversation-abort.js";
 import { ConversationQueries } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
-import { entryTimestamp, threadPrivacyRevision, ThreadProjectionClock, type ProjectedThread } from "./hub-display-projection.js";
+import { entryTimestamp, threadPrivacyRevision, ThreadProjectionClock, type ProjectedThread, type HubMessageProjection } from "./hub-display-projection.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding, assertProjectDataPolicy } from "./projects.js";
 import { TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
-import { createTopicNotificationBaseline, detectMainSessionNotification, type TopicNotificationBaseline } from "./session-notifications.js";
-import { ProactiveDeliveryDoc } from "./proactive-delivery.js";
-import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
-import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
+import { createTopicNotificationBaseline, detectMainSessionNotification, isWorkReply, type TopicNotificationBaseline } from "./session-notifications.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { markMemoryDeletion } from "./summary-source-doc.js";
 import { abortSideQuestionConversations, offlineSideQuestionsInTx } from "./side-questions.js";
@@ -104,13 +100,15 @@ export interface HubTopicManagerDeps {
   contextCompaction: { isCompacting?: (cid: number) => boolean; pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown> };
   onTopicIdle?: (id: string, cid: number, l: Live, v: D.ConversationView) => void;
   isMainBrainBusy?: (cid: number) => boolean; hasPendingMediaRelay?: (cid: number) => boolean; abortMainBrain?: (cid: number) => Promise<boolean>;
+  quietDelivery: import("./quiet-delivery.js").HubQuietDelivery;
+  markWakeNotified: (id: string) => void;
   decorateNotification?: (e: P.MainSessionNotificationEvent, es: readonly D.EntryRecord[], maxId: number) => P.MainSessionNotificationEvent | null;
   orchestrator: {
     resolveAgent: (assistant?: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
     extensions: (r: boolean) => D.Extension[]; tools: (r: boolean) => D.ToolRegistration[]; mainWorkspaceDir: string;
   };
   completeBackgroundTitle: CompleteBackgroundTitle;
-  projection: {
+  projection: Partial<Pick<HubMessageProjection, "voiceReplies">> & {
     externalRun?: (cid: number) => { turnId?: string; cancelled?: boolean } | undefined;
     hydrateMessages: (es: readonly D.EntryRecord[], cid: number, c?: Ctx) => Promise<Msg[]>;
     projectTopicMessages: (v: D.ConversationView, cid: number) => Msg[]; projectTopicLiveState: (v: D.ConversationView, cid: number, c?: D.Conversation) => Live;
@@ -675,7 +673,7 @@ export class HubTopicManager {
     });
     c.notificationBaseline = notif.next;
     const dec = notif.event && !g.isRecovering()
-      ? (this.#d.decorateNotification ? this.#d.decorateNotification(notif.event, v.entries, c.notificationBaseline.lastVisibleAssistantId) : notif.event)
+      ? (this.#d.decorateNotification ? this.#d.decorateNotification(notif.event, v.entries, notif.replyEntryId ?? c.notificationBaseline.lastVisibleAssistantId) : notif.event)
       : null;
     const needsMeta = messagesChanged || wasBusy !== c.live.busy || Boolean(dec);
     let preview = c.lastPreview;
@@ -685,34 +683,24 @@ export class HubTopicManager {
       c.lastPreview = preview;
       if (preview) this.#pc.set(c.topicId, preview);
     }
-    if (wasBusy && !c.live.busy) {
+    if (!c.live.busy && (wasBusy || (messagesChanged && messages.at(-1)?.voiceSummary))) {
       this.recordTopicActivity(c.topicId, preview, cid);
-      this.#d.onTopicIdle?.(c.topicId, cid, c.live, v);
+      if (wasBusy) this.#d.onTopicIdle?.(c.topicId, cid, c.live, v);
     }
-    this.#d.voiceCalls.topicUpdated(c.topicId, messages, c.live, cid);
+    this.#d.voiceCalls.topicUpdated(c.topicId, messages, c.live, cid, () => this.#d.projection.voiceReplies?.(v, cid) ?? []);
     if (needsMeta || Boolean(c.live.runFailure)) this.#tt.observe(c.topicId, messages, c.live.busy || Boolean(c.live.runFailure));
     for (const l of this.#d.listeners) {
       l.onTopicView?.(c.topicId, messages, live, cid, { messagesChanged, projection, historyBefore });
       if (c.topicId === "root") l.onRootView?.(messages, live);
     }
     if (!dec) return;
-    const targetId = notif.event?.kind === "reply_completed" ? c.notificationBaseline.lastVisibleAssistantId : Number(v.entries.at(-1)?.id ?? 0);
+    const targetId = notif.event?.kind === "reply_completed" ? notif.replyEntryId ?? c.notificationBaseline.lastVisibleAssistantId : Number(v.entries.at(-1)?.id ?? 0);
     const attr = (notif.event?.kind === "reply_completed" || notif.event?.kind === "run_failed") ? findReplyWakeAttribution(v.entries, targetId) : null;
-    if (attr && !attr.hasNewerUserInput && attr.wake.data.wakeUrgency !== "critical" && dec.urgency !== "critical") {
-      void this.#emitAutoWakeReplyIfNotQuiet(c.topicId, dec, attr.wake.data);
-    } else for (const l of this.#d.listeners) l.onNotification?.(dec);
-  }
-  async #emitAutoWakeReplyIfNotQuiet(topicId: string, dec: P.MainSessionNotificationEvent, wake: S.CoordinatorEventEntryData) {
-    if (this.#closed()) return;
-    const t0 = Date.now();
-    const { quiet } = await this.#tx(async (tx) => {
-      const [asst, st, pd] = await Promise.all([tx.doc(AssistantDoc), tx.doc(S.KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
-      const { text } = await resolveProactivePreferencesTextInTx(tx, { projectId: st.topics?.[topicId]?.projectId });
-      const nowMs = dec.createdAt ? dec.createdAt + Math.max(0, Date.now() - t0) : Date.now();
-      const isWatchRule = hasAuthorizedWakeWatchRule(asst.watchRules, wake, nowMs, { topicId, asstDoc: asst, deliveryDoc: pd });
-      return evaluateEffectiveQuietWindow({ nowMs, quietHours: asst.quietHours, proactivePreferencesText: text, isWatchRule, timezone: asst.quietHours?.timezone });
-    }, BG).catch(() => ({ quiet: true }));
-    if (!this.#closed() && !quiet) for (const l of this.#d.listeners) l.onNotification?.(dec);
+    const auto = !!attr && !attr.hasNewerUserInput;
+    const reference = notif.decisionCardId ?? targetId;
+    const formal = auto || dec.kind !== "reply_completed" || isWorkReply(messages, targetId);
+    const wakeId = auto && attr?.wake.data.wakeId;
+    void this.#d.quietDelivery.session(dec, reference, formal, auto, wakeId ? () => this.#d.markWakeNotified(wakeId) : undefined);
   }
   recordTopicActivity(id: string, latestPreview?: Preview, expectedCid?: number) {
     const at = Date.now();

@@ -17,13 +17,14 @@ import { AssistantEchoSuppressor } from "../packages/hub/src/assistant-engine.js
 import { MAX_SORTER_PROMPT_EVENTS } from "../packages/hub/src/assistant-engine.js";
 import type { ConnectionExecutor } from "../packages/hub/src/connections.js";
 import {
-  checkRelationshipAntiWipe, findMatchingForgottenTerm, matchesForgottenTerm,
+  findMatchingForgottenTerm, matchesForgottenTerm,
   stripForgottenLinesFromMarkdown, stripAllForgottenTermsFromMarkdown,
 } from "../packages/hub/src/personality.js";
 import { formatHostActionRequestMessage, formatWorkerRelayMessage } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { appendTicketOutwardAction, epochOutwardActions, formatOutwardActionsSummary } from "../packages/hub/src/task-recovery.js";
 import { isLoopbackBaseUrl } from "../packages/hub/src/local-model-endpoint.js";
 import { prepareSpeechText } from "../packages/hub/src/voice-tts.js";
+import { createHubFixture } from "./helpers/hub-harness.js";
 import { createFakeAcpPipe, type FakeAcpHarness } from "./helpers/acp-harness.js";
 import {
   createTestVault, makeAssistantEvent, makeConnection, makeConnectorBatch, makeConnectorEvent,
@@ -324,7 +325,25 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
     is(calls.length, 1);
   });
 
-  it("TTS sanitizer, memory forget tombstones & anti-wipe, loopback detection", async () => {
+  it("keeps the owner's SOUL intact on unconfirmed edits, including drastic deletions", async () => {
+    const { hub } = await createHubFixture();
+    const file = "SOUL.md";
+    const rich = ["# SOUL", ...Array.from({ length: 9 }, (_, i) => `- Rule ${i + 1}: keep engineering quality and clear docs`)].join("\n");
+    await hub.identityFiles.save({ file, expected: (await hub.identityFiles.read(file)).version,
+      content: rich, summary: "Owner settings", dualSignConfirmed: true });
+    const before = await hub.personality.readSoul();
+    for (const content of [rich + "\n- concise replies", "# SOUL\n- zh\n"]) {
+      const draft = await hub.personality.proposeSoul(content, "Draft");
+      is((await hub.personality.snapshot()).soulProposal?.id, draft.id);
+      is((await hub.personality.context()).soul, before.content);
+      await expect(hub.identityFiles.save({ file, expected: draft.expected, content, summary: draft.summary }))
+        .rejects.toMatchObject({ status: 400 });
+      await hub.personality.dismissSoulProposal(draft.id);
+      eq(await hub.personality.readSoul(), before);
+    }
+  });
+
+  it("TTS sanitizer, memory forget tombstones, loopback detection", async () => {
     const md = [
       "## Sum", '```kulo-card\n{"SecretProtocol":1}\n```', "```kulo-diagram\nA-->B\n```",
       `\`\`\`ts\n${"const x = 1;".repeat(400)}\n\`\`\``, "See [项目文档](https://example.com/guide).",
@@ -348,11 +367,6 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
     const stripped = stripForgottenLinesFromMarkdown("# Rel\n- zh\n- 喜欢吃香菜\n- 9am\n", "香菜");
     is(stripped.removedLines, 1);
     noHas(stripped.content, "香菜");
-
-    is(checkRelationshipAntiWipe("- zh\n- brief\n- fri\n- pnpm", "- brief zh, pnpm").blocked, false);
-    const rich = ["# Rel", ...Array.from({ length: 9 }, (_, i) => `- Rule ${i + 1}: keep engineering quality and clear docs`)].join("\n");
-    const wiped = "# Rel\n- zh\n";
-    mo(checkRelationshipAntiWipe(rich, wiped), { blocked: true, reason: strC("大幅删减") });
 
     const terms = [{ term: "前公司", normalized: "前公司", addedAt: Date.now() }];
     eq(stripAllForgottenTermsFromMarkdown("# Rel\n- zh\n- 曾在前公司\n- 前**公司**\n", terms),

@@ -1,12 +1,10 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_L0_CAPABILITY, BROWSER_V2_CAPABILITY, COMPUTER_USE_MAX_RESULT, browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs,
   isComputerPreviewInputEvent, isComputerUseRequest, isComputerUseResult, type BrowserBatchStep,
   type ComputerPreviewInputEvent, type ComputerPreviewTarget, type ComputerPreviewUpdate, type ComputerUseRequest,
-  type ComputerUseResult, type DesktopSystemPermissions, type ExecutionTrustMode, type SystemPermissionState,
+  type ComputerUseResult, type DesktopSystemPermissions, type ExecutionTrustMode,
 } from "@kulo/protocol";
 import { AgentCliError, runAgentCli, type AgentCliRunner } from "./agent-cli.js";
 import {
@@ -19,6 +17,8 @@ import {
   SUPPORTED_PLATFORMS, tmpRoot, type MacosChromeBackgroundTaskState, type ManagedBrowserExecutable,
 } from "./computer-browser-host.js";
 import { ComputerPreviewService } from "./computer-preview.js";
+import { guideMacPermission, macPermissions, openMacosSystemSettings, readComputerPermissions, type MacPermissions } from "./computer-permissions.js";
+export { macosDesktopPermissionSettingsUrl } from "./computer-permissions.js";
 import { ensurePrivateDir, writePrivateJsonAtomic } from "./platform-fs.js";
 
 export interface ComputerUseServiceOptions {
@@ -26,6 +26,7 @@ export interface ComputerUseServiceOptions {
   getExecutionTrustMode?: () => ExecutionTrustMode; resolveBrowserExecutable?: () => ManagedBrowserExecutable;
   checkMacosChromeBackgroundTasks?: (signal?: AbortSignal) => Promise<MacosChromeBackgroundTaskState>;
   openSystemSettings?: (url: string, signal?: AbortSignal) => Promise<void>;
+  macPermissions?: MacPermissions;
 }
 
 type BrowserSession = {
@@ -34,7 +35,6 @@ type BrowserSession = {
 };
 type DesktopSession = { app: string; windowId?: string; refs: Set<string> };
 
-const PERM_STATES = new Set(["granted", "not-determined", "denied", "restricted", "unsupported"]);
 const BLOCKED_APPS = new Set(["messages", "信息", "消息", "com.apple.mobilesms", "com.apple.ichat", "mail", "邮件", "com.apple.mail"]);
 function isBlockedMacosDesktopApp(rawApp: string): boolean {
   const trimmed = rawApp.trim().replace(/[\\/]+$/, "");
@@ -47,22 +47,6 @@ function isBlockedMacosDesktopApp(rawApp: string): boolean {
 const OUTPUT_CHARS = 48_000, DIR_ERR = "Computer-use storage must be a private directory";
 const ensureDir = (d: string) => ensurePrivateDir(d, { errorMessage: DIR_ERR });
 const onlyKeys = (r: Record<string, unknown>, allowed: readonly string[]) => Object.keys(r).every((k) => allowed.includes(k));
-
-export function macosDesktopPermissionSettingsUrl(kind: "accessibility" | "screen", release = os.release()): string {
-  const major = Number.parseInt(release.split(".")[0] ?? "", 10);
-  const pfx = Number.isFinite(major) && major >= 22 ? "com.apple.settings.PrivacySecurity.extension?" : "com.apple.preference.security?";
-  return `x-apple.systempreferences:${pfx}${kind === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture"}`;
-}
-
-function openMacosSystemSettings(url: string, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new AgentCliError("OPERATION_CANCELLED", "Permission guide cancelled"));
-  return new Promise((resolve, reject) => {
-    execFile("/usr/bin/open", [url], { env: { PATH: "/usr/bin:/bin" }, timeout: 10_000, signal, windowsHide: true }, (err) => {
-      if (!err) resolve();
-      else reject(new AgentCliError(signal?.aborted ? "OPERATION_CANCELLED" : "NATIVE_OPERATION_FAILED", "Could not open System Settings"));
-    });
-  });
-}
 
 export function computerUseConfiguration(value = process.env.KULO_COMPUTER_USE): { browserEnabled: boolean; desktopEnabled: boolean } {
   const tools = (value ?? "browser,desktop").split(",").map((s) => s.trim()).filter(Boolean);
@@ -307,34 +291,25 @@ export class ComputerUseService {
   async #execPerms(
     req: Extract<ComputerUseRequest, { tool: "desktop"; action: "permissions" | "permission-guide" }>, active: () => boolean, sig: AbortSignal,
   ): Promise<ComputerUseResult> {
-    const reply = (a: SystemPermissionState, s: SystemPermissionState, guide?: DesktopSystemPermissions["guide"]) =>
-      this.#ok(req, { platform: this.#plat, permissions: [{ kind: "accessibility", state: a }, { kind: "screen", state: s }], ...defined({ guide }) } satisfies DesktopSystemPermissions);
-    if (this.#plat !== "darwin") return reply("unsupported", "unsupported");
-    const readStates = async (): Promise<ComputerUseResult | [SystemPermissionState, SystemPermissionState]> => {
+    if (req.action === "permission-guide" && this.#plat !== "darwin") return this.#err(req, "PLATFORM_NOT_SUPPORTED", "No macOS permissions on this device");
+    const mac = this.#opts.macPermissions ?? macPermissions(this.rootDir);
+    const readStates = async (): Promise<ComputerUseResult | DesktopSystemPermissions> => {
       const chk = this.#native(req, await this.#call(req, ["permissions"], active, sig));
       if (chk.failure) return chk.failure;
-      return (["accessibility", "screen_recording"] as const).map((k) => {
-        const s = asRecord(asRecord(chk.data)?.[k])?.state;
-        if (typeof s !== "string" || !s || s.length > 64) throw new AgentCliError("CLI_INVALID_OUTPUT", "Invalid permission state");
-        return PERM_STATES.has(s) ? (s as SystemPermissionState) : "unknown";
-      }) as [SystemPermissionState, SystemPermissionState];
+      const data = await readComputerPermissions(this.#plat, chk.data, mac, sig);
+      if (!active()) throw new AgentCliError("OPERATION_CANCELLED", "Permission check cancelled");
+      return data;
     };
-    let cur = await readStates(), guide: DesktopSystemPermissions["guide"];
-    if (!Array.isArray(cur)) return cur;
-    if (req.action === "permission-guide") {
-      const [acc, scr] = cur;
-      const kind = req.kind ? ((req.kind === "accessibility" ? acc : scr) === "granted" ? undefined : req.kind)
-        : acc !== "granted" ? "accessibility" : scr !== "granted" ? "screen" : undefined;
-      if (!kind) guide = "not_needed";
-      else {
-        if (!active()) throw new AgentCliError("OPERATION_CANCELLED", "Permission guide cancelled");
-        await (this.#opts.openSystemSettings ?? openMacosSystemSettings)(macosDesktopPermissionSettingsUrl(kind), sig);
-        guide = "started";
-        cur = await readStates();
-        if (!Array.isArray(cur)) return cur;
-      }
-    }
-    return reply(cur[0], cur[1], guide);
+    const current = await readStates();
+    if ("ok" in current) return current;
+    if (req.action === "permissions") return this.#ok(req, current);
+    const kind = req.kind ?? (current.permissions[0]?.state !== "granted" ? "accessibility" : "screen");
+    const item = current.permissions.find((p) => p.kind === kind);
+    if (!item || item.state === "unsupported" || item.state === "restricted") return this.#err(req, "PERMISSION_UNAVAILABLE", "Permission unavailable");
+    if (item.state === "granted") return this.#ok(req, { ...current, guide: "not_needed" });
+    await guideMacPermission(kind, mac, this.#opts.openSystemSettings ?? openMacosSystemSettings, active, sig);
+    const fresh = await readStates();
+    return "ok" in fresh ? fresh : this.#ok(req, { ...fresh, guide: "started" });
   }
 
   async #execStatus(req: Extract<ComputerUseRequest, { action: "status" }>, active: () => boolean, sig: AbortSignal): Promise<ComputerUseResult> {

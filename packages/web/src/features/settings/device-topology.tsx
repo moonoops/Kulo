@@ -135,7 +135,7 @@ function Presence({ device }: { device: Device }) {
 
 function DeviceAddresses({ device }: { device: P.InterconnectedDevice }) {
   useI18n();
-  const { all, preview, ipv4, ipv6, other } = deviceAddresses(device.info?.ips ?? []);
+  const { all, ipv4, ipv6, other } = deviceAddresses(device.info?.ips ?? []);
   const n = all.length;
   if (!n) return null;
   const groups = [["IPv4", ipv4], ["IPv6", ipv6], [t("其他", "Other"), other]] as const;
@@ -144,22 +144,21 @@ function DeviceAddresses({ device }: { device: P.InterconnectedDevice }) {
     (e) => toast.danger(errText(e, t("复制失败", "Failed to copy"))),
   );
   if (n === 1) return (
-    <div className="flex min-w-0 items-center justify-end gap-1">
-      <code className="min-w-0 break-all text-xs">{all[0]}</code>
-      <Button size="sm" variant="ghost" isIconOnly aria-label={t("复制 " + all[0], "Copy " + all[0])} onPress={() => copyIp(all[0]!)}>
+    <div className="flex min-w-0 items-center justify-end gap-1 -mr-2">
+      <span className="truncate text-sm tabular-nums" title={all[0]}>{all[0]}</span>
+      <Button size="sm" variant="ghost" isIconOnly className="shrink-0"
+        aria-label={t("复制 " + all[0], "Copy " + all[0])} onPress={() => copyIp(all[0]!)}>
         <KuloIcon name="copy" size={15} />
       </Button>
     </div>
   );
   return (
-    <div className="flex min-w-0 flex-col items-end gap-1">
-      <div className="flex min-w-0 flex-col gap-1" aria-label={t("常用 IP 地址", "Common IP addresses")}>
-        {preview.map((a) => <code key={a} className="min-w-0 break-all text-xs">{a}</code>)}
-      </div>
+    <div className="flex min-w-0 items-center justify-end -mr-2">
       <Popover>
-        <Button size="sm" variant="ghost" className="ml-auto px-2 text-sm"
+        <Button size="sm" variant="ghost" className="min-w-0 max-w-full px-2"
           aria-label={t(`查看${device.name}的全部 ${n} 个 IP 地址`, `View all ${n} IP addresses for ${device.name}`)}>
-          {t(`全部 ${n} 个`, `All ${n}`)}
+          <span className="truncate tabular-nums">{all[0]}</span>
+          <span className="shrink-0 text-muted tabular-nums">+{n - 1}</span>
           <KuloIcon name="chevron-down" size={14} />
         </Button>
         <Popover.Content placement="bottom end" className="w-[min(360px,calc(100vw-24px))]">
@@ -174,7 +173,7 @@ function DeviceAddresses({ device }: { device: P.InterconnectedDevice }) {
                   <h4 className="mb-1 text-xs font-medium text-muted">{label}</h4>
                   {ips.map((a) => (
                     <div className="flex items-center gap-2 py-1" key={a}>
-                      <code className="min-w-0 flex-1 break-all text-xs">{a}</code>
+                      <code className="min-w-0 flex-1 break-all text-sm">{a}</code>
                       <Button size="sm" variant="ghost" isIconOnly aria-label={t(`复制 ${a}`, `Copy ${a}`)} onPress={() => copyIp(a)}>
                         <KuloIcon name="copy" size={15} />
                       </Button>
@@ -232,6 +231,7 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
     </div>
   );
   const specs: [string, ReactNode][] = [
+    [t("最后在线", "Last online"), <span className="tabular-nums">{online && !d.lastSeenAt ? t("当前在线", "Online now") : deviceTime(d.lastSeenAt)}</span>],
     [t("设备型号", "Model"), model ? <span title={model.code}>{model.label}</span> : unavailable],
     [t("操作系统", "OS"), systemName(d) || unavailable],
     [t("Kulo 版本", "Kulo version"), isComputer ? versionCell : undefined],
@@ -242,16 +242,16 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
     [t("接入方式", "Paired via"), d.kind === "ssh" && "SSH"],
     [t("关联 iPhone", "Paired iPhone"), paired?.name],
     [t("同步状态", "Sync status"), syncSt && syncLabel(syncSt)],
-    [t("上次同步", "Last sync"), standby && !!d.syncStatus?.syncedAt && deviceTime(d.syncStatus.syncedAt)],
+    [t("上次同步", "Last sync"), standby && !!d.syncStatus?.syncedAt && <span className="tabular-nums">{deviceTime(d.syncStatus.syncedAt)}</span>],
     [t("公网入口", "Public access"), badge && statusChip(badge.label, badge.color)],
     [online ? t("IP 地址", "IP addresses") : t("上次 IP", "Last IP"), !!info?.ips.length && <DeviceAddresses device={d} />],
   ];
   return (
     <>
       <div className="kulo-device-detail-head">
-        {glyph(d, 36)}
+        {glyph(d, 32)}
         <div className="min-w-0">
-          <h3 className="break-words text-lg font-semibold">{d.name}</h3>
+          <h3 className="kulo-group-title break-words">{d.name}</h3>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted"><Presence device={d} />{role}</div>
         </div>
         {menuItems.length > 0 && <ActionMenu ariaLabel={t(d.name + "操作", "Actions for " + d.name)} icon="more"
@@ -260,10 +260,6 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
       {candidate && onPromote && (
         <Button variant="primary" isDisabled={busy} onPress={() => onPromote(candidate)}>{t("切为主机", "Switch to host")}</Button>
       )}
-      <div className="kulo-device-last">
-        <span className="text-xs text-muted">{t("最后在线", "Last online")}</span>
-        <span className="text-sm tabular-nums">{online && !d.lastSeenAt ? t("当前在线", "Online now") : deviceTime(d.lastSeenAt)}</span>
-      </div>
       <dl className="kulo-device-specs">
         {specs.map(([label, value]) => value ? <div key={label}><dt>{label}</dt><dd>{value}</dd></div> : null)}
       </dl>
@@ -272,7 +268,7 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
         msg && <p key={i} role="alert" className="break-words text-xs text-danger">{msg}</p>
       ))}
       {path.length > 2 && <div className="kulo-device-hops">
-        <h4 className="text-xs text-muted">{t("连接路径", "Connection path")}</h4>
+        <h4 className="text-sm text-muted">{t("连接路径", "Connection path")}</h4>
         <ol>{path.map((item) => <li key={item.id}>
           {glyph(item, 20)}<span className="min-w-0 break-words">{item.name}</span>
         </li>)}</ol>

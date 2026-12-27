@@ -1,3 +1,4 @@
+import { PUSH_TTL as TTL, PushPermit, type AuthorizePushQuiet, type PushQuietLease } from "./push-quiet.js";
 import { randomUUID } from "node:crypto";
 import {
   PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS, notificationCollapseId, previewText,
@@ -24,12 +25,13 @@ import { RecentDedupeCache } from "./push-vault-store.js";
 type StoreOpts = ConstructorParameters<typeof ApnsStore>[0];
 export interface ApnsEventListener {
   onNotification(event: MainSessionNotificationEvent): void;
+  onUrgentPush?(event: MainSessionNotificationEvent): void;
   onTicketDelta(delta: Pick<TicketBoardDelta, "upsert" | "removed">): void;
   onTopics(topics: TopicSummary[]): void;
   onTopicView(topicId: string, messages: ChatDisplayItem[], live: LiveStreamState): void;
 }
 export interface ApnsRuntimeOptions {
-  stateDir: string; hubId: string;
+  stateDir: string; hubId: string; authorizeQuiet?: AuthorizePushQuiet;
   devices: StoreOpts["devices"] & {
     readonly enabled: boolean; listMobileDeviceIds?(): Iterable<string>;
     readonly mobilePresence?: Pick<MobilePresenceRegistry, "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesReadScope">;
@@ -50,14 +52,14 @@ export type ResolvedPushRoute = {
 };
 export type PushAlertInput = {
   eventId: string; category: ApnsPushCategory; destination: ApnsPushDestination; collapseId: string; createdAt: number;
-  messageAt?: number;
+  messageAt?: number; expiresAt?: number; quietLease?: PushQuietLease; nativeOnly?: boolean;
   replyTarget?: Exclude<PushE2eeInnerPayload, { kind: "sync_hint" }>["replyTarget"];
   title?: string; subtitle?: string; summary?: string; dedupeKey?: string; collapseRawId?: string;
   breakthrough?: boolean; urgent?: boolean; privateContext?: boolean; explicitPrivateContext?: boolean; test?: boolean;
   authorize?: PushAuthorization;
 };
 export type NativeDispatchStatus = "no_ready_device" | "delivered" | "all_failed" | "unknown" | "suppressed";
-type Suppression = "foreground" | "read" | "muted" | "duplicate" | "expired" | "superseded" | "handover";
+type Suppression = "quiet" | "foreground" | "read" | "muted" | "duplicate" | "expired" | "superseded" | "handover";
 export interface NativeDispatchSummary {
   status: NativeDispatchStatus; reason?: Suppression | Exclude<NativeDispatchStatus, "suppressed">;
   attemptedCount: number; deliveredCount: number; unknownCount: number; failedCount: number;
@@ -73,14 +75,14 @@ type BuiltRelay = {
   kind: "hub" | "blocked"; collapseRawId: string; inner: PushE2eeInnerPayload;
   outer: Omit<PushRelaySendRequest, "relayToken" | "collapseIdHash" | "notificationId" | "expiration" | "enc">;
 };
-type SendJob = { permitted(): boolean; build(d: StoredApnsDevice): BuiltRelay | undefined; expiration?: number; authorize?: PushAuthorization };
+type SendJob = { permit?: PushPermit; permitted(): boolean; build(d: StoredApnsDevice): BuiltRelay | undefined; expiration?: number; authorize?: PushAuthorization };
 type Job<T> = { collapseId: string; run(): Promise<T> | T; settle(r: T | ApnsDispatchFailure): void };
 
-const TTL = 5 * 60_000, DAY = 86_400_000;
+const DAY = 86_400_000;
 const SUPPRESSED: Attempt = { ok: false, reason: "DispatchSuppressed" };
 const BAD_GRANT = new Set(["invalid_relay_token", "relay_token_expired", "relay_token_revoked", "sandbox_disabled"]);
 const SUPPRESS_MAP: Record<string, Suppression> = {
-  Foreground: "foreground", AlreadyRead: "read", Muted: "muted", Duplicate: "duplicate",
+  QuietHours: "quiet", Foreground: "foreground", AlreadyRead: "read", Muted: "muted", Duplicate: "duplicate",
   EventExpired: "expired", Superseded: "superseded", DispatchSuppressed: "superseded", Handover: "handover",
 };
 const GENERIC: readonly [string, string] = ["You have a new notification.", "你有一条新通知。"];
@@ -176,6 +178,7 @@ export class ApnsPushRuntime {
   readonly #renewals = new Map<string, { at: number; delivery: Promise<Attempt> }>();
   readonly #timer: NodeJS.Timeout;
   readonly #clears = new Set<string>();
+  readonly #pendingBadges = new Map<string, { count: number }>();
   #rootPriv = false; #loading = true; #closed = false; #base = 0;
   #pendingTopics?: { topics: TopicSummary[]; publish?: Publish };
 
@@ -245,6 +248,7 @@ export class ApnsPushRuntime {
   }
 
   #clearBadge(id: string) {
+    this.#pendingBadges.delete(id);
     if (!this.store.getDeviceState(id).pendingBadgeCount) return;
     this.store.updateDeviceState(id, { pendingBadgeCount: 0 });
     this.#hintOthers(id);
@@ -269,6 +273,7 @@ export class ApnsPushRuntime {
   onPushRegistrationRemoved(id: string) {
     this.#workspaceReplies.delete(id);
     this.#q.discardDevice(id); this.#hints.delete(id); this.#renewals.delete(id); this.#clears.delete(id);
+    this.#pendingBadges.delete(id);
     this.#recent.deleteByPrefix(id + "\0");
   }
   onDeviceRemoved(id: string): Promise<void> {
@@ -278,7 +283,7 @@ export class ApnsPushRuntime {
   }
   close() {
     if (this.#closed) return;
-    this.#closed = true; clearInterval(this.#timer); this.#unsub?.();
+    this.#closed = true; this.#pendingBadges.clear(); clearInterval(this.#timer); this.#unsub?.();
     this.#q.close(); this.#socks.clear(); this.#relay.close();
   }
 
@@ -290,6 +295,15 @@ export class ApnsPushRuntime {
     return [...ids].filter((id) => devs.isMobilePrincipal(id));
   }
   isAnyMobileForeground(now = this.#now()) { return this.#ports.devices.enabled && this.#mobileIds().some((id) => this.isDeviceActivelyForeground(id, now)); }
+
+  /** A smart exception is a single owner-wide claim. A read on any
+   * paired device while it was being evaluated makes it obsolete. */
+  isUnread(alert: PushAlertInput) {
+    const dst = alert.destination;
+    if (dst.kind !== "topic") return true;
+    return this.#mobileIds().every(id =>
+      (this.#ports.devices.mobilePresence?.topicReadAt(id, dst.topicId) ?? -Infinity) < (alert.messageAt ?? alert.createdAt));
+  }
 
   hasUnreadEligibleDevice(alert: PushAlertInput): boolean {
     const { destination: dst } = alert;
@@ -416,7 +430,13 @@ export class ApnsPushRuntime {
       const sup = SUPPRESS_MAP[r.reason ?? ""];
       if (r.ok) counts.deliveredCount++;
       else if (r.uncertain) counts.unknownCount++;
-      else if (sup) { reason ??= sup; return; }
+      else if (sup) {
+        if (sup === "quiet") {
+          reason = sup;
+          onProgress?.({ ...counts, status: "suppressed", reason });
+        } else reason ??= sup;
+        return;
+      }
       else if (r.reason === "DeviceNotReady" || r.reason === "CompanionMirrors") return;
       else counts.failedCount++;
       counts.attemptedCount++;
@@ -424,7 +444,7 @@ export class ApnsPushRuntime {
       if (status) onProgress?.({ ...counts, status, reason: status });
     }));
     const status: NativeDispatchStatus = counts.deliveredCount ? "delivered" : counts.unknownCount ? "unknown"
-      : counts.failedCount ? "all_failed" : reason ? "suppressed" : "no_ready_device";
+      : reason === "quiet" ? "suppressed" : counts.failedCount ? "all_failed" : reason ? "suppressed" : "no_ready_device";
     return { ...counts, status, reason: status === "suppressed" ? reason : status };
   }
 
@@ -435,34 +455,49 @@ export class ApnsPushRuntime {
     return Boolean(this.#route(this.store.getDevice(phone))) && !this.#ports.devices.mobilePresence?.isWatchConfirmedDetached(d.deviceId, phone, this.#now());
   }
 
-  #alert(d: StoredApnsDevice, alert: PushAlertInput): Promise<Attempt> {
+  async #alert(d: StoredApnsDevice, alert: PushAlertInput): Promise<Attempt> {
     const { destination: dst } = alert;
+    const sensitive = () => alert.privateContext || alert.explicitPrivateContext || this.#dstPriv(dst) ||
+      this.#mentionsHealth(alert.title, alert.subtitle, alert.summary);
+    const privPub = sensitive();
+    const permit = new PushPermit({ ...alert, privateContext: privPub }, `apns:${d.deviceId}`, this.#now,
+      this.#ports.authorizeQuiet, text => this.#ports.connectionManager.redact(text));
     const skipped = () => {
       const cur = this.store.getDevice(d.deviceId);
       if (!cur) return "DeviceNotReady";
+      if (!permit.stillRegistered(cur.updatedAt)) return "QuietHours";
       if (alert.test) return;
       if (cur.mutedCategories?.includes(alert.category)) return "Muted";
+      if (permit.singleUse && !this.isUnread(alert)) return "AlreadyRead";
       if (!alert.breakthrough && this.isDeviceActivelyForeground(cur.deviceId)) return "Foreground";
       if (this.#companionHandles(cur, alert.breakthrough)) return !alert.breakthrough && this.isDeviceActivelyForeground(cur.companionDeviceId!) ? "Foreground" : "CompanionMirrors";
       const readAt = dst.kind === "topic" ? this.#ports.devices.mobilePresence?.topicReadAt(cur.deviceId, dst.topicId) : undefined;
       if (!alert.breakthrough && readAt !== undefined && readAt >= (alert.messageAt ?? alert.createdAt)) return "AlreadyRead";
     };
     const skip = skipped();
-    if (skip) return Promise.resolve({ ok: false, reason: skip });
-    const privPub = alert.privateContext || alert.explicitPrivateContext || this.#dstPriv(dst);
+    if (skip) return { ok: false, reason: skip };
+    if (this.#ports.authorizeQuiet && !await permit.check()) return { ok: false, reason: "QuietHours" };
     const kind = alert.category === "ticket_attention" ? "blocked" : "hub";
     const collapseRawId = alert.collapseRawId || (alert.collapseId.startsWith(kind + ".") ? alert.collapseId.slice(kind.length + 1) : undefined) || alert.eventId;
+    let pending: { count: number } | undefined, badgeAdded = false;
     return this.#dispatchDevice(d, alert.collapseId, alert.createdAt, {
-      permitted: () => !skipped(), expiration: alert.test ? 0 : undefined, authorize: alert.authorize,
+      permit, permitted: () => !skipped() && (privPub || !sensitive()), expiration: alert.test ? 0 : undefined, authorize: alert.authorize,
       build: (cur) => {
         const now = this.#now(), keys = [alert.eventId, ...(alert.dedupeKey ? [alert.dedupeKey] : [])].map((k) => `${cur.deviceId}\0${k}`);
         if (this.#recent.hasAny(keys, now)) return;
         const agent = this.#ports.getSettings().blocks.presentation.value.agentName, globalP = this.store.getContentPreview();
         const preview = privPub || this.#dstPriv(dst) || this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, agent) ? "none" : globalP;
         const redact = (s: string) => this.#ports.connectionManager.redact(previewText(this.#ports.connectionManager.redact(s)));
-        const badge = Math.min(99, this.store.getDeviceState(cur.deviceId).pendingBadgeCount + 1);
-        const privNotice = alert.explicitPrivateContext && globalP !== "none" ? HEALTH_PRIV : GENERIC;
+        // Include other sends in flight. Undo this reservation on a final
+        // veto, unless a foreground acknowledgement already reset the badge.
+        pending = this.#pendingBadges.get(cur.deviceId) ?? { count: 0 };
+        pending.count++;
+        this.#pendingBadges.set(cur.deviceId, pending);
+        const currentBadge = this.store.getDeviceState(cur.deviceId).pendingBadgeCount;
+        const badge = Math.min(99, currentBadge + 1);
         this.store.updateDeviceState(cur.deviceId, { pendingBadgeCount: badge });
+        badgeAdded = badge > currentBadge;
+        const privNotice = alert.explicitPrivateContext && globalP !== "none" ? HEALTH_PRIV : GENERIC;
         this.#recent.record(keys, now);
         return {
           kind, collapseRawId,
@@ -482,6 +517,15 @@ export class ApnsPushRuntime {
         };
       },
     }).then((res) => {
+      if (pending && this.#pendingBadges.get(d.deviceId) === pending) {
+        if (--pending.count === 0) this.#pendingBadges.delete(d.deviceId);
+        if (badgeAdded && !res.ok && !res.uncertain && (permit.denied || res.reason === "DispatchSuppressed" || res.reason === "EventExpired")
+          && this.store.getDevice(d.deviceId)?.tokenGeneration === d.tokenGeneration) {
+          const badge = this.store.getDeviceState(d.deviceId).pendingBadgeCount;
+          if (badge) this.store.updateDeviceState(d.deviceId, { pendingBadgeCount: badge - 1 });
+        }
+      }
+      if (permit.denied && !res.ok && !res.uncertain) return { ok: false, reason: "QuietHours" };
       if (!alert.test && res.ok) this.#maybeRenew(d);
       const sup = res.reason === "DispatchSuppressed" && !res.uncertain ? skipped() : undefined;
       return sup ? { ...res, reason: sup } : res;
@@ -571,21 +615,26 @@ export class ApnsPushRuntime {
     const permitted = () => current() && job.permitted() && this.#now() - createdAt <= TTL;
     return this.#q.enqueue(id, collapseId, async () => {
       if (job.authorize && !await job.authorize()) return SUPPRESSED;
+      if (job.permit && this.#ports.authorizeQuiet && !await job.permit.check()) return SUPPRESSED;
       if (!permitted()) return this.#now() - createdAt > TTL ? { ok: false, reason: "EventExpired" } : SUPPRESSED;
       const devNow = this.store.getDevice(id)!, route = this.#route(devNow);
       if (!sameGrant(route, init)) return SUPPRESSED;
       const built = job.build(devNow);
       if (!built) return { ok: false, reason: "Duplicate" };
-      return this.#sendRelay(this.store.getDevice(id)!, route, built, createdAt, job.expiration, current, permitted, job.authorize);
+      return this.#sendRelay(this.store.getDevice(id)!, route, built, createdAt, job, current, permitted);
     });
   }
 
   async #sendRelay(
     d: StoredApnsDevice, route: ResolvedPushRoute, built: BuiltRelay, createdAt: number,
-    expiration: number | undefined, current: () => boolean, permitted: () => boolean, authorize?: PushAuthorization,
+    job: SendJob, current: () => boolean, permitted: () => boolean,
   ): Promise<Attempt> {
     const key = route.e2ee, id = randomUUID();
     const cid = key ? await blindCollapseId(built.kind, built.collapseRawId, key.pushKey) : randomBlindCollapseId(built.kind);
+    // Relay/API time is whole Unix seconds. Truncating prevents a boundary
+    // being rounded into the quiet window. Tests explicitly disallow storage.
+    const { permit } = job;
+    const expiration = job.expiration ?? (permit ? Math.floor(Math.min(permit.expiresAt, route.expiresAt) / 1000) : undefined);
     const request: PushRelaySendRequest = { ...built.outer, relayToken: route.relayToken, collapseIdHash: cid, notificationId: id, expiration } as PushRelaySendRequest;
     if (key) {
       const aad = { kid: key.kid, kv: key.keyVersion, id, cid };
@@ -594,13 +643,24 @@ export class ApnsPushRuntime {
     if (estimateRelayApnsBytes(request, request.enc) > APNS_MAX_PAYLOAD_BYTES) return { ok: false, reason: "PayloadTooLarge" };
     const bound = (at?: number) => { const t = this.#route(this.store.getDevice(d.deviceId), at); return current() && sameGrant(t, route) ? t : undefined; };
     const active = () => { const t = bound(); return Boolean(t && t.e2ee?.kid === key?.kid && t.e2ee?.keyVersion === key?.keyVersion && t.e2ee?.pushKeyB64Url === key?.pushKeyB64Url); };
-    const shouldSend = () => permitted() && active(), sentAt = this.#now();
-    if ((authorize && !await authorize()) || !shouldSend()) return SUPPRESSED;
-    const res = await this.#relay.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration, request, createdAt, shouldSend, authorize });
+    const shouldSend = () => permitted() && active() && (!permit || permit.valid())
+      && (!expiration || (this.#now() < expiration * 1000 && (!permit || expiration * 1000 <= permit.expiresAt)));
+    const verify = async (consume: boolean) => {
+      if (job.authorize && !await job.authorize()) return false;
+      if (!permitted() || !active()) return false;
+      return (!permit || await permit.check(consume, id)) && shouldSend();
+    };
+    const authorize = job.authorize || permit ? () => verify(true) : undefined;
+    if (!await verify(false)) return SUPPRESSED;
+    const sentAt = this.#now();
+    const res = await this.#relay.send({
+      relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration, request, createdAt, shouldSend, authorize,
+      shouldRetry: () => !permit?.consumed,
+    });
     const bad = !res.ok && !res.uncertain && res.status === 400 && res.reason === "BadDeviceToken";
     const badGrant = !res.ok && !res.uncertain && Boolean(res.reason) && BAD_GRANT.has(res.reason!) && (res.status === 401 || (res.status === 403 && res.reason === "sandbox_disabled"));
     const rejected = !res.ok && !res.uncertain && (res.status === 410 || badGrant || bad);
-    if (!(rejected ? Boolean(bound(sentAt)) : active()) || res.reason === "DispatchSuppressed") return res;
+    if (!(rejected ? Boolean(bound(sentAt)) : active()) || res.reason === "DispatchSuppressed" || res.reason === "EventExpired") return res;
     try {
       const st = this.store.getDeviceState(d.deviceId);
       const errs = bad ? (st.badTokenRoute === "pushRelay" ? st.consecutiveBadTokenErrors + 1 : 1) : 0;

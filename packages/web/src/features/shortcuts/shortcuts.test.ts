@@ -20,6 +20,7 @@ describe("keyboard shortcut resolution", () => {
       [{ key: "C", metaKey: true, shiftKey: true }, mac, "copy-last-reply"],
       [{ key: "s", metaKey: true }, mac, "save-active"],
       [{ key: "k", ctrlKey: true }, win, "search-conversations"],
+      [{ key: "f", ctrlKey: true }, win, "find-in-conversation"],
       [{ key: "k", metaKey: true }, win, undefined],
       [{ key: "k", ctrlKey: true }, mac, undefined],
     ];

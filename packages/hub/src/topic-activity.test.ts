@@ -12,7 +12,7 @@ describe("content-free topic activity", () => {
         { id: 2, role: "assistant", text: "Checking", createdAt: 50 },
       ],
     });
-    expect(event).toMatchObject({ kind: "reply_completed", messageAt: 60, createdAt: 81 });
+    expect(event).toMatchObject({ kind: "reply_completed", messageAt: 60, createdAt: 81, summary: "Ready" });
   });
   it("tracks assistant replies and queue state without leaking message or tool content", () => {
     const activity = topicActivity([

@@ -195,11 +195,10 @@ describe("Voice call record consolidation (10-card screenshot reproduction + inv
       endedAt: t0 + 1_692_000,
       usage: { seconds: 101, estimatedUsd: 0.096867 },
     });
-    expect(card.voiceSummary?.turns).toHaveLength(13);
-    expect(card.voiceSummary?.brief).toContain("建议先拔插一下光纤接口并重启光猫");
-    expect(card.voiceSummary?.brief).not.toMatch(/能听到我说话吗|掰掰|拜拜/);
-    expect(card.text).toContain("视频通话 · 1分26秒 · 13 句交流 · 2 项任务");
-    expect(JSON.stringify(card)).not.toContain("projectScope");
+    expect(card.voiceSummary).not.toHaveProperty("turns");
+    expect(card.voiceSummary).not.toHaveProperty("brief");
+    expect(card.text).toBe("视频通话 · 1分26秒");
+    expect(JSON.stringify(card)).not.toMatch(/projectScope|能听到我说话吗|光纤接口|重启光猫|掰掰|拜拜/);
 
     // HTTP transcript endpoint returns all 13 turns at JSON root whether queried by anchor or member callId
     for (const qId of [real1, real2, real3]) {
@@ -532,9 +531,9 @@ describe("Voice call record consolidation (10-card screenshot reproduction + inv
       callId: cid("82"), callIds: [cid("82"), cid("83")], segmentCount: 2,
       durationMs: 30_000, turnCount: 3, video: true,
     });
-    expect(once[0]!.voiceSummary?.brief).toContain("需求 请帮我看下日志报错");
-    expect(once[0]!.voiceSummary?.brief).toContain("已确认 端口为 8080");
-    expect(once[0]!.voiceSummary?.brief).not.toContain("能听到我说话吗");
+    expect(once[0]!.text).toBe("视频通话 · 30秒");
+    expect(once[0]!.voiceSummary).not.toHaveProperty("brief");
+    expect(JSON.stringify(once)).not.toMatch(/端口为|能听到我说话吗|超时问题/);
   });
 
   it("guards invalid/cross-topic resumeCallId, distinct callGroupIds, legacy callGroupId tokens, and inverted timestamps", async () => {

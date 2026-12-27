@@ -9,9 +9,11 @@ import { attachmentDeliveryGuard } from "./attachment-delivery.js";
 import { KULO_UI_DIAGRAM_DESCRIPTION, KULO_UI_SHOW_DESCRIPTION } from "./prompts/tool-descriptions.js";
 import { KuloStateDoc, isOrchestratorConversation } from "./state.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
+import { reportMainProgressInTx } from "./work-progress.js";
 import { KuloUiCards, type UiAssetPublicationInput, type UiCardSource, type UiDiagramPublicationInput } from "./ui-cards.js";
 
 export interface ContentToolsOptions {
+  redact?: (text: string) => string;
   delivery?: Parameters<typeof attachmentDeliveryGuard>;
   get: () => KuloUiCards;
   scope: (api: ToolExecutionApi) => UiCardSource | Promise<UiCardSource>;
@@ -63,6 +65,22 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
     });
 
   const tools = [
+    defineTool({
+      name: "kulo_report_progress", deferred: true, replay: "safe",
+      description: "Use the user's preferences and context to decide when a new verified finding is worth sharing. Keep working. No logs, approvals or final answers. 关键词：汇报进展 新发现",
+      parameters: toolObj({
+        text: str({ minLength: 1, maxLength: 240, description: "Quote the fact. Optional ‘我发现’ or ‘I found’." }),
+        evidence: str({ minLength: 1, maxLength: 480, description: "Exact full sentence in a successful web result from this turn." }),
+      }),
+      execute: (args, api, context) => ordered(api, () => tryRun(async () => {
+        const src = await options.scope(api);
+        if (src.topicId !== "root" || src.conversationId !== Number(api.conversationId)) return toolErrorResult("只有主会话可以发表进展。");
+        return toResult(await api.commit(tx => reportMainProgressInTx(tx, {
+          conversationId: src.conversationId, callId: api.callId, args, signal: context.abortSignal,
+          origin: { kind: "builtin", taskId: api.taskId, redact: options.redact },
+        }, api.now()), context));
+      }, "未能发表进展。")),
+    }),
     defineTool({
       name: "kulo_ui_show", description: KULO_UI_SHOW_DESCRIPTION, parameters: toolObj(CARD_FIELDS), replay: "safe",
       execute: (args, api, context) => ordered(api, async () => {

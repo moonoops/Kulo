@@ -1,3 +1,5 @@
+import { feedbackGuide } from "./interaction-feedback.js";
+import { declaresSpeech, speechText } from "./speech-format.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Api, AssistantMessage, Message, Model, Models, ModelsSimpleStreamOptions, SystemMessage } from "@earendil-works/pi-ai";
@@ -32,7 +34,7 @@ import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
 
 export { fingerprint, prefixConfiguration, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
 const stampKey = "kulo_context_stamp";
-const rotating = new Set(["kulo_relationship", "kulo_workspace", "kulo_envs", "kulo_projects", "kulo_voice_facts", "kulo_media"]);
+const rotating = new Set(["kulo_preferences", "kulo_workspace", "kulo_envs", "kulo_projects", "kulo_voice_facts", "kulo_media"]);
 
 export type PrefixLease = {
   headEntryId: number;
@@ -377,6 +379,10 @@ export function createTurnContext(source: Source) {
     const transient: string[] = [];
     const receipt = source.receipt(+cid, st);
     if (natural && receipt) transient.push(source.redact(receipt));
+    if (personal && topic?.id === "root" && !isScopedWorkspace(st, +cid)) {
+      const guide = feedbackGuide(extractRawUserQuery(view.entries[index]!), "builtin");
+      if (guide) transient.push(guide);
+    }
     const claim = state.receipt?.input === input ? state.receipt : undefined;
     delete state.receipt;
     const valid = await harness.commit(async tx => {
@@ -582,6 +588,12 @@ export function createTurnContext(source: Source) {
             verifyBatch(model);
             if (p) await validate(p, doc => {
               if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
+              if (declaresSpeech(speechText(event.message))) {
+                // Native continuations would include text the user has not received.
+                delete doc.lease;
+                delete doc.signed;
+                return;
+              }
               if (p.prefix && signedEnd([event.message]) >= 0) {
                 if (p.ephemeralInput !== undefined) {
                   const k = String(p.ephemeralInput);

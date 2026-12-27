@@ -46,6 +46,31 @@ async function setup() {
 }
 
 describe("Workspace verbatim history", () => {
+  it("recaps only the current chat before this request, binding each quote to its reader", async () => {
+    const f = await setup(), cid = f.group.conversationId;
+    await f.turn(f.group, f.coder);
+    await f.append(cid, "第三次讨论");
+    const request = await f.append(cid, "我们最近说了什么？");
+    await f.append(cid, "本轮之后的消息");
+    await f.history.drain();
+    const enhanceHistoryHits = vi.fn(async () => []);
+    f.history.setRawRag({ isEnabled: () => true, scheduleIndexing: () => {}, enhanceHistoryHits });
+    const page = await f.history.recent(cid, request, 2);
+    expect(page.coverage).toMatchObject({ scope: "conversation", eligible: 1, indexed: 1, pending: false });
+    expect(page.matches.map(m => m.excerpt)).toEqual(["旅途标记 早期决定", "第三次讨论"]);
+    expect(enhanceHistoryHits).not.toHaveBeenCalled();
+    expect(page.matches.every(m => m.citation.includes(m.ref) && m.role === "user" && m.source?.title === f.group.title)).toBe(true);
+    const ref = page.matches.at(-1)!.ref;
+    const original = await f.history.read(cid, { ref });
+    expect(original.text).toBe("第三次讨论");
+    expect(original.nextContext).toBeUndefined();
+    await expect(f.history.read(f.direct, { ref })).rejects.toMatchObject({ status: 403 });
+    await f.turn(f.group, { id: "kulo", name: "Kulo" });
+    await expect(f.history.read(cid, { ref })).rejects.toMatchObject({ status: 403 });
+    await f.turn(f.restricted, f.designer);
+    await expect(f.history.recent(f.restricted.conversationId, request)).rejects.toMatchObject({ status: 403 });
+  });
+
   it.each(["before request", "during answer"])("drops quotations revoked %s in a live tool round", async when => {
     let round = 0, prompt = "", revoke: () => Promise<void>;
     const { hub } = await createHubFixture({ respond: async ctx => {

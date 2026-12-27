@@ -198,7 +198,7 @@ describe("global form layout guard", () => {
     const scoped = files.filter(({ file, source }) => {
       const relative = path.relative(webSrcDir, file).replaceAll(path.sep, "/");
       return relative.startsWith("features/settings/") || relative.startsWith("features/projects/")
-        || relative === "features/topics/conversation-model-settings.tsx" || relative === "identity-document-editor.tsx"
+        || relative === "features/topics/conversation-model-settings.tsx"
         || hasDialog(source, file);
     });
     expect(scoped.length).toBeGreaterThan(20);

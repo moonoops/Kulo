@@ -35,7 +35,7 @@ export function ConversationModelSettings(p: {
     : undefined, [model, providers, clients, p.envs, language]);
   const act = options?.active ?? { modelId: "", thinkingLevel: "medium" as const };
   const group = options?.selected;
-  const selectedLabel = group?.label ?? options?.missing;
+  const selectedLabel = group ? [group.label, group.accountLabel].filter(Boolean).join(" · ") : options?.missing;
   const mdl = group?.models.find(m => m.id === act.modelId);
   const nm = distinctLabels(group?.models ?? [], m => m.name || m.id, m => m.id).get(act.modelId) || act.modelId.trim();
   const lbl = t("本话题使用", "AI for this topic");

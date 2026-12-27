@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { redactSecrets, redactSensitiveText, type VoiceCallEvent } from "@kulo/protocol";
+import type { VoiceDelivery } from "./voice-delivery.js";
 import { validVoiceFrame } from "./voice-delegation.js";
 import { isClearlyNonVisualRequest } from "./voice-frame-policy.js";
 import type { VoiceLiveConnection } from "./voice-live-adapters.js";
 import type { LiveMode } from "./voice-live-session.js";
 
 export type VoiceFrame = { source: "camera" | "screen"; jpeg: Buffer };
-export type SpokenRequest = { id: string; text: string; viewEpoch?: number; uiContext?: string; frame?: VoiceFrame };
+export type SpokenRequest = { id: string; text: string; delivery?: VoiceDelivery; viewEpoch?: number; uiContext?: string; frame?: VoiceFrame };
 type Source = VoiceFrame["source"] | "off";
 type Json = Record<string, unknown>;
 type Review = { id: string; task: SpokenRequest; source: VoiceFrame["source"]; until: number; timer: ReturnType<typeof setTimeout> };

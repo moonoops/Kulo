@@ -1,11 +1,5 @@
 export const tidyPreference = (text: string) => text.replace(/\s+/g, " ").trim().replace(/[。.!！]+$/, "");
 
-// A labeled "我的…：…" is the existing information-card syntax. Conversational
-// preferences must reach the ordinary chat path, where provenance is checked.
-export function isSpokenPreference(name: string, delimiter: string) {
-  return !/[:：]/.test(delimiter) && /(?:偏好|喜好|习惯|口味|口感|甜度|称呼|文风|回复语言|默认语言)$/.test(name);
-}
-
 const instruction = /^(?:请帮我|请替我|请|麻烦|帮我|替我)?你?(?:记住(?:一下)?|记一下|记录一下|记录下来|记下|记得|以后|今后|从今以后|往后|长期偏好|(?:please\s+)?remember(?: that)?\b|from now on\b)[，,:：\s]*/i;
 const exception = /[，,。；;]\s*(?:(?:但(?:是)?|不过|只是|只有|仅限)\s*)?(?:这一次|这次|这回|本次|今天|今日|明天|今晚|仅此|这份|临时|this time\b|today\b)/i;
 const temporary = /这一次|这次|这回|本次|仅此|这份|临时|今天|今日|明天|后天|今晚|明早|待会|稍后|下周|下星期|下个月|\b(?:this time|today|tomorrow|tonight)\b/i;

@@ -20,7 +20,10 @@ function credential(tag: string) {
   // Codex reads the account from the credential for discovery and the token
   // payload for inference. The SDK must be able to exercise both paths.
   const accountId = `account-${tag}`;
-  const claims = btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }));
+  const claims = Buffer.from(JSON.stringify({
+    "https://api.openai.com/auth": { chatgpt_account_id: accountId },
+    "https://api.openai.com/profile": { email: `user-${tag}@example.com` },
+  })).toString("base64url");
   return makeOAuthCred(`fixture-access-${tag}.${claims}.fixture`, `fixture-refresh-${tag}`, Date.now() + 3_600_000, { accountId });
 }
 const upstream = vi.fn<(request: Request) => Response | Promise<Response>>();
@@ -396,8 +399,8 @@ describe("independent subscription connections", () => {
     expect(catalog.text).not.toContain("fixture-access-");
     expect(catalog.text).not.toContain("fixture-refresh-");
     expect(catalog.data.providers.filter((p) => p.oauthProviderId === vendor)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: a, name: "个人", authenticated: true, supportsApiKey: false, builtin: true }),
-      expect.objectContaining({ id: b, name: "后台", authType: "oauth" }),
+      expect.objectContaining({ id: a, name: "个人", authenticated: true, supportsApiKey: false, builtin: true, oauthAccountLabel: "user-4@example.com" }),
+      expect.objectContaining({ id: b, name: "后台", authType: "oauth", oauthAccountLabel: "user-3@example.com" }),
     ]));
     const id = manager.models.getModels(vendor)[0]!.id;
     const verify = async (pm: KuloProviderManager) => {

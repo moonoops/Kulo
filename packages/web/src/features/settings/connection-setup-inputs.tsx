@@ -29,7 +29,7 @@ export const mcpAuthModeLabel = (m: P.McpAuthMode): string => ({
 export interface ConnectionCredentialDraft extends P.ConnectionCredentialField { value: string }
 export interface ConnectionDraft {
   kind: P.ConnectionKind; category: P.ConnectionCategory; appId?: P.ConnectionApplicationId;
-  name: string; host: string; port: string; username: string; url: string;
+  name: string; host: string; port: string; username: string; sshDeviceId: string; sshConfigHost: string; url: string;
   authType: P.ConnectionAuthType; headerName: string; sshAuth: "password" | "private-key";
   password: string; privateKey: string; passphrase: string; apiKey: string; clientSecret: string;
   typeLabel: string; instructions: string; credentialFields: ConnectionCredentialDraft[];
@@ -49,7 +49,7 @@ export interface DraftOps {
 
 export const switchDraftKind = (cur: ConnectionDraft, kind: P.ConnectionKind): ConnectionDraft =>
   clearConnectionDraftSecrets({
-    ...cur, kind,
+    ...cur, kind, sshDeviceId: "", sshConfigHost: "",
     typeLabel: kind === "custom" && !cur.typeLabel ? t("自定义凭据", "Custom credentials") : cur.typeLabel,
     credentialFields: kind === "custom" && !cur.credentialFields.length
       ? [{ key: "credential", label: t("凭据", "Credentials"), value: "" }] : cur.credentialFields,
@@ -76,15 +76,16 @@ export function createConnectionDraft(input: P.ConnectionSetupInput, ex?: P.Conn
   const fromSec = ex?.secretFields.length ? ex.secretFields.map((key) => ({ key, label: key })) : null;
   const schema = input.credentialFields ?? ex?.credentialFields ?? (
     kind === "custom"
-      ? (fromSec ?? [{ key: "credential", label: category === "information" ? t("内容", "Content") : t("凭据", "Credentials") }])
+      ? (fromSec ?? [{ key: "credential", label: t("凭据", "Credentials") }])
       : kind === "mcp" && mcpTransport === "stdio" ? (fromSec ?? []) : []
   );
   const str = <K extends keyof P.ConnectionSetupInput & keyof P.ConnectionRecordView>(k: K, d = "") => (input[k] ?? ex?.[k] ?? d) as string;
   const cb = input.mcpOAuthCallbackPort ?? ex?.mcpOAuthCallbackPort;
-  const defType = kind === "custom" ? (category === "information" ? t("其他信息", "Other information") : t("自定义凭据", "Custom credentials")) : "";
+  const defType = kind === "custom" ? t("自定义凭据", "Custom credentials") : "";
   return {
     kind, category, appId: input.appId ?? ex?.appId, name: str("name"), host: str("host"),
-    port: String(input.port ?? ex?.port ?? 22), username: str("username"), url: str("url"),
+    port: String(input.port ?? ex?.port ?? 22), username: str("username"),
+    sshDeviceId: str("sshDeviceId"), sshConfigHost: str("sshConfigHost"), url: str("url"),
     authType: input.authType ?? ex?.authType ?? "bearer", headerName: str("headerName", "X-API-Key"),
     sshAuth: ex?.secretFields.includes("privateKey") ? "private-key" : "password",
     password: "", privateKey: "", passphrase: "", apiKey: "", clientSecret: "",
@@ -208,17 +209,27 @@ export function connectionSaveRequest(d: ConnectionDraft, input: P.ConnectionSet
     req.credentialFields = schema;
     if (secrets) req.secrets = secrets;
   } else if (d.kind === "ssh") {
-    need(d.host.trim(), "请输入服务器地址。", "Enter server address.");
+    const sshDeviceId = d.sshDeviceId.trim();
+    const sshConfigHost = d.sshConfigHost.trim();
     const port = Number(d.port);
     need(Number.isInteger(port) && port >= 1 && port <= 65535, "端口须 1–65535。", "Port must be 1–65535.");
-    req.host = d.host.trim();
-    req.port = port;
-    req.username = d.username.trim();
-    if (d.sshAuth === "private-key") {
-      if (d.privateKey.trim() || d.passphrase) {
-        req.secrets = { ...(d.privateKey.trim() ? { privateKey: d.privateKey } : {}), ...(d.passphrase ? { passphrase: d.passphrase } : {}) };
-      }
-    } else if (d.password) req.secrets = { password: d.password };
+    if (sshDeviceId && sshConfigHost) {
+      req.sshDeviceId = sshDeviceId;
+      req.sshConfigHost = sshConfigHost;
+      if (d.host.trim()) req.host = d.host.trim();
+      req.port = port;
+      if (d.username.trim()) req.username = d.username.trim();
+    } else {
+      need(d.host.trim(), "请输入服务器地址。", "Enter server address.");
+      req.host = d.host.trim();
+      req.port = port;
+      req.username = d.username.trim();
+      if (d.sshAuth === "private-key") {
+        if (d.privateKey.trim() || d.passphrase) {
+          req.secrets = { ...(d.privateKey.trim() ? { privateKey: d.privateKey } : {}), ...(d.passphrase ? { passphrase: d.passphrase } : {}) };
+        }
+      } else if (d.password) req.secrets = { password: d.password };
+    }
   } else {
     req.url = d.url.trim();
     if (req.url) checkUrl(req.url, false);
@@ -247,7 +258,9 @@ export function safeConnectionInputError(err: unknown, d?: ConnectionDraft): str
     d ? [d.password, d.privateKey, d.passphrase, d.apiKey, d.clientSecret, ...d.credentialFields.map((f) => f.value)].filter(Boolean) : []);
   if (err instanceof KuloApiError) {
     if (err.code === "connection_conflict" || err.code === "connection_input_expired") return t("连接已变更，请重新打开。", "The connection changed. Reopen it and try again.");
-    if (err.code === "connection_information_sensitive") return t("内容含敏感信息，请存为凭据。", "Save sensitive information as credentials.");
+    if (err.code === "connection_ssh_host_exists") return t("该设备上的此 SSH 主机已添加。", "This SSH host on that device is already added.");
+    if (err.code === "connection_device_offline") return t("所在设备当前离线，请联网后重试。", "The device is offline. Reconnect and try again.");
+    if (err.code === "connection_device_unsupported") return t("所在设备暂不支持读取 ~/.ssh 配置，请更新该设备上的 Kulo。", "Update Kulo on this device to use its ~/.ssh config.");
     if (err.code === "connection_vault_unavailable") return t("请先解锁主机凭据库。", "Unlock the host vault first.");
     if (err.status === 403) return t("请在有管理权限的电脑上操作。", "Use an authorized computer.");
     if (err.status === 400) return t("请检查填写内容。", "Check the form values.");
@@ -360,7 +373,7 @@ function DynamicSecretFields(p: { draft: ConnectionDraft; variant: "primary" | "
               variant={p.variant} multiline={!isEnv} rows={3} autoComplete={isEnv ? "new-password" : "off"}
               value={f.value} onChange={(value) => p.ops.changeField(f.key, { value })} isDisabled={p.disabled}
               hasSaved={Boolean(p.existing?.secretFields.includes(isEnv ? f.label.trim().toUpperCase() : f.key))}
-              placeholder={isEnv ? undefined : (p.draft.category === "information" ? t("填写内容", "Enter content") : t("填写凭据", "Enter credentials"))}
+              placeholder={isEnv ? undefined : t("填写凭据", "Enter credentials")}
             />
           </div>
         );
@@ -475,7 +488,7 @@ export function ConnectionSetupForm(p: {
   useI18n();
   const [draft, setDraft] = useState(() => createConnectionDraft(p.input, p.existing));
   const [access, setAccess] = useState(() => initialAccess(p.existing));
-  const allowAccessChange = Boolean(p.canManageHub ?? p.localHost) && draft.category !== "information";
+  const allowAccessChange = Boolean(p.canManageHub ?? p.localHost);
   const [prompt, setPrompt] = useState<NativePermissionPrompt | null>(p.initialPermissionPrompt ?? null);
   const [done, setDone] = useState(false);
   const act = useKeyedAction();
@@ -551,13 +564,11 @@ export function ConnectionSetupForm(p: {
   const { fld, sec, sel } = makeBinders(draft, "primary", off, ops);
   const title = isApp ? t(`连接${appName}`, `Connect ${appName}`)
     : isMcp ? (edit ? t("编辑 MCP 应用", "Edit MCP app") : t("连接 MCP 应用", "Connect MCP app"))
-      : draft.category === "information" ? (edit ? t("编辑信息", "Edit information") : t("添加参考信息", "Add reference information"))
-        : (edit ? t("编辑登录凭据", "Edit login credentials") : t("添加登录凭据", "Add login credentials"));
+      : (edit ? t("编辑登录凭据", "Edit login credentials") : t("添加登录凭据", "Add login credentials"));
   const submitLabel = nativeApp ? (prompt ? t("重新检查", "Check again") : t("授权并连接", "Authorize and connect"))
     : isApp ? t("连接应用", "Connect app")
       : isMcp ? (edit ? t("保存修改", "Save changes") : t("保存连接", "Save connection"))
-        : draft.category === "information" ? t("保存信息", "Save information")
-          : draft.kind === "ssh" ? t("保存并连接", "Save and connect") : t("保存凭据", "Save credentials");
+        : draft.kind === "ssh" ? t("保存并连接", "Save and connect") : t("保存凭据", "Save credentials");
   const permTitle = prompt && ({
     "full-disk-access": t("需要完全磁盘访问权限", "Full Disk Access required"),
     "local-network": t("需要本地网络权限", "Local Network permission required"),
@@ -580,17 +591,12 @@ export function ConnectionSetupForm(p: {
           ) : (
             <>
               {fld(t("连接名称", "Connection name"), "name", { autoFocus: true, maxLength: 120, isRequired: true, spellCheck: undefined })}
-              {!edit && draft.category !== "information" && !isMcp && (
+              {!edit && !isMcp && (
                 <FoldSection title={connectionKindLabel(draft.kind)}>
                   {sel<P.ConnectionKind>(t("登录方式", "Sign-in method"), draft.kind, CRED_KINDS.map((id) => ({ value: id, label: connectionKindLabel(id) })), (k) => setDraft((c) => switchDraftKind(c, k)))}
                 </FoldSection>
               )}
-              {draft.kind === "custom" && (
-                <>
-                  {edit && sel<P.ConnectionCategory>(t("保存到", "Save to"), draft.category, biOpts([["credential", "登录凭据", "Login credentials"], ["information", "参考信息", "Reference information"]] as const), (cat) => ops.change("category", cat))}
-                  {draft.category !== "information" && fld(t("凭据类型", "Credential type"), "typeLabel", { maxLength: 120, isRequired: true, spellCheck: undefined })}
-                </>
-              )}
+              {draft.kind === "custom" && fld(t("凭据类型", "Credential type"), "typeLabel", { maxLength: 120, isRequired: true, spellCheck: undefined })}
               {!isMcp && fld(t("用途", "Purpose"), "instructions", { multiline: true, rows: 2, maxLength: 8000, spellCheck: undefined })}
               {isMcp ? (
                 <McpTransportFields draft={draft} existing={p.existing} variant="primary" disabled={off} authModes={AUTH_MODES} showTransportSelect={!edit && Boolean(p.canManageHub ?? p.localHost)} localHost={Boolean(p.canManageHub ?? p.localHost)} ops={ops} />

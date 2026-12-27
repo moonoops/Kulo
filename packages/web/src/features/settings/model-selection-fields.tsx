@@ -240,7 +240,7 @@ export function ModelSelectionFields({
         ariaLabel={hasApps ? t(`${prefix}模型来源`, `${prefix}model source`) : t(`${prefix}供应商`, `${prefix}provider`)} layout={layout}
         placeholder={isLoading ? t("加载中…", "Loading…") : t("未选择", "Not selected")}
         value={group ? providerId : null} fallbackText={missingSource ?? (providerId ? unavailable : undefined)} isDisabled={isDisabled || isLoading}
-        options={[...(allowClear ? [{ value: UNSELECTED, label: t("未选择", "Not selected") }] : []), ...groups.map((i) => ({ value: i.providerId, label: i.label }))]}
+        options={[...(allowClear ? [{ value: UNSELECTED, label: t("未选择", "Not selected") }] : []), ...groups.map((i) => ({ value: i.providerId, label: i.accountLabel ? `${i.label} (${i.accountLabel})` : i.label }))]}
         onChange={(k) => {
           const next = k === UNSELECTED || k === null ? "" : k;
           if (next !== providerId || (missingSource && k === UNSELECTED)) onProviderChange(next);

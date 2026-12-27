@@ -13,7 +13,7 @@ import {
   extractMemoryContextSourceId, extractRawUserQuery, findTrailingUserContribution, formatBuiltinRecallBlock,
   isMemoryContextMessageText, isRealUserEntry,
 } from "./builtin-memory-entries.js";
-import { isChitchatRecallQuery } from "./memory-text-tokens.js";
+import { isChitchatRecallQuery, shouldSkipAutoRecall } from "./memory-text-tokens.js";
 import type { BuiltinMemoryRecallHit, BuiltinMemoryRecallScope, BuiltinMemoryTopicLiveState } from "./builtin-memory-store.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -79,7 +79,7 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
         const convNum = Number(api.conversationId);
         const targetEntryId = Number(tail.entry.id);
         const query = extractRawUserQuery(tail.entry);
-        if (isChitchatRecallQuery(query)) return undefined;
+        if (shouldSkipAutoRecall(query)) return undefined;
 
         const rawRagOn = host.isRawRagEnabled();
         const totalBudget = rawRagOn ? RAW_RAG_AUTO_RECALL_MS : AUTO_RECALL_MS;

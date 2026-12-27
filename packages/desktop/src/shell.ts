@@ -20,7 +20,7 @@ import { configureDesktopPreferenceHandlers, createDesktopPreferencesStore, DESK
 import { configureDesktopUpdaterHandlers, createDesktopUpdaterController, DESKTOP_UPDATER_CHANNELS } from "./desktop-updater.js";
 import { createDesktopTrayController, loadDesktopTrayIcon } from "./desktop-tray.js";
 import { createDesktopFileActions, type DesktopFileConnection } from "./file-actions.js";
-import { createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
+import { createDesktopNotificationPermission, createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
 import { configureDesktopSystemPermissionHandlers, createDesktopSystemPermissions } from "./system-permissions.js";
 import { configureDesktopMediaPermissions } from "./media-permissions.js";
 import { createDesktopIntentQueue, DesktopStartupReady, tryAttachExternalHostRuntime, type DesktopBootIntent } from "./shell-lifecycle.js";
@@ -102,8 +102,13 @@ const dirPicker = createDesktopDirectoryPicker({
   },
 });
 const sysPerms = createDesktopSystemPermissions({
-  platform: plat, microphoneStatus: () => systemPreferences.getMediaAccessStatus("microphone"),
-  askForMicrophone: () => systemPreferences.askForMediaAccess("microphone"), openExternal: (u) => shell.openExternal(u),
+  platform: plat, mediaStatus: (kind) => systemPreferences.getMediaAccessStatus(kind),
+  askForMedia: (kind) => systemPreferences.askForMediaAccess(kind), openExternal: (u) => shell.openExternal(u),
+  app: {
+    packaged: app.isPackaged, execPath: process.execPath,
+    ownsRuntime: () => !st.attached && !st.dev && Boolean(st.runtime?.child.connected),
+    showItemInFolder: (path) => shell.showItemInFolder(path),
+  },
 });
 const updater = createDesktopUpdaterController({
   currentVersion: app.getVersion(),
@@ -132,8 +137,22 @@ const updater = createDesktopUpdaterController({
   onLog: log,
 });
 
+const notificationPermission = createDesktopNotificationPermission(() => st.quitting ? undefined : st.conn);
+let badgeGeneration = 0;
 function applyBadge(count: number) {
-  const n = prefs.get().notifications.badge && !isFocused() ? (normalizeDesktopBadgeCount(count) ?? 0) : 0;
+  const version = ++badgeGeneration;
+  if (!count) { publishBadge(0); return; }
+  return notificationPermission.authorize(() => {
+    if (version !== badgeGeneration) return false;
+    publishBadge(count);
+    return true;
+  });
+}
+
+function publishBadge(count: number) {
+  // The renderer reconciles individual replies with Hub reads. Focusing a window
+  // (for example, on Settings) says nothing about which replies were viewed.
+  const n = prefs.get().notifications.badge ? (normalizeDesktopBadgeCount(count) ?? 0) : 0;
   if (plat === "darwin") app.dock?.setBadge(formatDockBadgeText(n));
   else if (typeof app.setBadgeCount === "function") app.setBadgeCount(n);
   trayController.setBadge(n);
@@ -141,6 +160,7 @@ function applyBadge(count: number) {
 
 const activeNotifs = new Set<Notification>();
 const notifs = createDesktopNotifications({
+  authorize: notificationPermission.authorize,
   isSupported: () => Notification.isSupported(), isWindowFocused: isFocused, getPreferences: () => prefs.get().notifications,
   showNotification: (p, onClick) => {
     const n = new Notification({ title: p.title, ...(p.body ? { body: p.body } : {}), silent: p.silent });
@@ -151,12 +171,22 @@ const notifs = createDesktopNotifications({
   onFocusWindow: (topicId, eventId) => { focusWindow(); if (topicId) dispatchIntent({ type: "notification-open", topicId, eventId }); },
 });
 
+function invalidateNotifications(change: unknown) {
+  if (typeof change === "string" && change) return notifs.cancel(change);
+  if (change === null) { notifs.reset(); notificationPermission.invalidate(); }
+  else if (typeof change === "number" && Number.isSafeInteger(change) && change >= 0) {
+    notifs.cancel();
+    notificationPermission.invalidate(change);
+  } else throw new Error("通知更新参数无效。");
+  applyBadge(0);
+}
+
 function focusWindow() {
   const w = liveWin();
   if (!w || (st.booting && !st.ready)) return;
   closeCtrl.handleFocusOrActivate();
   if (w.isMinimized()) w.restore();
-  winState.reveal(w); w.focus(); app.focus({ steal: true }); applyBadge(0);
+  winState.reveal(w); w.focus(); app.focus({ steal: true });
 }
 function dispatchIntent(intent: DesktopBootIntent) {
   if (st.quitting || st.dialog) return;
@@ -258,7 +288,6 @@ function createWindow(): BrowserWindow {
       dialog.showMessageBoxSync(w, { type: "question", buttons: [t(ok), t("cancel")], defaultId: 1, cancelId: 1, title: appName, message: t(msg), detail: t(detail) }) === 0;
     closeCtrl.handleWillPreventUnload(e, st.quitting, () => ask("reload", "reloadWarnTitle", "reloadWarnDetail"), bgRun(), () => ask("discardQuit", "quitWarnTitle", "quitWarnDetail"));
   });
-  w.on("focus", () => applyBadge(0));
   // macOS can emit "hide" merely because another window covers this one.
   w.on("close", (e) => closeCtrl.handleClose(e, w, st.quitting, bgRun(), () => {
     if (liveWin() === w && !wc.isDestroyed()) send("kulo:stop-sharing", undefined);
@@ -327,6 +356,7 @@ async function mountRendererWindow({ origin, html, title, dev, sandbox, status, 
 }
 
 async function stopServices(releaseLease = true) {
+  invalidateNotifications(null);
   uiReady.cancel(); st.origin = undefined; st.ready = false; st.attached = false; st.attachedPid = undefined;
   const [vite, hub] = [st.devServer, st.runtime];
   st.devServer = undefined; st.runtime = undefined; st.conn = undefined;
@@ -528,10 +558,7 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
     const body = locale() === "en"
       ? "An error occurred in the previous version, so Kulo temporarily fell back to an earlier version. Check desktop.log for details."
       : `${rolledFrom ? `版本 ${rolledFrom} ` : "当前版本"}发生异常，已自动回退到上一可用版本，详情请查看桌面日志。`;
-    const n = new Notification({ title: appName, body });
-    activeNotifs.add(n);
-    const drop = () => activeNotifs.delete(n);
-    n.on("click", () => { drop(); focusWindow(); }); n.on("close", drop); n.show();
+    await notifs.notify({ title: appName, body, force: true });
   }
 }
 
@@ -619,7 +646,8 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
         { channel: "kulo:save-protected-data", min: 3, max: 3, fn: (_e, kind, version, rotate) => fileActions.saveProtectedData(kind, version, rotate) },
         { channel: "kulo:ui-ready", fn: (e) => { uiReady.acknowledge(e.sender.id, e.senderFrame!.origin); } },
         { channel: "kulo:notify", fn: (_e, p) => notifs.notify(p) },
-        { channel: "kulo:badge-set", fn: (_e, v) => { const n = normalizeDesktopBadgeCount(v); if (n === null) throw new Error("应用角标参数无效。"); applyBadge(n); } },
+        { channel: "kulo:notifications-invalidate", min: 1, max: 1, fn: (_e, change) => invalidateNotifications(change) },
+        { channel: "kulo:badge-set", fn: (_e, v) => { const n = normalizeDesktopBadgeCount(v); if (n === null) throw new Error("应用角标参数无效。"); return applyBadge(n); } },
       ],
     });
     configureDesktopDirectoryPickerHandlers({ ...ipcCtx, picker: dirPicker });

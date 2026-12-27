@@ -122,7 +122,7 @@ export const CloudP2pConfigSchema = z.strictObject({
   devices: z.record(identifier, CloudP2pDeviceGrantRecordSchema).default({}), updatedAt: nonnegativeInt.optional(),
 });
 export type CloudP2pConfig = z.infer<typeof CloudP2pConfigSchema>;
-export const DEFAULT_CLOUD_P2P_CONFIG: Readonly<CloudP2pConfig> = Object.freeze({ version: 1, enabled: false, roomEpoch: 1, devices: Object.freeze({}) });
+export const DEFAULT_CLOUD_P2P_CONFIG: Readonly<CloudP2pConfig> = Object.freeze({ version: 1, enabled: true, roomEpoch: 1, devices: Object.freeze({}) });
 export const CloudP2pConfigUpdateRequestSchema = z.strictObject({ enabled: z.boolean() });
 export type CloudP2pConfigUpdateRequest = z.infer<typeof CloudP2pConfigUpdateRequestSchema>;
 export const CloudP2pPolicySchema = z.strictObject({

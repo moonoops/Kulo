@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type * as P from "@kulo/protocol";
 import { useConversationFocus } from "../chat/use-conversation-focus";
+import { visibleSpeechIds } from "../chat/speech-segments";
 import type { HubConnection } from "../shell/use-workbench-state";
-import { taskIsRecovering } from "../tasks/task-model";
+import { conversationTaskOwner, isConversationUpdate, isTicketRunHealthStuck, taskIsRecovering, taskNeedsAttention, visibleTaskCards } from "../tasks/task-model";
 import { topicMessageTime, visibleTopicRead } from "./topic-read-cursors";
 
 export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean }>;
@@ -36,7 +37,7 @@ const activityRows = Array.from({ length: 8 }, (_, flags) => Object.freeze({
 export function indexTopicTasks(tickets: ActivityInput["tickets"]) {
   const byTopic = new Map<string, { list: P.TicketCardView[]; tasks: Record<string, string>; running: boolean; queued: boolean }>();
   for (const tk of tickets) {
-    const id = tk.originTopicId ?? "root";
+    const id = conversationTaskOwner(tk);
     let group = byTopic.get(id);
     if (!group) {
       group = { list: [], tasks: Object.create(null), running: false, queued: false };
@@ -63,11 +64,12 @@ export function writeStorage(key: string, val: unknown) {
 }
 export function indexTopicNotifications(tickets: readonly P.TicketCardView[]) {
   const m = new Map<string, TopicNotificationCounts>();
-  for (const tk of tickets) {
+  for (const tk of visibleTaskCards(tickets, 0, null)) {
+    if (!isConversationUpdate(tk)) continue;
     const fail = tk.status === "failed" && !taskIsRecovering(tk);
-    const attn = !!(tk.cleanupPending || tk.status === "blocked" || (tk.status === "waiting" && (tk.waiting?.reason === "user" || tk.waiting?.reason === "quota")));
+    const attn = !fail && (taskNeedsAttention(tk) || isTicketRunHealthStuck(tk));
     if (!fail && !attn) continue;
-    const k = tk.originTopicId ?? "root";
+    const k = conversationTaskOwner(tk);
     const c = m.get(k) ?? { failureCount: 0, attentionCount: 0 };
     if (fail) c.failureCount++;
     if (attn) c.attentionCount++;
@@ -152,7 +154,7 @@ export function reconcileTopicActivity(
   const unchanged = ids.length === Object.keys(next).length && ids.every(id => next[id] === seen[id]);
   return { seen: unchanged ? seen : next, states };
 }
-export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSummary[], activeTopicId: string, viewingConversation: boolean) {
+export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSummary[], activeTopicId: string, viewingConversation: boolean, scrollRef?: RefObject<HTMLElement | null>) {
   const { tickets, topicActivities, topicReadAt, topicReadHubId, messages, sendWs } = hub;
   const key = topicReadHubId ? `${SEEN_KEY}:${topicReadHubId}` : SEEN_KEY;
   const initial = useMemo(() => { try { return parseSeenTopicActivities(localStorage.getItem(key)); } catch { return {}; } }, [key]);
@@ -162,9 +164,32 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
   const ready = hub.connected && hub.subscriptionsReady;
   const visible = ready && focused && viewingConversation && hub.conversationLoaded && hub.activeTopicId === activeTopicId;
   const activity = topicActivities[activeTopicId];
-  const displayed = useMemo(() => visible ? visibleTopicRead(topics.find((t) => t.id === activeTopicId), activity, messages) : undefined,
-    [visible, topics, activeTopicId, activity, messages]);
-  const latest = displayed && displayed.readAt >= (seen[activeTopicId]?.unreadAt ?? 0) ? displayed : undefined;
+  const speech = visible && messages.at(-1)?.speech ? messages : undefined;
+  // An arriving segment may have been committed but still be below the scroll port.
+  const [rendered, setRendered] = useState<{ rows: typeof messages; at: number }>();
+  useEffect(() => {
+    const node = scrollRef?.current;
+    if (!speech || !node) { setRendered(undefined); return; }
+    const measure = () => {
+      const id = visibleSpeechIds(speech, node).at(-1);
+      const at = id ? speech.findLast(row => row.id === id)?.createdAt ?? 0 : 0;
+      setRendered(prev => prev?.rows === speech && prev.at === at ? prev : { rows: speech, at });
+    };
+    measure();
+    node.addEventListener("scroll", measure);
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    observer?.observe(node);
+    return () => { node.removeEventListener("scroll", measure); observer?.disconnect(); };
+  }, [speech, scrollRef]);
+  const displayed = useMemo(() => {
+    if (!visible) return;
+    const topic = topics.find((t) => t.id === activeTopicId);
+    if (!speech) return visibleTopicRead(topic, activity, messages);
+    if (!topic || topic.deletedAt || topic.draft || rendered?.rows !== speech || !rendered.at) return;
+    return { topicId: topic.id, readAt: rendered.at };
+  }, [visible, topics, activeTopicId, activity, messages, speech, rendered]);
+  const latest = displayed && displayed.readAt >= Math.max(seen[activeTopicId]?.unreadAt ?? 0,
+    speech ? activity?.lastAssistantMessageAt ?? 0 : 0) ? displayed : undefined;
   const readableTopicId = topicReadAt ? latest?.topicId : visible ? activeTopicId : undefined;
   const taskIndex = useMemo(() => indexTopicTasks(tickets), [tickets]);
   const res = useMemo(
@@ -190,9 +215,10 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
       else if (!state.connected) sendWs({ type: "topic.read", topicId: id, readAt: at });
     }
     state.connected = true;
-    if (!latest || activity?.busy || latest.readAt <= Math.max(topicReadAt[activeTopicId] ?? 0, state.reads.get(activeTopicId) ?? 0)) return;
-    state.reads.set(activeTopicId, latest.readAt);
-    sendWs({ type: "topic.read", ...latest });
-  }, [ready, key, topicReadAt, activeTopicId, latest, activity, sendWs]);
+    const cursor = speech ? displayed : latest;
+    if (!cursor || (activity?.busy && !speech) || cursor.readAt <= Math.max(topicReadAt[activeTopicId] ?? 0, state.reads.get(activeTopicId) ?? 0)) return;
+    state.reads.set(activeTopicId, cursor.readAt);
+    sendWs({ type: "topic.read", ...cursor });
+  }, [ready, key, topicReadAt, activeTopicId, latest, speech, displayed, activity, sendWs]);
   return res.states;
 }

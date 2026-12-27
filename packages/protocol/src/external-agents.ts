@@ -129,8 +129,8 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
-// Rebuild old native sessions for scoped memory, schedule plan actions, and revised tool schemas.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 12;
+// Start a new native session when the cached tool schema predates history_recent.
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 13;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 

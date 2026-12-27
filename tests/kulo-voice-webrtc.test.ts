@@ -161,7 +161,7 @@ describe("Live video over WebRTC", () => {
     for (const privateValue of [config.apiKey, "live_opaque", "Earlier conversation", "Call instructions"]) expect(events).not.toContain(privateValue);
     await f.end();
     expect(f.commands.at(-1)?.type).toBe("session.close");
-    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ text: "已完成", final: true }), f.call.id, undefined, undefined, f.call.callGroupId);
+    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ text: "已完成", final: true }), f.call.id, undefined, undefined, f.call.callGroupId, true);
     expect(f.summary).toHaveBeenCalledTimes(1);
   });
 
@@ -344,7 +344,7 @@ describe("negotiated Live call tools", () => {
     f.emit({ type: "session.closed", reason: "connection_lost", usage: { seconds: 25, active_seconds: 25, paused_seconds: 0 } });
     await vi.waitFor(() => expect(f.summary).toHaveBeenCalledTimes(1));
     expect(f.client.events).toContainEqual(expect.objectContaining({ code: "voice_live_disconnected" }));
-    expect(f.transcript).toHaveBeenLastCalledWith("topic", expect.objectContaining({ text: "还没", incomplete: true }), f.call.id, undefined, undefined, f.call.callGroupId);
+    expect(f.transcript).toHaveBeenLastCalledWith("topic", expect.objectContaining({ text: "还没", incomplete: true }), f.call.id, undefined, undefined, f.call.callGroupId, false);
     expect(f.summary).toHaveBeenCalledWith(expect.objectContaining({
       highlights: [{ role: "user", text: "完整的一句" }], usage: { seconds: 25, estimatedUsd: 0.020833 },
     }));
@@ -586,6 +586,8 @@ describe("negotiated Live call tools", () => {
     await f.start("video");
     const instructions = String((f.posted[0]?.body.session as Record<string, unknown>)?.instructions ?? "");
     expect(instructions).toContain("automatically attaches the current frame");
+    expect(instructions).toContain("Never delegate just to check access");
+    expect(instructions).toContain("recent chats or a specific past fact");
     expect(instructions).not.toContain("careful reasoning");
     f.client.input({ type: "video", source: "camera" });
     spoken(f, "auto-1", 500);
@@ -605,6 +607,33 @@ describe("negotiated Live call tools", () => {
     await textOnly.end();
   });
 
+  it("matches out-of-order results to the exact video request and never speaks a private check", async () => {
+    const f = await fixture();
+    await f.start("video");
+    for (const [id, offset] of [["one", 100], ["two", 500]] as const) {
+      f.emit({ type: "session.input_transcript.delta", delta: "查天气" + id, start_ms: offset - 50, end_ms: offset });
+      f.emit({ type: "session.delegation.created", offset_ms: offset, delegation: { target: "client", id } });
+    }
+    await vi.waitFor(() => expect(f.delegate).toHaveBeenCalledTimes(2));
+    const live = { busy: false, queuedCount: 0, activeTools: [] };
+    const update = () => f.calls.topicUpdated("topic", [], live, undefined, () => [
+      { id: 10, callId: "different", delegationId: "one", delivery: "voice", text: "另一通电话" },
+      { id: 11, callId: f.call.id, delegationId: "two", delivery: "internal", text: "内部核对" },
+      { id: 12, callId: f.call.id, delegationId: "one", delivery: "voice", text: "天气晴好" },
+    ]);
+    update();
+    update();
+    await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.commentary.append", delegation_id: "one", content: expect.stringContaining("天气晴好"),
+    })));
+    expect(f.commands).toContainEqual(expect.objectContaining({
+      type: "session.thinking.append", delegation_id: "two", content: expect.stringContaining("内部核对"),
+    }));
+    expect(f.commands.filter(c => c.type === "session.commentary.append")).toHaveLength(1);
+    expect(JSON.stringify(f.commands)).not.toContain("另一通电话");
+    await f.end();
+  });
+
   it("skips frame capture for clearly non-visual queries, queues concurrent visual reviews FIFO, and keeps OpenAI working state accurate until final reply", async () => {
     const f = await fixture({ config: { autoAttachFrame: true } });
     await f.start("video");
@@ -618,7 +647,7 @@ describe("negotiated Live call tools", () => {
     await vi.waitFor(() => expect(f.delegate).toHaveBeenCalledTimes(1));
     expect(f.client.events.some(e => e.type === "frame.request")).toBe(false);
     // Pending assistant visual context was flushed to transcript before delegation.
-    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ role: "assistant", text: "屏幕上开着终端", final: true }), f.call.id, undefined, undefined, f.call.callGroupId);
+    expect(f.transcript).toHaveBeenCalledWith("topic", expect.objectContaining({ role: "assistant", text: "屏幕上开着终端", final: true }), f.call.id, undefined, undefined, f.call.callGroupId, true);
     await vi.waitFor(() => expect(f.commands).toContainEqual(expect.objectContaining({
       type: "session.thinking.append", delegation_id: "nonvis-1", content: expect.stringContaining("请求已提交"),
     })));

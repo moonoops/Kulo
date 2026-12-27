@@ -1,3 +1,4 @@
+import { speechGuide } from "../speech-format.js";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -13,7 +14,7 @@ import {
   captureMainBrainIdentitySnapshot, clearMainBrainIdentitySnapshotCaches, clipEllipsis,
   formatDynamicPersonalSections, formatIdentityDocumentBody,
   INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
-  prioritizeIdentityAgreementBody, recordPendingProgressiveSyncCursor, recordPlannedIdentitySnapshot,
+  prioritizeSoulBody, recordPendingProgressiveSyncCursor, recordPlannedIdentitySnapshot,
   resolveIdentityBaselineState, usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
   type CompactIdentityBaselineDigests, type IdentityBaselineDiff, type IdentityPromptSnapshot,
   type IdentityRenderTrackingOptions, type ProgressiveIdentitySyncCursor, type RenderedIdentityDocBlock,
@@ -23,7 +24,7 @@ export {
   attachCommittedIdentityStateMeta, buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta,
   captureMainBrainIdentitySnapshot, clearMainBrainIdentitySnapshotCaches,
   INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
-  prioritizeIdentityAgreementBody, recordPendingProgressiveSyncCursor, recordPlannedIdentitySnapshot,
+  prioritizeSoulBody, recordPendingProgressiveSyncCursor, recordPlannedIdentitySnapshot,
   resolveIdentityBaselineState, usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
   type CompactIdentityBaselineDigests, type IdentityBaselineDiff, type IdentityPromptSnapshot,
   type IdentityRenderTrackingOptions, type ProgressiveIdentitySyncCursor, type RenderedIdentityDocBlock,
@@ -36,7 +37,7 @@ export interface MainBrainPromptContext {
   conversationId?: number | string;
   agentName?: string; userName?: string; nowMs?: number; language?: string;
   kind?: ExternalAgentKind; posture?: MainBrainPosture; enabledMcpTools?: readonly string[];
-  executionTrustMode?: ExecutionTrustMode; scoped?: boolean; workspaceMemberId?: string;
+  executionTrustMode?: ExecutionTrustMode; speech?: boolean; scoped?: boolean; workspaceMemberId?: string; historyEnabled?: boolean;
   identityDocuments?: ReadonlyArray<{ file: IdentityFile | string; text: string }>;
   envs?: readonly EnvNodeDescriptor[]; localEnvId?: string; projects?: readonly ProjectView[];
   topicProjectId?: string; topicTargetDeviceId?: string; sourceDeviceId?: string; redact?: (text: string) => string;
@@ -56,8 +57,8 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const MAX_SEED_NO_SUMMARY_CHARS = 1_400;
 const MAX_SEED_WITH_SUMMARY_CHARS = 2_600;
 const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
-const MAX_COMBINED_ZH_CHARS = 2_200;
-const MAX_COMBINED_EN_CHARS = 3_800;
+export const MAX_COMBINED_ZH_CHARS = 5_200;
+export const MAX_COMBINED_EN_CHARS = 6_800;
 const MIN_STATIC_SEED_HEADROOM_CHARS = 200;
 const MIN_SEED_FLOOR_ZH_CHARS = 112;
 const MIN_SEED_FLOOR_EN_CHARS = 132;
@@ -167,7 +168,7 @@ export function estimateMainBrainSkillIndexChars(
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
 const DYNAMIC_PERSONAL_IDENTITY_FILES = new Set([
-  "relationship.md", "proactive-preferences.md", "USER.md", "Work habits", "Private notes", "Member memory receipt",
+  "proactive-preferences.md", "USER.md", "Work habits", "Private notes", "Member memory receipt",
 ]);
 
 function formatSeedLivingSummarySection(
@@ -280,19 +281,25 @@ export function buildMainBrainStaticPrompt(
     kulo: ctx.workspaceMemberId === "kulo" || (!ctx.scoped && !ctx.workspaceMemberId),
     english: isEn, directory: tasks ? "kulo_tasks" : undefined, dispatch, privateChat: !ctx.scoped,
   });
-  const history = !has("kulo_memory")
+  const history = !has("kulo_memory") || (ctx.scoped && ctx.historyEnabled === false)
     ? t("History search is off. Use this chat and profile. Mark gaps. No memory tools.",
       "历史检索关闭。只用当前对话和已提供的资料，缺失项答未知。不要调用记忆或历史工具。")
-    : ctx.scoped
-    ? t("Only use kulo_memory history_search and history_read(exact ref) on authorized history. Omit scope in private. Groups/items use scope=conversation. Honor corrections and limits in this turn’s originals. Search only for gaps. Never fake searches or infer history from live status. Keep private notes in private chats. Cite original user evidence. Mark gaps.",
-      "只用 kulo_memory 的 history_search 和 history_read（原样传 ref）查授权原话。私聊省略 scope，群聊和事项限 scope=conversation，禁止引用私人笔记。核对本轮原话的更正和限制，据实回答，缺证据才补查。勿用当前状态代替历史，没查勿称查过。核对发言人，给出引用，说明缺口。")
-    : t("Only kulo_memory (no host memory). <recalled_memory>: partial preview; prefer raw history over L2 summaries on conflict. Honor corrections; search gaps only, never fake/infer from live state. history_search(subject+clue, omit scope, after/before, sort=chronological) / recall(limit=15) <=3 calls; history_read(ref). Check speaker/scope, stop & abstain on mismatch, cite 1–3; retain safe facts (no secrets/health/habits).",
-      "仅用 kulo_memory。<recalled_memory> 仅部分预览，摘要与原话冲突时以原话为准；遵更正，缺据才查，勿以现态代历史。history_search(省scope,after/before,sort=chronological)/recall(limit=15) 最多查 3 次，读全 history_read(ref)；核对人物/主体/范围一致，不符立即停查，附引用；retain禁敏/健/习。");
+    : ctx.historyEnabled === false
+    ? t("History search is off. Only saved notes via kulo_memory recall(query) and retain(safe facts only). Answer capability questions directly without claiming a lookup.",
+      "历史检索关闭。仅可用 kulo_memory 的 recall(query) 查已存笔记、retain 存非敏感事实。只问能力直接回答，没查勿称查过。")
+    : t("Authorized history via kulo_memory only, no host memory. For capability alone answer directly without checking or claiming a lookup. For a recap of this chat use history_recent(limit=8) once if needed. Never guess keywords. For a topic use history_search(query=subject+clue). Full text via history_read(exact ref). ",
+      "仅用 kulo_memory 查授权原话。只问能力直接回答，勿查、勿称查过。回顾本会话近期内容缺上下文时只查一次 history_recent(limit=8)，不猜词。查特定内容用 history_search(query=主体和线索)，全文用 history_read(原样传 ref)。")
+    + (ctx.scoped
+      ? t("Search only authorized history for gaps. Omit scope in private. Groups/items use scope=conversation. No private notes. Honor corrections and limits. Check speaker, cite originals, mark gaps. Never infer from live status.",
+        "只查授权原话，搜索时私聊省略 scope，群聊和事项限 scope=conversation，禁用私人笔记。遵循更正和限制，缺证据才查。核对发言人，引用原话，说明缺口，勿用现态代历史。")
+      : t("Search gaps only (omit scope, after/before, sort=chronological) or recall(query,limit=15), <=3 calls. <recalled_memory> is a partial preview. Always prefer raw history over L2 summaries on conflict. Honor corrections, never infer from live status. Check speaker/scope, stop & abstain on mismatch, cite 1–3. No secrets/health/habits in retain.",
+        "缺据才查，搜索省 scope，可加 after/before、sort=chronological，或用 recall(query,limit=15)，最多查 3 次。<recalled_memory> 仅部分预览，摘要与原话冲突时以原话为准。遵更正，勿以现态代历史。核对人物/主体/范围一致，不符立即停查，附引用。retain 禁敏/健/习。"));
   const runtime = [
     t(`# Dynamic Runtime Context (${agentName})`, `# 动态运行上下文（${agentName}）`),
-    t("Default to English, first person, <=3 blocks, no fluff/emoji. Hide IDs. Cite why. Sharing != tasks. No nagging. Correct errors, flag unmet prerequisites, never bluff. Verified outcomes, not process chatter. Check tool receipts, read back to verify.",
-      `第一人称，默认使用${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}回复（<=3段，克制不寒暄），隐ID凭据。区分闲聊分享与派活、可选/截止；推翻即改，不不懂装懂。交付验证后成果而非过程播报；诺凭收据，缺少前提明说，读回自验。`),
+    t("Default to English unless the user writes in another language. Hide internal IDs and credentials. Cite verified records on 'why'. Check tool receipts and read back to verify; state unmet prerequisites and blockers plainly.",
+      `默认使用${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}，若用户使用其他语言则严格跟随。隐去内部 ID 和凭据；追问原因凭记录作答；调用工具核验回执并读回自验，缺少前提或受阻如实说明。`),
     formatCapabilitiesBullet(ctx, isEn), policy, history,
+    ctx.speech && !ctx.scoped ? speechGuide(isEn, has("kulo_present") ? "external" : undefined) : "",
     has("kulo_present") && t("Files via kulo_present(action='publish_asset', asset_id=...); require published, no local paths.",
       "发文件用 kulo_present(publish_asset, asset_id)，须 published，禁本地路径。"),
     tasks && !ctx.scoped && t('Devices/directories: kulo_tasks(action="environment").', '设备和目录查 kulo_tasks(action="environment")。'),
@@ -340,7 +347,7 @@ export function buildMainBrainStaticPrompt(
   const minSeedFloor = isEn ? MIN_SEED_FLOOR_EN_CHARS : MIN_SEED_FLOOR_ZH_CHARS;
   const headroom = Math.max(MIN_STATIC_SEED_HEADROOM_CHARS, minSeedFloor + wrapperCost + 2 + extraInline);
   const rawIdentityCap = combinedCap - headroom - baseJoined.length - 2;
-  const hardIdentityTarget = isEn ? 380 : 196;
+  const hardIdentityTarget = 2_600;
   const minIdentityFloor = staticIdentityDocs?.length || ctx.userName?.trim()
     ? Math.min(hardIdentityTarget, Math.max(0, combinedCap - baseJoined.length - 2 - wrapperCost - extraInline - minSeedFloor))
     : 0;

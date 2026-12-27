@@ -128,12 +128,26 @@ export async function executeNative(appId: NativeApplicationId, run: NativeAppli
 
 declare const KULO_NATIVE_APPLICATIONS_BINARY: string | undefined;
 const embedded = typeof KULO_NATIVE_APPLICATIONS_BINARY === "string" ? KULO_NATIVE_APPLICATIONS_BINARY : undefined;
-const bundled = fileURLToPath(new URL("../../../hub/dist/kulo-native-applications", import.meta.url));
+// Deployed pnpm packages have separate physical directories. The desktop runtime
+// supplies the verified application root, including when running a recovery build.
+function bundledHelper(): string {
+  const root = process.env.KULO_DESKTOP_APP_ROOT;
+  const pkg = fileURLToPath(new URL("../../", import.meta.url));
+  if (!embedded && process.platform === "darwin" && root && path.isAbsolute(root)) {
+    const env = path.join(root, "node_modules/@kulo/env");
+    if (pkg.startsWith(path.join(root, "node_modules") + path.sep) && fs.existsSync(env) &&
+        fs.realpathSync(env) === fs.realpathSync(pkg)) {
+      return path.join(root, "node_modules/@kulo/hub/dist/kulo-native-applications");
+    }
+  }
+  return fileURLToPath(new URL("../../../hub/dist/kulo-native-applications", import.meta.url));
+}
+const bundled = bundledHelper();
 export function nativeApplicationsAvailable() {
   return process.platform === "darwin" && (embedded !== undefined ? Boolean(embedded) : isExecutableFile(bundled));
 }
 
-function nativeHelper(root: string): string {
+export function nativeHelper(root: string): string {
   if (!nativeApplicationsAvailable()) return failNative("connection_app_unavailable");
   if (!embedded) return bundled;
   const dir = ensurePrivateDir(path.join(root, "native-applications"));

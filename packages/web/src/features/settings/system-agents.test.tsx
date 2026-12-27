@@ -67,7 +67,15 @@ async function open(agent: WorkspaceAgent, routes = {}, members = all, config = 
   const calls = mockHttp({
     "GET /api/providers": { providers: [] }, ["GET " + bg]: off, ["POST " + agentsPath]: agent,
     "GET /api/avatars/catalog": {}, "GET /api/devices": { currentDeviceId: "local" },
-    "POST /api/external-clients/scan": { scannedAt: 1, devices: [], candidates: [] }, ...routes,
+    "POST /api/external-clients/scan": { scannedAt: 1, devices: [], candidates: [] },
+    ...(agent.id === "kulo" ? {
+      "GET /api/soul?lang=zh-CN": {
+        file: "SOUL.md", content: "# SOUL.md\n", exists: false, configured: true,
+        version: { directoryRevision: 1, sha256: null }, lastBackup: null,
+      },
+      "GET /api/personality": { revision: 1, settings: { recentWorkEnabled: true }, soulProposal: null },
+    } : {}),
+    ...routes,
   });
   const close = vi.fn();
   const render = (view: typeof config, current = agent) => mount(<CollaborationContext.Provider value={context(members.map(a => a.id === agent.id ? current : a))}>
@@ -503,7 +511,21 @@ describe("built-in specialist Agents", () => {
     expect(rows.map(row => row.children[1].textContent)).toEqual([
       expect.stringContaining("Direct Chat"), "跟随 Kulo", "跟随 Kulo", "未选择", "未选择", "未选择",
     ]);
-    expect(q('[role="switch"]', table).closest("td")).toBe(rows[2].children[2]);
+    expect(rows.map((row, index) => {
+      const input = q<HTMLInputElement>('[role="switch"]', row.children[2]);
+      return {
+        index,
+        checked: input.checked,
+        disabled: input.disabled,
+      };
+    })).toEqual([
+      { index: 0, checked: true, disabled: true },
+      { index: 1, checked: true, disabled: true },
+      { index: 2, checked: false, disabled: false },
+      { index: 3, checked: true, disabled: true },
+      { index: 4, checked: true, disabled: true },
+      { index: 5, checked: true, disabled: true },
+    ]);
     expect(named("设置 Evolver", "button", table).closest("td")).toBe(rows[5].children[3]);
     await click("设置 Evolver");
     expect(ctx.editAgent).toHaveBeenCalledExactlyOnceWith(ordinary.id);
@@ -518,8 +540,17 @@ describe("built-in specialist Agents", () => {
       <AgentsModule settings={settings} connected />
     </CollaborationContext.Provider>);
     const list = named("Agent", '[role="grid"]');
-    expect(qa('[role="switch"]', list)).toHaveLength(1);
-    expect(q('[role="switch"]', list).closest("button")).toBeNull();
+    const switches = qa<HTMLInputElement>('[role="switch"]', list);
+    expect(switches).toHaveLength(all.length);
+    for (const sw of switches) expect(sw.closest("button")).toBeNull();
+    for (const label of ["Kulo 始终启用", "管家 始终启用", "Evolver 始终启用"]) {
+      const input = named(label, "label", list).querySelector<HTMLInputElement>('input[role="switch"]')!;
+      expect(input.checked).toBe(true);
+      expect(input.disabled).toBe(true);
+    }
+    const evolverSwitch = named("启用 复盘", "label", list).querySelector<HTMLInputElement>('input[role="switch"]')!;
+    expect(evolverSwitch.checked).toBe(true);
+    expect(evolverSwitch.disabled).toBe(false);
     await toggleSwitch("启用 复盘", list);
     expect(ctx.editAgent).not.toHaveBeenCalled();
     expect(calls.filter(c => c.method === "POST").map(c => c.body)).toEqual([{ id: "evolver", revision: 5, name: "复盘", enabled: false }]);
@@ -527,32 +558,26 @@ describe("built-in specialist Agents", () => {
     expect(ctx.editAgent).toHaveBeenCalledExactlyOnceWith("evolver");
   });
 
-  it.each([kulo, planner, reviewer, ordinary])("keeps navigation in the relevant Agent editor for $id and protects drafts", async agent => {
+  it.each([kulo, planner, reviewer, ordinary])("shows SOUL.md before AGENT.md only for Kulo and omits legacy navigation for $id", async agent => {
     catalog.setScope("specialist-" + ++scenario);
-    const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["GET " + bg]: off });
+    const defaultSoul = "# SOUL.md\n\n_You're not a chatbot. You're becoming someone._\n";
+    const calls = mockHttp({
+      "GET /api/providers": { providers: [] },
+      ["GET " + bg]: off,
+      "GET /api/soul?lang=zh-CN": { file: "SOUL.md", content: defaultSoul, exists: false, configured: true, version: { directoryRevision: 1, sha256: null }, lastBackup: null },
+      "GET /api/personality": { revision: 1, settings: { recentWorkEnabled: true }, soulProposal: null },
+    });
     const ctx = context();
-    const identity = vi.fn(), close = vi.fn();
+    const close = vi.fn();
     await mount(<CollaborationContext.Provider value={ctx}>
-      <AgentEditor id={agent.id} connected settings={settings} envs={[]} onShowIdentity={identity}
-        onSettingsUpdated={vi.fn()} onClose={close} />
+      <AgentEditor id={agent.id} connected settings={settings} envs={[]} onSettingsUpdated={vi.fn()} onClose={close} />
     </CollaborationContext.Provider>);
-    expect(!!find("助理身份", "button")).toBe(agent === kulo);
-    expect(!!find("打开原话题", "button")).toBe(agent === planner);
-    if (agent === planner) {
-      await click("打开原话题");
-      expect(ctx.openTopic).toHaveBeenCalledExactlyOnceWith("plan");
-      expect(close).toHaveBeenCalledOnce();
-    } else if (agent === kulo) {
-      await fill("名称", "未保存的名称");
-      await click("助理身份");
-      await click("取消", "button", q('[role="alertdialog"]'));
-      expect(dom.field("名称").value).toBe("未保存的名称");
-      expect(close).not.toHaveBeenCalled();
-      expect(identity).not.toHaveBeenCalled();
-      await click("助理身份");
-      await click("放弃并继续", "button", q('[role="alertdialog"]'));
-      expect(identity).toHaveBeenCalledOnce();
-      expect(close).toHaveBeenCalledOnce();
+    expect(find("助理身份", "button")).toBeUndefined();
+    expect(find("打开原话题", "button")).toBeUndefined();
+    if (agent === kulo) {
+      expect(qa('[role="tab"]').map(el => el.textContent?.trim())).toEqual(["基本信息", "SOUL.md", "AGENT.md", "MEMORY.md"]);
+    } else if (agent === ordinary) {
+      expect(qa('[role="tab"]').map(el => el.textContent?.trim())).toEqual(["基本信息", "AGENT.md", "MEMORY.md"]);
     }
     expect(calls.filter(c => c.method !== "GET")).toEqual([]);
   });
@@ -568,7 +593,7 @@ describe("built-in specialist Agents", () => {
       <AgentsModule settings={settings} connected />
     </CollaborationContext.Provider>);
     await toggleSwitch("启用 复盘");
-    const input = q<HTMLInputElement>('[role="switch"]');
+    const input = named("启用 复盘", "label").querySelector<HTMLInputElement>('input[role="switch"]')!;
     expect(input.checked).toBe(false);
     expect(input.hasAttribute("disabled")).toBe(true);
     await click("重新加载");

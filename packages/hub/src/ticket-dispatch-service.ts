@@ -13,6 +13,8 @@ import { captureDelegation } from "./ticket-delegation.js";
 import { selectDelegationMaterials, type MaterialSelector } from "./evaluation-materials.js";
 import { assistantConflict, resolveConversationAssistant, withEffort } from "./topic-assistant.js";
 import { chatRoutingData } from "./chat-submissions.js";
+import { AssistantDoc } from "./assistant-state.js";
+import { confirmScheduleInTx, requestsReminder, scheduleWarning, ticketSlot } from "./schedule-quiet.js";
 import { memberFileBoundary } from "./member-preview.js";
 import * as BT from "./action-confirmations.js";
 import { assignmentConnections, privateConnectionChat } from "./connection-access.js";
@@ -217,7 +219,7 @@ export class TicketDispatchService {
       mainBrain: actor.mainBrain, onlineEnvIds,
     });
     if (prior) {
-      await d.harness.commit(async (tx) => {
+      const quietWarning = await d.harness.commit(async (tx) => {
         checkReplayModel(prior, await tx.doc(KuloSettingsDoc));
         if (modelDispatch && (prior.finalRelay ? !await isWorkerRelayCommitted(tx, prior.id, prior.finalRelay.key)
           : !await isWorkerRelayOriginCurrent(tx, prior))) {
@@ -226,12 +228,16 @@ export class TicketDispatchService {
         await assertTicketOperationInTx(tx, prior, originConvId);
         const scope = await ticketReviewScope(tx);
         for (const id of prior.inputAttachmentIds ?? []) ticketInputUpload(scope, d.uploads, id);
+        if (prior.schedule?.reminder) return scheduleWarning((await tx.doc(AssistantDoc)).quietHours, ticketSlot(prior.schedule));
       }, ctx);
       TD.bindDispatchedAttachments(d.uploads, prior);
-      return compact({ card: S.toTicketCardView(prior, roles), browserSessionInherited: p.inheritBrowserSession ? Boolean(prior.inheritedBrowserSession) : undefined });
+      const card = S.toTicketCardView(prior, roles);
+      if (quietWarning) card.quietWarning = quietWarning;
+      return compact({ card, browserSessionInherited: p.inheritBrowserSession ? Boolean(prior.inheritedBrowserSession) : undefined });
     }
 
     const executeAt = TD.parseDispatchSchedule(p.executeAt, p.repeatEverySeconds, Boolean(recGuard));
+    const reminder = executeAt !== undefined && requestsReminder(rawSender.text, p.goal, p.title, p.userSummary);
     const preferences = p.preferenceIds && P.PlanPreferenceIdsSchema.parse(p.preferenceIds);
     if (preferences && !executeAt) fail(400, "invalid_plan_preferences", "请仅为定时计划指定依赖的偏好。");
     if (st0) assertRecoveryGuard(st0, recGuard);
@@ -403,6 +409,7 @@ export class TicketDispatchService {
     if (!originConv || Number(originConv.id) !== originConvId) fail(404, "topic_deleted", "原会话已失效。");
     const discardedStaged: P.TicketRecord[] = [];
     type AdmitOut = {
+      quietWarning?: string;
       ticket: P.TicketRecord; pendingBrowserTransfer?: { topicId: string; envId: string; sessionId: string };
       browserSessionInherited?: boolean; browserSessionInheritReason?: string;
     };
@@ -450,7 +457,8 @@ export class TicketDispatchService {
           : !await isWorkerRelayOriginCurrent(tx, dup))) fail(409, "ticket_relay_expired", "本次回传已失效，请查看原任务状态。");
         await assertTicketOperationInTx(tx, dup, originConvId);
         const cloned = cloneDurable(dup);
-        return compact({ ticket: cloned, browserSessionInherited: bReq?.requested ? Boolean(cloned.inheritedBrowserSession) : undefined });
+        const quietWarning = dup.schedule?.reminder ? scheduleWarning((await tx.doc(AssistantDoc)).quietHours, ticketSlot(dup.schedule)) : undefined;
+        return compact({ ticket: cloned, quietWarning, browserSessionInherited: bReq?.requested ? Boolean(cloned.inheritedBrowserSession) : undefined });
       }
       const current = resolveMember(st, settings, await tx.doc(BuiltinMemoryDoc));
       if (!isDeepStrictEqual(current, member)) fail(409, "member_binding_changed", "成员、分工或连接已改变，请按照当前设置重新安排。");
@@ -489,6 +497,12 @@ export class TicketDispatchService {
         || `${cleanRoot}${sep}table${sep}${ticketId}-${slug(p.title)}`;
       const scratchDir = isAndroid || isHubRemote || current.memberExecution.previewOnly ? undefined : `${scratchRoot}${sep}${ticketId}`;
       const now = Date.now();
+      if (reminder && executeAt <= now) fail(409, "reminder_missed", "提醒时间已过，请选择未来的时间。");
+      const schedule = executeAt !== undefined ? compact({
+        executeAt, nextRunAt: executeAt, repeatEverySeconds: p.repeatEverySeconds, reminder: reminder ? true as const : undefined,
+        plan: preferences ? { revision: 1, preferenceIds: preferences } : undefined,
+      }) : undefined;
+      const quietWarning = await confirmScheduleInTx(tx, ticketSlot(schedule));
       const supersededIds: string[] = [];
       for (const sup of p.supersedes ?? []) {
         const old = st.tickets[sup.ticketId];
@@ -595,8 +609,7 @@ export class TicketDispatchService {
         checkpointParentRequestId: p.originTurn ? p.checkpointParentRequestId : undefined,
         projectId: proj?.id, projectRevision: proj?.revision, directoryId: proj?.directoryId, grantRevision: proj?.grantRevision,
         runEpoch: 1, createdAt: now, updatedAt: now, queuedAt: now, accumulatedRunningMs: 0,
-        schedule: executeAt !== undefined ? compact({ executeAt, nextRunAt: executeAt, repeatEverySeconds: p.repeatEverySeconds,
-          plan: preferences ? { revision: 1, preferenceIds: preferences } : undefined }) : undefined,
+        schedule,
         waiting: executeAt !== undefined ? { reason: "time" as const, since: now, until: executeAt, detail: "等待定时执行" } : undefined,
         supersedes: supersededIds.length ? supersededIds : undefined,
         recovery: recState ? { ...recState } : undefined,
@@ -623,7 +636,7 @@ export class TicketDispatchService {
         if (topic) topic.browserSessionEpoch = (topic.browserSessionEpoch ?? 1) + 1;
       }
       return compact({
-        ticket: created,
+        ticket: created, quietWarning,
         pendingBrowserTransfer: bDec?.eligible ? { topicId: txTopicId, envId: bDec.candidate.envId, sessionId: bDec.candidate.sessionId } : undefined,
         browserSessionInherited: bDec ? bDec.eligible : undefined,
         browserSessionInheritReason: bDec && !bDec.eligible ? bDec.reason : undefined,
@@ -653,7 +666,9 @@ export class TicketDispatchService {
     TD.bindDispatchedAttachments(d.uploads, admitted);
     d.runtimeGates.resumeIfNotRecovering();
     await d.runtimeGates.broadcastTickets(ctx);
-    return compact({ card: S.toTicketCardView(admitted, roles, clients), browserSessionInherited, browserSessionInheritReason });
+    const card = S.toTicketCardView(admitted, roles, clients);
+    if (outcome.quietWarning) card.quietWarning = outcome.quietWarning;
+    return compact({ card, browserSessionInherited, browserSessionInheritReason });
   }
 
   async #resolveToolTaskAssistantId(toolTaskId: number, ctx: Context, throwOnInvalid: boolean) {

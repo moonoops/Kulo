@@ -20,7 +20,7 @@ import { OAuthSubscriptionModal } from "./oauth-modal";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import {
   MAINSTREAM_PRESETS, SUBSCRIPTION_PROVIDERS, buildProviderModelGroups, hasSubscriptionPresets,
-  clampModelEffort, countConfiguredModelsForProvider, selectedDefaultProvider, shortApiLabel, subscriptionLabel, suggestConnectionName,
+  clampModelEffort, countConfiguredModelsForProvider, selectedDefaultProvider, shortApiLabel, subscriptionLabel, subscriptionSubtitle, suggestConnectionName,
 } from "./settings-helpers";
 import { SettingsSection } from "./settings-layout";
 import { actionBtn, TableCols, td } from "./settings-shared-utils";
@@ -314,7 +314,7 @@ export function ModelsModule({
   ];
 
   const subConns: ProviderConnectionItem[] = subscriptions.map(({ provider: p, providerId, name }) => ({
-    id: p.id, name, protocol: SUBSCRIPTION_PROVIDERS.find((s) => s.id === providerId)?.label ?? providerId,
+    id: p.id, name, protocol: subscriptionSubtitle(p, name),
     modelCount: providerGroups.find((g) => g.providerId === p.id)?.models.length ?? 0,
     presetOnly: hasSubscriptionPresets(p) && p.models.length > 0 && !p.configuredModels?.length,
     catalogUnavailable: p.authenticated && p.supportsModelDiscovery && p.modelCatalogSource !== "remote",

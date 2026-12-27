@@ -304,6 +304,11 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
     const [mA, pA] = await both((c) => c.waitType("hub.messages", (m) => m.topicId === tid && m.messages.some((x) => x.role === "assistant" && x.text === "hub-ack")));
     eq([pA.messages, pA.messages.some((x) => x.role === "user" && x.text === "from-peer")],
       [mA.messages, true]);
+    const readAt = pA.messages.find(x => x.role === "assistant" && x.text === "hub-ack")!.createdAt!;
+    const notice = await main.waitType("hub.notification", m => m.event.topicId === tid && m.event.kind === "reply_completed");
+    is(notice.event.messageAt, readAt);
+    joined.send({ type: "topic.read", topicId: tid, readAt });
+    await both(c => c.waitType("hub.read_cursors", m => m.topicReadAt[tid] === readAt));
     joined.send({ type: "ticket.stop", ticketId: "T-SHARED", reason: "stop",
       commandId: "stop-peer" });
     const [mT, pT] = await both((c) => c.waitType("hub.tickets", (m) => m.tickets.some((t) => t.id === "T-SHARED" && t.status === "stopped")));

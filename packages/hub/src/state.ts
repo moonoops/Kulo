@@ -312,10 +312,10 @@ export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).redu
   ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
 export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => t.assistant || t.collaboration ? clone(t) : { ...t })
   .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
-export function summarizeTopicPreview(ms: readonly { role?: string; text?: string; createdAt?: number }[], max = 140) {
+export function summarizeTopicPreview(ms: readonly { role?: string; text?: string; createdAt?: number; voiceSummary?: P.VoiceCallSummaryView }[], max = 140) {
   for (let i = ms.length - 1; i >= 0; i--) {
     const m = ms[i];
-    if (!m || (m.role !== "assistant" && m.role !== "user")) continue;
+    if (!m || (m.role !== "assistant" && m.role !== "user" && !m.voiceSummary)) continue;
     const c = (m.text ?? "").replace(/```[\s\S]*?```/g, " [code] ").replace(/[#>*_`~]+/g, " ").replace(/\s+/g, " ").trim();
     if (!c) continue;
     const preview = c.length > max ? `${c.slice(0, max - 1).trimEnd()}…` : c;

@@ -1,7 +1,7 @@
 import net from "node:net";
 import { createPrivateKey, randomUUID } from "node:crypto";
 import {
-  inspectSensitiveText, redactDeviceInvitationText, redactSensitiveText, SENSITIVE_TEXT_REDACTION,
+  inspectSensitiveText, isDeviceConfigSsh, isValidLocalSshAlias, redactDeviceInvitationText, redactSensitiveText, SENSITIVE_TEXT_REDACTION,
   type ConnectionAccessRequest as AccessReq, type ConnectionCategory, type ConnectionCredentialField as CredField,
   type ConnectionFields as CF, type ConnectionKind as Kind, type ConnectionPrepareRequest, type ConnectionRecordView,
   type ConnectionSaveRequest as SaveReq, type ConnectionSecrets as CS, type ConnectionSetupInput as SetupInp,
@@ -16,7 +16,6 @@ import { normalizeSshPrivateKey } from "./connection-ssh-auth.js";
 import { deviceView } from "./device-connection-record.js";
 import { compact } from "./core/validation.js";
 import { extractMcpOAuthSecrets, parseMcpOAuthVaultEntry } from "./mcp-oauth.js";
-import { isSpokenPreference } from "./memory-preference-language.js";
 import {
   allowedMcpSecretKey, getMcpPreset, instructionsField, isLocalBoundMcp, isMcpHttpOAuth,
   isSafeAuthHeader, mcpBinding, normalizeMcpConnectionFields, prepareMcpSaveDraft, textField,
@@ -46,7 +45,6 @@ const RESERVED = new Set([
   "isPrototypeOf", "propertyIsEnumerable", "toLocaleString",
 ]);
 const LABELS: Dict = { password: "密码", privateKey: "私钥", passphrase: "私钥口令", apiKey: "API Key", clientSecret: "Client Secret" };
-const NAMED_CRED_RE = /密码|口令|私钥|密钥|令牌|凭据|账号|帐号|验证码|Cookie|Token|API[ _-]?Key|Client[ _-]?Secret|Password|Passphrase|Secret|Access[ _-]?Key/iu;
 const VAULT_SECRET_RE = /^(?:password|passwd|passphrase|(?:private|api)[_-]?key|key|secret|access|refresh|(?:access|refresh)[_-]?token|(?:client|signing)[_-]?secret|authorization|(?:token|(?:push|device|bark[_-]?encrypt)[_-]?key|basic[_-]?password|auth[_-]?header)(?:[_-]?secret)?)$/i;
 const META_KEYS = [
   "name", "username", "host", "url", "headerName", "typeLabel", "instructions", "remark",
@@ -54,9 +52,6 @@ const META_KEYS = [
 ] as const;
 const APP_INPUT_RE = /(?:invalid_input|invalid_parameters|action_unsupported|resource_unavailable|target_unavailable|mailbox_unavailable|send_rejected|rate_limited)$/;
 const CHAT_PREFIX: Dict = { ssh: "SSH", "api-key": "API", custom: "自定义", account: "账号" };
-const INFO_RE = /^(?:(?:请|帮我|替我|麻烦你|请帮我)[\t ]*)?(?:记住|记一下|记录一下|记录下来)[\t ]*我的[\t ]*([^\r\n:：是为，,]{1,60})[\t ]*([:：是为，,])[\t ]*([\s\S]+)$/u;
-const INFO_BAD_NAME = /密码|口令|私钥|密钥|令牌|凭据|账号|帐号|验证码|证书|Cookie|Token|API|SSH|连接串|数据库|文件|代码|脚本|配置|设置|任务|要求|需求|命令|方案|程序/iu;
-const INFO_BAD_VAL = /(?:保存|写入|生成|修改|删除|创建|执行|运行|部署)[^\r\n。]{0,40}(?:文件|代码|脚本|配置|设置|项目|程序)|(?:文件|代码|脚本|配置|设置)[^\r\n。]{0,24}(?:保存|写入|修改|生成)/u;
 const DECLINE_RE = /(?:不要|别|无需|不必|不需要|不想|不能)(?:.{0,8})(?:保存|记住|存|记录)|\b(?:do\s+not|don't|never|without)\s+(?:save|store|remember)\b/iu;
 const PEM_K = "(?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY";
 const PEM_RE = new RegExp(`^-----BEGIN ${PEM_K}-----[\\s\\S]+-----END ${PEM_K}-----\\n$`);
@@ -75,11 +70,10 @@ function chk(ok: unknown, msg: string, code = "invalid_connection", status = 400
 function chkC(ok: unknown, msg: string, suffix: string, status = 400): asserts ok {
   if (!ok) fail(msg, `connection_${suffix}`, status);
 }
-function assertCat(cat: unknown, kind: Kind): asserts cat is ConnectionCategory {
-  chk((cat === "credential" || cat === "information") && (cat !== "information" || kind === "custom"), "此连接类型不支持该分类。");
+function assertCat(cat: unknown): asserts cat is ConnectionCategory {
+  chk(cat === "credential", "此连接类型不支持该分类。");
 }
 
-export const isInfoCard = (r: Pick<CF, "kind" | "category">): boolean => r.kind === "custom" && r.category === "information";
 export const isAppInputError = (code: string | undefined): boolean => Boolean(code && APP_INPUT_RE.test(code));
 export const identifier = (v: unknown): string =>
   typeof v === "string" && /^connection-[a-f0-9-]{16,64}$/.test(v) ? v : fail("连接标识无效。");
@@ -160,17 +154,8 @@ function normalizedSecrets(v: unknown, kind: Kind, t?: McpTransportKind, auth?: 
   return out;
 }
 
-function informationRequest(text: string): { name: string; value: string } | undefined {
-  const m = INFO_RE.exec(text.trim());
-  if (!m) return;
-  const name = m[1]!.trim(), value = m[3]!.trim();
-  return name && value && !INFO_BAD_NAME.test(name) && !INFO_BAD_VAL.test(value)
-    && !isSpokenPreference(name, m[2]!) ? { name, value } : undefined;
-}
 const requiresCustomSecretFallback = (s: CS) =>
   Object.entries(s).some(([k, v]) => k !== "privateKey" && typeof v === "string" && (/[\r\n]/.test(v) || v.length > 16_384));
-const hasNamedCredentialLabel = (f: CF) =>
-  [f.name, f.typeLabel ?? "", ...(f.credentialFields?.map((x) => x.label) ?? [])].some((l) => NAMED_CRED_RE.test(l));
 
 function assertMetadataHasNoSecrets(f: CF, hasSec: (v: string) => boolean, textMsg: string, argMsg: string): void {
   for (const k of META_KEYS) chk(!f[k] || !hasSec(f[k]!), textMsg);
@@ -186,13 +171,11 @@ export const textHasSecret = (text: string, known: readonly string[], extra?: re
 
 export function rememberVaultEntry(
   ref: string, fields: Dict, conns: ConnMap,
-  cb: { remember: (v: readonly string[]) => void; markReadable: (id: string) => void; markOAuth: (id: string) => void },
+  cb: { remember: (v: readonly string[]) => void; markOAuth: (id: string) => void },
 ): void {
   if (ref.startsWith("connection:")) {
-    const rec = vals(conns).find((i) => i.credentialRef === ref);
-    const ok = Boolean(rec && isInfoCard(rec) && fields.__informationReadable === "1");
-    if (ok) cb.markReadable(rec!.id);
-    cb.remember(vaultSecretValues(fields, ok));
+    // Legacy vault entries from retired information cards may hold non-secret text.
+    cb.remember(vaultSecretValues(fields, fields.__informationReadable === "1"));
   } else if (ref.startsWith("mcp-oauth:")) {
     const cid = ref.slice(10), rec = conns[cid], p = parseMcpOAuthVaultEntry(fields);
     if (!p) return;
@@ -218,9 +201,7 @@ export function accessFields(input: Partial<CF>, previous?: Partial<CF>) {
 }
 
 export function normalizeFields(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?: boolean }): CF {
-  const fields = normalizeTarget(inp, stateDir, opts);
-  const access = accessFields(inp);
-  return { ...fields, ...access, allAgentsAvailable: isInfoCard(fields) ? false : access.allAgentsAvailable };
+  return { ...normalizeTarget(inp, stateDir, opts), ...accessFields(inp) };
 }
 
 function normalizeTarget(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?: boolean }): CF {
@@ -243,7 +224,7 @@ function normalizeTarget(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?:
   }
   chk(inp.appId === undefined && inp.category !== "app", "请从预置应用入口连接应用。");
   const category = inp.category ?? "credential";
-  assertCat(category, inp.kind);
+  assertCat(category);
   const name = textField(inp.name, "连接名称", 120);
   chk(name, "请填写连接名称。");
   const username = textField(inp.username, "用户名", 256), schema = credentialSchema(inp.credentialFields);
@@ -253,6 +234,15 @@ function normalizeTarget(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?:
     instructions: instructionsField(inp.instructions), credentialFields: schema,
   });
   if (inp.kind === "ssh") {
+    const rawDev = inp.sshDeviceId !== undefined ? textField(inp.sshDeviceId, "SSH 所在设备", 128) : undefined;
+    const rawAlias = inp.sshConfigHost !== undefined ? textField(inp.sshConfigHost, "SSH 主机别名", 253) : undefined;
+    chk(Boolean(rawDev) === Boolean(rawAlias), "设备 SSH 配置需要同时指定设备与主机别名。");
+    if (rawDev && rawAlias) {
+      chk(/^[a-zA-Z0-9._:-]{1,128}$/.test(rawDev), "SSH 所在设备标识无效。");
+      chk(isValidLocalSshAlias(rawAlias), "SSH 主机别名无效。");
+      out.sshDeviceId = rawDev;
+      out.sshConfigHost = rawAlias;
+    }
     const raw = textField(inp.host, "主机地址", 253);
     const host = raw?.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
     chk(!host || net.isIP(host) || /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(host), "主机地址无效。");
@@ -263,6 +253,7 @@ function normalizeTarget(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?:
     out.port = port;
     return out;
   }
+  chk(inp.sshDeviceId === undefined && inp.sshConfigHost === undefined, "此连接类型不支持设备 SSH 配置。");
   const rawUrl = textField(inp.url, "站点地址", 2_048);
   if (rawUrl) out.url = validateConnectionUrl(rawUrl, { allowPrivateHttp: opts?.allowPrivateHttp }).href;
   if (inp.kind === "custom") return out;
@@ -283,7 +274,9 @@ export function binding(f: CF): string {
   const origin = f.url ? new URL(f.url).origin : "";
   if (f.kind === "custom") return j(["custom", origin, f.username ?? ""]);
   return j(f.kind === "ssh"
-    ? [f.kind, f.host ?? "", f.port ?? 22, f.username ?? ""]
+    ? (isDeviceConfigSsh(f)
+      ? ["ssh-device", f.sshDeviceId, f.sshConfigHost, f.host ?? "", f.port ?? 22, f.username ?? ""]
+      : [f.kind, f.host ?? "", f.port ?? 22, f.username ?? ""])
     : [f.kind, origin, f.username ?? "", f.authType ?? "", f.headerName?.toLowerCase() ?? ""]);
 }
 
@@ -308,7 +301,7 @@ function usable(r: CF, f: CS, oauthOk = false): boolean {
     return Boolean(r.url && (m === "none" || (m === "oauth" ? oauthOk : f.apiKey)));
   }
   if (r.kind === "custom") return vals(f).some((v) => typeof v === "string" && v.length > 0);
-  if (r.kind === "ssh") return Boolean(r.host && r.username && (f.password || f.privateKey));
+  if (r.kind === "ssh") return isDeviceConfigSsh(r) ? true : Boolean(r.host && r.username && (f.password || f.privateKey));
   return r.kind === "account" || r.authType === "basic" ? Boolean(r.url && r.username && f.password) : Boolean(r.url && f.apiKey);
 }
 
@@ -322,6 +315,7 @@ export function prepareSaveDraft(req: SaveReq, prev: SC | undefined, allowDirect
   const draft = { ...req, ...accessFields(req, prev) };
   const mcp = req.kind === "mcp" ? prepareMcpSaveDraft(req, draft, prev, allowDirect) : undefined;
   const supplied = normalizedSecrets(req.secrets, req.kind, mcp?.mcpT, mcp?.mcpA);
+  if (isDeviceConfigSsh(draft)) chk(!Object.values(supplied).some(Boolean), "设备 ~/.ssh 凭据无需填写密码或私钥。");
   if (req.kind === "custom") {
     draft.category ??= prev?.category ?? "credential";
     draft.typeLabel ??= prev?.typeLabel;
@@ -397,11 +391,9 @@ export function validateCancelInput(inp: SetupInp | undefined, cid: string): Set
 export function validateUsePreflight(
   r: SC, op: ConnectionUseOperation,
   o: { readOnly?: boolean; platform: NodeJS.Platform; appConnected: boolean; mcpOAuthAuthorized: boolean },
-): { infoRead: boolean } {
+): void {
   const { readOnly, platform, appConnected, mcpOAuthAuthorized } = o;
-  const infoRead = op.kind === "information" && op.action === "read" && isInfoCard(r);
-  chkC(op.kind !== "information" || infoRead, "此记录不能作为普通信息读取。", "information_protected", 403);
-  chkC(r.kind !== "custom" || infoRead, "此凭据已安全保存，当前未接入对应的执行工具。", "adapter_unavailable", 409);
+  chkC(r.kind !== "custom", "此凭据已安全保存，当前未接入对应的执行工具。", "adapter_unavailable", 409);
   if (r.kind === "app") {
     chkC(op.kind === "app", "预置应用不能使用通用 SSH 或 HTTP 操作。", "application_action_invalid");
     const def = getConnectionApplication(r.appId), act = def.actions.find((a) => a.id === op.action);
@@ -416,8 +408,9 @@ export function validateUsePreflight(
     chkC(op.kind !== "app" && op.kind !== "mcp", "此连接不支持该应用操作。", "application_action_invalid");
     chkC(!(readOnly && (op.kind === "ssh" || (op.kind === "http" && !["GET", "HEAD"].includes(op.method ?? "GET")))), "只读任务不能执行此连接操作。", "read_only", 403);
   }
-  chkC(r.kind !== "ssh" || r.trustedHostFingerprint, "请先在「连接与凭据」中确认服务器指纹。", "host_untrusted", 409);
-  return { infoRead };
+  chkC(r.kind !== "ssh" || (isDeviceConfigSsh(r) ? r.status === "verified" : Boolean(r.trustedHostFingerprint)),
+    isDeviceConfigSsh(r) ? "请先在「连接与凭据」中测试并验证此 SSH 凭据。" : "请先在「连接与凭据」中确认服务器指纹。",
+    isDeviceConfigSsh(r) ? "ssh_unverified" : "host_untrusted", 409);
 }
 
 export function outwardActionLabel(r: CF, op: ConnectionUseOperation): string | undefined {
@@ -436,7 +429,7 @@ export function outwardActionLabel(r: CF, op: ConnectionUseOperation): string | 
 const valsOf = (arr?: ReadonlyArray<{ value: string }>) => (arr ?? []).map((x) => x.value);
 
 export function parseChatIngress(
-  raw: string, opts: { replyText?: string }, known: readonly string[], remember: (v: readonly string[]) => void, redact: RedactFn,
+  raw: string, opts: { replyText?: string }, remember: (v: readonly string[]) => void, redact: RedactFn,
 ) {
   chk(typeof raw === "string" && raw.length <= 1_000_000, "消息内容无效。");
   let text = redactDeviceInvitationText(raw, remember);
@@ -446,21 +439,18 @@ export function parseChatIngress(
       for (const v of vs) text = text.replaceAll(v, SENSITIVE_TEXT_REDACTION);
     });
   }
-  const insp = inspectSensitiveText(text), note = informationRequest(text);
-  const info = note && !textHasSecret(note.value, known) ? note : undefined;
-  if (!insp.saveRequested && !note && !DECLINE_RE.test(text)) {
+  const insp = inspectSensitiveText(text);
+  if (!insp.saveRequested && !DECLINE_RE.test(text)) {
     const def = inspectSensitiveText(text, { definiteOnly: true });
     remember(valsOf(def.secrets));
     return { save: false as const, safeText: redact(def.text) };
   }
-  const custom = info
-    ? { name: info.name, typeLabel: "其他信息", fields: [{ key: "content", label: "内容", value: info.value }] }
-    : insp.customCredential ?? (note || (insp.saveRequested && !insp.secrets.length && insp.text !== text)
-      ? { fields: [{ key: "credential", label: "凭据内容", value: text }] } : undefined);
-  if (!info) remember([...valsOf(insp.secrets), ...valsOf(insp.customCredential?.fields), ...valsOf(custom?.fields)]);
+  const custom = insp.customCredential ?? (insp.saveRequested && !insp.secrets.length && insp.text !== text
+    ? { fields: [{ key: "credential", label: "凭据内容", value: text }] } : undefined);
+  remember([...valsOf(insp.secrets), ...valsOf(insp.customCredential?.fields), ...valsOf(custom?.fields)]);
   const safeText = redact(insp.text);
-  if ((!insp.saveRequested && !info) || (!insp.secrets.length && !custom?.fields.length)) return { save: false as const, safeText };
-  return { save: true as const, safeText, inspection: insp, information: info, custom };
+  if (!insp.saveRequested || (!insp.secrets.length && !custom?.fields.length)) return { save: false as const, safeText };
+  return { save: true as const, safeText, inspection: insp, custom };
 }
 
 const inferKind = (s: CS, hint?: Kind, hasHost?: boolean): Kind =>
@@ -469,19 +459,16 @@ const customMeta = (s: CS) => ({ category: "credential" as const, credentialFiel
 
 export function buildChatSaveRequests(
   parsed: Extract<ReturnType<typeof parseChatIngress>, { save: true }>, existing: ReadonlyArray<SC>, stateDir: string, redact: RedactFn,
-): Array<{ req: SaveReq; trustedInformation: boolean }> {
+): SaveReq[] {
   if (parsed.custom?.fields.length) {
     const c = parsed.custom;
-    return [{
-      req: compact({
-        name: redact(c.name ?? "自定义凭据"), kind: "custom" as const,
-        category: parsed.information ? ("information" as const) : ("credential" as const),
-        typeLabel: c.typeLabel ? redact(c.typeLabel) : undefined,
-        credentialFields: c.fields.map(({ key, label }) => ({ key, label })),
-        secrets: Object.fromEntries(c.fields.map(({ key, value }) => [key, value])),
-      }),
-      trustedInformation: Boolean(parsed.information),
-    }];
+    return [compact({
+      name: redact(c.name ?? "自定义凭据"), kind: "custom" as const,
+      category: "credential" as const,
+      typeLabel: c.typeLabel ? redact(c.typeLabel) : undefined,
+      credentialFields: c.fields.map(({ key, label }) => ({ key, label })),
+      secrets: Object.fromEntries(c.fields.map(({ key, value }) => [key, value])),
+    })];
   }
   const secrets: CS = {}, extras: CS[] = [];
   for (const it of parsed.inspection.secrets) {
@@ -498,26 +485,26 @@ export function buildChatSaveRequests(
   const cand = !fb && (fields.host || fields.url)
     ? existing.find((r) => binding(r) === binding(normalizeFields(fields, stateDir, { allowPrivateHttp: true }))) : undefined;
   return [
-    { req: { ...fields, ...(cand ? { id: cand.id, expectedRevision: cand.revision } : {}), secrets }, trustedInformation: false },
+    { ...fields, ...(cand ? { id: cand.id, expectedRevision: cand.revision } : {}), secrets },
     ...extras.map((ex, i) => {
       const ek = inferKind(ex);
-      return { req: { name: `${CHAT_PREFIX[ek]}凭据 ${i + 2}`, kind: ek, ...(ek === "custom" ? customMeta(ex) : {}), secrets: ex }, trustedInformation: false };
+      return { name: `${CHAT_PREFIX[ek]}凭据 ${i + 2}`, kind: ek, ...(ek === "custom" ? customMeta(ex) : {}), secrets: ex };
     }),
   ];
 }
 
 export function formatChatSaveReceipt(ids: string[], conns: ConnMap, safeText: string) {
   const receipt = ids.map((id) => `${conns[id]!.name}（${id}）${conns[id]!.status === "incomplete" ? "，待补全连接信息" : ""}`).join("；");
-  const kind = ids.length > 0 && ids.every((id) => conns[id]?.category === "information") ? "信息" : "连接";
-  return { text: `${safeText}\n[${kind}已安全保存：${receipt}。可在连接授权中管理。]`, connectionIds: ids, saved: true };
+  return { text: `${safeText}\n[连接已安全保存：${receipt}。可在连接授权中管理。]`, connectionIds: ids, saved: true };
 }
 
 export function resolveSaveSecrets(
-  f: CF, supplied: Dict, prev: SC | undefined, stored: Dict | undefined, sameId: boolean, priorRead: boolean, changed: boolean,
-  opts: { trustedInformation?: boolean; humanInformation?: boolean; getKnownList: () => readonly string[]; remember: (d: Dict) => void },
-): { secrets: Dict; secretFields: string[]; infoReadable: boolean } {
-  const { trustedInformation: ti, humanInformation: hi, getKnownList: known, remember } = opts;
+  f: CF, supplied: Dict, prev: SC | undefined, stored: Dict | undefined, sameId: boolean,
+  opts: { getKnownList: () => readonly string[]; remember: (d: Dict) => void },
+): { secrets: Dict; secretFields: string[] } {
+  const { getKnownList: known, remember } = opts;
   const sKeys = new Set(f.credentialFields?.map((x) => x.key)), cm = f.kind === "custom" || f.kind === "mcp";
+  if (isDeviceConfigSsh(f)) return { secrets: {}, secretFields: [] };
   chk(!cm || !Object.keys(supplied).some((k) => !sKeys.has(k)), "凭据字段与卡片定义不匹配。");
   let secrets: Dict = {};
   if (prev?.credentialRef && (sameId || (prev.status === "incomplete" && completesIdentity(prev, f)))) {
@@ -533,17 +520,10 @@ export function resolveSaveSecrets(
       delete secrets.passphrase;
     } else if (supplied.privateKey && !supplied.password) delete secrets.password;
   }
-  const pKeys = new Set(prev?.credentialFields?.map((x) => x.key) ?? prev?.secretFields ?? []);
-  const sameKeys = sKeys.size === pKeys.size && [...sKeys].every((k) => pKeys.has(k));
-  const infoCat = isInfoCard(f), allRep = prev?.secretFields.every((k) => own(supplied, k) && Boolean(supplied[k])) ?? true;
-  const safeInfo = !hasNamedCredentialLabel(f) && vals(secrets).every((v) => !textHasSecret(v, known()));
-  const trusted = infoCat && (ti === true || (hi === true && (priorRead || !prev || allRep) && safeInfo));
-  chkC(!ti || safeInfo, "信息中包含凭据，请通过登录凭据保存。", "information_sensitive", 409);
-  if (!trusted && !(priorRead && !changed)) remember(supplied);
-  const infoReadable = infoCat && (trusted || (priorRead && !changed && sameKeys));
-  if (!infoReadable) remember(secrets);
+  remember(supplied);
+  remember(secrets);
   assertMetadataHasNoSecrets(
-    f, (v) => textHasSecret(v, known(), infoReadable ? vals(secrets) : undefined),
+    f, (v) => textHasSecret(v, known()),
     "连接资料中包含凭据，请把秘密值放入专用输入框。", "MCP 参数中包含凭据，请通过专用凭据字段安全录入。",
   );
   const secretFields = (cm ? [...sKeys] : [...SECRET_FIELDS]).filter((k) => Boolean(secrets[k]));
@@ -551,7 +531,7 @@ export function resolveSaveSecrets(
     !(f.kind === "ssh" && prev?.kind === "ssh" && prev.hasCredential && !sameId && !secretFields.length),
     "修改 SSH 服务器地址、端口或用户名时，请重新输入密码或私钥。", "ssh_secret_required_on_target_change",
   );
-  return { secrets, secretFields, infoReadable };
+  return { secrets, secretFields };
 }
 
 export function validateDescribeInput(req: Record<string, unknown>, prev: SC) {
@@ -561,7 +541,7 @@ export function validateDescribeInput(req: Record<string, unknown>, prev: SC) {
   if (prev.kind === "mcp") {
     chk(req.category === undefined || req.category === "app", "MCP 连接不能修改分类。");
     chk(req.credentialFields === undefined || prev.mcpTransport !== "http", "远程 MCP 连接不能修改凭据字段定义。");
-  } else if (req.category !== undefined) assertCat(req.category, prev.kind);
+  } else if (req.category !== undefined) assertCat(req.category);
   const schema = req.credentialFields !== undefined ? credentialSchema(req.credentialFields)! : undefined;
   const exist = new Set(schemaOf(prev).map((f) => f.key));
   chk(!schema || (schema.length === exist.size && !schema.some((f) => !exist.has(f.key))), "整理卡片时不能增加、删除或更换凭据字段。");
@@ -572,7 +552,7 @@ const mcpMeta = (r?: SC, on = false) =>
   on && r ? { mcpTools: r.mcpTools, mcpToolsUpdatedAt: r.mcpToolsUpdatedAt, mcpServerName: r.mcpServerName } : {};
 
 export function buildConnectionView(
-  r: SC, stateDir: string, o: { redact: RedactFn; readableInfo: ReadonlySet<string>; mcpOAuthAuthorized: ReadonlySet<string> },
+  r: SC, stateDir: string, o: { redact: RedactFn; mcpOAuthAuthorized: ReadonlySet<string> },
 ): ConnectionRecordView {
   if (r.kind === "connector") return deviceView(r);
   return cloneDoc(compact({
@@ -580,7 +560,6 @@ export function buildConnectionView(
     id: r.id, revision: r.revision, status: r.status, hasCredential: r.hasCredential, secretFields: r.secretFields,
     createdAt: r.createdAt, updatedAt: r.updatedAt, error: r.error ? o.redact(r.error) : undefined,
     hostFingerprint: r.hostFingerprint, source: r.source,
-    canReadInformation: isInfoCard(r) ? o.readableInfo.has(r.id) : undefined,
     ...mcpMeta(r, r.kind === "mcp"),
     mcpOAuthAuthorized: isMcpHttpOAuth(r) ? o.mcpOAuthAuthorized.has(r.id) : undefined,
   }));
@@ -594,7 +573,7 @@ export function buildSavedConnection(a: {
   const { id, fields: f, secrets, secretFields: sf, ref, prev, sameId, valueChanged: chg, source, mcpOAuthAuthorized: oa, localNodeId: node } = a;
   const now = Date.now();
   const keepMcp = f.kind === "mcp" && sameId && prev?.kind === "mcp";
-  const keepSsh = f.kind === "ssh" && sameId && !chg && prev?.status === "verified" && Boolean(prev.trustedHostFingerprint);
+  const keepSsh = f.kind === "ssh" && sameId && !chg && prev?.status === "verified" && (isDeviceConfigSsh(f) || Boolean(prev.trustedHostFingerprint));
   const boundNodeId = isLocalBoundMcp(f) || (f.kind === "app" && (f.appId === "messages" || f.appId === "mail")) ? (node && node !== "local" ? node : prev?.boundNodeId) : undefined;
   const ok = usable(f, secrets, f.kind === "mcp" && sameId && oa);
   const status = f.kind === "app" ? ("verified" as const)

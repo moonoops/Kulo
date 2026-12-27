@@ -31,6 +31,9 @@ export interface CfBridgeDurableObjectState extends E.CfDurableObjectState {
 export interface CloudflareBridgeRelayEnv extends H.BridgeRelayEnvironment {
   BRIDGE_AUTH: E.CfDurableObjectNamespace;
   BRIDGE_TUNNEL: E.CfDurableObjectNamespace;
+  RL_BRIDGE_FORWARD?: E.CfRateLimiter;
+  RL_BRIDGE_AUTH_IP?: E.CfRateLimiter;
+  RL_BRIDGE_WS_IP?: E.CfRateLimiter;
 }
 
 declare const WebSocketPair: (new () => CfWebSocketPair) | undefined;
@@ -49,8 +52,11 @@ export class CloudflareBridgeAuthStore
   extends E.BaseCloudflareAttestStore
   implements H.BridgeAuthStateStore
 {
-  constructor(objects: E.CfDurableObjectNamespace) {
-    super(objects, AUTH_RPC_URL, AUTH_RPC_LIMIT, UNAVAILABLE);
+  constructor(
+    objects: E.CfDurableObjectNamespace,
+    edgeRateLimiters?: ReadonlyMap<string, E.EdgeRateLimitRule>,
+  ) {
+    super(objects, AUTH_RPC_URL, AUTH_RPC_LIMIT, UNAVAILABLE, edgeRateLimiters);
   }
 }
 
@@ -232,23 +238,41 @@ const resolveIsolateConfig = E.createIsolateCache(H.parseBridgeRelaySettings, as
   sealKeys: await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid),
 }));
 
+function buildBridgeEdgeRateLimiters(
+  env: Pick<CloudflareBridgeRelayEnv, "RL_BRIDGE_FORWARD" | "RL_BRIDGE_AUTH_IP" | "RL_BRIDGE_WS_IP">,
+): Map<string, E.EdgeRateLimitRule> | undefined {
+  const rules = new Map<string, E.EdgeRateLimitRule>();
+  if (env.RL_BRIDGE_FORWARD) rules.set("bridge:forward", { limiter: env.RL_BRIDGE_FORWARD, retryAfterMs: 60_000 });
+  if (env.RL_BRIDGE_AUTH_IP) {
+    rules.set("bridge:challenge", { limiter: env.RL_BRIDGE_AUTH_IP, retryAfterMs: 60_000 });
+    rules.set("bridge:register", { limiter: env.RL_BRIDGE_AUTH_IP, retryAfterMs: 60_000 });
+  }
+  if (env.RL_BRIDGE_WS_IP) rules.set("bridge:ws", { limiter: env.RL_BRIDGE_WS_IP, retryAfterMs: 60_000 });
+  return rules.size > 0 ? rules : undefined;
+}
+
 function requireBindings(env: CloudflareBridgeRelayEnv) {
-  const { BRIDGE_AUTH, BRIDGE_TUNNEL, ...settingsEnv } = env;
+  const { BRIDGE_AUTH, BRIDGE_TUNNEL, RL_BRIDGE_FORWARD, RL_BRIDGE_AUTH_IP, RL_BRIDGE_WS_IP, ...settingsEnv } = env;
   if (!BRIDGE_AUTH || !BRIDGE_TUNNEL) throw new Error("missing_bridge_do_bindings");
-  return { BRIDGE_AUTH, BRIDGE_TUNNEL, settingsEnv };
+  return {
+    BRIDGE_AUTH,
+    BRIDGE_TUNNEL,
+    edgeRateLimiters: buildBridgeEdgeRateLimiters({ RL_BRIDGE_FORWARD, RL_BRIDGE_AUTH_IP, RL_BRIDGE_WS_IP }),
+    settingsEnv,
+  };
 }
 
 export async function createCloudflareBridgeRelayWorkerHandler(
   env: CloudflareBridgeRelayEnv,
   options: Pick<H.BridgeRelayHandlerDeps, "now" | "rateLimits" | "log"> = {},
 ): Promise<(request: Request) => Promise<Response>> {
-  const { BRIDGE_AUTH, BRIDGE_TUNNEL, settingsEnv } = requireBindings(env);
+  const { BRIDGE_AUTH, BRIDGE_TUNNEL, edgeRateLimiters, settingsEnv } = requireBindings(env);
   const settings = await H.parseBridgeRelaySettings(settingsEnv);
   const sealKeys = await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid);
   const bundle = H.createBridgeRelayHandler({
     sealKeys,
     registerSecret: settings.registerSecret,
-    authStore: new CloudflareBridgeAuthStore(BRIDGE_AUTH),
+    authStore: new CloudflareBridgeAuthStore(BRIDGE_AUTH, edgeRateLimiters),
     tunnelBroker: new CloudflareBridgeTunnelBroker(BRIDGE_TUNNEL),
     ...options,
   });
@@ -256,12 +280,12 @@ export async function createCloudflareBridgeRelayWorkerHandler(
 }
 
 export default E.createCfWorkerEntry<CloudflareBridgeRelayEnv>("bridge_relay_unavailable", async (req, env, clientKey) => {
-  const { BRIDGE_AUTH, BRIDGE_TUNNEL, settingsEnv } = requireBindings(env);
+  const { BRIDGE_AUTH, BRIDGE_TUNNEL, edgeRateLimiters, settingsEnv } = requireBindings(env);
   const { settings, sealKeys } = await resolveIsolateConfig(settingsEnv);
   const bundle = H.createBridgeRelayHandler({
     sealKeys,
     registerSecret: settings.registerSecret,
-    authStore: new CloudflareBridgeAuthStore(BRIDGE_AUTH),
+    authStore: new CloudflareBridgeAuthStore(BRIDGE_AUTH, edgeRateLimiters),
     tunnelBroker: new CloudflareBridgeTunnelBroker(BRIDGE_TUNNEL),
   });
   return bundle.fetch(req, { clientKey });

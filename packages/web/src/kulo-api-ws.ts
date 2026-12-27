@@ -6,7 +6,7 @@ import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
 import { mergeReadCursors } from "./features/topics/topic-read-cursors";
 import { uniqueTopicSummaries } from "./features/topics/topic-tree";
 import { findRootConversationId } from "./features/shell/root-rotation";
-import { ensureMediaSession, KuloApiError, resetMediaSession } from "./kulo-api-rest";
+import { ensureMediaSession, KuloApiError, QUIET_HOURS_CHANGED, resetMediaSession } from "./kulo-api-rest";
 import { writeStored, type HubOps, type HubRuntime, type HubState, type KuloWsAckResult, type PatchHubState } from "./kulo-api";
 import { bindSendAliases, outboxSubmissions, type PendingWsAcknowledgement } from "./features/chat/reliable-outbox";
 
@@ -141,6 +141,7 @@ const SIMPLE_PATCH = { "hub.voice": "voiceSnapshot", "hub.projects": "projects",
 
 type WsHandlers = { [K in IncomingHubMsg["type"]]?: (msg: Extract<IncomingHubMsg, { type: K }>, ctx: WsCtx) => void };
 const WS_HANDLERS: WsHandlers = {
+  "quiet_hours_changed": (m) => emitWin(QUIET_HOURS_CHANGED, m.quietHours),
   "hub.push_config_updated": (m) => emitWin("kulo:push-config-updated", { updatedAt: m.updatedAt }),
   "hub.cloud_p2p_updated": (m) => emitWin("kulo:cloud-p2p-updated", m),
   "hub.personal_bots_updated": (m) => emitWin("kulo:personal-bots-updated", m),

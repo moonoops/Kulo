@@ -21,7 +21,7 @@
     "chat": "pnpm build && node packages/cli/dist/bin.js chat",
     "desktop:dev": "pnpm build && node packages/desktop/scripts/dev.mjs",
     "desktop:package": "pnpm build && node packages/desktop/scripts/package.mjs",
-    "desktop:package:release": "pnpm build && node packages/desktop/scripts/package.mjs --dmg",
+    "desktop:package:release": "pnpm build && node packages/desktop/scripts/package.mjs --dmg --require-notarize",
     "desktop:install": "pnpm build && node packages/desktop/scripts/install.mjs"
   },
   "devDependencies": {

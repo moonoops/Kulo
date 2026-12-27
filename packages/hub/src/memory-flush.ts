@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, CompactionEntry, LiveDoc, SystemEntry, ToolResultEntry, UserEntry, defineExtension, defineTask,
-  type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
+  type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
 import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
 import { AssistantDoc } from "./assistant-state.js";
@@ -31,6 +31,8 @@ import {
 } from "./state.js";
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
+import { loadSearchEvidencePrefix } from "./search.js";
+import { finalVoiceReply, isPrivateVoicePublication, isReplyBoundary, VoiceReplyTracker } from "./voice-delivery.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import {
@@ -54,7 +56,7 @@ export const MEMORY_FLUSH_BATCH_BUDGET_CHARS = 24_000;
 const MAX_BATCHES_PER_STEP = 12, BACKOFF_BASE_MS = 60_000, BACKOFF_MAX_MS = 30 * 60_000;
 const SKIP_KINDS = new Set<string>([
   SystemEntry.kind, CompactionEntry.kind, MediaRelayEntry.kind, WorkerRelayEntry.kind,
-  WorkerWatchdogEntry.kind, WorkerRecoveryEntry.kind, VoiceCallSummaryEntry.kind,
+  WorkerWatchdogEntry.kind, WorkerRecoveryEntry.kind, VoiceCallSummaryEntry.kind, "kulo.voice.delegation",
   MemoryContextEntry.kind, MemoryContextRevocationEntry.kind,
 ]);
 
@@ -72,7 +74,7 @@ export function extractEntryTextAndRole(
   const parts: string[] = [], data = isRecord(entry.data) ? entry.data : undefined;
   if (entry.kind === VoiceTranscriptEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
     role = data.role === "assistant" ? "assistant" : "user";
-    parts.push(data.text);
+    parts.push(typeof data.video === "boolean" ? `[${data.video ? "视频通话" : "语音通话"}] ${data.text}` : data.text);
     if (typeof data.createdAt === "number") timestamp = data.createdAt;
   } else if (entry.kind === ContentPublicationEntry.kind && data) {
     role = "assistant";
@@ -110,16 +112,36 @@ export function extractEntryTextAndRole(
   return safe ? { role, text: safe, timestamp: timestamp || Date.now() } : undefined;
 }
 
+export async function withMemoryInputBoundary(conversation: Pick<Conversation, "entries">, page: readonly EntryRecord[], context: Context) {
+  // A flush can resume halfway through a reply. Only recover its originating
+  // input when the page actually includes an output before its first input.
+  for (const e of page) {
+    if (isReplyBoundary(e)) break;
+    if (!AssistantEntry.is(e) && !ToolResultEntry.is(e) && !ContentPublicationEntry.is(e)) continue;
+    const prior = await loadSearchEvidencePrefix(conversation, page[0]!, context);
+    const boundary = prior.findLast(isReplyBoundary);
+    return boundary ? [boundary, ...page] : page;
+  }
+  return page;
+}
+
 export function buildContinuousFlushBatch(
   entries: readonly EntryRecord[], startEntryId: number, startCharOffset: number, budgetChars: number,
   redact: (text: string) => string, privateIds = privateEntryIds(entries),
 ): { items: ScannedBatchItem[]; nextLastFlushedEntryId: number; nextLastFlushedCharOffset: number; hasMoreInSlice: boolean } {
   const items: ScannedBatchItem[] = [];
   let usedChars = 0, nextEntryId = Math.max(0, startEntryId - 1), nextCharOffset = 0, hasMoreInSlice = false;
+  const routes = new VoiceReplyTracker();
   for (const entry of entries) {
+    const voice = routes.advance(entry);
     const entryId = Number(entry.id);
     if (entryId < startEntryId) continue;
-    const ext = privateIds.has(entryId) ? undefined : extractEntryTextAndRole(entry, redact);
+    // Remember what was actually said or sent, never a private lookup as a second spoken answer.
+    const backend = voice && (AssistantEntry.is(entry) || ToolResultEntry.is(entry));
+    const reply = backend ? finalVoiceReply(entry, voice) : undefined;
+    const hidden = (backend && reply?.delivery !== "chat") || (ContentPublicationEntry.is(entry) && isPrivateVoicePublication(voice));
+    const ext = privateIds.has(entryId) || hidden ? undefined : extractEntryTextAndRole(entry, redact);
+    if (ext && reply) ext.text = redact(redactSensitiveText(reply.text)).trim();
     const rawOffset = entryId === startEntryId ? Math.max(0, startCharOffset) : 0;
     const offset = ext && rawOffset > 0 ? safeSliceStart(ext.text, rawOffset) : 0;
     const rem = ext ? (offset > 0 ? ext.text.slice(offset) : ext.text) : "";
@@ -442,7 +464,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const active = privacy.openFrom !== undefined && (await h.snapshot(LiveDoc, conv.id, context))?.run !== undefined;
         const settled = active ? page.items.filter((e) => Number(e.id) < privacy.openFrom!) : page.items;
         if (!settled.length) return sleep(runtime.now() + 30_000);
-        const batch = buildContinuousFlushBatch(settled, startId, baseOff, budget, host.redact, privacy.privateIds);
+        const entries = await withMemoryInputBoundary(conv, settled, context);
+        const batch = buildContinuousFlushBatch(entries, startId, baseOff, budget, host.redact, privacy.privateIds);
         if (!batch.items.length) {
           await advanceEmpty(h, convId, trigger, task.input, batch.nextLastFlushedEntryId, false, context);
           if (Boolean(page.next) || batch.nextLastFlushedEntryId < target) {

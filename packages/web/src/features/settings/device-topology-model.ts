@@ -27,17 +27,22 @@ export function systemName(device: Device) {
   return platform === "linux" ? "Linux" : info?.platform;
 }
 
+const pad2 = (v: number) => String(v).padStart(2, "0");
+
 export function deviceTime(at?: number, compact = false) {
   if (!at || !Number.isFinite(new Date(at).getTime())) return t("暂无记录", "No record");
-  const date = new Date(at), now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    const time = date.toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit", second: compact ? undefined : "2-digit", hour12: false });
-    return compact ? time : t("今天 ", "Today ") + time;
+  const date = new Date(at);
+  if (compact) {
+    const now = new Date();
+    if (date.toDateString() === now.toDateString()) {
+      return date.toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit", hour12: false });
+    }
+    return date.toLocaleDateString(getLanguage(), { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" });
   }
-  if (compact) return date.toLocaleDateString(getLanguage(), { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" });
-  return date.toLocaleString(getLanguage(), {
-    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  });
+  const off = -date.getTimezoneOffset();
+  const absOff = Math.abs(off);
+  const zone = `UTC${off < 0 ? "-" : "+"}${pad2(Math.floor(absOff / 60))}:${pad2(absOff % 60)}`;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())} ${zone}`;
 }
 
 export function syncLabel(state: ClusterSyncState) {

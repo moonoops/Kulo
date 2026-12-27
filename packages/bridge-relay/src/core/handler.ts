@@ -147,13 +147,13 @@ export function createBridgeRelayHandler(deps: BridgeRelayHandlerDeps): BridgeRe
     if (request.method !== "GET") throw new BridgeRelayError(405, "method_not_allowed");
     const url = new URL(request.url);
     if (url.pathname !== "/v1/tunnels/ws") throw new BridgeRelayError(404, "not_found");
-    await checkLimit("ws", await E.hashClientScope(ctx.clientKey));
     const routeId = url.searchParams.get("routeId")?.trim() ?? "";
     if (!isValidRouteId(routeId)) throw new BridgeRelayError(400, "invalid_request");
     const token = extractTunnelToken(request);
     if (!token) throw new BridgeRelayError(401, "invalid_token");
     const payload = await tunnelTokenSealer.unseal(deps.sealKeys, token, now());
     if (payload.routeId !== routeId) throw new BridgeRelayError(403, "route_mismatch");
+    await checkLimit("ws", await E.hashClientScope(ctx.clientKey));
     return { routeId: payload.routeId, hubId: payload.hubId };
   };
 

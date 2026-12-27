@@ -2,7 +2,6 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { AgentDoc, defineExtension, section, type Conversation, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
-import { editableInformation } from "./connection-access.js";
 import { SerialQueue } from "./core/json-store.js";
 import { defineJsonTool, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
@@ -29,7 +28,7 @@ export {
 };
 
 const MODULE_TOOL_POOL = new Set([
-  "kulo_settings_update", "kulo_settings_remove_connection", "kulo_identity_read", "kulo_identity_propose", "kulo_relationship_update",
+  "kulo_settings_update", "kulo_settings_remove_connection", "kulo_soul_read", "kulo_soul_propose", "kulo_proactive_preferences_read",
   "kulo_settings_appearance", "kulo_connections", "kulo_connection_describe", "kulo_connection_prepare", "kulo_assistant_read",
   "kulo_assistant_configure", "kulo_spark_mail", "kulo_home_assistant", "kulo_lark_bridge", "kulo_status", "kulo_stop", "web_fetch",
 ]);
@@ -435,13 +434,10 @@ export class SettingsAssistant implements DeviceAssistantHost {
   readAppearanceCustomization = async () => (await this.configurationContext("appearance")).appearanceCustomization ?? null;
   memoryContext = async () => (await this.#requireCtx("identity", "请在个性与记忆页面继续配置。", true)).turn;
   capabilityContext = async () => (await this.#requireCtx("capabilities", "请在能力与技能页面继续配置。", false)).turn;
-  async describeConnection(input: P.ConnectionDescribeRequest) {
+  async describeConnection(_input: P.ConnectionDescribeRequest) {
     await this.#requireCtx();
     if (!this.#h.connections) throw new Error("连接授权不可用。");
-    if (!editableInformation(this.#h.connections.getConnectionRecord(input.id)) || (input.category && input.category !== "information")) {
-      throw new Error("请在连接设置中编辑该连接。");
-    }
-    return this.#h.connections.describe(input);
+    throw new Error("请在连接设置中编辑该连接。");
   }
   async workspaceAction(cmdId: string, title: string, changes: string[], run: () => Promise<unknown>, op?: WorkspaceOperation, undo?: WorkspaceUndoSupport) {
     const ctx = await this.capabilityContext();
@@ -462,14 +458,10 @@ export class SettingsAssistant implements DeviceAssistantHost {
   async prepareConnection(input: Omit<P.ConnectionPrepareRequest, "clientId">, cmdId: string) {
     const { turn, current } = await this.#requireCtx();
     if (!this.#h.connections) throw new Error("连接授权不可用。");
-    const existing = input.connectionId ? this.#h.connections.getConnectionRecord(input.connectionId) : undefined;
-    if (input.connectionId && !editableInformation(existing)) throw new Error("请在连接设置中编辑该连接。");
-    ACT.assertSafeMcpPrepare(input, existing);
+    if (input.connectionId) throw new Error("请在连接设置中编辑该连接。");
+    ACT.assertSafeMcpPrepare(input);
     const pageId = `connection-page:${cmdId}`;
-    // Profile and memory share a module. A memory intent also switches between those pages.
-    if ((input.category ?? existing?.category) === "information") {
-      await this.clientAction("navigate", { module: "identity", intent: "configure-memory" }, pageId);
-    } else await this.#ensurePage(current, "connections", pageId);
+    await this.#ensurePage(current, "connections", pageId);
     return this.#h.connections.prepare({ ...input, clientId: turn.clientId });
   }
   async #existingAction(cmdId: string, fromMain = false) {
@@ -670,12 +662,12 @@ export function createSettingsAssistantExtension(get: () => SettingsAssistant) {
         name: "kulo_connection_prepare",
         description:
           "Open a secret/authorization form in the right-hand Settings chat for preset apps (`category='app'`, `app_id`), "
-          + "remote official/custom MCP apps (`kind='mcp'`, `mcp_preset_id` or public HTTPS `url`), website/server logins "
-          + "(`category='credential'`), or user notes (`category='information'`). Accepts public metadata and field labels only—"
+          + "remote official/custom MCP apps (`kind='mcp'`, `mcp_preset_id` or public HTTPS `url`), or website/server logins "
+          + "(`category='credential'`). Accepts public metadata and field labels only—"
           + "never secret values, local stdio commands, or loopback/private URLs. 关键词：准备连接表单 录入密码密钥 新增SSH服务器账号 连接MCP应用",
         parameters: toolObj({
           kind: optEnum(["ssh", "account", "api-key", "custom", "app", "mcp"]),
-          category: optEnum(["app", "credential", "information"]), app_id: optEnum(["messages", "mail", "github", "figma"]),
+          category: optEnum(["app", "credential"]), app_id: optEnum(["messages", "mail", "github", "figma"]),
           mcp_preset_id: optStr(), mcp_auth_mode: optEnum(["oauth", "bearer", "header", "none"]),
           connection_id: optStr(), name: optStr(), host: optStr(), port: optNum(), username: optStr(), url: optStr(),
           auth_type: optEnum(["bearer", "basic", "header"]), header_name: optStr(),

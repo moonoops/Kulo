@@ -731,11 +731,12 @@ describe("Failure Recovery Lineage & Durable Recovery", () => {
       ["pi.assistant", "assistant", "已处理", {}],] as const;
     const entries = rows.map(([kind, , , data], i) => ({ kind, id: i + 1, data }));
     const contributions = rows.map(([, role, content]) => [{ role, content }]);
-    eq(voiceHistory({ entries, contributions } as never, (t) => t),
-      [{ role: "user", text: "新请求" }, { role: "assistant", text: "已处理" }]);
-    eq(extLive({ entries,
-      docs: { "pi.live": { run: {}, generation: { message: { content: [{ type: "text",
-      text: "已处理" }] } } } } } as never).streamingText, "已处理");
+    eq(voiceHistory({ entries, contributions } as never, (t) => t), [{ role: "user", text: "新请求" }]);
+    const docs = { "pi.live": { run: {}, generation: { message: { content: [{ type: "text", text: "已处理" }] } } } };
+    const call = extLive({ entries, docs } as never);
+    eq([call.voiceDelegation, call.streamingText], [true, undefined]);
+    const resumed = [...entries, { kind: "kulo.user", id: 6, data: {} }];
+    eq(extLive({ entries: resumed, docs } as never).streamingText, "已处理");
 
     const a = failT("A");
     beginRec(a, 100);

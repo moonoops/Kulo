@@ -64,7 +64,7 @@ export class TelegramChallenges {
     this.#active.abort();
     for (const id of this.#pending.keys()) this.#forget(id);
   }
-  async begin(owner: string, input: Begin, isCurrent: () => boolean) {
+  async begin(owner: string, input: Begin, isCurrent: () => boolean, authorize?: (consume: boolean) => Promise<boolean>) {
     const { replace, ...t } = input;
     const id = randomUUID(), key = telegramFingerprint(t), now = this.now(), deviceId = this.device();
     for (const [k, until] of this.#recent) if (until <= now) this.#recent.delete(k);
@@ -74,12 +74,21 @@ export class TelegramChallenges {
     this.#recent.set(key, now + 30_000);
     const signal = AbortSignal.any([this.#active.signal, AbortSignal.timeout(20_000)]);
     const current = () => !signal.aborted && this.available() && deviceId === this.device() && isCurrent();
-    const call = async (req: PushOutboundHttpRequest) => {
+    const call = async (req: PushOutboundHttpRequest, sendsNotice = false) => {
+      const quiet = () => new KuloHttpError(409, "quiet_hours", "免打扰时段内暂停发送验证码。");
+      if (sendsNotice && authorize && !await authorize(false)) throw quiet();
+      let vetoed = false;
+      const allowed = async () => {
+        if (!current()) return false;
+        if (sendsNotice && authorize && !await authorize(true)) vetoed = true;
+        return !vetoed && current();
+      };
       if (!current()) throw expired();
       const failure = () => new KuloHttpError(502, "telegram_transport_error", "无法确认 Telegram 响应，请检查网络和会话。");
       let r: PushOutboundHttpResult;
-      try { r = await raceAbort(() => this.requester(req, signal, async () => current()), signal); }
+      try { r = await raceAbort(() => this.requester(req, signal, allowed), signal); }
       catch { throw failure(); } // Underlying transport errors may contain a token-bearing URL.
+      if (vetoed) throw quiet();
       if (r.ok) return r;
       if (r.code === "http_error" && r.status && r.status < 500) throw invalid();
       throw failure();
@@ -89,7 +98,7 @@ export class TelegramChallenges {
     if (!isChat(result(await call(request(t, "getChat", { chat_id: t.chatId }))), t)) throw invalid();
     const target = { ...t, botName: me.username, deviceId };
     const code = String(randomInt(100_000, 1_000_000));
-    const accepted = interpretTelegramResponse(t, await call(send(t, "Kulo 绑定验证码 " + code + "，5 分钟内有效。仅在 Kulo 内填写。")));
+    const accepted = interpretTelegramResponse(t, await call(send(t, "Kulo 绑定验证码 " + code + "，5 分钟内有效。仅在 Kulo 内填写。"), true));
     if (!accepted.ok) throw invalid();
     if (!current()) throw expired();
     // Only the latest challenge for this bot/chat can be redeemed.

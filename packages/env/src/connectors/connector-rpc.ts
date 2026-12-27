@@ -28,10 +28,14 @@ export async function callDeviceConnector(
   if (!peer || peer.state !== "online" || !isOpenWs(peer.ws) || peer.descriptor.executionKind !== "pi-env" ||
       !s.remoteOn || s.revoked.has(id) || !s.leases.acceptsActive(id, peer.lease)) return failed("env_offline", "设备当前不在线。");
   const caps = peer.descriptor.capabilities;
-  const legacySpark = request.driverId === "spark-mail" && (request.action === "status" || request.action === "create_draft" || !request.params?.expectedAccountFingerprint);
-  if (!caps.includes(legacySpark ? P.CONNECTORS_CAPABILITY : P.DEVICE_CONNECTORS_CAPABILITY)) return failed("connectors_unsupported", "请更新设备上的 Kulo。");
-  if (request.driverId === "spark-mail" && request.action === "create_draft" && request.params?.requireAccountBinding === true &&
-      !caps.includes(P.SPARK_VERIFIED_BINDING_CAPABILITY)) return failed("spark_binding_unsupported", "请更新设备上的 Kulo 以核验 Spark 账号。");
+  if (request.driverId === "ssh-config") {
+    if (!caps.includes(P.DEVICE_SSH_CONFIG_CAPABILITY)) return failed("ssh_config_unsupported", "请更新设备上的 Kulo 以使用该设备的 ~/.ssh 配置。");
+  } else {
+    const legacySpark = request.driverId === "spark-mail" && (request.action === "status" || request.action === "create_draft" || !request.params?.expectedAccountFingerprint);
+    if (!caps.includes(legacySpark ? P.CONNECTORS_CAPABILITY : P.DEVICE_CONNECTORS_CAPABILITY)) return failed("connectors_unsupported", "请更新设备上的 Kulo。");
+    if (request.driverId === "spark-mail" && request.action === "create_draft" && request.params?.requireAccountBinding === true &&
+        !caps.includes(P.SPARK_VERIFIED_BINDING_CAPABILITY)) return failed("spark_binding_unsupported", "请更新设备上的 Kulo 以核验 Spark 账号。");
+  }
   return s.rpc.connector.send(peer.ws, "hub.connector_call", { request }, {
     id: "cc-" + randomBytes(8).toString("hex"), envId: id, meta: undefined, timeoutMs, signal,
     timeoutError: () => codedErr("连接器调用超时", "timeout"), abortError: () => codedErr("连接器调用已取消", "cancelled"),

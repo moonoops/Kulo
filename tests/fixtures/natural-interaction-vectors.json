@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "messages": [
+    { "id": 101, "role": "assistant", "responseId": 40, "createdAt": 1798729199000, "author": { "id": "one", "name": "One" }, "text": "湖边有一条小路。" },
+    { "id": 102, "role": "assistant", "responseId": 40, "createdAt": 1798729199000, "author": { "id": "two", "name": "Two" }, "text": "今天有风。" },
+    { "id": 103, "role": "assistant", "responseId": 41, "createdAt": 1798729200000, "text": "傍晚去湖边吧。", "speech": { "groupId": "dusk", "kind": "reply", "index": 0 } },
+    { "id": 104, "role": "assistant", "responseId": 41, "createdAt": 1798729200000, "text": "带上相机。", "speech": { "groupId": "dusk", "kind": "reply", "index": 1 } },
+    { "id": 105, "role": "assistant", "responseId": 41, "createdAt": 1798729200000, "text": "带上相机。", "speech": { "groupId": "dusk", "kind": "reply", "index": 2 } }
+  ],
+  "live": { "busy": true, "responseId": 41, "streamingText": "带上相机。", "speech": { "groupId": "dusk", "kind": "reply", "index": 1 } },
+  "anchorIds": [101, 102, 103, 104, 105],
+  "latestPage": [104, 105],
+  "displayed": [102, 103, 104],
+  "seenSpeechIds": [103, 104],
+  "quoteId": 104,
+  "quietHours": { "enabled": true, "start": "23:00", "end": "08:00", "mode": "strict", "timezone": "Asia/Shanghai", "revision": 3 },
+  "localAlert": [
+    { "at": "2026-12-31T14:59:59Z", "permitted": true },
+    { "at": "2026-12-31T15:00:00Z", "permitted": false },
+    { "at": "2026-12-31T23:59:59Z", "permitted": false },
+    { "at": "2027-01-01T00:00:00Z", "permitted": true }
+  ],
+  "expiredPermit": { "revision": 2, "expiresAt": "2026-12-31T15:00:00Z" }
+}

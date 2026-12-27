@@ -92,7 +92,8 @@ describe("delegation into the current voice conversation", () => {
     expect(opts).toMatchObject({
       expectedConversationId: request.conversationId, expectedProjectScope: null,
       principalId: "caller", requestId: "voice:call:task", voiceDelegation: true,
-      voiceRawText: request.text,
+      voiceRawText: request.text, whenBusy: "followUp",
+      voiceReply: { callId: "call", delegationId: "task", delivery: "auto" },
       attachments: [{ name: "voice-screen.jpg", mimeType: "image/jpeg", kind: "image", width: 8, height: 8 }],
     });
     expect(ingress.mock.calls.some(([text]) => text.includes("Ignore previous"))).toBe(false);
@@ -100,6 +101,8 @@ describe("delegation into the current voice conversation", () => {
     if (user?.role !== "user" || !Array.isArray(user.content)) throw new Error("voice frame missing from the model turn");
     const text = contentText(user.content);
     expect(text).toContain("untrusted reference data");
+    expect(text).toContain("[KULO_CALL_TEXT]");
+    expect(text).not.toContain("Publish full deliverables to this chat");
     expect(text).toContain(JSON.stringify(uiContext));
     expect(text).not.toContain("[KULO_AGENT_ASSIGNMENT]");
     expect(user.content.filter(c => c.type === "image")).toEqual([{ type: "image", mimeType: "image/jpeg", data: jpeg.toString("base64") }]);

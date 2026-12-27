@@ -18,7 +18,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished,
 import { createTestDurableNamespace } from "@kulo/edge-core/test-fixtures";
 import workerDefault, { APNS_SHARED_JWT_REFRESH_MARGIN_MS, APNS_SHARED_JWT_TTL_MS, apnsJwtShardName,
   AttestKeyDurableObject, CloudflareApnsTransport, CloudflareRelayStateStore,
-  createCloudflareApnsJwtProvider, createCloudflareWorkerHandler, type CfDurableObjectNamespace,
+  createCloudflareApnsJwtProvider, createCloudflareWorkerHandler, REVOCATION_CACHE_TTL_MS,
+  revocationShardName, type CfDurableObjectNamespace,
 } from "../src/adapters/cloudflare-worker.js";
 import { NodeApnsTransport } from "../src/adapters/node-apns.js";
 import { createConfiguredNodePushRelayServer, createNodePushRelayServer, loadNodeRelayConfigFromEnv,
@@ -210,10 +211,10 @@ describe("SQLite deployment, bounded memory, and DO alarm expiry", () => {
     expect((await mem.checkRateLimit("B", 1, 20, NOW + 1)).allowed).toBe(false);
     expect((await mem.checkRateLimit("B", 1, 20, NOW + 20)).allowed).toBe(true);
 
-    const ns = makeNamespace(), store = new CloudflareRelayStateStore(ns);
+    const ns = makeNamespace(), store = new CloudflareRelayStateStore(ns, { revocationCacheTtlMs: 0 });
     await store.revokeGrant("d.1", NOW + 20, NOW);
     await store.revokeGrant("d.1", NOW + 50, NOW + 5);
-    const storage = ns.shards.get("grant:d.1")!, actor = new AttestKeyDurableObject({ storage, blockConcurrencyWhile: op => op() });
+    const storage = ns.shards.get(revocationShardName("d.1"))!, actor = new AttestKeyDurableObject({ storage, blockConcurrencyWhile: op => op() });
     const spy = vi.spyOn(Date, "now").mockReturnValue(NOW + 20);
     try {
       await actor.alarm();
@@ -222,6 +223,66 @@ describe("SQLite deployment, bounded memory, and DO alarm expiry", () => {
       await actor.alarm();
       expect([storage.alarmAt, storage.entries.size]).toEqual([null, 0]);
     } finally { spy.mockRestore(); }
+  });
+
+  it("achieves zero DO visits on warm /v1/push hot path with edge rate limiters and 60s sharded revocation cache", async () => {
+    const { env } = runtimeCreds(), ns = makeNamespace(env);
+    let clock = 1_820_000_000_000;
+    const rlCalls: { name: string; key: string }[] = [];
+    let allowDevice = true;
+    const mkRl = (name: string) => ({
+      limit: async ({ key }: { key: string }) => {
+        rlCalls.push({ name, key });
+        return { success: name === "device" ? allowDevice : true };
+      },
+    });
+    const send = vi.fn(async () => ({ ok: true, status: 200 }));
+    const cfEnv = {
+      ...env, ATTEST_STATE: ns,
+      RL_PUSH_DEVICE: mkRl("device"), RL_PUSH_IP: mkRl("ip"), RL_AUTH_IP: mkRl("auth"),
+    };
+    const [isoA, isoB] = await Promise.all([
+      createCloudflareWorkerHandler(cfEnv, { send }, { now: () => clock }),
+      createCloudflareWorkerHandler(cfEnv, { send }, { now: () => clock }),
+    ]);
+    const headers = { "content-type": "application/json", "cf-connecting-ip": "192.0.2.9",
+      "X-Kulo-Relay-Register-Secret": env.RELAY_REGISTER_SECRET };
+    const { challenge } = await (await isoA(new Request("https://relay.test/v1/challenge", { headers }))).json() as { challenge: string };
+    const reg = await isoA(new Request("https://relay.test/v1/register/attest", {
+      method: "POST", headers, body: JSON.stringify({ kind: "device", env: "production", platform: "ios",
+        bundleId: "io.kulo.app", apnsToken: randomBytes(32).toString("hex"), keyId: randomBytes(32).toString("base64"), challenge, attestationObject: "AA" }),
+    }));
+    const parsed = validatePushRelayAttestResponse(await reg.json());
+    if (!parsed.ok) throw new Error("bad grant");
+    const pushReq = () => new Request("https://relay.test/v1/push", {
+      method: "POST", headers, body: JSON.stringify({ relayToken: parsed.value.relayToken, pushType: "e2ee_background",
+        collapseIdHash: "hub.h." + "4".repeat(48), notificationId: randomUUID() }),
+    });
+
+    // Warm push populates L1 revocation shard + L1 APNs JWT; zero rate:* DO shards created.
+    expect((await isoA(pushReq())).status).toBe(200);
+    expect([...ns.shards.keys()].filter(k => k.startsWith("rate:"))).toEqual([]);
+
+    // Second push within 60s hits ZERO Durable Objects (0 DO RPC, 0 SQLite writes).
+    ns.visits.length = 0;
+    expect((await isoA(pushReq())).status).toBe(200);
+    expect(ns.visits).toEqual([]);
+
+    // Edge rate limit rejection returns 429 with zero DO visits.
+    allowDevice = false;
+    ns.visits.length = 0;
+    const limited = await isoA(pushReq());
+    expect([limited.status, ns.visits]).toEqual([429, []]);
+    allowDevice = true;
+
+    // Revoke immediately blocks on same isolate with zero DO visits on subsequent push, and propagates to isoB after TTL.
+    expect((await isoA(new Request("https://relay.test/v1/revoke", {
+      method: "POST", headers, body: JSON.stringify({ relayToken: parsed.value.relayToken }),
+    }))).status).toBe(200);
+    ns.visits.length = 0;
+    expect([(await isoA(pushReq())).status, ns.visits]).toEqual([401, []]);
+    clock += REVOCATION_CACHE_TTL_MS + 1;
+    expect((await isoB(pushReq())).status).toBe(401);
   });
 });
 

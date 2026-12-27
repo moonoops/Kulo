@@ -427,7 +427,7 @@ export class EnvManager {
     if (!s.leases.acceptsActive(id, p.lease)) throw new Error("Android device connection lease changed");
     return this.#onlinePeer(id, "Android device is offline");
   }
-  async requestAndroid(id: string, input: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult> {
+  async requestAndroid(id: string, input: P.AndroidRequest, signal?: AbortSignal, permitsAlert?: () => boolean): Promise<P.AndroidResult> {
     if (!P.isAndroidRequest(input) || input.deviceId !== id) throw new Error("Invalid Android operation request");
     if (signal?.aborted) throw abortErr("Android operation cancelled");
     const request = clone(input);
@@ -435,6 +435,7 @@ export class EnvManager {
     if (!p.descriptor.android?.capabilities.some((c) => c.action === request.action)) {
       throw new Error("Android capability is not ready on this device");
     }
+    if (request.action === "notify" && permitsAlert?.() !== true) return P.suppressedAndroidNotification(request);
     const rem = Math.floor(request.deadline - Date.now());
     if (rem <= 0 || rem > 120_000) throw new Error("Android operation deadline is invalid or expired");
     return this.#s.rpc.android.open({

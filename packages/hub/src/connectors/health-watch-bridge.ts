@@ -130,9 +130,9 @@ const isMetadataName = (name: string) => name.length <= 80 && (/^\p{L}+(?:[_-]\p
 
 function docBlockReason(doc: Awaited<ReturnType<HealthWatchBridgeHost["harness"]["snapshot"]>> | undefined, now: number) {
   if (!doc || !isAssistantSourceEnabled(doc as never, APP_ID)) return "source_disabled" as const;
-  const d = doc as { mutedApps?: string[]; quietHours?: Parameters<typeof isWithinQuietHours>[0] & { allowWatchRules?: boolean } };
+  const d = doc as { mutedApps?: string[]; quietHours?: Parameters<typeof isWithinQuietHours>[0] };
   if (hasMutedAssistantApp(d.mutedApps, APP_ID)) return "muted" as const;
-  if (d.quietHours?.allowWatchRules !== true && isWithinQuietHours(d.quietHours, now)) return "suppressed_quiet" as const;
+  if (isWithinQuietHours(d.quietHours, now)) return "suppressed_quiet" as const;
   return undefined;
 }
 

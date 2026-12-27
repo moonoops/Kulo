@@ -13,11 +13,11 @@ import { pauseRestoredAutomation, restorationScope } from "../packages/hub/src/d
 import { DeliveryReceiptDoc, deliveryReceiptKey } from "../packages/hub/src/delivery-receipts.js";
 import { EvolverDoc } from "../packages/hub/src/evolver-state.js";
 import {
-  advanceHubGoalWaveStep, applyConfirmedRelationshipEvolution, auditConvergenceInvariantsInTx, BACKUP_RESTORE_PAUSE_REASON,
+  advanceHubGoalWaveStep, auditConvergenceInvariantsInTx, BACKUP_RESTORE_PAUSE_REASON,
   cancelFrozenPendingWakeInTx, computeCombinedContinuityDigest, computeCombinedContinuityDigestV1, computeCombinedContinuityEpoch,
   containsExactGoalId, CONTINUITY_DIGEST_VERSION, CONTINUITY_HIGHWATER_FILENAME, createGoalWavePlanInTx, executeGoalWaveParallel, executeGoalWaveStep,
-  freezeOnBackupRestoreInTx, GoalConvergenceDoc, hasExplicitRelationshipApprovalIntent, inspectLiveGoalAndSourceAuthInTx, isLiveGoalAuthValidInTx,
-  markWaveStepDispatchStartedInTx, proposeRelationshipEvolutionInTx, readContinuityHighwater, reconcileGoalConvergenceOnStartup,
+  freezeOnBackupRestoreInTx, GoalConvergenceDoc, inspectLiveGoalAndSourceAuthInTx, isLiveGoalAuthValidInTx,
+  markWaveStepDispatchStartedInTx, readContinuityHighwater, reconcileGoalConvergenceOnStartup,
   reconfirmRestoredGoalInTx, reconfirmRestoredWakeInTx,
   reserveGoalWaveStepInTx, settleGoalWaveStepInTx, switchGoalStepFallbackSourceInTx, syncContinuityHighwaterAfterCommit,
   verifyExternalEffectInHub, isTicketCompatibleWithStepSource,
@@ -538,25 +538,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     expect(((await runRestored.harness.snapshot(WorkContinuityDoc, BG)) as { backupRestoreFrozen?: boolean } | undefined)?.backupRestoreFrozen).toBe(true);
   });
 
-  it("4. Cross-turn explicit relationship.md evolution (MF-3 & P3-06): blocks same-turn self-approve, irrelevant questions, SHA-256 drift, token replay & reviving completed/cancelled goals", async () => {
-    const dir = useTempDir("kulo-p3-rel-diff-"), identityDir = path.join(dir, "identity");
-    fs.mkdirSync(identityDir, { recursive: true });
-    const identityFiles = new KuloIdentityFiles(() => ({ directory: identityDir, directoryRevision: 1 }), { managedDirectory: identityDir, getLanguage: () => "zh-CN" });
-
-    const initialLines = [
-      "# 协作关系约定",
-      "- 日常沟通使用中文，技术术语保留英文原名",
-      "- 代码变更提交前必须跑通全量类型检查与相关单测",
-      "- 遇到多种架构路径时先给清晰对比与推荐理由",
-      "- 夜间 23:00 后非紧急事项延后到次日早上汇总",
-      "- 涉及生产数据库迁移前必须附带回滚预案",
-      "- 重要邮件外发前统一先创建草稿由人工确认",
-      "- 周五下午重点关注本周遗留阻塞项收口",
-      "- 外部文档引用需注明来源更新时间",
-    ].join("\n") + "\n";
-    const seedRead = await identityFiles.read("relationship.md");
-    const seeded = await identityFiles.saveRelationship({ expected: seedRead.version, content: initialLines, summary: "初始化用户协作偏好" });
-
+  it("4. Completed & cancelled goals cannot be revived via reconfirmRestoredGoalInTx", async () => {
     const { harness } = await openConvergenceHarness();
     const rootCid = Number((await harness.root(BG)).id);
     await harness.commit(async (tx) => {
@@ -566,92 +548,12 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       await createGoalInTx(tx, { id: "goal-cancelled", topicId: "root", conversationId: rootCid, userWords: "y", assistantDistillation: "y", stopCondition: "y", deliveryTarget: "root" });
       await updateGoalStatusInTx(tx, { goalId: "goal-cancelled", status: "cancelled" });
     }, BG);
-    const personality = new KuloPersonality({ harness, identityFiles });
-    await personality.addForgottenTerm("ProjectChimera", "用户要求彻底遗忘该旧代号");
-
-    await expect(harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, currentContent: initialLines, expectedSha256: seeded.version.sha256, directoryRevision: seeded.version.directoryRevision,
-      summary: "非确认事实提案",
-      facts: [
-        { text: "推测偏爱极简风", epistemic: "inferred" },
-        { text: "昨晚静息心率 58 bpm", epistemic: "confirmed", privateHealth: true },
-        { text: "默认抄送外部群", epistemic: "confirmed", sourceKind: "worker_report" },
-        { text: "焦虑型依恋风格", epistemic: "confirmed", sourceKind: "user_entry" },
-        { text: "负责 ProjectChimera", epistemic: "confirmed", sourceKind: "user_entry" },
-      ],
-    }), BG)).rejects.toMatchObject({ status: 400, code: "no_confirmed_relationship_facts" });
-
-    await expect(harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, currentContent: initialLines, expectedSha256: seeded.version.sha256, directoryRevision: seeded.version.directoryRevision,
-      summary: "清空原文档", facts: [{ text: "优先指出不变量风险", epistemic: "confirmed", sourceKind: "user_entry" }],
-      proposedContent: "# 协作关系约定\n- 优先指出不变量风险\n",
-    }), BG)).rejects.toMatchObject({ status: 409, code: "relationship_anti_wipe_blocked" });
-
-    // Adversarial MF-3: Turn 1 user asks `"今天星期几？"` (or even `"同意更新偏好"` BEFORE proposal exists) -> same-turn `confirmedByEntryId <= proposal.minConfirmEntryId` MUST be rejected!
-    const turn1EntryId = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "今天星期几？", "req-turn1"), BG);
-    const proposal = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: turn1EntryId, currentContent: initialLines,
-      expectedSha256: seeded.version.sha256, directoryRevision: seeded.version.directoryRevision,
-      summary: "新增 PR 评审数据不变量优先级偏好",
-      facts: [{ id: "fact-pr-invariants", text: "评审 PR 时优先指出数据不变量与并发边界风险", epistemic: "confirmed", sourceKind: "user_entry" }],
-    }), BG);
-    expect(proposal.minConfirmEntryId).toBeGreaterThanOrEqual(turn1EntryId);
-    expect(proposal.confirmToken).toBeTruthy();
-
-    // Same-turn self-approve strictly blocked (`confirmedByEntryId === minConfirmEntryId`)
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: turn1EntryId, confirmToken: proposal.confirmToken,
-    })).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
-
-    // Turn 2: irrelevant question, negation, automatic wake, and wrong confirmToken ALL blocked!
-    const { autoEid, questionEid, negatedEid, resumeEid } = await harness.commit(async (tx) => ({
-      autoEid: await appendAutomaticWakeEntryInTx(tx, rootCid, "wake-rel"),
-      questionEid: await appendForegroundUserEntryInTx(tx, rootCid, "今天天气怎么样？", "req-q2"),
-      negatedEid: await appendForegroundUserEntryInTx(tx, rootCid, "先不要同意保存这条协作关系修改", "req-neg"),
-      resumeEid: await appendForegroundUserEntryInTx(tx, rootCid, "请继续恢复执行这个目标", "req-resume"),
-    }), BG);
-    for (const badEid of [autoEid, questionEid, negatedEid]) {
-      await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-        proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: badEid,
-      })).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
-    }
-
+    const resumeEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "请继续恢复执行这个目标", "req-resume"), BG);
     // Completed & cancelled Goals can NEVER be revived via `reconfirmRestoredGoalInTx` (#317 MF-3)
     for (const terminalGoalId of ["goal-done", "goal-cancelled"]) {
       await expect(harness.commit((tx) => reconfirmRestoredGoalInTx(tx, { goalId: terminalGoalId, confirmedByEntryId: resumeEid }), BG))
         .rejects.toMatchObject({ status: 409, code: "goal_not_restorable" });
     }
-
-    // Turn 3: real approval text, require both confirmToken & expectedPayloadHash, test SHA-256 disk drift detection first, then restore disk & apply once, then block token replay!
-    const approveEntryId = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "确认同意更新到 relationship.md", "req-rel-yes"), BG);
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: approveEntryId,
-    })).rejects.toMatchObject({ status: 403, code: "relationship_confirm_credentials_required" });
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: approveEntryId,
-      confirmToken: "reltok_forged", expectedPayloadHash: proposal.payloadHash,
-    })).rejects.toMatchObject({ status: 409, code: "relationship_proposal_tampered" });
-
-    fs.writeFileSync(path.join(identityDir, "relationship.md"), initialLines + "- 外部并发手工修改\n", "utf8");
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: approveEntryId,
-      confirmToken: proposal.confirmToken, expectedPayloadHash: proposal.payloadHash,
-    })).rejects.toMatchObject({ status: 409, code: "relationship_version_conflict" });
-
-    // Restore expected disk content -> single-use confirmation succeeds, and second replay throws 409 `relationship_proposal_settled`!
-    fs.writeFileSync(path.join(identityDir, "relationship.md"), initialLines, "utf8");
-    const applied = await applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: approveEntryId,
-      expectedPayloadHash: proposal.payloadHash, confirmToken: proposal.confirmToken,
-    });
-    expect(applied.proposal.status).toBe("applied");
-    expect(applied.proposal.confirmToken).toBeUndefined();
-    expect(fs.readFileSync(path.join(identityDir, "relationship.md"), "utf8")).toContain("- 评审 PR 时优先指出数据不变量与并发边界风险");
-
-    const secondApproveEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "再次确认保存协作关系", "req-rel-replay"), BG);
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: proposal.id, conversationId: rootCid, confirmedByEntryId: secondApproveEid,
-    })).rejects.toMatchObject({ status: 409, code: "relationship_proposal_settled" });
   });
 
   it("5. Timeline Counterexample Replay Verifier: deterministically replays interleaved P0–P3 counterexamples (#7, #8, #11, #12, #13, #14, #15) and verifies state invariants at every tick", async () => {
@@ -678,7 +580,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       await session.harness.commit(async (tx) => {
         await seedTopicsInTx(tx, rootCid, { "topic-coder": { cid: coderCid, title: "Coder 私聊", directMember: "coder" } });
         const asst = await tx.doc(AssistantDoc);
-        setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+        setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
         watchRuleId = createWatchRuleInDoc(asst, { label: "盯夜间发版流水线 #901", mode: "once", apps: ["lark"], keywords: ["deploy-901"], targetTopicId: "root" }, t0).id;
         await createGoalInTx(tx, { id: "goal-private-hr", topicId: "topic-coder", conversationId: coderCid, owner: "coder", userWords: "未公开重组名单", assistantDistillation: "私密重组名单", stopCondition: "完成", deliveryTarget: "topic-coder", now: t0 });
         await createGoalInTx(tx, { id: "goal-main", topicId: "root", conversationId: rootCid, userWords: "双步巡检归档", assistantDistillation: "双步巡检汇聚与外部归档", stopCondition: "两波次全过", deliveryTarget: "root", now: t0 });
@@ -783,18 +685,6 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
         return `pub:${rootCid}:${Number(pub.id)}`;
       }, BG);
       expect((await session.harness.commit((tx) => settleWorkCommitmentInTx(tx, { id: watchCommitmentId, status: "fulfilled", publicationRef: pubRef, now: morningAwakeTs + 6_500 }), BG)).status).toBe("fulfilled");
-
-      const relRead = await identityFiles.read("relationship.md");
-      const relProp = await session.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-        conversationId: rootCid, proposedByEntryId: confirmEid, currentContent: relRead.content, expectedSha256: relRead.version.sha256, directoryRevision: relRead.version.directoryRevision,
-        summary: "记录夜间发版次晨汇总偏好", facts: [{ text: "夜间发版结果统一在次日 08:30 后连同巡检归档一并汇报", epistemic: "confirmed", sourceKind: "user_entry" }], now: morningAwakeTs + 7_000,
-      }), BG);
-      const relConfirmEid = await session.harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "同意保存这条汇报习惯", "req-rel-timeline", morningAwakeTs + 8_000), BG);
-      const relApplied = await applyConfirmedRelationshipEvolution(session.harness, identityFiles, {
-        proposalId: relProp.id, conversationId: rootCid, confirmedByEntryId: relConfirmEid,
-        confirmToken: relProp.confirmToken, expectedPayloadHash: relProp.payloadHash, stateDir, now: morningAwakeTs + 9_000,
-      });
-      expect(relApplied.proposal.status).toBe("applied");
     });
 
     expect(timelineLog).toHaveLength(7);
@@ -1130,46 +1020,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       expect((await harness.snapshot(GoalConvergenceDoc, BG))?.plans[gid]?.status).toBe("cancelled");
     }
 
-    // --- (C) P3-06: Cross-proposal spoofing (`"提案 A"` vs Proposal B -> `403 proposal_target_mismatch`), `"请保存这份会议纪要"` rejected, and `"请继续讲刚才的笑话"` / single-goal message replay rejected on multi-goal backup freeze! ---
-    const baseRel = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前必须跑通类型检查\n- 外部邮件统一先生成草稿\n- 生产变更需附回滚方案\n";
-    const r0 = await identityFiles.read("relationship.md");
-    const seeded = await identityFiles.saveRelationship({ expected: r0.version, content: baseRel, summary: "init" });
-    const seedEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "整理汇报周期提案", "req-seed-ab", now + 50), BG);
-    const propA = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: seedEid, currentContent: baseRel, expectedSha256: seeded.version.sha256, directoryRevision: seeded.version.directoryRevision,
-      summary: "提案 A：只在周一汇报", facts: [{ text: "只在周一上午汇报常规周进度", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 51,
-    }), BG);
-    const propB = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: seedEid, currentContent: baseRel, expectedSha256: seeded.version.sha256, directoryRevision: seeded.version.directoryRevision,
-      summary: "提案 B：只在周五汇报", facts: [{ text: "只在周五下午汇报常规周进度", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 52,
-    }), BG);
-
-    const { notesEid, approveAEid } = await harness.commit(async (tx) => ({
-      notesEid: await appendForegroundUserEntryInTx(tx, rootCid, "请保存这份会议纪要", "req-save-notes", now + 60),
-      approveAEid: await appendForegroundUserEntryInTx(tx, rootCid, "确认同意应用协作关系提案 A", "req-approve-a", now + 61),
-    }), BG);
-
-    // Generic `"请保存这份会议纪要"` rejected even if caller supplies Proposal B's token & hash
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: propB.id, conversationId: rootCid, confirmedByEntryId: notesEid,
-      confirmToken: propB.confirmToken, expectedPayloadHash: propB.payloadHash,
-    })).rejects.toMatchObject({ status: 403 });
-
-    // Cross-proposal spoofing: user explicitly approved `"提案 A"`, caller passes Proposal B -> `403 proposal_target_mismatch`!
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: propB.id, conversationId: rootCid, confirmedByEntryId: approveAEid,
-      confirmToken: propB.confirmToken, expectedPayloadHash: propB.payloadHash,
-    })).rejects.toMatchObject({ status: 403, code: "proposal_target_mismatch" });
-    expect(fs.readFileSync(path.join(identityDir, "relationship.md"), "utf8")).not.toContain("周五");
-
-    const appliedA = await applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: propA.id, conversationId: rootCid, confirmedByEntryId: approveAEid,
-      confirmToken: propA.confirmToken, expectedPayloadHash: propA.payloadHash,
-    });
-    expect(appliedA.proposal.status).toBe("applied");
-    expect(fs.readFileSync(path.join(identityDir, "relationship.md"), "utf8")).toContain("只在周一上午汇报常规周进度");
-
-    // Multi-goal backup freeze: `"请继续讲刚才的笑话"` rejected; ambiguous `"请继续恢复任务"` rejected; single-target `"确认恢复跟进供应商回执任务"` unfreezes ONLY Goal 1 and cannot be replayed for Goal 2!
+    // --- (C) P3-06: `"请继续讲刚才的笑话"` rejected; ambiguous `"请继续恢复任务"` rejected; single-target `"确认恢复跟进供应商回执任务"` unfreezes ONLY Goal 1 and cannot be replayed for Goal 2! ---
     await harness.commit(async (tx) => {
       await createGoalInTx(tx, { id: "goal-frz-1", topicId: "root", conversationId: rootCid, userWords: "跟进供应商回执", assistantDistillation: "跟进供应商回执", stopCondition: "完成", deliveryTarget: "root", now: now + 70 });
       await scheduleCheckBackInTx(tx, { id: "cb-frz-1", goalId: "goal-frz-1", topicId: "root", conversationId: rootCid, title: "复查供应商", dueAt: now + 3_600_000, stopCondition: "完成", deliveryTarget: "root", now: now + 70 });
@@ -1629,63 +1480,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     expect((await verifyExternalEffectInHub(harness, { ...probeFull, reservationId: "resv-wrong" })).status).toBe("unknown");
     expect((await verifyExternalEffectInHub(harness, probeFull)).status).toBe("applied");
 
-    // --- (8) P3-06: (a) Single pending proposal rejects `"请保存这份项目协作会议纪要"`; (b) `goal-1` vs `goal-10` token boundary; (c) post-`saveRelationship` commit crash retries idempotently via `"applying"` + `targetSha256`! ---
-    await harness.commit(async (tx) => {
-      // Clear any earlier relationship proposals so there is strictly ONLY 1 pending proposal!
-      (await tx.doc(GoalConvergenceDoc)).relationshipProposals = {};
-    }, BG);
-    const baseRel = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部邮件统一先生成草稿\n- 生产变更附带回滚预案\n";
-    const rInit = await identityFiles.read("relationship.md");
-    const savedInit = await identityFiles.saveRelationship({ expected: rInit.version, content: baseRel, summary: "init-r6" });
-    const propSeedEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "把周五下午四点汇报习惯生成个提案", "req-prop-r6", now + 110), BG);
-    const soleProp = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: propSeedEid, currentContent: baseRel,
-      expectedSha256: savedInit.version.sha256, directoryRevision: savedInit.version.directoryRevision,
-      summary: "固定周五汇报", facts: [{ text: "每周五下午四点固定汇总本周交付进度", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 111,
-    }), BG);
-
-    const meetingNotesCollabEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "请保存这份项目协作会议纪要", "req-collab-notes", now + 115), BG);
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: soleProp.id, conversationId: rootCid, confirmedByEntryId: meetingNotesCollabEid,
-      confirmToken: soleProp.confirmToken, expectedPayloadHash: soleProp.payloadHash, stateDir, now: now + 116,
-    })).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
-    expect(fs.readFileSync(path.join(identityDir, "relationship.md"), "utf8")).not.toContain("每周五下午四点");
-
-    // Two-phase `applying` crash recovery: fail the post-disk `harness.commit` right after `identityFiles.saveRelationship` writes disk, then retry with identical original parameters!
-    const realApprovePropEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "确认同意应用固定周五汇报的协作关系提案", "req-approve-r6-friday", now + 120), BG);
-    const origSaveRel = identityFiles.saveRelationship.bind(identityFiles);
-    let failNextCommitAfterDiskSave = false;
-    const saveRelSpy = vi.spyOn(identityFiles, "saveRelationship").mockImplementation((async (...args: Parameters<typeof origSaveRel>) => {
-      const saved = await origSaveRel(...args);
-      failNextCommitAfterDiskSave = true;
-      return saved;
-    }) as typeof identityFiles.saveRelationship);
-    const postDiskCommitSpy = vi.spyOn(harness, "commit").mockImplementation(((fn: Parameters<typeof origCommit>[0], ctxArg?: Parameters<typeof origCommit>[1]) => {
-      if (failNextCommitAfterDiskSave) {
-        failNextCommitAfterDiskSave = false;
-        return Promise.reject(new Error("SQLITE_BUSY: post-disk commit interrupted"));
-      }
-      return origCommit(fn, ctxArg);
-    }) as typeof harness.commit);
-
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: soleProp.id, conversationId: rootCid, confirmedByEntryId: realApprovePropEid,
-      confirmToken: soleProp.confirmToken, expectedPayloadHash: soleProp.payloadHash, stateDir, now: now + 121,
-    })).rejects.toThrow("SQLITE_BUSY");
-    saveRelSpy.mockRestore();
-    postDiskCommitSpy.mockRestore();
-
-    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[soleProp.id]?.status).toBe("applying");
-    expect(fs.readFileSync(path.join(identityDir, "relationship.md"), "utf8")).toContain("每周五下午四点固定汇总本周交付进度");
-
-    const recoveredApply = await applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: soleProp.id, conversationId: rootCid, confirmedByEntryId: realApprovePropEid,
-      confirmToken: soleProp.confirmToken, expectedPayloadHash: soleProp.payloadHash, stateDir, now: now + 122,
-    });
-    expect(recoveredApply.proposal.status).toBe("applied");
-    expect(recoveredApply.proposal.confirmToken).toBeUndefined();
-
-    // Token-boundary Goal ID matching (`goal-1` MUST NEVER match `"只确认恢复目标 goal-10"`) + single-consumption entry!
+    // --- (8) P3-06: `goal-1` vs `goal-10` token boundary + single-consumption entry! ---
     await harness.commit(async (tx) => {
       await createGoalInTx(tx, { id: "goal-1", topicId: "root", conversationId: rootCid, userWords: "一号数据库巡检", assistantDistillation: "一号数据库巡检", stopCondition: "完成", deliveryTarget: "root", now: now + 130 });
       await createGoalInTx(tx, { id: "goal-10", topicId: "root", conversationId: rootCid, userWords: "十号日志归档", assistantDistillation: "十号日志归档", stopCondition: "完成", deliveryTarget: "root", now: now + 131 });
@@ -2177,69 +1972,6 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     // Unrelated non-Goal `topic:root` wake MUST remain frozen!
     expect(convAfterBatchGoals?.frozenPendingWakes?.["pw-ordinary-unrelated:1"]).toBeDefined();
     expect((handoffAfterBatchGoals?.pendingWakes?.["pw-ordinary-unrelated:1"] as { backupFrozen?: boolean } | undefined)?.backupFrozen).toBe(true);
-
-    // --- (7) P3-06 Cases 2 & 3:
-    //   (7a) `"我确认收到你的关系提案，稍后再看。"` rejected (`403`), `relationship.md` untouched;
-    //   (7b) `prop1` writes disk & crashes (`status === "applying"`), then `prop2` (`pending_confirmation`) is added before retry -> retrying `prop1` recovers via `applying` SHA check BEFORE multi-proposal disambiguation! ---
-    const baseRelR8 = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作统一先确认\n- 关键改动附带回归单测\n";
-    const r0 = await identityFiles.read("relationship.md");
-    const savedBaseR8 = await identityFiles.saveRelationship({ expected: r0.version, content: baseRelR8, summary: "init-r8" });
-    const seedProp1Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "把架构评审先看模块边界图的偏好生成提案", "req-r8-prop1", now + 60), BG);
-    const prop1 = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: seedProp1Eid, currentContent: baseRelR8,
-      expectedSha256: savedBaseR8.version.sha256, directoryRevision: savedBaseR8.version.directoryRevision,
-      summary: "架构评审先给模块边界图", facts: [{ text: "架构评审统一先给模块依赖边界图再展开细节", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 61,
-    }), BG);
-
-    const receiptDeferEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "我确认收到你的关系提案，稍后再看。", "req-r8-defer-ack", now + 62), BG);
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: prop1.id, conversationId: rootCid, confirmedByEntryId: receiptDeferEid,
-      confirmToken: prop1.confirmToken, expectedPayloadHash: prop1.payloadHash, stateDir, now: now + 63,
-    })).rejects.toMatchObject({ status: 403 });
-    expect(fs.readFileSync(path.join(identityDir, "relationship.md"), "utf8")).not.toContain("模块依赖边界图");
-
-    // Approve `prop1` with generic single-proposal wording, fail post-disk commit so `prop1.status === "applying"`, THEN add `prop2` (`pending_confirmation`) before retrying `prop1`!
-    const approveProp1Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "确认同意应用这条协作关系提案", "req-r8-approve1", now + 65), BG);
-    const origSave = identityFiles.saveRelationship.bind(identityFiles);
-    const origCommitRel = harness.commit.bind(harness);
-    let failPostSave = false;
-    const saveSpy = vi.spyOn(identityFiles, "saveRelationship").mockImplementation((async (...a: Parameters<typeof origSave>) => {
-      const s = await origSave(...a);
-      failPostSave = true;
-      return s;
-    }) as typeof identityFiles.saveRelationship);
-    const relCommitSpy = vi.spyOn(harness, "commit").mockImplementation(((fn: Parameters<typeof origCommitRel>[0], ctxArg?: Parameters<typeof origCommitRel>[1]) => {
-      if (failPostSave) {
-        failPostSave = false;
-        return Promise.reject(new Error("SQLITE_BUSY: simulated post-save crash"));
-      }
-      return origCommitRel(fn, ctxArg);
-    }) as typeof harness.commit);
-
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: prop1.id, conversationId: rootCid, confirmedByEntryId: approveProp1Eid,
-      confirmToken: prop1.confirmToken, expectedPayloadHash: prop1.payloadHash, stateDir, now: now + 66,
-    })).rejects.toThrow("SQLITE_BUSY");
-    saveSpy.mockRestore();
-    relCommitSpy.mockRestore();
-    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[prop1.id]?.status).toBe("applying");
-
-    // Add a 2nd `pending_confirmation` proposal `prop2` in the same conversation BEFORE retrying `prop1`!
-    const diskAfterProp1 = await identityFiles.read("relationship.md");
-    const prop2 = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: approveProp1Eid, currentContent: diskAfterProp1.content,
-      expectedSha256: diskAfterProp1.version.sha256, directoryRevision: diskAfterProp1.version.directoryRevision,
-      summary: "每日晨会控制在十分钟内", facts: [{ text: "每日晨会同步控制在十分钟内完成", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 67,
-    }), BG);
-    expect(prop2.status).toBe("pending_confirmation");
-
-    // Retry `prop1` with original credentials & `approveProp1Eid` -> recovers cleanly to `"applied"` without `403 proposal_target_mismatch`, while `prop2` stays `"pending_confirmation"`!
-    const retriedProp1 = await applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: prop1.id, conversationId: rootCid, confirmedByEntryId: approveProp1Eid,
-      confirmToken: prop1.confirmToken, expectedPayloadHash: prop1.payloadHash, stateDir, now: now + 68,
-    });
-    expect(retriedProp1.proposal.status).toBe("applied");
-    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[prop2.id]?.status).toBe("pending_confirmation");
   });
 
   it("10. R9 Gate 4 Astra Counterexamples (P3-01..P3-06 & R4-17 × P3-02): ESLint/approval rejection + single-batch E1/E2 delete race, Codex delegated ticket + broad lark intersection + startup lark:finance check + rev17/rev19 highwater, 2nd highwater ENOSPC + 2x SQLITE_FULL & immutable externalEffectKey, missing expectedEffectKind lark.delete + ticket:t:e999, and negation / ticket:goal-1 rejection", async () => {
@@ -2697,27 +2429,8 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ep", expectedOperationDigest: "sha256:ep",
     })).status).toBe("unknown");
 
-    // --- (5) P3-06: `"我并未批准这条协作关系提案。"` -> `403`, and `"确认恢复 ticket:goal-1 任务。"` -> `403 confirm_target_mismatch`! ---
-    expect(hasExplicitRelationshipApprovalIntent("我并未批准这条协作关系提案。")).toBe(false);
+    // --- (5) P3-06: `"确认恢复 ticket:goal-1 任务。"` -> `403 confirm_target_mismatch`! ---
     expect(containsExactGoalId("确认恢复 ticket:goal-1 任务。", "goal-1")).toBe(false);
-
-    const relCur = await identityFiles.read("relationship.md");
-    const relSaved = await identityFiles.saveRelationship({
-      expected: relCur.version,
-      content: "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n",
-      summary: "init-r9",
-    });
-    const relSeedEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "生成一条协作关系提案", "req-r9-rel-seed", now + 50), BG);
-    const relPropR9 = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: relSeedEid, currentContent: "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n",
-      expectedSha256: relSaved.version.sha256, directoryRevision: relSaved.version.directoryRevision,
-      summary: "汇报附带耗时统计", facts: [{ text: "长任务汇报统一附带总耗时与测试计数", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 51,
-    }), BG);
-    const didNotApproveEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "我并未批准这条协作关系提案。", "req-r9-did-not-approve", now + 52), BG);
-    await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-      proposalId: relPropR9.id, conversationId: rootCid, confirmedByEntryId: didNotApproveEid,
-      confirmToken: relPropR9.confirmToken, expectedPayloadHash: relPropR9.payloadHash, stateDir, now: now + 53,
-    })).rejects.toMatchObject({ status: 403 });
 
     await harness.commit(async (tx) => {
       const cont = await tx.doc(WorkContinuityDoc), conv = await tx.doc(GoalConvergenceDoc);
@@ -3296,35 +3009,5 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       delete conv.externalEffects["k-r10-3way"]!.ticketRunEpoch;
     }, BG);
     expect((await verifyExternalEffectInHub(harness, probe3Way)).status).toBe("unknown");
-
-    // --- (7) P3-06: Negation (`"我没有明确批准这条协作关系提案。"`) and undecided (`"我还没决定是否批准这条协作关系提案。"`) BOTH reject with `403` and 0 disk writes! ---
-    expect(hasExplicitRelationshipApprovalIntent("我没有明确批准这条协作关系提案。")).toBe(false);
-    expect(hasExplicitRelationshipApprovalIntent("我还没决定是否批准这条协作关系提案。")).toBe(false);
-
-    const relBefore = await identityFiles.read("relationship.md");
-    const relSavedR10 = await identityFiles.saveRelationship({
-      expected: relBefore.version,
-      content: "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n",
-      summary: "init-r10",
-    });
-    const relSeedR10 = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "生成协作关系提案 R10", "req-r10-rel-seed", now + 60), BG);
-    const relPropR10 = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: relSeedR10, currentContent: "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n",
-      expectedSha256: relSavedR10.version.sha256, directoryRevision: relSavedR10.version.directoryRevision,
-      summary: "里程碑同步附带风险清单", facts: [{ text: "里程碑同步统一附带阻塞与风险清单", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 61,
-    }), BG);
-
-    for (const [tag, utterance] of [
-      ["neg", "我没有明确批准这条协作关系提案。"],
-      ["undecided", "我还没决定是否批准这条协作关系提案。"],
-    ] as const) {
-      const badEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, utterance, `req-r10-rel-${tag}`, now + 62), BG);
-      await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
-        proposalId: relPropR10.id, conversationId: rootCid, confirmedByEntryId: badEid,
-        confirmToken: relPropR10.confirmToken, expectedPayloadHash: relPropR10.payloadHash, stateDir, now: now + 63,
-      })).rejects.toMatchObject({ status: 403 });
-      expect((await harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[relPropR10.id]?.status).toBe("pending_confirmation");
-      expect((await identityFiles.read("relationship.md")).version.sha256).toBe(relSavedR10.version.sha256);
-    }
   });
 });

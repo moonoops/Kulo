@@ -1,8 +1,8 @@
 import { previewText } from "@kulo/protocol";
 import { useState, type ReactNode } from "react";
-import { Button, Chip, Dropdown, Label, Spinner } from "@heroui/react";
+import { Button, Dropdown, Label, Spinner } from "@heroui/react";
 import type {
-  ComputerPreviewSessionView, EnvNodeDescriptor, FriendlyErrorDescriptor, KuloLanguage,
+  EnvNodeDescriptor, FriendlyErrorDescriptor, KuloLanguage,
   LiveContextState, PersonalBridgeAccountView, TicketCardView, TopicSummary,
 } from "@kulo/protocol";
 import { PersonalBotIdentityPopover } from "../personal-bots/personal-bot-identity-editor";
@@ -94,9 +94,7 @@ export interface WorkbenchTitlebarProps {
   deliveryScope?: string; filesRevision: string; isLocalTopic: boolean;
   onNavigateConversation: (destination: ConversationDestination) => void;
   onPatchTopic: (topicId: string, patch: { pinned?: boolean; archived?: boolean }) => Promise<void> | void;
-  activeTopicTaskCount: number; pendingResultCount?: number; rightExpanded: boolean; onToggleRightPanel: () => void;
-  previewSessions: ComputerPreviewSessionView[]; selectedPreviewId?: string;
-  onOpenPreviewModal: (sessionId: string) => void;
+  filesOpen: boolean; onOpenConversationFiles: () => void;
   personalBotTitle?: string;
   activePersonalBot?: PersonalBridgeAccountView | null;
   onUpdatePersonalBot?: (accountId: string, patch: { displayName?: string; avatarUrl?: string }) => Promise<unknown>;
@@ -104,7 +102,7 @@ export interface WorkbenchTitlebarProps {
 }
 
 export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
-  const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions, personalBotTitle, activePersonalBot } = p;
+  const { settingsMode, projectedTicketId, projectedCard, activeTopic, personalBotTitle, activePersonalBot } = p;
   const { agents, editAgent, editTopic } = useCollaboration();
   const group = activeTopic?.collaboration;
   const historyOnly = disabledDirect(activeTopic, agents);
@@ -113,13 +111,6 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
   const [botEditOpen, setBotEditOpen] = useState(false);
   const inPersonalBot = !settingsMode && !projectedTicketId && Boolean(personalBotTitle);
   const inConv = !settingsMode && !projectedTicketId && !inPersonalBot;
-  const pending = p.rightExpanded ? 0 : p.pendingResultCount ?? 0;
-  const taskCountText = pending > 0
-    ? t(`待查看 ${pending}`, `${pending} to review`)
-    : t(`${activeTopicTaskCount} 个任务`, `${activeTopicTaskCount} ${activeTopicTaskCount === 1 ? "task" : "tasks"}`);
-  const primaryPreview = !settingsMode && !p.rightExpanded && previewSessions.length > 0
-    ? (previewSessions.find((item) => item.id === p.selectedPreviewId) ?? previewSessions[0]!) : undefined;
-
   return (
     <div className="kulo-workbench-header">
       {projectedTicketId && !settingsMode && (
@@ -166,6 +157,7 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
             <ChatTargetDeviceMenu envs={p.envs} selectedDeviceId={p.selectedTargetDeviceId} connected={p.connected} disabled={!p.connected || p.liveBusy || Boolean(p.targetDeviceSaving)} onSelect={p.onSelectTargetDevice} />
           )}
           <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" data-chat-history aria-expanded={p.historyOpen} aria-label={t("搜索聊天记录", "Search chat history")} onPress={p.onOpenConversationSearch}><KuloIcon name="search" size={18} /></Button>
+          <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" data-chat-files aria-expanded={p.filesOpen} aria-label={t("对话文件", "Conversation files")} onPress={p.onOpenConversationFiles}><KuloIcon name="folder" size={18} /></Button>
           {!historyOnly && direct && <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("Agent 设置", "Agent settings")} onPress={() => editAgent(direct.id)}><KuloIcon name="settings" size={18} /></Button>}
           {!historyOnly && <TopicContextMenu
             topicId={p.activeTopicId} conversationId={activeTopic?.conversationId} isMasterTopic={Boolean(activeTopic?.master || p.activeTopicId === "root")}
@@ -200,20 +192,6 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
             </Dropdown.Menu>
           </Dropdown.Popover>
         </Dropdown>
-      )}
-      {inConv && (pending > 0 || activeTopicTaskCount > 0) && (p.rightExpanded ? (
-        <Chip size="sm" variant="soft" color="accent" className="hidden sm:inline-flex">{taskCountText}</Chip>
-      ) : (
-        <Button type="button" size="sm" variant="secondary" className="kulo-window-control shrink-0" onPress={p.onToggleRightPanel}
-          aria-label={pending > 0 ? t(`展开任务栏，有 ${pending} 项结果待查看`, `Open task panel, ${pending} to review`)
-            : t(`展开任务栏，当前话题有 ${activeTopicTaskCount} 个进行中任务`, `Open task panel, ${activeTopicTaskCount} active ${activeTopicTaskCount === 1 ? "task" : "tasks"} in this topic`)}>{taskCountText}</Button>
-      ))}
-      {primaryPreview && (
-        <Button type="button" size="sm" variant="secondary" className="kulo-window-control kulo-preview-titlebar-trigger"
-          aria-label={t(`查看实时画面：${primaryPreview.title}`, `View live preview: ${primaryPreview.title}`)} onPress={() => p.onOpenPreviewModal(primaryPreview.id)}>
-          <KuloIcon name={primaryPreview.tool === "browser" ? "video" : "image"} size={14} />
-          <span className="hidden sm:inline">{previewSessions.length > 1 ? t(`实时画面 (${previewSessions.length})`, `Live view (${previewSessions.length})`) : t("实时画面", "Live view")}</span>
-        </Button>
       )}
     </div>
   );

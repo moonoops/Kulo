@@ -1,3 +1,5 @@
+import { KuloHttpError } from "../core/errors.js";
+import { QuietPolicyError, validateQuietUpdate } from "../quiet-policy.js";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
 import { fetchAcpRegistryTemplates } from "../external-agent-quotas.js";
@@ -34,9 +36,13 @@ const idf = (c: HubHttpRouteContext) => {
   }
   return files;
 };
+function documentKey(value: unknown, expected: P.IdentityFile) {
+  if (value !== expected) throw new ProjectError(400, "invalid_document", "文档与当前操作不匹配。");
+  return expected;
+}
 function buildWebPrefsLockHooks(c: HubHttpRouteContext & { body?: unknown }, action: "write" | "rollback") {
   const b = c.body;
-  if (!isRecord(b) || b.file !== PROACTIVE_PREFERENCES_FILE) return undefined;
+  if (!isRecord(b) || b.file !== PROACTIVE_PREFERENCES_FILE) throw new ProjectError(400, "invalid_document", "需要主动提醒偏好文档。");
   const rawCmd = readNonEmptyString(b.commandId), idempotencyKey = readNonEmptyString(b.idempotencyKey), operationId = readNonEmptyString(b.operationId);
   const commandId = rawCmd ? (rawCmd.startsWith("webcmd:") || rawCmd.startsWith("cmd:") ? rawCmd : `webcmd:${rawCmd}`) : undefined;
   const opDigest = action === "rollback"
@@ -180,7 +186,89 @@ export async function handleBuiltinMemoryRoutes(ctx: HubHttpRouteContext): Promi
   }
 }
 
+async function handleQuietHours(c: HubHttpRouteContext, body?: Record<string, unknown>, claim = false) {
+  c.res.setHeader("Cache-Control", "no-store");
+  if (body) assertHttpSameOrigin(c, { code: "quiet_origin_required", message: "请在 Kulo 中更改免打扰设置。" });
+  const a = c.requestAuthority?.(c.req, c.parsedUrl) ?? c.authority;
+  const phone = a.mobilePlatform === "android" || a.mobilePlatform === "ios";
+  if (a.principalId !== c.authority.principalId || a.isSshPrincipal ||
+      !(a.hasOwnerHubControl || (a.isTrustedMobilePeer && (!body || phone)))) {
+    throw new KuloHttpError(403, "quiet_owner_required", "需要本人已配对的设备。");
+  }
+  try {
+    if (claim) {
+      const id = body?.eventId, topic = body?.topicId;
+      if (!a.principalId || typeof id !== "string" || !/^quiet-urgent:[a-f0-9]{64}$/.test(id) ||
+          typeof topic !== "string" || !topic.length || topic.length > 256) {
+        throw new KuloHttpError(400, "invalid_quiet_event", "提醒已失效。");
+      }
+      return await c.hub._rt.quietDelivery.claim(id, topic, a.principalId);
+    }
+    const service = c.hub.assistantWatchRules;
+    if (!body) return (await service.list()).quietHours;
+    const { expectedRevision, ...fields } = body;
+    return await service.setQuietHours(validateQuietUpdate({ ...fields, revision: expectedRevision }));
+  } catch (e) {
+    if (e instanceof QuietPolicyError) throw new KuloHttpError(e.status, e.code, e.message);
+    throw e;
+  }
+}
+
+function requirePresentationPeer(c: HubHttpRouteContext, android = false) {
+  const a = c.requestAuthority?.(c.req, c.parsedUrl);
+  if (!a?.principalId || a.principalId !== c.authority.principalId || a.authSource !== "bearer" ||
+      !a.isVerifiedMobileConnector || !a.isTrustedMobilePeer || !a.isMobilePrincipal || a.isSshPrincipal ||
+      (android ? a.mobilePlatform !== "android" : a.mobilePlatform !== "ios" && a.mobilePlatform !== "watchos") || c.parsedUrl.search) {
+    if (android) throw new KuloHttpError(403, "quiet_android_peer_required", "需要已配对的 Android 设备安全连接。");
+    throw new KuloHttpError(403, "quiet_apple_peer_required", "需要已配对的 Apple 移动设备安全连接。");
+  }
+  return a.principalId;
+}
+
+async function reviewAndroidNotification(c: HubHttpRouteContext, body: Record<string, unknown>) {
+  c.res.setHeader("Cache-Control", "no-store");
+  const device = requirePresentationPeer(c, true);
+  const { decisionId, stage } = body;
+  if (typeof decisionId !== "string" || !/^notification-[a-f0-9]{64}$/.test(decisionId) ||
+      (stage !== "replacement" && stage !== "reminder")) {
+    throw new KuloHttpError(400, "invalid_quiet_notification", "通知标识或提醒类型无效。");
+  }
+  const { androidNotifications, quietDelivery } = c.hub._rt;
+  const alert = androidNotifications.reviewAlert(device, decisionId, stage);
+  if (!alert) return {};
+  const permit = await quietDelivery.prepareDeviceAlert(alert);
+  if (!permit?.eventId || !await permit.recheck()) return {};
+  requirePresentationPeer(c, true);
+  return { eventId: permit.eventId };
+}
+
+async function confirmApplePresentation(c: HubHttpRouteContext, body: Record<string, unknown>) {
+  c.res.setHeader("Cache-Control", "no-store");
+  const principalId = requirePresentationPeer(c);
+  const { notificationId, topicId } = body;
+  if (typeof notificationId !== "string" || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(notificationId) ||
+      (topicId !== undefined && (typeof topicId !== "string" || !topicId || topicId.trim() !== topicId ||
+        topicId.length > 256 || /[\u0000-\u001f]/.test(topicId)))) {
+    throw new KuloHttpError(400, "invalid_quiet_presentation", "通知标识或会话无效。");
+  }
+  const result = await c.hub._rt.quietDelivery.presentation.take(notificationId, topicId, principalId);
+  if (result.allowed) requirePresentationPeer(c); // Pairing can change during revalidation.
+  return result;
+}
+
 const router = createHubRouter<HubHttpRouteContext>([
+  ["POST", "/api/quiet-hours/android-review", c => reviewAndroidNotification(c, c.body), {
+    keys: ["decisionId", "stage"], maxBytes: 1024,
+  }],
+  ["POST", "/api/quiet-hours/presentation", c => confirmApplePresentation(c, c.body), {
+    keys: ["notificationId", "topicId"], maxBytes: 2048,
+  }],
+  ["POST", "/api/quiet-hours/claim", c => handleQuietHours(c, c.body, true), { keys: ["eventId", "topicId"] }],
+  ["GET", "/api/quiet-hours", c => handleQuietHours(c)],
+  ["POST", "/api/quiet-hours", c => handleQuietHours(c, c.body), {
+    keys: ["enabled", "start", "end", "timezone", "mode", "expectedRevision"],
+    err: () => new KuloHttpError(400, "invalid_quiet_hours", "免打扰设置参数无效。"),
+  }],
   ["GET", "/api/settings", (c) => c.hub.getSettingsView()],
   ["GET", "/api/external-clients/quotas", (c) => c.hub.externalClientQuotas.getSnapshot()],
   ["POST", "/api/external-clients/quotas/refresh", async (c) => {
@@ -253,34 +341,43 @@ const router = createHubRouter<HubHttpRouteContext>([
   }, { json: "obj" }],
   ["GET", "/api/personality", (c) => pers(c).snapshot()],
   ["POST", "/api/personality/settings", (c) => pers(c).updateSettings(Number(c.body.expectedRevision), c.body), { json: "obj" }],
-  ["GET", "/api/personality/identity", (c) => {
+  ["GET", "/api/soul", (c) => {
     const lang = P.normalizeKuloLanguage(qStr(c, "lang"));
-    return pers(c).readIdentity(lang ? { language: lang } : undefined);
+    return pers(c).readSoul(lang ? { language: lang } : undefined);
   }],
-  ["GET", "/api/personality/identity/preset", (c) => ({
-    content: getIdentityTemplate("identity-agreement.md", P.normalizeKuloLanguage(qStr(c, "lang")) ?? c.hub.getSettingsView().blocks.presentation.value.language ?? "en"),
+  ["GET", "/api/soul/preset", (c) => ({
+    content: getIdentityTemplate("SOUL.md", P.normalizeKuloLanguage(qStr(c, "lang")) ?? c.hub.getSettingsView().blocks.presentation.value.language ?? "en"),
   })],
-  ["POST", "/api/personality/identity/dismiss", async (c) => {
-    await pers(c).dismissIdentityProposal(reqStr(c.body.id, () => new ProjectError(400, "invalid_proposal", "修改建议无效。")));
+  ["POST", "/api/soul/dismiss", async (c) => {
+    await pers(c).dismissSoulProposal(reqStr(c.body.id, () => new ProjectError(400, "invalid_proposal", "修改建议无效。")));
     return pers(c).snapshot();
   }, { json: "obj" }],
-  ["POST", "/api/personality/relationship", (c) => pers(c).saveRelationship(c.body as never), { json: "obj" }],
-  ["POST", "/api/personality/relationship/rollback", (c) => pers(c).rollbackRelationship(c.body as never), { json: "obj" }],
   ["GET", "/api/personality/recent-work", (c) => c.hub.getRecentWork(qStr(c, "topicId"))],
   ["POST", "/api/personality/recent-work/refresh", (c) => c.hub.getRecentWork(optStr(c.body.topicId, () => new ProjectError(400, "invalid_topic", "会话无效。"))), { json: "obj" }],
   ["GET", "/api/identity/files", (c) => idf(c).list()],
+  ["GET", "/api/soul/backup", (c) =>
+    idf(c).readBackup(documentKey(c.parsedUrl.searchParams.get("file"), "SOUL.md"), c.parsedUrl.searchParams.get("backupId"))],
+  ["POST", "/api/soul/save", (c) => {
+    documentKey(c.body.file, "SOUL.md");
+    return idf(c).save(c.body);
+  }, { json: "obj" }],
+  ["POST", "/api/soul/rollback", (c) => {
+    documentKey(c.body.file, "SOUL.md");
+    return idf(c).rollback(c.body);
+  }, { json: "obj" }],
   ["GET", "/api/identity/file", (c) => {
     const lang = P.normalizeKuloLanguage(qStr(c, "lang"));
-    return idf(c).read(c.parsedUrl.searchParams.get("file") as P.IdentityFile | null, lang ? { language: lang } : undefined);
+    return idf(c).read(documentKey(c.parsedUrl.searchParams.get("file"), PROACTIVE_PREFERENCES_FILE), lang ? { language: lang } : undefined);
   }],
-  ["GET", "/api/identity/backup", (c) => idf(c).readBackup(c.parsedUrl.searchParams.get("file"), c.parsedUrl.searchParams.get("backupId"))],
+  ["GET", "/api/identity/backup", (c) =>
+    idf(c).readBackup(documentKey(c.parsedUrl.searchParams.get("file"), PROACTIVE_PREFERENCES_FILE), c.parsedUrl.searchParams.get("backupId"))],
   ["POST", "/api/identity/save", (c) => {
-    const hooks = buildWebPrefsLockHooks(c, "write");
-    return hooks ? idf(c).saveProactivePreferences(c.body, hooks) : idf(c).save(c.body);
+    documentKey(c.body.file, PROACTIVE_PREFERENCES_FILE);
+    return idf(c).saveProactivePreferences(c.body, buildWebPrefsLockHooks(c, "write"));
   }, { json: "obj" }],
   ["POST", "/api/identity/rollback", (c) => {
-    const hooks = buildWebPrefsLockHooks(c, "rollback");
-    return hooks ? idf(c).rollbackProactivePreferences(c.body, hooks) : idf(c).rollback(c.body);
+    documentKey(c.body.file, PROACTIVE_PREFERENCES_FILE);
+    return idf(c).rollbackProactivePreferences(c.body, buildWebPrefsLockHooks(c, "rollback"));
   }, { json: "obj" }],
   ["POST", "/api/model/probe", (c) => c.hub.probeModel(c.body as unknown as P.ModelProbeRequest), { json: "obj" }],
   ["GET", "/api/providers", async (c) => ({

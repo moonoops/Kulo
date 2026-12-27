@@ -746,9 +746,9 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
     const pIdDir = j(pDir, "identity");
     fs.mkdirSync(pIdDir, { recursive: true });
     const pId = idFiles(pIdDir);
-    const saved = await pId.saveRelationship({
-      file: "relationship.md", expected: (await pId.read("relationship.md")).version,
-      content: "# 协作关系\n主节点写入的长期偏好。", summary: "首次记录偏好",
+    const saved = await pId.saveProactivePreferences({
+      expected: (await pId.read("proactive-preferences.md")).version,
+      content: "# 主动提醒偏好\n主节点写入的长期偏好。", summary: "首次记录偏好",
     });
     is(Boolean(saved.backupId), true);
 
@@ -794,8 +794,8 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
     eq(await vaultOf(sDir, c.s.keyStore).get(ref), { value: "fixture-primary-secret-999" });
     is(fs.readFileSync(j(sDir, "uploads", "blobs", "report.bin")).equals(large), true);
     const sId = idFiles(j(sDir, "identity"));
-    has((await sId.read("relationship.md")).content, "主节点写入的长期偏好");
-    is((await sId.readBackup("relationship.md", saved.backupId!)).file, "relationship.md");
+    has((await sId.read("proactive-preferences.md")).content, "主节点写入的长期偏好");
+    is((await sId.readBackup("proactive-preferences.md", saved.backupId!)).file, "proactive-preferences.md");
   });
 
   it("enforces locked-keychain vault-envelope barrier, recovers interrupted promotion, and checks identity fallback", async () => {

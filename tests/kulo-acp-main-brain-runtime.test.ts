@@ -1756,8 +1756,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
     let capturedPrompt = "", capturedContext = "";
     const identityDir = mkTemp("kulo-mb-id-");
-    fs.writeFileSync(path.join(identityDir, "identity-agreement.md"), "# Assistant identity marker");
-    fs.writeFileSync(path.join(identityDir, "relationship.md"), "Call me Captain.\n# Old employer\n- ~~Retracted preference~~");
+    fs.writeFileSync(path.join(identityDir, "SOUL.md"), "# Assistant identity marker");
+    fs.writeFileSync(path.join(identityDir, "proactive-preferences.md"), "Call me Captain.\n# Old employer\n- ~~Retracted preference~~");
     const wiring = createMainBrainWiring({
       harness,
       envManager: {
@@ -2426,7 +2426,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
           getSettings: settings,
           listProjects: async () => projects,
           getTopicMeta: async () => ({ projectId: topicProjectId }),
-          getIdentityDocuments: () => (relationshipText ? [{ file: "relationship.md", text: relationshipText }] : []),
+          getIdentityDocuments: () => (relationshipText ? [{ file: "USER.md", text: relationshipText }] : []),
           getLivingSummary: async () => `Remembered summary version ${summarySeq}`,
           onLiveChange: () => {},
         });

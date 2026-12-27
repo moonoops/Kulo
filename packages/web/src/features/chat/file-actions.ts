@@ -12,6 +12,7 @@ export interface DesktopFileBridge {
   onStopSharing?(listener: () => void): () => void;
   notify?(payload: { title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string; force?: boolean; soundOverride?: boolean }): Promise<boolean | void>;
   setBadge?(count: number | boolean): Promise<void>;
+  invalidateNotifications?(change: string | number | null): Promise<void>;
   onNotificationOpen?(listener: (target: { topicId: string; eventId?: string }) => void): () => void;
   preferences?: DesktopPreferencesBridge;
   updater?: DesktopUpdaterBridge;

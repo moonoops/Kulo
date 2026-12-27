@@ -1,3 +1,4 @@
+import { builtinSpeech } from "../speech-builtin.js";
 import { createBatchReadExtension } from "../batch-read.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
@@ -113,6 +114,9 @@ export interface HubEventListener {
   onSettingsAssistant?: (s: P.SettingsAssistantSnapshot) => void;
   onPersonalBotsUpdated?: (accountId?: string) => void;
   onUiCard?: (card: P.UiCardSnapshot) => void;
+  onUrgentLocal?: (event: P.MainSessionNotificationEvent) => void;
+  onUrgentPush?: (event: P.MainSessionNotificationEvent) => void;
+  onQuietHours?: (q: P.EffectiveQuietHours) => void;
   onNotification?: (e: P.MainSessionNotificationEvent) => void;
 }
 
@@ -330,7 +334,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const publishDiagram = createDiagramPublisher({ cards: () => h().uiCards, uploads, redact });
   const contentExt = createContentToolsExtension({
-    delivery: [() => h().harness, uploads],
+    delivery: [() => h().harness, uploads], redact,
     get: () => h().uiCards, publishAsset, publishDiagram, inspectAsset: publishAsset.inspectAsset,
     scope: async (api) => {
       const st = await api.snapshot(KuloStateDoc, BG), cid = cidOf(api);
@@ -447,7 +451,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const orchMethods = new Set<PropertyKey>([
     "dispatchTicket", "dispatchTicketForModel", "steerTicket", "stopTicket", "closeTicket", "inspectWorker",
     "respondExternalAgentPermission", "inspectStagedDiff", "applyStagedChanges", "getBoardSnapshot",
-    "readIdentityFiles", "proposeIdentity", "setAgentExpression",
+    "readIdentityFiles", "proposeSoul", "setAgentExpression",
   ]);
   const controllerProxy = lazyProxy<OrchestratorController>(() => h() as unknown as OrchestratorController, {
     getMemberSettings: () => ss.get(),
@@ -478,7 +482,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       term, reason, caller, signal,
       host: {
         addForgottenTerm: (t, r) => h().personality.addForgottenTerm(t, r),
-        forgetFromRelationship: (t, r) => h().personality.forgetFromRelationship(t, r),
+        forgetFromPersonalDocs: (t, r) => h().personality.forgetFromPersonalDocs(t, r),
         forgetFromWorkingMemory: (t, r) => memoryRuntime.forgetFromWorkingMemory(t, r),
         forgetFromBuiltinMemory: (t) => memoryRuntime.forgetFromBuiltinMemory(t),
       },
@@ -514,7 +518,12 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     controllerProxy, sections.filter((s) => !tailKeys.has(s.key)),
     () => h().search, memoryRuntime.createBuiltinMemoryTools("private"),
   );
-  const orchestratorTailExt = defineExtension({ name: "kulo-orchestrator-tail", sections: sections.filter((s) => tailKeys.has(s.key)) });
+  const orchestratorTailExt = defineExtension({
+    name: "kulo-orchestrator-tail", sections: sections.filter((s) => tailKeys.has(s.key)),
+    hooks: [builtinSpeech(() => ({
+      harness: h().harness, refresh: () => hr().topics.refreshTopic("root"), voice: () => h().personality.context(),
+    }))],
+  });
 
   const projectExt = createProjectToolsExtension({
     listProjects: (ctx, inc) => pr().list(ctx, inc), listProjectTopics: (pid, ctx, inc) => pr().listTopics(pid, ctx, inc),

@@ -101,7 +101,7 @@ export function truncateVoiceHeadTail(text: string, maxChars = DEFAULT_MAX_VOICE
 }
 
 /** Cleans backend markdown/code/table/link noise into concise spoken-friendly text while preserving conclusions. */
-export function formatVoiceReply(raw: string, maxChars = DEFAULT_MAX_VOICE_REPLY): string {
+export function formatVoiceReply(raw: string, maxChars = DEFAULT_MAX_VOICE_REPLY, published = true): string {
   const normalized = raw.replace(/\r\n?/g, "\n").trim();
   if (!normalized) return "";
   let out = stripFencedCodeBlocks(normalized);
@@ -140,6 +140,7 @@ export function formatVoiceReply(raw: string, maxChars = DEFAULT_MAX_VOICE_REPLY
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  if (!out) return "[详细内容已发送到聊天]";
-  return truncateVoiceHeadTail(out, maxChars);
+  if (!out) return published ? "[详细内容已发送到聊天]" : "[没有可口述的内容]";
+  const spoken = truncateVoiceHeadTail(out, maxChars);
+  return published ? spoken : spoken.replaceAll("已发送到聊天]", "已省略]").replaceAll("，完整内容见聊天", "");
 }

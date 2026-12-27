@@ -233,6 +233,7 @@ export class NodeApnsTransport implements ApnsTransport {
         let stream: ClientHttp2Stream;
         try {
           if (session.closed || session.destroyed) throw new ApnsConnError("ApnsConnectionClosed");
+          if (input.canSend && !input.canSend()) return errRes(409, "EventExpired");
           stream = session.request({
             ...headers, ":method": "POST", ":path": `/3/device/${input.apnsToken}`, authorization: `bearer ${input.jwt}`,
             "content-type": "application/json", [sensitiveHeaders]: ["authorization", ":path"],

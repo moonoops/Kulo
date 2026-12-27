@@ -31,11 +31,15 @@ const lanErr = (status: number, code: string, msg: string) => new KuloHttpError(
 const xiaomiManifest = (root: string) => path.join(root, "custom_components", "xiaomi_home", "manifest.json");
 
 type AudioMime = "audio/mpeg" | "audio/wav";
-interface StoredClip { id: string; bytes: Buffer; mimeType: AudioMime; expiresAt: number }
+interface StoredClip {
+  id: string; bytes: Buffer; mimeType: AudioMime; expiresAt: number;
+  beforeRead?: () => Promise<void>;
+}
 export type HaCommandRunner = (cmd: string, args: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
 export interface HaLanRequestOptions {
   method?: "GET" | "POST" | "DELETE"; token?: string; body?: unknown; accept?: string;
   timeoutMs?: number; maxBytes?: number; signal?: AbortSignal;
+  beforeDispatch?: () => Promise<void>;
   dnsLookup?: (hostname: string) => Promise<{ address: string; family: number }>;
 }
 
@@ -79,6 +83,7 @@ export async function directLanRequestRaw(
   baseUrl: URL, reqPath: string, opts: HaLanRequestOptions = {},
 ): Promise<{ status: number; buffer: Buffer }> {
   await resolveAndVerifyLanHost(baseUrl.hostname, opts.dnsLookup);
+  if (opts.beforeDispatch) await opts.beforeDispatch();
   const url = `${baseUrl.origin}${baseUrl.pathname.replace(/\/$/, "")}${reqPath}`;
   const res = await hubFetch(url, {
     method: opts.method ?? "GET",
@@ -133,12 +138,12 @@ export class HaLanAudioRelay {
     const now = this.#now();
     for (const [id, c] of this.#clips) if (c.expiresAt <= now) this.#clips.delete(id);
   }
-  store(bytes: Buffer, mimeType: AudioMime): string {
+  store(bytes: Buffer, mimeType: AudioMime, beforeRead?: () => Promise<void>): string {
     if (!Buffer.isBuffer(bytes) || !bytes.byteLength || bytes.byteLength > MAX_BYTES) throw new Error("播报音频大小超出限制。");
     this.#prune();
     while (this.#clips.size >= 8) this.#clips.delete(this.#clips.keys().next().value!);
     const id = crypto.randomBytes(32).toString("hex");
-    this.#clips.set(id, { id, bytes, mimeType, expiresAt: this.#now() + this.#ttlMs });
+    this.#clips.set(id, { id, bytes, mimeType, beforeRead, expiresAt: this.#now() + this.#ttlMs });
     return id;
   }
   get(clipId: string): StoredClip | undefined {
@@ -146,13 +151,22 @@ export class HaLanAudioRelay {
     this.#prune();
     return this.#clips.get(clipId);
   }
-  handleRequest(req: http.IncomingMessage, res: http.ServerResponse, clipId: string): void {
+  async handleRequest(req: http.IncomingMessage, res: http.ServerResponse, clipId: string): Promise<void> {
     const endErr = (code: number, hdrs: Record<string, string> = {}) =>
       void res.writeHead(code, { "cache-control": "no-store", ...hdrs }).end();
     if (req.method !== "GET" && req.method !== "HEAD") return endErr(405);
     if (!isDirectLanHttpRequest(req)) return endErr(403);
     const clip = this.get(clipId);
     if (!clip) return endErr(404);
+    if (clip.beforeRead) {
+      // The speaker may fetch a range or retry after the initial POST.
+      try { await clip.beforeRead(); }
+      catch {
+        this.#clips.delete(clipId);
+        return endErr(404);
+      }
+      if (this.get(clipId) !== clip) return endErr(404);
+    }
     const size = clip.bytes.byteLength, base = {
       "content-type": clip.mimeType, "accept-ranges": "bytes", "cache-control": "private, no-store", "x-content-type-options": "nosniff",
     };

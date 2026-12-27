@@ -127,7 +127,7 @@ const BY_ACT: Record<string, ActionSpec> = {
   conn: withArgs("connection_use", ({ args, action, safe, connLabel }) => {
     const id = nonEmpty(args.connection_id), lbl = id ? safe(connLabel?.(id)) : undefined;
     const op = nonEmpty(args.operation), m = nonEmpty(args.method)?.toUpperCase();
-    const rd = (op === "information" && action === "read") || (op === "mcp" && action === "list_tools") || (op === "http" && (!m || m === "GET" || m === "HEAD"));
+    const rd = (op === "mcp" && action === "list_tools") || (op === "http" && (!m || m === "GET" || m === "HEAD"));
     return ar(rd ? "read" : "write", rd ? "connection_read" : "connection_use", lbl);
   }),
   spark: withArgs("kulo_spark_mail", ({ action }) =>
@@ -145,7 +145,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
     privateResult: true,
     classify: ({ action }) =>
       action === "recall" ? ar("read", "memory_recall") : action === "history_search" ? ar("read", "kulo_history_search")
-        : action === "history_read" ? ar("read", "kulo_history_read")
+        : action === "history_read" || action === "history_recent" ? ar("read", "kulo_history_read")
         : action === "retain" ? ar("write", "memory_retain") : action === "forget" ? ar("write", "memory_forget") : ar("other", "memory_access"),
   },
   kulo_tasks: {
@@ -195,7 +195,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
         ? ar("read", "web_fetch", safe(args?.url))
         : ar("read", "web_search", safe(args?.query)),
   },
-  kulo_present: { category: "write", labelKey: "kulo_ui_show" },
+  kulo_present: withArgs("kulo_ui_show", ({ action }) => ar("write", action === "report_progress" ? "kulo_report" : "kulo_ui_show")),
   kulo_task_context: { category: "read", labelKey: "kulo_task_context" },
   kulo_task_report: { category: "write", labelKey: "kulo_report" },
   kulo_agents: { category: "read", labelKey: "kulo_agents" },
@@ -249,10 +249,11 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   od("kulo_inspect", "r"), od("kulo_close", "w"), t("kulo_task_board", CH, D, "r"),
   ...g(pfx("kulo_", "external_permission ticket_ask_user host_action_decide connection_decide"), O, E, "c"),
   t("kulo_inspect_staged_diff", O, E, "r"), t("kulo_apply_staged_changes", O, E, "w"),
-  od("kulo_identity_read", "r", TI), od("kulo_identity_propose", "c", TI), od("kulo_identity_write", undefined, TI), od("kulo_relationship_update", undefined, TI),
+  od("kulo_soul_read", "r", TI), od("kulo_soul_propose", "c", TI), od("kulo_proactive_preferences_read", "r", TI), od("kulo_proactive_preferences_write", undefined, TI),
   od("kulo_memory_forget", "mf", TI),
   od("kulo_expression"), t("kulo_device_invite", CH, D, undefined, { requires: (s) => s.deviceInviteAvailable }),
   t("kulo_report", PAR, R),
+  t("kulo_report_progress", CH, D, { category: "write", labelKey: "kulo_report", privateResult: true }),
   t("kulo_subagent", PAR, R, undefined, { requires: (s) => Boolean(s.allowSubagents) }),
   t("kulo_browser", CC, D, BY_ACT.browser, { requires: (s) => s.computerUseBrowserEnabled !== false }),
   t("kulo_desktop", CC, D, BY_ACT.desktop, { requires: (s) => trust(s) && s.computerUseDesktopEnabled !== false }),

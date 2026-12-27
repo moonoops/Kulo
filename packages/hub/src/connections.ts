@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { McpTransport } from "@earendil-works/pi-mcp";
 import {
-  redactDeviceInvitationText, redactSensitiveText,
+  isDeviceConfigSsh, redactDeviceInvitationText, redactSensitiveText,
   type ConnectionAccessUpdate, type ConnectionAccessRequest, type ConnectionDescribeRequest, type ConnectionPrepareRequest,
   type ConnectionRecordView, type ConnectionSaveRequest, type ConnectionSecrets, type ConnectionSetupInput,
   type ConnectionTestResult, type ConnectionUseOperation, type ConnectionUseResult,
@@ -20,7 +20,7 @@ import {
 import {
   ConnectionAccessBook, MAX_CONNECTION_RECORDS, accessFields, binding, buildChatSaveRequests, buildConnectionView,
   buildPreparedInput, buildSavedConnection, checkPreSaveConstraints, credentialKey, formatChatSaveReceipt,
-  identifier, isAppInputError, isInfoCard, isLocalBoundMcp, isMcpHttpOAuth,
+  identifier, isAppInputError, isLocalBoundMcp, isMcpHttpOAuth,
   outwardActionLabel, parseChatIngress, prepareSaveDraft, rememberVaultEntry, resolveSaveSecrets,
   textField, textHasSecret, validateCancelInput, validateDescribeInput, validateSubmitInput,
   validateUsePreflight, vaultSecretValues, normalizeFields, type ConnectionDocument, type StoredConnection,
@@ -72,7 +72,6 @@ export class KuloConnections {
   readonly #scans = new Map<string, { revision: number; value: ConnectionHostScan; at: number }>();
   readonly #tracker = new AbortTracker<{ ticketId: string; connectionId: string }>();
   readonly #updating = new Set<string>();
-  readonly #readableInfo = new Set<string>();
   readonly #mcpOAuthAuthorized = new Set<string>();
   readonly #appProbes = new Map<string, ApplicationProbeCacheEntry>();
   #doc: ConnectionDocument;
@@ -142,8 +141,12 @@ export class KuloConnections {
   getConnectionRecord = (id: string): ConnectionRecordView | undefined => (this.#doc.connections[id] ? this.#view(this.#doc.connections[id]!) : undefined);
   listConnectionRecords = () => vals(this.#doc.connections).map((r) => this.#view(r));
   listConnectionRequests = () => this.#access.snapshotRequests();
-  #deviceRecord = (r: StoredConnection) => r.deviceId === "local" && this.#clusterHost?.legacyLocalNodeId
-    ? { ...r, deviceId: this.#clusterHost.legacyLocalNodeId } : r;
+  #deviceRecord = (r: StoredConnection) => {
+    const leg = this.#clusterHost?.legacyLocalNodeId;
+    if (!leg) return r;
+    const p = { ...(r.deviceId === "local" ? { deviceId: leg } : {}), ...(r.sshDeviceId === "local" ? { sshDeviceId: leg } : {}) };
+    return Object.keys(p).length ? { ...r, ...p } : r;
+  };
   listDeviceConnections = () => vals(this.#doc.connections).filter((r) => r.kind === "connector").map(r => deviceBinding(this.#deviceRecord(r)));
   setDeviceHost = (host: DeviceConnectionHost): void => void (this.#deviceHost = host);
   registerDevice = (input: VerifiedDeviceInput): Promise<ConnectionRecordView> => this.#runAndNotify(async () => {
@@ -170,7 +173,7 @@ export class KuloConnections {
     this.#assertOpen();
     const rec = this.#record(id);
     check(patch?.expectedRevision === rec.revision, MSG_TEST_CONFLICT, "connection_conflict", 409);
-    check(!isInfoCard(rec) && (patch.remark !== undefined || patch.allAgentsAvailable !== undefined), "请检查共享设置或备注。");
+    check(patch.remark !== undefined || patch.allAgentsAvailable !== undefined, "请检查共享设置或备注。");
     const { remark, allAgentsAvailable } = accessFields(patch, rec);
     check(!remark || !textHasSecret(remark, this.#knownList), "备注不能包含凭据。");
     if ((rec.allAgentsAvailable ?? false) === allAgentsAvailable && rec.remark === remark) return this.#view(rec);
@@ -259,7 +262,7 @@ export class KuloConnections {
   }
   #view = (record: StoredConnection): ConnectionRecordView => {
     record = this.#deviceRecord(record);
-    const view = buildConnectionView(record, this.#stateDir, { redact: (t) => this.redact(t), readableInfo: this.#readableInfo, mcpOAuthAuthorized: this.#mcpOAuthAuthorized });
+    const view = buildConnectionView(record, this.#stateDir, { redact: (t) => this.redact(t), mcpOAuthAuthorized: this.#mcpOAuthAuthorized });
     return this.#deviceHost?.decorate(record, view, this.#pausedOwner(record)) ?? view;
   };
   #remember = (fields: Record<string, string>, actualOnly = false): void => this.rememberSecrets(vaultSecretValues(fields, actualOnly));
@@ -290,7 +293,6 @@ export class KuloConnections {
         for (const { ref, fields } of await this.#vault.entries()) {
           rememberVaultEntry(ref, fields, this.#doc.connections, {
             remember: (v) => this.rememberSecrets(v),
-            markReadable: (id) => this.#readableInfo.add(id),
             markOAuth: (id) => this.#mcpOAuthAuthorized.add(id),
           });
         }
@@ -411,22 +413,26 @@ export class KuloConnections {
 
   async #save(
     request: ConnectionSaveRequest, source: "form" | "chat",
-    options: { requestPermission?: boolean; signal?: AbortSignal; trustedInformation?: boolean; humanInformation?: boolean; inputId?: string; allowComposioDirect?: boolean } = {},
+    options: { requestPermission?: boolean; signal?: AbortSignal; inputId?: string; allowComposioDirect?: boolean } = {},
   ): Promise<ConnectionRecordView> {
     this.#assertOpen();
     options.signal?.throwIfAborted();
     const prev = request.id ? this.#record(request.id) : undefined, { draft, supplied } = prepareSaveDraft(request, prev, Boolean(options.allowComposioDirect));
     const oldBinding = prev ? binding(prev) : undefined, stored = prev?.credentialRef ? await this.#vault.get(prev.credentialRef) : undefined;
     check(!stored || (stored.__binding === oldBinding && (!stored.__appInstance || stored.__appInstance === prev?.id)), "凭据与连接地址不匹配，请重新填写。", "connection_credential_mismatch", 409);
-    const priorReadable = Boolean(prev && isInfoCard(prev) && stored?.__informationReadable === "1");
     const valueChanged = Object.entries(supplied).some(([k, v]) => (v || undefined) !== (stored?.[k] || undefined));
-    if (stored) this.#remember(stored, priorReadable);
+    if (stored) this.#remember(stored, stored.__informationReadable === "1");
     const fields = normalizeFields(draft, this.#stateDir, { allowPrivateHttp: this.#getTrustMode() === "trusted" });
     if (prev?.kind === "ssh" && fields.kind !== "ssh") this.#sshInUseGuard?.(prev.id);
+    if (isDeviceConfigSsh(fields)) {
+      if (fields.sshDeviceId === "local" && this.#clusterHost?.localNodeId) fields.sshDeviceId = this.#clusterHost.localNodeId;
+      this.#deviceHost?.assertSshDevice?.(fields.sshDeviceId!);
+      const norm = (d?: string) => (d === "local" ? (this.#clusterHost?.localNodeId ?? "local") : d);
+      check(!vals(this.#doc.connections).some((o) => o.id !== prev?.id && isDeviceConfigSsh(o) && norm(o.sshDeviceId) === norm(fields.sshDeviceId) && o.sshConfigHost === fields.sshConfigHost), "该设备上的此 SSH 主机已添加。", "connection_ssh_host_exists", 409);
+    }
     checkPreSaveConstraints(fields, supplied, this.#doc.connections, prev, this.#platform);
     const id = prev?.id ?? `connection-${randomUUID()}`, newBinding = binding(fields), sameId = oldBinding === newBinding;
-    const { secrets, secretFields, infoReadable } = resolveSaveSecrets(fields, supplied, prev, stored, sameId, priorReadable, valueChanged, {
-      trustedInformation: options.trustedInformation, humanInformation: options.humanInformation,
+    const { secrets, secretFields } = resolveSaveSecrets(fields, supplied, prev, stored, sameId, {
       getKnownList: () => this.#knownList, remember: (f) => this.#remember(f),
     });
     let accountFingerprint: string | undefined;
@@ -464,7 +470,7 @@ export class KuloConnections {
       if (dropOAuth) prevOAuth = await this.#dropOAuthVault(id, true);
       if (secretFields.length) {
         vaultChanged = true;
-        await this.#vault.set(ref, { ...secrets, __binding: newBinding, ...(fields.kind === "app" ? { __appInstance: id } : {}), ...(infoReadable ? { __informationReadable: "1" } : {}) });
+        await this.#vault.set(ref, { ...secrets, __binding: newBinding, ...(fields.kind === "app" ? { __appInstance: id } : {}) });
       } else if (prev?.credentialRef) {
         vaultChanged = true;
         await this.#vault.delete(prev.credentialRef);
@@ -478,11 +484,12 @@ export class KuloConnections {
       if (accountFingerprint) record.accountFingerprint = accountFingerprint;
       this.#persistRecord(id, record);
       committed = true;
-      if (prev?.kind === "ssh" && !sameId) this.#executor.clearTrustedHost?.(this.#view(prev));
+      if (prev?.kind === "ssh" && !sameId) {
+        if (isDeviceConfigSsh(prev)) void this.#deviceHost?.clearSshTrust?.(this.#deviceRecord(prev));
+        else this.#executor.clearTrustedHost?.(this.#view(prev));
+      }
       if (prev?.kind === "ssh" && (fields.kind !== "ssh" || !sameId || !record.hasCredential)) this.#onSshChanged?.({ type: "identity-changed", connectionId: id });
       else if (fields.kind === "ssh" && prev?.kind === "ssh" && sameId && valueChanged) this.#onSshChanged?.({ type: "credentials-rotated", connectionId: id });
-      if (infoReadable) this.#readableInfo.add(id);
-      else this.#readableInfo.delete(id);
       if (fields.kind === "app") this.#appProbes.set(id, { revision: record.revision, at: Date.now(), connected: true });
       this.#scans.delete(id);
       return this.#view(record);
@@ -520,7 +527,10 @@ export class KuloConnections {
       for (const [k, inp] of Object.entries(next.inputs)) if (inp.connectionId === id) delete next.inputs[k];
       for (const k of Object.keys(next.imports)) next.imports[k] = next.imports[k]!.filter((v) => v !== id);
       this.#persist(next, rec);
-      if (rec.kind === "ssh") this.#executor.clearTrustedHost?.(this.#view(rec));
+      if (rec.kind === "ssh") {
+        if (isDeviceConfigSsh(rec)) void this.#deviceHost?.clearSshTrust?.(this.#deviceRecord(rec));
+        else this.#executor.clearTrustedHost?.(this.#view(rec));
+      }
       this.#scans.delete(id);
     });
   }
@@ -545,7 +555,7 @@ export class KuloConnections {
       const category = request.category ?? input.category;
       const saved = await this.#trackAbort(`connection-input:${id}`, input.connectionId ?? `pending:${id}`, (signal) =>
         this.#save({ ...request, ...(category ? { category } : {}), id: input.connectionId, expectedRevision: input.expectedRevision }, "form", {
-          requestPermission: input.kind === "app", humanInformation: request.kind === "custom" && category === "information", signal, inputId: id,
+          requestPermission: input.kind === "app", signal, inputId: id,
         }), { timeoutMs: 90_000 });
       const next = cloneDoc(this.#doc);
       next.inputs[id] = { ...input, connectionId: saved.id, status: "completed" };
@@ -564,15 +574,15 @@ export class KuloConnections {
   }
 
   async processText(text: string, options: { requestId?: string; replyText?: string } = {}): Promise<ConnectionTextReceipt> {
-    const parsed = parseChatIngress(text, options, this.#knownList, (v) => this.rememberSecrets(v), (t) => this.redact(t));
+    const parsed = parseChatIngress(text, options, (v) => this.rememberSecrets(v), (t) => this.redact(t));
     if (!parsed.save) return { text: parsed.safeText, connectionIds: [], saved: false };
     return this.#queue.run(async () => {
       const importKey = options.requestId ? sha256(options.requestId) : undefined;
       const previous = importKey ? this.#doc.imports[importKey]?.filter((id) => Boolean(this.#doc.connections[id])) : undefined;
       const ids = previous ?? [];
       if (!previous) {
-        for (const { req, trustedInformation } of buildChatSaveRequests(parsed, vals(this.#doc.connections), this.#stateDir, (t) => this.redact(t))) {
-          ids.push((await this.#save(req, "chat", { trustedInformation })).id);
+        for (const req of buildChatSaveRequests(parsed, vals(this.#doc.connections), this.#stateDir, (t) => this.redact(t))) {
+          ids.push((await this.#save(req, "chat")).id);
         }
         if (importKey) {
           const imports = { ...this.#doc.imports, [importKey]: ids };
@@ -620,17 +630,14 @@ export class KuloConnections {
     return request;
   }
 
-  async #secrets(record: StoredConnection, information = false): Promise<ConnectionSecrets> {
+  async #secrets(record: StoredConnection): Promise<ConnectionSecrets> {
     if (record.kind === "app") this.#assertNotPausedLocalMcp(record);
     if (record.kind === "app" && getConnectionApplication(record.appId).authentication === "macos" && !record.credentialRef) return {};
     if (record.kind === "mcp" && !record.credentialRef && (record.mcpTransport === "stdio" || (record.mcpAuthMode ?? "oauth") === "none" || isMcpHttpOAuth(record))) return {};
     check(record.credentialRef, "连接凭据尚未填写。", "connection_credential_missing", 409);
     const fields = await this.#vault.get(record.credentialRef);
     check(fields && fields.__binding === binding(record) && (!fields.__appInstance || fields.__appInstance === record.id), "凭据与当前连接不匹配，请重新填写。", "connection_credential_mismatch", 409);
-    const readable = isInfoCard(record) && fields.__informationReadable === "1";
-    check(!information || readable, "此记录包含受保护凭据，不能作为普通信息读取。", "connection_information_protected", 403);
-    if (readable) this.#readableInfo.add(record.id);
-    this.#remember(fields, readable);
+    this.#remember(fields, fields.__informationReadable === "1");
     if (record.username && fields.password) this.#known.add(Buffer.from(`${record.username}:${fields.password}`).toString("base64"));
     return Object.fromEntries(record.secretFields.flatMap((k) => (credentialKey(k) && fields[k] ? [[k, fields[k]!]] : [])));
   }
@@ -658,10 +665,12 @@ export class KuloConnections {
     this.#assertOpen();
     check(this.hasGrant(ticketId, runEpoch, connectionId), "本任务尚未获得此连接的使用权限，请向主模型申请。", "connection_access_denied", 403);
     const record = this.#record(connectionId);
-    const { infoRead } = record.kind === "connector" ? { infoRead: false } : validateUsePreflight(record, operation, {
-      readOnly: options.readOnly, platform: this.#platform,
-      appConnected: this.#appProbes.get(record.id)?.connected !== false, mcpOAuthAuthorized: this.#mcpOAuthAuthorized.has(record.id),
-    });
+    if (record.kind !== "connector") {
+      validateUsePreflight(record, operation, {
+        readOnly: options.readOnly, platform: this.#platform,
+        appConnected: this.#appProbes.get(record.id)?.connected !== false, mcpOAuthAuthorized: this.#mcpOAuthAuthorized.has(record.id),
+      });
+    }
     return this.#trackAbort(ticketId, connectionId, async (signal) => {
       const assertGrant = () => {
         this.#assertOpen();
@@ -677,7 +686,18 @@ export class KuloConnections {
           assertGrant();
           return { kind: "app", output: this.redact(result.output) };
         }
-        const secrets = await this.#secrets(record, infoRead);
+        if (isDeviceConfigSsh(record) && operation.kind === "ssh") {
+          check(this.#deviceHost?.executeSsh, "连接设备暂不可用。", "connection_device_unavailable", 409);
+          await options.assertActive?.();
+          assertGrant();
+          const outward = options.onOutwardAction ? outwardActionLabel(record, operation) : undefined;
+          if (outward) await options.onOutwardAction!(outward);
+          assertGrant();
+          const res = await this.#deviceHost!.executeSsh(this.#deviceRecord(record), operation, { signal, assertGrant });
+          assertGrant();
+          return { ...res, output: this.redact(res.output) };
+        }
+        const secrets = await this.#secrets(record);
         assertGrant();
         if (options.assertActive) {
           await options.assertActive();
@@ -686,10 +706,6 @@ export class KuloConnections {
         if (record.kind === "app") {
           await this.#probeBoundApp(record, secrets, signal);
           assertGrant();
-        }
-        if (infoRead) {
-          const labels = new Map(record.credentialFields?.map((f) => [f.key, f.label]));
-          return { kind: "information", output: JSON.stringify({ name: record.name, fields: record.secretFields.map((k) => ({ label: labels.get(k) ?? k, value: this.redact(secrets[k] ?? "") })) }) };
         }
         let res: ConnectionUseResult;
         if (record.kind === "mcp" && operation.kind === "mcp") {
@@ -776,10 +792,12 @@ export class KuloConnections {
         return { connection: (await this.#patchRec(id, "mcp", rev, { status: "error", error: this.redact(msg).slice(0, 500), updatedAt: Date.now() }, true)) ?? this.#view(this.#record(id)) };
       }
     }
-    const outcome = await runSshOrHttpTest({
-      record, view: this.#view(record), executor: this.#executor, platform: this.#platform, signal, rescan: options.rescan === true,
-      getSecrets: () => this.#secrets(record), assertSameRevision: () => void check(this.#record(id).revision === rev, MSG_TEST_CONFLICT, "connection_conflict", 409),
-    });
+    const outcome = isDeviceConfigSsh(record)
+      ? (this.#deviceHost?.testSsh ? await this.#deviceHost.testSsh(this.#deviceRecord(record), { rescan: options.rescan === true, signal }) : fail("连接设备暂不可用。", "connection_device_unavailable", 409))
+      : await runSshOrHttpTest({
+        record, view: this.#view(record), executor: this.#executor, platform: this.#platform, signal, rescan: options.rescan === true,
+        getSecrets: () => this.#secrets(record), assertSameRevision: () => void check(this.#record(id).revision === rev, MSG_TEST_CONFLICT, "connection_conflict", 409),
+      });
     if (outcome.kind === "passthrough") return { connection: this.#view(record) };
     return this.#commitTestPatch(id, rev, signal, (cur) => applySshOrHttpTestOutcome(cur, outcome, {
       onMismatch: () => {
@@ -796,7 +814,12 @@ export class KuloConnections {
       const rec = this.#record(id), scan = this.#scans.get(id);
       check(rec.kind === "ssh" && scan && Date.now() - scan.at <= 5 * 60_000 && scan.revision === rec.revision && fingerprint === scan.value.fingerprint, "指纹确认已过期或不匹配，请重新测试连接。", "connection_host_scan_expired", 409);
       const changed = Boolean(rec.trustedHostFingerprint && rec.trustedHostFingerprint !== fingerprint);
-      await this.#executor.trust(this.#view(rec), scan.value);
+      if (isDeviceConfigSsh(rec)) {
+        check(this.#deviceHost?.trustSsh, "连接设备暂不可用。", "connection_device_unavailable", 409);
+        await this.#deviceHost!.trustSsh(this.#deviceRecord(rec), scan.value);
+      } else {
+        await this.#executor.trust(this.#view(rec), scan.value);
+      }
       if (changed) this.#revokeConnection(id);
       const updated: StoredConnection = { ...rec, revision: changed ? rec.revision + 1 : rec.revision, trustedHostFingerprint: fingerprint, hostFingerprint: fingerprint, status: "saved", error: undefined, updatedAt: Date.now() };
       this.#persistRecord(id, updated);

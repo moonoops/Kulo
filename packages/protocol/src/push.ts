@@ -235,7 +235,7 @@ export const PushRelaySendResponseSchema = z.strictObject({
 }).refine((d) => d.ok === (d.status === 200), { path: ["ok"], error: "Inconsistent APNs status" });
 export const PushRelayConfigSchema = z.strictObject({ version: z.literal(1), enabled: z.boolean(), updatedAt: uint.optional() });
 export type PushRelayConfig = z.infer<typeof PushRelayConfigSchema>;
-export const DEFAULT_PUSH_RELAY_CONFIG = Object.freeze({ version: 1, enabled: false } as const satisfies PushRelayConfig);
+export const DEFAULT_PUSH_RELAY_CONFIG = Object.freeze({ version: 1, enabled: true } as const satisfies PushRelayConfig);
 
 const signedFields = {
   challenge: base64Url(16, 128), kind: z.literal("device"), env: ApnsEnvironmentSchema, platform: ApnsPlatformSchema,

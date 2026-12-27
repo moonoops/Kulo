@@ -93,8 +93,8 @@ export function isAcpCompactionNotification(kind: string, update: Record<string,
   return false;
 }
 
-const MAX_INLINE_COMBINED_ZH_CHARS = 2_200;
-const MAX_INLINE_COMBINED_EN_CHARS = 3_800;
+const MAX_INLINE_COMBINED_ZH_CHARS = 5_200;
+const MAX_INLINE_COMBINED_EN_CHARS = 6_800;
 const KULO_INSTRUCTIONS_WRAPPER_LEN = "<kulo_instructions>\n\n</kulo_instructions>".length;
 const KULO_SESSION_CONTEXT_WRAPPER_LEN = "<kulo_session_context>\n\n</kulo_session_context>".length;
 const KULO_CONTEXT_DELTA_WRAPPER_LEN = "<kulo_context_delta>\n\n</kulo_context_delta>".length;

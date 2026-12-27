@@ -3,6 +3,10 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <OSAKit/OSAKit.h>
 #import <sqlite3.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <string.h>
@@ -203,25 +207,27 @@ static OSAScript *embedded_script(void) {
   return [[OSAScript alloc] initWithSource:[NSString stringWithUTF8String:KULO_JXA_SOURCE] language:[OSALanguage languageForName:@"JavaScript"]];
 }
 
-static NSDictionary *automate(NSDictionary *request) {
-  NSString *appId = request[@"appId"], *action = request[@"action"];
-  NSString *appPath = [appId isEqualToString:@"messages"] ? @"/System/Applications/Messages.app" : @"/System/Applications/Mail.app";
-  NSBundle *bundle = [NSBundle bundleWithPath:appPath];
-  NSString *bundleId = bundle.bundleIdentifier;
-  if (!bundleId) return failure(@"connection_app_unavailable");
-  BOOL permission = [action isEqualToString:@"probe"] && [request[@"requestPermission"] isEqual:@YES];
+static NSString *const messagesPath = @"/System/Applications/Messages.app";
+static NSString *const mailPath = @"/System/Applications/Mail.app";
+static NSString *const systemEventsPath = @"/System/Library/CoreServices/System Events.app";
+
+// Permission checks must stop here, before the connector reads accounts or sends Apple events.
+static OSStatus automation_permission(NSString *appPath, BOOL permission, NSString **outBundleId) {
+  NSString *bundleId = [NSBundle bundleWithPath:appPath].bundleIdentifier;
+  if (!bundleId) return fnfErr;
+  if (outBundleId) *outBundleId = bundleId;
   BOOL launched = NO;
   NSArray *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
   if (running.count == 0 && permission) {
     NSError *launchError = nil;
     NSRunningApplication *application = [[NSWorkspace sharedWorkspace] launchApplicationAtURL:[NSURL fileURLWithPath:appPath] options:NSWorkspaceLaunchWithoutActivation configuration:@{} error:&launchError];
-    if (!application || launchError) return failure(@"connection_app_not_running");
+    if (!application || launchError) return procNotFound;
     launched = YES;
     for (int attempt = 0; attempt < 30 && !application.finishedLaunching && !application.terminated; attempt++) usleep(100000);
-  } else if (running.count == 0) return failure(@"connection_app_not_running");
+  } else if (running.count == 0) return procNotFound;
   AEAddressDesc target = { typeNull, NULL };
   NSData *identifier = [bundleId dataUsingEncoding:NSUTF8StringEncoding];
-  if (AECreateDesc(typeApplicationBundleID, identifier.bytes, identifier.length, &target) != noErr) return failure(@"connection_app_unavailable");
+  if (AECreateDesc(typeApplicationBundleID, identifier.bytes, identifier.length, &target) != noErr) return paramErr;
   __block OSStatus authorization = errAEEventNotPermitted;
   for (int attempt = 0; attempt < (launched ? 15 : 1); attempt++) {
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
@@ -231,7 +237,29 @@ static NSDictionary *automate(NSDictionary *request) {
     if (launched && attempt + 1 < 15) usleep(200000);
   }
   AEDisposeDesc(&target);
-  if (authorization != noErr) return failure(authorization == procNotFound ? @"connection_app_not_running" : @"connection_app_automation_required");
+  return authorization;
+}
+
+static NSString *automation_state(OSStatus authorization) {
+  switch (authorization) {
+    case noErr: return @"granted";
+    case errAEEventNotPermitted: return @"denied";
+    case errAEEventWouldRequireUserConsent: return @"not-determined";
+    default: return @"unknown";
+  }
+}
+
+static NSDictionary *automation_failure(OSStatus authorization) {
+  if (authorization == procNotFound) return failure(@"connection_app_not_running");
+  if (authorization == fnfErr || authorization == paramErr) return failure(@"connection_app_unavailable");
+  return failure(@"connection_app_automation_required");
+}
+
+static NSDictionary *automate(NSDictionary *request) {
+  NSString *appId = request[@"appId"], *action = request[@"action"], *bundleId = nil;
+  BOOL permission = [action isEqualToString:@"probe"] && [request[@"requestPermission"] isEqual:@YES];
+  OSStatus authorization = automation_permission([appId isEqualToString:@"messages"] ? messagesPath : mailPath, permission, &bundleId);
+  if (authorization != noErr) return automation_failure(authorization);
   NSMutableDictionary *input = [request mutableCopy];
   input[@"bundleId"] = bundleId;
   NSData *inputData = [NSJSONSerialization dataWithJSONObject:input options:0 error:NULL];
@@ -249,10 +277,82 @@ static NSDictionary *automate(NSDictionary *request) {
   return [decoded isKindOfClass:[NSDictionary class]] ? success(decoded) : failure(@"connection_app_failed");
 }
 
+// TN3179: connecting a UDP socket can trigger the prompt without sending any data.
+// Neither success nor failure tells us the user's final choice.
+static NSDictionary *request_local_network(void) {
+  if (@available(macOS 15.0, *)) {
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) != 0) return failure(@"local_network_unavailable");
+    BOOL attempted = NO, connected = NO;
+    const unsigned flags = IFF_UP | IFF_RUNNING | IFF_BROADCAST;
+    for (struct ifaddrs *it = interfaces; it && !connected; it = it->ifa_next) {
+      if ((it->ifa_flags & flags) != flags || (it->ifa_flags & IFF_LOOPBACK) || !it->ifa_addr) continue;
+      struct sockaddr_storage target = {0};
+      int family = it->ifa_addr->sa_family;
+      if (family == AF_INET && it->ifa_broadaddr && it->ifa_broadaddr->sa_family == AF_INET &&
+          it->ifa_broadaddr->sa_len == sizeof(struct sockaddr_in)) {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)&target;
+        memcpy(v4, it->ifa_broadaddr, sizeof(*v4));
+        v4->sin_port = htons(9);
+      } else if (family == AF_INET6 && it->ifa_addr->sa_len == sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&target;
+        memcpy(v6, it->ifa_addr, sizeof(*v6));
+        if (!IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr)) continue;
+        v6->sin6_port = htons(9);
+        arc4random_buf(&v6->sin6_addr.s6_addr[8], 8);
+      } else continue;
+      int fd = socket(family, SOCK_DGRAM, 0);
+      if (fd < 0) continue;
+      int broadcast = 1;
+      if (family != AF_INET || setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast)) == 0) {
+        attempted = YES;
+        connected = connect(fd, (struct sockaddr *)&target, target.ss_len) == 0;
+      }
+      close(fd);
+    }
+    freeifaddrs(interfaces);
+    if (!attempted) return failure(@"local_network_unavailable");
+    // A short-lived helper exiting immediately can suppress the alert (FB16131937).
+    sleep(1);
+    return success(@{ @"state": @"unknown" });
+  }
+  return failure(@"local_network_unsupported");
+}
+
+static NSDictionary *request_permission(const char *kind) {
+  if (strcmp(kind, "screen") == 0) return success(@{ @"state": CGRequestScreenCaptureAccess() ? @"granted" : @"denied" });
+  if (strcmp(kind, "accessibility") == 0) {
+    NSDictionary *options = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+    BOOL trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    // The AX prompt is asynchronous. A later status check observes the user's choice.
+    return success(@{ @"state": trusted ? @"granted" : @"unknown" });
+  }
+  if (strcmp(kind, "local-network") == 0) return request_local_network();
+  NSString *target = nil;
+  if (strcmp(kind, "automation") == 0) target = systemEventsPath;
+  else if (strcmp(kind, "automation-mail") == 0) target = mailPath;
+  else if (strcmp(kind, "automation-messages") == 0) target = messagesPath;
+  else return failure(@"connection_app_invalid_parameters");
+  OSStatus authorization = automation_permission(target, YES, NULL);
+  NSString *state = automation_state(authorization);
+  if ([state isEqualToString:@"unknown"]) return automation_failure(authorization);
+  return success(@{ @"state": state });
+}
+
 int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc == 2 && strcmp(argv[1], "--probe") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--validate-script") == 0) return [embedded_script() compileAndReturnError:NULL] ? 0 : 1;
+    if (argc == 2 && strcmp(argv[1], "--automation-status") == 0) {
+      emit(success(@{ @"automation": automation_state(automation_permission(systemEventsPath, NO, NULL)),
+                      @"automation-mail": automation_state(automation_permission(mailPath, NO, NULL)),
+                      @"automation-messages": automation_state(automation_permission(messagesPath, NO, NULL)) }));
+      return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--request-permission") == 0) {
+      emit(request_permission(argv[2]));
+      return 0;
+    }
     if (argc != 1) { emit(failure(@"connection_app_invalid_parameters")); return 0; }
     NSMutableData *input = [NSMutableData data];
     for (;;) {

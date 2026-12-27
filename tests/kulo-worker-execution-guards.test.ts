@@ -94,7 +94,7 @@ describe("Worker execution guards", () => {
   it("enforces protected paths and holds write locks without any configured external workers", async () => {
     const g = orchestratorGuard({ locked: true });
     try {
-      const priv = await g.invoke("bash", { command: "cat /private/kulo/identity/identity-agreement.md" });
+      const priv = await g.invoke("bash", { command: "cat /private/kulo/identity/SOUL.md" });
       expect(JSON.stringify(priv)).toContain("私有身份目录");
       const locked = await g.invoke("write", { path: "app.ts", content: "x" });
       expect(JSON.stringify(locked)).toContain("写锁");
@@ -104,7 +104,7 @@ describe("Worker execution guards", () => {
       g.state.tickets["T-1"]!.status = "closed";
       const direct = await g.invoke("write", { path: "app.ts", content: "x" });
       expect(direct).toEqual({ content: [{ type: "text", text: "ok" }] });
-      const stillProtected = await g.invoke("read", { path: "/private/kulo/identity/identity-agreement.md" });
+      const stillProtected = await g.invoke("read", { path: "/private/kulo/identity/SOUL.md" });
       expect(JSON.stringify(stillProtected)).toContain("私有身份目录");
     } finally { g.cleanup(); }
   });

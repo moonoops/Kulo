@@ -558,7 +558,7 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
 
 describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
   it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 13-tool MCP budget", async () => {
-    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(12);
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(13);
     const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
     const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
     const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));
@@ -925,30 +925,29 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
 
     // B6 Soul & Behavioral Contract verification across built-in & external main brain + identity templates (preserving [COORDINATOR_OK] in P0)
     const builtinPhil = buildPhilosophyPrompt("Kulo", "zh-CN");
-    const extZh = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "antigravity", posture: "isolated_brain" });
-    const extEn = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "antigravity", posture: "isolated_brain" });
+    const external = (language: "zh" | "en") => buildMainBrainStaticPrompt({
+      agentName: "Kulo", language, kind: "antigravity", posture: "isolated_brain", speech: true,
+      identityDocuments: [{ file: "SOUL.md", text: (language === "zh" ? KULO_IDENTITY_TEMPLATES_ZH : KULO_IDENTITY_TEMPLATES)["SOUL.md"] }],
+    });
+    const extZh = external("zh"), extEn = external("en");
     expect(builtinPhil).toContain("[COORDINATOR_OK]");
     expect(builtinPhil).toContain("casual sharing");
     expect(builtinPhil).toContain("verified outcomes rather than process narration");
     expect(builtinPhil).toContain("durable tool receipts");
     expect(builtinPhil).toContain("never bluff");
 
-    expect(extZh).toContain("[COORDINATOR_OK]");
-    expect(extZh).toContain("区分闲聊分享与派活");
-    expect(extZh).toContain("交付验证后成果而非过程播报");
-    expect(extZh).toContain("不不懂装懂");
-    expect(extZh).toContain("克制不寒暄");
-
-    expect(extEn).toContain("[COORDINATOR_OK]");
-    expect(extEn).toContain("Sharing != tasks");
-    expect(extEn).toContain("Verified outcomes, not process chatter");
-    expect(extEn).toContain("never bluff");
+    for (const prompt of [extZh, extEn]) {
+      expect(prompt).toContain("[COORDINATOR_OK]");
+      expect(prompt).toContain("<message_break/>");
+      expect(prompt.split("Know sharing from assigning")).toHaveLength(2);
+      expect(prompt).toContain("Write like a real person in a chat");
+      expect(prompt).toContain("Cut filler and repetition");
+      expect(prompt).toContain("Deliver verified results instead of narrating your process");
+      expect(prompt).toContain("never bluff");
+    }
+    expect(extZh).toContain("核验回执");
     expect(extEn).toContain("tool receipts");
-
-    expect(KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"]).toContain("克制不寒暄");
-    expect(KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"]).toContain("不装懂");
-    expect(KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"]).not.toContain("不不懂装懂");
-    expect(KULO_IDENTITY_TEMPLATES["identity-agreement.md"]).toContain("Deliver verified results, not process narration");
+    expect(KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"]).toBe(KULO_IDENTITY_TEMPLATES["SOUL.md"]);
     expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(17);
     // Ensure kulo_messages MCP schema stayed 0-char bloated (no full-body / UI fields leaked into MCP schema)
     const msgTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_messages")!;

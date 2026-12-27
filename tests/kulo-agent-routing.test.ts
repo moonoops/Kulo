@@ -909,6 +909,8 @@ describe("Multi-Device Env Routing Policy", () => {
       ["[lck]", sc("c-lck", { env_id: laptop.deviceId }), "r-lck", "跑浏览器检查", "当前会话已锁定执行设备", { targetDeviceId: "local" }],
     ] as Array<[string, ToolAct, string, string, string, Record<string, unknown>?]>) {
       await run(tag, call, reqId, text, extra);
+      // A receipt acknowledges the write, before the short input window starts a turn.
+      await waitFor(() => f.inputs.has(tag));
       await f.idle();
       eq(await f.byCmd(String(call.args.command_id)), undefined);
       has(f.errs, errText);

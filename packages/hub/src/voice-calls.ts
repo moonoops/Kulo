@@ -10,6 +10,7 @@ import { LiveMeter, type LiveMode, type SpeechEagerness } from "./voice-live-ses
 import { decodePcm16Base64, parseVoiceToken } from "./voice-tts.js";
 import { VOICE_CALL_MERGE_GAP_MS } from "./voice-call-projection.js";
 import { containsHighRiskSecret, isClearlyNonVisualRequest } from "./voice-frame-policy.js";
+import type { VoiceDelivery, VoiceReply } from "./voice-delivery.js";
 import { formatVoiceReply } from "./voice-reply-format.js";
 import { monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "./voice-webrtc.js";
 
@@ -40,8 +41,8 @@ export interface KuloVoiceCallsOptions {
   checkTarget?(target: VoiceTarget): Promise<void>;
   acceptsImage?(target: VoiceTarget): Promise<boolean>;
   remember?(input: VoiceTarget & { text: string }): Promise<string | undefined>;
-  transcript(topicId: string, event: Transcript, callId: string, conversationId?: number, projectScope?: string | null, callGroupId?: string): Promise<boolean | void>;
-  delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; frame?: VoiceFrame; uiContext?: string; callContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
+  transcript(topicId: string, event: Transcript, callId: string, conversationId?: number, projectScope?: string | null, callGroupId?: string, video?: boolean): Promise<boolean | void>;
+  delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; delivery?: VoiceDelivery; frame?: VoiceFrame; uiContext?: string; callContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
   summary?(input: VoiceCallSummaryInput): Promise<void>;
   openLive?: typeof openVoiceLive; canCreateCall?: (topicId: string) => Promise<void> | void;
   pendingTimeoutMs?: number; drainTimeoutMs?: number; now?: () => number;
@@ -319,7 +320,7 @@ export class KuloVoiceCalls {
     const norm: Transcript = compact({ type: "transcript" as const, role: ev.role, text, final: true, id: itemId, incomplete: ev.incomplete ? true : undefined });
     this.#transcriptEffect(c, norm.role, async () => {
       if (c.revoked) return;
-      const saved = await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId, c.ctx.projectScope, c.callGroupId);
+      const saved = await this.#opts.transcript(c.scope.topicId, norm, c.id, c.conversationId, c.ctx.projectScope, c.callGroupId, !!c.video);
       if (saved === false) return;
       c.persistedCount++;
       if (!norm.incomplete && text.length <= 2048) {
@@ -397,7 +398,7 @@ export class KuloVoiceCalls {
         return this.#toLive(c, x => x.sendTaskResult(req.id, "请求含有敏感信息，未提交。请勿复述敏感信息。", true, { silent: true }));
       }
       const text = this.#clean(raw);
-      const spoken: SpokenRequest = { id: req.id, text, viewEpoch: req.viewEpoch };
+      const spoken: SpokenRequest = { id: req.id, text, delivery: req.delivery, viewEpoch: req.viewEpoch };
       if (c.sharing && c.sharing !== "off" && !isClearlyNonVisualRequest(text) && this.#opts.acceptsImage) {
         void this.#opts.acceptsImage(this.#target(c)).then(
           (ok) => {
@@ -427,11 +428,11 @@ export class KuloVoiceCalls {
       const callContext = transcriptsSynced ? undefined : this.#fallbackCallContext(c, req.text);
       try {
         const res = await this.#opts.delegate(compact({
-          ...this.#target(c), principalId: c.scope.principalId, delegationId: req.id, text: req.text.trim(),
+          ...this.#target(c), principalId: c.scope.principalId, delegationId: req.id, text: req.text.trim(), delivery: req.delivery,
           frame: req.frame, uiContext: req.uiContext, callContext,
         }));
         c.submitted++;
-        if (req.text.length <= 200) c.requests.push(this.#clean(req.text));
+        if (req.delivery !== "internal" && req.text.length <= 200) c.requests.push(this.#clean(req.text));
         if (isRecord(res)) {
           if (typeof res.ticketId === "string" && res.ticketId) c.tickets.add(res.ticketId);
           if (Array.isArray(res.ticketIds)) for (const t of res.ticketIds) if (typeof t === "string" && t) c.tickets.add(t);
@@ -441,7 +442,9 @@ export class KuloVoiceCalls {
             this.#toLive(c, (x) => x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", false));
           }
         } else {
-          this.#toLive(c, (x) => x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", true));
+          this.#toLive(c, (x) => req.delivery === "internal"
+            ? x.sendTaskResult(req.id, "仅供内部核对，请勿播报。", true, { silent: true })
+            : x.sendTaskResult(req.id, "请求已提交给当前 Kulo 会话处理，进展和结果将单独更新。", true));
         }
       } catch (error) {
         if (openAiLive) {
@@ -510,16 +513,30 @@ export class KuloVoiceCalls {
     } catch { void this.#fail(c, "语音发送失败，请重新连接。", "voice_audio_failed"); }
   }
 
-  topicUpdated(topicId: string, msgs: ChatDisplayItem[], live: LiveStreamState, conversationId?: number) {
+  topicUpdated(topicId: string, msgs: ChatDisplayItem[], live: LiveStreamState, conversationId?: number, getReplies?: () => VoiceReply[]) {
     if (this.#closed) return;
+    let replies: VoiceReply[] | undefined;
     this.#topicMsgs.set(topicId, msgs.slice(-100));
     if (this.#topicMsgs.size > 128) this.#topicMsgs.delete(this.#topicMsgs.keys().next().value!);
     for (const c of this.#calls.values()) {
       if (c.closing || c.sealed || c.scope.topicId !== topicId) continue;
       if (conversationId !== undefined && c.conversationId !== undefined && conversationId !== c.conversationId) continue;
+      if (getReplies) {
+        replies ??= getReplies();
+        for (const r of replies) {
+          const id = String(r.id);
+          if (c.seen.has(id)) continue;
+          c.seen.set(id, "");
+          if (r.callId !== c.id || !c.delegated.has(r.delegationId)) continue;
+          const label = r.delivery === "chat" ? "完整文字已发送到聊天，请简短告知用户" : r.delivery === "internal" ? "仅供内部参考，请勿播报" : "请直接口头回答，未发送文字";
+          const spoken = formatVoiceReply(this.#clean(r.text), MAX_RES, r.delivery === "chat");
+          this.#notify(c, "voice:" + id, label + "。\n" + spoken, r.delivery !== "internal", { delegationId: r.delegationId });
+        }
+      }
       const eligible: Array<{ id: string; text: string }> = [];
       for (const m of msgs) {
-        const id = String(m.id), prev = c.seen.get(id); c.seen.set(id, m.text);
+        const id = String(m.id), prev = c.seen.get(id);
+        if (prev !== "") c.seen.set(id, m.text);
         if (m.role !== "assistant" || isVoiceMsg(m) || prev === "" || !m.text.trim()) continue;
         if (!c.ctx.messageIds && prev === undefined && c.ctx.history.some((h) => h.role === "assistant" && h.text === m.text)) continue;
         const u = c.routerUpd.get(id);
@@ -551,7 +568,7 @@ export class KuloVoiceCalls {
           c.routerUpd.set(latest.id, { text: latest.text, spoken: true, thinking: true });
           const formatted = formatVoiceReply(latest.text, MAX_RES);
           this.#notify(c, `router:${latest.id}`, `当前会话的后端更新：\n${formatted}`, true, {
-            completeDelegation: true, queuedCount: live.queuedCount,
+            completeDelegation: !getReplies, queuedCount: live.queuedCount,
           });
         }
       }
@@ -582,8 +599,17 @@ export class KuloVoiceCalls {
     }
   }
 
-  #notify(c: Call, key: string, text: string, speak: boolean, opts?: { completeDelegation?: boolean; queuedCount?: number }) {
+  #notify(c: Call, key: string, text: string, speak: boolean, opts?: { delegationId?: string; completeDelegation?: boolean; queuedCount?: number }) {
     const deliver = () => {
+      if (opts?.delegationId) {
+        const deferred = speak && c.tools?.deferUpdate(key, text, true);
+        const idx = c.openDelegations.indexOf(opts.delegationId);
+        if (idx >= 0) {
+          const [id] = c.openDelegations.splice(idx, 1);
+          this.#toLive(c, x => x.sendTaskResult(id!, deferred ? "待机中，唤醒后再播报。" : text, true, deferred || !speak ? { silent: true } : undefined));
+        } else if (!deferred) this.#toLive(c, x => x.sendNotification(text, speak));
+        return;
+      }
       if (c.tools?.deferUpdate(key, text, speak)) {
         if (opts?.completeDelegation && this.#isOpenAiLive(c) && (opts.queuedCount ?? 0) === 0 && c.openDelegations.length) {
           for (const id of c.openDelegations.splice(0)) {

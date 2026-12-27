@@ -3,6 +3,8 @@ import { AssistantEntry, createRegistry, Harness, MemoryStorage, type EntryRecor
 import * as P from "@kulo/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { extractRawUserQuery, stripVoiceDelegationScaffolding } from "../packages/hub/src/builtin-memory-entries.js";
+import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
+import { collectVoiceReplies } from "../packages/hub/src/voice-delivery.js";
 import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "../packages/hub/src/main-brain-auto-recall.js";
 import {
@@ -131,7 +133,7 @@ describe("voice delegation auto-recall query cleaning", () => {
     }
   });
 
-  it("feeds clean query into createMainBrainAutoRecall and skips chitchat voice delegations", async ({ onTestFinished }) => {
+  it("skips previews for capability and recap questions but keeps concrete voice lookups", async ({ onTestFinished }) => {
     const scripted = createScriptedModels({ provider: "test-api", modelId: "test-model" });
     const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry: createRegistry() }, BG);
     onTestFinished(() => harness.close(BG));
@@ -159,19 +161,40 @@ describe("voice delegation auto-recall query cleaning", () => {
     const chitEntryId = Number((await subChit.status(BG)).entry);
 
     const recallForTool = vi.fn(async () => []);
+    const evidence = vi.fn(async () => undefined);
     const autoRecall = createMainBrainAutoRecall({
       harness,
-      builtinMemory: { isEffectiveActive: () => true, recallForTool },
+      builtinMemory: { isEffectiveActive: () => true, recallForTool, history: { evidence } },
     });
 
     await autoRecall({ conversationId: cid, topicId: "root", inputEntryIds: [realEntryId] });
     expect(recallForTool).toHaveBeenCalledOnce();
-    expect(recallForTool.mock.calls[0]![0]).toMatchObject({ query: "帮我查一下去年买的吉他型号" });
+    expect(recallForTool).toHaveBeenCalledWith(expect.objectContaining({ query: "帮我查一下去年买的吉他型号" }), BG);
 
     recallForTool.mockClear();
     const res = await autoRecall({ conversationId: cid, topicId: "root", inputEntryIds: [chitEntryId] });
     expect(res).toBeUndefined();
     expect(recallForTool).not.toHaveBeenCalled();
+
+    const preview = async (spoken: string) => {
+      const sub = await conv.submit({ type: "write", entry: {
+        kind: "kulo.voice.delegation", data: { rawUserText: spoken },
+        model: [{ role: "user", content: wrapVoicePrompt(spoken), timestamp: 3000 }],
+      } }, BG);
+      const id = Number((await sub.status(BG)).entry);
+      await autoRecall({ conversationId: cid, topicId: "root", inputEntryIds: [id], visibleEntryIds: new Set([id]) });
+    };
+    evidence.mockClear();
+    for (const question of ["你有记忆吗？", "你能读取到我们两个之间的记忆吗？有没有个记忆系统能读取历史信息？",
+      "Can you access our chat history?", "Do you have long-term memory?", "我们最近聊了什么？"]) {
+      await preview(question);
+    }
+    expect(evidence).not.toHaveBeenCalled();
+    expect(recallForTool).not.toHaveBeenCalled();
+    for (const question of ["你有记忆吗，帮我找下上次的会议时间", "Can you access our chat history? When was our last meeting?"]) {
+      await preview(question);
+      expect(recallForTool).toHaveBeenLastCalledWith(expect.objectContaining({ query: question }), BG);
+    }
   });
 
   it("persists redacted rawUserText on kulo.voice.delegation via HubChatPipeline while keeping full model prompt", async () => {
@@ -451,7 +474,7 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
       ids.map((id) => ({ id, mimeType: "image/jpeg", data: "AAAA" })),
     );
     const deltaListeners = new Set<(d: P.ExternalAgentStreamDelta) => void>();
-    const liveChanges: Array<{ topicId: string; busy: boolean | undefined }> = [];
+    const liveChanges: Array<{ topicId: string; busy: boolean | undefined; voiceDelegation?: true; streamingText?: string }> = [];
 
     let runner!: MainBrainAcpRunner;
     runner = new MainBrainAcpRunner({
@@ -463,7 +486,8 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
       updateLivingSummary,
       materializeImageAttachments,
       onLiveChange: (topicId, convId) => {
-        liveChanges.push({ topicId, busy: runner.getLiveOverlay(convId)?.busy });
+        const overlay = runner.getLiveOverlay(convId);
+        liveChanges.push({ topicId, busy: overlay?.busy, voiceDelegation: overlay?.voiceDelegation, streamingText: overlay?.streamingText });
       },
       envManager: {
         localEnvId: "local",
@@ -500,6 +524,30 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
       updateLivingSummary, materializeImageAttachments, deltaListeners, liveChanges,
     };
   }
+
+  it("keeps a private call check separate from a queued ACP chat turn", async ({ onTestFinished }) => {
+    const f = await createRunnerFixture(onTestFinished);
+    const voiceReply = { callId: "call", delegationId: "one", delivery: "internal" as const };
+    const voice = await f.conv.submit({ type: "write", entry: {
+      kind: "kulo.voice.delegation", data: { projectScope: null, rawUserText: "核对", voiceReply },
+      model: [{ role: "user", content: "核对", timestamp: 42 }],
+    } }, BG);
+    const chat = await f.conv.submit({ type: "write", entry: {
+      kind: KuloUserEntry.kind, data: { projectScope: null, kuloContentVersion: 1, text: "继续聊天", attachments: [] },
+      model: [{ role: "user", content: "继续聊天", timestamp: 43 }],
+    } }, BG);
+    const base = { topicId: "root", conversationId: f.cid };
+    const first = f.runner.enqueueTurn({ ...base, inputEntryId: Number((await voice.status(BG)).entry), voiceReply, promptText: "核对" });
+    const next = f.runner.enqueueTurn({ ...base, inputEntryId: Number((await chat.status(BG)).entry), promptText: "继续聊天" });
+    await Promise.all([first.done, next.done]);
+    const es = (await f.conv.entries({ order: "ascending" }, 30, undefined, BG)).items;
+    expect(f.runs).toHaveLength(2);
+    expect(f.liveChanges[0]).toMatchObject({ busy: true, voiceDelegation: true });
+    expect(f.liveChanges.every(l => !l.streamingText?.includes("reply-1"))).toBe(true);
+    expect(extractDisplayMessages(es).map(m => m.text)).toEqual(["继续聊天", "reply-2"]);
+    expect(collectVoiceReplies(es, text => text).map(r => r.text)).toEqual(["reply-1"]);
+    expect(f.updateLivingSummary).not.toHaveBeenCalledWith(expect.objectContaining({ assistantText: "reply-1" }));
+  });
 
   it("syncs finalized voice transcripts to ACP Main Brain, strips scaffolding from living summary, and retries voice delegations", async ({ onTestFinished }) => {
     const f = await createRunnerFixture(onTestFinished);

@@ -122,7 +122,7 @@ interface DiagramState {
 
 export function InlineDiagram({ asset, fallbackText }: { asset: ChatAttachment; fallbackText?: string }) {
   const { language } = useI18n();
-  const { resolved, effectiveCustomization } = useKuloAppearance();
+  const { resolved, preset, effectiveCustomization } = useKuloAppearance();
   const reduceMotion = useReducedContentMotion();
   const title = diagramTitleFromName(asset.name);
   const locale = language === "en" ? "en" : "zh";
@@ -179,7 +179,7 @@ export function InlineDiagram({ asset, fallbackText }: { asset: ChatAttachment; 
 
   const postTheme = useCallback(() => {
     iframeRef.current?.contentWindow?.postMessage({ type: "kulo:diagram-theme", theme: resolved, reduceMotion, expanded: st.large, locale, vars: readHostDiagramThemeVars(resolved) }, "*");
-  }, [resolved, reduceMotion, st.large, locale, effectiveCustomization]);
+  }, [resolved, preset, reduceMotion, st.large, locale, effectiveCustomization]);
 
   useEffect(() => void (st.loaded && postTheme()), [st.loaded, postTheme]);
   useEffect(() => {

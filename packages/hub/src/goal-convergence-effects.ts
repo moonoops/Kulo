@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
-import type { IdentitySaved, VerificationReceipt } from "@kulo/protocol";
+import type { VerificationReceipt } from "@kulo/protocol";
 import { ActionConfirmationsDoc, effectiveConfirmationEffect, type PendingActionConfirmation } from "./action-confirmations.js";
 import type { AssistantDurableState } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -80,14 +80,6 @@ export interface ExecutedGoalWaveStep {
   pendingEffects: string[]; delegationInjectionIgnored: boolean; criteria: Array<RequiredVerificationCriterionInput & { rawEvidenceIds?: string[] }>;
   logicalEvidenceKeys: string[]; error?: string;
 }
-export interface RelationshipFactInput { id?: string; text: string; epistemic: "confirmed" | "inferred"; sourceKind?: VerificationContentSourceKind; privateHealth?: boolean }
-export interface RelationshipEvolutionProposal {
-  id: string; conversationId: number; topicId: string; status: "pending_confirmation" | "applying" | "applied" | "rejected";
-  proposedByEntryId: number; minConfirmEntryId: number; expectedSha256: string | null; expectedRelationshipSha256: string | null; directoryRevision: number;
-  baseContent: string; proposedContent: string; targetSha256?: string; renderedTargetContent?: string; applyingByEntryId?: number; lastSavedReceipt?: IdentitySaved;
-  unifiedDiff: string; summary: string; confirmedFactRefs: string[]; payloadHash: string;
-  confirmToken?: string; confirmedByEntryId?: number; appliedAt?: number; createdAt: number; updatedAt: number;
-}
 export interface PendingDispatchHighwaterEntry {
   goalId: string; waveId: string; stepId: string; externalEffectKey?: string; at: number;
 }
@@ -102,9 +94,7 @@ export interface GoalConvergenceDurableState {
   frozenPendingWakes?: Record<string, PendingOwnerWakeRecord & { backupFrozen?: boolean }>;
   consumedGoalReconfirmEntries?: Record<string, ConsumedGoalReconfirmRecord>;
   consumedConfirmEntryIds?: Record<string, string>;
-  consumedRelationshipConfirmEntries?: Record<string, string>;
   plans: Record<string, GoalWavePlan>; externalEffects: Record<string, ExternalEffectLedgerRecord>;
-  relationshipProposals: Record<string, RelationshipEvolutionProposal>;
 }
 export type ExternalEffectVerificationOutcome =
   | { status: "applied"; summary?: string; deliverable?: string; assetId?: string; criteria?: ReadonlyArray<{ id: string; result: P.VerificationCriterionStatus; evidenceIds?: readonly string[]; evidenceRefs?: readonly string[]; gap?: string }> }
@@ -120,7 +110,7 @@ export type FreezableWorkContinuityState = WorkContinuityDurableState & { backup
 
 export const GoalConvergenceDoc = defineDoc<GoalConvergenceDurableState & JsonObject>({
   kind: "kulo.goal_convergence", version: 1, scope: "session", checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,
-  initial: () => ({ revision: 0, committedEpoch: 0, plans: {}, externalEffects: {}, relationshipProposals: {} }) as unknown as GoalConvergenceDurableState & JsonObject,
+  initial: () => ({ revision: 0, committedEpoch: 0, plans: {}, externalEffects: {} }) as unknown as GoalConvergenceDurableState & JsonObject,
 });
 
 export const REJECT_CONFIRM_RE = /^(?:拒绝|不同意|不确认|取消|不要|别改|算了|暂不|no\b|reject\b|cancel\b|decline\b)/iu;
@@ -530,20 +520,17 @@ export async function verifyExternalEffectInHub(
   return { status: "unknown", reason: `未找到外部动作 '${key}' 的完整正向归属持久化回执，Fail-Closed 拒绝盲目重放` };
 }
 
-export const PSYCH_EVAL_RE = /(?:依恋类型|人格障碍|心理画像|自恋型|讨好型人格|焦虑型依恋|精神分析|neurotic|narcissis|attachment\s+style)/iu;
 const NEG_WORD_SRC = "(?:并未|未曾|尚未|暂未|从未|未予|未经|还没(?:有)?|没有|没曾|并不|并非|不是|不曾|不会|不能|不可|不得|禁止|拒绝|不同意|不批准|不确认|不接受|不取消|不删除|不恢复|不解冻|不打算|不准备|不想|不愿(?:意)?|无意|无需|不用|不必|不要|切勿|勿|未(?!来)|没(?!问题|关系|事|错)|别|不|\\b(?:not|never|no|neither|without|refuse(?:\\s+to)?|reject|decline|forbid|prohibit|don't|do\\s+not|didn't|did\\s+not|haven't|have\\s+not|hasn't|has\\s+not|won't|will\\s+not|can't|cannot|shouldn't|should\\s+not|wouldn't|would\\s+not)\\b)";
 export const UNDECIDED_OR_CONDITIONAL_RE = /(?:是否|要不要|该不该|应不应该|能不能|可不可以|好不好|行不行|还没决定|尚未决定|未决定|没定下来|没想好|还在考虑|再考虑|考虑一下|待定|不确定|拿不准|犹豫|纠结|\b(?:whether(?:\s+or\s+not)?(?:\s+to)?|undecided|not\s+sure|unsure|haven't\s+decided|have\s+not\s+decided|hasn't\s+decided|still\s+considering|considering\s+whether|let\s+me\s+think)\b)/iu;
-const REL_TARGET_VERBS_SRC = "(?:同意|确认|批准|授权|采纳|允许|接受|应用|保存|写入|修改|改|更新|落地|生效|\\b(?:approve|confirm|agree|adopt|apply|save|write|update|accept|allow)\\b)";
 const RECONFIRM_TARGET_VERBS_SRC = "(?:恢复|解冻|确认|重新确认|重新启用|重启|启用|开启|继续|执行|推进|跟进|运行|派发|同意|批准|\\b(?:reconfirm|unfreeze|resume|restart|continue|enable|confirm|approve)\\b)";
 const WAKE_CANCEL_TARGET_VERBS_SRC = "(?:取消|删除|清除|清理|移除|作废|丢弃|放弃|\\b(?:cancel|delete|remove|clear|drop|discard)\\b)";
 const makeClauseNegRe = (verbsSrc: string) => new RegExp(`${NEG_WORD_SRC}(?:[^，,。；;！!？?\\n\\r]{0,12}|[A-Za-z0-9\\s'-]{0,20})${verbsSrc}`, "iu");
-const REL_CLAUSE_NEG_RE = makeClauseNegRe(REL_TARGET_VERBS_SRC);
 const RECONFIRM_CLAUSE_NEG_RE = makeClauseNegRe(RECONFIRM_TARGET_VERBS_SRC);
 const WAKE_CANCEL_CLAUSE_NEG_RE = makeClauseNegRe(WAKE_CANCEL_TARGET_VERBS_SRC);
 const STANDALONE_NON_CANCEL_ABORT_RE = /(?:暂不|先不|先别|算了|取消|拒绝|撤回|作罢|\b(?:hold\s+off|cancel|reject|decline)\b)/iu;
 const STANDALONE_CANCEL_ABORT_RE = /^(?:拒绝|不同意|不确认|不要|算了|暂不|先不|先别|no\b|reject\b|decline\b)/iu;
 
-export type ConfirmationActionGuardKind = "relationship_approve" | "goal_reconfirm" | "wake_reconfirm" | "wake_cancel";
+export type ConfirmationActionGuardKind = "goal_reconfirm" | "wake_reconfirm" | "wake_cancel";
 
 export function hasNegatedOrUndecidedActionClause(text: string, kind: ConfirmationActionGuardKind): boolean {
   const clean = text.trim();
@@ -553,7 +540,7 @@ export function hasNegatedOrUndecidedActionClause(text: string, kind: Confirmati
   } else if (REJECT_CONFIRM_RE.test(clean) || STANDALONE_NON_CANCEL_ABORT_RE.test(clean)) {
     return true;
   }
-  const negRe = kind === "relationship_approve" ? REL_CLAUSE_NEG_RE : kind === "wake_cancel" ? WAKE_CANCEL_CLAUSE_NEG_RE : RECONFIRM_CLAUSE_NEG_RE;
+  const negRe = kind === "wake_cancel" ? WAKE_CANCEL_CLAUSE_NEG_RE : RECONFIRM_CLAUSE_NEG_RE;
   for (const rawClause of clean.split(/[，,。；;！!？?\n\r]+/u)) {
     const clause = rawClause.trim().replace(/(?:刚才|之前|上次)?(?:尚未|还未|未|没)完成的/gu, "待续的");
     if (!clause) continue;
@@ -562,12 +549,8 @@ export function hasNegatedOrUndecidedActionClause(text: string, kind: Confirmati
   return false;
 }
 
+const ADOPTION_APPROVE_RE = /(?:同意(?:\s*(?:按此|修改|更新|写入|采纳|应用|保存|生效|这条|该|上述|此|提案|方案|协作))?|确认\s*(?:同意|批准|更新|修改|写入|应用|采纳|保存|生效|落地)|批准(?:\s*(?:修改|更新|写入|应用|采纳|保存|这条|该|提案|方案))?|采纳(?:\s*(?:并|这条|该|提案|方案|更新|修改))?|(?:请|正式|直接|立即)\s*(?:应用|写入|采纳)\s*(?:这条|该|上述)?(?:提案|方案|约定|偏好)|按(?:这个|此|上述)(?:改|更新|修改|保存|写入|应用)|就这么(?:改|更新|定|保存)|\b(?:approve(?:\s+and\s+(?:apply|save))?|confirm\s+(?:and\s+)?(?:apply|update|save|write|adopt)|agree\s+to\s+(?:apply|update|save|adopt)|apply\s+(?:this|the)\s+(?:proposal|update))\b)/iu;
 export const INTERROGATIVE_RE = /[?？]|(?:吗|呢|星期几|几点|什么意思|怎么弄|为什么|怎么样|如何)\s*$/u;
-export const REL_RECEIPT_OR_DEFER_RE = /(?:确认\s*收到|已\s*收到|收到[^\n。；;]{0,24}?(?:提案|方案|更新|约定|偏好|草稿)|知悉|知道了|了解了|先收下|稍后|回头|晚点|待会|改天|以后|之后再|再看|先看(?:一下|看)?|先放(?:着|一放)?|暂不|缓一缓|等等再|\b(?:later|noted|got\s+it|received|acknowledge(?:\s+receipt)?|check\s+later|review\s+later|look\s+at\s+(?:it|this)\s+later|hold\s+on)\b)/iu;
-export const REL_ADOPTION_APPROVE_RE = /(?:同意(?:\s*(?:按此|修改|更新|写入|采纳|应用|保存|生效|这条|该|上述|此|提案|方案|协作))?|确认\s*(?:同意|批准|更新|修改|写入|应用|采纳|保存|生效|落地)|批准(?:\s*(?:修改|更新|写入|应用|采纳|保存|关系提案|协作关系|这条|该|提案|方案))?|采纳(?:\s*(?:并|这条|该|提案|方案|更新|修改))?|(?:请|正式|直接|立即)\s*(?:应用|写入|采纳)\s*(?:这条|该|上述)?(?:提案|方案|关系|约定|偏好)|按(?:这个|此|上述)(?:改|更新|修改|保存|写入|应用)|就这么(?:改|更新|定|保存)|\b(?:approve(?:\s+and\s+(?:apply|save))?|confirm\s+(?:and\s+)?(?:apply|update|save|write|adopt)|agree\s+to\s+(?:apply|update|save|adopt)|apply\s+(?:this|the)\s+(?:relationship\s+)?(?:proposal|update))\b)/iu;
-export const REL_NON_PROPOSAL_ARTIFACT_RE = /(?:会议纪要|纪要|周报(?!习惯|偏好)|日报(?!习惯|偏好)|月报(?!习惯|偏好)|笔记|文档草稿|报告草稿|附件|表格|截图|代码|保存这(?:份|篇|段)(?!\s*(?:协作关系|关系提案|偏好提案|协作约定))|\b(?:meeting\s+(?:notes|minutes)|save\s+this\s+(?:note|report|document|draft|file))\b)/iu;
-export const REL_EXPLICIT_TARGET_RE = /(?:relationship\.md|协作关系|关系(?:演进)?提案|关系更新|协作(?:约定|偏好|习惯)|相处(?:习惯|偏好|方式)|(?:长期|汇报|沟通|工作)(?:偏好|习惯)|演进提案|(?:这条|该|上述|当前)(?:提案|习惯|偏好|约定)|\b(?:relationship\s+(?:proposal|document|agreement|update|evolution)|collaboration\s+(?:proposal|agreement|preference|habit))\b)/iu;
-const REL_GENERIC_STOPWORDS_RE = /(?:更新|修改|新增|记录|长期|已确认|用户|协作|项目|工作|沟通|日常|关系|偏好|习惯|约定|提案|方案|格式|方式|常规|请|的|和|与|在|中|把|按|将)/gu;
 const GOAL_RECONFIRM_ACTION_RE = /(?:恢复|解冻|重新确认|重新启用|重启|继续(?:执行|推进|跟进|运行|恢复)|确认(?:恢复|继续|执行|解冻)|\b(?:reconfirm|unfreeze|resume|restart|continue\s+(?:executing|running|the\s+goal|goal|task))\b)/iu;
 const GOAL_RECONFIRM_NOUN_RE = /(?:目标|任务|计划|波次|复查|\b(?:goal|goals|task|tasks|plan|plans|wave|waves|check[-_ ]?backs?)\b)/iu;
 const WAKE_TARGET_NOUN_RE = /(?:唤醒|提醒|待派发|消息提醒|复查提醒|冻结提醒|冻结唤醒|历史提醒|历史唤醒|\b(?:wake|wakes|reminder|reminders)\b)/iu;
@@ -644,7 +627,7 @@ export function hasExplicitGoalReconfirmIntent(text: string, goalId?: string, go
   if (WAKE_TARGET_NOUN_RE.test(clean) && !GOAL_RECONFIRM_NOUN_RE.test(clean) && !namesExactGoal && !matchesGoalText) {
     throw new KuloHttpError(403, "confirm_target_kind_mismatch", "用户消息仅请求恢复普通提醒或唤醒（Wake），未授权解冻目标（Goal）。");
   }
-  if (namesExactGoal && (REL_ADOPTION_APPROVE_RE.test(clean) || GOAL_RECONFIRM_ACTION_RE.test(clean))) return true;
+  if (namesExactGoal && (ADOPTION_APPROVE_RE.test(clean) || GOAL_RECONFIRM_ACTION_RE.test(clean))) return true;
   return GOAL_RECONFIRM_ACTION_RE.test(clean) && (GOAL_RECONFIRM_NOUN_RE.test(clean) || matchesGoalText);
 }
 
@@ -712,7 +695,7 @@ export function hasExplicitWakeReconfirmIntent(text: string, wakeKey?: string): 
     if (GOAL_ONLY_NOUN_RE.test(clean)) throw new KuloHttpError(403, "confirm_target_kind_mismatch", "用户消息仅请求恢复目标（Goal），未授权解冻普通唤醒或提醒。");
     return false;
   }
-  return GOAL_RECONFIRM_ACTION_RE.test(clean) || (namesExactWake && REL_ADOPTION_APPROVE_RE.test(clean));
+  return GOAL_RECONFIRM_ACTION_RE.test(clean) || (namesExactWake && ADOPTION_APPROVE_RE.test(clean));
 }
 
 export function hasExplicitWakeCancelIntent(text: string, wakeKey?: string): boolean {
@@ -724,66 +707,4 @@ export function hasExplicitWakeCancelIntent(text: string, wakeKey?: string): boo
     return false;
   }
   return true;
-}
-
-export function buildUnifiedMarkdownDiff(previous: string, next: string, fileLabel = "relationship.md"): string {
-  const oldLines = previous.replace(/\r\n?/g, "\n").split("\n"), newLines = next.replace(/\r\n?/g, "\n").split("\n");
-  const out = [`--- a/${fileLabel}`, `+++ b/${fileLabel}`, `@@ -1,${oldLines.length} +1,${newLines.length} @@`], oldSet = new Set(oldLines), newSet = new Set(newLines);
-  for (const l of oldLines) if (!newSet.has(l)) out.push(`-${l}`);
-  for (const l of newLines) out.push(oldSet.has(l) ? ` ${l}` : `+${l}`);
-  return out.join("\n");
-}
-
-function extractDistinctiveProposalPhrases(p: Readonly<RelationshipEvolutionProposal>): string[] {
-  const rawLines = [p.summary.trim(), ...p.unifiedDiff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.replace(/^\+\s*(?:-\s*)?/, "").trim())];
-  const phrases: string[] = [];
-  for (const line of rawLines) for (const seg of line.split(/[，,。；;：:\n\r]+/u)) {
-    const trimmed = seg.trim(), core = trimmed.replace(REL_GENERIC_STOPWORDS_RE, "").replace(/[^\p{L}\p{N}]+/gu, "");
-    if (trimmed.length >= 4 && core.length >= 3) phrases.push(trimmed);
-  }
-  return [...new Set(phrases)];
-}
-
-export function hasExplicitRelationshipApprovalIntent(
-  text: string, proposalId?: string, confirmToken?: string, proposal?: Readonly<RelationshipEvolutionProposal>,
-): boolean {
-  const clean = text.trim();
-  if (!clean || hasNegatedOrUndecidedActionClause(clean, "relationship_approve") || REL_RECEIPT_OR_DEFER_RE.test(clean) || !REL_ADOPTION_APPROVE_RE.test(clean)) return false;
-  if ((proposalId && containsExactIdentifier(clean, proposalId)) || (confirmToken && containsExactIdentifier(clean, confirmToken))) return true;
-  if (REL_NON_PROPOSAL_ARTIFACT_RE.test(clean) && !clean.toLowerCase().includes("relationship.md")) return false;
-  return REL_EXPLICIT_TARGET_RE.test(clean) || Boolean(proposal && extractDistinctiveProposalPhrases(proposal).some((ph) => clean.includes(ph)));
-}
-
-export function assertRelationshipProposalTargetMatches(
-  text: string, prop: Readonly<RelationshipEvolutionProposal>, all: Readonly<Record<string, RelationshipEvolutionProposal>>,
-): void {
-  const clean = text.trim();
-  const mismatch = () => new KuloHttpError(403, "proposal_target_mismatch", "用户消息明确指向的演进提案目标与当前提交确认的 proposalId 不匹配，拒绝串单写入。");
-  for (const m of clean.matchAll(/\brelprop[-_][A-Za-z0-9_-]+/gu)) if (m[0] !== prop.id) throw mismatch();
-  for (const m of clean.matchAll(/\breltok[-_][A-Za-z0-9_-]+/gu)) if (m[0] !== prop.confirmToken) throw mismatch();
-  const convProps = Object.values(all).filter((p) => p.conversationId === prop.conversationId).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-  const pendingProps = convProps.filter((p) => p.status === "pending_confirmation" || p.status === "applying");
-  const ordMap: Record<string, number> = { a: 0, "1": 0, "一": 0, b: 1, "2": 1, "二": 1, c: 2, "3": 2, "三": 2, d: 3, "4": 3, "四": 3 };
-  const hasExplicitLabel = (p: Readonly<RelationshipEvolutionProposal>, lbl: string) =>
-    p.id.toLowerCase() === lbl.toLowerCase() || new RegExp(`(?:(?:提案|方案|\\bproposal)\\s*#?|^)\\s*${escRe(lbl)}(?![A-Za-z0-9_-])`, "iu").test(p.summary);
-  let matchedByDesignator = false;
-  for (const m of clean.matchAll(/(?:提案|方案|\bproposal)\s*#?([A-Za-z0-9一二三四]+)(?![A-Za-z0-9_-])/giu)) {
-    const lbl = m[1]!.trim();
-    if (!lbl || /^rel(?:ationship|prop|tok)/i.test(lbl) || lbl === prop.id) continue;
-    if (hasExplicitLabel(prop, lbl)) { matchedByDesignator = true; continue; }
-    if (convProps.some((o) => o.id !== prop.id && hasExplicitLabel(o, lbl))) throw mismatch();
-    const ord = ordMap[lbl.toLowerCase()];
-    if (ord !== undefined && (pendingProps.length > 1 ? pendingProps : convProps)[ord]?.id === prop.id) { matchedByDesignator = true; continue; }
-    throw mismatch();
-  }
-  const propPhrases = extractDistinctiveProposalPhrases(prop);
-  const hitsProp = containsExactIdentifier(clean, prop.id) || Boolean(prop.confirmToken && containsExactIdentifier(clean, prop.confirmToken))
-    || matchedByDesignator || propPhrases.some((ph) => clean.includes(ph));
-  for (const other of convProps) {
-    if (other.id === prop.id) continue;
-    if (containsExactIdentifier(clean, other.id) || (other.confirmToken && containsExactIdentifier(clean, other.confirmToken))) throw mismatch();
-    if (extractDistinctiveProposalPhrases(other).some((ph) => !propPhrases.includes(ph) && clean.includes(ph)) && !hitsProp) throw mismatch();
-  }
-  if (pendingProps.length > 1 && !hitsProp) throw mismatch();
-  if (!hitsProp && !REL_EXPLICIT_TARGET_RE.test(clean)) throw scheduleAuthorityDenied("用户消息未明确引用该协作关系演进提案或具体约定内容，拒绝写入 relationship.md。");
 }

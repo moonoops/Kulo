@@ -13,6 +13,8 @@ import { syncNativeInputs } from "./native-input-cards.js";
 import type { KuloUiCards } from "./ui-cards.js";
 
 export interface MainBrainEnqueueInput {
+  carriedInputEntryIds?: number[];
+  voiceReply?: import("./voice-delivery.js").VoiceReplyRoute;
   expectedProjectScope?: string | null; expectedAssistantRevision?: number; relayRequestId?: string;
   topicId: string; conversationId: number; inputEntryId?: number; promptText: string;
   attachments?: P.ExternalAgentInputAttachment[]; attachmentIds?: string[]; requestId?: string;
@@ -55,6 +57,7 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
 }
 
 export interface ActiveTurn {
+  voiceReply?: MainBrainEnqueueInput["voiceReply"];
   androidCalls?: AndroidCalls;
   workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[];
   output?: McpOutputTurn;

@@ -825,22 +825,22 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     const mkId = (retention: ConstructorParameters<typeof KuloIdentityFiles>[1]) => {
       const dir = useTempDir("kulo-id-");
       const id = new KuloIdentityFiles(() => ({ directory: dir, directoryRevision: 1 }), retention);
-      return { dir, bakDir: path.join(dir, "backups", "identity"), id, save: (expected: string, content: string, summary = "Upd") => id.saveRelationship({ expected,
+      return { dir, bakDir: path.join(dir, "backups", "identity"), id, save: (expected: P.IdentityVersion, content: string, summary = "Upd") => id.saveProactivePreferences({ expected,
         content, summary }) };
     };
     const pinned: string[] = [];
     let prunes = 0;
     const i1 = mkId({ retention: { maxBackups: 3, protectedBackupIds: () => (++prunes, pinned) } });
-    const initRel = await i1.id.read("relationship.md");
+    const initRel = await i1.id.read("proactive-preferences.md");
     is(prunes, 0);
     let saved = await i1.save(initRel.version, "Rev 0", "Init");
     pinned.push(saved.backupId!);
     for (let r = 1; r < 7; r++) saved = await i1.save(saved.version, `Rev ${r}`);
     const baks = fs.readdirSync(i1.bakDir).filter((e) => e.endsWith(".bak"));
     eq([baks.length, baks], [3, expect.arrayContaining([pinned[0], saved.backupId])]);
-    is((await i1.id.readBackup("relationship.md", pinned[0]!)).previouslyMissing, true);
+    is((await i1.id.readBackup("proactive-preferences.md", pinned[0]!)).previouslyMissing, true);
     const pBefore = prunes;
-    await i1.id.read("relationship.md");
+    await i1.id.read("proactive-preferences.md");
     eq([(await i1.save(saved.version, "Rev 6", "Noop")).unchanged, prunes], [true, pBefore]);
     const [out, notes] = [path.join(i1.dir, "outside.txt"), path.join(i1.bakDir, "user-notes.txt")];
     writeFile(out, "Keep.");
@@ -851,7 +851,7 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     eq([fs.lstatSync(path.join(i1.bakDir, link)).isSymbolicLink(), readTxt(out),
       readTxt(notes)], [true, "Keep.", "Unknown."]);
     const i2 = mkId({ retention: { maxBytes: 6_000 } });
-    let exp = (await i2.id.read("relationship.md")).version;
+    let exp = (await i2.id.read("proactive-preferences.md")).version;
     for (let r = 0; r < 7; r++) exp = (await i2.save(exp, `${r}`.padEnd(2_000, "x"))).version;
     const ents2 = fs.readdirSync(i2.bakDir);
     is(ents2.filter((e) => e.endsWith(".bak")).length, 2);

@@ -15,6 +15,7 @@ export interface CfDurableObjectState extends E.CfDurableObjectState {
 }
 export interface CloudflareSignalWorkerEnv extends H.SignalEnvironment {
   SIGNAL_AUTH: E.CfDurableObjectNamespace; SIGNAL_ROOM: E.CfDurableObjectNamespace;
+  RL_SIGNAL_AUTH_IP?: E.CfRateLimiter;
 }
 declare const WebSocketPair: (new () => CfWebSocketPair) | undefined;
 declare const WebSocketRequestResponsePair: (new (request: string, response: string) => CfWebSocketRequestResponsePair) | undefined;
@@ -42,7 +43,10 @@ type AuthRpcResult = void | boolean | number | H.SignalAttestKeyRecord | E.SaveA
 export class CloudflareSignalAuthStore
   extends E.BaseCloudflareAttestStore<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>
   implements H.SignalAuthStateStore {
-  constructor(objects: E.CfDurableObjectNamespace) { super(objects, AUTH_RPC_URL, RPC_LIMIT, UNAVAILABLE); }
+  constructor(
+    objects: E.CfDurableObjectNamespace,
+    edgeRateLimiters?: ReadonlyMap<string, E.EdgeRateLimitRule>,
+  ) { super(objects, AUTH_RPC_URL, RPC_LIMIT, UNAVAILABLE, edgeRateLimiters); }
   consumeOneTimeNonce(ns: string, n: string, expiresAt: number, now: number) { return this.callRpc<boolean>(`nonce:${ns}:${n}`, { op: "consumeOneTimeNonce", expiresAt, now }); }
   nextDeviceGrantGeneration(keyId: string, env: S.SignalEnv, platform: S.SignalPlatform, bundleId: S.SignalBundleId, now: number) {
     const prefix = platform === "android" ? "play-key" : "key";
@@ -153,6 +157,11 @@ export class HubSignalRoomDurableObject {
       if (!peerRaw) return new Response(null, { status: 401 });
       let peer: R.ConnectPeerParams;
       try { peer = JSON.parse(peerRaw); } catch { return new Response(null, { status: 400 }); }
+      if (peer.role === "hub" && peer.kind === "room" && peer.hubProofNonce) {
+        if (!this.#engine.consumeHubProofNonce(peer.hubProofNonce.nonce, peer.hubProofNonce.expiresAt)) {
+          return E.jsonResponse({ ok: false, code: "invalid_hub_proof" }, 401);
+        }
+      }
       const pair = this.#createPair();
       await this.#engine.connectWebSocket(pair[1], peer);
       return this.#createUpgrade(pair[0]);
@@ -172,27 +181,43 @@ export interface CloudflareSignalWorkerOptions {
   now?: () => number; trustedRoots?: readonly Uint8Array[];
   rateLimits?: H.SignalHandlerDeps["rateLimits"]; decodePlayIntegrityToken?: H.SignalHandlerDeps["decodePlayIntegrityToken"];
 }
+function buildSignalEdgeRateLimiters(
+  env: Pick<CloudflareSignalWorkerEnv, "RL_SIGNAL_AUTH_IP">,
+): Map<string, E.EdgeRateLimitRule> | undefined {
+  if (!env.RL_SIGNAL_AUTH_IP) return undefined;
+  const rule: E.EdgeRateLimitRule = { limiter: env.RL_SIGNAL_AUTH_IP, retryAfterMs: 60_000 };
+  return new Map([
+    ["challenge", rule],
+    ["grant", rule],
+    ["revoke", rule],
+    ["pairing_join", rule],
+  ]);
+}
 function requireBindings(env: CloudflareSignalWorkerEnv) {
-  const { SIGNAL_AUTH, SIGNAL_ROOM, ...settingsEnv } = env;
+  const { SIGNAL_AUTH, SIGNAL_ROOM, RL_SIGNAL_AUTH_IP, ...settingsEnv } = env;
   if (!SIGNAL_AUTH || !SIGNAL_ROOM) throw new Error("missing_signal_do_bindings");
-  return { SIGNAL_AUTH, SIGNAL_ROOM, settingsEnv };
+  return { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters: buildSignalEdgeRateLimiters({ RL_SIGNAL_AUTH_IP }), settingsEnv };
 }
 const buildBundle = (
   auth: E.CfDurableObjectNamespace, room: E.CfDurableObjectNamespace,
-  settings: H.ParsedSignalSettings, sealKeys: E.SealKeyRing, opts: CloudflareSignalWorkerOptions = {},
+  settings: H.ParsedSignalSettings, sealKeys: E.SealKeyRing,
+  edgeRateLimiters?: ReadonlyMap<string, E.EdgeRateLimitRule>,
+  opts: CloudflareSignalWorkerOptions = {},
 ) => H.createSignalHandler({
-  ...settings, sealKeys, authStore: new CloudflareSignalAuthStore(auth), roomBroker: new CloudflareSignalRoomBroker(room), ...opts,
+  ...settings, sealKeys, deferHubWsNonceToRoom: true,
+  authStore: new CloudflareSignalAuthStore(auth, edgeRateLimiters),
+  roomBroker: new CloudflareSignalRoomBroker(room), ...opts,
 });
 export async function createCloudflareSignalWorkerHandler(
   env: CloudflareSignalWorkerEnv, options: CloudflareSignalWorkerOptions = {},
 ): Promise<(request: Request) => Promise<Response>> {
-  const { SIGNAL_AUTH, SIGNAL_ROOM, settingsEnv } = requireBindings(env);
+  const { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters, settingsEnv } = requireBindings(env);
   const settings = await H.parseSignalSettings(settingsEnv);
-  const bundle = buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid), options);
+  const bundle = buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid), edgeRateLimiters, options);
   return req => bundle.fetch(req, { clientKey: E.cfClientKey(req) });
 }
 export default E.createCfWorkerEntry<CloudflareSignalWorkerEnv>("signal_unavailable", async (req, env, clientKey) => {
-  const { SIGNAL_AUTH, SIGNAL_ROOM, settingsEnv } = requireBindings(env);
+  const { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters, settingsEnv } = requireBindings(env);
   const { settings, sealKeys } = await resolveIsolateConfig(settingsEnv);
-  return buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys).fetch(req, { clientKey });
+  return buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys, edgeRateLimiters).fetch(req, { clientKey });
 });

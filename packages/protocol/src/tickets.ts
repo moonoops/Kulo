@@ -171,6 +171,8 @@ export interface TicketRecoveryRecord {
   nextAttemptAt?: number; lastError?: string; notifiedAt?: number; rootTicketId?: string;
 }
 export interface TicketSchedule {
+  /** Set by the Hub when the original request included a timed alert. */
+  reminder?: true;
   executeAt: number; repeatEverySeconds?: number; nextRunAt: number | null; deletedAt?: number;
   /** Original occurrence of a single moved execution. */
   onceFor?: number;
@@ -300,6 +302,7 @@ export interface TicketRecord {
 
 export type TicketResultReview = { state: "unread" | "read"; key: string } | { state: "stopped" | "unavailable" };
 export interface TicketCardView {
+  quietWarning?: string;
   handoff?: TicketHandoffView;
   verificationVerdict?: VerificationVerdict;
   resultReview?: TicketResultReview;

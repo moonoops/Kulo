@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { Button, Card } from "@heroui/react";
-import type * as P from "@kulo/protocol";
-import { ConnectionAccessFields, initialAccess } from "./connection-access";
+import { Button, Card, Disclosure } from "@heroui/react";
+import * as P from "@kulo/protocol";
+import { ConnectionAccessFields, deviceLabel, initialAccess } from "./connection-access";
 import { AppModal, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
@@ -11,9 +11,10 @@ import {
   buildCheckedSaveRequest, clearConnectionDraftSecrets, connectionKindLabel, createConnectionDraft,
   CredentialFormFields, nativePermissionPromptMessage, safeConnectionInputError, switchDraftKind, useDraftFields,
 } from "./connection-setup-inputs";
-import { deviceApi, guardImeEnter } from "./device-api";
+import { guardImeEnter } from "./device-api";
 import type { SshCredentialPrefill } from "./settings-assistant-actions";
-import { loadingRow, modalFooter, Note, onSubmitForm } from "./settings-shared-utils";
+import { kvRow, loadingRow, modalFooter, Note, onSubmitForm } from "./settings-shared-utils";
+import { SshDeviceHostPicker, useSshDeviceHosts } from "./ssh-device-picker";
 
 export type ConnectionFollowupState =
   | { phase: "checking" }
@@ -28,16 +29,22 @@ const KNOWN_CODES = new Set<P.ConnectionTestErrorCode>([
   "connection_local_network_blocked", "connection_host_scan_failed", "connection_host_mismatch",
   "connection_auth_failed", "connection_key_invalid", "connection_program_unavailable",
   "connection_cancelled", "connection_execution_failed",
+  "connection_device_offline", "connection_device_unsupported", "connection_ssh_proxy_trust_manual",
 ]);
 
-function sshError(code?: P.ConnectionTestErrorCode) {
+function sshError(code?: P.ConnectionTestErrorCode, isDeviceSsh = false) {
   switch (code) {
     case "connection_local_network_blocked": return t("请允许 Kulo 访问本地网络。", "Allow Kulo to access your local network.");
     case "connection_host_scan_failed": return t("无法读取服务器指纹，请检查地址和端口。", "Check the server address and port, then scan again.");
     case "connection_host_mismatch": return t("服务器指纹已变化，请重新核对。", "The server fingerprint changed. Verify it again.");
-    case "connection_auth_failed": return t("请检查 SSH 账号和凭据。", "Check the SSH account and credentials.");
+    case "connection_auth_failed": return isDeviceSsh
+      ? t("通过该设备 ~/.ssh 免密登录失败，请检查其密钥或 SSH Agent。", "Could not sign in with that device's ~/.ssh keys or SSH Agent.")
+      : t("请检查 SSH 账号和凭据。", "Check the SSH account and credentials.");
     case "connection_key_invalid": return t("请检查 SSH 私钥和口令。", "Check the SSH key and passphrase.");
     case "connection_program_unavailable": return t("请在主机上安装 SSH 客户端。", "Install an SSH client on the host.");
+    case "connection_device_offline": return t("所在设备当前离线，请联网后重试。", "The device is offline. Reconnect and try again.");
+    case "connection_device_unsupported": return t("所在设备暂不支持读取 ~/.ssh 配置，请更新该设备上的 Kulo。", "Update Kulo on this device to use its ~/.ssh config.");
+    case "connection_ssh_proxy_trust_manual": return t("此主机配置了 ProxyJump，请先在对应设备终端运行 ssh 确认服务器指纹。", "This host uses ProxyJump. Run ssh in that device's terminal first to trust its fingerprint.");
     case "connection_cancelled": return t("连接已取消。", "Connection cancelled.");
     default: return t("无法连接，请检查服务器和网络。", "Check the server and network, then reconnect.");
   }
@@ -53,7 +60,7 @@ export function connectionFollowupResult(res: P.ConnectionTestResult): Connectio
   if (res.connection.status === "verified") return { phase: "ready" };
   return {
     phase: "error",
-    error: sshError(res.errorCode),
+    error: sshError(res.errorCode, P.isDeviceConfigSsh(res.connection)),
     ...(res.errorCode ? { errorCode: res.errorCode } : {}), ...mismatch,
   };
 }
@@ -129,11 +136,14 @@ export function ConnectionFollowupActions(p: {
 
 interface FollowupProps {
   connection: P.ConnectionRecordView; connected: boolean; available: boolean;
-  localHost?: boolean; onChanged: () => void; onClose: () => void;
+  localHost?: boolean; localEnvId?: string; onChanged: () => void; onClose: () => void;
 }
 
 function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolean }) {
   useI18n();
+  const isDeviceSsh = P.isDeviceConfigSsh(p.connection);
+  const canUseLocalNet = Boolean(p.localHost && (!isDeviceSsh || p.connection.deviceId === p.localEnvId));
+  const vaultReady = p.available || isDeviceSsh;
   const [state, setState] = useState<ConnectionFollowupState>({ phase: "checking" });
   const [notice, setNotice] = useState<string | null>(null);
   const net = useKeyedAction();
@@ -145,7 +155,7 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
   const check = async (opts?: string | ConnectionFollowupCheckOptions) => {
     const id = ++gen.current;
     setNotice(null);
-    if (!p.connected || !p.available) {
+    if (!p.connected || !vaultReady) {
       setState({ phase: "error", error: !p.connected ? t("与中枢连接已断开。", "Disconnected from the hub.") : t("本地凭据库暂不可用。", "The local credential vault is unavailable.") });
       return;
     }
@@ -159,7 +169,7 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
       if (gen.current !== id) return;
       const raw = cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string" ? cause.code : "";
       const errorCode = KNOWN_CODES.has(raw as P.ConnectionTestErrorCode) ? (raw as P.ConnectionTestErrorCode) : undefined;
-      setState({ phase: "error", error: sshError(errorCode), ...(errorCode ? { errorCode } : {}) });
+      setState({ phase: "error", error: sshError(errorCode, isDeviceSsh), ...(errorCode ? { errorCode } : {}) });
       changedRef.current();
     }
   };
@@ -167,17 +177,17 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
   const openNet = () => {
     if (!p.connected) return;
     void net.run("net", async () => {
-      const out = await openNativeAppPermissionSettings("local-network", { localHost: p.localHost });
+      const out = await openNativeAppPermissionSettings("local-network", { localHost: canUseLocalNet });
       if (net.mounted.current) setNotice(nativePermissionPromptMessage("local-network", out, p.connection.name));
     }, { onError: () => setNotice(nativePermissionPromptMessage("local-network", "manual", p.connection.name)) });
   };
   useEffect(() => {
     void check();
     return () => { gen.current++; };
-  }, [p.connection.id, p.connection.revision, p.connected, p.available]);
+  }, [p.connection.id, p.connection.revision, p.connected, vaultReady]);
   useEffect(() => { if (state.phase !== "checking" || notice) statusRef.current?.focus(); }, [state.phase, notice]);
   const body = <ConnectionFollowupBody state={state} permissionNotice={notice} statusRef={statusRef} />;
-  const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={p.available} localHost={p.localHost} openingSettings={Boolean(net.busy)} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={openNet} />;
+  const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={vaultReady} localHost={canUseLocalNet} openingSettings={Boolean(net.busy)} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={openNet} />;
   if (p.mode === "modal") {
     return (
       <AppModal open={Boolean(p.open)} onClose={p.onClose} title={p.connection.name} ariaLabel={t(`连接 ${p.connection.name}`, `Connect ${p.connection.name}`)} size="lg" busy={state.phase === "checking" || Boolean(net.busy)} dialogClassName="w-full max-w-[560px] rounded-3xl" bodyClassName="kulo-form-stack" footer={actions}>
@@ -209,6 +219,7 @@ const makeCredInput = (kind: CredentialModalKind, ex?: P.ConnectionRecordView, p
 export function CredentialConfigModal(p: {
   open: boolean; mode: "create" | "edit"; initialKind?: CredentialModalKind; sshPrefill?: SshCredentialPrefill;
   existing?: P.ConnectionRecordView; connected: boolean; available: boolean;
+  envs?: readonly P.EnvNodeDescriptor[]; localEnvId?: string; currentDeviceId?: string;
   localHost?: boolean; sshSupported?: boolean;
   onSaved: (saved: P.ConnectionRecordView) => void; onClose: () => void;
 }) {
@@ -221,54 +232,86 @@ export function CredentialConfigModal(p: {
   const [initDraft, setInitDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [draft, setDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [followup, setFollowup] = useState<P.ConnectionRecordView | null>(null);
-  const [localHosts, setLocalHosts] = useState<P.LocalSshConfigHost[]>([]);
-  const [pickedAlias, setPickedAlias] = useState<string | null>(null);
+  const [manualOpen, setManualOpen] = useState(() => Boolean(p.sshPrefill));
+  const [pickerOpened, setPickerOpened] = useState(() => !p.sshPrefill);
+  const autoNameRef = useRef("");
+  const pickedHostRef = useRef<{ envId: string; host: P.LocalSshConfigHost } | null>(null);
   const act = useKeyedAction();
   const ops = useDraftFields(setDraft, draft, () => act.setError(undefined));
+  const isCreateSsh = p.mode === "create" && draft.kind === "ssh";
+  const isEditDeviceSsh = p.mode === "edit" && P.isDeviceConfigSsh(p.existing);
+  const isDeviceSshMode = (isCreateSsh && !manualOpen) || isEditDeviceSsh;
+  const sshPicker = useSshDeviceHosts({
+    envs: p.envs, currentDeviceId: p.currentDeviceId, connected: p.connected, open: p.open && isCreateSsh && !followup && (pickerOpened || !manualOpen),
+  });
+
   useEffect(() => {
     if (!p.open) return;
     const next = createConnectionDraft(makeCredInput(effKind, p.existing, p.sshPrefill), p.existing);
     setAccess(initialAccess(p.existing));
     setInitDraft(next);
     setDraft(next);
-    setPickedAlias(null);
+    setManualOpen(Boolean(p.sshPrefill));
+    setPickerOpened(!p.sshPrefill);
+    autoNameRef.current = "";
+    pickedHostRef.current = null;
     act.setError(undefined);
     setFollowup(null);
   }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision, p.sshPrefill]);
-  useEffect(() => {
-    if (!p.open || p.mode !== "create" || !sshOk || !p.connected) return;
-    const ctrl = new AbortController();
-    void deviceApi.listLocalSshHosts(ctrl.signal).then(
-      ({ hosts }) => { if (!ctrl.signal.aborted) setLocalHosts(hosts); },
-      () => { if (!ctrl.signal.aborted) setLocalHosts([]); },
-    );
-    return () => ctrl.abort();
-  }, [p.open, p.mode, sshOk, p.connected]);
   useEffect(() => { if (!p.connected || !p.available) setDraft(clearConnectionDraftSecrets); }, [p.connected, p.available]);
+
   if (followup) {
     return (
       <SshFollowupModal
         key={`${followup.id}:${followup.revision}`} open={p.open} connection={followup}
-        connected={p.connected} available={p.available} localHost={p.localHost}
+        connected={p.connected} available={p.available} localHost={p.localHost} localEnvId={p.localEnvId}
         onChanged={() => p.onSaved(followup)} onClose={p.onClose}
       />
     );
   }
-  const busy = Boolean(act.busy), off = !p.connected || !p.available || busy;
+  const busy = Boolean(act.busy);
+  const needsVault = !isDeviceSshMode;
+  const off = !p.connected || (needsVault && !p.available) || busy;
+  const confirmDisabled = off || (isCreateSsh && !manualOpen && (!draft.sshDeviceId || !draft.sshConfigHost || !draft.name.trim()));
+  const toggleManual = (next: boolean) => {
+    setManualOpen(next);
+    if (!next) setPickerOpened(true);
+    act.setError(undefined);
+    if (next) {
+      setDraft((c) => ({ ...c, sshDeviceId: "", sshConfigHost: "" }));
+    } else {
+      const saved = pickedHostRef.current;
+      const keep = saved && (!sshPicker.resolvedEnvId || saved.envId === sshPicker.resolvedEnvId)
+        && sshPicker.hosts.some((h) => h.alias === saved.host.alias && !h.matchedConnectionId);
+      setDraft((c) => clearConnectionDraftSecrets(keep ? {
+        ...c,
+        sshDeviceId: saved.envId,
+        sshConfigHost: saved.host.alias,
+        host: saved.host.hostname,
+        port: String(saved.host.port),
+        username: saved.host.user ?? "",
+      } : { ...c, sshDeviceId: "", sshConfigHost: "" }));
+      if (!keep) pickedHostRef.current = null;
+    }
+  };
   const submit = () => {
-    if (off) return;
+    if (confirmDisabled) return;
     void act.run("save", async () => {
       const { connection: saved } = await kuloRest.saveConnection({ ...buildCheckedSaveRequest(draft, input, p.existing), allAgentsAvailable: access.allAgentsAvailable });
       if (!act.mounted.current) return;
       setDraft(clearConnectionDraftSecrets);
       p.onSaved(saved);
-      if (saved.kind === "ssh" && saved.hasCredential && saved.host && saved.username && saved.status !== "verified") setFollowup(saved);
+      const shouldVerifySsh = saved.kind === "ssh" && (P.isDeviceConfigSsh(saved) || (saved.hasCredential && saved.host && saved.username)) && saved.status !== "verified";
+      if (shouldVerifySsh) setFollowup(saved);
       else p.onClose();
     }, { onError: (_, c) => act.setError(safeConnectionInputError(c, draft)) });
   };
   const title = p.mode === "edit"
     ? t(`编辑${p.existing?.name ? `「${p.existing.name}」` : "凭据"}`, p.existing?.name ? `Edit “${p.existing.name}”` : "Edit credentials")
     : draft.kind === "ssh" ? t("添加 SSH 凭据", "Add SSH credentials") : t("添加凭据", "Add credentials");
+  const editEndpoint = p.existing?.host
+    ? `${p.existing.username ? `${p.existing.username}@` : ""}${p.existing.host}${p.existing.port && p.existing.port !== 22 ? `:${p.existing.port}` : ""}`
+    : "";
 
   return (
     <AppModal
@@ -276,43 +319,78 @@ export function CredentialConfigModal(p: {
       isDirty={JSON.stringify(draft) !== JSON.stringify(initDraft) || access.allAgentsAvailable !== !!p.existing?.allAgentsAvailable} confirmDiscardWhenDirty
       dialogClassName="w-full max-w-[560px] rounded-3xl"
       footer={modalFooter({
-        formId: "kulo-credential-config-form", busy, pending: busy, confirmDisabled: off, onCancel: p.onClose,
-        confirmLabel: draft.kind === "ssh" ? t("保存并连接", "Save and connect") : t("保存凭据", "Save credentials"),
+        formId: "kulo-credential-config-form", busy, pending: busy, confirmDisabled, onCancel: p.onClose,
+        confirmLabel: draft.kind === "ssh" ? (p.mode === "edit" ? t("保存", "Save") : t("保存并连接", "Save and connect")) : t("保存凭据", "Save credentials"),
       })}
     >
       <form onKeyDown={guardImeEnter} ref={ops.formRef} id="kulo-credential-config-form" className="kulo-form-stack" autoComplete="off" onSubmit={onSubmitForm(submit)}>
-        {!p.available && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />}
+        {!p.available && needsVault && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />}
         {act.error && <StatusAlert status="danger" title={act.error} />}
         {p.mode === "create" && (
           <SelectField<CredentialModalKind>
-            label={t("凭据类型", "Credential type")} value={draft.kind as CredentialModalKind} isDisabled={off}
+            label={t("凭据类型", "Credential type")} value={draft.kind as CredentialModalKind} isDisabled={!p.connected || busy}
             options={kinds.map((k) => ({ value: k, label: connectionKindLabel(k) }))}
             onChange={(k) => {
               act.setError(undefined);
+              setManualOpen(false);
+              autoNameRef.current = "";
+              pickedHostRef.current = null;
               setDraft((c) => switchDraftKind(c, k));
             }}
           />
         )}
-        {p.mode === "create" && draft.kind === "ssh" && localHosts.length > 0 && (
-          <SelectField
-            label={t("从本机 ~/.ssh 填入", "Fill from local ~/.ssh")} value={pickedAlias} isDisabled={off}
-            placeholder={t("选择主机自动填写", "Select a host to autofill")}
-            options={localHosts.map((h) => ({
-              value: h.alias, label: h.alias,
-              description: `${h.user ? `${h.user}@` : ""}${h.hostname}${h.port !== 22 ? `:${h.port}` : ""}`,
-            }))}
-            onChange={(alias) => {
-              const h = localHosts.find((x) => x.alias === alias);
-              if (!h) return;
-              setPickedAlias(alias);
+        {isCreateSsh && !manualOpen && (
+          <SshDeviceHostPicker
+            picker={sshPicker} connected={p.connected} disabled={!p.connected || busy}
+            selectedAlias={draft.sshConfigHost}
+            onDeviceChange={() => {
               act.setError(undefined);
-              setDraft((c) => ({ ...c, name: h.alias, host: h.hostname, port: String(h.port), username: h.user ?? "" }));
+              const prevAuto = autoNameRef.current;
+              autoNameRef.current = "";
+              pickedHostRef.current = null;
+              setDraft((c) => ({
+                ...c, sshDeviceId: "", sshConfigHost: "", host: "", port: "22", username: "",
+                name: c.name === prevAuto ? "" : c.name,
+              }));
+            }}
+            onSelectHost={(envId, _deviceName, h) => {
+              act.setError(undefined);
+              const prevAuto = autoNameRef.current;
+              autoNameRef.current = h.alias;
+              pickedHostRef.current = { envId, host: h };
+              setDraft((c) => ({
+                ...c, sshDeviceId: envId, sshConfigHost: h.alias,
+                host: h.hostname, port: String(h.port), username: h.user ?? "",
+                name: !c.name.trim() || c.name === prevAuto ? h.alias : c.name,
+              }));
             }}
           />
         )}
-        <FormField label={t("名称", "Name")} value={draft.name} onChange={(v) => ops.change("name", v)} autoFocus maxLength={120} isRequired isDisabled={off} placeholder={draft.kind === "ssh" ? t("例如：开发服务器", "e.g. Dev server") : ""} />
+        {isEditDeviceSsh && p.existing && (
+          <div className="kulo-list-surface">
+            {kvRow(deviceLabel(), p.existing.deviceName || p.existing.sshDeviceId || "")}
+            {kvRow(t("~/.ssh 主机", "~/.ssh host"), [p.existing.sshConfigHost, editEndpoint].filter(Boolean).join(" · "))}
+          </div>
+        )}
+        <FormField label={t("名称", "Name")} value={draft.name} onChange={(v) => ops.change("name", v)} autoFocus={!isCreateSsh || manualOpen} maxLength={120} isRequired isDisabled={off} placeholder={draft.kind === "ssh" ? t("例如：开发服务器", "e.g. Dev server") : ""} />
         {draft.kind === "custom" && <FormField label={t("分类说明", "Type label")} value={draft.typeLabel} onChange={(v) => ops.change("typeLabel", v)} maxLength={120} isRequired isDisabled={off} />}
-        <CredentialFormFields draft={draft} existing={p.existing} disabled={off} fieldVariant="secondary" ops={ops} />
+        {isCreateSsh ? (
+          <Disclosure isDisabled={!p.connected || busy} isExpanded={manualOpen} onExpandedChange={toggleManual} className="min-w-0">
+            <Disclosure.Heading>
+              <Disclosure.Trigger className="flex w-full cursor-pointer items-center justify-between gap-2 py-1 text-left text-sm text-muted">
+                <span>{t("手动填写主机与密码/私钥", "Enter host and password/key manually")}</span>
+                <Disclosure.Indicator className="shrink-0 text-muted" />
+              </Disclosure.Trigger>
+            </Disclosure.Heading>
+            <Disclosure.Content>
+              <Disclosure.Body className="kulo-form-stack pt-2">
+                {manualOpen && <CredentialFormFields draft={draft} existing={p.existing} disabled={!p.connected || !p.available || busy} fieldVariant="secondary" ops={ops} />}
+              </Disclosure.Body>
+            </Disclosure.Content>
+          </Disclosure>
+        ) : !isEditDeviceSsh && (
+          <CredentialFormFields draft={draft} existing={p.existing} disabled={off} fieldVariant="secondary" ops={ops} />
+        )}
         <ConnectionAccessFields value={access} onChange={setAccess} disabled={off} sharingOnly />
         <FormField label={t("用途", "Purpose")} multiline rows={2} value={draft.instructions} onChange={(v) => ops.change("instructions", v)} maxLength={8000} isDisabled={off} />
       </form>

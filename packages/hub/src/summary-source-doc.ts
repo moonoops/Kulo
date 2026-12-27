@@ -65,6 +65,13 @@ export interface BuiltinMemoryDocState {
   pendingDeliveries: Record<string, BuiltinMemoryDeliveryItem>;
   pendingPurges: BuiltinMemoryPendingPurge[];
 }
+
+/** Settings at prompt creation. Each lookup still verifies the live caller and source grants. */
+export function historySearchEnabled(memory?: Readonly<BuiltinMemoryDocState>): boolean {
+  const consent = memory?.historyConsent;
+  return !!memory?.enabled && !memory.unverifiedReplica && !!consent && !consent.disabled && !consent.pausedAt;
+}
+
 export const BuiltinMemoryDoc = defineDoc<BuiltinMemoryDocState & JsonObject>({
   kind: "kulo.builtin-memory", version: 2, scope: "session",
   migrate: (value, version) => {

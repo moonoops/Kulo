@@ -14,6 +14,7 @@ import { describeLocalizedKuloError } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
 import { mergeLocatedMessages, visibleMessageId, type ConversationDestination } from "../chat/conversation-files-button";
 import { mergeResponseMessages } from "../chat/conversation-message-row";
+import { visibleSpeechIds } from "../chat/speech-segments";
 import { consolidateVoiceCallSummaries } from "../chat/voice-call-summary";
 import { buildConversationTurns, useDeliveryStatusClock } from "../chat/conversation-scene";
 import { restoreReplyDraft, type ReplyDrafts } from "../chat/message-actions";
@@ -28,7 +29,7 @@ import { computeChatScrollState, useChatAutoScroll } from "../chat/use-chat-auto
 import { useChatDeviceJoin } from "../chat/use-chat-submission";
 import { cardAdjustmentDraft } from "../genui/card-value-summary";
 import { hasBlockingOverlay } from "../shortcuts/shortcuts";
-import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
+import { composerDraftKey, conversationTaskOwner, isConversationUpdate, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
 import { TopicDraftStore } from "../topics/topic-drafts";
 import type { WorkspaceDraft } from "../chat/workspace-draft";
 import { focusRef, type HubConnection, type ShellNavState } from "./use-workbench-state";
@@ -405,9 +406,13 @@ export function useConversationState(
     return dismissed.includes(key) ? null : { key, desc };
   }, [live.busy, live.runFailure, sh.currentModelId, sh.currentProviderId, activeId, lastMsgId, dismissed, sh.language]);
 
+  const lastTaskUpdate = useMemo(() => hub.tickets.reduce((last, tk) =>
+    conversationTaskOwner(tk) === activeId && isConversationUpdate(tk) ? Math.max(last, tk.updatedAt) : last, 0),
+  [hub.tickets, activeId]);
   useChatAutoScroll(
     { scrollRef, nearBottomRef, enabled: !mode && !pid, skipRef: skipAnchorRef, scrollingToLatestRef: scrollLatestRef },
-    [messages.length, live.busy, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory],
+    [messages.length, live.busy, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory,
+      activeId === "root" ? hub.assistantItems : undefined, lastTaskUpdate],
   );
   useEffect(() => {
     const prev = rt.current.prevRootConv;
@@ -647,6 +652,7 @@ export function useConversationState(
       selectedTargetDeviceId: targetDevice.selectedTargetDeviceId, persistedTargetDeviceId: targetDevice.persistedTargetDeviceId,
       topicTargetOverrides: targetDevice.topicTargetOverrides, setTopicTargetOverrides: targetDevice.setTopicTargetOverrides,
       waitForPendingTargetDevice: targetDevice.waitForPendingTargetDevice, viewingHistory, clearMessageWindow: clearWindow,
+      captureSeenSpeech: () => visibleSpeechIds(respMsgs, scrollRef.current),
       nearBottomRef, setShowToBottom, setComposerDrafts: setDrafts, setReplyDrafts,
       removeAttachment: atts.removeAttachment, setActionError, clearError: hub.clearError, selectTopic,
       enqueueWs: hub.enqueueWs, retryQueuedWs: hub.retryQueuedWs, waitForQueuedAck: hub.waitForQueuedAck,

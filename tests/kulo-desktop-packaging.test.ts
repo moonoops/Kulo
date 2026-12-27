@@ -58,7 +58,7 @@ import {
   createDesktopFileActions, isTrustedFileActionSender, type DesktopFileConnection,
 } from "../packages/desktop/src/file-actions.js";
 import {
-  createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount, normalizeDesktopNotificationPayload,
+  createDesktopNotificationPermission, createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount, normalizeDesktopNotificationPayload,
 } from "../packages/desktop/src/notifications.js";
 import { createRuntimeShutdown } from "../packages/desktop/src/runtime.js";
 import {
@@ -73,9 +73,10 @@ import {
   type WindowStateEventName,
 } from "../packages/desktop/src/window-state.js";
 import {
-  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertBundledQuickJS, assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules,
+  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertBundledQuickJS, assertClosedLinks, classifyMachOFile, finalizePackagedRelease,
+  MAC_APP_ENTITLEMENTS_PATH, MAC_RUNTIME_ENTITLEMENTS_PATH, materializeWindowsNodeModules, notarizeMacArtifact,
   parseCodeSigningIdentities, prepareAgentClis, prepareMacAgentClis, prepareRecoveryRuntime, preserveConnectorBroker,
-  renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveTarget,
+  renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveAppleNotaryAuth, resolveTarget,
   resolveMacSignIdentity, runPackagedSmokeTest, signMacAppBundle, verifyRecoveryCleanupRuntime,
   withPreservedWorkspaceState,
 } from "../packages/desktop/scripts/package.mjs";
@@ -607,12 +608,12 @@ describe("macOS signing, channels, Mach-O UUIDs, and packaging scripts", () => {
     const noKulo = ids.split("\n").filter((l) => !l.includes("Kulo")).join("\n");
     const onlyDev = idLine(1, "2", apple);
     for (const [sig, list, exp] of [
-      ["Custom Cert", undefined, { identity: "Custom Cert", source: "explicit", useTimestamp: false }],
-      ["adhoc", undefined, { identity: "-", source: "explicit-adhoc" }],
-      ["", ids, { identity: "4".repeat(40), source: "auto", useTimestamp: false }],
-      ["", noKulo, { identity: "3".repeat(40), source: "auto", useTimestamp: true }],
-      ["", onlyDev, { identity: "2".repeat(40), source: "auto", useTimestamp: false }],
-      ["", "0 valid identities found", { identity: "-", source: "fallback-adhoc" }],
+      ["Custom Cert", undefined, { identity: "Custom Cert", source: "explicit", useTimestamp: false, useHardenedRuntime: false }],
+      ["adhoc", undefined, { identity: "-", source: "explicit-adhoc", useHardenedRuntime: false }],
+      ["", ids, { identity: "4".repeat(40), source: "auto", useTimestamp: false, useHardenedRuntime: false }],
+      ["", noKulo, { identity: "3".repeat(40), source: "auto", useTimestamp: true, useHardenedRuntime: true }],
+      ["", onlyDev, { identity: "2".repeat(40), source: "auto", useTimestamp: false, useHardenedRuntime: false }],
+      ["", "0 valid identities found", { identity: "-", source: "fallback-adhoc", useHardenedRuntime: false }],
     ] as const) mo(await resId(sig, list), exp);
     await rej(resId("--bad"), "无效");
     const mkRun = () => {
@@ -620,21 +621,78 @@ describe("macOS signing, channels, Mach-O UUIDs, and packaging scripts", () => {
       return { log, run: vi.fn(async (_f: string, a: string[]) => (log.push(a), { stdout: "", stderr: "" })) };
     };
     const sign = (o: Record<string, unknown>, app = `/tmp/${KDEV}.app`) => signMacAppBundle(app, o);
-    const baseArgs = ["--force", "--deep", "--sign"];
     const r1 = mkRun();
     await sign({ signIdentity: "", listIdentities: async () => onlyDev, run: r1.run });
-    eq(r1.log[0], [...baseArgs, "2".repeat(40), "--preserve-metadata=entitlements", "--timestamp=none", `/tmp/${KDEV}.app`]);
+    eq(r1.log[0], ["--force", "--sign", "2".repeat(40), "--preserve-metadata=entitlements", "--timestamp=none", `/tmp/${KDEV}.app`]);
+    const rDev = mkRun();
+    const devLine = idLine(1, "1", devId);
+    await sign({ signIdentity: "", listIdentities: async () => devLine, run: rDev.run }, "/tmp/Kulo.app");
+    eq(rDev.log[0], ["--force", "--sign", "1".repeat(40), "--options", "runtime", "--entitlements", MAC_APP_ENTITLEMENTS_PATH, "--timestamp", "/tmp/Kulo.app"]);
     const locked = vi.fn(async (_f: string, a: string[]) => {
-      if (a[3] !== "-") throw new Error("errSecInteractionNotAllowed");
+      if (a[2] !== "-") throw new Error("errSecInteractionNotAllowed");
       return { stdout: "", stderr: "" };
     });
-    const devLine = idLine(1, "1", devId);
     mo(await sign({ signIdentity: "", listIdentities: async () => onlyDev, run: locked }), { identity: "-", source: "fallback-adhoc" });
     await rej(sign({ signIdentity: devId, run: locked }), "errSecInteractionNotAllowed");
     await rej(sign({ signIdentity: "", listIdentities: async () => devLine, run: locked }), "禁止静默降级");
     const r2 = mkRun();
     await sign({ signIdentity: "adhoc", appId: REL_ID, run: r2.run }, "/tmp/Kulo.app");
-    eq(r2.log[0], [...baseArgs, "-", "--preserve-metadata=entitlements", "--identifier", REL_ID, "/tmp/Kulo.app"]);
+    eq(r2.log[0], ["--force", "--sign", "-", "--preserve-metadata=entitlements", "--identifier", REL_ID, "/tmp/Kulo.app"]);
+
+    // Inside-out signing: embedded Mach-O (including read-only kulo-vault-keychain), framework, helper .app, outer .app
+    const fakeBundle = j(td(), "Kulo.app");
+    const execMachO = makeThinMachO(0x0100000c, "11".repeat(16));
+    execMachO.writeUInt32LE(2, 12); // MH_EXECUTE
+    const dylibMachO = makeThinMachO(0x0100000c, "22".repeat(16));
+    dylibMachO.writeUInt32LE(6, 12); // MH_DYLIB
+    const javaClass = Buffer.alloc(16);
+    javaClass.writeUInt32BE(0xcafebabe, 0);
+    javaClass.writeUInt32BE(0x0000003d, 4); // Java 17 class file (not Mach-O universal)
+    const kcPath = j(fakeBundle, "Contents/Resources/app/kulo-vault-keychain");
+    const libPath = j(fakeBundle, "Contents/Resources/app/libfoo.dylib");
+    const clsPath = j(fakeBundle, "Contents/Resources/app/Fake.class");
+    const cleanupPath = j(fakeBundle, "Contents/Resources/runtime/recovery/macos-worker-cleanup");
+    const cleanupMetaPath = j(fakeBundle, "Contents/Resources/runtime/recovery/kulo-cleanup-runtime.json");
+    const fwLibPath = j(fakeBundle, "Contents/Frameworks/Test.framework/Versions/A/libbar.dylib");
+    const helperPath = j(fakeBundle, "Contents/Frameworks/Kulo Helper.app");
+    writeFile(kcPath, execMachO);
+    ch(kcPath, 0o500);
+    writeFile(libPath, dylibMachO);
+    writeFile(clsPath, javaClass);
+    writeFile(cleanupPath, execMachO);
+    ch(cleanupPath, 0o500);
+    writeFile(cleanupMetaPath, JSON.stringify({ formatVersion: 1, file: "macos-worker-cleanup", sha256: "0".repeat(64) }) + "\n");
+    ch(cleanupMetaPath, 0o444);
+    writeFile(fwLibPath, dylibMachO);
+    md(j(helperPath, "Contents/MacOS"));
+    eq([await classifyMachOFile(kcPath), await classifyMachOFile(libPath), await classifyMachOFile(clsPath)], ["executable", "library", null]);
+    const rInOut = mkRun();
+    await signMacAppBundle(fakeBundle, { signIdentity: devId, run: rInOut.run });
+    const signedTargets = rInOut.log.map((a) => a.at(-1));
+    is(perm(kcPath), 0o500);
+    is(perm(cleanupPath), 0o500);
+    is(perm(cleanupMetaPath), 0o444);
+    eq(readJson(cleanupMetaPath), { formatVersion: 1, file: "macos-worker-cleanup", sha256: sha256(execMachO) });
+    eq(signedTargets, [kcPath, libPath, cleanupPath, fwLibPath, j(fakeBundle, "Contents/Frameworks/Test.framework"), helperPath, fakeBundle]);
+    has(rInOut.log[0]!, "--identifier");
+    has(rInOut.log[0]!, "io.kulo.connection-vault-helper");
+    has(rInOut.log[0]!, MAC_RUNTIME_ENTITLEMENTS_PATH);
+    expect(rInOut.log[1]).not.toContain("--entitlements");
+    has(rInOut.log.at(-1)!, "--options");
+    has(rInOut.log.at(-1)!, "runtime");
+    expect(rInOut.log.at(-1)).not.toContain("--deep");
+
+    // Notary auth resolution (API key + keychain profile) & hard gate
+    eq(resolveAppleNotaryAuth({ env: {} }), null);
+    mo(resolveAppleNotaryAuth({ env: { KULO_APPLE_API_KEY_ID: "K1", KULO_APPLE_API_ISSUER_ID: "I1", KULO_APPLE_API_KEY_P8: "P8" } }), { mode: "api-key", keyId: "K1" });
+    mo(resolveAppleNotaryAuth({ env: { KULO_APPLE_NOTARY_PROFILE: "kulo-notary" } }), { mode: "keychain-profile", profile: "kulo-notary" });
+    await rej(notarizeMacArtifact("/tmp/Kulo.dmg", { env: {}, requireNotarize: true }), "缺少 Apple 公证凭据");
+    const rNotary = mkRun();
+    is(await notarizeMacArtifact("/tmp/Kulo.dmg", { env: { KULO_APPLE_NOTARY_PROFILE: "kulo-notary" }, run: rNotary.run }), true);
+    eq(rNotary.log.map((a) => a[0]), ["notarytool", "stapler", "stapler", "-a"]);
+    has(rNotary.log[0]!, "--keychain-profile");
+    has(rNotary.log[0]!, "kulo-notary");
+
     eq([APP_NAME, APP_ID, resolveTarget({})], ["Kulo", REL_ID, { appName: "Kulo", appId: REL_ID }]);
     eq(resolveDesktopAppIdentity(), { appName: "Kulo", bundleId: REL_ID, sessionPartition: "persist:kulo" });
   });
@@ -1175,9 +1233,94 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     eq([onLink.mock.calls, ctx({ isEditable: false, selectionText: "   " })], [[["https://example.com/docs"]], []]);
     const shellSrc = rf(urlPath("../packages/desktop/src/shell.ts"));
     has(shellSrc, "backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors)");
+    // Only the renderer knows which conversation was actually visible.
+    expect(shellSrc).not.toMatch(/notifications\.badge\s*&&\s*!isFocused\(|(?:w\.on\("focus"|app\.focus\()[^\n]*applyBadge\(0\)/);
     expect(shellSrc).toMatch(/nativeTheme\.on\("updated",\s*\(\)\s*=>\s*\{[\s\S]*?trayController\.refreshTheme\(\)[\s\S]*?window\.setBackgroundColor\(resolveWindowBackgroundColor\(nativeTheme\.shouldUseDarkColors\)\)[\s\S]*?\}\)/);
     expect((shellSrc.match(/flushPendingBootIntent\(\)/g) ?? []).length).toBeGreaterThanOrEqual(2);
     eq([shellSrc.includes("bootIntentQueue.clear()"), shellSrc.includes("focus-composer")], [true, false]);
+  });
+
+  it("rechecks quiet hours after coalescing, rejects force and invalidates stale or read notifications", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-01T22:59:59Z"));
+    const policy = { enabled: true, mode: "strict", start: "23:00", end: "08:00", timezone: "UTC", revision: 2 };
+    const fetchPolicy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(policy));
+    const hub = { url: "http://localhost", token: "fixture" };
+    const permission = createDesktopNotificationPermission(() => hub);
+    const showNotification = vi.fn();
+    const mgr = createDesktopNotifications({
+      authorize: permission.authorize, isSupported: () => true, isWindowFocused: () => false, coalesceMs: 1000,
+      showNotification, onFocusWindow: vi.fn(),
+    });
+    const reply = { title: "回复", dedupeKey: "root" };
+    expect(mgr.notify(reply)).toBe(true);
+    expect(fetchPolicy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchPolicy).toHaveBeenCalledOnce();
+    expect(await mgr.notify({ ...reply, force: true, soundOverride: true })).toBe(false);
+    policy.mode = "smart";
+    expect(await mgr.notify({ ...reply, force: true })).toBe(false);
+    vi.setSystemTime(new Date("2026-08-02T08:00:00Z"));
+    mgr.notify({ ...reply, eventId: "read" });
+    mgr.cancel("read");
+    await vi.advanceTimersByTimeAsync(1000);
+    const inFlight = mgr.notify({ ...reply, force: true });
+    permission.invalidate(3);
+    expect(await inFlight).toBe(false);
+    expect(await mgr.notify({ ...reply, force: true })).toBe(false);
+    fetchPolicy.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(Response.json({ enabled: false }));
+    expect(await mgr.notify({ ...reply, force: true })).toBe(false);
+    expect(await mgr.notify({ ...reply, force: true })).toBe(false);
+    expect(showNotification).not.toHaveBeenCalled();
+    policy.revision = 3;
+    expect(await mgr.notify({ ...reply, force: true })).toBe(true);
+    expect(showNotification).toHaveBeenCalledOnce();
+    mgr.dispose();
+  });
+
+  it("claims only eligible smart emergency events in the native process and never falls back to normal delivery", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-02T07:59:00Z"));
+    const policy = { enabled: true, mode: "smart", start: "23:00", end: "08:00", timezone: "UTC", revision: 2 };
+    const hub = { url: "http://localhost", token: "fixture" };
+    const permit = createDesktopNotificationPermission(() => hub);
+    const showNotification = vi.fn(), claims: unknown[] = [];
+    const good = { allowed: true, revision: 2, expiresAt: Date.now() + 3000 };
+    let focused = false, enabled = true, supported = true;
+    const respond = vi.fn().mockResolvedValueOnce(good).mockResolvedValueOnce({ ...good, expiresAt: Date.now() })
+      .mockResolvedValueOnce({ ...good, revision: 1 }).mockResolvedValueOnce({ ...good, allowed: false })
+      .mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ allowed: true })
+      .mockImplementationOnce(async () => { focused = true; return good; });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
+      if (options?.method !== "POST") return Response.json(policy);
+      if (String(url) === "http://localhost/api/quiet-hours/claim" && options.redirect === "error") {
+        claims.push(JSON.parse(String(options.body)));
+      }
+      return Response.json(await respond());
+    });
+    const mgr = createDesktopNotifications({
+      authorize: permit.authorize, isSupported: () => supported, isWindowFocused: () => focused,
+      getPreferences: () => ({ enabled, sound: false }), showNotification, onFocusWindow: vi.fn(),
+    });
+    const id = (i: number) => "quiet-urgent:" + String(i).padStart(64, "0");
+    const send = (i: number) => mgr.notify({ title: "Kulo", eventId: id(i), topicId: "root", force: true, soundOverride: true, dedupeKey: "topic:root" });
+    expect(await send(1)).toBe(true);
+    expect(await send(1)).toBe(false);
+    for (let i = 2; i <= 7; i++) expect(await send(i)).toBe(false);
+    expect(await send(8)).toBe(false);
+    focused = false; enabled = false;
+    expect(await send(9)).toBe(false);
+    enabled = true; supported = false;
+    expect(await send(10)).toBe(false);
+    supported = true; policy.mode = "strict"; policy.revision++;
+    expect(await send(11)).toBe(false);
+    policy.enabled = false; policy.revision++;
+    expect(await send(12)).toBe(false);
+    expect(await mgr.notify({ title: "Kulo", eventId: "quiet-urgent:forged", topicId: "root" })).toBe(false);
+    expect(claims).toEqual(Array.from({ length: 7 }, (_, i) => ({ eventId: id(i + 1), topicId: "root" })));
+    expect(showNotification).toHaveBeenCalledOnce();
+    expect(showNotification.mock.calls[0]![0]).toMatchObject({ silent: true, eventId: id(1) });
+    mgr.dispose();
   });
 
   it("handles notification rules/coalescing/soundOverride, Dock badges, and boot intent queue", () => {
@@ -1197,6 +1340,7 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     const mkNotif = (coalesceMs: number, sound: boolean, onFocusWindow = vi.fn()) => {
       const shown: Array<{ title: string; body?: string; silent: boolean; click: () => void }> = [];
       const mgr = createDesktopNotifications({
+        authorize: deliver => deliver(),
         isSupported: () => true, isWindowFocused: () => focused, getPreferences: () => ({ enabled, sound }),
         coalesceMs, soundCooldownMs: 3_000, now: () => clock,
         showNotification: (p, click) => shown.push({ title: p.title, body: p.body, silent: p.silent, click }), onFocusWindow,

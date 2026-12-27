@@ -10,7 +10,7 @@ export function SettingsNavigation({ page, onSelect }: { page: SettingsPage; onS
   useEffect(() => { setQuery(""); }, [page]);
   const results = findSettingsPages(query);
   const search = t("搜索设置", "Search settings");
-  const selected = page === "assistantProfile" && !query.trim() ? "roles" : page;
+  const selected = page;
   const row = (id: SettingsPage) => (
     <Button key={id} size="sm" variant={id === selected ? "secondary" : "ghost"} aria-current={id === selected ? "page" : undefined}
       className="kulo-settings-navigation-item w-full shrink-0 justify-start gap-2 px-3" onPress={() => onSelect(id)}>

@@ -1283,20 +1283,23 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
 
     const qCh = await createC();
     const qStartH = new Date(qCh.nextRunAt!).getUTCHours();
-    const qEnd = Date.UTC(2026, 3, 6, qStartH + 1);
+    const nextCheck = qCh.nextRunAt! + 30 * MIN;
     const hh = (n: number) => `${String(n).padStart(2, "0")}:00`;
     await harness.commit(async (tx) => {
       (await tx.doc(AssistantDoc)).quietHours = { enabled: true, timezone: "UTC", start: hh(qStartH),
         end: hh(qStartH + 1) };
     }, BG);
     tick(qCh.nextRunAt!);
-    await soon(async () => is((await rec(qCh.id))?.nextRunAt, qEnd));
+    // A quiet window gates notification only. Even after a restart the check stays on its original cadence.
+    await soon(async () => mo(await rec(qCh.id), { lastOutcome: "completed", lastOccurrenceAt: qCh.nextRunAt, nextRunAt: nextCheck }));
+    await root.waitForIdle(BG);
     const lost = (await rec(qCh.id))!.activeTaskId as TaskId;
     await harness.abortTask(lost, BG);
     await harness.waitForTask(lost, BG);
     await sched.reconcile();
-    tick(qEnd);
-    await soon(async () => mo(await rec(qCh.id), { lastOutcome: "completed" }));
+    is((await rec(qCh.id))?.nextRunAt, nextCheck);
+    tick(nextCheck);
+    await soon(async () => mo(await rec(qCh.id), { lastOutcome: "completed", lastOccurrenceAt: nextCheck }));
 
     const db = new DatabaseSync(":memory:");
     initHealthSchemaV2(db);

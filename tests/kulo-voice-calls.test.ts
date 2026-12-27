@@ -200,7 +200,7 @@ async function hubFx(opts: { localEnv?: boolean, autoClose?: boolean, http?: boo
   const { conn, resolveClosed } = mkConn(16000, opts.autoClose ?? true);
   let up: VoiceLiveOpenInput | undefined;
   const openLive = vi.fn(async (i: VoiceLiveOpenInput) => (up = i, conn));
-  const answer = vi.fn((_ctx?: unknown) => textTurn("已处理"));
+  const answer = vi.fn((_ctx?: unknown): ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>> => textTurn("已处理"));
   const f = await createHubFixture({
     prefix: "kulo-vh-", enableLocalEnv: opts.localEnv ?? false, http: opts.http ?? true,
     config: { roles: {} },
@@ -598,14 +598,107 @@ describe("Hub voice integration", () => {
     expect(f.conn.close).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps spoken lookups and silent checks off chat and sends only requested text", async () => {
+    const f = await hubFx({ http: false });
+    await f.enableCall();
+    const call = await f.attachLocal("private-voice");
+    f.emitTx("user", "帮我查明天的天气", "u1");
+    await f.waitTx(call.id);
+    f.answer.mockImplementationOnce(() => textTurn("明天晴朗，二十度"));
+    await f.up().onDelegate({ id: "lookup", text: "明天天气" });
+    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(strC("二十度"), true));
+    expect((await f.root()).messages).toEqual([]);
+    f.answer.mockImplementationOnce(() => textTurn("内部核对结果"));
+    await f.up().onDelegate({ id: "check", text: "核对之前的说法", delivery: "internal" });
+    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(strC("内部核对结果"), false));
+    f.answer.mockImplementationOnce(() => textTurn("完整路线\n1. 北门\n2. 南站"));
+    await f.up().onDelegate({ id: "write", text: "把路线发到聊天", delivery: "chat" });
+    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(strC("完整路线"), true));
+    expect((await f.root()).messages.map(m => m.text)).toEqual(["完整路线\n1. 北门\n2. 南站"]);
+    f.emitTx("assistant", "路线已经发给你了", "a1");
+    await f.hub.voiceCalls.end(call.id, "local");
+    expect((await f.hub.getVoiceCallTranscript("root", call.id)).map(t => t.text)).toEqual(["帮我查明天的天气", "路线已经发给你了"]);
+    const view = await f.root();
+    expect(view.messages.map(m => m.role)).toEqual(["assistant", "system_note"]);
+    noLeak(view.messages, "二十度", "内部核对结果", "路线已经发给你了", "明天的天气");
+    const search = (query: string) => f.hub.searchConversations({ topicId: "root", query, view: "messages" });
+    expect((await search("内部核对结果")).items).toHaveLength(0);
+    expect((await search("明天的天气")).items).toHaveLength(0);
+    expect((await search("完整路线")).items).toHaveLength(1);
+    noLeak((await f.hub.getTopicHistory("root", view.messages.at(-1)!.id)).messages, "内部核对结果", "二十度", "明天的天气");
+    noLeak((await f.hub.getTopicMessageWindow("root", view.messages[0]!.id)).messages, "内部核对结果", "二十度", "路线已经发给你了");
+    await sendAndWait(f.hub, "现在聊别的");
+    expect((await f.root()).messages.slice(-2).map(m => m.text)).toEqual(["现在聊别的", "已处理"]);
+  });
+
+  it("keeps a late spoken answer private across hangup while preserving queued written and typed turns", async () => {
+    const f = await hubFx({ http: false });
+    await f.enableCall();
+    const call = await f.attachLocal("pending");
+    const gate = createDeferred();
+    f.answer.mockImplementationOnce(async () => { await gate.promise; return textTurn("延迟的口头回答"); });
+    f.answer.mockImplementationOnce(() => textTurn("延迟的文字清单"));
+    try {
+      await f.up().onDelegate({ id: "first", text: "告诉我结果", delivery: "voice" });
+      await wf(() => expect(f.answer).toHaveBeenCalledTimes(1));
+      await f.up().onDelegate({ id: "second", text: "再发份清单", delivery: "chat" });
+      await wf(() => expect(f.conn.sendTaskResult).toHaveBeenCalledTimes(2));
+      await f.hub.voiceCalls.end(call.id, "local");
+      await f.hub.sendUserMessage("另外一个问题", { topicId: "root", requestId: "new-topic-message" });
+    } finally { gate.resolve(); }
+    await wf(async () => {
+      const view = await f.root();
+      expect(view.live.busy).toBe(false);
+      expect(view.messages.filter(m => m.role !== "system_note").map(m => m.text)).toEqual(["延迟的文字清单", "另外一个问题", "已处理"]);
+    }, { timeout: 5000 });
+    expect(f.conn.sendNotification).not.toHaveBeenCalled();
+
+    // Once the voice queue has drained, ordinary follow-ups must still be
+    // answered together, including messages from different devices.
+    const next = createDeferred();
+    f.answer.mockImplementationOnce(async () => { await next.promise; return textTurn("开始"); });
+    const send = (text: string) => f.hub.sendUserMessage(text, { topicId: "root", requestId: text, whenBusy: "followUp" });
+    try {
+      await send("重新开始");
+      await wf(() => expect(f.answer).toHaveBeenCalledTimes(4));
+      await send("问题甲");
+      await send("问题乙");
+    } finally { next.resolve(); }
+    await wf(async () => {
+      expect((await f.root()).live.busy).toBe(false);
+      expect(f.answer).toHaveBeenCalledTimes(5);
+      const prompt = js(f.answer.mock.calls.at(-1));
+      expect(prompt).toContain("问题甲");
+      expect(prompt).toContain("问题乙");
+    });
+  });
+
+  it("handles timestamp-only delegations in one pass without exposing control markers", async () => {
+    const f = await hubFx({ http: false });
+    await f.enableCall("openai");
+    const call = await f.attachLocal("native-delivery");
+    f.answer.mockImplementationOnce(() => textTurn("[KULO_CALL_CONTEXT]\n只作参考"));
+    await f.up().onDelegate({ id: "d1", text: "核实一下" });
+    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(strC("只作参考"), false));
+    f.answer.mockImplementationOnce(() => textTurn("[KULO_CALL_TEXT]\n详细清单\n- 水\n- 牛奶"));
+    await f.up().onDelegate({ id: "d2", text: "把清单发给我" });
+    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(strC("详细清单"), true));
+    await f.hub.voiceCalls.end(call.id, "local");
+    const view = await f.root();
+    expect(view.messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["详细清单\n- 水\n- 牛奶"]);
+    noLeak(view.messages, "KULO_CALL_", "只作参考");
+    expect(f.conn.sendNotification).toHaveBeenCalledTimes(2);
+    expect(f.answer).toHaveBeenCalledTimes(2);
+  });
+
   it("route guards, persona/hidden speech, Router delegate, and old failures", async () => {
     const f = await hubFx();
     const api = f.api!;
     eq((await api.get("/api/voice", { token: null })).status, 401);
     eq((await api.put("/api/voice", { expectedRevision: 0, call: { enabled: true, provider: "vertex", modelId: GM, voice: "Kore", apiKey: ADMIN } })).status, 400);
-    await f.hub.identityFiles.save({ file: "identity-agreement.md", expected: (await f.hub.personality.readIdentity()).version, content: "Kulo同伴", summary: "ok", dualSignConfirmed: true });
-    await f.hub.updateRelationship({ expected: (await f.hub.identityFiles.read("relationship.md")).version, content: "用户小林", summary: "ok" });
-    await f.hub.personality.proposeIdentity("未确认人设", "draft");
+    await f.hub.identityFiles.save({ file: "SOUL.md", expected: (await f.hub.personality.readSoul()).version, content: "Kulo同伴", summary: "ok", dualSignConfirmed: true });
+    await f.hub.identityFiles.saveProactivePreferences({ expected: (await f.hub.identityFiles.read("proactive-preferences.md")).version, content: "用户小林", summary: "ok" });
+    await f.hub.personality.proposeSoul("未确认人设", "draft");
     await f.hub.rootConversation.submit({
       type: "write",
       entry: {
@@ -801,7 +894,8 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     const cv = await reopened.hub.rootConversation.context(BG);
     eq(cv.entries.filter(VoiceTranscriptEntry.is).map((e) => e.data), [oc({ callId: sess.id, role: "user", text: "记开会" })]);
     eq(cv.entries.filter(VoiceCallSummaryEntry.is).map((e) => e.data), [oc({ callId: sess.id, turnCount: 1 })]);
-    noLeak(cv.messages, "语音通话", "kulo.voice.summary");
+    has(js(cv.messages), "用户在语音通话中说");
+    noLeak(cv.messages, "kulo.voice.summary");
 
     const arc = await hubFx({ http: false, autoClose: false });
     await arc.enableCall("openai");
@@ -860,7 +954,7 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     const cv = await f.ctx();
     const item = (await f.root()).messages.find((m) => m.voiceSummary?.callId === sess.id);
     eq([cv.entries.some((e) => VoiceCallSummaryEntry.is(e) && e.data.callId === sess.id), item?.role, item?.voiceSummary?.turnCount, item?.voiceSummary?.turns?.length],
-      [true, "system_note", 1, 1]);
+      [true, "system_note", 1, undefined]);
     noLeak(cv.messages, "kulo.voice.summary");
     for (const blob of [cv.entries, await f.state(), item]) noLeak(blob, sKey, vSec);
 

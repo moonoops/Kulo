@@ -41,7 +41,7 @@ import { KuloMediaJobs } from "../media-jobs.js";
 import {
   NATIVE_INLINE_MEDIA_MAX_BYTES, resolveModelInputModalities, resolveNativeAudioTransport, unwrapThinkingModelId,
 } from "../model-native-media.js";
-import { KuloPersonality, relationshipForModel } from "../personality.js";
+import { filterForgottenMarkdown, KuloPersonality } from "../personality.js";
 import { capturePreferences, preferenceInstruction, preferenceMarkdown } from "../memory-preferences.js";
 import { KuloProjects } from "../projects.js";
 import type { KuloProviderManager } from "../providers.js";
@@ -92,7 +92,10 @@ import type { ClusterDirtyKind, HubServiceRegistry } from "./hub-kernel.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
 import { compact } from "./validation.js";
 
+import { HubQuietDelivery } from "../quiet-delivery.js";
+
 export interface HubInternals {
+  quietDelivery: HubQuietDelivery;
   ext: HubExtensionsBundle; providerId: string; models: Models; providerManager: KuloProviderManager | null;
   defaultIdentityDir: string; mainWorkspaceDir: string; settingsStore: LiveSettingsStore;
   releaseProxy: () => Promise<void>; stateOwner: HubStateOwner; bootGate: BootGateStartResult;
@@ -228,7 +231,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
 
   const history = new KuloConversationHistory({ harness, stateDir: config.stateDir, revocations: x => historyRevocations(harness, x) });
   const {
-    assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
+    assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant, quietLarkBinding,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
     assistantWatchRules, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
   } = createHubAssistantAssembly({
@@ -240,8 +243,17 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       ongoingTasks: () => ongoingTasks,
     },
   });
+  _rt.quietDelivery = new HubQuietDelivery({
+    harness, ledger: assistantLedger, ambientModel, defaultProviderId: providerId, redact,
+    getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
+    larkBinding: quietLarkBinding, hubId: () => _rt.androidHubId || config.localEnvId || "kulo-hub",
+    hasListener: hasNotificationListeners, isBlocked: () => _rt.closed || _rt.recovering || _rt.handoverBarrierActive,
+    emit: e => emit(l => l.onNotification?.(e)), emitUrgent: e => emit(l => l.onUrgentPush?.(e)),
+    emitLocalUrgent: e => emit(l => l.onUrgentLocal?.(e)),
+  });
   let pendingNotifReconcile: ReturnType<typeof setImmediate> | null = null;
   onNotifSubscriberAdded = () => {
+    _rt.quietDelivery.sync();
     if (_rt.closed || pendingNotifReconcile) return;
     pendingNotifReconcile = setImmediate(() => {
       pendingNotifReconcile = null;
@@ -347,7 +359,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       }, BG);
       return { ...vc, projectScope, conversationId, ...(cache.live.runFailure ? { priorFailureTaskId: cache.live.runFailure.taskId ?? "router" } : {}) };
     },
-    transcript: (tid, ev, cid, convId, scope, groupId) => rt._recordVoiceTranscript(tid, ev, cid, convId, scope, groupId),
+    transcript: (tid, ev, cid, convId, scope, groupId, video) => rt._recordVoiceTranscript(tid, ev, cid, convId, scope, groupId, video),
     remember: async ({ topicId, conversationId, callId, text, projectScope }) => {
       const { conversation } = await rt._voiceTopic(topicId);
       if (conversationId !== Number(conversation.id)) return;
@@ -460,7 +472,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     onContextUpdated: (cid) => topics?.refreshByConversation(cid),
   });
   const topics: HubTopicManager = new HubTopicManager({
-    ...core, listeners, voiceCalls,
+    ...core, listeners, voiceCalls, quietDelivery: _rt.quietDelivery, markWakeNotified: id => assistantProactiveWake.markWakeNotified(id),
     contextCompaction: {
       isCompacting: cid => contextGuard.isCompacting(cid),
       pruneCommittedBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
@@ -477,7 +489,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     abortMainBrain: cid => mainBrain.runner.abortConversation(cid),
     hasPendingMediaRelay: (cid) => mediaDelivery?.hasPendingRelay(cid) ?? false,
     decorateNotification: (ev, entries, maxId) => {
-      const dec = assistantProactiveWake.decorateTopicNotification(ev, entries, maxId);
+      const dec = assistantProactiveWake.decorateTopicNotification(ev, entries, maxId, true);
       if (dec) assistantEchoSuppressor.recordSelfNotification(dec.summary);
       return dec;
     },
@@ -489,6 +501,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     projection: {
       hydrateMessages: (es, cid, ctx) => projection.hydrateMessages(es, cid, undefined, ctx),
       externalRun: cid => mainBrain?.runner.getProjectionRun(cid),
+      voiceReplies: (val, cid) => projection.voiceReplies(val, cid),
       projectTopicMessages: (val, cid) => projection.projectTopicMessages(val, cid),
       projectTopicLiveState: (val, cid, conv) => projection.projectTopicLiveState(val, cid, conv),
     },
@@ -625,6 +638,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     stateDir: config.stateDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
     memoryRuntime: mr, personality, skills, search, uploads, uiCards,
     voice, mediaJobs, appleHealth, connectionsBridge, mediaDelivery, getAndroidHubId: () => _rt.androidHubId, redact,
+    prepareDeviceAlert: input => _rt.quietDelivery.prepareDeviceAlert(input),
+    canNotify: () => _rt.quietDelivery.canAlert(), permitsAlert: () => _rt.quietDelivery.allowsLocal(),
   });
   _rt.capAssembly = capAssembly;
   const externalClientAdmin = new ExternalClientAdminService({
@@ -717,7 +732,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
           identityFiles.read("proactive-preferences.md", {
             readRevisionFloor: async () => (await harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision ?? 0,
           }),
-          personality.getForgottenTerms(projectId, "relationship"),
+          personality.getForgottenTerms(projectId, "personal"),
         ]);
         const authPrefsRev = data.version.preferencesRevision ?? 0;
         return {
@@ -727,7 +742,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
           lastBackupId: data.lastBackup?.backupId ?? null,
           lastBackup: null,
           proactivePreferencesRevision: authPrefsRev,
-          content: relationshipForModel(data.content, terms),
+          content: filterForgottenMarkdown(data.content, terms),
         };
       },
       writeProactivePreferences: async (req) => {

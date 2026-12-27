@@ -12,9 +12,9 @@ import { createHubFixture, sendAndWait, toolResults, toolTurn } from "./helpers/
 async function setup(suggestion?: string) {
   let prompt = "";
   const f = await createHubFixture({ http: true, orchestrator: ctx => {
-    expect(getCurrentSystemPrompt(ctx.messages)).not.toContain("<kulo_relationship>");
+    expect(getCurrentSystemPrompt(ctx.messages)).not.toContain("<kulo_preferences>");
     prompt = ctx.messages.flatMap(m => m.role === "user" && typeof m.content === "string"
-      && m.content.includes("<kulo_relationship>") ? [m.content] : []).join("\n");
+      && m.content.includes("<kulo_preferences>") ? [m.content] : []).join("\n");
     if (suggestion && !toolResults(ctx).length) return toolTurn("kulo_memory_retain", { content: suggestion, scope: "global" });
     return "收到";
   } });
@@ -110,23 +110,23 @@ describe("built-in preference capture from chat", () => {
   ])("routes a conversational default into a new topic: %s", async text => {
     const { say, get, hub } = await setup();
     await say(text);
-    expect((await hub.connectionManager.snapshot()).connections.filter(c => c.category === "information")).toEqual([]);
+    expect((await hub.connectionManager.snapshot()).connections).toEqual([]);
     const view = await get();
     expect(view.entries).toMatchObject([{ text: expect.stringContaining("燕麦拿铁，不加糖"), sources: [{ quote: text }] }]);
     expect(await say("按我的口味会点什么？")).toContain("燕麦拿铁，不加糖");
   });
 
-  it("keeps labeled cards, personal data and protected texts on their original paths", async () => {
+  it("does not create reference cards while keeping personal data and protected texts out of preferences", async () => {
     const { say, get, hub } = await setup();
     await say("请记住我的饮食偏好：不吃芹菜");
     await say("请记住我的办公室地址是合成路一号");
-    const cards = (await hub.connectionManager.snapshot()).connections.filter(c => c.category === "information");
-    expect(cards.map(c => c.name).sort()).toEqual(["办公室地址", "饮食偏好"]);
+    expect((await hub.connectionManager.snapshot()).connections).toEqual([]);
+    expect((await get()).entries).toMatchObject([{ text: expect.stringContaining("不吃芹菜") }]);
     await say("记住我有食物过敏");
     const marker = randomUUID();
     hub.connectionManager.rememberSecrets([marker]);
     await say("记住我的口味偏好是" + marker);
-    expect(await get()).toMatchObject({ entries: [], proposals: [] });
+    expect((await get()).entries.some(e => e.text.includes("办公室地址") || e.text.includes("食物过敏") || e.text.includes(marker))).toBe(false);
     expect(await say("我的口味偏好是什么？")).not.toContain(marker);
   });
 

@@ -2,14 +2,13 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type {
-  IdentityProposal, IdentityRead, IdentitySaved, KuloLanguage,
-  PersonalitySettings, PersonalitySnapshot, RelationshipRollbackRequest, RelationshipWriteRequest,
+  SoulProposal, IdentityRead, KuloLanguage, PersonalitySettings, PersonalitySnapshot,
 } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { plainJson, type MemoryCallerContext } from "./memory-helpers.js";
-import { IDENTITY_AGREEMENT_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
+import { SOUL_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import { PersonalityDoc, forgottenForScope, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 import { KuloStateDoc } from "./state.js";
 import { purgeWorkspaceMemory } from "./workspace-memory-state.js";
@@ -20,12 +19,12 @@ const ASCII_WORD_RE = /^[a-z0-9][a-z0-9 _.-]*[a-z0-9]$|^[a-z0-9]{2,}$/i;
 
 export interface MemoryForgetHost {
   addForgottenTerm: (term: string, reason?: string) => Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }>;
-  forgetFromRelationship: (term: string, reason?: string) => Promise<{ removedLines: number }>;
+  forgetFromPersonalDocs: (term: string, reason?: string) => Promise<{ removedLines: number }>;
   forgetFromWorkingMemory?: (term: string, reason?: string) => Promise<{ removedRecords: number }>;
   forgetFromBuiltinMemory?: (term: string) => Promise<{ removedRecords: number }>;
 }
 export interface MemoryForgetOutcome {
-  term: string; tombstoneAdded: boolean; totalForgottenTerms: number; relationshipRemovedLines: number; relationshipFilePreserved: true;
+  term: string; tombstoneAdded: boolean; totalForgottenTerms: number; removedPreferenceLines: number;
   workingMemoryRemovedRecords?: number; builtinMemoryRemovedRecords?: number;
 }
 
@@ -45,7 +44,7 @@ export function matchesForgottenTerm(text: string, term: string): boolean {
 export const findMatchingForgottenTerm = (text: string, terms: readonly ForgottenTermEntry[]) =>
   terms.find((e) => matchesForgottenTerm(text, e.term));
 
-function filterRelationshipLines(markdown: string, terms: readonly string[], hideRevoked = false) {
+function filterForgottenLines(markdown: string, terms: readonly string[], hideRevoked = false) {
   // Include headings and formatted text. A rollback can restore a previously revoked line.
   const plain = (text: string) => text.normalize("NFKC").replace(/[\u200b-\u200d\ufeff*`~]|__/g, "").replace(/\s+/g, " ").trim();
   const needles = terms.map(term => ({ term, plain: plain(term) }));
@@ -60,30 +59,11 @@ function filterRelationshipLines(markdown: string, terms: readonly string[], hid
   if (!removedLines) return { content: markdown, removedLines };
   return { content: kept.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + (markdown.endsWith("\n") ? "\n" : ""), removedLines };
 }
-export const stripForgottenLinesFromMarkdown = (markdown: string, term: string) => filterRelationshipLines(markdown, [term]);
+export const stripForgottenLinesFromMarkdown = (markdown: string, term: string) => filterForgottenLines(markdown, [term]);
 export const stripAllForgottenTermsFromMarkdown = (markdown: string, terms: readonly ForgottenTermEntry[]) =>
-  filterRelationshipLines(markdown, terms.map(e => e.term));
-export const relationshipForModel = (markdown: string, terms: readonly ForgottenTermEntry[]) =>
-  filterRelationshipLines(markdown, terms.map(e => e.term), true).content;
-
-const substantiveLines = (md: string): string[] =>
-  md.replace(/\r\n?/g, "\n").split("\n")
-    .map((l) => l.replace(/^[-*+]\s+/, "").replace(/^\d+[.)]\s+/, "").trim())
-    .filter((l) => l.length >= 4 && !l.startsWith("#") && !/^[-*_]{3,}$/.test(l));
-
-export function checkRelationshipAntiWipe(previous: string, next: string): { blocked: boolean; reason?: string } {
-  const oldLines = substantiveLines(previous);
-  if (oldLines.length < 8 || next.trim().length >= previous.trim().length * 0.6) return { blocked: false };
-  const newLines = substantiveLines(next).map((l) => l.toLowerCase());
-  const fullLower = next.trim().toLowerCase().replace(/\s+/g, " ");
-  const missing = oldLines.filter((old) => {
-    const norm = old.toLowerCase().replace(/\s+/g, " ");
-    if (fullLower.includes(norm)) return false;
-    const toks = norm.match(/[\p{Script=Han}]{2,}|[a-z0-9_-]{3,}/gu) ?? [];
-    return !toks.length || Math.max(0, ...newLines.map((c) => toks.filter((t) => c.includes(t)).length)) / toks.length < 0.6;
-  }).length;
-  return missing / oldLines.length > 0.5 ? { blocked: true, reason: "检测到协作关系大幅删减，已自动保留原文档" } : { blocked: false };
-}
+  filterForgottenLines(markdown, terms.map(e => e.term));
+export const filterForgottenMarkdown = (markdown: string, terms: readonly ForgottenTermEntry[]) =>
+  filterForgottenLines(markdown, terms.map(e => e.term), true).content;
 
 export async function executeMemoryForget(o: {
   term: string; reason?: string; host: MemoryForgetHost; caller: MemoryCallerContext; signal?: AbortSignal;
@@ -93,12 +73,12 @@ export async function executeMemoryForget(o: {
   const cleanReason = o.reason?.trim().slice(0, 200) || undefined;
   const { host } = o;
   const tombstone = await host.addForgottenTerm(term, cleanReason);
-  const rel = await host.forgetFromRelationship(term, cleanReason);
+  const prefs = await host.forgetFromPersonalDocs(term, cleanReason);
   const wm = await host.forgetFromWorkingMemory?.(term, cleanReason);
   const builtin = await host.forgetFromBuiltinMemory?.(term);
   return compact({
     term: tombstone.entry.term, tombstoneAdded: tombstone.added, totalForgottenTerms: tombstone.total,
-    relationshipRemovedLines: rel.removedLines, relationshipFilePreserved: true as const,
+    removedPreferenceLines: prefs.removedLines,
     workingMemoryRemovedRecords: wm?.removedRecords,
     builtinMemoryRemovedRecords: builtin?.removedRecords,
   });
@@ -133,27 +113,35 @@ function validateText(value: unknown, label: string, byteLimit: number): string 
   return value;
 }
 function parseSettings(value: unknown): PersonalitySettings {
-  if (!isRecord(value) || !isRecord(value.relationshipUpdate) || typeof value.recentWorkEnabled !== "boolean") invalid("个性设置无效。");
-  const r = value.relationshipUpdate;
-  if (typeof r.enabled !== "boolean" || typeof r.intervalDays !== "number" || !Number.isInteger(r.intervalDays) || r.intervalDays < 1 || r.intervalDays > 365) {
-    invalid("请设置有效的更新间隔。");
+  if (!isRecord(value) || typeof value.recentWorkEnabled !== "boolean") invalid("个性设置无效。");
+  // Tolerate legacy mobile clients sending `relationshipUpdate: { enabled: false, ... }`.
+  if (value.relationshipUpdate !== undefined) {
+    if (!isRecord(value.relationshipUpdate) || typeof value.relationshipUpdate.enabled !== "boolean") invalid("个性设置无效。");
+    if (value.relationshipUpdate.enabled) invalid("旧版协作关系自动更新已停用。");
   }
-  if (r.enabled) invalid("协作关系已改为手动维护，请在设置中审阅并保存。");
-  return { relationshipUpdate: { enabled: false, intervalDays: r.intervalDays }, recentWorkEnabled: value.recentWorkEnabled };
+  return { recentWorkEnabled: value.recentWorkEnabled };
 }
 
-function hasLegacyReview(state: PersonalityState): boolean {
-  const schedule = state.settings.relationshipUpdate;
-  return schedule.enabled || Object.hasOwn(schedule, "time") || Object.hasOwn(schedule, "timeZone")
-    || !!state.pendingUpdate || state.relationshipStatus.nextRunAt != null;
+type LegacyPersonalityState = PersonalityState & {
+  settings: PersonalitySettings & { relationshipUpdate?: unknown };
+  relationshipStatus?: unknown;
+  pendingUpdate?: unknown;
+  sourceCursor?: unknown;
+};
+
+function hasLegacyFields(state: LegacyPersonalityState): boolean {
+  return Object.hasOwn(state.settings, "relationshipUpdate")
+    || Object.hasOwn(state, "relationshipStatus")
+    || Object.hasOwn(state, "pendingUpdate")
+    || Object.hasOwn(state, "sourceCursor");
 }
 
-function retireLegacyReview(state: PersonalityState): void {
-  if (!hasLegacyReview(state)) return;
-  // Never replay a machine-generated draft into the user-owned file, even on recovery.
-  state.settings.relationshipUpdate = { enabled: false, intervalDays: state.settings.relationshipUpdate.intervalDays };
-  state.relationshipStatus.nextRunAt = null;
-  state.pendingUpdate = null;
+function stripLegacyFields(state: LegacyPersonalityState): void {
+  if (!hasLegacyFields(state)) return;
+  delete state.settings.relationshipUpdate;
+  delete state.relationshipStatus;
+  delete state.pendingUpdate;
+  delete state.sourceCursor;
   state.revision++;
 }
 
@@ -172,28 +160,28 @@ export class KuloPersonality {
   async #state(): Promise<PersonalityState> {
     const state = await this.#o.harness.snapshot(PersonalityDoc, BG);
     if (!state) return plainJson(PersonalityDoc.definition.initial());
-    if (!hasLegacyReview(state)) return plainJson(state);
-    await this.#commit(retireLegacyReview);
+    if (!hasLegacyFields(state as LegacyPersonalityState)) return plainJson(state);
+    await this.#commit((s) => stripLegacyFields(s as LegacyPersonalityState));
     return plainJson((await this.#o.harness.snapshot(PersonalityDoc, BG))!);
   }
   async snapshot(): Promise<PersonalitySnapshot> {
     return this.#snapshotFrom(await this.#state());
   }
   async #snapshotFrom(state: PersonalityState): Promise<PersonalitySnapshot> {
-    const proposal = state.identityProposal;
+    const proposal = state.soulProposal;
     if (proposal) {
-      const canonical = await this.#o.identityFiles.read(IDENTITY_AGREEMENT_FILE);
+      const canonical = await this.#o.identityFiles.read(SOUL_FILE);
       if (canonical.exists && canonical.content === proposal.content) {
         await this.#commit((latest) => {
-          if (latest.identityProposal?.id === proposal.id) latest.identityProposal = null;
+          if (latest.soulProposal?.id === proposal.id) latest.soulProposal = null;
         });
         state = await this.#state();
       }
     }
-    return { revision: state.revision, settings: state.settings, relationshipStatus: state.relationshipStatus, identityProposal: state.identityProposal };
+    return { revision: state.revision, settings: { recentWorkEnabled: state.settings.recentWorkEnabled }, soulProposal: state.soulProposal };
   }
   async start(): Promise<void> {
-    await this.#commit(retireLegacyReview);
+    await this.#commit((s) => stripLegacyFields(s as LegacyPersonalityState));
   }
   async close(): Promise<void> {
     await this.#q.drain();
@@ -204,63 +192,49 @@ export class KuloPersonality {
     return this.#q.run(async () => {
       await this.#commit((state) => {
         if (expectedRevision !== state.revision) throw new PersonalityError(409, "personality_conflict", "个性设置已更新，当前草稿已保留。");
-        if (JSON.stringify(state.settings) === JSON.stringify(next)) return;
+        if (state.settings.recentWorkEnabled === next.recentWorkEnabled) return;
         Object.assign(state, { settings: plainJson(next), revision: state.revision + 1 });
       });
       await this.#changed();
       return this.snapshot();
     });
   }
-  readIdentity(options?: { language?: KuloLanguage }): Promise<IdentityRead> {
-    return this.#o.identityFiles.read(IDENTITY_AGREEMENT_FILE, options);
+  readSoul(options?: { language?: KuloLanguage }): Promise<IdentityRead> {
+    return this.#o.identityFiles.read(SOUL_FILE, options);
   }
-  async context(projectId?: string): Promise<{ identityAgreement: string; relationship: string; proactivePreferences?: string; recentWorkEnabled: boolean }> {
-    const [identity, relationship, proactivePrefs] = await Promise.all([
-      this.readIdentity(), this.#o.identityFiles.read("relationship.md"), this.#o.identityFiles.read(PROACTIVE_PREFERENCES_FILE),
+  async context(projectId?: string): Promise<{ soul: string; proactivePreferences?: string; recentWorkEnabled: boolean }> {
+    const [identity, proactivePrefs] = await Promise.all([
+      this.readSoul(), this.#o.identityFiles.read(PROACTIVE_PREFERENCES_FILE),
     ]);
-    const state = await this.#state(), terms = forgottenForScope(state, projectId, "relationship");
+    const state = await this.#state(), terms = forgottenForScope(state, projectId, "personal");
     const filteredPrefs = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, proactivePrefs.content)
-      ? "" : relationshipForModel(proactivePrefs.content, terms);
+      ? "" : filterForgottenMarkdown(proactivePrefs.content, terms);
     const cleanPrefs = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, filteredPrefs) ? "" : filteredPrefs.trim();
     return compact({
-      identityAgreement: identity.content,
-      relationship: relationshipForModel(relationship.content, terms),
+      soul: identity.content,
       proactivePreferences: cleanPrefs || undefined,
       recentWorkEnabled: state.settings.recentWorkEnabled,
     });
   }
-  async proposeIdentity(content: string, summary: string): Promise<IdentityProposal> {
-    content = validateText(content, "身份约定", 65_536);
+  async proposeSoul(content: string, summary: string): Promise<SoulProposal> {
+    content = validateText(content, "SOUL.md", 65_536);
     summary = validateText(summary, "修改说明", 2_000).trim();
     if (!summary || [...summary].length > 500) invalid("修改说明不能为空且不超过 500 字。");
-    const proposal: IdentityProposal = { id: randomUUID(), content, summary, expected: (await this.readIdentity()).version };
-    await this.#commit((s) => void (s.identityProposal = proposal));
+    const proposal: SoulProposal = { id: randomUUID(), content, summary, expected: (await this.readSoul()).version };
+    await this.#commit((s) => void (s.soulProposal = proposal));
     await this.#changed();
     return proposal;
   }
-  async dismissIdentityProposal(id: string): Promise<PersonalitySnapshot> {
+  async dismissSoulProposal(id: string): Promise<PersonalitySnapshot> {
     await this.#commit((s) => {
-      if (s.identityProposal && s.identityProposal.id !== id) throw new PersonalityError(409, "personality_conflict", "身份修改建议已更新，请重新加载。");
-      s.identityProposal = null;
+      if (s.soulProposal && s.soulProposal.id !== id) throw new PersonalityError(409, "personality_conflict", "SOUL 修改建议已更新，请重新加载。");
+      s.soulProposal = null;
     });
     await this.#changed();
     return this.snapshot();
   }
 
-  #mutateRel = (op: () => Promise<IdentitySaved>): Promise<IdentitySaved> =>
-    this.#q.run(async () => {
-      const saved = await op();
-      if (!saved.unchanged) await this.#commit((s) => void (s.relationshipStatus.lastUpdatedAt = this.#now()));
-      await this.#changed();
-      return saved;
-    });
-  saveRelationship(request: RelationshipWriteRequest): Promise<IdentitySaved> {
-    return this.#mutateRel(() => this.#o.identityFiles.saveRelationship(request));
-  }
-  rollbackRelationship(request: RelationshipRollbackRequest): Promise<IdentitySaved> {
-    return this.#mutateRel(() => this.#o.identityFiles.rollbackRelationship(request));
-  }
-  async getForgottenTerms(projectId?: string, source?: "relationship"): Promise<ForgottenTermEntry[]> {
+  async getForgottenTerms(projectId?: string, source?: "personal" | "relationship"): Promise<ForgottenTermEntry[]> {
     return plainJson(forgottenForScope(await this.#state(), projectId, source));
   }
   addForgottenTerm(rawTerm: string, reason?: string): Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }> {
@@ -279,13 +253,12 @@ export class KuloPersonality {
       return outcome;
     });
   }
-  async forgetFromRelationship(term: string, reason?: string): Promise<{ removedLines: number }> {
+  async forgetFromPersonalDocs(term: string, reason?: string): Promise<{ removedLines: number }> {
     // The tombstone masks current and future reads, even after a user rollback or a directory change.
     await this.addForgottenTerm(term, reason);
-    const [rel, prefs] = await Promise.all([this.#o.identityFiles.read("relationship.md"), this.#o.identityFiles.read(PROACTIVE_PREFERENCES_FILE)]);
+    const prefs = await this.#o.identityFiles.read(PROACTIVE_PREFERENCES_FILE);
     return {
-      removedLines: (rel.exists ? stripForgottenLinesFromMarkdown(rel.content, term).removedLines : 0)
-        + (prefs.exists ? stripForgottenLinesFromMarkdown(prefs.content, term).removedLines : 0),
+      removedLines: prefs.exists ? stripForgottenLinesFromMarkdown(prefs.content, term).removedLines : 0,
     };
   }
 }

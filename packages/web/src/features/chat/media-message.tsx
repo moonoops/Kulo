@@ -5,6 +5,7 @@ import { resolveAssetUrl } from "../../kulo-api";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { AssetImageGallery, FileMessage, safeContentUrl, type PreviewableImage } from "./asset-preview";
+import { FileIcon } from "./file-icon";
 import { InlineDiagram } from "./inline-diagram";
 import { listenAll } from "./message-motion";
 import "./chat-content.css";
@@ -255,6 +256,7 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
         </div>
       )}
       <Card.Header className="kulo-chat-media-header">
+        <FileIcon file={asset} size={36} />
         <div className="kulo-chat-media-heading">
           <span className="kulo-chat-media-kind">{vid ? tr("视频", "Video") : tr("音频", "Audio")}</span>
           <Card.Title className="kulo-chat-media-title kulo-chat-truncate">{asset.name}</Card.Title>

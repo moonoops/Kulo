@@ -11,7 +11,7 @@ import { BackstageBudgetDoc, observeAssistantConnectorEpochs } from "../packages
 import { LarkConnectorService } from "../packages/hub/src/connectors/lark-connector.js";
 import { checkBackstageReadyAndAuthorized, hasExplicitBackstageConfigIntent, inspectDirectBackstageGrant } from "../packages/hub/src/core/hub-superagent-wiring.js";
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
-import { CONTINUITY_HIGHWATER_FILENAME, freezeOnBackupRestoreInTx, GoalConvergenceDoc, proposeRelationshipEvolutionInTx, readContinuityHighwater, reserveGoalWaveStepInTx, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
+import { CONTINUITY_HIGHWATER_FILENAME, freezeOnBackupRestoreInTx, GoalConvergenceDoc, readContinuityHighwater, reserveGoalWaveStepInTx, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
 import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
@@ -86,8 +86,8 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const rootCid = Number(hub.rootConversation.id), now = Date.now();
     const pres = hub.getSettingsView().blocks.presentation;
     await hub.updateSettingsBlock("presentation", pres.revision, { ...pres.value, userName: "阿卡", language: "zh-CN" });
-    const rel0 = await hub.identityFiles.read("relationship.md");
-    await hub.personality.saveRelationship({ expected: rel0.version, content: "# 协作关系\n- 称呼我阿卡，结论先行\n- 旧项目禁忌词暗影计划\n", summary: "偏好与历史词条" });
+    const prefs0 = await hub.identityFiles.read("proactive-preferences.md");
+    await hub.identityFiles.saveProactivePreferences({ expected: prefs0.version, content: "# 主动提醒偏好\n- 称呼我阿卡，结论先行\n- 旧项目禁忌词暗影计划\n", summary: "偏好与历史词条" });
     await hub.personality.addForgottenTerm("暗影计划");
 
     await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
@@ -204,7 +204,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect(p2?.llmCalls).toBe(0);
   });
 
-  it("3. P3 Startup backup-restore highwater freeze + kulo_task_board tool layer without step_output_json: blocks frozen check_back resume, verifies real persisted Worker ticket/upload asset, and applies cross-turn relationship.md diff", async () => {
+  it("3. P3 Startup backup-restore highwater freeze + kulo_task_board tool layer without step_output_json: blocks frozen check_back resume and verifies real persisted Worker ticket/upload asset", async () => {
     const stateDir = useTempDir("kulo-p3-boot-state-"), workspaceDir = useTempDir("kulo-p3-boot-ws-"), identityDir = useTempDir("kulo-p3-boot-id-");
     const backupSqlite = path.join(useTempDir("kulo-p3-snap-"), "kulo-backup.sqlite");
 
@@ -247,8 +247,8 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       await hub2.close(BG);
     }
 
-    let phase: "try_frozen_cb" | "reconfirm_and_wave" | "propose_rel" | "confirm_rel" | "idle" = "idle";
-    let proposalId = "", proposalToken = "", proposalPayloadHash = "", seenResults = 0, inspectedBoardSchema: Record<string, unknown> | undefined;
+    let phase: "try_frozen_cb" | "reconfirm_and_wave" | "idle" = "idle";
+    let seenResults = 0, inspectedBoardSchema: Record<string, unknown> | undefined;
     const toolLog: Record<string, string> = {};
     const fx = await createHubFixture({
       prefix: "kulo-p3-tools-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
@@ -269,24 +269,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
           toolLog.reconfirm = toolResultText(results[0]!); toolLog.advance = toolResultText(results[1]!);
           seenResults += results.length; phase = "idle"; return textTurn("波次已解冻并收敛完成");
         }
-        if (phase === "propose_rel") {
-          if (results.length === 0) {
-            return toolTurn("kulo_task_board", {
-              action: "propose_relationship_evolution", note: "记录用户确认的汇报格式偏好",
-              facts_json: JSON.stringify([{ id: "f1", text: "每周发布复盘统一先给三行摘要再附链接", epistemic: "confirmed", sourceKind: "user_entry" }]),
-            });
-          }
-          const out = JSON.parse(toolResultText(results[0]!)) as { proposal: { id: string; unifiedDiff: string; confirmToken: string; payloadHash: string } };
-          proposalId = out.proposal.id; proposalToken = out.proposal.confirmToken; proposalPayloadHash = out.proposal.payloadHash;
-          toolLog.relDiff = out.proposal.unifiedDiff; seenResults += results.length; phase = "idle"; return textTurn("已生成预览");
-        }
-        if (results.length === 0) {
-          return toolTurn("kulo_task_board", {
-            action: "confirm_relationship_evolution", proposal_id: proposalId,
-            confirm_token: proposalToken, expected_payload_hash: proposalPayloadHash,
-          });
-        }
-        toolLog.relConfirm = toolResultText(results[0]!); seenResults += results.length; phase = "idle"; return textTurn("已写入 relationship.md");
+        return textTurn("OK");
       },
     });
 
@@ -325,16 +308,6 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect(advParsed.settled.outcome).toBe("accepted");
     expect(advParsed.settled.goalCompleted).toBe(true);
     expect(advParsed.settled.plan.waves[0]?.waveSteps[0]?.assetId).toBeTruthy();
-
-    phase = "propose_rel";
-    await sendAndWait(fx.hub, "帮我把每周发布复盘先给三行摘要的习惯整理个预览");
-    expect(proposalId).toBeTruthy();
-    expect((await fx.hub.identityFiles.read("relationship.md")).exists).toBe(false);
-
-    phase = "confirm_rel";
-    await sendAndWait(fx.hub, "确认同意应用这条协作关系更新");
-    await waitFor(async () => (await fx.hub.identityFiles.read("relationship.md")).exists);
-    expect((await fx.hub.identityFiles.read("relationship.md")).content).toContain("每周发布复盘统一先给三行摘要再附链接");
   });
 
   it("4. P3-01/P3-03/P3-05/MF-1 production wave verification: transferred member Goal creates wave plan, missing/fake evidence never synthesizes 'ready', post-reserve runner throw settles in_flight, and verifyExternalEffectInHub enforces durable receipts", async () => {
@@ -490,7 +463,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s4", "ticket:tk-outward-4:connector_write:lark-post-777"))).status).toBe("applied");
   });
 
-  it("5. MF-4 & P2-01/P2-03 backstage safety: 0 ungranted LLM calls, configure_backstage gate, <=4/day real-clock backlog cap, atomic mid-inference revocation/forgottenTerm cancel with 0 pub & 'skipped', quiet deferral, retry on preemption, and member wake_owner forwarding", async () => {
+  it("5. MF-4 & P2-01/P2-03 backstage safety: 0 ungranted LLM calls, configure_backstage gate, real-clock backstage usage tracking, atomic mid-inference revocation/forgottenTerm cancel with 0 pub & 'skipped', quiet deferral, retry on preemption, and member wake_owner forwarding", async () => {
     let llmCalls = 0;
     let onInferenceHook: (() => Promise<void>) | undefined;
     let nextVerdict: Record<string, unknown> = {
@@ -561,16 +534,16 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     }) as { mode: string };
     expect(cfgRes.mode).toBe("active");
 
-    // (c) Real wall-clock daily cap (`<= 4/day`): 7 unrequested backlog wakes with historical `ev.at` across 7 old days make at most 4 LLM calls!
+    // (c) Distinct backlog wakes are all reviewed. Count them on the day of the model call, independent of historical event times.
     nextVerdict = { outcome: "silent_decided", disposition: "record", whyEvidence: "旧消息归档", whyDelivery: "静默" };
     for (let i = 0; i < 7; i++) {
       await hub._rt.superagent.handleKuloBackstageWake({
         key: `backlog-${i}`, summary: `历史积压消息 #${i}`, at: now - (i + 1) * 86_400_000, generation: 1, idempotencyKey: `backlog-${i}:1`,
       });
     }
-    expect(llmCalls).toBe(4);
+    expect(llmCalls).toBe(7);
     const budgetSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
-    expect(Object.values(budgetSnap?.buckets ?? {})[0]?.unrequestedCalls).toBe(4);
+    expect(Object.values(budgetSnap?.buckets ?? {}).map(b => b.unrequestedCalls)).toEqual([7]);
 
     // (d) MF-4 Atomic mid-inference revocation: deleting source event OR adding forgottenTerm while model inference is in flight produces 0 publications, 0 notifications & `{ status: "skipped" }`!
     const emitSpy = vi.spyOn(hub.assistantProactiveWake, "emitCardAlertNotification");
@@ -612,7 +585,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     nextVerdict = { outcome: "publish_requested", disposition: "deliver", draftText: "压测指标已达标，明早可继续。", whyEvidence: "压测通过", whyDelivery: "明早提醒" };
     const utcH = new Date().getUTCHours(), pad2 = (n: number) => String(n).padStart(2, "0");
     await hub.harness.commit(async (tx) => {
-      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: true, start: `${pad2((utcH + 23) % 24)}:00`, end: `${pad2((utcH + 5) % 24)}:00`, timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: true, start: `${pad2((utcH + 23) % 24)}:00`, end: `${pad2((utcH + 5) % 24)}:00`, timezone: "UTC", mode: "strict", revision: 1 });
     }, BG);
     const quietWake = await mkLiveWake("quiet-req", true, "压测指标已达标");
     const outQuiet = await hub._rt.superagent.executeCoordinatorWake(quietWake.wake);
@@ -1010,6 +983,15 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const alertCount = () => emittedNotifs.filter((n) => (n as { kind?: unknown }).kind === "assistant_alert").length;
     const pubCount = async () => (await hub.rootConversation.entries({ order: "ascending" }, 300, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
 
+    // Keep the persisted rule, final notification gate and deferred queue in sync across the clock jump.
+    async function setStrictWindow(enabled: boolean) {
+      const current = (await hub.assistantWatchRules.list()).quietHours!;
+      return hub.assistantWatchRules.setQuietHours({
+        enabled, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: current.revision,
+      });
+    }
+    await setStrictWindow(false);
+
     // --- (1) P2-01: `"请将后台审议设置为影子模式，禁止收费"` with `active + granted` throws 403; switching back to `shadow` after cost grant makes 0 model calls! ---
     const { shadowForbidEid, grantActiveEid, backToShadowEid } = await hub.harness.commit(async (tx) => {
       (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] };
@@ -1078,7 +1060,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect(await hub._rt.superagent.handleKuloBackstageWake(cbEv)).toBe(true);
     expect(await pubCount()).toBe(pubsBeforeCbPub + 1);
 
-    // --- (3) R4-03: Quiet hours 23:00-08:00 UTC (`allowWatchRules: true`), trigger at 22:59:30, rule expires at 23:00:00, review returns at 23:01:00 ---
+    // --- (3) R4-03: Strict hours 23:00-08:00 UTC, trigger at 22:59:30, review returns at 23:01:00 ---
     const t225930 = Date.UTC(2026, 11, 25, 22, 59, 30);
     const t230000 = Date.UTC(2026, 11, 25, 23, 0, 0);
     const t230100 = Date.UTC(2026, 11, 25, 23, 1, 0);
@@ -1086,10 +1068,10 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(t225930);
+      await setStrictWindow(true);
       let rOnceExp!: P.AssistantWatchRule, rContExp!: P.AssistantWatchRule, rOnceValid!: P.AssistantWatchRule;
       await hub.harness.commit(async (tx) => {
         const asst = await tx.doc(AssistantDoc);
-        setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true });
         rOnceExp = createWatchRuleInDoc(asst, { label: "一次性23点过期", mode: "once", apps: ["lark"], keywords: ["MARKER_ONCE_EXP"], expiresAt: t230000, targetTopicId: "root" }, t225930);
         rContExp = createWatchRuleInDoc(asst, { label: "持续23点过期", mode: "continuous", apps: ["lark"], keywords: ["MARKER_CONT_EXP"], expiresAt: t230000, targetTopicId: "root" }, t225930);
         rOnceValid = createWatchRuleInDoc(asst, { label: "一次性23点半有效", mode: "once", apps: ["lark"], keywords: ["MARKER_ONCE_VALID"], expiresAt: t233000, targetTopicId: "root" }, t225930);
@@ -1135,18 +1117,15 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
 
       vi.setSystemTime(t225930);
       const outOnceValid = await hub._rt.superagent.executeCoordinatorWake(await mkTimedWake("MARKER_ONCE_VALID", rOnceValid));
-      expect(outOnceValid.status).toBe("woken");
-      expect(await pubCount()).toBe(pubs0 + 1);
-      expect(alertCount()).toBe(alerts0 + 1);
+      expect(outOnceValid.status).toBe("skipped");
+      expect(await pubCount()).toBe(pubs0);
+      expect(alertCount()).toBe(alerts0);
       const recOnceValid = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:MARKER_ONCE_VALID");
-      expect(recOnceValid?.deliveryStatus).toBe("published");
+      expect(recOnceValid?.deliveryStatus).toBe("deferred");
     } finally {
       vi.useRealTimers();
     }
-    await hub.harness.commit(async (tx) => {
-      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: false, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
-    }, BG);
-    await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+    await setStrictWindow(false);
 
     // --- (4) P2-02: `fetchAuthorizedEvidence` with omitted `sourceApps` while Lark rotates `[a,b] -> [a] -> [a,b]` during `searchDigests` blocks old `lark:b` digest! ---
     const bDigestEv = await hub.assistantLedger.ingestBatch("local", {
@@ -1260,8 +1239,11 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       : { outcome: "publish_requested", disposition: "deliver", draftText: "合同附录已在邮件确认签署。", whyEvidence: "Spark 证实", whyDelivery: "提醒推进" });
     const suppSurviveWake = await mkSimpleWake("SUPP_SPARK_SURVIVE", true);
     const outSuppSurvive = await hub._rt.superagent.executeCoordinatorWake(suppSurviveWake.wake);
-    expect(outSuppSurvive.status).toBe("woken");
     const recSuppSurvive = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:SUPP_SPARK_SURVIVE");
+    expect(perTitleCalls.get("SUPP_SPARK_SURVIVE")).toBe(2);
+    expect(recSuppSurvive?.deliveryStatus).toBe("published");
+    expect(outSuppSurvive.status).toBe("woken");
+    expect(recSuppSurvive?.notifiedAt).toBeDefined();
     expect(recSuppSurvive?.sourceEpochs?.["supp_auth:spark"]).toBeTruthy();
     expect(recSuppSurvive?.sourceEpochs?.["supp_obs:spark"]).toBeTruthy();
 
@@ -2107,77 +2089,10 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       }
     }
 
-    // --- (5) P3-06: Production `kulo_task_board` (`confirm_relationship_evolution`) rejects `"我并未批准这条协作关系提案。"` (`403`) AND idempotently completes cross-turn `applying` Proposal A even when Proposal B is `pending_confirmation`! ---
-    const relInit = await hub.identityFiles.read("relationship.md");
-    const relBase = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n";
-    const relSaved = await hub.identityFiles.saveRelationship({ expected: relInit.version, content: relBase, summary: "init-r9-wiring" });
-    const propSeedEid = await appendUserInConv(rootCid, "把架构图先行习惯生成协作关系提案", "req-r9-prop-seed", Date.now());
-    const propA = await hub.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: propSeedEid, currentContent: relBase,
-      expectedSha256: relSaved.version.sha256, directoryRevision: relSaved.version.directoryRevision,
-      summary: "架构评审先给模块边界图", facts: [{ text: "架构评审统一先给模块边界图再展开实现细节", epistemic: "confirmed", sourceKind: "user_entry" }], now: Date.now(),
-    }), BG);
-
-    // Negation `"我并未批准这条协作关系提案。"` via real `kulo_task_board` tool MUST reject with `403`!
-    lastBoardErrors.length = 0;
-    nextBoardArgs = {
-      action: "confirm_relationship_evolution", proposal_id: propA.id,
-      confirm_token: propA.confirmToken, expected_payload_hash: propA.payloadHash,
-    };
-    await sendAndWait(hub, "我并未批准这条协作关系提案。");
-    expect(lastBoardErrors).toHaveLength(1);
-    expect(lastBoardErrors[0]).not.toContain("unknown field");
-    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[propA.id]?.status).toBe("pending_confirmation");
-
-    // Turn 1: User approves Proposal A (`E1`), disk `relationship.md` is written, post-disk commit fails leaving `propA.status === "applying"`!
-    const approveAEid = await appendUserInConv(rootCid, "确认同意应用这条协作关系提案", "req-r9-approve-a", Date.now());
-    const origSaveRel = hub.identityFiles.saveRelationship.bind(hub.identityFiles);
-    const origHarnessCommit = hub.harness.commit.bind(hub.harness);
-    let failPostSaveCommit = false;
-    const saveRelSpy = vi.spyOn(hub.identityFiles, "saveRelationship").mockImplementation((async (...a: Parameters<typeof origSaveRel>) => {
-      const s = await origSaveRel(...a);
-      failPostSaveCommit = true;
-      return s;
-    }) as typeof origSaveRel);
-    const commitFailSpy = vi.spyOn(hub.harness, "commit").mockImplementation(((fn: Parameters<typeof origHarnessCommit>[0], ctxArg?: Parameters<typeof origHarnessCommit>[1]) => {
-      if (failPostSaveCommit) {
-        failPostSaveCommit = false;
-        return Promise.reject(new Error("SQLITE_BUSY: post-save commit interrupted"));
-      }
-      return origHarnessCommit(fn, ctxArg);
-    }) as typeof hub.harness.commit);
-    await expect(hub._rt.superagent.handleTool({
-      action: "confirm_relationship_evolution", conversationId: rootCid, userEntryId: approveAEid,
-      proposalId: propA.id, confirmToken: propA.confirmToken, expectedPayloadHash: propA.payloadHash, now: Date.now(),
-    })).rejects.toThrow("SQLITE_BUSY");
-    saveRelSpy.mockRestore();
-    commitFailSpy.mockRestore();
-    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[propA.id]?.status).toBe("applying");
-
-    // Turn 2: Create 2nd pending Proposal B, then user sends a new turn `"请继续完成刚才未完成的写入"` and real `kulo_task_board` (`confirm_relationship_evolution`) retries Proposal A -> settles Proposal A to `"applied"` (`200`) while Proposal B stays `"pending_confirmation"`!
-    const diskAfterA = await hub.identityFiles.read("relationship.md");
-    const propB = await hub.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: approveAEid, currentContent: diskAfterA.content,
-      expectedSha256: diskAfterA.version.sha256, directoryRevision: diskAfterA.version.directoryRevision,
-      summary: "周五下午收口阻塞项", facts: [{ text: "每周五下午优先收口跨团队阻塞项", epistemic: "confirmed", sourceKind: "user_entry" }], now: Date.now(),
-    }), BG);
-    expect(propB.status).toBe("pending_confirmation");
-
-    lastBoardErrors.length = 0;
-    nextBoardArgs = {
-      action: "confirm_relationship_evolution", proposal_id: propA.id,
-      confirm_token: propA.confirmToken, proposed_patch_hash: propA.payloadHash,
-    };
-    await sendAndWait(hub, "请继续完成刚才未完成的写入");
-    expect(lastBoardErrors).toEqual([]);
-    const propsAfterTurn2 = (await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals;
-    expect(propsAfterTurn2?.[propA.id]?.status).toBe("applied");
-    expect(propsAfterTurn2?.[propB.id]?.status).toBe("pending_confirmation");
-
     unsubUi();
   });
 
-  it("10. R10 Gate 3-4 Astra Counterexamples (P2-01, P2-03 3.1/3.2, P3-04 & P3-06 via kulo_task_board): 0 Main-Brain auto-turns when active+localOnly running=false or direct binding drifted, 22:59:30 -> 23:00:30.001 -> 08:00 quiet deferral preserving deliver & attach_next drafts, project topic checking personal projectId=null relationship forgottenPreferences ('通知偏好蓝色海豚'), and kulo_task_board negation/undecided/wake-generation guards", async () => {
+  it("10. R10 Gate 3-4 Astra Counterexamples (P2-01, P2-03 3.1/3.2, P3-04 via kulo_task_board): 0 Main-Brain auto-turns when active+localOnly running=false or direct binding drifted, 22:59:30 -> 23:00:30.001 -> 08:00 quiet deferral preserving deliver & attach_next drafts, project topic checking personal projectId=null forgottenPreferences ('通知偏好蓝色海豚'), and kulo_task_board wake-generation guards", async () => {
     let paidBackstageCalls = 0;
     let mainBrainForegroundCalls = 0;
     let nextBoardArgs: Record<string, unknown> | null = null;
@@ -2379,7 +2294,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     let quietOnceRule!: P.AssistantWatchRule;
     await hub.harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
-      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
       quietOnceRule = createWatchRuleInDoc(asst, {
         label: "R10跨夜正式草稿告警", mode: "once", apps: ["lark"], keywords: ["R10_QUIET_DELIVER"], targetTopicId: "root",
       }, nowCursor);
@@ -2594,29 +2509,6 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect(lastBoardErrors).toHaveLength(1);
     expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-board-freeze"]?.status).toBe("paused");
     expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-board-freeze"]?.backupFrozen).toBe(true);
-
-    // 4d: P3-06 `"我没有明确批准这条协作关系提案。"` & `"我还没决定是否批准这条协作关系提案。"` via real `kulo_task_board` (`confirm_relationship_evolution`) -> both reject (`403`), 0 disk writes!
-    const relR10Init = await hub.identityFiles.read("relationship.md");
-    const relR10Content = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n";
-    const relR10Saved = await hub.identityFiles.saveRelationship({ expected: relR10Init.version, content: relR10Content, summary: "init-r10-board" });
-    const propSeedR10 = await appendUserInConv(rootCid, "生成协作关系提案 R10 看板校验", "req-r10-board-prop", Date.now());
-    const propR10 = await hub.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
-      conversationId: rootCid, proposedByEntryId: propSeedR10, currentContent: relR10Content,
-      expectedSha256: relR10Saved.version.sha256, directoryRevision: relR10Saved.version.directoryRevision,
-      summary: "里程碑汇报附带风险矩阵", facts: [{ text: "里程碑汇报统一附带阻塞与风险矩阵", epistemic: "confirmed", sourceKind: "user_entry" }], now: Date.now(),
-    }), BG);
-
-    for (const msg of ["我没有明确批准这条协作关系提案。", "我还没决定是否批准这条协作关系提案。"]) {
-      lastBoardErrors.length = 0;
-      nextBoardArgs = {
-        action: "confirm_relationship_evolution", proposal_id: propR10.id,
-        confirm_token: propR10.confirmToken, expected_payload_hash: propR10.payloadHash,
-      };
-      await sendAndWait(hub, msg);
-      expect(lastBoardErrors).toHaveLength(1);
-      expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[propR10.id]?.status).toBe("pending_confirmation");
-      expect((await hub.identityFiles.read("relationship.md")).version.sha256).toBe(relR10Saved.version.sha256);
-    }
 
     unsubUi();
   });

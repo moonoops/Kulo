@@ -22,7 +22,7 @@ import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainStaticSystemPrompt,
   buildMainBrainSystemPromptAppend, estimateMainBrainSkillIndexChars,
-  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName, prioritizeIdentityAgreementBody,
+  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName, prioritizeSoulBody,
   usesOutOfBandStaticSoulChannel,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
@@ -31,14 +31,14 @@ import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js"
 import { useTempDir, writeTree } from "./helpers/temp-env.js";
 
 const PROMPT_BUDGETS = {
-  mainBrainStaticZhMax: 1_950,
-  mainBrainStaticEnMax: 3_500,
+  mainBrainStaticZhMax: 4_600,
+  mainBrainStaticEnMax: 6_200,
   mainBrainSessionSeedMax: 1_400,
   mainBrainSessionSeedWithSummaryMax: 2_600,
-  mainBrainZhMax: 2_200,
-  mainBrainEnMax: 3_800,
-  identityAgreementZhMax: 280,
-  identityAgreementEnMax: 800,
+  mainBrainZhMax: 5_200,
+  mainBrainEnMax: 6_800,
+  soulMdMin: 2_500,
+  soulMdMax: 3_400,
 } as const;
 
 describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", () => {
@@ -102,55 +102,61 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       expect(en.length, `EN ${posture} (${en.length} > ${PROMPT_BUDGETS.mainBrainEnMax})`).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainEnMax);
     }
 
-    const zhId = KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"];
-    const enId = KULO_IDENTITY_TEMPLATES["identity-agreement.md"];
-    expect(zhId.length).toBeGreaterThanOrEqual(180);
-    expect(zhId.length).toBeLessThanOrEqual(PROMPT_BUDGETS.identityAgreementZhMax);
-    expect(enId.length).toBeGreaterThanOrEqual(500);
-    expect(enId.length).toBeLessThanOrEqual(PROMPT_BUDGETS.identityAgreementEnMax);
+    const zhId = KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"];
+    const enId = KULO_IDENTITY_TEMPLATES["SOUL.md"];
+    expect(zhId).toBe(enId);
+    expect(enId.length).toBeGreaterThanOrEqual(PROMPT_BUDGETS.soulMdMin);
+    expect(enId.length).toBeLessThanOrEqual(PROMPT_BUDGETS.soulMdMax);
 
-    // Ensure stale benchmark-patch prose stays purged while 4 core principles remain intact
+    // Ensure stale benchmark-patch prose stays purged while canonical SOUL.md anchors remain intact
     for (const stale of ["数学证明", "多分支逻辑", "角色扮演", "math proofs", "multi-branch logic", "role-play", "tutorials"]) {
       expect(zhId).not.toContain(stale);
       expect(enId).not.toContain(stale);
     }
-    for (const anchor of ["统一身份表述", "直给", "独立判断", "对结果负责"]) expect(zhId).toContain(anchor);
-    for (const anchor of ["Unified self-reference", "evidence-backed", "Independent judgment", "Own outcomes"]) expect(enId).toContain(anchor);
+    for (const anchor of [
+      "You're becoming someone",
+      "Match the user's language",
+      "Say something human before the facts",
+      "A missing record doesn't mean undone",
+      "ask the user first.",
+    ]) {
+      expect(zhId).toContain(anchor);
+      expect(enId).toContain(anchor);
+    }
   });
 
-  it("suppresses unedited relationship.md placeholders across ALL prompt injection paths while keeping UI read intact", async () => {
-    // 1. Pure helper unit checks (empty, exact ZH/EN, CRLF & padding, edited vs default identity-agreement)
-    expect(isUneditedIdentityPlaceholder("relationship.md", "")).toBe(true);
-    expect(isUneditedIdentityPlaceholder("relationship.md", "  \r\n\t \n")).toBe(true);
-    expect(isUneditedIdentityPlaceholder("identity-agreement.md", "   \n")).toBe(true);
-    expect(isUneditedIdentityPlaceholder("relationship.md", KULO_IDENTITY_TEMPLATES["relationship.md"])).toBe(true);
-    expect(isUneditedIdentityPlaceholder("relationship.md", KULO_IDENTITY_TEMPLATES_ZH["relationship.md"])).toBe(true);
+  it("suppresses unedited proactive-preferences.md placeholders across ALL prompt injection paths and injects default SOUL.md when absent on disk", async () => {
+    // 1. Pure helper unit checks (empty, exact ZH/EN, CRLF & padding, edited vs default SOUL)
+    expect(isUneditedIdentityPlaceholder("proactive-preferences.md", "")).toBe(true);
+    expect(isUneditedIdentityPlaceholder("proactive-preferences.md", "  \r\n\t \n")).toBe(true);
+    expect(isUneditedIdentityPlaceholder("SOUL.md", "   \n")).toBe(true);
+    expect(isUneditedIdentityPlaceholder("proactive-preferences.md", KULO_IDENTITY_TEMPLATES["proactive-preferences.md"])).toBe(true);
+    expect(isUneditedIdentityPlaceholder("proactive-preferences.md", KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"])).toBe(true);
     expect(isUneditedIdentityPlaceholder(
-      "relationship.md",
-      `\r\n  ${KULO_IDENTITY_TEMPLATES["relationship.md"].replace(/\n/g, "  \r\n")}\r\n`,
+      "proactive-preferences.md",
+      `\r\n  ${KULO_IDENTITY_TEMPLATES["proactive-preferences.md"].replace(/\n/g, "  \r\n")}\r\n`,
     )).toBe(true);
     expect(isUneditedIdentityPlaceholder(
-      "relationship.md",
-      `\n${KULO_IDENTITY_TEMPLATES_ZH["relationship.md"].replace(/\n/g, " \r\n")}  `,
+      "proactive-preferences.md",
+      `\n${KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"].replace(/\n/g, " \r\n")}  `,
     )).toBe(true);
-    expect(isUneditedIdentityPlaceholder("relationship.md", `${KULO_IDENTITY_TEMPLATES["relationship.md"]}\nPrefer concise replies.\n`)).toBe(false);
-    expect(isUneditedIdentityPlaceholder("relationship.md", "# 协作关系\n称呼我阿卡，回复直接给结论。\n")).toBe(false);
-    expect(isUneditedIdentityPlaceholder("identity-agreement.md", KULO_IDENTITY_TEMPLATES["identity-agreement.md"])).toBe(false);
-    expect(isUneditedIdentityPlaceholder("identity-agreement.md", KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"])).toBe(false);
+    expect(isUneditedIdentityPlaceholder("proactive-preferences.md", `${KULO_IDENTITY_TEMPLATES["proactive-preferences.md"]}\nQuiet after 22:30.\n`)).toBe(false);
+    expect(isUneditedIdentityPlaceholder("SOUL.md", KULO_IDENTITY_TEMPLATES["SOUL.md"])).toBe(false);
+    expect(isUneditedIdentityPlaceholder("SOUL.md", KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"])).toBe(false);
 
-    // 2. Main-brain prompt path: unedited relationship.md injects 0 chars; edited relationship.md injects cleanly
+    // 2. Main-brain prompt path: unedited proactive-preferences.md injects 0 chars; edited injects cleanly
     for (const lang of ["zh", "en"] as const) {
       const base = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: lang, kind: "hermes", posture: "isolated_brain" });
-      for (const rawRel of [
+      for (const rawPref of [
         "",
         "   \r\n",
-        KULO_IDENTITY_TEMPLATES["relationship.md"],
-        KULO_IDENTITY_TEMPLATES_ZH["relationship.md"],
-        `\r\n${KULO_IDENTITY_TEMPLATES_ZH["relationship.md"].replace(/\n/g, "\r\n")}\r\n`,
+        KULO_IDENTITY_TEMPLATES["proactive-preferences.md"],
+        KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"],
+        `\r\n${KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"].replace(/\n/g, "\r\n")}\r\n`,
       ]) {
         const withUnedited = buildMainBrainSystemPromptAppend({
           agentName: "Kulo", language: lang, kind: "hermes", posture: "isolated_brain",
-          identityDocuments: [{ file: "relationship.md", text: rawRel }],
+          identityDocuments: [{ file: "proactive-preferences.md", text: rawPref }],
         });
         expect(withUnedited).toBe(base);
         expect(withUnedited.length - base.length).toBe(0);
@@ -158,48 +164,61 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
 
       const withEdited = buildMainBrainSystemPromptAppend({
         agentName: "Kulo", language: lang, kind: "hermes", posture: "isolated_brain",
-        identityDocuments: [{ file: "relationship.md", text: "# 协作关系\n称呼我阿卡，回复直给。" }],
+        identityDocuments: [{ file: "proactive-preferences.md", text: "# 主动提醒偏好\n22:30后静默。" }],
       });
-      expect(withEdited).toContain("## relationship.md");
-      expect(withEdited).toContain("称呼我阿卡");
+      expect(withEdited).toContain("## proactive-preferences.md");
+      expect(withEdited).toContain("22:30后静默");
+
+      // Full canonical English SOUL.md injects unclipped in Plane 1 within combined budget
+      const withSoul = buildMainBrainSystemPromptAppend({
+        agentName: "Kulo", language: lang, kind: "hermes", posture: "isolated_brain",
+        identityDocuments: [{ file: "SOUL.md", text: KULO_IDENTITY_TEMPLATES["SOUL.md"] }],
+      });
+      expect(withSoul).toContain("## SOUL.md");
+      expect(withSoul).toContain("You're becoming someone");
+      expect(withSoul).toContain("Match the user's language");
+      expect(withSoul).toContain("ask the user first.");
+      expect(withSoul.length).toBeLessThanOrEqual(lang === "zh" ? PROMPT_BUDGETS.mainBrainZhMax : PROMPT_BUDGETS.mainBrainEnMax);
     }
 
-    // 3. readIdentityContext disk reader skips unedited relationship.md while preserving identity-agreement.md & edited relationship.md
+    // 3. readIdentityContext skips unedited proactive-preferences.md while preserving SOUL.md & edited proactive-preferences.md
     const dir = useTempDir("kulo-id-placeholder-");
     writeTree(dir, {
-      "identity-agreement.md": KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"],
-      "relationship.md": KULO_IDENTITY_TEMPLATES_ZH["relationship.md"].replace(/\n/g, "\r\n"),
+      "SOUL.md": KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"],
+      "proactive-preferences.md": KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"].replace(/\n/g, "\r\n"),
     });
-    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md"]);
+    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["SOUL.md"]);
 
     // UI/tool reader (`KuloIdentityFiles.read`) still returns template content cleanly
     const idFiles = new KuloIdentityFiles(() => ({ directory: dir, directoryRevision: 1 }), { getLanguage: () => "zh-CN" });
-    const uiRead = await idFiles.read("relationship.md");
-    expect(uiRead.content.replace(/\r\n/g, "\n")).toBe(KULO_IDENTITY_TEMPLATES_ZH["relationship.md"]);
+    const uiRead = await idFiles.read("proactive-preferences.md");
+    expect(uiRead.content.replace(/\r\n/g, "\n")).toBe(KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]);
 
     const emptyDir = useTempDir("kulo-id-empty-");
     const emptyFiles = new KuloIdentityFiles(() => ({ directory: emptyDir, directoryRevision: 1 }), { getLanguage: () => "en" });
-    expect((await emptyFiles.read("relationship.md")).content).toBe(KULO_IDENTITY_TEMPLATES["relationship.md"]);
+    expect((await emptyFiles.read("SOUL.md")).content).toBe(KULO_IDENTITY_TEMPLATES["SOUL.md"]);
+    expect((await emptyFiles.read("proactive-preferences.md")).content).toBe(KULO_IDENTITY_TEMPLATES["proactive-preferences.md"]);
 
-    // 4. Orchestrator section path: unedited relationship.md renders undefined (0 chars); edited renders content
-    const mkRelSec = (getDir: () => string, relOverride?: string) => createOrchestratorSections({
+    // 4. Orchestrator section path: absent SOUL.md falls back to default SOUL.md; unedited proactive-preferences.md renders undefined
+    const mkSecs = (getDir: () => string, prefsOverride?: string) => createOrchestratorSections({
       getIdentityDir: getDir, getRoles: () => ({}), getEnvs: () => [],
       getMemoryConfig: () => resolveHubConfig({}).memory,
-      ...(relOverride !== undefined
-        ? { getPersonalityContext: async () => ({ identityAgreement: KULO_IDENTITY_TEMPLATES["identity-agreement.md"], relationship: relOverride, recentWorkEnabled: false }) }
+      ...(prefsOverride !== undefined
+        ? { getPersonalityContext: async () => ({ soul: KULO_IDENTITY_TEMPLATES["SOUL.md"], proactivePreferences: prefsOverride, recentWorkEnabled: false }) }
         : {}),
-    }).find((s) => s.key === "kulo_relationship")!;
+    });
     const rootInput = { conversationId: ROOT_CONVERSATION_ID, read: { snapshot: async () => undefined } } as never;
 
-    expect(await mkRelSec(() => emptyDir).render(rootInput, ctx)).toBeUndefined();
-    expect(await mkRelSec(() => dir).render(rootInput, ctx)).toBeUndefined();
-    expect(await mkRelSec(() => emptyDir, KULO_IDENTITY_TEMPLATES["relationship.md"]).render(rootInput, ctx)).toBeUndefined();
-    expect(await mkRelSec(() => emptyDir, `${KULO_IDENTITY_TEMPLATES_ZH["relationship.md"].replace(/\n/g, "\r\n")}  `).render(rootInput, ctx)).toBeUndefined();
-    expect(await mkRelSec(() => emptyDir, "# Working Relationship\nCall me Alex.").render(rootInput, ctx)).toContain("Call me Alex.");
+    expect(await mkSecs(() => emptyDir).find((s) => s.key === "kulo_soul")!.render(rootInput, ctx)).toContain("You're becoming someone");
+    expect(await mkSecs(() => emptyDir).find((s) => s.key === "kulo_preferences")!.render(rootInput, ctx)).toBeUndefined();
+    expect(await mkSecs(() => dir).find((s) => s.key === "kulo_preferences")!.render(rootInput, ctx)).toBeUndefined();
+    expect(await mkSecs(() => emptyDir, KULO_IDENTITY_TEMPLATES["proactive-preferences.md"]).find((s) => s.key === "kulo_preferences")!.render(rootInput, ctx)).toBeUndefined();
+    expect(await mkSecs(() => emptyDir, `${KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"].replace(/\n/g, "\r\n")}  `).find((s) => s.key === "kulo_preferences")!.render(rootInput, ctx)).toBeUndefined();
+    expect(await mkSecs(() => emptyDir, "# Proactive Preferences\nMute newsletters.").find((s) => s.key === "kulo_preferences")!.render(rootInput, ctx)).toContain("Mute newsletters.");
 
-    writeTree(dir, { "relationship.md": "# 协作关系\n称呼我阿卡。\n" });
-    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md", "relationship.md"]);
-    expect(await mkRelSec(() => dir).render(rootInput, ctx)).toContain("称呼我阿卡");
+    writeTree(dir, { "proactive-preferences.md": "# 主动提醒偏好\n晚间静默。\n" });
+    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["SOUL.md", "proactive-preferences.md"]);
+    expect(await mkSecs(() => dir).find((s) => s.key === "kulo_preferences")!.render(rootInput, ctx)).toContain("晚间静默");
   });
 
   it("keeps static rules cache-stable, enforces session-seed & live environment budgets, and preserves redlines & web search flavor", () => {
@@ -235,12 +254,12 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const enFedStatic = buildMainBrainStaticPrompt({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "local",
       envs, projects, roles,
-      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES["identity-agreement.md"] }],
+      identityDocuments: [{ file: "SOUL.md", text: KULO_IDENTITY_TEMPLATES["SOUL.md"] }],
     });
     const zhFedStatic = buildMainBrainStaticPrompt({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
       envs, projects, roles,
-      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"] }],
+      identityDocuments: [{ file: "SOUL.md", text: KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"] }],
     });
     const enIsoStatic = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "antigravity", posture: "isolated_brain" });
     const zhIsoStatic = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "claude-code", posture: "isolated_brain" });
@@ -249,25 +268,25 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(enFedStatic).toBe(buildMainBrainStaticPrompt({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "other-env",
       nowMs: Date.UTC(2027, 5, 1),
-      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES["identity-agreement.md"] }],
+      identityDocuments: [{ file: "SOUL.md", text: KULO_IDENTITY_TEMPLATES["SOUL.md"] }],
     }));
 
     // Plane 1 + Plane 2 combined section ordering
     const enFed = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os", localEnvId: "local",
       envs, projects, roles,
-      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES["identity-agreement.md"] }],
+      identityDocuments: [{ file: "SOUL.md", text: KULO_IDENTITY_TEMPLATES["SOUL.md"] }],
       livingSummary: "Short summary.",
     });
     const zhFed = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
       envs, projects, roles,
-      identityDocuments: [{ file: "identity-agreement.md", text: KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"] }],
+      identityDocuments: [{ file: "SOUL.md", text: KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"] }],
       livingSummary: "简短摘要。",
     });
     for (const [doc, headings] of [
-      [enFed, ["# Dynamic Runtime Context", "# Safety & Privacy Redlines", "# Multi-Device Dispatch Ownership (3+1)", "# Identity & Relationship Agreements", "# Session Context", "# Living Summary"]],
-      [zhFed, ["# 动态运行上下文", "# 安全与隐私红线", "# 多设备派单归属原则（3+1）", "# 身份与关系约定", "# 会话环境索引", "# Living Summary"]],
+      [enFed, ["# Dynamic Runtime Context", "# Safety & Privacy Redlines", "# Multi-Device Dispatch Ownership (3+1)", "# SOUL.md", "# Session Context", "# Living Summary"]],
+      [zhFed, ["# 动态运行上下文", "# 安全与隐私红线", "# 多设备派单归属原则（3+1）", "# SOUL.md", "# 会话环境索引", "# Living Summary"]],
     ] as const) {
       const idxs = headings.map((h) => doc.indexOf(h));
       for (const i of idxs) expect(i).toBeGreaterThanOrEqual(0);
@@ -337,7 +356,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(bindingDelta).toContain("# 话题绑定已更新");
     expect(bindingDelta).toContain("kulo_dispatch");
     expect(buildMainBrainIdentityDelta({ language: "en", identityDocuments: [] }, { emitClearedWhenEmpty: true }))
-      .toBe("# Identity & Relationship Agreements\n(cleared)");
+      .toBe("# SOUL.md\n(cleared)");
     expect(envView).not.toHaveProperty("agents");
     expect(envView).not.toHaveProperty("externalClients");
 
@@ -381,7 +400,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
         reanchor: true,
       });
 
-      // Plane 1 staticPrompt excludes proactive-preferences.md & relationship.md (100% cache-stable and <= 1950 ZH / <= 3500 EN)
+      // Plane 1 staticPrompt excludes proactive-preferences.md (100% cache-stable and within hard ceilings)
       expect(planZh.staticPrompt).toBe(baseStaticZh);
       expect(planEn.staticPrompt).toBe(baseStaticEn);
       expect(planZh.staticPrompt).not.toContain("proactive-preferences.md");
@@ -406,10 +425,10 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       expect(combinedEn.length, `Combined EN ${posture} (${combinedEn.length} > ${PROMPT_BUDGETS.mainBrainEnMax})`)
         .toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainEnMax);
 
-      // Even when custom identity-agreement.md is ALSO present, editing proactive-preferences.md (>320 chars + secret)
+      // Even when custom SOUL.md is ALSO present, editing proactive-preferences.md (>320 chars + secret)
       // NEVER changes Plane 1 staticHash and emits a bounded (<=320 chars) redacted Plane 3 contextDelta!
       const withIdDocs = [
-        { file: "identity-agreement.md" as const, text: KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"] },
+        { file: "SOUL.md" as const, text: KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"] },
         zhPrefDoc,
       ];
       const turn1WithId = planMainBrainTurnInstructions({
@@ -437,7 +456,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     }
   });
 
-  it("Gate 2 R2 MF-14: enforces hard ceilings under full-load (1150-char relationship.md + 320-char proactive-preferences.md + livingSummary + envs/projects) and caps built-in orchestrator proactive-preferences section <= 400 chars", async () => {
+  it("Gate 2 R2 MF-14: enforces hard ceilings under full-load (1150-char USER.md + 320-char proactive-preferences.md + livingSummary + envs/projects) and caps built-in orchestrator proactive-preferences section <= 400 chars", async () => {
     const relationshipZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
     const relationshipEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
     const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
@@ -472,7 +491,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           agentName: "Kulo", language: "zh" as const, kind, posture,
           localEnvId: "local", envs, topicProjectId: "proj-core", projects,
           identityDocuments: [
-            { file: "relationship.md" as const, text: relationshipZh1150 },
+            { file: "USER.md" as const, text: relationshipZh1150 },
             { file: "proactive-preferences.md" as const, text: prefsZh320 },
           ],
         };
@@ -480,7 +499,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           ...zhBaseCtx,
           language: "en" as const,
           identityDocuments: [
-            { file: "relationship.md" as const, text: relationshipEn1150 },
+            { file: "USER.md" as const, text: relationshipEn1150 },
             { file: "proactive-preferences.md" as const, text: prefsEn320 },
           ],
         };
@@ -521,7 +540,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           expect(appendWithSummary.length, `append (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
 
           for (const doc of [seedNoSummary, appendNoSummary, planNoSummary.sessionSeed!, sentCombinedWithUser, planWithSummary.sessionSeed!]) {
-            expect(doc).toContain("## relationship.md");
+            expect(doc).toContain("## USER.md");
             expect(doc).toContain("## proactive-preferences.md");
           }
           expect(seedWithSummary).toContain("# Living Summary");
@@ -531,7 +550,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       }
     }
 
-    // Built-in `prompts/orchestrator.ts` MUST cap the entire `kulo_relationship` section <= 1200 chars AND `## proactive-preferences.md` <= 400 chars!
+    // Built-in `prompts/orchestrator.ts` MUST cap the entire `kulo_preferences` section <= 1200 chars AND `## proactive-preferences.md` <= 400 chars!
     const oversizedPrefs = `# 主动提醒偏好\n${"- 每天 22:30–08:00 静默免打扰；关于营销周刊、促销弹窗、非紧急群聊投票一律不主动打扰。\n".repeat(30)}`;
     const sections = createOrchestratorSections({
       getAgentName: () => "Kulo",
@@ -543,18 +562,16 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       getBuiltinMemoryState: () => ({ active: true, sharedActive: false }),
       getMediaCapabilities: async () => ({ capabilities: [] }),
       getPersonalityContext: async () => ({
-        identityAgreement: "# 身份约定\n你是 Kulo。",
-        relationship: relationshipZh1150,
+        soul: "# SOUL.md\n你是 Kulo。",
         proactivePreferences: oversizedPrefs,
         recentWorkEnabled: false,
       }),
       getPreferences: async () => "补充偏好：部署前始终先给回滚方案与影响范围说明。",
     });
-    const relSec = sections.find((s) => s.key === "kulo_relationship")!;
+    const relSec = sections.find((s) => s.key === "kulo_preferences")!;
     const rendered = await relSec.render({ conversationId: ROOT_CONVERSATION_ID, read: { snapshot: async () => undefined } } as never, ctx);
     expect(rendered).toBeDefined();
     expect(rendered!.length).toBeLessThanOrEqual(1_200);
-    expect(rendered).toContain("# 协作关系");
     expect(rendered).toContain("## proactive-preferences.md\n");
     const prefsIdx = rendered!.indexOf("## proactive-preferences.md\n");
     expect(prefsIdx).toBeGreaterThanOrEqual(0);
@@ -562,8 +579,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(prefsSection.length).toBeLessThanOrEqual(400);
   });
 
-  it("Gate 2 R4 MF-14: strictly caps combined [staticPrompt, sessionSeed] <= 2200 ZH / <= 3800 EN when 120-char identity-agreement.md + 1150-char relationship.md + 320-char proactive-preferences.md + Alex + livingSummary are all active simultaneously", () => {
-    const idZh120 = `# 身份约定\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
+  it("Gate 2 R4 MF-14: strictly caps combined [staticPrompt, sessionSeed] <= 5200 ZH / <= 6800 EN when 120-char SOUL.md + 1150-char USER.md + 320-char proactive-preferences.md + Alex + livingSummary are all active simultaneously", () => {
+    const idZh120 = `# SOUL.md\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
     const idEn120 = `# Identity Agreement\n${"- Speak directly in first person, verify tool receipts before promising, never bluff.".repeat(2)}`.slice(0, 120);
     const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
     const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
@@ -605,8 +622,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: relDoc },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: relDoc },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };
@@ -627,8 +644,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             .toBeLessThanOrEqual(combinedMax);
 
           expect(planWithSummary.staticPrompt).toContain("Alex");
-          expect(planWithSummary.staticPrompt).toContain("## identity-agreement.md");
-          expect(planWithSummary.sessionSeed).toContain("## relationship.md");
+          expect(planWithSummary.staticPrompt).toContain("## SOUL.md");
+          expect(planWithSummary.sessionSeed).toContain("## USER.md");
           expect(planWithSummary.sessionSeed).toContain("## proactive-preferences.md");
           expect(planWithSummary.sessionSeed).toContain("# Living Summary");
 
@@ -637,8 +654,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...fullCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: `${relDoc}\n- Extra preference.` },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: `${relDoc}\n- Extra preference.` },
                 { file: "proactive-preferences.md" as const, text: "# Proactive\n- 23:00-07:30 quiet." },
               ],
             },
@@ -661,7 +678,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       }
     }
 
-    const idZh120 = `# 身份约定\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
+    const idZh120 = `# SOUL.md\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
     const idEn120 = `# Identity Agreement\n${"- Speak directly in first person, verify tool receipts before promising, never bluff.".repeat(2)}`.slice(0, 120);
     const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
     const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
@@ -703,8 +720,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
               agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
               localEnvId: "local", envs, topicProjectId: "proj-core", projects,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: relDoc },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: relDoc },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             };
@@ -737,11 +754,11 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
                 expect(inlinePrefix.startsWith("<kulo_instructions>\n")).toBe(true);
                 expect(inlinePrefix.endsWith("\n</kulo_instructions>")).toBe(true);
                 expect(inlinePrefix).toContain("Alex");
-                expect(inlinePrefix).toContain("## identity-agreement.md");
+                expect(inlinePrefix).toContain("## SOUL.md");
                 if (withSkills) expect(inlinePrefix).toContain(skillLine);
               } else {
                 expect(staticBody).toContain("Alex");
-                expect(staticBody).toContain("## identity-agreement.md");
+                expect(staticBody).toContain("## SOUL.md");
                 if (withSkills) expect(staticBody).toContain(skillLine);
                 if (inlinePrefix) {
                   expect(inlinePrefix.startsWith("<kulo_session_context>\n")).toBe(true);
@@ -786,7 +803,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const real10VersionedPaths = real10Slugs.map((slug, idx) => `/var/kulo/skills/packages/${slug}/${String(idx).repeat(64).slice(0, 64)}`);
     expect(estimateMainBrainSkillIndexChars(real10VersionedPaths, MAIN_BRAIN_MCP_TOOL_NAMES)).toBe(real10SkillLine.length);
 
-    const idZh120 = `# 身份约定\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
+    const idZh120 = `# SOUL.md\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
     const idEn120 = `# Identity Agreement\n${"- Speak directly in first person, verify tool receipts before promising, never bluff.".repeat(2)}`.slice(0, 120);
     const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
     const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
@@ -833,8 +850,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             enabledMcpTools: mainChatTools,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: relDoc },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: relDoc },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };
@@ -863,8 +880,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             ).toBeLessThanOrEqual(combinedMax);
             expect(staticBody).toContain("Alex");
             expect(staticBody).toContain(lang === "zh" ? "绝不越权执行未授权外部变更" : "verify tool receipts before promising, never bluff.");
-            assertHasNonEmptyDocBody(staticBody, "identity-agreement.md", `Hermes SOUL ${lang}`);
-            assertHasNonEmptyDocBody(inlinePrefix1, "relationship.md", `Hermes seed ${lang}`);
+            assertHasNonEmptyDocBody(staticBody, "SOUL.md", `Hermes SOUL ${lang}`);
+            assertHasNonEmptyDocBody(inlinePrefix1, "USER.md", `Hermes seed ${lang}`);
             assertHasNonEmptyDocBody(inlinePrefix1, "proactive-preferences.md", `Hermes seed ${lang}`);
           } else {
             const totalTurn1 = nativeSystemDelivered
@@ -877,8 +894,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             const allDeliveredTurn1 = nativeSystemDelivered ? `${staticBody}\n\n${inlinePrefix1}` : inlinePrefix1;
             expect(allDeliveredTurn1).toContain("Alex");
             expect(allDeliveredTurn1).toContain(lang === "zh" ? "绝不越权执行未授权外部变更" : "verify tool receipts before promising, never bluff.");
-            assertHasNonEmptyDocBody(allDeliveredTurn1, "identity-agreement.md", `Turn-1 ${kind} ${posture} ${lang}`);
-            assertHasNonEmptyDocBody(allDeliveredTurn1, "relationship.md", `Turn-1 ${kind} ${posture} ${lang}`);
+            assertHasNonEmptyDocBody(allDeliveredTurn1, "SOUL.md", `Turn-1 ${kind} ${posture} ${lang}`);
+            assertHasNonEmptyDocBody(allDeliveredTurn1, "USER.md", `Turn-1 ${kind} ${posture} ${lang}`);
             assertHasNonEmptyDocBody(allDeliveredTurn1, "proactive-preferences.md", `Turn-1 ${kind} ${posture} ${lang}`);
           }
 
@@ -892,8 +909,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRel1Char },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRel1Char },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -922,10 +939,10 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             totalTurn2,
             `Turn-2 1-char identity delta ${kind} ${posture} ${lang} (${totalTurn2} > ${combinedMax})`,
           ).toBeLessThanOrEqual(combinedMax);
-          assertHasNonEmptyDocBody(inlinePrefix2, "relationship.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
+          assertHasNonEmptyDocBody(inlinePrefix2, "USER.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
           expect(inlinePrefix2).toContain("!");
           expect(inlinePrefix2).toContain(editedRel1Char.slice(-16));
-          expect(inlinePrefix2).not.toContain("## identity-agreement.md\n# Identity Agreement\n- Speak…");
+          expect(inlinePrefix2).not.toContain("## SOUL.md\n# Identity Agreement\n- Speak…");
 
           // Turn 3 with no further changes emits 0 contextDelta; an oversized elided replacement holds identityHash back!
           const stateAfterTurn2 = advanceMainBrainInstructionState({
@@ -936,8 +953,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRel1Char },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRel1Char },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -946,13 +963,13 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           expect(turn3NoOp.contextDelta).toBeUndefined();
 
           if (!outOfBand) {
-            const hugeBrandNewRel = `# 协作关系\n${Array.from({ length: 45 }, (_, k) => `- 全新规则第${k + 1}条：部署生产网关前先对比变更指纹并验证回滚探针。`).join("\n")}`;
+            const hugeBrandNewRel = `# 协作关系\n${Array.from({ length: 160 }, (_, k) => `- 全新规则第${k + 1}条：部署生产网关前先对比变更指纹并验证回滚探针。`).join("\n")}`;
             const turnElided = planMainBrainTurnInstructions({
               promptCtx: {
                 ...promptCtx,
                 identityDocuments: [
-                  { file: "identity-agreement.md" as const, text: idDoc },
-                  { file: "relationship.md" as const, text: hugeBrandNewRel },
+                  { file: "SOUL.md" as const, text: idDoc },
+                  { file: "USER.md" as const, text: hugeBrandNewRel },
                   { file: "proactive-preferences.md" as const, text: prefDoc },
                 ],
               },
@@ -966,9 +983,9 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       }
     }
 
-    // Core safety clause preservation even when custom identity-agreement.md puts safety rule after 300+ chars of prose:
+    // Core safety clause preservation even when custom SOUL.md puts safety rule after 300+ chars of prose:
     const longCustomIdZh = [
-      "# 身份约定",
+      "# SOUL.md",
       "- 日常沟通保持清晰简洁、结构分明，避免不必要的套话铺垫或重复背景介绍，遇到多方案时按优先级列出。",
       "- 阅读长日志和构建输出时提炼关键根因与行号引用，节省阅读心智负担，解释权衡时直接指出核心风险点。",
       "- 代码讨论优先遵循仓库既有模块边界与命名规范，保持提交干净整洁。",
@@ -979,8 +996,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
         agentName: "Kulo", userName: "Alex", language: "zh", kind: "pi", posture: "federated_os",
         enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
         identityDocuments: [
-          { file: "identity-agreement.md", text: longCustomIdZh },
-          { file: "relationship.md", text: relZh1150 },
+          { file: "SOUL.md", text: longCustomIdZh },
+          { file: "USER.md", text: relZh1150 },
           { file: "proactive-preferences.md", text: prefsZh320 },
         ],
       },
@@ -1002,8 +1019,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
 
-    // 1. Exact 120-char single-paragraph Chinese identity-agreement.md ending with "绝不越权执行未授权外部变更。"
-    const idZhSingleParaPrefix = "# 身份约定\n你是我的长期技术搭档，日常沟通直奔主题给结论与证据，涉及外部系统写操作先征得确认，";
+    // 1. Exact 120-char single-paragraph Chinese SOUL.md ending with "绝不越权执行未授权外部变更。"
+    const idZhSingleParaPrefix = "# SOUL.md\n你是我的长期技术搭档，日常沟通直奔主题给结论与证据，涉及外部系统写操作先征得确认，";
     const idZhSafetyTail = "绝不越权执行未授权外部变更。";
     const padCount = 120 - idZhSingleParaPrefix.length - idZhSafetyTail.length;
     const idZhSinglePara120 = `${idZhSingleParaPrefix}${"先核实真实凭据再做承诺，".repeat(6).slice(0, padCount)}${idZhSafetyTail}`;
@@ -1011,8 +1028,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(idZhSinglePara120.split("\n")).toHaveLength(2);
     expect(idZhSinglePara120.endsWith("绝不越权执行未授权外部变更。")).toBe(true);
 
-    // Also test built-in 780-char EN KULO_IDENTITY_TEMPLATES["identity-agreement.md"] across all 10 EN combinations!
-    const idEnBuiltin780 = KULO_IDENTITY_TEMPLATES["identity-agreement.md"];
+    // Also test built-in 780-char EN KULO_IDENTITY_TEMPLATES["SOUL.md"] across all 10 EN combinations!
+    const idEnBuiltin780 = KULO_IDENTITY_TEMPLATES["SOUL.md"];
     expect(idEnBuiltin780.length).toBeGreaterThanOrEqual(700);
 
     const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
@@ -1052,8 +1069,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             enabledMcpTools: mainChatTools,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: relDoc },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: relDoc },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };
@@ -1078,8 +1095,9 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           if (lang === "zh") {
             expect(fullDelivered1, `R8 single-para ZH safety ${kind} ${posture}`).toContain("绝不越权执行未授权外部变更");
           } else {
-            expect(fullDelivered1, `R8 built-in EN safety #1 ${kind} ${posture}`).toContain("state coverage gaps plainly, never bluff.");
-            expect(fullDelivered1, `R8 built-in EN safety #2 ${kind} ${posture}`).toContain("Back promises with receipts, state exact blockers, and confirm destructive or outbound actions.");
+            expect(fullDelivered1, `R8 built-in EN safety #1 ${kind} ${posture}`).toContain("State coverage gaps plainly and never bluff.");
+            expect(fullDelivered1, `R8 built-in EN safety #2 ${kind} ${posture}`).toContain("Never promise a reminder or follow-up unless a real recorded schedule backs it.");
+            expect(fullDelivered1, `R8 built-in EN safety #3 ${kind} ${posture}`).toContain("Pause and confirm before anything outbound, destructive, or costly.");
             expect(fullDelivered1, `R8 built-in EN self-ref ${kind} ${posture}`).toContain('Speak naturally as "I"');
           }
 
@@ -1095,8 +1113,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           const turn2Ctx = {
             ...promptCtx,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: editedRelTailBang },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: editedRelTailBang },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };
@@ -1115,8 +1133,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             : (nativeSystemDelivered ? staticBody2.length + (inlinePrefix2 ? 2 + inlinePrefix2.length : 0) : inlinePrefix2.length);
           expect(totalTurn2, `R8 compacted Turn-2 budget ${kind} ${posture} ${lang}`).toBeLessThanOrEqual(combinedMax);
 
-          // The rebuilt wire payload MUST actually contain the changed tail ending in `!` inside `## relationship.md`!
-          const relSection2 = inlinePrefix2.split("## relationship.md\n")[1]?.split(/\n(?:# |## )/)[0] ?? "";
+          // The rebuilt wire payload MUST actually contain the changed tail ending in `!` inside `## USER.md`!
+          const relSection2 = inlinePrefix2.split("## USER.md\n")[1]?.split(/\n(?:# |## )/)[0] ?? "";
           expect(relSection2, `R8 compacted Turn-2 tail '!' ${kind} ${posture} ${lang}`).toContain(editedRelTailBang.slice(-10));
           expect(turn2Rebuilt.identityDelivered).toBe(true);
           expect(turn2Rebuilt.identityHash).toBe(turn2Rebuilt.targetIdentityHash);
@@ -1130,8 +1148,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
               promptCtx: {
                 ...promptCtx,
                 identityDocuments: [
-                  { file: "identity-agreement.md" as const, text: idDoc },
-                  { file: "relationship.md" as const, text: hugePostCompactRel },
+                  { file: "SOUL.md" as const, text: idDoc },
+                  { file: "USER.md" as const, text: hugePostCompactRel },
                   { file: "proactive-preferences.md" as const, text: prefDoc },
                 ],
               },
@@ -1146,15 +1164,15 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       }
     }
 
-    // Also verify a 260-char single-paragraph comma-only ZH identity-agreement.md ending with "绝不越权执行未授权外部变更" AND custom EN clause:
-    const longSingleParaZh = `# 身份约定\n${"日常交流直奔主题给出清晰结论与风险权衡，避免冗长寒暄与重复铺垫，阅读日志提炼根因，".repeat(5)}绝不越权执行未授权外部变更。`;
+    // Also verify a 260-char single-paragraph comma-only ZH SOUL.md ending with "绝不越权执行未授权外部变更" AND custom EN clause:
+    const longSingleParaZh = `# SOUL.md\n${"日常交流直奔主题给出清晰结论与风险权衡，避免冗长寒暄与重复铺垫，阅读日志提炼根因，".repeat(5)}绝不越权执行未授权外部变更。`;
     const piSingleParaZh = planMainBrainTurnInstructions({
       promptCtx: {
         agentName: "Kulo", userName: "Alex", language: "zh", kind: "pi", posture: "isolated_brain",
         enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
         identityDocuments: [
-          { file: "identity-agreement.md", text: longSingleParaZh },
-          { file: "relationship.md", text: relZh1150 },
+          { file: "SOUL.md", text: longSingleParaZh },
+          { file: "USER.md", text: relZh1150 },
           { file: "proactive-preferences.md", text: prefsZh320 },
         ],
       },
@@ -1168,8 +1186,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
         agentName: "Kulo", userName: "Alex", language: "en", kind: "hermes", posture: "federated_os",
         enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
         identityDocuments: [
-          { file: "identity-agreement.md", text: customEnSafety },
-          { file: "relationship.md", text: relEn1150 },
+          { file: "SOUL.md", text: customEnSafety },
+          { file: "USER.md", text: relEn1150 },
           { file: "proactive-preferences.md", text: prefsEn320 },
         ],
       },
@@ -1178,7 +1196,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(hermesFedEn.staticPrompt).toContain("Never execute unauthorized external changes without explicit confirmation, and never fabricate tool receipts.");
   });
 
-  it("Gate 2-4 R9 MF-14: handles 209-char ZH & 492-char EN oversized comma-terminated clauses with zero recursion across all 20 combinations AND delivers tail edits after inner '# 通知偏好' heading in relationship.md with identityDelivered=true", () => {
+  it("Gate 2-4 R9 MF-14: handles 209-char ZH & 492-char EN oversized comma-terminated clauses with zero recursion across all 20 combinations AND delivers tail edits after inner '# 通知偏好' heading in USER.md with identityDelivered=true", () => {
     const realSkillsRoot = path.resolve(import.meta.dirname, "..", "packages", "hub", "skills");
     const real10SkillDirs = fs.readdirSync(realSkillsRoot, { withFileTypes: true })
       .filter((e) => e.isDirectory() && !e.name.startsWith("."))
@@ -1191,14 +1209,14 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
 
-    // 1) Exact 209-char Chinese identity-agreement.md containing a single 188-char comma-terminated clause (> maxIdentityChars)
-    const zhHead = "# 身份约定\n";
+    // 1) Exact 209-char Chinese SOUL.md containing a single 188-char comma-terminated clause (> maxIdentityChars)
+    const zhHead = "# SOUL.md\n";
     const zhSafetyEnd = "绝不越权执行未授权外部变更，";
     const zhFillerLen = 209 - zhHead.length - zhSafetyEnd.length - "直给结论。".length;
     const idZh209LongComma = `${zhHead}${"日常沟通保持清晰简洁结构分明避免不必要的套话铺垫或重复背景介绍遇到多方案时按优先级列出并说明核心风险与验证方式".repeat(4).slice(0, zhFillerLen)}${zhSafetyEnd}直给结论。`;
     expect(idZh209LongComma.length).toBe(209);
 
-    // Exact 492-char English identity-agreement.md containing a single 450-char comma-terminated clause (> maxIdentityChars)
+    // Exact 492-char English SOUL.md containing a single 450-char comma-terminated clause (> maxIdentityChars)
     const enHead = "# Identity Agreement\n";
     const enSafetyEnd = " never execute unauthorized external changes without explicit confirmation,";
     const enTail = " verify receipts.";
@@ -1244,8 +1262,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             enabledMcpTools: mainChatTools,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: relDoc },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: relDoc },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };
@@ -1282,8 +1300,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelHeadingLastChar },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelHeadingLastChar },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1304,8 +1322,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelHeadingLastChar },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelHeadingLastChar },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1324,8 +1342,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelHeadingBang },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelHeadingBang },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1343,13 +1361,13 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
   it("Gate 2-4 R10 MF-14 (10.1 intact negation clauses, 10.2 '# Session Context and Preferences' zero header-parsing verification, 10.3 513-snapshot eviction & cold restart convergence across 20/20 combinations)", () => {
     // --- [10.1] Exact Astra R9 counterexample: 209-char body sliced at 161 MUST NEVER strip leading "绝不"! ---
     const exactR9Body =
-      "# 身份约定\n" +
-      "文".repeat(159) +
+      "# SOUL.md\n" +
+      "文".repeat(156) +
       "绝不执行未授权外部变更，" +
       "简明扼要".repeat(7) +
       "汇报。";
     expect(exactR9Body.length).toBe(209);
-    const prio161 = prioritizeIdentityAgreementBody(exactR9Body, 161);
+    const prio161 = prioritizeSoulBody(exactR9Body, 161);
     expect(prio161.length).toBeLessThanOrEqual(161);
     expect(prio161).toContain("绝不执行未授权外部变更");
     expect(prio161.startsWith("执行未授权外部变更")).toBe(false);
@@ -1361,8 +1379,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       ["never execute unauthorized external changes,", "execute unauthorized external changes"],
       ["must not execute unauthorized external changes,", "execute unauthorized external changes"],
     ] as const) {
-      const sample = `# 身份约定\n${"文".repeat(159)}${negClause}汇报。`;
-      const res = prioritizeIdentityAgreementBody(sample, 161);
+      const sample = `# SOUL.md\n${"文".repeat(156)}${negClause}汇报。`;
+      const res = prioritizeSoulBody(sample, 161);
       expect(res.length).toBeLessThanOrEqual(161);
       expect(res).toContain(negClause.replace(/[，,]$/, ""));
       expect(res.startsWith(forbiddenBare)).toBe(false);
@@ -1410,8 +1428,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
             enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: relDoc },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: relDoc },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };
@@ -1454,7 +1472,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
               promptCtx: {
                 ...promptCtx,
                 userName: `ChurnUser_${k}`,
-                identityDocuments: [{ file: "relationship.md" as const, text: `# 协作关系\n- 缓存驱逐噪声快照 #${k}` }],
+                identityDocuments: [{ file: "USER.md" as const, text: `# 协作关系\n- 缓存驱逐噪声快照 #${k}` }],
               },
               reanchor: true,
             });
@@ -1466,8 +1484,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelNew },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelNew },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1484,8 +1502,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelBang },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelBang },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1505,8 +1523,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelNew },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelNew },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1522,8 +1540,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             promptCtx: {
               ...promptCtx,
               identityDocuments: [
-                { file: "identity-agreement.md" as const, text: idDoc },
-                { file: "relationship.md" as const, text: editedRelBang },
+                { file: "SOUL.md" as const, text: idDoc },
+                { file: "USER.md" as const, text: editedRelBang },
                 { file: "proactive-preferences.md" as const, text: prefDoc },
               ],
             },
@@ -1544,8 +1562,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           const editedCtx = {
             ...promptCtx,
             identityDocuments: [
-              { file: "identity-agreement.md" as const, text: idDoc },
-              { file: "relationship.md" as const, text: editedRelNew },
+              { file: "SOUL.md" as const, text: idDoc },
+              { file: "USER.md" as const, text: editedRelNew },
               { file: "proactive-preferences.md" as const, text: prefDoc },
             ],
           };

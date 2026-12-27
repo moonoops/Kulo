@@ -13,8 +13,7 @@ import {
   aggregateSignalCoverage, assessSourceCoverage, assembleBoundedWorkPackInTx,
   clearBlockerPromptedInTx, commitL0GateWatermarkInTx, confirmUnrequestedPublicationQuotaInTx,
   evaluateQuietMomentEligibility, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx,
-  filterRightRailCandidates, getObservedConnectorEpoch, MAX_DAILY_UNREQUESTED_NORMAL,
-  MAX_DAILY_UNREQUESTED_TIME_SENSITIVE, observeAssistantConnectorEpochs,
+  filterRightRailCandidates, getObservedConnectorEpoch, observeAssistantConnectorEpochs,
   runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, stageL0GateInputsInTx,
   SubconsciousTendingDoc, summarizeShadowCalibration, validateCoverageHonesty,
 } from "../packages/hub/src/subconscious-tending.js";
@@ -547,7 +546,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(handoffSnap?.maintenanceLog ?? []).toHaveLength(0);
   });
 
-  it("Unrequested 5-Gate + Daily Quota + Shadow/Active + Blocker Once + Dual-Chain `why` traceability", async () => {
+  it("Unrequested 5-Gate + Daily Usage + Shadow/Active + Blocker Once + Dual-Chain `why` traceability", async () => {
     const { harness } = await openTestHarness();
     // 2026-12-25 10:00 UTC
     const dayTs = Date.UTC(2026, 11, 25, 10, 0, 0);
@@ -629,7 +628,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(g5Fail.allowedByGates).toBe(false);
     expect(g5Fail.suppressionReason).toContain("muted_topic");
 
-    // 3. Blocker single-prompt dedupe (`blockerPromptedByKey`) + Normal daily quota (<= 2, deducted on real public publication!)
+    // 3. Blocker single-prompt dedupe (`blockerPromptedByKey`) + counting only confirmed public messages
     const appendPub = async (text: string, ts: number) =>
       harness.commit(async (tx) => {
         const entry = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
@@ -660,7 +659,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(blk2.allowedByGates).toBe(false);
     expect(blk2.suppressionReason).toBe("blocker_pause_already_prompted");
 
-    // 2nd normal unrequested delivery succeeds & confirms public publication (reaches MAX_DAILY_UNREQUESTED_NORMAL = 2)
+    // 2nd normal unrequested delivery succeeds & confirms public publication
     const norm2 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
       key: "norm-2", title: "评审材料已齐备", summary: "下午架构评审的 3 份对比报告已整理好",
       changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 15_000,
@@ -670,18 +669,16 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
       confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "norm-2", publicationRef: norm2PubRef, now: dayTs + 15_000 }), BG);
     expect(norm2Confirmed).toBe(true);
     expect(norm2.disturbedUser).toBe(true);
-    expect(MAX_DAILY_UNREQUESTED_NORMAL).toBe(2);
 
-    // 3rd normal unrequested delivery is blocked by daily normal quota
+    // A distinct third message is still eligible.
     const norm3 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
-      key: "norm-3", title: "第 3 条普通提醒", summary: "超配额普通提醒",
+      key: "norm-3", title: "第 3 条普通提醒", summary: "评审会开始前记得带上原型机",
       changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 20_000,
     }), BG);
-    expect(norm3.allowedByGates).toBe(false);
-    expect(norm3.suppressionReason).toBe("daily_normal_quota_exceeded");
+    expect(norm3.allowedByGates).toBe(true);
+    expect(norm3.whyRecord.deliveryChain.quotaSnapshot?.usedBefore).toBe(2);
 
-    // Time-sensitive unrequested uses separate bucket (<= 3) -> succeeds 3 times when published, 4th blocked!
-    expect(MAX_DAILY_UNREQUESTED_TIME_SENSITIVE).toBe(3);
+    // Time-sensitive publication counts are tracked independently.
     for (let i = 1; i <= 3; i++) {
       const pubRef = await appendPub(`15 分钟内需确认变更 #${i}`, dayTs + 20_000 + i * 1_000);
       const tsOk = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
@@ -692,13 +689,13 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
       expect(tsOk.disturbedUser).toBe(true);
     }
     const ts4 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
-      key: "ts-4", title: "第 4 条时效提醒", summary: "超时效配额",
+      key: "ts-4", title: "第 4 条时效提醒", summary: "车次调整，原车票还可以改签",
       changesNextAction: true, timelyNow: true, timeSensitive: true, executeHandoff: true, now: dayTs + 25_000,
     }), BG);
-    expect(ts4.allowedByGates).toBe(false);
-    expect(ts4.suppressionReason).toBe("daily_time_sensitive_quota_exceeded");
+    expect(ts4.allowedByGates).toBe(true);
+    expect(ts4.whyRecord.deliveryChain.quotaSnapshot?.usedBefore).toBe(3);
 
-    // `requested` track backed by a real live AssistantWatchRule is exempt from unrequested quota even when both unrequested buckets are full!
+    // `requested` track backed by a real live AssistantWatchRule has independent accounting.
     const reqExempt = await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
       const watchRule = createWatchRuleInDoc(asst, {
@@ -1012,7 +1009,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(tendingSnap?.gates["topic:root"]?.committedFingerprint).toBeUndefined();
   });
 
-  it("Gate 3 R5 #7 (P2-06): ignores L1 self-reported requested track, excludes self deliveryRecordKey/wakeId from recently_reminded, requires live verified matchedRuleIds for allowWatchRules, and binds <=2/day quota to real public publication", async () => {
+  it("Gate 3 R5 #7 (P2-06): ignores L1 self-reported requested track, excludes self deliveryRecordKey/wakeId from recently_reminded, keeps even active watch rules quiet under strict hours, and counts only verified public publications", async () => {
     const { harness } = await openTestHarness();
     const dayTs = Date.UTC(2026, 11, 26, 10, 0, 0);
     const nightTs = Date.UTC(2026, 11, 26, 23, 30, 0);
@@ -1040,7 +1037,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(l1Res.rejectedItems.filter((r) => r.reason === "l1_self_reported_requested_track_downgraded")).toHaveLength(3);
 
     // Because those 3 unrequested evaluations had `executeHandoff: false` and 0 public ContentPublicationEntry commits,
-    // daily normal quota used count MUST STILL BE 0/2 (and forged publicationRef cannot deduct quota either)!
+    // Dry runs and forged publication references do not count as delivery.
     const forgedConfirm = await harness.commit((tx) =>
       confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "dry-run-1", publicationRef: "pub:1:99999", now: dayTs + 900 }), BG);
     expect(forgedConfirm).toBe(false);
@@ -1071,12 +1068,12 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(selfGate.allowedByGates).toBe(true);
     expect(selfGate.gates.find((g) => g.gate === "novel_info")).toMatchObject({ passed: true, detail: "novel" });
 
-    // 3) Quiet Hours + `allowWatchRules: true`:
+    // 3) Quiet Hours + `mode: "strict", revision: 1`:
     //    - A `requested` Goal wake WITHOUT matchedRuleIds (or with a paused watch rule) MUST still be deferred (`quiet_hours_deferred`)!
-    //    - Passing a live active `matchedRuleIds: [activeRuleId]` from `AssistantDoc.watchRules` penetrates quiet hours cleanly!
+    //    - Even a live match from `AssistantDoc.watchRules` must defer under strict quiet hours.
     const { activeRuleId, pausedRuleId } = await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
-      setQuietHoursInDoc(asst, { enabled: true, start: "22:00", end: "08:00", timezone: "UTC", allowWatchRules: true });
+      setQuietHoursInDoc(asst, { enabled: true, start: "22:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
       const activeR = createWatchRuleInDoc(asst, { label: "夜间紧急发版监控", mode: "continuous", apps: ["lark"], targetTopicId: "root" }, dayTs);
       const pausedR = createWatchRuleInDoc(asst, { label: "已暂停监控", mode: "continuous", apps: ["lark"], targetTopicId: "root" }, dayTs);
       const livePaused = asst.watchRules!.find((r) => r.id === pausedR.id)!;
@@ -1092,7 +1089,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
 
     const noRuleNightGoal = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
       key: "night-goal-no-rule", goalId: "goal-p206-night", track: "requested",
-      title: "普通目标夜间唤醒", summary: "未匹配任何监控规则，禁止借 allowWatchRules 穿透免打扰",
+      title: "普通目标夜间唤醒", summary: "未匹配任何监控规则，免打扰期间静默",
       now: nightTs,
     }), BG);
     expect(noRuleNightGoal.track).toBe("requested");
@@ -1109,12 +1106,12 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
 
     const liveRuleNight = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
       key: "night-live-watch-hit", track: "requested", matchedRuleIds: [activeRuleId],
-      title: "夜间活跃规则命中", summary: "经持久化 AssistantDoc.watchRules 实时核验通过，允许穿透",
+      title: "夜间活跃规则命中", summary: "活跃规则也不绕过全局免打扰",
       now: nightTs,
     }), BG);
     expect(liveRuleNight.track).toBe("requested");
-    expect(liveRuleNight.allowedByGates).toBe(true);
-    expect(liveRuleNight.finalDisposition).toBe("deliver");
+    expect(liveRuleNight.allowedByGates).toBe(false);
+    expect(liveRuleNight.finalDisposition).toBe("record");
   });
 
   it("R6 P2-02 L1 exact audit reproductions: blocks beforeSend stale payload transmission after 2->1->2 Lark profile oscillation or newly added forgottenTerm, and defaults internal wakes without diagnostics to partial coverage", async () => {
@@ -1386,7 +1383,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(dupSameSitOrDeliv).toBe(false);
 
     const quotaSnap = (await harness.snapshot(SubconsciousTendingDoc, BG))!.dailyQuota["2026-12-27"]!;
-    expect(quotaSnap.normalCount).toBe(1); // Strictly 1 quota deducted, NEVER 2!
+    expect(quotaSnap.normalCount).toBe(1); // Each verified publication is counted once.
   });
 
   it("R7 Astra P2-01 & R4-03 regressions: blocks L1 tending in shadow mode (including mid-flight flip before wire send) and defers triggered once-rules whose expiresAt <= now during quiet hours", async () => {
@@ -1438,7 +1435,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(flippedRes.llmCalls).toBe(0);
     expect(wireSends).toBe(0);
 
-    // (2) R4-03: 23:00-08:00 quiet hours with `allowWatchRules: true`, once-rule expiring at 23:00:00, triggered at 22:59:30 (or 22:59:58),
+    // (2) R4-03: 23:00-08:00 quiet hours with `mode: "strict", revision: 1`, once-rule expiring at 23:00:00, triggered at 22:59:30 (or 22:59:58),
     //     evaluated at 23:01:00 and 23:00:02 -> MUST defer (`quiet_hours_deferred`, 0 disturbance), while an unexpired once-rule (`expiresAt: 23:30`) delivers!
     const t225930 = Date.UTC(2026, 11, 28, 22, 59, 30);
     const t230000 = Date.UTC(2026, 11, 28, 23, 0, 0);
@@ -1449,7 +1446,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const { expiredOnceId, expiredRecKey, validOnceId, validRecKey } = await harness.commit(async (tx) => {
       await setSubconsciousRuntimeModeInTx(tx, "active");
       const asst = await tx.doc(AssistantDoc);
-      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true });
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
 
       const rExp = createWatchRuleInDoc(asst, {
         label: "23:00 到期一次性规则", mode: "once", apps: ["lark"], targetTopicId: "root", expiresAt: t230000,
@@ -1501,12 +1498,12 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const gateValidOnce = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
       key: "r403-valid-2301", wakeId: "wake-r403-ok", deliveryRecordKey: validRecKey,
       track: "requested", matchedRuleIds: [validOnceId], sourceApp: "lark:work",
-      title: "有效期内一次性规则命中", summary: "23:30 才到期，23:01 合法穿透免打扰",
+      title: "有效期内一次性规则命中", summary: "23:30 才到期，23:01 仍应静默",
       now: t230100,
     }), BG);
     expect(gateValidOnce.track).toBe("requested");
-    expect(gateValidOnce.allowedByGates).toBe(true);
-    expect(gateValidOnce.finalDisposition).toBe("deliver");
+    expect(gateValidOnce.allowedByGates).toBe(false);
+    expect(gateValidOnce.finalDisposition).toBe("record");
   });
 
   it("R8 Astra P2-03(#3) & P2-02 regressions: cross-process durable connector epochs survive Harness reopen on shared MemoryStorage (preserving unrevoked Spark notifications AND blocking offline disable+re-enable oscillation), plus serialized in-commit L1 forgottenTerms check", async () => {

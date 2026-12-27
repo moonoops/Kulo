@@ -29,6 +29,7 @@ import * as MP from "./model-metadata-parser.js";
 import { KuloModelMetadataRegistry, type ModelMetadataRegistryOptions } from "./model-metadata-registry.js";
 import * as PC from "./provider-connections.js";
 import { fetchLiveProviderModels, supportsApiModelDiscovery, type RawDiscoveredModel } from "./provider-discovery.js";
+import { OAuthAccountIdentityTracker } from "./oauth-account-identity.js";
 import { newOAuthAccountId, oauthAccountBase, oauthAccountName, oauthAccountProvider, withOAuthAccountNames } from "./subscription-accounts.js";
 import { withSubscriptionCatalog } from "./subscription-catalog.js";
 import { withGoSessions } from "./opencode-go.js";
@@ -178,6 +179,7 @@ export class KuloProviderManager {
   readonly #restoredSubscriptions = new Set<string>();
   #initialRefresh?: Promise<void>;
   readonly #refreshRevs = new Map<string, number>();
+  readonly #accountIdentity = new OAuthAccountIdentityTracker();
   #cfg: KuloModelConfig | null = null;
   #roles: Record<string, P.RolePreset> = {};
   #offlineRestored = false;
@@ -231,7 +233,7 @@ export class KuloProviderManager {
     this.#subSnapshots.delete(id);
     this.#liveCatalogs.delete(id);
     this.#restoredSubscriptions.delete(id);
-    this.#refreshRevs.delete(id);
+    this.#refreshRevs.delete(id); this.#accountIdentity.reset(id);
   }
 
   #setAccountName(id: string, name: string) {
@@ -626,6 +628,7 @@ export class KuloProviderManager {
         .then(() => undefined).finally(() => { this.#initialRefresh = undefined; });
     }
     await this.#initialRefresh;
+    await this.#accountIdentity.backfillMissing(this.credentials, (id) => oauthAccountBase(id) ?? id);
     const items = await Promise.all([...this.models.getProviders()].map((p) => this.#inspectProviderItem(p)));
     return items.sort((a, b) =>
       (a.id === GW_ID ? -1 : b.id === GW_ID ? 1 : a.builtin !== b.builtin ? (a.builtin ? 1 : -1)
@@ -697,7 +700,7 @@ export class KuloProviderManager {
     if (p) await this.beforeAccountChange?.(id);
     for (const s of this.#oauthSessions.values()) if (s.providerId === id && s.status === "pending") this.#cancelLogin(s, true);
     await this.models.logout(id);
-    this.#liveCatalogs.delete(id);
+    this.#liveCatalogs.delete(id); this.#accountIdentity.reset(id);
     this.#restoredSubscriptions.delete(id);
     if (oauthAccountBase(id)) {
       this.#forgetAccount(id);
@@ -752,6 +755,7 @@ export class KuloProviderManager {
     if (res.errors.get(id)) throw res.errors.get(id);
     if (res.aborted) throw new Error("获取模型列表超时，请重试。");
     if ((this.#refreshRevs.get(id) ?? 0) === rev) throw new Error("未能获取实时模型列表，请检查 API Key 或授权状态。");
+    if (provider.auth.oauth) await this.#accountIdentity.refreshIfMissing(id, oauthAccountBase(id) ?? id, this.credentials);
     return this.#inspectProviderItem(provider);
   }
 
@@ -810,15 +814,21 @@ export class KuloProviderManager {
         this.#liveCatalogs.delete(providerId);
         // Clients select the first usable model once, when they see "completed".
         // Login has committed, so a catalog failure must not remove the account.
+        const vendor = oauthAccountBase(providerId) ?? providerId;
         if (this.#nativeBuiltins.get(providerId)?.refreshModels) {
           const catalog = new AbortController();
           s.catalog = catalog;
           s.progressMessage = PC.localizeOAuthProgress("Enabling models");
-          const result = await this.#forceRefresh(providerId, catalog.signal).catch(() => undefined);
+          const [result] = await Promise.all([
+            this.#forceRefresh(providerId, catalog.signal).catch(() => undefined),
+            this.#accountIdentity.syncAfterLogin(providerId, vendor, this.credentials, AbortSignal.any([ac.signal, catalog.signal])),
+          ]);
           if (!catalog.signal.aborted && (!result || result.aborted || result.errors.has(providerId))) {
             s.infoMessages.push("已登录，模型目录暂时不可用，请稍后刷新。");
           }
           s.catalog = undefined;
+        } else {
+          await this.#accountIdentity.syncAfterLogin(providerId, vendor, this.credentials, ac.signal);
         }
         s.progressMessage = undefined;
         if (s.status === "pending") s.status = "completed";

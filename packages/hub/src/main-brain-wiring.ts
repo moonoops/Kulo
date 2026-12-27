@@ -28,7 +28,10 @@ import type { AmbientModelService } from "./ambient-model-service.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
-import { isUneditedIdentityPlaceholder, readIdentityContext } from "./identity-files.js";
+import {
+  getIdentityTemplate, SOUL_FILE, isUneditedIdentityPlaceholder,
+  PROACTIVE_PREFERENCES_FILE, readIdentityContext,
+} from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice, type MainBrainToolScope } from "./main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
 import { voiceFactContext } from "./voice-facts.js";
@@ -41,7 +44,7 @@ import {
   type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
   type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainScheduleTurn, type MainBrainToolArgHelpers,
 } from "./main-brain-tools.js";
-import { findMatchingForgottenTerm, relationshipForModel, type ForgottenTermEntry } from "./personality.js";
+import { filterForgottenMarkdown, findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import type { KuloProjects } from "./projects.js";
 import { isAutomaticSystemInputEntry, isLegacyAutonomousUserEntry, KuloStateDoc, WorkerRecoveryEntry } from "./state.js";
@@ -99,6 +102,7 @@ export interface MainBrainMcpDispatchDeps {
   memoryRecall: MainBrainMemoryDeps["memoryRecall"];
   memoryRetain: MainBrainMemoryDeps["memoryRetain"];
   historySearch: MainBrainMemoryDeps["historySearch"];
+  historyRecent?: MainBrainMemoryDeps["historyRecent"];
   historyRead?: MainBrainMemoryDeps["historyRead"];
   redact(t: string): string;
 }
@@ -165,7 +169,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       (inv.name === "kulo_connections" && (!isRecord(inv.args) || ![undefined, "list", "use"].includes(inv.args.action as string))) ||
       (inv.name === "kulo_tasks" && isRecord(inv.args) && inv.args.action === "environment") ||
       (inv.name === "kulo_memory" && (!isRecord(inv.args) ||
-        (inv.args.action !== "history_search" && inv.args.action !== "history_read"))))) {
+        (inv.args.action !== "history_search" && inv.args.action !== "history_recent" && inv.args.action !== "history_read"))))) {
       fail("workspace_scope_denied", "当前会话未授权该工具。");
     }
     if (!ALLOWED_TOOLS.has(inv.name)) fail("main_brain_tool_unknown", "不支持此工具。");
@@ -184,16 +188,20 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
     if (inv.name === "kulo_batch_read") return clean(await runMainBrainBatch(inv.args, turn, async () => deps.authorizeToolCall(inv), redact));
     if (inv.name === "kulo_tool_output_read") return turn.output?.read(inv.args) ?? { status: "unavailable" };
     const { output, ...authorized } = turn;
-    const run = () => dispatch(inv, authorized, review);
+    const progress = inv.name === "kulo_present" && isRecord(inv.args) && inv.args.action === "report_progress";
+    const evidence = progress && !turn.relayRequestId && !turn.scopedTools ? await output?.progressEvidence() : undefined;
+    const run = () => dispatch(inv, authorized, review, evidence);
     return clean(await (output ? output.invoke(inv, run) : run()));
   };
 
-  async function dispatch(inv: Parameters<MainBrainToolHandler>[0], turn: MainBrainAuthorizedTurn, review: RegExpExecArray | null) {
+  async function dispatch(inv: Parameters<MainBrainToolHandler>[0], turn: MainBrainAuthorizedTurn, review: RegExpExecArray | null, progressEvidence?: MainBrainCapabilitySource["progressEvidence"]) {
     const originTurn = { conversationId: turn.conversationId, inputEntryIds: [...turn.inputEntryIds] };
     const callId = () => canonicalFingerprint([originTurn, inv.name, inv.callId ?? inv.args]);
     switch (inv.name as MainBrainMcpToolName) {
       case "kulo_memory": {
-        return await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。"));
+        const result = await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。"));
+        if (inv.args.action !== "retain") await turn.assertScope?.();
+        return result;
       }
       case "kulo_dispatch": {
         if (review || /^kulo:(?:external-permission|host-action-request|connection-request|wait-user|task-manual|watchdog):/.test(turn.relayRequestId ?? "")) {
@@ -259,7 +267,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           blocked_by_pending_merge: out.blockedByPendingMerge,
           ...(backgroundRunning ? {
             background_running: true,
-            next_action: BACKGROUND_TASK_HINT,
+            next_action: out.ticket.quietWarning ? "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。" : BACKGROUND_TASK_HINT,
           } : {}),
         });
       }
@@ -419,11 +427,11 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       case "kulo_web":
       case "kulo_present": {
         return await dispatchMainBrainCapability(
-          deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, turn, ARG_HELPERS,
+          deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, progressEvidence ? { ...turn, progressEvidence } : turn, ARG_HELPERS,
           (name) => fail("main_brain_tool_unavailable", `能力工具 ${name} 暂不可用。`),
           inv.name === "kulo_android" && inv.callId ? androidMcpCallId(
             canonicalFingerprint([inv.runId, inv.runEpoch, inv.callId]), androidMcpRequestDigest(inv.callId) ?? canonicalFingerprint(inv.callId),
-          ) : undefined,
+          ) : progressEvidence ? callId() : undefined,
         );
       }
     }
@@ -445,7 +453,7 @@ export function createMainBrainWiring(d: {
   memory: {
     builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">
       & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck" | "history">>;
-    getForgottenTerms: (projectId?: string, source?: "relationship") => Promise<ForgottenTermEntry[]>;
+    getForgottenTerms: (projectId?: string, source?: "personal" | "relationship") => Promise<ForgottenTermEntry[]>;
   };
   history: Pick<KuloConversationHistory, "search">; uploads: MainBrainUploadReader; projects: Pick<KuloProjects, "list">;
   tickets: {
@@ -525,12 +533,15 @@ export function createMainBrainWiring(d: {
     resolveEnabledMcpTools: d.resolveEnabledMcpTools,
     listProjects: () => d.projects.list(BACKGROUND_CONTEXT),
     getIdentityDocuments: async projectId => {
-      const docs = readIdentityContext(d.getIdentityDir());
-      if (!docs.some(doc => doc.file === "relationship.md" || doc.file === "proactive-preferences.md")) return docs;
-      const terms = await d.memory.getForgottenTerms(projectId, "relationship");
+      const diskDocs = readIdentityContext(d.getIdentityDir());
+      const docs = diskDocs.some(doc => doc.file === SOUL_FILE)
+        ? diskDocs
+        : [{ file: SOUL_FILE, text: getIdentityTemplate(SOUL_FILE) }, ...diskDocs];
+      if (!docs.some(doc => doc.file === PROACTIVE_PREFERENCES_FILE)) return docs;
+      const terms = await d.memory.getForgottenTerms(projectId, "personal");
       return docs.flatMap(doc => {
-        if (doc.file !== "relationship.md" && doc.file !== "proactive-preferences.md") return [doc];
-        const filtered = relationshipForModel(doc.text, terms).trim();
+        if (doc.file !== PROACTIVE_PREFERENCES_FILE) return [doc];
+        const filtered = filterForgottenMarkdown(doc.text, terms).trim();
         return !filtered || isUneditedIdentityPlaceholder(doc.file, filtered) ? [] : [{ ...doc, text: filtered }];
       });
     },

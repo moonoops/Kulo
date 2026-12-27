@@ -33,7 +33,7 @@ interface Props {
   disabled: boolean; specialist?: boolean; loading: boolean; catalogError: boolean; refresh: () => Promise<void>;
 }
 interface Source {
-  id: string; label: string; kind?: ExternalAgentKind; client?: ExternalClientConnection;
+  id: string; label: string; accountLabel?: string; kind?: ExternalAgentKind; client?: ExternalClientConnection;
   candidate?: ExternalAgentScanCandidate; group?: ProviderModelGroup;
   state: "ready" | "connect" | "verify" | "login" | "missing" | "sync";
 }
@@ -90,7 +90,7 @@ export function AgentModelPicker(p: Props) {
   const device = dev.devices.find(d => d.id === dev.selectedId);
   const external = externalSources(clients.filter(c => c.envId === dev.selectedId), dev.candidates, picker.groups, kinds === scannable ? chatKinds : new Set(kinds));
   const direct: Source[] = picker.groups.filter(g => !g.providerId.startsWith("client:") && g.models.length)
-    .map(group => ({ id: group.providerId, label: group.label, group, state: "ready" }));
+    .map(group => ({ id: group.providerId, label: group.label, ...(group.accountLabel ? { accountLabel: group.accountLabel } : {}), group, state: "ready" }));
   const sources = [...external, ...direct];
   const active = sources.find(s => s.id === (browsing ?? picker.providerId))
     ?? external.find(s => s.state === "ready") ?? (browsing === "" ? external[0] : direct[0] ?? external[0]);
@@ -133,11 +133,18 @@ export function AgentModelPicker(p: Props) {
     return <GridList aria-label={label} selectionMode="single" disallowEmptySelection keyboardNavigationBehavior="tab"
       className="flex min-w-0 flex-col gap-1 outline-none" selectedKeys={active && rows.includes(active) ? [active.id] : []}
       onSelectionChange={keys => { if (keys !== "all" && keys.size) browse(String([...keys][0])); }}>
-      {rows.map(row => <GridListItem key={row.id} id={row.id} textValue={row.label} aria-label={row.label} isDisabled={locked}
+      {rows.map(row => <GridListItem key={row.id} id={row.id} textValue={row.accountLabel ? `${row.label} ${row.accountLabel}` : row.label} aria-label={row.label} aria-description={row.accountLabel} isDisabled={locked}
         className="min-w-0 cursor-pointer rounded-[var(--kulo-control-radius)] outline-none data-[hovered=true]:bg-default aria-selected:bg-accent/15 aria-selected:font-medium focus-visible:ring-2 focus-visible:ring-focus">
         <div className="flex min-h-10 min-w-0 items-center gap-2 px-2 py-1 pointer-coarse:min-h-11">
           <ModelMark kind={row.kind} name={row.label} />
-          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{row.label}</span>
+          {row.accountLabel ? (
+            <div className="flex min-w-0 flex-1 flex-col">
+              <span className="min-w-0 [overflow-wrap:anywhere]">{row.label}</span>
+              <span className="kulo-item-description truncate font-normal" title={row.accountLabel}>{row.accountLabel}</span>
+            </div>
+          ) : (
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{row.label}</span>
+          )}
           {action.busy === row.id ? <Spinner size="sm" aria-label={t("连接中", "Connecting")} />
             : row.kind && offline ? <span className="kulo-item-description">{t("离线", "Offline")}</span>
             : row.state === "login" ? <span className="text-xs text-warning-soft-foreground">{t("未登录", "Signed out")}</span>

@@ -244,9 +244,11 @@ export function computeAttachNextReceiverAuthEpoch(
 export function verifyAttributedPublicationPayload(opts: {
   data: Readonly<ContentPublicationData>; conversationId: number; entryId: number; wakeEntryId?: number; baselineEntryId?: number;
   expKey?: string; expObl?: string; expWake?: string; expReq?: string; commitmentId?: string;
-  linkedCommitmentIds?: readonly string[]; verifiedWakeToolCall?: boolean; floorAt: number;
+  linkedCommitmentIds?: readonly string[]; verifiedWakeToolCall?: boolean; floorAt: number; track?: "requested" | "unrequested";
   allowSharedObligationFallback?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedWakeIds?: ReadonlySet<string>;
 }): boolean {
+  if (!canSettlePublication(opts.data, opts.track, opts.expKey, opts.expWake)) return false;
+  if (opts.data.speech?.kind === "followup" && (opts.commitmentId || opts.linkedCommitmentIds?.length)) return false;
   const meta = asRecord(opts.data);
   const src = asRecord(meta?.source);
   const pRef = meta?.proactiveRef ?? src?.proactiveRef;
@@ -334,6 +336,19 @@ export function formatShortUtcHm(ts?: number): string {
   return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
 
+function canSettlePublication(data: Readonly<ContentPublicationData>, track?: string, key?: string, wake?: string) {
+  const kind = data.speech?.kind;
+  if (!kind || kind === "result") return true;
+  const meta = asRecord(data);
+  return kind === "followup" && track === "unrequested" && !!key && !!wake
+    && meta?.deliveryKey === key && meta.wakeId === wake;
+}
+
+function publicationLabel(data: Readonly<ContentPublicationData>) {
+  const kind = data.speech?.kind;
+  return kind === "progress" ? "工作进展" : kind === "followup" ? "主动接话" : kind === "reply" ? "已发消息" : "已交付";
+}
+
 export function summarizeContentPublicationData(
   data: Readonly<ContentPublicationData> | undefined,
   opts: { conversationId?: number; entryId?: number; redact?: (t: string) => string; maxChars?: number } = {},
@@ -367,7 +382,7 @@ export function summarizeContentPublicationData(
   const ref = opts.conversationId !== undefined && opts.entryId !== undefined
     ? ` | ref=pub:${opts.conversationId}:${opts.entryId}`
     : opts.entryId !== undefined ? ` | ref=entry:${opts.entryId}` : "";
-  return `[已交付 ${formatShortUtcHm(data.createdAt)}${ref}] ${body}`;
+  return `[${publicationLabel(data)} ${formatShortUtcHm(data.createdAt)}${ref}] ${body}`;
 }
 
 export function findSafeTurnUserInsertionIndex(messages: readonly { role: string; content?: unknown }[]): number | null {
@@ -385,7 +400,7 @@ export interface WakeTurnInspection { kind: "silent_decided" | "published" | "fa
 export interface WakeTurnInspectableRecord {
   conversationId: number; submissionId?: number; wakeEntryId?: number; baselineEntryId?: number;
   generation?: number; hadPriorDelivery?: boolean; key?: string; target?: string; obligationId?: string; sourceEventIds?: string[];
-  requestId: string; contextOnly?: boolean; wakeId?: string;
+  requestId: string; contextOnly?: boolean; wakeId?: string; track?: "requested" | "unrequested";
 }
 
 export function collectAssistantToolCallIds(entry: EntryRecord): string[] {
@@ -398,6 +413,8 @@ export function collectAssistantToolCallIds(entry: EntryRecord): string[] {
 }
 
 export function classifyWakeAssistantEntry(entry: EntryRecord, conversationId: number, wakeEntryId?: number, attributedPubRef?: string): WakeTurnInspection {
+  const kind = asRecord(asRecord(entry.data)?.speech)?.kind;
+  if (kind === "progress" || kind === "followup") return { kind: "in_flight", reason: "intermediate_message", wakeEntryId };
   const msg = entry.model?.[0] as { stopReason?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
   if (msg?.stopReason === "error" || msg?.stopReason === "aborted") return { kind: "failed", reason: `stop_${msg.stopReason}`, wakeEntryId };
   const text = (msg?.content ?? []).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text!.trim()).filter(Boolean).join("\n").trim();
@@ -408,11 +425,12 @@ export function classifyWakeAssistantEntry(entry: EntryRecord, conversationId: n
 
 export function isPublicationAttributedToWake(
   entry: EntryRecord,
-  rec: { conversationId: number; requestId: string; wakeId?: string; key?: string; generation?: number; hadPriorDelivery?: boolean },
+  rec: WakeTurnInspectableRecord,
   turnToolCallIds: ReadonlySet<string>,
   opts?: { allowSharedWakeId?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedWakeIds?: ReadonlySet<string>; excludedPubRefs?: ReadonlySet<string> },
 ): entry is TypedEntry<ContentPublicationData & JsonObject> {
-  if (!ContentPublicationEntry.is(entry)) return false;
+  if (!ContentPublicationEntry.is(entry) || !canSettlePublication(entry.data, rec.track, rec.key, rec.wakeId)) return false;
+  if (entry.data.speech?.kind === "followup" && rec.wakeId && opts?.excludedWakeIds?.has(rec.wakeId)) return false;
   if (opts?.excludedPubRefs?.has(publicationRef(rec.conversationId, Number(entry.id)))) return false;
   const meta = asRecord(entry.data);
   const pubKey = typeof meta?.deliveryKey === "string" && meta.deliveryKey.trim() ? meta.deliveryKey.trim() : undefined;
@@ -862,5 +880,5 @@ export function extractPublicationPlainText(
   const text = summarizeContentPublicationData(entry.data, { conversationId: cid, entryId: eid, redact: opts.redact });
   if (!text) return undefined;
   const createdAt = typeof entry.data.createdAt === "number" && Number.isFinite(entry.data.createdAt) ? entry.data.createdAt : undefined;
-  return compact({ role: "Kulo（已交付）", text, publicationRef: publicationRef(cid, eid), createdAt });
+  return compact({ role: `Kulo（${publicationLabel(entry.data)}）`, text, publicationRef: publicationRef(cid, eid), createdAt });
 }

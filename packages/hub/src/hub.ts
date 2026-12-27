@@ -196,7 +196,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     if (m.type === "chat.send") {
       const tid = m.topicId || "root";
       const sub = await this.sendUserMessage(m.content, compact({
-        topicId: tid, requestId: m.requestId, attachments: m.attachments, replyTo: m.replyTo, whenBusy: m.whenBusy,
+        topicId: tid, requestId: m.requestId, seenSpeechIds: m.seenSpeechIds, attachments: m.attachments, replyTo: m.replyTo, whenBusy: m.whenBusy,
         targetDeviceId: m.targetDeviceId, expectedConversationId: m.expectedConversationId, expectedAssistantRevision: m.expectedAssistantRevision, workspaceMentions: m.workspaceMentions, expectedWorkspaceRevision: m.expectedWorkspaceRevision, principalId: pid, source, deliveryIntent: intent,
       }), c);
       const st = await sub.status(c);

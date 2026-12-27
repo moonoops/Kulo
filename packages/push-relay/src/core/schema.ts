@@ -145,6 +145,7 @@ export function buildApnsPushHeaders(req: PushRelaySendRequest, sealed: SealedRe
   return {
     "apns-topic": sealed.bundleId, "apns-push-type": alert ? "alert" : "background",
     "apns-priority": alert ? "10" : "5", "apns-collapse-id": req.collapseIdHash, "apns-id": req.notificationId,
-    ...(req.expiration === undefined ? {} : { "apns-expiration": String(req.expiration) }),
+    // Never let Apple choose a retention window for a visible alert.
+    ...(req.expiration === undefined && !alert ? {} : { "apns-expiration": String(req.expiration ?? 0) }),
   };
 }

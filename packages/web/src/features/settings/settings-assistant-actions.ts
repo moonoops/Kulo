@@ -16,7 +16,7 @@ export interface SshCredentialPrefill {
   name?: string; host?: string; port?: number; username?: string;
 }
 export interface SettingsAssistantEntryIntent {
-  id: string; module: Mod; intent?: SettingsAssistantIntent; tab?: "app" | "credential" | "information";
+  id: string; module: Mod; intent?: SettingsAssistantIntent; tab?: "app" | "credential";
   sshPrefill?: SshCredentialPrefill;
 }
 

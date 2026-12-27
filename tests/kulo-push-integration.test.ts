@@ -263,7 +263,7 @@ describe("native push registration, policy, and ApnsRelayStore", () => {
     const r0 = relayFix(vf.vault).store;
     await r0.ready;
     eq(r0.getConfig(), DEFAULT_PUSH_RELAY_CONFIG);
-    eq([r0.enabled, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, r0.relayOrigin], [false,
+    eq([r0.enabled, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, r0.relayOrigin], [true,
       "https://push-relay.kulo.dev", KULO_OFFICIAL_PUSH_RELAY_ORIGIN]);
     is(fs.existsSync(path.join(vf.stateDir, relFile)), false);
     is(resolvePushRelayOrigin({ env: { KULO_PUSH_RELAY_ORIGIN: "https://custom.example:8443" } }),
@@ -1000,7 +1000,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
     stubEnv({ KULO_APNS_KEY_ID: "A123456789", KULO_APNS_TEAM_ID: "B123456789",
       KULO_APNS_PRIVATE_KEY_PEM: "ignored" });
     const lRt = await pairedRt(lDir, vaultFix(lDir).vault);
-    mo(lRt.store.getConfigView(true), { contentPreview: "full", pushRelayEnabled: false,
+    mo(lRt.store.getConfigView(true), { contentPreview: "full", pushRelayEnabled: true,
       vaultAvailable: true });
     await lRt.store.saveConfig({ pushRelayEnabled: true, contentPreview: "none" });
     const rew = readJson(lDir, "apns-config.json");
@@ -1259,9 +1259,9 @@ describe("push snapshot inventory, encrypted replication, standby promotion, and
     const ov = await replFix({ overlapIdentity: true });
     CLUSTER_PUSH_FILES.forEach((file) => writeJson(ov.primary.hubStateDir, file, { version: 1 }));
     writeJson(ov.primary.hubStateDir, pushCache, { localFailure: true });
-    fs.writeFileSync(path.join(ov.primary.hubStateDir, "relationship.md"), "portable identity");
+    fs.writeFileSync(path.join(ov.primary.hubStateDir, "SOUL.md"), "portable identity");
     const paths = (await ov.service.flushNow()).files.map((f) => f.path);
-    expect(paths).toContain("identity/relationship.md");
+    expect(paths).toContain("identity/SOUL.md");
     CLUSTER_PUSH_FILES.forEach((f) => eq([paths.includes(f), paths.includes("identity/" + f)], [true, false]));
     is(paths.some((f) => f.includes("push-runtime-state.json")), false);
     vi.restoreAllMocks();

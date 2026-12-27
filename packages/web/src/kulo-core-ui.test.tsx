@@ -1,12 +1,11 @@
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DispatchCardMeta, IdentityRead } from "@kulo/protocol";
+import type { DispatchCardMeta } from "@kulo/protocol";
 import { makeTicket, noop } from "../test/helpers/fixtures";
 import { App } from "./App";
 import { MessageContent } from "./features/chat/connected-message-content";
 import { AppearanceModule } from "./features/settings/appearance-module";
 import { SETTINGS_MODULES, settingsModuleTitle } from "./features/settings/settings-helpers";
-import { createIdentitySaveReview as rev, ReviewDiffView } from "./identity-document-editor";
 import { ensureMediaSession, getAuthTokenFromUrl } from "./kulo-api";
 import { describeLocalizedKuloError as errDesc } from "./kulo-error";
 import { getLanguage, LANGUAGE_STORAGE_KEY as LANG_KEY, parseLanguage, setLanguage, translate } from "./kulo-i18n";
@@ -145,9 +144,9 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
   it("App a11y, tasks & identity diff", () => {
     const html = render(<App />);
     const bar = html.match(/<header\b[^>]*aria-label="窗口工具栏"[\s\S]*?<\/header>/)?.[0] ?? "";
-    ok(bar, ['aria-label="收起导航"', 'aria-label="提醒与任务"']);
-    // A collapsed settings chat must not change the main conversation's task rail.
-    expect(bar.match(/<button\b[^>]*aria-label="提醒与任务"[^>]*>/)?.[0]).toContain('aria-expanded="true"');
+    ok(bar, ['aria-label="收起导航"', 'aria-label="搜索聊天记录"', 'aria-label="对话文件"']);
+    expect(html).toContain('data-right-visible="false"');
+    expect(bar).not.toContain("提醒与任务");
     eq([/<h1\b/.test(bar), html.indexOf(bar) < html.indexOf("<main"), html.match(/<h1\b/g)?.length],
       [true, true, 1]);
     const btns = html.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
@@ -160,8 +159,8 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     const attachments = btns.filter(b => b.includes('aria-label="添加附件"'));
     eq([attachments.length, attachments[0]?.includes('aria-expanded="false"')], [1, true]);
     expect(html).not.toMatch(/aria-label="(?:使用统计|剩余额度)"/);
-    ok(html, ['role="tablist"', "提醒事项", "持续任务"]);
-    expect(html.match(/role="tabpanel"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/提醒事项|暂无后台任务|持续任务/);
+    expect(html).toContain('aria-label="计划"');
     const DONE = "已完成";
     const ts = (p: Parameters<typeof TaskStatus>[0]) => render(<TaskStatus {...p} />);
     const td = (d: DispatchCardMeta, x: Parameters<typeof makeTicket>[0]) => {
@@ -183,16 +182,6 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
         at: 2 },
     });
     ok(r2.html, ["可交互网页", 'aria-label="查看任务：生成网页"'], ["WORKER_UNREVIEWED"]);
-    const mkId = (file: IdentityRead["file"], content: string, exists = false): IdentityRead => ({
-      file, content, exists, configured: true, version: { directoryRevision: 1,
-        sha256: null }, lastBackup: null,
-    });
-    const preset = mkId("identity-agreement.md", "# 身份约定\nKulo 出厂准则\n");
-    const rDiff = rev(preset, "# 身份约定\n自定义\n");
-    ok(render(<ReviewDiffView value={rDiff.before} other={rDiff.after} />), ["<del>Kulo 出厂准则"]);
-    eq(rDiff.expected, preset.version);
-    const rel = mkId("relationship.md", "# Relationship\n模板\n");
-    eq([rev(rel, "直答").before, rev({ ...rel, exists: true }, "直答").before], ["", rel.content]);
   });
 });
 

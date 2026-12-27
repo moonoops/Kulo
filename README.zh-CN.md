@@ -185,10 +185,7 @@
 
 前往 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 获取对应平台安装包：
 
-- **macOS 14+ (Apple Silicon)**：下载 **`Kulo-v0.1.15-macOS-arm64.dmg`** 并拖入 `Applications`。安装包已使用 Developer ID Application 证书签名（暂未 Apple 公证）；首次启动如遇系统提示，右键选择「打开」或运行一次：
-  ```sh
-  xattr -cr "/Applications/Kulo.app"
-  ```
+- **macOS 14+ (Apple Silicon)**：下载最新 **`Kulo-*-darwin-arm64.dmg`** 并拖入 `Applications`。正式发布包已使用 Developer ID Application 证书开启 Hardened Runtime 签名并经 Apple Notarization 公证与钉票，下载后可直接打开。
 - **Linux (x64 / arm64)**：提供 `.deb` 安装包与 `AppImage`。
 - **附着模式**：桌面端可直接连接后台独立运行的 `kulo host` 服务，适合常驻 Mac mini 或服务器使用。
 

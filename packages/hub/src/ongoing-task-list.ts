@@ -1,6 +1,7 @@
 import { AssistantEntry, LiveDoc, type ConversationId, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { AssistantWatchRule, OngoingTask, OngoingTaskAction, TicketRecord, TopicSummary } from "@kulo/protocol";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
+import { checkBackSlot, checkinSlot, scheduleWarning, ticketSlot } from "./schedule-quiet.js";
 import { compact } from "./core/validation.js";
 import { extractDisplayMessages } from "./hub-display-projection.js";
 import { approvedResumeAt, checkinResumeAt, KuloMainCheckinsDoc, type StoredCheckin } from "./recurring-calendar.js";
@@ -239,6 +240,10 @@ export async function taskRows(tx: Tx, host: TaskListHost, now: number, id?: str
     rows.push(await ticketRow(tx, host, t, st.topics?.[t.originTopicId ?? "root"], now));
   }
   for (const row of rows) {
+    const slot = row.checkin ? checkinSlot(row.checkin) : row.ticket ? ticketSlot(row.ticket.schedule)
+      : row.checkBack ? checkBackSlot(row.checkBack, continuity.goals[row.checkBack.goalId]?.userWords) : undefined;
+    const warning = row.view.enabled && scheduleWarning(doc.quietHours, slot);
+    if (warning) row.view.quietWarning = warning;
     const until = (row.checkin?.plan ?? row.watch?.plan ?? row.ticket?.schedule?.plan ?? row.checkBack)?.pausedUntil;
     if (!until || row.view.status !== "paused") continue;
     row.view.pausedUntil = until;

@@ -1,8 +1,15 @@
 @reference "../../kulo.css";
 .kulo-agent-profile { min-width: 0; width: 100%; color: var(--foreground); }
 .kulo-agent-profile[data-calling="true"] { border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); background: var(--kulo-list-background); }
-.kulo-agent-profile-header { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; min-width: 0; border-radius: var(--kulo-list-radius);
-  background: var(--surface-secondary); transition: background-color 100ms var(--ease-out); }
+.kulo-agent-profile-header {
+  --profile-trigger: 48px;
+  --profile-inset: var(--kulo-space-1);
+  display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; min-width: 0; border-radius: var(--kulo-list-radius);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent); transition: background-color 100ms var(--ease-out);
+}
+.kulo-agent-profile-header:where(:not([data-call-view]):has(> .kulo-agent-profile-overview[aria-current="page"])) {
+  background: var(--kulo-nav-selection, var(--surface-secondary));
+}
 :where(.kulo-agent-profile[data-calling="true"]) .kulo-agent-profile-header { border-radius: calc(var(--kulo-list-radius) - 1px) calc(var(--kulo-list-radius) - 1px) 0 0; background: transparent; }
 @media (hover: hover) {
   .kulo-agent-profile-header:has(> .kulo-agent-profile-overview:hover),
@@ -10,18 +17,21 @@
 }
 .kulo-agent-profile-header:has(> .kulo-agent-profile-overview:active),
 .kulo-agent-profile-header:has(> .kulo-agent-profile-overview[data-pressed="true"]) { background: color-mix(in oklab, var(--foreground) 10%, var(--surface-secondary)); }
-.kulo-agent-profile-header > .kulo-cat-picker-trigger { grid-area: 1 / 1; justify-self: start; z-index: 1; margin-inline-start: var(--kulo-space-3); }
-.kulo-agent-profile-overview { grid-area: 1 / 1; display: flex; width: 100%; min-width: 0; height: auto; min-height: calc(64px + var(--kulo-space-3) * 2); justify-content: flex-start;
-  align-items: center; gap: var(--kulo-control-gap); padding: var(--kulo-space-3); padding-inline-start: calc(var(--kulo-space-3) * 2 + 64px); text-align: left; }
-.kulo-agent-profile-avatar { width: 64px; height: 64px; flex: none; }
-.kulo-agent-profile-header[data-call-view] { --call-avatar-size: 48px; }
-.kulo-agent-profile-header[data-call-view] :is(.kulo-cat-picker-trigger, .kulo-agent-profile-avatar) { width: var(--call-avatar-size); height: var(--call-avatar-size); }
-.kulo-agent-profile-header[data-call-view] .kulo-agent-profile-overview {
-  min-height: calc(var(--call-avatar-size) + var(--kulo-space-3) * 2);
-  padding-inline-start: calc(var(--call-avatar-size) + var(--kulo-space-3) * 2);
+.kulo-agent-profile-header > .kulo-cat-picker-trigger {
+  grid-area: 1 / 1; justify-self: start; z-index: 1; margin-inline-start: var(--profile-inset);
+  width: var(--profile-trigger); height: var(--profile-trigger);
 }
+.kulo-agent-profile-overview {
+  grid-area: 1 / 1; display: flex; width: 100%; min-width: 0; height: auto; min-height: calc(var(--profile-trigger) + var(--kulo-space-2) * 2);
+  justify-content: flex-start; align-items: center; gap: var(--kulo-control-gap);
+  padding: var(--kulo-space-3); padding-inline-start: calc(var(--profile-inset) * 2 + var(--profile-trigger)); text-align: left;
+}
+.kulo-agent-profile-avatar { width: 40px; height: 40px; flex: none; }
+.kulo-agent-profile-header[data-call-view] { --profile-trigger: 48px; --profile-inset: var(--kulo-space-3); }
+.kulo-agent-profile-header[data-call-view] .kulo-agent-profile-avatar { width: var(--profile-trigger); height: var(--profile-trigger); }
+.kulo-agent-profile-header[data-call-view] .kulo-agent-profile-overview { min-height: calc(var(--profile-trigger) + var(--profile-inset) * 2); }
 @media (min-height: 640px) {
-  .kulo-agent-profile-header[data-call-view="audio"] { --call-avatar-size: 88px; }
+  .kulo-agent-profile-header[data-call-view="audio"] { --profile-trigger: 88px; }
 }
 .kulo-agent-profile[data-calling="true"] .kulo-voice-call { border-top: 1px solid var(--separator); }
 @media (prefers-reduced-motion: reduce) { .kulo-agent-profile-header { transition: none; } }

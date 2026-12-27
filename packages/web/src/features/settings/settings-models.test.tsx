@@ -263,9 +263,13 @@ describe("configured model selection, catalog cache, modalities, legacy model co
 
   it("keeps equal model IDs on different subscriptions separate and uses their connection names", () => {
     const a = oauthSub({ name: "个人" });
-    const b = oauthSub({ id: "oauth-openai-codex-000000000000000000000001", oauthProviderId: a.id, name: "工作" });
-    eq(sh.buildProviderModelGroups(noApis, [a, b]).map((g) => [g.providerId, g.label, g.models[0]?.id]),
-      [[a.id, "个人", "catalog-only"], [b.id, "工作", "catalog-only"]]);
+    const b = oauthSub({ id: "oauth-openai-codex-000000000000000000000001", oauthProviderId: a.id, name: "工作", oauthAccountLabel: "bob@example.com" });
+    eq(sh.buildProviderModelGroups(noApis, [a, b]).map((g) => [g.providerId, g.label, g.accountLabel, g.models[0]?.id]),
+      [[a.id, "个人", undefined, "catalog-only"], [b.id, "工作", "bob@example.com", "catalog-only"]]);
+    expect(Object.hasOwn(sh.buildProviderModelGroups(noApis, [a])[0]!, "accountLabel")).toBe(false);
+    eq(sh.subscriptionSubtitle(oauthSub({ name: "OpenAI Codex", oauthAccountLabel: "alice@example.com" })), "alice@example.com");
+    eq(sh.subscriptionSubtitle(b), "OpenAI Codex · bob@example.com");
+    eq(sh.subscriptionSubtitle(a), "OpenAI Codex");
     eq(sh.suggestConnectionName("OpenAI Codex", ["openai codex", "OpenAI Codex 2"]), "OpenAI Codex 3");
   });
 

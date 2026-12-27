@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Table, Tabs } from "@heroui/react";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest, type AssistantWorkspaceView } from "../../kulo-api";
@@ -65,7 +65,7 @@ const urlHost = (url?: string) => (url ? URL.parse(url)?.host ?? url : "");
 export function connectionAddress(c: P.ConnectionRecordView): string {
   if (c.kind === "ssh") return c.host ? `${c.host}${c.port && c.port !== 22 ? `:${c.port}` : ""}` : "";
   if (c.kind === "mcp") return c.mcpTransport === "stdio" ? (c.mcpCommand ?? "") : urlHost(c.url);
-  if (c.kind === "custom" || c.category === "information") return "";
+  if (c.kind === "custom") return "";
   return c.username || urlHost(c.url);
 }
 
@@ -90,7 +90,7 @@ const rowBtn = (zh: string, en: string, name: string, onPress: () => void, o?: {
   actionBtn(t(zh, en), onPress, { variant: o?.v ?? "ghost", ariaLabel: o?.aria ?? t(`${zh}${name}`, `${en} ${name}`), isPending: o?.pending, isDisabled: o?.off });
 
 export function ConnectionsModule(p: {
-  informationOnly?: boolean; envs?: P.EnvNodeDescriptor[]; clientId?: string; snapshot: P.ConnectionWorkspaceSnapshot | null; loading: boolean;
+  envs?: P.EnvNodeDescriptor[]; clientId?: string; snapshot: P.ConnectionWorkspaceSnapshot | null; loading: boolean;
   error: string | null; connected: boolean; localEnvId?: string; preparing?: boolean;
   onPrepare: ConnectionPrepare; onRefresh: () => void;
   entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
@@ -100,7 +100,7 @@ export function ConnectionsModule(p: {
   useI18n();
   const { snapshot: snap, connected, loading, onRefresh, assistant } = p;
   const [view, setView] = useState<"app" | "credential">("app");
-  const telegram = useTelegramConnections(Boolean(!p.informationOnly && snap && connected));
+  const telegram = useTelegramConnections(Boolean(snap && connected));
   const [modal, setModal] = useState<ActiveModal | null>(null);
   const act = useKeyedAction();
   const rootRef = useRef<HTMLElement>(null);
@@ -125,12 +125,6 @@ export function ConnectionsModule(p: {
       p.onIntentHandled?.(it.id);
       return;
     }
-    if (it.tab === "information") {
-      if (it.intent === "add-connection") void prepare({ category: "information", kind: "custom" });
-      p.onIntentHandled?.(it.id);
-      return;
-    }
-    if (p.informationOnly) return;
     if (it.tab) setView(it.tab);
     if (it.intent === "add-connection" && it.tab !== "credential") {
       setView("app");
@@ -217,31 +211,35 @@ export function ConnectionsModule(p: {
     })),
   ];
 
-  const renderRecords = (cat: "credential" | "information") => (
-    <SettingsTable ariaLabel={cat === "credential" ? t("凭据列表", "Credentials") : t("参考信息列表", "Reference information")}
+  const renderCredentials = () => (
+    <SettingsTable ariaLabel={t("凭据列表", "Credentials")}
       columns={<TableCols cols={[
         ["name", t("名称", "Name"), "primary", true], ["status", t("状态", "Status"), "meta"],
-        ...(cat === "credential" ? [["share", sharingLabel(), "actions"] as const] : []), ["actions", t("操作", "Actions"), "actions"],
+        ["share", sharingLabel(), "actions"], ["actions", t("操作", "Actions"), "actions"],
       ]} />}
-      emptyState={<div className="kulo-table-empty-state">{cat === "credential" ? t("尚未添加凭据", "No credentials added") : t("尚未保存参考信息", "No reference information saved")}</div>}
+      emptyState={<div className="kulo-table-empty-state">{t("尚未添加凭据", "No credentials added")}</div>}
     >
-      {(snap?.connections.filter((c) => connectionCategory(c) === cat) ?? []).map((c) => {
+      {(snap?.connections.filter((c) => connectionCategory(c) === "credential") ?? []).map((c) => {
         const disabled = unavailable || isPending(c.id);
         const locked = disabled || busy;
         const ok = c.status === "verified";
-        const detail = [connectionAddress(c), c.remark].filter(Boolean).join(" · ");
+        const isDeviceSsh = P.isDeviceConfigSsh(c);
+        const detail = [connectionAddress(c), isDeviceSsh ? device(c) : undefined, c.remark].filter(Boolean).join(" · ");
+        const statusEl = isDeviceSsh && c.deviceStatus
+          ? statusChip(connectionIssue(c)!, c.deviceStatus === "offline" ? "warning" : "default")
+          : statusChip(connectionStatusLabel(c), ok ? "success" : c.status === "error" ? "danger" : "default");
         return <Table.Row key={c.id} id={c.id} textValue={c.name}>
-          {td("primary", <div className="kulo-connection-name"><ConnectionIcon kind={c.kind} category={cat} />
+          {td("primary", <div className="kulo-connection-name"><ConnectionIcon kind={c.kind} />
             <div className="kulo-connection-copy"><span className="kulo-item-title">{c.name}</span>
               {detail && <span className="kulo-item-description">{detail}</span>}
             </div>
           </div>)}
-          {td("meta", statusChip(connectionStatusLabel(c), ok ? "success" : c.status === "error" ? "danger" : "default"))}
-          {cat === "credential" && td("actions", srSwitch({ label: `${c.name} · ${sharingLabel()}`, isSelected: !!c.allAgentsAvailable, isDisabled: disabled, isReadOnly: busy, onChange: share(c) }))}
+          {td("meta", statusEl)}
+          {td("actions", srSwitch({ label: `${c.name} · ${sharingLabel()}`, isSelected: !!c.allAgentsAvailable, isDisabled: disabled, isReadOnly: busy, onChange: share(c) }))}
           {td("actions", <div className="kulo-settings-table-action-group">
-            {c.kind === "ssh" && c.hasCredential && Boolean(c.host && c.username) && rowBtn(ok ? "重新验证" : "连接", ok ? "Verify again" : "Connect", c.name, () => open({ kind: "ssh", c }), { off: locked || unavail })}
-            {rowBtn("编辑", "Edit", c.name, () => cat === "credential" ? open({ kind: "cred", mode: "edit", c }) : void prepare({ connectionId: c.id, category: cat }), { off: locked })}
-            {rowBtn("移除", "Remove", c.name, () => open({ kind: "remove", c, cat }), { off: locked })}
+            {c.kind === "ssh" && (isDeviceSsh || (c.hasCredential && Boolean(c.host && c.username))) && rowBtn(ok ? "重新验证" : "连接", ok ? "Verify again" : "Connect", c.name, () => open({ kind: "ssh", c }), { off: locked || (!isDeviceSsh && unavail) })}
+            {rowBtn("编辑", "Edit", c.name, () => open({ kind: "cred", mode: "edit", c }), { off: locked })}
+            {rowBtn("移除", "Remove", c.name, () => open({ kind: "remove", c, cat: "credential" }), { off: locked })}
           </div>)}
         </Table.Row>;
       })}
@@ -342,13 +340,12 @@ export function ConnectionsModule(p: {
     if (modal.kind === "ha" && assistant?.homeAssistant) {
       return <HomeAssistantConfigModal {...base} onClose={closeRef} snapshot={assistant.homeAssistant} localHost={canManage} onUpdated={p.onAssistantUpdated} onRequestGuide={p.onRequestAssistantPrompt ? () => p.onRequestAssistantPrompt!(HA_GUIDE()) : undefined} />;
     }
-    if (modal.kind === "ssh" && snap) return <SshFollowupModal {...base} connection={modal.c} available={snap.vault.available} localHost={snap.localHost} onChanged={onRefresh} onClose={closeRef} />;
+    if (modal.kind === "ssh" && snap) return <SshFollowupModal {...base} connection={modal.c} available={snap.vault.available} localHost={snap.localHost} localEnvId={p.localEnvId} onChanged={onRefresh} onClose={closeRef} />;
     if (modal.kind === "cred" && snap) {
-      return <CredentialConfigModal {...base} mode={modal.mode} initialKind={modal.mode === "create" ? modal.init : undefined} sshPrefill={modal.mode === "create" ? modal.sshPrefill : undefined} existing={modal.mode === "edit" ? modal.c : undefined} available={snap.vault.available} localHost={snap.localHost} sshSupported={sshOk} onSaved={onRefresh} onClose={closeRef} />;
+      return <CredentialConfigModal {...base} mode={modal.mode} initialKind={modal.mode === "create" ? modal.init : undefined} sshPrefill={modal.mode === "create" ? modal.sshPrefill : undefined} existing={modal.mode === "edit" ? modal.c : undefined} available={snap.vault.available} envs={p.envs} localEnvId={p.localEnvId} localHost={snap.localHost} sshSupported={sshOk} onSaved={onRefresh} onClose={closeRef} />;
     }
     if (modal.kind !== "remove") return null;
-    const desc = modal.cat === "information" ? t("将移除本地保存的信息。", "Locally saved information will be removed.")
-      : modal.c.kind === "connector" ? t(`将停止使用 ${device(modal.c)} 上的这条连接，其他账号和设备不受影响。`, `Only this connection on ${device(modal.c)} will be disconnected.`)
+    const desc = modal.c.kind === "connector" ? t(`将停止使用 ${device(modal.c)} 上的这条连接，其他账号和设备不受影响。`, `Only this connection on ${device(modal.c)} will be disconnected.`)
       : modal.c.mcpPresetId === "composio" ? t("将清除本地授权与 API Key 并撤销任务权限。云端第三方应用请在「管理应用」中断开。", "Local records and API Key will be deleted. Disconnect cloud apps in Manage apps if needed.")
         : t("将清除本地授权记录和凭据，并撤销任务使用权限。", "Local access records and credentials will be deleted.");
     return (
@@ -370,18 +367,15 @@ export function ConnectionsModule(p: {
   ];
 
   return (
-    <section ref={rootRef} className="kulo-connections" aria-label={p.informationOnly ? t("参考信息", "Reference information") : t("连接与凭据", "Connections & credentials")}>
+    <section ref={rootRef} className="kulo-connections" aria-label={t("连接与凭据", "Connections & credentials")}>
       {(p.error || (!modal && act.error)) && <StatusAlert status="danger" action={retryBtn}>{act.error || t("加载失败，请重试。", "Failed to load. Try again.")}</StatusAlert>}
-      {telegram.error && !unavail && !p.informationOnly && <StatusAlert status="warning" action={actionBtn(t("重试", "Retry"), () => void telegram.refresh())}>{telegram.error}</StatusAlert>}
+      {telegram.error && !unavail && <StatusAlert status="warning" action={actionBtn(t("重试", "Retry"), () => void telegram.refresh())}>{telegram.error}</StatusAlert>}
       {unavail && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} action={retryBtn} />}
       {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from the hub")}</StatusAlert>}
       {loading && !snap && loadingRow(t("加载中…", "Loading…"))}
       {snap && !canManage && <StatusAlert status="warning">{t("请在有管理权限的电脑上修改。", "Make changes from an authorized computer.")}</StatusAlert>}
-      {snap && (p.informationOnly ? (
-        <SettingsSection title={t("参考信息", "Reference information")} action={addBtn(t("添加参考信息", "Add reference information"), () => void prepare({ category: "information", kind: "custom" }))}>
-          {renderRecords("information")}
-        </SettingsSection>
-      ) : <TabStrip<"app" | "credential">
+      {snap && (
+        <TabStrip<"app" | "credential">
           selectedKey={view} onChange={setView} rootClass="flex min-w-0 flex-col gap-6"
           ariaLabel={t("连接与凭据视图", "Connections & credentials views")}
           items={[{ id: "app", label: t("连接器", "Connectors") }, { id: "credential", label: t("凭据", "Credentials") }]}
@@ -402,7 +396,7 @@ export function ConnectionsModule(p: {
                 />
               }
             >
-              {renderRecords("credential")}
+              {renderCredentials()}
             </SettingsSection>
           </Tabs.Panel>
         </TabStrip>

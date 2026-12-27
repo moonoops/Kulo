@@ -21,7 +21,7 @@ async function fixture() {
   const open = (config = {}) => createHubFixture({ http: true, config, orchestrator: ctx => {
     // Include every replayed preference block so a stale snapshot cannot hide
     // behind a fresh one. User-authored questions are outside this assertion.
-    const relationships = allUserText(ctx).match(/<kulo_relationship>[\s\S]*?<\/kulo_relationship>/g) ?? [];
+    const relationships = allUserText(ctx).match(/<kulo_preferences>[\s\S]*?<\/kulo_preferences>/g) ?? [];
     prompt = [getCurrentSystemPrompt(ctx.messages), ...relationships].join("\n");
     return "收到。";
   } });
@@ -92,9 +92,9 @@ async function fixture() {
     callerRole: "router", bank: "private", scopeKind: projectId ? "project" : "global", projectId, source: "tool",
     sourceId: "old-" + (projectId ?? "personal"), content: value, evidenceLevel: "user_decision", category: "fact",
   });
-  const seedRelationship = async () => f.hub.personality.saveRelationship({
-    expected: (await f.hub.identityFiles.read("relationship.md")).version,
-    content: "- 继续用中文\n- 手写协作记录 " + value, summary: "手动维护",
+  const seedRelationship = async () => f.hub.identityFiles.saveProactivePreferences({
+    expected: (await f.hub.identityFiles.read("proactive-preferences.md")).version,
+    content: "- 继续用中文\n- 手写偏好记录 " + value, summary: "手动维护",
   });
   return { get, post, deps, history, reopen, record, seedStore, seedRelationship, global: () => f.hub.personality.addForgottenTerm(value) };
 }
@@ -120,7 +120,7 @@ describe("preference revocation by scope", () => {
     await f.seedRelationship();
     for (const t of [me, a, b]) {
       expect(await t.summary()).toContain(value);
-      expect(await t.fresh()).toContain("手写协作记录 " + value);
+      expect(await t.fresh()).toContain("手写偏好记录 " + value);
       expect(await t.legacy()).toHaveLength(1);
       await f.seedStore(t.projectId);
       expect(await t.recall()).toHaveLength(1);
@@ -166,7 +166,7 @@ describe("preference revocation by scope", () => {
     const prompt = await b.fresh();
     expect(prompt).toContain(value);
     expect(prompt).toContain("继续用中文");
-    expect(prompt).not.toContain("手写协作记录");
+    expect(prompt).not.toContain("手写偏好记录");
     await f.global();
     expect((await f.get()).entries).toEqual([]);
     await expect(b.quote()).rejects.toMatchObject({ status: 403 });

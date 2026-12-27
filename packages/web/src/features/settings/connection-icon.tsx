@@ -148,8 +148,8 @@ function renderShape(shape: Shape, key: number): ReactNode {
   return <path key={key} d={shape.strokePath} stroke={shape.stroke} strokeWidth="2.6" strokeLinecap="round" />;
 }
 
-export function ConnectionIcon({ appId, kind, category, driverId, mcpPresetId, mcpTransport }: {
-  driverId?: string; appId?: P.ConnectionApplicationId; kind?: P.ConnectionKind; category?: P.ConnectionCategory;
+export function ConnectionIcon({ appId, kind, driverId, mcpPresetId, mcpTransport }: {
+  driverId?: string; appId?: P.ConnectionApplicationId; kind?: P.ConnectionKind;
   mcpPresetId?: string; mcpTransport?: P.McpTransportKind;
 }) {
   const id = appId ?? driverId ?? mcpPresetId;
@@ -172,7 +172,7 @@ export function ConnectionIcon({ appId, kind, category, driverId, mcpPresetId, m
           : <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d={MCP_HTTP_PATH} /></svg>
       ) : (
         <KuloIcon
-          name={category === "information" ? "document" : kind === "ssh" ? "terminal" : kind === "api-key" ? "code" : "key"}
+          name={kind === "ssh" ? "terminal" : kind === "api-key" ? "code" : "key"}
           size={25}
         />
       )}

@@ -6,7 +6,7 @@ import type { ApprovedWork, ApprovedRecurringPlan } from "./recurring-plan.js";
 const DAY_MS = 86_400_000;
 export type StoredCheckin = Omit<MainCheckin, "schedule"> & {
   schedule: ApprovedRecurringPlan["schedule"]; work?: ApprovedWork;
-  activeTaskId?: number; lastDeliveredOccurrenceKey?: string; quietDeferredForOccurrenceKey?: string;
+  activeTaskId?: number; lastDeliveredOccurrenceKey?: string;
   lastLarkCheck?: Pick<LarkCheckinObservation, "through" | "revision">;
   plan?: OngoingPlanControl; independent?: boolean; onceFor?: number; lastOccurrenceAt?: number;
 };
@@ -34,6 +34,17 @@ function firstWallInstant(fmt: Intl.DateTimeFormat, wall: number): number {
 export function computeNextMainCheckinRunAt(schedule: StoredCheckin["schedule"], afterMs: number): number {
   if (schedule.kind === "once") return schedule.at;
   if (schedule.kind === "interval") return afterMs + schedule.everySeconds * 1000;
+  const next = calendarOccurrences(schedule, afterMs, schedule.kind === "cron" ? 1466 : 7).next();
+  if (!next.done) return next.value;
+  throw new RangeError(schedule.kind === "cron" ? "The cron check-in schedule has no upcoming run." : "The check-in schedule has no upcoming day.");
+}
+
+/** Use the exact same wall-clock resolution at admission and when arming a
+ * timer. A nonexistent time moves to the first real instant after the gap.
+ * A repeated time runs only once. */
+export function* calendarOccurrences(
+  schedule: Exclude<StoredCheckin["schedule"], { kind: "interval" | "once" }>, afterMs: number, days: number,
+): Generator<number> {
   const fmt = new Intl.DateTimeFormat("en-GB", {
     timeZone: schedule.timezone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit",
@@ -43,7 +54,8 @@ export function computeNextMainCheckinRunAt(schedule: StoredCheckin["schedule"],
     const parsed = parseMainCheckinCronExpr(schedule.expr);
     if (!parsed) throw new RangeError("Invalid cron check-in expression.");
     const domSet = new Set(parsed.daysOfMonth), monSet = new Set(parsed.months), dowSet = new Set(parsed.daysOfWeek);
-    for (let offset = 0; offset <= 1466; offset++) {
+    let last = afterMs;
+    for (let offset = 0; offset <= days; offset++) {
       const day = today + offset * DAY_MS;
       const dt = new Date(day);
       if (!monSet.has(dt.getUTCMonth() + 1)) continue;
@@ -53,18 +65,17 @@ export function computeNextMainCheckinRunAt(schedule: StoredCheckin["schedule"],
       for (const hour of parsed.hours) {
         for (const minute of parsed.minutes) {
           const ms = firstWallInstant(fmt, day + (hour * 60 + minute) * 60_000);
-          if (ms > afterMs) return ms;
+          if (ms > last) { last = ms; yield ms; }
         }
       }
     }
-    throw new RangeError("The cron check-in schedule has no upcoming run.");
+    return;
   }
-  for (let day = today; day <= today + 7 * DAY_MS; day += DAY_MS) {
+  for (let day = today; day <= today + days * DAY_MS; day += DAY_MS) {
     if (schedule.kind === "weekly" && !schedule.daysOfWeek.includes(new Date(day).getUTCDay())) continue;
     const ms = firstWallInstant(fmt, day + (schedule.hour * 60 + schedule.minute) * 60_000);
-    if (ms > afterMs) return ms;
+    if (ms > afterMs) yield ms;
   }
-  throw new RangeError("The check-in schedule has no upcoming day.");
 }
 
 

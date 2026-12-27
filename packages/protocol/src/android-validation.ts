@@ -128,7 +128,8 @@ const checkBounded = <T>(schema: z.ZodType<T>, limit: number) => (v: unknown): v
 const AndroidRequestSchema = z.strictObject({
   version: v1, hubId: idS, deviceId: idS, ticketId: idS, conversationId: count, runEpoch: count,
   operationId: idS, action: actionS, args: z.custom<Record<string, unknown>>(isPlainObj), deadline: count.min(1),
-}).refine((v) => isAndroidArgs(v.action, v.args));
+  quietEventId: z.string().regex(/^quiet-urgent:[0-9a-f]{64}$/).optional(),
+}).refine((v) => (v.quietEventId === undefined || v.action === "notify") && isAndroidArgs(v.action, v.args));
 export type AndroidRequest = z.infer<typeof AndroidRequestSchema>;
 const AndroidResultSchema = z.strictObject({
   version: v1, operationId: idS, ticketId: idS, runEpoch: count, action: actionS,
@@ -163,6 +164,13 @@ export function isAndroidResult(v: unknown, req: AndroidRequest): v is AndroidRe
   if (!parsed.success) return false;
   const r = parsed.data;
   return r.operationId === req.operationId && r.ticketId === req.ticketId && r.runEpoch === req.runEpoch && r.action === req.action;
+}
+
+/** Policy denial is a terminal non-delivery, never a lost transport receipt. */
+export function suppressedAndroidNotification(request: AndroidRequest): AndroidResult {
+  const { operationId, ticketId, runEpoch, action } = request;
+  return { version: 1, operationId, ticketId, runEpoch, action, status: "cancelled",
+    data: { sent: false, skippedReason: "quiet_hours" } };
 }
 
 // --- Android Notification Classification ---

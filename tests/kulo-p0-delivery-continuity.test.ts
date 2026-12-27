@@ -845,7 +845,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
         label: "停机关键词必达", mode: "continuous", apps: ["lark:default"],
         keywords: ["紧急停机演练"],
       }, 1_000);
-      setQuietHoursInDoc(doc, { enabled: true, start: "00:00", end: "23:59", timezone: "UTC", allowWatchRules: true });
+      setQuietHoursInDoc(doc, { enabled: true, start: "00:00", end: "23:59", timezone: "UTC", mode: "strict", revision: 1 });
     }, BG);
 
     // 1) Negation & unfinished expressions MUST return `settled: false` ("报价没完成，附件明天补" / "材料未完成" / "尚未核实")
@@ -974,7 +974,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     }));
 
     // Direct escalation on Group B where Coordinator tries to hijack Group A's once-rule `ruleGrpA`:
-    // Quiet hours are active (00:00-23:59) with `allowWatchRules: true`, so ONLY a real authorized watch rule could bypass quiet hours & wake!
+    // Strict hours apply to every watch rule, including a real authorized match.
     const grpBEv = (await ingestLark(ledger, "b-grpb-hijack", [
       imEvent("om_grpb_1", "oc_grp_b", "B群", "晚上一起吃饭", baseTs + 2_000, {
         sender: "小张", messageMeta: { chatId: "oc_grp_b", chatType: "group", messageId: "om_grpb_1" },

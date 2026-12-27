@@ -7,7 +7,6 @@ import { ArchivedConversationsModule } from "./features/settings/archived-conver
 import type { CapabilityAssistantRequest, CapabilityTarget } from "./features/settings/capabilities-module";
 import type { CapabilityView } from "./features/settings/capability-views";
 import type { ConnectionPrepare } from "./features/settings/connections-module";
-import type { RecentWorkSource } from "./features/settings/recent-work-updates";
 import { ScheduledTasksModule, type ScheduledTaskActions } from "./features/settings/scheduled-tasks-module";
 import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./features/settings/settings-assistant-actions";
 import { SETTINGS_MODULES, type SettingsModuleId } from "./features/settings/settings-helpers";
@@ -23,7 +22,6 @@ export { SETTINGS_MODULES, type SettingsModuleId };
 const ExecutorPreferences = lazy(() => import("./features/settings/executor-preferences").then(m => ({ default: m.ExecutorPreferences })));
 const AppearanceModule = lazy(() => import("./features/settings/appearance-module").then((m) => ({ default: m.AppearanceModule })));
 const AgentsModule = lazy(() => import("./features/settings/agents-module").then((m) => ({ default: m.AgentsModule })));
-const IdentityModule = lazy(() => import("./features/settings/identity-module").then((m) => ({ default: m.IdentityModule })));
 const MachinesModule = lazy(() => import("./features/settings/machines-module").then((m) => ({ default: m.MachinesModule })));
 const SystemPermissionsModule = lazy(() => import("./features/settings/system-permissions-module").then((m) => ({ default: m.SystemPermissionsModule })));
 const ModelsModule = lazy(() => import("./features/settings/models-module").then((m) => ({ default: m.ModelsModule })));
@@ -34,6 +32,7 @@ const BuiltinMemorySection = lazy(() => import("./features/settings/builtin-memo
 const DataProtectionSection = lazy(() => import("./features/settings/data-protection-section").then((m) => ({ default: m.DataProtectionSection })));
 
 export interface KuloSettingsBoardProps {
+  deliveryScope?: string;
   page?: SettingsPage; onSelectSettingsPage?: (page: SettingsPage) => void;
   module: SettingsModuleId; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[];
   tickets?: TicketCardView[]; ticketsLoaded?: boolean; scheduledTaskActions?: ScheduledTaskActions;
@@ -45,7 +44,7 @@ export interface KuloSettingsBoardProps {
   capabilitiesError?: string | null; connected?: boolean; capabilityRequestsDisabled?: boolean;
   capabilityTarget?: CapabilityTarget; capabilityView?: CapabilityView; onCapabilityViewChange?: (view: CapabilityView) => void;
   voiceSettingsRequested?: boolean; onCapabilityRequest?: CapabilityAssistantRequest; onCapabilitiesRefresh?: () => void;
-  topicId?: string; recentWorkSource?: RecentWorkSource; connections?: ConnectionWorkspaceSnapshot | null;
+  topicId?: string; connections?: ConnectionWorkspaceSnapshot | null;
   connectionsLoading?: boolean; connectionsError?: string | null; connectionPreparing?: boolean;
   onConnectionPrepare?: ConnectionPrepare; onConnectionsRefresh?: () => void;
   assistantWorkspace?: AssistantWorkspaceView | null; onAssistantWorkspaceUpdated?: (next: AssistantWorkspaceView) => void;
@@ -107,21 +106,17 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
       <ModelsModule {...hubCommon} {...intent} settings={settings} envs={envs} />
     ),
     workers: () => settings && (
-      <AgentsModule connected={connected} settings={settings} envs={envs}
+      <AgentsModule {...intent} connected={connected} settings={settings} envs={envs}
         personalBots={p.personalBots} onOpenPersonalBot={p.onOpenPersonalBot} />
     ),
     identity: () => {
       if (!settings) return null;
       if (page === "profile") return <UserPreferencesModule {...hubCommon} settings={settings} />;
-      if (page === "memory") return <>
+      return <>
         <DataProtectionSection connected={connected} />
         <ExecutorPreferences page="memory" settings={settings} {...hubCommon} />
         <BuiltinMemorySection connected={connected} settings={settings} topics={p.topics} onOpenModels={openModels} />
-        <ConnectionsModule {...intent} informationOnly clientId={p.clientId} snapshot={p.connections ?? null} loading={Boolean(p.connectionsLoading)}
-          error={p.connectionsError ?? null} connected={connected} preparing={Boolean(p.connectionPreparing)}
-          onPrepare={p.onConnectionPrepare ?? ASYNC_NOOP} onRefresh={p.onConnectionsRefresh ?? NOOP} />
       </>;
-      return <IdentityModule {...hubCommon} {...intent} profileOnly={page === "assistantProfile"} settings={settings} topicId={p.topicId} recentWorkSource={p.recentWorkSource} />;
     },
     machines: () => (
       <MachinesModule {...intent} envs={envs} onRoleChanged={p.onSnapshotRefresh} clusterStatus={p.clusterStatus} suppressHubOfflineAlert={suppressHubOfflineAlert}
@@ -133,7 +128,7 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
       {settings && <ExecutorPreferences page="permissions" settings={settings} {...hubCommon} />}
     </>,
     appearance: () => <>
-      <AppearanceModule settings={settings} {...hubCommon} />
+      <AppearanceModule settings={settings} deliveryScope={p.deliveryScope} {...hubCommon} />
       {settings && <ExecutorPreferences page="appearance" settings={settings} {...hubCommon} />}
     </>,
   };

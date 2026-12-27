@@ -1,3 +1,6 @@
+import { legacyPayload, assertLegacyPayload, canonicalReply, deriveTitle, type UserContent } from "./chat-input-payload.js";
+import { ConversationInputWindow, inputScope, collectInputInTx, discardInputInTx, speechVisibility } from "./conversation-input-window.js";
+import { invalidateSpeechInTx } from "./speech-publication.js";
 import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
@@ -8,13 +11,14 @@ import * as CAD from "./chat-attachment-deliveries.js";
 import { injectEventToolsInTx, wantsChatAttachment } from "./tool-surface.js";
 import { extractDraftText, normalizePausedAutomaticDraft } from "./chat-control.js";
 import { chatProjectScope } from "./chat-project-scope.js";
+import { isolateVoiceInput, type VoiceReplyRoute } from "./voice-delivery.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { asRecord, compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
-import { assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManager, type WatchedTopicCache } from "./hub-topic-manager.js";
+import { createTopicTitleJob, assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManager, type WatchedTopicCache } from "./hub-topic-manager.js";
 import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
 import { apiAdmissionScope, CONTEXT_AUTHORITY_CHANGED } from "./native-memory-scope.js";
 import { assertAssistantAllowed, assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, withEffort, type CheckAssistantModel } from "./topic-assistant.js";
@@ -25,7 +29,6 @@ import { SettingsAssistantDoc } from "./settings-assistant.js";
 import * as S from "./state.js";
 import { resolveReplyTaskAnchor } from "./task-boards.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
-import { createTopicTitleJob } from "./hub-topic-manager.js";
 import { TurnAbortedEntry, buildTurnAbortedEntryDraft, formatLocalIsoTimestamp } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { prepareWorkspaceHandover } from "./topic-api-handover.js";
@@ -37,7 +40,7 @@ import { prepareWorkspaceMemoryInTx } from "./workspace-memory.js";
 import { readWorkspaceAuthor, workspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnAnchor, workspaceTurnId } from "./workspace-context.js";
 import { captureWorkspaceEffort, chooseWorkspaceMembers, workspaceAtEffort, workspaceNames, workspaceRoute } from "./workspace-routing.js";
 import { workspaceDirectories } from "./workspace-rules.js";
-import { parseUserEntryContent, type KuloUploadStore, type StoredUploadRecord } from "./uploads.js";
+import type { KuloUploadStore, StoredUploadRecord } from "./uploads.js";
 
 type Att = P.ChatAttachment;
 type Reply = P.ChatReplyReference;
@@ -45,15 +48,13 @@ type Intent = P.AgentDispatchIntent;
 type ConvId = D.ConversationId;
 type Draft = CAD.ChatDeliveryDraft & {
   assignment?: AssignmentDraft;
-  voiceRawText?: string;
+  voiceRawText?: string; voiceReply?: VoiceReplyRoute;
   workspaceAuthor?: P.WorkspaceAuthor;
   workspaceGroup?: true;
   remaining?: string[];
   remainingEfforts?: ReturnType<typeof captureWorkspaceEffort>[];
 };
-type UserContent = Parameters<typeof parseUserEntryContent>[0];
 const isUserSub = (t: string) => t === "input" || t === "write";
-const ATT_KEYS = ["id", "name", "kind", "mimeType", "size", "url"] as const;
 const MSG_ARCH = "会话已归档，请还原后再继续发送。";
 const MSG_TC = "已提交消息的目标设备不能更改。";
 const MSG_RC = "消息标识已用于另一项操作。";
@@ -72,9 +73,9 @@ const codeErr = (msg: string, code: string, status?: number) => Object.assign(ne
 export const formatLocalMessageTimestamp = (ms: number) => (({ iso: sentAt, weekday }) => ({ sentAt, weekday }))(formatLocalIsoTimestamp(ms));
 export type MessageSubmissionOptions = WorkspaceReference & {
   topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp";
-  attachments?: Att[]; replyTo?: Reply; principalId?: string; source?: ChatMessageSource;
+  seenSpeechIds?: number[]; attachments?: Att[]; replyTo?: Reply; principalId?: string; source?: ChatMessageSource;
   voiceDelegation?: boolean; targetDeviceId?: string; deliveryIntent?: DR.DeliveryIntent;
-  expectedProjectScope?: string | null; voiceUIContext?: string; voiceRawText?: string;
+  expectedProjectScope?: string | null; voiceUIContext?: string; voiceRawText?: string; voiceReply?: VoiceReplyRoute;
 };
 export const userDisplayEntry = (
   text: string, attachments: Att[],
@@ -90,30 +91,6 @@ export function replyContext(text: string, r?: Reply): string {
   return `${h}\n${r.text.split("\n").map((l) => `> ${l}`).join("\n")}\n\n${text}`;
 }
 const agentIntentCtx = (i: Intent) => `[KULO_AGENT_ASSIGNMENT]\n${JSON.stringify(i)}\n${AGENT_NOTE}`;
-function legacyPayload(kind: string, data: unknown, content?: UserContent) {
-  if (kind !== KuloUserEntry.kind && kind !== D.UserEntry.kind) return;
-  const r = asRecord(data);
-  if (r?.kuloContentVersion === 1 && typeof r.text === "string" && Array.isArray(r.attachments)) {
-    return compact({ text: r.text, attachments: r.attachments as Att[], replyTo: r.replyTo as Reply | undefined });
-  }
-  return content === undefined ? undefined : parseUserEntryContent(content);
-}
-const canonicalReply = (r?: Reply) => r && compact({ messageId: r.messageId, role: r.role, text: r.text, excerpt: r.excerpt || undefined });
-function assertLegacyPayload(st: { text: string; attachments: Att[]; replyTo?: Reply } | undefined, text: string, atts: Att[], replyTo?: Reply) {
-  if (!st || st.text !== text || st.attachments.length !== atts.length || !DR.sameDeliveryValue(canonicalReply(st.replyTo), canonicalReply(replyTo))) conflict();
-  for (const [i, att] of atts.entries()) {
-    const old = asRecord(st.attachments[i]);
-    const next = asRecord(att);
-    if (!old || !next) conflict();
-    const ks = [...new Set<string>([...ATT_KEYS, ...Object.keys(next).filter((k) => next[k] !== undefined)])];
-    if (ks.some((k) => !DR.sameDeliveryValue(next[k], old[k]))) conflict();
-  }
-}
-function deriveTitle(raw: string, names: readonly string[] = []) {
-  const cand = raw.replace(/^@ticket:[A-Za-z0-9_-]+\s*/i, "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) || names.find((n) => n.trim().length > 0)?.trim();
-  const cs = cand ? Array.from(cand) : [];
-  return !cand ? "新对话" : cs.length > 18 ? `${cs.slice(0, 18).join("")}…` : cand;
-}
 function assertTopic(st: Readonly<S.KuloDurableState> | undefined, tid: string, o: { allowArchived?: boolean; archivedMsg?: string; expectedCid?: number; sfx?: string } = {}) {
   const t = st?.topics?.[tid];
   if (!t || t.deletedAt != null) fail(404, "topic_deleted", "会话已删除。");
@@ -142,7 +119,16 @@ export interface HubChatPipelineDeps {
 
 export class HubChatPipeline {
   readonly #d: HubChatPipelineDeps;
-  constructor(deps: HubChatPipelineDeps) { this.#d = deps; }
+  readonly inputWindow: ConversationInputWindow;
+  constructor(deps: HubChatPipelineDeps) {
+    this.#d = deps;
+    this.inputWindow = new ConversationInputWindow({
+      harness: deps.harness, serial: fn => deps.delivery.queueChat("root", fn),
+      resume: () => deps.runtimeGates.resumeIfNotRecovering(),
+      canRun: a => !a.mainBrain || !!this.#brain()?.isActiveForSettings({ model: a }),
+      external: input => { this.#brain()!.enqueueTurn(input); },
+    });
+  }
   #brain = () => this.#d.mainBrainRunner ?? this.#d.getMainBrainRunner?.();
   #isMb(assistant: P.TopicAssistant) {
     if (!assistant.mainBrain) return false;
@@ -306,7 +292,7 @@ export class HubChatPipeline {
     const intent = o.deliveryIntent ?? DR.clientDeliveryIntent(compact({
       type: "chat.send" as const, topicId: k, expectedConversationId: o.expectedConversationId, expectedAssistantRevision: o.expectedAssistantRevision,
       workspaceMentions: o.workspaceMentions, expectedWorkspaceRevision: o.expectedWorkspaceRevision,
-      requestId: o.requestId, content, attachments: o.attachments, replyTo: o.replyTo,
+      requestId: o.requestId, seenSpeechIds: o.seenSpeechIds, content, attachments: o.attachments, replyTo: o.replyTo,
       whenBusy: o.whenBusy, targetDeviceId: o.targetDeviceId, voiceDelegation: o.voiceDelegation ? true : undefined,
     }), pid);
     const { harness: h, uploads, topics } = this.#d;
@@ -387,7 +373,7 @@ export class HubChatPipeline {
       : undefined;
     const draft: Draft = compact({
       topicId: c.topicId, conversationId: cid, targetDeviceId: td, projectScope, assistant, assistantRevision, content, receivedAt: at, replyTo,
-      ...sources, principalId: o.principalId, requestId: reqId, whenBusy: o.whenBusy ?? "steer",
+      ...sources, clientInput: o.deliveryIntent ? true as const : undefined, seenSpeechIds: o.seenSpeechIds, principalId: o.principalId, requestId: reqId, whenBusy: o.whenBusy ?? "steer",
       source: o.source ? { ...o.source, name: this.#red(o.source.name) } : undefined,
       attachmentIds: (o.attachments ?? []).map((a) => a.id),
       assignment, agentDispatchIntent: assignment.intent,
@@ -395,7 +381,7 @@ export class HubChatPipeline {
       workspaceGroup: route && !route.direct && request.mentions.length ? true as const : undefined,
       remaining: selection?.recipients.slice(1).map(m => m.id),
       remainingEfforts: selection && selection.recipients.length > 1 ? selection.recipients.slice(1).map(captureWorkspaceEffort) : undefined,
-      voiceDelegation: o.voiceDelegation, voiceRawText,
+      voiceDelegation: o.voiceDelegation, voiceRawText, voiceReply: o.voiceDelegation ? o.voiceReply : undefined,
       receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
     });
     if (continuing) return this.#continueWorkspaceTicket(c, question, draft, ctx);
@@ -536,7 +522,8 @@ export class HubChatPipeline {
       c.watch.value.entries, replyTo.messageId,
       ...(await Promise.all([h.snapshot(S.KuloStateDoc, ctx), h.snapshot(KuloProjectsDoc, ctx), h.snapshot(SettingsAssistantDoc, ctx)])), cid,
     );
-    const base = [replyContext(content, replyTo), anchor];
+    const visibility = speechVisibility(c.messages, d.seenSpeechIds);
+    const base = [replyContext(content, replyTo), anchor, visibility?.note];
     const ip = [intent && agentIntentCtx(intent), d.assignment?.note].filter(Boolean).join("\n");
     if (d.attachmentIds.length) await this.#tx((tx) => CAD.assertChatAttachmentSources(tx, up, d), ctx);
     const prep = up.buildMultimodalContent([...base, srcCtx, ip].filter(Boolean).join("\n\n"), d.attachmentIds);
@@ -545,13 +532,13 @@ export class HubChatPipeline {
       fail(409, "voice_frame_unreadable", "无法读取确认的画面，请重新发送。");
     }
     const cap: Intent = intent ?? { version: 1, targets: [] };
-    const receipt = compact({ ...sh, workspaceAuthor: d.workspaceAuthor, workspaceAssignment: d.assignment?.snapshot, workspaceGroup: d.workspaceGroup });
+    const receipt = compact({ ...sh, seenSpeechIds: visibility?.ids, speechVisibility: visibility?.note, workspaceAuthor: d.workspaceAuthor, workspaceAssignment: d.assignment?.snapshot, workspaceGroup: d.workspaceGroup });
     const entry = d.voiceDelegation
       ? {
         kind: "kulo.voice.delegation",
         data: compact({
           ...receipt, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId,
-          agentDispatchIntent: clone(cap), rawUserText: d.voiceRawText,
+          agentDispatchIntent: clone(cap), rawUserText: d.voiceRawText, voiceReply: d.voiceReply,
         }) as unknown as D.JsonObject,
       }
       : userDisplayEntry(content, prep.attachments, { ...receipt, projectScope: d.projectScope ?? null, targetDeviceId: d.targetDeviceId, createdAt: d.receivedAt, agentDispatchIntent: cap }, replyTo);
@@ -560,10 +547,13 @@ export class HubChatPipeline {
     const assistant = d.assistant ?? await this.#tx(tx => resolveConversationAssistant(tx, cid), ctx);
     assertAssistantAllowed(assistant, d.workspaceAuthor?.id);
     const mb = this.#isMb(assistant);
-    const { all, hasTitle, subId } = await this.#tx(async (tx) => {
+    const scope = inputScope(d, assistant);
+    if (d.topicId === "root") await this.inputWindow.before(scope);
+    const { all, hasTitle, subId, due } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       await CAD.assertChatDraft(tx, d);
       const queued = await this.#isBusyTx(tx, cid, mb || !!d.workspaceAuthor);
+      const isolate = !mb && queued && await isolateVoiceInput(tx, conv.id, !!d.voiceDelegation);
       // A steer cannot certify an older generation or carry a quoted reply across grants.
       if (!mb && !queued && !d.voiceDelegation && !replyTo && !d.attachmentIds.length) {
         const scope = await apiAdmissionScope(tx);
@@ -584,10 +574,9 @@ export class HubChatPipeline {
         const now = Date.now();
         t.updatedAt = now;
         S.applyTopicPreview(t, preview, now);
-        if (t.draft) {
+        if (t.draft && !d.voiceDelegation) {
           const names = prep.attachments.map((a) => a.name);
-          t.title = deriveTitle(content, names);
-          delete t.draft;
+          t.title = deriveTitle(content, names); delete t.draft;
           const job = createTopicTitleJob(content, names, t.title, mb ? { localOnly: true } : undefined);
           if (job) {
             st.topicTitles ??= {};
@@ -604,9 +593,12 @@ export class HubChatPipeline {
         cid, text: d.content, authorId: d.workspaceAuthor?.id, redact: this.#red,
         excluded: !!(d.voiceDelegation || d.replyTo || d.attachmentIds.length || d.remaining?.length || d.requestId?.startsWith("kulo:") || d.assignment?.changes.length || greetingOnly(d.content)),
       });
-      const subId = await conv.admit(tx, mb
+      await invalidateSpeechInTx(tx, cid);
+      const collect = !queued && !c.live.runFailure && scope;
+      const subId = await conv.admit(tx, mb || collect
         ? { type: "write", ...req, entry: { ...entry, model: [{ role: "user", content: prep.content, timestamp: d.receivedAt }] } }
-        : { type: "input", ...req, content: prep.content, entry, whenBusy: d.whenBusy });
+        : { type: "input", ...req, content: prep.content, entry, whenBusy: isolate ? "followUp" : d.whenBusy });
+      const due = collect ? await collectInputInTx(tx, d, collect, mb, subId) : undefined;
       if (d.assignment) recordWorkspaceAssignment(st, cid, Number(subId), d.assignment);
       await captureMemory(Number(subId));
       await handover?.();
@@ -621,17 +613,18 @@ export class HubChatPipeline {
       await DR.writeDeliveryReceipt(tx, d.receipt, {
         topicId: c.topicId, conversationId: cid, submissionId: Number(subId), delivery: queued ? "queued" : "accepted",
       }, "complete", d.attachmentIds.length ? { attachmentsBound: true } : {});
-      return { all: S.listSortedTopics(st), hasTitle: st.topicTitles?.[c.topicId]?.status === "pending", subId };
+      return { all: S.listSortedTopics(st), hasTitle: st.topicTitles?.[c.topicId]?.status === "pending", subId, due };
     }, ctx);
+    if (due) this.inputWindow.arm(due);
     topics.emitTopics(all);
     if (hasTitle) topics.trackTitle(c.topicId);
     runtimeGates.resumeIfNotRecovering();
     const sub = await this.#sub(subId, ctx, "Admitted request has no submission");
     await this.#resumePaused(conv, ctx);
-    if (mb && br) {
+    if (mb && br && !due) {
       const rec = await sub.status(ctx);
       br.enqueueTurn(compact({
-        expectedAssistantRevision: d.assistantRevision,
+        expectedAssistantRevision: d.assistantRevision, voiceReply: d.voiceReply,
         topicId: c.topicId, conversationId: cid, expectedProjectScope: d.projectScope ?? null, inputEntryId: rec.status === "done" ? Number(rec.entry) : undefined,
         promptText: [...base, ip].filter(Boolean).join("\n\n"), attachmentIds: d.attachmentIds.length ? d.attachmentIds : undefined,
         requestId: d.requestId, whenBusy: d.whenBusy, receivedAt: d.receivedAt, source: d.source, sourceDeviceId: d.source?.deviceId,
@@ -774,6 +767,7 @@ export class HubChatPipeline {
       const st = await tx.doc(S.KuloStateDoc);
       const topic = assertTopic(st, tid, { allowArchived: true, expectedCid: expCid, sfx: "旧停止指令已忽略。" });
       await this.#assertTurn(tx, topic, intent);
+      await invalidateSpeechInTx(tx, cid); await discardInputInTx(tx, cid);
       const batch = st.workspaceReplies?.[String(cid)];
       if (batch) { batch.remaining = []; delete batch.remainingEfforts; }
       const act = (await tx.doc(D.LiveDoc, conv.id)).run?.taskId;
@@ -819,6 +813,7 @@ export class HubChatPipeline {
         archivedMsg: "会话已归档，请还原后再重试。", expectedCid: cid, sfx: "旧重试指令已忽略。",
       });
       if (client) await this.#assertTurn(tx, t, intent);
+      await invalidateSpeechInTx(tx, cid); await discardInputInTx(tx, cid);
       const current = await chatProjectScope(tx, t);
       if (t.collaboration) {
         if (t.collaboration.directories?.length) workspaceDirectories(t.collaboration.directories, await tx.doc(KuloProjectsDoc));

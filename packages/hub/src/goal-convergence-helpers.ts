@@ -129,7 +129,6 @@ export function ensureGoalConvergenceState(doc: GoalConvergenceDurableState): vo
   if (typeof doc.committedEpoch !== "number" || !Number.isFinite(doc.committedEpoch) || doc.committedEpoch < 0) doc.committedEpoch = 0;
   if (!isRecord(doc.plans)) doc.plans = {};
   if (!isRecord(doc.externalEffects)) doc.externalEffects = {};
-  if (!isRecord(doc.relationshipProposals)) doc.relationshipProposals = {};
 }
 
 export function locateWaveAndStep(plan: GoalWavePlan, waveId: string, stepId: string): { wave: GoalWave; step: GoalWaveStep } {
@@ -340,8 +339,8 @@ export function computeCombinedContinuityDigestV1(
 ): string {
   const fCont = contDoc as Readonly<FreezableWorkContinuityState> | undefined;
   const normConv: GoalConvergenceDurableState = convDoc
-    ? { ...convDoc, plans: convDoc.plans ?? {}, externalEffects: convDoc.externalEffects ?? {}, relationshipProposals: convDoc.relationshipProposals ?? {} }
-    : { revision: 0, committedEpoch: 0, plans: {}, externalEffects: {}, relationshipProposals: {} };
+    ? { ...convDoc, plans: convDoc.plans ?? {}, externalEffects: convDoc.externalEffects ?? {} }
+    : { revision: 0, committedEpoch: 0, plans: {}, externalEffects: {} };
   return canonicalFingerprint({
     conv: computeGoalConvergenceDigest(normConv),
     contRev: contDoc?.revision ?? 0, contMut: fCont?.mutationEpoch ?? 0, contFrz: Boolean(fCont?.backupRestoreFrozen), cbSeq: contDoc?.checkBackSeq ?? 0,
@@ -362,8 +361,8 @@ export function computeCombinedContinuityDigest(
 ): string {
   const fCont = contDoc as Readonly<FreezableWorkContinuityState> | undefined;
   const normConv: GoalConvergenceDurableState = convDoc
-    ? { ...convDoc, plans: convDoc.plans ?? {}, externalEffects: convDoc.externalEffects ?? {}, relationshipProposals: convDoc.relationshipProposals ?? {} }
-    : { revision: 0, committedEpoch: 0, plans: {}, externalEffects: {}, relationshipProposals: {} };
+    ? { ...convDoc, plans: convDoc.plans ?? {}, externalEffects: convDoc.externalEffects ?? {} }
+    : { revision: 0, committedEpoch: 0, plans: {}, externalEffects: {} };
   return canonicalFingerprint({
     conv: computeGoalConvergenceDigest(normConv),
     contRev: contDoc?.revision ?? 0, contMut: fCont?.mutationEpoch ?? 0, contFrz: Boolean(fCont?.backupRestoreFrozen), cbSeq: contDoc?.checkBackSeq ?? 0,

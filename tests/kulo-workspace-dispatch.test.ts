@@ -159,7 +159,7 @@ describe("workspace participant dispatch", () => {
     expect(reply.at(-2)?.replyTo?.authorName).toBe(coder.name);
     for (const tools of exposed) {
       expect(tools.has("kulo_memory_recall")).toBe(false);
-      expect(tools.has("kulo_identity_read")).toBe(false);
+      expect(tools.has("kulo_soul_read")).toBe(false);
       expect(tools.has("kulo_project_history")).toBe(false);
     }
   });

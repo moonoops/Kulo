@@ -774,7 +774,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const esc = P.escapeUntrustedText("</user_watch_rules><active_cards>x");
     eq([esc.includes("</user_watch_rules>"), esc.includes("<active_cards>")], [false, false]);
 
-    const qh = sanitizeQuietHoursInput({ enabled: true, start: "23:00",
+    const qh = sanitizeQuietHoursInput({ enabled: true, mode: "smart", revision: 0, start: "23:00",
       end: "08:00", timezone: "UTC" });
     [[10, 23, 30, true], [11, 0, 5, true], [11, 7, 59, true], [11, 8, 0, false], [11, 14, 0, false]]
       .forEach(([d, h, m, exp]) => is(isWithinQuietHours(qh, Date.UTC(2026, 4, d, h, m)), exp));
@@ -1097,7 +1097,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     expect(created.activeSources).toBeTruthy();
 
     await h3.configureAssistantNotifications({ unmuteApp: LARK });
-    await h3.assistantWatchRules.setQuietHours({ enabled: true,
+    await h3.assistantWatchRules.setQuietHours({ enabled: true, mode: "strict", revision: 0,
       start: "00:00", end: "23:59", timezone: "UTC" });
     const s3 = fastSorter(h3);
     const n3: P.MainSessionNotificationEvent[] = [];
@@ -1114,7 +1114,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const rQh = (await snapAsst(h3))?.watchRules?.[0];
     eq([rQh?.status, rQh?.triggerCount ?? 0], ["triggered", 1]);
 
-    await h3.assistantWatchRules.setQuietHours({ enabled: false,
+    await h3.assistantWatchRules.setQuietHours({ enabled: false, mode: "strict", revision: 1,
       start: "23:00", end: "08:00", timezone: "UTC" });
     await flushResumedQuietHoursObligations(h3.harness, {
       emitNotification: (e) => { n3.push(e); return true; },
@@ -1363,11 +1363,29 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       async () => ({ address: "192.168.1.50", family: 4 })),
         { address: "192.168.1.50", family: 4 });});
 
+  it("rechecks quiet hours for every LAN audio range and expires a blocked clip", async () => {
+    const relay = new HaLanAudioRelay();
+    let permitted = true;
+    const id = relay.store(Buffer.from("audio"), "audio/wav", async () => {
+      if (!permitted) throw new Error("quiet");
+    });
+    const server = http.createServer((req, res) => { void relay.handleRequest(req, res, id); });
+    const url = "http://127.0.0.1:" + await listenServer(server);
+    const range = () => fetch(url, { headers: { range: "bytes=0-1" } });
+    const first = await range();
+    eq([first.status, await first.text()], [206, "au"]);
+    permitted = false;
+    is((await range()).status, 404);
+    permitted = true;
+    is((await range()).status, 404);
+  });
+
   it("connects with vault token, blocks redirects, gates Docker deploy, hydrates WS registries, runs automation CRUD/rollback, and announces via HA text",
     async () => {const ledger = mkLed("kulo-ha-svc-");
     const dir = path.dirname(ledger.dbPath);
     const autos = new Map<string, Record<string, unknown>>([["kulo_ex1",
       { id: "kulo_ex1", alias: "旧配置", triggers: [], actions: [] }]]);
+    let textSpeakerUnavailable = false;
     const calls: Array<{method: string; url: string; auth?: string; body?: unknown }> = [];
     const srv = http.createServer((req, res) => {
       const ch: Buffer[] = [];
@@ -1379,6 +1397,16 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
           auth: req.headers.authorization, body });
         const json = (code: number, v: unknown) => (res.writeHead(code,
           { "content-type": "application/json" }), res.end(v === undefined ? "" : JSON.stringify(v)));
+        if (req.url === "/api/config/script/config/speak") {
+          return json(200, { sequence: [{ choose: [{ sequence: [{ action: "tts.speak" }] }] }] });
+        }
+        if (req.url === "/api/config/script/config/reviewed") return json(200, { sequence: [
+          { action: "tts.speak", data: { message: "入口提醒", media_player_entity_id: "media_player.xiaoai_lx04" } },
+        ] });
+        if (req.url === "/api/config/script/config/multiple") return json(200, { sequence: [
+          { action: "tts.speak" }, { action: "notify.second" },
+        ] });
+        if (req.url === "/api/services/text/set_value" && textSpeakerUnavailable) return json(503, {});
         if (req.url === "/redirect-me/api/states") {
           return void res.writeHead(302,
             { location: "https://evil.example.com/steal" }).end();
@@ -1429,14 +1457,18 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
     const origin = `http://127.0.0.1:${await listenServer(srv)}`;
     let persisted: { enabled: boolean;
       baseUrl?: string } = { enabled: false };
-    const ha = reg(new HomeAssistantService({vault: makeVault(dir, "ha-key"),
+    let allowAnnounce = async () => true;
+    let prepareDeviceAlert: import("../packages/hub/src/device-alert.js").PrepareDeviceAlert | undefined;
+    let haNow = new Date("2026-11-21T14:00:00+08:00").getTime();
+    const ha = reg(new HomeAssistantService({vault: makeVault(dir, "ha-key"), canAnnounce: () => allowAnnounce(),
+      get prepareDeviceAlert() { return prepareDeviceAlert; },
       ledger, stateDir: dir,
         lanAudioRelay: new HaLanAudioRelay(),
           persistedConfig: async () => persisted,
         saveConfig: async (n) => void (persisted = { enabled: n.enabled,
           baseUrl: n.baseUrl }), redact: idFn,
         commandRunner: async () => ({ ok: true, stdout: "", stderr: "" }),
-        now: () => new Date("2026-11-21T14:00:00+08:00").getTime(),}));
+        now: () => haNow,}));
     registerCleanup(async () => {
       for (const client of wss.clients) {
       client.terminate();}
@@ -1490,6 +1522,72 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
         speakerEntityId: "text.xiaoai_lx04_play_text" });
     mo(calls.find((c) => c.url === "/api/services/text/set_value")?.body,
       { entity_id: "text.xiaoai_lx04_play_text", value: "门口 快递，详情" });
+    const announcements = () => calls.filter(c => c.method === "POST" && c.url.startsWith("/api/services/"));
+    const beforeQuiet = announcements().length;
+    allowAnnounce = async () => false;
+    mo(await ha.announce({ text: "urgent", critical: true, force: true }), { ok: false, skippedReason: "quiet_hours" });
+    mo(await ha.announce({ text: "urgent", critical: true }), { ok: false, skippedReason: "quiet_hours" });
+    for (const [domain, service, entityId] of [
+      ["tts", "speak", "media_player.xiaoai_lx04"], ["notify", "mobile_app_phone", undefined],
+      ["script", "speak", undefined],
+      ["text", "set_value", "text.xiaoai_lx04_play_text"], ["media_player", "play_media", "media_player.xiaoai_lx04"],
+    ] as const) {
+      await rej(ha.callService({ domain, service, entityId, triggerSource: "user_direct" }), /免打扰/);
+    }
+    let allowedOnce = true;
+    allowAnnounce = async () => { const current = allowedOnce; allowedOnce = false; return current; };
+    mo(await ha.announce({ text: "queued", force: true }), { ok: false, skippedReason: "quiet_hours" });
+    allowAnnounce = async () => { throw new Error("unavailable"); };
+    mo(await ha.announce({ text: "urgent", force: true }), { ok: false, skippedReason: "quiet_hours" });
+    is(announcements().length, beforeQuiet);
+    is((await ha.callService({ domain: "light", service: "turn_off", entityId: "light.living", triggerSource: "user_direct" })).ok, true);
+    let checks = 0;
+    textSpeakerUnavailable = true;
+    allowAnnounce = async () => ++checks <= 2;
+    mo(await ha.announce({ text: "fallback", force: true }), { ok: false, skippedReason: "quiet_hours" });
+    eq(announcements().slice(beforeQuiet).map(c => c.url), ["/api/services/light/turn_off", "/api/services/text/set_value"]);
+    // A default speaker schedule must not pre-empt the Hub's smart decision at night.
+    haNow = new Date(2026, 10, 22, 1, 0).getTime();
+    allowAnnounce = async () => true;
+    mo(await ha.announce({ text: "legacy quiet", urgency: "high" }), { ok: false, skippedReason: "quiet_hours" });
+    const reviewed: import("../packages/hub/src/device-alert.js").DeviceAlertInput[] = [];
+    const permit = { eventId: "quiet-urgent:" + "a".repeat(64), isCurrent: () => true, recheck: async () => true };
+    const beforeSmart = announcements().length;
+    prepareDeviceAlert = async event => { reviewed.push(event); return undefined; };
+    mo(await ha.announce({ text: "详情 https://example.com", urgency: "high", situationId: "s1" }),
+      { ok: false, skippedReason: "quiet_hours" });
+    mo(reviewed[0], { eventId: "situation:s1", kind: "ha_announce", target: "text.xiaoai_lx04_play_text", text: "详情" });
+    mo(await ha.announce({ text: "critical!", force: true, critical: true }), { ok: false, skippedReason: "quiet_hours" });
+    await rej(ha.callService({ domain: "script", service: "reviewed", triggerSource: "user_direct" }), /免打扰/);
+    mo(reviewed[2], { kind: "ha_service", target: "media_player.xiaoai_lx04", text: "入口提醒" });
+    let remaining = 1;
+    prepareDeviceAlert = async () => ({ ...permit, recheck: async () => remaining-- > 0 });
+    mo(await ha.announce({ text: "stale", force: true }), { ok: false, skippedReason: "quiet_hours" });
+    is(announcements().length, beforeSmart);
+    prepareDeviceAlert = async event => { reviewed.push(event); return permit; };
+    await rej(ha.callService({ domain: "script", service: "multiple", triggerSource: "user_direct" }), /免打扰/);
+    await rej(ha.callService({ domain: "notify", service: "mobile_app", triggerSource: "user_direct",
+      serviceData: { target: "phone1,phone2", message: "one grant" } }), /免打扰/);
+    mo(await ha.announce({ text: "one attempt", force: true }), { ok: false, skippedReason: "speaker_service_failed" });
+    eq(announcements().slice(beforeSmart).map(c => c.url), ["/api/services/text/set_value"]);
+    textSpeakerUnavailable = false;
+    mo(await ha.announce({ text: "only the named device", force: true, speakerEntityId: "media_player.xiaoai_lx04" }),
+      { ok: true, speakerEntityId: "media_player.xiaoai_lx04" });
+    is(reviewed.at(-1)?.target, "media_player.xiaoai_lx04");
+    is((await ha.callService({ domain: "notify", service: "mobile_app_phone", triggerSource: "user_direct",
+      serviceData: { message: "提醒内容", token: "not_for_review", data: { link: "not_for_review" } } })).ok, true);
+    mo(reviewed.at(-1), { kind: "ha_service", target: "notify.mobile_app_phone", text: "提醒内容" });
+    expect(JSON.stringify(reviewed)).not.toContain("not_for_review");
+    eq(announcements().slice(beforeSmart).map(c => c.url),
+      ["/api/services/text/set_value", "/api/services/xiaomi_miot/intelligent_speaker", "/api/services/notify/mobile_app_phone"]);
+    const start = reviewed.length;
+    prepareDeviceAlert = async event => { reviewed.push(event); return { ...permit, eventId: undefined }; };
+    for (const text of ["一楼异常", "二楼异常", "三楼异常"]) {
+      mo(await ha.announce({ text, urgency: "high", situationId: "building" }), { ok: true });
+    }
+    mo(await ha.announce({ text: "三楼异常", urgency: "high", situationId: "building" }), { ok: false });
+    is(reviewed.length, start + 4);
+    is(announcements().length, beforeSmart + 6);
     await ha.configure({ enabled: true, baseUrl: `${origin}/redirect-me` });
     await rej(ha.syncNow(), /禁止重定向/);});
 
@@ -2457,7 +2555,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       st.conversationToTopic![String(rootConv.id)] = "root";
       doc.enabled = true;
       doc.lark = { enabled: true, selectedProfiles: ["default"] };
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC" };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       doc.watchRules = [makeRule({ id: "wr_once_cross", label: "一次性审批盯盘", mode: "once", apps: ["飞书"], keywords: ["合同定稿"] })];
     }, BG);
 
@@ -2537,7 +2635,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       st.conversationToTopic![String(rootCid)] = "root";
       doc.enabled = true;
       doc.lark = { enabled: true, selectedProfiles: ["default"] };
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC" };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       doc.watchRules = [
         makeRule({ id: "wr_ci_cont", label: "CI 持续盯盘", mode: "continuous", apps: ["飞书"], keywords: ["构建失败"] }),
         makeRule({ id: "wr_merge_a", label: "规则 A", mode: "continuous", apps: ["飞书"], keywords: ["部署异常"] }),
@@ -2592,7 +2690,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     );
     expect(quietDecorated).toBeNull();
 
-    // Critical safety wake still breaks through quiet hours
+    // A critical label alone cannot grant a quiet-hours exception.
     const critWakeEntry = fakeEntry(23, CoordinatorEventEntry.kind, {
       eventKind: "assistant_proactive_wake", wakeId: "wake-crit-night",
       situationId: "sit_crit", wakeUrgency: "critical", suppressReplyNotification: false, createdAt: t0130,
@@ -2603,7 +2701,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       [critWakeEntry, critReplyEntry],
       24,
     );
-    expect(critDecorated?.urgency).toBe("critical");
+    expect(critDecorated).toBeNull();
 
     // (B) MF-01/09 (Part 1): Continuous rule hits two independent builds at 01:30 and 01:32 on the SAME situationKey (sharing wakeId)
     const pushHit = async (nid: string, sitKey: string, body: string, ruleIds: string[], at: number) => {
@@ -2717,7 +2815,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     expect(forgottenRec.notificationPending).toBeUndefined();
   });
 
-  it("Gate 2 R4 (01..07): breaks __reconcile_pending__ <-> sync(false) deadlock, settles 07:59:59.999->08:00:00.001 & 23:00:00.001 crossings + allowWatchRules + partial-reply finite rules + co-matched once/continuous survival + exclusive sendToken lease + forgetEvents HA speech block", async () => {
+  it("Gate 2 R4 (01..07): breaks __reconcile_pending__ <-> sync(false) deadlock, settles 07:59:59.999->08:00:00.001 & 23:00:00.001 crossings + strict watch suppression + partial-reply finite rules + co-matched once/continuous survival + exclusive sendToken lease + forgetEvents HA speech block", async () => {
     const ledger = mkLed("kulo-r4-all-");
     const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
     registerCleanup(() => harness.close(BG));
@@ -2741,7 +2839,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       st.conversationToTopic![String(rootCid)] = "root";
       doc.enabled = true;
       doc.lark = { enabled: true, selectedProfiles: ["default"] };
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       doc.watchRules = [
         makeRule({ id: "wr_01_deadlock", label: "死锁测试规则", mode: "continuous", apps: ["飞书"], keywords: ["死锁回归"] }),
         makeRule({ id: "wr_02_cross_out", label: "跨出静默一次性规则", mode: "once", apps: ["飞书"], condition: "早八跨界评审" }),
@@ -2940,9 +3038,9 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     await wakeService.reconcilePendingDeliveries(BG);
     expect(emitted).toHaveLength(1);
 
-    // --- [03c] allowWatchRules=true MUST NOT bypass quiet hours for ruleless assistant_proactive_wake ---
+    // --- [03c] Strict quiet hours cover ruleless, stale and currently verified watch rules ---
     await commitAsst(harness, (doc) => {
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
     });
     clock = t0130;
     await wakeService.syncQuietResumeTimer(false);
@@ -2978,7 +3076,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       { id: "n-ruled", kind: "reply_completed", topicId: "root", summary: "规则授权提醒", createdAt: t0130 },
       [ruledWake, ruledReply],
       44,
-    )).not.toBeNull();
+    )).toBeNull();
 
     // Also verify HubTopicManager.#emitAutoWakeReplyIfNotQuiet directly on real conversation entries!
     const topicNotifs: P.MainSessionNotificationEvent[] = [];
@@ -3033,7 +3131,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     }
 
     await commitAsst(harness, (doc) => {
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
     });
 
     // --- [04] Partial outgoing reply (replied=true, settled=false) hitting once watch rule at 01:30 -> deferred & delivered at 08:05 ---
@@ -3302,7 +3400,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       st.conversationToTopic![String(rootCid)] = "root";
       doc.enabled = true;
       doc.lark = { enabled: true, selectedProfiles: ["default"] };
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       doc.watchRules = [
         makeRule({ id: "wr_r5_pause", label: "晚间发布盯盘", mode: "continuous", apps: ["飞书"], keywords: ["晚间发布"] }),
         makeRule({ id: "wr_r5_active", label: "持续有效盯盘", mode: "continuous", apps: ["飞书"], keywords: ["持续有效"] }),
@@ -3380,7 +3478,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       replyEid03,
     )).toBeNull();
 
-    // Active rule `wr_r5_active` still breaks through DND at 23:01 cleanly
+    // An active rule cannot bypass strict quiet hours either.
     const activeRuleVer = ruleVersion((await snapAsst(harness))!.watchRules!.find((r) => r.id === "wr_r5_active")!);
     const activeWake = fakeEntry(901, CoordinatorEventEntry.kind, {
       eventKind: "assistant_proactive_wake", wakeId: "wake-r5-active",
@@ -3392,7 +3490,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       { id: "n-r5-03-active", kind: "reply_completed", topicId: "root", summary: "有效规则回复", createdAt: t2301 },
       [activeWake, activeReply],
       902,
-    )).not.toBeNull();
+    )).toBeNull();
 
     // --- [2] R4-06: 30s send lease expiry included in #quietTimer nextWakeAt + gapless try/finally lease release ---
     const tDay = Date.UTC(2026, 11, 28, 10, 0, 0);
@@ -3828,7 +3926,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       st.conversationToTopic![String(rootCid)] = "root";
       doc.enabled = true;
       doc.lark = { enabled: true, selectedProfiles: ["default"] };
-      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       doc.watchRules = [
         makeRule({ id: "wr_r6_kw", label: "关键词盯盘", mode: "continuous", apps: ["飞书"], keywords: ["核心流水线"] }),
         makeRule({ id: "wr_r6_once_exp", label: "23点到期一次性盯盘", mode: "once", apps: ["飞书"], keywords: ["一次性报警"], expiresAt: t2300 }),
@@ -3990,7 +4088,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     expect(emitted).toHaveLength(0);
     expect((await snapAsst(harness))!.watchRules!.find((r) => r.id === "wr_r6_once_exp")!.status).toBe("triggered");
 
-    // Reconnect at 23:01 (after 23:00 expiresAt, inside 23:00-08:00 quiet hours with allowWatchRules=true): MUST defer & send 0!
+    // Reconnect at 23:01 (after 23:00 expiresAt, inside strict 23:00-08:00 quiet hours): MUST defer & send 0!
     clock = t2301;
     emitOnline = true;
     await wakeService.reconcilePendingDeliveries(BG);
@@ -4026,7 +4124,9 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
         1202,
       );
     }).not.toThrow();
-    expect(decoratedAfterSync).not.toBeNull();
+    expect(decoratedAfterSync).toBeNull();
+    expect(emitted).toHaveLength(0);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[recDeferred.key]?.notifiedAt).toBeUndefined();
 
     // --- [2a] R4-06 Counterexample: Batch recovery A throws in onItemsChanged while B holds unexpired lease -> finally still schedules timer & auto-delivers 2! ---
     const tDay = Date.UTC(2026, 11, 30, 10, 0, 0);
@@ -4509,7 +4609,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       asst.enabled = true;
       asst.lark = { enabled: true, selectedProfiles: ["default"] };
       asst.spark = { enabled: true };
-      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
     }, BG);
 
     const wakeService = new AssistantProactiveWakeService({
@@ -4579,7 +4679,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     // --- [2] R4-07 Counterexamples: Exact 30,000ms boundary fails closed AND unconfirmed token-1 cache never confirms token-2 offline ---
     await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
-      asst.quietHours = { enabled: false, start: "23:00", end: "08:00" };
+      asst.quietHours = { enabled: false, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 2 };
       asst.watchRules!.push({
         id: "wr_r7_cont", label: "持续监控", mode: "continuous", status: "active",
         apps: ["飞书"], keywords: ["网关"], createdAt: clock, updatedAt: clock,
@@ -4809,16 +4909,13 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     let transferCommitsObserved = 0;
     let ownerAlreadyCommittedBeforeSnapshot = false;
     const origSnap = harness.snapshot.bind(harness);
-    const snapSpy = vi.spyOn(harness, "snapshot").mockImplementation((async (docDef: Parameters<typeof harness.snapshot>[0], c?: Parameters<typeof harness.snapshot>[1]) => {
-      if (transferCommitsObserved > 0 && docDef === WorkHandoffDoc) {
-        const committedCont = await origSnap(WorkContinuityDoc, BG);
-        if (committedCont?.goals["G-r7-13"]?.owner === "kulo") ownerAlreadyCommittedBeforeSnapshot = true;
-      }
-      return origSnap(docDef, c);
-    }) as typeof harness.snapshot);
     const origCommit13 = harness.commit.bind(harness);
     const commitSpy13 = vi.spyOn(harness, "commit").mockImplementation((async (fn: Parameters<typeof harness.commit>[0], c?: Parameters<typeof harness.commit>[1]) => {
       const isTransferTx = fn.toString().includes("tryApplyExplicitWorkTransferFromTurnInTx");
+      if (transferCommitsObserved > 0 && fn.toString().includes("prepareMainBrainNaturalTurnInTx")) {
+        const committedCont = await origSnap(WorkContinuityDoc, BG);
+        if (committedCont?.goals["G-r7-13"]?.owner === "kulo") ownerAlreadyCommittedBeforeSnapshot = true;
+      }
       const res = await origCommit13(fn, c);
       if (isTransferTx) transferCommitsObserved += 1;
       return res;
@@ -4855,7 +4952,6 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       expect(ownerAlreadyCommittedBeforeSnapshot).toBe(true);
       expect((await origSnap(WorkContinuityDoc, BG))?.goals["G-r7-13"]?.owner).toBe("kulo");
     } finally {
-      snapSpy.mockRestore();
       commitSpy13.mockRestore();
     }
 
@@ -5021,7 +5117,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       asst.enabled = true;
       asst.lark = { enabled: true, selectedProfiles: ["default"] };
       asst.homeAssistant = { enabled: true, baseUrl: "http://127.0.0.1:8123", hasToken: true };
-      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       asst.watchRules = [{
         id: "wr_r8_2300", label: "23点到期发布监控", mode: "continuous", status: "active",
         apps: ["飞书"], keywords: ["构建"], expiresAt: t2300, createdAt: clock, updatedAt: clock,
@@ -5204,7 +5300,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     // --- [3] P2-03 (#2): Committing pending + in_flight backstage review AFTER startup reconcile auto-arms 60s timer (0 manual reconcile calls) and auto-recovers at 60,001ms! ---
     await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
-      asst.quietHours = { enabled: false, start: "23:00", end: "08:00" };
+      asst.quietHours = { enabled: false, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 2 };
       asst.watchRules = [{
         id: "wr_r8_cont_bs", label: "持续审议监控", mode: "continuous", status: "active",
         apps: ["飞书"], keywords: ["审议"], createdAt: clock, updatedAt: clock,
@@ -5417,7 +5513,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       asst.enabled = true;
       asst.lark = { enabled: true, selectedProfiles: ["default"] };
       asst.homeAssistant = { enabled: true, baseUrl: "http://127.0.0.1:8123", hasToken: true };
-      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       asst.watchRules = [{
         id: "wr_r9_230045", label: "23:00:45到期规则", mode: "continuous", status: "triggered",
         lastTriggeredAt: t225930, triggerCount: 1,
@@ -5601,7 +5697,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     const p203WakeId = "wake-r9-p203-persisted-draft";
     const p203Rec = await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
-      asst.quietHours = { enabled: false, start: "23:00", end: "08:00" };
+      asst.quietHours = { enabled: false, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 2 };
       const r = await admitProactiveDeliveryInTx(tx, {
         wakeId: p203WakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
         situationId: "sit_r9_p203", situationKey: "lark:r9_p203", sourceApp: "lark:default", sourceLabel: "飞书",
@@ -5665,7 +5761,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       ensureAssistantState(asst);
       asst.enabled = true;
       asst.lark = { enabled: true, selectedProfiles: ["default"] };
-      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 };
       asst.watchRules = [{
         id: "wr_r10_230045", label: "23:00:45到期规则", mode: "continuous", status: "triggered",
         lastTriggeredAt: t225930, triggerCount: 1,
@@ -5854,7 +5950,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     const raceWakeId = "wake-r10-33-race";
     const raceRec = await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
-      asst.quietHours = { enabled: false, start: "23:00", end: "08:00" };
+      asst.quietHours = { enabled: false, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 2 };
       const r = await admitProactiveDeliveryInTx(tx, {
         wakeId: raceWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
         situationId: "sit_r10_33_race", situationKey: "lark:r10_33_race", sourceApp: "lark:default", sourceLabel: "飞书",

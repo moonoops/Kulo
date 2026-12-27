@@ -3,6 +3,11 @@ import { z } from "zod";
 // --- Computer Use (Browser + Desktop Automation) ---
 
 export type ComputerUseTool = "browser" | "desktop";
+export const DESKTOP_PERMISSION_KINDS = [
+  "accessibility", "screen", "automation", "automation-mail", "automation-messages", "local-network", "full-disk-access", "files-folders",
+] as const;
+export type DesktopPermissionKind = typeof DESKTOP_PERMISSION_KINDS[number];
+const desktopPermissionKind = z.enum(DESKTOP_PERMISSION_KINDS);
 export type ComputerScrollDirection = "up" | "down" | "left" | "right";
 export type BrowserSnapshotMode = "interactive" | "compact";
 
@@ -20,6 +25,7 @@ const BATCH_READ_ONLY = new Set(["snapshot", "get-url", "get-text", "read_all"])
 const utf8 = new TextEncoder();
 const utf8Bytes = (s: string) => utf8.encode(s).byteLength;
 const check = <T>(schema: z.ZodType<T>) => (v: unknown): v is T => schema.safeParse(v).success;
+export const isDesktopPermissionKind = check(desktopPermissionKind);
 const fitsJson = (value: unknown, max: number): boolean => {
   try {
     return JSON.stringify(value).length <= max;
@@ -110,7 +116,7 @@ const ComputerUseRequestSchema = z.union([
   bReq({ action: z.literal("wait"), ...browserWaitFields }).refine(validWaitXor),
   bSnap({ action: z.literal("batch"), steps: BrowserBatchStepsSchema }),
   dTool({ action: z.literal("permissions") }),
-  dTool({ action: z.literal("permission-guide"), kind: z.enum(["accessibility", "screen"]).optional() }),
+  dTool({ action: z.literal("permission-guide"), kind: desktopPermissionKind.optional() }),
   dTool({ action: z.literal("close"), sessionId: sessionIdSchema }),
   dReq({ action: z.literal("snapshot") }),
   dReq({ action: z.literal("click"), ref: desktopRefSchema }),
@@ -134,6 +140,7 @@ export function browserRequestWantsAutoSnapshot(req: ComputerUseRequest): boolea
     && (req.returnSnapshot === true || req.steps.at(-1)?.action !== "read_all");
 }
 export function computerUseEnvDeadlineMs(req: ComputerUseRequest): number {
+  if (req.action === "permission-guide") return 100_000;
   if (req.tool === "browser" && req.action === "batch") {
     let waitMs = 0;
     let nonWait = 0;
@@ -272,23 +279,34 @@ export const isHostActionResult = (value: unknown, request: HostActionRequest): 
 
 // --- System & Desktop Permissions ---
 
-export type SystemPermissionKind = "microphone" | "accessibility" | "screen";
+export type SystemPermissionKind = "microphone" | "camera" | "notifications" | DesktopPermissionKind;
 export type NativeAppPermissionKind = "full-disk-access" | "automation" | "local-network";
-export type SystemPermissionSettingsKind = SystemPermissionKind | NativeAppPermissionKind | "notifications";
-export type SystemPermissionState = "granted" | "not-determined" | "denied" | "restricted" | "unknown" | "unsupported";
+export type SystemPermissionSettingsKind = Exclude<SystemPermissionKind, "automation-mail" | "automation-messages">;
+const permissionState = z.enum(["granted", "not-determined", "denied", "restricted", "unknown", "unsupported", "not-required"]);
+export type SystemPermissionState = z.infer<typeof permissionState>;
 export interface SystemPermissionStatus { kind: SystemPermissionKind; state: SystemPermissionState; detail?: string }
 export interface DesktopSystemPermissions {
   platform: string; permissions: SystemPermissionStatus[]; guide?: "started" | "already_running" | "not_needed";
+  linuxSession?: "wayland" | "x11" | "headless";
 }
 export const isNativeAppPermissionKind = (v: unknown): v is NativeAppPermissionKind =>
   v === "full-disk-access" || v === "automation" || v === "local-network";
 
 const DesktopSystemPermissionsSchema = z.strictObject({
   platform: z.string().min(1).max(32), guide: z.enum(["started", "already_running", "not_needed"]).optional(),
+  linuxSession: z.enum(["wayland", "x11", "headless"]).optional(),
   permissions: z.array(z.strictObject({
-    kind: z.enum(["accessibility", "screen"]),
-    state: z.enum(["granted", "not-determined", "denied", "restricted", "unknown", "unsupported"]),
+    kind: desktopPermissionKind, state: permissionState,
     detail: z.string().max(1000).optional(),
-  })).length(2).refine((items) => items.length === 2 && items[0]?.kind !== items[1]?.kind),
+  })).min(2).max(DESKTOP_PERMISSION_KINDS.length),
+}).refine(({ platform, permissions, linuxSession }) => {
+  const kinds = new Set(permissions.map((p) => p.kind));
+  if (kinds.size !== permissions.length || !kinds.has("accessibility") || !kinds.has("screen")) return false;
+  if (linuxSession && platform !== "linux") return false;
+  if (platform !== "darwin" && kinds.size !== 2) return false;
+  return permissions.every(({ kind, state }) => {
+    if (kind === "full-disk-access" || kind === "files-folders" || kind === "local-network") return state === "unknown" || state === "unsupported";
+    return state !== "not-required" || ((platform === "linux" || platform === "win32") && kind === "screen");
+  });
 });
 export const isDesktopSystemPermissions = check(DesktopSystemPermissionsSchema);

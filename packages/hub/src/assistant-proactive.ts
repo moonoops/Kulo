@@ -1,3 +1,4 @@
+import { validateQuietUpdate } from "./quiet-policy.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { InboxDoc, LiveDoc, type CommitObservation, type Conversation, type ConversationHandle, type ConversationId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
@@ -47,7 +48,6 @@ export async function submitWakeOrContextOnly(
 
 // --- Watch Rules & Quiet Hours ---
 
-const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 export interface WatchRuleEvaluation { deterministicMatches: AssistantWatchRule[]; semanticCandidates: AssistantWatchRule[]; }
 export interface SanitizedWatchRuleDraft {
@@ -90,7 +90,7 @@ export function canAdmitHealthWatchRules(
   doc: { watchRules?: readonly AssistantWatchRule[]; quietHours?: AssistantQuietHours },
   expected: readonly AssistantWatchRule[], events: readonly StoredAssistantEvent[], topicId: string, now: number, afterDelivery = false,
 ): boolean {
-  if (doc.quietHours?.allowWatchRules !== true && isWithinQuietHours(doc.quietHours, now)) return false;
+  if (isWithinQuietHours(doc.quietHours, now)) return false;
   if (!expected.length) return true;
   const rules = doc.watchRules?.filter((r) => (r.targetTopicId ?? "root") === topicId).map((r) =>
     afterDelivery && r.mode === "once" && r.status === "triggered" ? { ...r, status: "active" as const } : r);
@@ -141,13 +141,8 @@ export function sanitizeWatchRuleInput(
   return compact({ label, mode, apps, senders, keywords, chatIds, condition, plan: i.preferenceIds && { revision: 1, preferenceIds: PlanPreferenceIdsSchema.parse(i.preferenceIds) }, targetTopicId: topic && topic !== "root" ? topic.slice(0, 120) : undefined, expiresAt });
 }
 
-export function sanitizeQuietHoursInput(i: { enabled: boolean; start?: string; end?: string; timezone?: string; allowWatchRules?: boolean }): AssistantQuietHours {
-  const tz = readNonEmptyString(i.timezone, 80), start = (i.start ?? "").trim(), end = (i.end ?? "").trim();
-  if (!i.enabled) return compact({ enabled: false, start: HHMM_RE.test(start) ? start : "23:00", end: HHMM_RE.test(end) ? end : "08:00", timezone: tz, allowWatchRules: i.allowWatchRules !== undefined ? Boolean(i.allowWatchRules) : undefined });
-  if (!HHMM_RE.test(start) || !HHMM_RE.test(end)) throw new Error("安静时段须使用 24 小时制 HH:MM 格式。");
-  if (start === end) throw new Error("安静时段开始与结束时间不能相同。");
-  if (tz) { try { new Intl.DateTimeFormat("en-GB", { timeZone: tz }); } catch { throw new Error(`无效 IANA 时区：${tz}`); } }
-  return compact({ enabled: true, start, end, timezone: tz, allowWatchRules: i.allowWatchRules === true });
+export function sanitizeQuietHoursInput(i: Partial<Record<keyof AssistantQuietHours, unknown>>): AssistantQuietHours {
+  return validateQuietUpdate(i);
 }
 
 // --- Proactive Wake Service ---
@@ -408,7 +403,7 @@ export class AssistantProactiveWakeService {
     this.#notified.delete(wakeId); return false;
   }
 
-  decorateTopicNotification(event: MainSessionNotificationEvent, entriesAsc: readonly EntryRecord[], maxVisibleId: number): MainSessionNotificationEvent | null {
+  decorateTopicNotification(event: MainSessionNotificationEvent, entriesAsc: readonly EntryRecord[], maxVisibleId: number, routeThroughHub = false): MainSessionNotificationEvent | null {
     const targetId = event.kind === "reply_completed" ? maxVisibleId : Number(entriesAsc.at(-1)?.id ?? 0);
     if (targetId <= 0 && event.privateContext !== true) return event;
     const attr = event.kind === "reply_completed" || event.kind === "run_failed" ? findReplyWakeAttribution(entriesAsc, targetId) : null;
@@ -419,14 +414,13 @@ export class AssistantProactiveWakeService {
     if (attr) {
       const { data: d } = attr.wake;
       if (!attr.hasNewerUserInput && (d.suppressReplyNotification || (d.wakeId && this.isWakeNotified(d.wakeId)))) return null;
-      const isCrit = d.wakeUrgency === "critical";
-      if (!attr.hasNewerUserInput && !isCrit) {
+      if (!routeThroughHub && !attr.hasNewerUserInput) {
         const isWatchRule = hasAuthorizedWakeWatchRule(this.#cachedWatchRules, d, nowMs, {
           topicId: event.topicId || "root", asstDoc: this.#cachedAsstDoc, deliveryDoc: this.#cachedDeliveryDoc,
         });
         if (evaluateEffectiveQuietWindow({ nowMs, quietHours: this.#cachedQuietHours, proactivePreferencesText: this.#syncPrefsText(), isCritical: false, isWatchRule, timezone: this.#cachedQuietHours?.timezone }).quiet) return null;
       }
-      if (d.wakeId) this.markWakeNotified(d.wakeId);
+      if (!routeThroughHub && d.wakeId) this.markWakeNotified(d.wakeId);
       const sched = d.eventKind === "main_scheduled_checkin";
       out.urgency = d.wakeUrgency ?? (sched ? "normal" : "high");
       if (!sched || out.urgency !== "normal") out.soundOverride = true; else delete out.soundOverride;
@@ -660,7 +654,7 @@ export class AssistantProactiveWakeService {
         if (committed.itemsChanged) h.onItemsChanged(committed.itemsChanged.revision, committed.itemsChanged.items);
         this.#recordRecent(input, this.#now());
         if (committed.kind === "fallback") {
-          const fbQuiet = !input.isCritical ? await this.#evalLiveQuiet(reqTopic, { recKey: committed.recKey, matchedRules: input.matchedRules, hasRule }, BACKGROUND_CONTEXT) : null;
+          const fbQuiet = await this.#evalLiveQuiet(reqTopic, { recKey: committed.recKey, matchedRules: input.matchedRules, hasRule }, BACKGROUND_CONTEXT);
           if (fbQuiet?.quiet) {
             await h.harness.commit((tx) => deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: committed.recKey, now: this.#now(), quietEndsAt: fbQuiet.nextEffectiveWakeAt }), BACKGROUND_CONTEXT);
             void this.#quietTimer.sync(false);

@@ -119,7 +119,8 @@ function closeSocket(ws: WebSocket | null): void {
   ws.close();
 }
 
-function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes: () => ChatRoutes & Pick<HubState, "connected" | "subscriptionsReady" | "ticketsLoaded">) {
+type CurrentChatRoutes = ChatRoutes & Pick<HubState, "connected" | "subscriptionsReady" | "ticketsLoaded" | "topicReadAt" | "topicActivities">;
+function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes: () => CurrentChatRoutes) {
   const field = <K extends keyof HubState>(key: K) => (next: SetStateAction<HubState[K]>) =>
     patch((s) => ({ ...s, [key]: typeof next === "function" ? (next as (c: HubState[K]) => HubState[K])(s[key]) : next }));
   const cancelLive = () => {

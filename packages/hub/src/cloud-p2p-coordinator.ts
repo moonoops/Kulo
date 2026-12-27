@@ -194,14 +194,15 @@ export class CloudP2pStore {
   setEnabled(enabled: boolean): Promise<P.CloudP2pConfig> {
     return this.#q.run(async () => {
       if (typeof enabled !== "boolean") fail(400, "invalid_cloud_p2p_config", "Expected a boolean P2P setting.");
-      this.#c = readConfig(this.#file) ?? cloneJson(P.DEFAULT_CLOUD_P2P_CONFIG);
+      const disk = readConfig(this.#file);
+      this.#c = disk ?? cloneJson(P.DEFAULT_CLOUD_P2P_CONFIG);
       let vaultChanged = false;
       const v = this.#o.connectionManager.localVault;
       if (enabled && v) {
         try { if ((await v.ready()).available) vaultChanged = (await this.#withVault((x) => this.#ensureKey(x))).created; }
         catch (e) { if (!(e instanceof CloudP2pStoreError && e.status === 503)) throw e; }
       }
-      return this.#c.enabled === enabled && !vaultChanged ? this.getConfig() : this.#commit({ ...this.#c, enabled, updatedAt: this.#ts() }, vaultChanged);
+      return disk && this.#c.enabled === enabled && !vaultChanged ? this.getConfig() : this.#commit({ ...this.#c, enabled, updatedAt: this.#ts() }, vaultChanged);
     });
   }
 
@@ -310,6 +311,9 @@ export class CloudP2pCoordinator {
   get ready() { return this.store.ready; }
   get enabled() { return this.store.enabled; }
   get signalOrigin() { return this.store.signalOrigin; }
+  hasActiveTransportNeed(): boolean {
+    return this.store.enabled && (this.store.hubGrantReady || Boolean(this.#activePairing()));
+  }
   getPolicy(): P.CloudP2pPolicy { return this.store.getPolicy(); }
   getView(canManage: boolean): P.CloudP2pView {
     const s = this.#o.mobileConnector?.activeStatus?.p2p;

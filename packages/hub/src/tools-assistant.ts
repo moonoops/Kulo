@@ -113,7 +113,7 @@ export interface AssistantWatchRuleHost {
   create(draft: ReturnType<typeof sanitizeWatchRuleInput>): Promise<AssistantWatchRule>;
   update(ruleId: string, patch: WatchPatch): Promise<AssistantWatchRule | null>;
   remove(ruleId: string): Promise<boolean>;
-  setQuietHours(qh: AssistantQuietHours): Promise<AssistantQuietHours>;
+  setQuietHours(qh: AssistantQuietHours, turn?: import("./quiet-policy.js").QuietToolTurn): Promise<AssistantQuietHours>;
 }
 interface WatchToolHost {
   watchRules?: AssistantWatchRuleHost; redact(t: string): string;
@@ -233,7 +233,7 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
       rule_id: s(), label: s(), mode: e(["once", "continuous"]),
       apps: sa(), senders: sa(), keywords: sa(), chat_ids: sa(), condition: s(), preference_ids: sa(),
       bind_current_topic: b(), expires_in_hours: n("0-2160"),
-      quiet_enabled: b(), quiet_start: s("HH:MM"), quiet_end: s("HH:MM"), quiet_timezone: s("IANA"), allow_watch_rules: b(),
+      quiet_enabled: b(), quiet_start: s("HH:MM"), quiet_end: s("HH:MM"), quiet_timezone: s("IANA"), quiet_mode: e(["smart", "strict"]), expected_revision: n("watch_list revision"),
     }),
     deferred: true, replay: "safe", outputLimits: LIMITS,
     guard: guardMain(), catchError: redactCatch(get, "关注规则操作失败。"),
@@ -280,9 +280,9 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
       if (a.action === "set_quiet_hours") {
         if (!canControlQuietHours(caller)) return fail("仅主会话或排程管理会话在当前本人指令下可修改全局免打扰时段。");
         const qh = sanitizeQuietHoursInput({
-          enabled: a.quiet_enabled !== false, start: a.quiet_start, end: a.quiet_end, timezone: a.quiet_timezone, allowWatchRules: a.allow_watch_rules,
+          enabled: a.quiet_enabled, start: a.quiet_start, end: a.quiet_end, timezone: a.quiet_timezone, mode: a.quiet_mode, revision: a.expected_revision,
         });
-        return { quietHours: await wr.setQuietHours(qh) };
+        return { quietHours: await wr.setQuietHours(qh, { conversationId: Number(api.conversationId) }) };
       }
       if (a.action === "create") {
         const cur = kState?.conversationToTopic?.[String(api.conversationId)];

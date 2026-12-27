@@ -96,10 +96,7 @@ export function auditJsxControlAppearance(source: string, fileName: string): { v
       if (root && controlRoots.has(root) && canonical.length <= 2 && (!member || visualMembers.has(member))) {
         const tokens = literalStrings(attribute(node, "className")?.initializer, file).flatMap((value) => value.split(/\s+/)).filter(Boolean);
         for (const token of tokens) if (/^[a-zA-Z_][\w-]*$/.test(token)) controlClasses.add(token);
-        const domainEditor = fileName.replaceAll("\\", "/") === "packages/web/src/identity-document-editor.tsx"
-          && root === "TextArea" && !member && tokens.includes("kulo-identity-textarea");
-        const forced = tokens.filter((token) => appearanceUtility(token)
-          && !(domainEditor && ["bg-transparent", "border-0", "shadow-none"].includes(token)));
+        const forced = tokens.filter((token) => appearanceUtility(token));
         if (forced.length) report(node, `must use the shared control appearance; found ${[...new Set(forced)].join(", ")}.`);
         const style = attribute(node, "style")?.initializer;
         const visitedStyles = new Set<ts.Node>();

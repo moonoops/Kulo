@@ -46,7 +46,12 @@ export function loadConnectionsDocument(stateDir: string): ConnectionDocument {
       (r.accountFingerprint === undefined || (typeof r.accountFingerprint === "string" && /^[a-f0-9]{64}$/.test(r.accountFingerprint))) &&
       Array.isArray(r.secretFields) && r.secretFields.length <= 32 && new Set(r.secretFields).size === r.secretFields.length &&
       !r.secretFields.some((k) => !allowedSecretKeyFor(r.kind, k, r.mcpTransport, r.mcpAuthMode)));
+    if (r.kind === "custom" && (r as { category?: string }).category === "information") r.category = "credential";
+    delete (r as { canReadInformation?: unknown }).canReadInformation;
     normalizeFields(r, stateDir, { allowPrivateHttp: true });
+  }
+  for (const [id, inp] of Object.entries(doc.inputs)) {
+    if ((inp as { category?: string })?.category === "information") delete doc.inputs[id];
   }
   for (const [id, r] of Object.entries(devices.records)) {
     check(r?.kind === "connector" && identifier(id) === r.id && !Object.hasOwn(doc.connections, id) &&

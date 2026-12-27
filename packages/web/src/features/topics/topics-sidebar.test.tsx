@@ -12,13 +12,16 @@ import { CollaborationContext, type CollaborationContextValue } from "../collabo
 import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 import { TopicsSidebar } from "./topics-sidebar";
 
-const { createPresses } = vi.hoisted(() => ({ createPresses: [] as Array<() => void> }));
+const { createPresses, planPresses } = vi.hoisted(() => ({
+  createPresses: [] as Array<() => void>, planPresses: [] as Array<() => void>,
+}));
 vi.mock("@heroui/react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@heroui/react")>();
   return { ...actual, Button: (props: ComponentProps<typeof actual.Button>) => {
       if (typeof props.className === "string" && props.className.includes("kulo-navigation-create")) {
         createPresses.push(() => props.onPress?.({} as never));
       }
+      if (props["aria-label"] === "计划") planPresses.push(() => props.onPress?.({} as never));
       return <actual.Button {...props} />;
     },
   };
@@ -31,6 +34,7 @@ const topic = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id,
 
 function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}, context: Partial<CollaborationContextValue> = {}) {
   createPresses.length = 0;
+  planPresses.length = 0;
   return renderToStaticMarkup(<CollaborationContext.Provider value={{
     agents: [], available: true, reload: vi.fn(async () => {}), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(), ...context,
   }}><TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
@@ -61,7 +65,18 @@ describe("TopicsSidebar navigation", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("only shows the remaining quota trigger when an external agent is configured", () => {
+  it("opens plans from the chat footer even without a quota provider and keeps the settings sidebar unchanged", () => {
+    const selectPage = vi.fn(), enterSettings = vi.fn();
+    const props = { onSelectSettingsPage: selectPage, onEnterSettings: enterSettings };
+    expect(renderSidebar([], props)).toContain('aria-label="计划"');
+    expect(planPresses).toHaveLength(1);
+    planPresses[0]!();
+    expect(selectPage).toHaveBeenCalledExactlyOnceWith("schedules");
+    expect(enterSettings).not.toHaveBeenCalled();
+    expect(renderSidebar([], { ...props, settingsMode: true })).not.toContain('aria-label="计划"');
+  });
+
+  it("only shows the remaining quota trigger when an external agent is configured, directly after plans", () => {
     expect(renderSidebar([])).not.toContain('aria-label="剩余额度"');
     const settings = makeSettings({ externalClients: {
       "codex:local": { id: "codex:local", kind: "codex", envId: "local", models: [], updatedAt: 1 },
@@ -70,6 +85,7 @@ describe("TopicsSidebar navigation", () => {
     const triggers = html.match(/<button\b[^>]*aria-label="剩余额度"[^>]*>/g);
     expect(triggers).toHaveLength(1);
     expect(triggers?.[0]).toContain('aria-expanded="false"');
+    expect(html).toMatch(/<footer\b[^>]*>[\s\S]*?aria-label="计划"[\s\S]*?aria-label="剩余额度"[\s\S]*?<\/footer>/);
     expect(html).not.toContain("使用统计");
   });
 

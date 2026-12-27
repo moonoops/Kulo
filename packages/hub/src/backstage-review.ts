@@ -20,7 +20,7 @@ import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
 import { evaluateProactivePreferencesText, type KuloIdentityFiles } from "./identity-files.js";
 import { installedGrantKey } from "./installed-model.js";
-import { findMatchingForgottenTerm, relationshipForModel, stripAllForgottenTermsFromMarkdown } from "./personality.js";
+import { filterForgottenMarkdown, findMatchingForgottenTerm, stripAllForgottenTermsFromMarkdown } from "./personality.js";
 import { PersonalityDoc } from "./personality-doc.js";
 import { classifyProactiveTrack, computeProactiveAuthEpoch, enqueuePrivateAttachNextInTx, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type HandoffDisposition, type ProactiveDeliveryStatus, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -39,7 +39,7 @@ export {
   type BackstageExecutionRoute, type BackstageSignalCoverage, type BackstageSubscriptionGrant, type BackstageUsedEvidenceSource,
   type BackstageVoiceContext, type TerminalBackstageOutcome,
 };
-export const DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP = 4, BACKSTAGE_THINKING_HEADROOM_TOKENS = ZERO_TOOL_THINKING_HEADROOM_TOKENS, BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS = 60_000;
+export const BACKSTAGE_THINKING_HEADROOM_TOKENS = ZERO_TOOL_THINKING_HEADROOM_TOKENS, BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS = 60_000;
 const MAX_BUCKETS = 32, MAX_FINGERPRINTS = 256;
 
 export type BackstageReviewTaskStatus = "in_flight" | "retry_pending" | "settled";
@@ -51,11 +51,11 @@ export interface BackstageReviewTaskRecord {
   usedEvidenceSources?: BackstageUsedEvidenceSource[]; usedEvidenceEventIds?: string[];
   retryable: boolean; attempts: number; updatedAt: number;
 }
-export interface BackstageDailyUsageBucket { dayKey: string; unrequestedCalls: number; requestedCalls: number; llmCalls: number; meteredInputTokens: number; meteredOutputTokens: number; meteredThinkingHeadroomTokens: number; meteredTotalTokens: number; subscriptionCalls: number; unknownUsageCalls: number; zeroDeltaSkips: number; updatedAt: number }
-export interface BackstageBudgetDurableState { revision: number; dailyCapUnrequested: number; localOnly?: boolean; subscriptionGrant?: BackstageSubscriptionGrant; directApiGrant?: BackstageDirectApiGrant; buckets: Record<string, BackstageDailyUsageBucket>; lastInputFingerprints: Record<string, string>; reviewTasks?: Record<string, BackstageReviewTaskRecord> }
+export interface BackstageDailyUsageBucket { dayKey: string; unrequestedCalls: number; requestedCalls: number; llmCalls: number; meteredInputTokens: number; meteredOutputTokens: number; meteredThinkingHeadroomTokens: number; meteredTotalTokens: number; subscriptionCalls: number; unknownUsageCalls: number; zeroDeltaSkips: number; updatedAt: number; quietDecisions?: Record<string, number> }
+export interface BackstageBudgetDurableState { revision: number; localOnly?: boolean; subscriptionGrant?: BackstageSubscriptionGrant; directApiGrant?: BackstageDirectApiGrant; buckets: Record<string, BackstageDailyUsageBucket>; lastInputFingerprints: Record<string, string>; reviewTasks?: Record<string, BackstageReviewTaskRecord>; quietReviews?: Record<string, number> }
 export const BackstageBudgetDoc = defineDoc<BackstageBudgetDurableState & JsonObject>({
   kind: "kulo.backstage_budget", version: 1, scope: "session", checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,
-  initial: () => ({ revision: 0, dailyCapUnrequested: DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, buckets: {}, lastInputFingerprints: {}, reviewTasks: {} }) as unknown as BackstageBudgetDurableState & JsonObject,
+  initial: () => ({ revision: 0, buckets: {}, lastInputFingerprints: {}, reviewTasks: {} }) as unknown as BackstageBudgetDurableState & JsonObject,
 });
 
 export interface BackstageReviewHost {
@@ -68,11 +68,13 @@ export interface BackstageReviewHost {
   directApiGrant?: Pick<BackstageDirectApiGrant, "consent" | "bindingKey" | "providerId" | "modelId">;
 }
 export interface BackstageReviewInput {
+  /** Revalidate the chat grant and the original user entry at the provider boundary. */
+  personalSourceCurrent?: (tx: Tx) => Promise<boolean>;
   candidateKey?: string; wakeId?: string; topicId?: string; conversationId?: number; projectId?: string | null; goalId?: string;
   track?: ProactiveDeliveryTrack; requested?: boolean; isCritical?: boolean; kind?: string; sourceApp?: string; sourceLabel?: string;
   title: string; summary: string; events?: ReadonlyArray<BackstageEvidenceItem>; matchedRules?: ReadonlyArray<P.AssistantWatchRule>;
   signalCoverage?: BackstageSignalCoverage; hasEffectiveDelta?: boolean; inputFingerprint?: string; skipIfUnchanged?: boolean;
-  preExistingOwed?: boolean; deliveryRecordKey?: string; requireConnectorActive?: boolean; dailyCapUnrequested?: number; maxTokens?: number;
+  preExistingOwed?: boolean; deliveryRecordKey?: string; requireConnectorActive?: boolean; maxTokens?: number;
   deferTaskSettleToCaller?: boolean; handoffSettled?: boolean; publicationRef?: string; occurredAt?: number; now?: number; signal?: AbortSignal;
 }
 export interface BackstageReviewResult {
@@ -87,8 +89,6 @@ export type BackstageWakeBridgeResult = Omit<BackstageReviewResult, "outcome" | 
 
 export function ensureBackstageBudgetState(doc: BackstageBudgetDurableState): void {
   if (typeof doc.revision !== "number" || !Number.isFinite(doc.revision)) doc.revision = 0;
-  const raw = typeof doc.dailyCapUnrequested === "number" && Number.isFinite(doc.dailyCapUnrequested) ? doc.dailyCapUnrequested : DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP;
-  doc.dailyCapUnrequested = Math.max(0, Math.min(DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, Math.trunc(raw)));
   if (!isRecord(doc.buckets)) doc.buckets = {};
   if (!isRecord(doc.lastInputFingerprints)) doc.lastInputFingerprints = {};
   if (!isRecord(doc.reviewTasks)) doc.reviewTasks = {};
@@ -163,7 +163,7 @@ export function hasInFlightBackstageReview(budgetDoc: Readonly<Pick<BackstageBud
   const tasks = budgetDoc?.reviewTasks, needle = keyOrWakeId?.trim();
   return Boolean(tasks && isRecord(tasks) && Object.values(tasks).some((t) => Boolean(t && t.status === "in_flight" && (typeof t.updatedAt !== "number" || !Number.isFinite(t.updatedAt) || nowMs - t.updatedAt < leaseMs) && (!needle || t.candidateKey === needle || t.wakeId === needle || t.deliveryRecordKey === needle))));
 }
-function getOrCreateDailyBucket(doc: BackstageBudgetDurableState, dayKey: string, now: number): BackstageDailyUsageBucket {
+export function getOrCreateDailyBucket(doc: BackstageBudgetDurableState, dayKey: string, now: number): BackstageDailyUsageBucket {
   ensureBackstageBudgetState(doc);
   if (!doc.buckets[dayKey]) {
     doc.buckets[dayKey] = { dayKey, unrequestedCalls: 0, requestedCalls: 0, llmCalls: 0, meteredInputTokens: 0, meteredOutputTokens: 0, meteredThinkingHeadroomTokens: 0, meteredTotalTokens: 0, subscriptionCalls: 0, unknownUsageCalls: 0, zeroDeltaSkips: 0, updatedAt: now };
@@ -310,6 +310,10 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     whyEvidence: string, whyDelivery: string, extra?: Partial<BackstageReviewResult>): BackstageReviewResult =>
     compact({ outcome, reviewOutcome: outcome, disposition, deliveryStatus, whyEvidence, whyDelivery, llmCalls, usedEvidencePass, ...extra });
 
+  const personal = input.kind === "personal_followup";
+  if (personal && (track !== "unrequested" || !input.personalSourceCurrent || input.isCritical || input.goalId || input.preExistingOwed)) {
+    return fin("blocked", "record", "none", "invalid_followup_scope", "No registered chat source", { retryable: false });
+  }
   if (isPrivateHealthEvidence({ sourceApp, sourceLabel: input.sourceLabel, title: input.title, summary: input.summary })) {
     return fin("blocked", "record", baseOwed, "private_health_excluded", "Apple Health 明细禁止进入幕后短推理与草稿", { outcomeReason: "private_health_excluded", retryable: false });
   }
@@ -373,12 +377,11 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
       retryable: patch.retryable, attempts: patch.attempts ?? doc.reviewTasks?.[candKey]?.attempts ?? 1, updatedAt: patch.updatedAt,
     }) as BackstageReviewTaskRecord);
 
-  let sessionSlotCharged = false, chargedDayKey = formatBackstageDayKey(evalNow(), host.timezone?.());
-  const persistRetryPending = async (outcome: "failed" | "uncertain", reason: string, refundUnrequestedSlot = false) => {
+  let countedReviewDay: string | undefined;
+  const persistRetryPending = async (outcome: "failed" | "uncertain", reason: string) => {
     const st: ProactiveDeliveryStatus = baseOwed === "owed" ? "owed" : outcome, ts = evalNow();
     await host.harness.commit(async (tx) => {
       const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
-      if (refundUnrequestedSlot && sessionSlotCharged && track === "unrequested") { const bk = getOrCreateDailyBucket(b, chargedDayKey, ts); bk.unrequestedCalls = Math.max(0, bk.unrequestedCalls - 1); bk.updatedAt = ts; }
       if (isLeaseFenced(b)) return;
       if (b.lastInputFingerprints[candKey] === fingerprint) delete b.lastInputFingerprints[candKey];
       saveTask(b, { status: "retry_pending", lastOutcome: outcome, lastDisposition: "record", outcomeReason: reason, retryable: true, attempts: b.reviewTasks?.[candKey]?.attempts ?? 0, updatedAt: ts });
@@ -401,7 +404,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   };
 
   if (input.signal?.aborted || (await host.isForegroundBusy?.())) {
-    const reason = input.signal?.aborted ? "aborted" : "foreground_busy_preempted", st = await persistRetryPending("uncertain", reason, false);
+    const reason = input.signal?.aborted ? "aborted" : "foreground_busy_preempted", st = await persistRetryPending("uncertain", reason);
     return fin("uncertain", "record", st, "foreground_busy_preempted", "前台繁忙或信号抢占，保留待重试状态", { outcomeReason: reason, retryable: true });
   }
 
@@ -417,21 +420,13 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   const lockedRoute = authCheck.route, lockedBindingKey = authCheck.bindingKey, mb = authCheck.mainBrain, subscriptionKey = authCheck.subscriptionKey;
   const directProvider = authCheck.defaultProvider || host.defaultProviderId || "kulo-gateway", directModel = authCheck.defaultModel;
 
-  const resolveCap = (doc?: Readonly<Pick<BackstageBudgetDurableState, "dailyCapUnrequested">>) =>
-    input.dailyCapUnrequested !== undefined ? Math.max(0, Math.min(DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, Math.trunc(input.dailyCapUnrequested))) : (doc?.dailyCapUnrequested ?? DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP);
-  const preAdmit = await host.harness.commit(async (tx) => {
+  activeLeaseToken = await host.harness.commit(async (tx) => {
     const doc = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(doc);
-    const ts = evalNow(), curDay = formatBackstageDayKey(ts, host.timezone?.()), cap = resolveCap(doc), bucket = getOrCreateDailyBucket(doc, curDay, ts);
-    if (track === "unrequested" && bucket.unrequestedCalls >= cap) {
-      if (doc.reviewTasks?.[candKey]?.status === "in_flight") { saveTask(doc, { status: "settled", lastOutcome: "blocked", lastDisposition: "record", outcomeReason: "unrequested_daily_cap_reached", retryable: false, updatedAt: ts }); doc.revision++; }
-      return { allowed: false as const, cap };
-    }
+    const ts = evalNow();
     const nextRev = doc.revision + 1, minted = `lease-${ts}-${nextRev}-${randomUUID().replaceAll("-", "").slice(0, 8)}`;
     saveTask(doc, { status: "in_flight", leaseToken: minted, retryable: true, attempts: (doc.reviewTasks?.[candKey]?.attempts ?? 0) + 1, updatedAt: ts });
-    doc.revision = nextRev; return { allowed: true as const, cap, leaseToken: minted };
+    doc.revision = nextRev; return minted;
   }, BG);
-  if (!preAdmit.allowed) return fin("blocked", "record", baseOwed, "unrequested_daily_cap_reached", `今日自发幕后判断已达上限 (${preAdmit.cap}/${preAdmit.cap})`, { outcomeReason: "unrequested_daily_cap_reached", retryable: false });
-  activeLeaseToken = preAdmit.leaseToken;
 
   let voice = await loadBackstageVoiceContext(host, effProjectId);
   let verifiedSupplementary: BackstageEvidenceItem[] = [];
@@ -476,8 +471,8 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     voice = { ...voice, forgottenTerms: liveTerms };
     const liveCleanEvents = sanitizeBackstageEvidenceItems(rawBoundEvents, redact, MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_CHARS, liveTerms);
     const liveCleanSupp = extraEvidence.length ? sanitizeBackstageEvidenceItems(extraEvidence, redact, MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_CHARS, liveTerms) : [];
-    const cleanTitle = scrubText(relationshipForModel(input.title, liveTerms), redact, 240), cleanSummary = scrubText(relationshipForModel(input.summary, liveTerms), redact, 1_600);
-    const systemPrompt = buildBackstageSystemPrompt({ voice, signalCoverage, allowEvidencePass, track });
+    const cleanTitle = scrubText(filterForgottenMarkdown(input.title, liveTerms), redact, 240), cleanSummary = scrubText(filterForgottenMarkdown(input.summary, liveTerms), redact, 1_600);
+    const systemPrompt = buildBackstageSystemPrompt({ voice, signalCoverage, allowEvidencePass, track, personal });
     const userPayload = JSON.stringify(compact({
       wakeId: input.wakeId, topicId, goalId: input.goalId, track, signalCoverage, occurredAt, title: cleanTitle, summary: cleanSummary,
       matchedRules: input.matchedRules?.map((r) => ({ id: r.id, label: scrubText(r.label, redact, 80), condition: r.condition ? scrubText(r.condition, redact, 160) : undefined })),
@@ -512,10 +507,6 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     };
     const beforeSend = async () => {
       await verifyPreWireGates();
-      if (!countedThisInvoke && track === "unrequested" && !sessionSlotCharged) {
-        const preBudget = await host.harness.snapshot(BackstageBudgetDoc, BG), preDay = formatBackstageDayKey(evalNow(), host.timezone?.()), cap = resolveCap(preBudget);
-        if ((preBudget?.buckets?.[preDay]?.unrequestedCalls ?? 0) >= cap) throw new BackstageBeforeSendAbort("blocked", "unrequested_daily_cap_reached", "unrequested_daily_cap_reached", `今日自发幕后判断已达上限 (${cap}/${cap})`);
-      }
     };
     const onWireSend = async () => {
       const { hostConnMap: wireConnMap, ambientStatus: wireAmbientStatus } = await verifyPreWireGates();
@@ -529,6 +520,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
         ensureBackstageBudgetState(doc);
         const liveStage = await captureAuthoritySnapshot(host, { ...authSpec, conversationId: stage1.conversationId }, stage1, tx, wireConnMap);
         if (!liveStage.ok) return { ok: false as const, kind: "cancelled" as const, reason: liveStage.reason ?? "authority_revoked" };
+        if (input.personalSourceCurrent && !await input.personalSourceCurrent(tx)) return { ok: false as const, kind: "cancelled" as const, reason: "followup_source_revoked" };
         for (const ev of rawBoundEvents) {
           if (!isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: effProjectId, requireActive: Boolean(input.requireConnectorActive || isAssistantAppActive(asstSnap0, ev.sourceApp ?? "")), hostConnMap: wireConnMap })) {
             return { ok: false as const, kind: "cancelled" as const, reason: "event_source_revoked" };
@@ -554,12 +546,9 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
           const { code, msg } = routeMismatchErr(txAuth);
           return { ok: false as const, kind: "blocked" as const, reason: code, errorCode: code, message: msg };
         }
-        const cap = resolveCap(doc), bucket = getOrCreateDailyBucket(doc, liveDayKey, wireNow);
-        const needsSlotCharge = !sessionSlotCharged || (track === "unrequested" && chargedDayKey !== liveDayKey);
-        if (needsSlotCharge) {
-          if (track === "unrequested" && bucket.unrequestedCalls >= cap) {
-            return { ok: false as const, kind: "blocked" as const, reason: "unrequested_daily_cap_reached", errorCode: "unrequested_daily_cap_reached", message: `今日自发幕后判断已达上限 (${cap}/${cap})` };
-          }
+        const bucket = getOrCreateDailyBucket(doc, liveDayKey, wireNow);
+        // Count the review when a call is actually sent. Meter each provider invocation separately.
+        if (!countedReviewDay || (track === "unrequested" && countedReviewDay !== liveDayKey)) {
           if (track === "unrequested") bucket.unrequestedCalls++; else bucket.requestedCalls++;
           bucket.updatedAt = wireNow; doc.revision++;
         }
@@ -567,11 +556,11 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
         if (curTask?.status === "in_flight" && (!activeLeaseToken || !curTask.leaseToken || curTask.leaseToken === activeLeaseToken)) {
           curTask.updatedAt = Math.max(curTask.updatedAt, wireNow);
         }
-        return { ok: true as const, liveDayKey, chargedSlot: needsSlotCharge };
+        return { ok: true as const, liveDayKey };
       }, BG);
       if (!admitAtWire.ok) throw new BackstageBeforeSendAbort(admitAtWire.kind, admitAtWire.reason, admitAtWire.errorCode, admitAtWire.message);
       invokeDayKey = admitAtWire.liveDayKey;
-      if (admitAtWire.chargedSlot) { sessionSlotCharged = true; chargedDayKey = admitAtWire.liveDayKey; }
+      countedReviewDay = admitAtWire.liveDayKey;
       countedThisInvoke = true; llmCalls++;
     };
 
@@ -596,7 +585,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   };
 
   const settleFailure = async (outcome: "failed" | "uncertain", reason: string, errorCode?: string) => {
-    const st = await persistRetryPending(outcome, reason, llmCalls === 0);
+    const st = await persistRetryPending(outcome, reason);
     return fin(outcome, "record", st, reason, "幕后短推理异常，严禁冒充静默并保留既有交付义务", { outcomeReason: reason, errorCode, retryable: true });
   };
   const settleCancelled = async (reason: string, discarded: boolean) => {
@@ -614,7 +603,8 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
 
   let verdict: ParsedModelVerdict;
   try {
-    verdict = parseBackstageVerdict(await invokeOnce(Boolean(host.fetchAuthorizedEvidence)), { allowEvidencePass: Boolean(host.fetchAuthorizedEvidence), redact, forgottenTerms: voice.forgottenTerms });
+    const allowEvidencePass = !personal && Boolean(host.fetchAuthorizedEvidence);
+    verdict = parseBackstageVerdict(await invokeOnce(allowEvidencePass), { allowEvidencePass, redact, forgottenTerms: voice.forgottenTerms, personal });
   } catch (err) {
     if (err instanceof BackstageBeforeSendAbort) return err.kind === "blocked" ? settleBlockedTask(err.reason, err.message, err.reason, err.errorCode) : settleCancelled(err.reason, llmCalls > 0);
     const c = classifyInferenceError(err, Boolean(await host.isForegroundBusy?.()));
@@ -672,6 +662,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
 
   if (!verdict.ok) return settleFailure(verdict.outcome, verdict.reason);
   if (verdict.outcome === "needs_evidence") return settleFailure("uncertain", "needs_evidence_exhausted");
+  if (personal && verdict.disposition === "wake_owner") return settleCancelled("followup_owner_wake_forbidden", true);
   const finalVerdict = verdict;
 
   let finalOutcome: TerminalBackstageOutcome = finalVerdict.outcome, finalDisposition: HandoffDisposition = finalVerdict.disposition;
@@ -782,9 +773,9 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
         status: deferLeaseActive ? "in_flight" : "retry_pending",
         leaseToken: activeLeaseToken,
         conversationId: stage3.conversationId, lastOutcome: finalOutcome, lastDisposition: finalDisposition, outcomeReason: waitReason,
-        draftText: deferLeaseActive ? outDraft : undefined,
-        whyEvidence: deferLeaseActive ? finalVerdict.whyEvidence : undefined,
-        whyDelivery: deferLeaseActive ? finalWhyDelivery : undefined,
+        draftText: deferLeaseActive && !personal ? outDraft : undefined,
+        whyEvidence: deferLeaseActive && !personal ? finalVerdict.whyEvidence : undefined,
+        whyDelivery: deferLeaseActive && !personal ? finalWhyDelivery : undefined,
         usedEvidenceSources: deferLeaseActive && usedEvidenceSources.length ? usedEvidenceSources : undefined,
         usedEvidenceEventIds: deferLeaseActive && usedEvidenceEventIds.length ? usedEvidenceEventIds : undefined,
         retryable: true, updatedAt: commitNow,

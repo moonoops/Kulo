@@ -1,31 +1,28 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import { UserEntry, type ConversationId, type EntryId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
-import type { IdentitySaved, IdentityVersion } from "@kulo/protocol";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { AssistantDoc } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  assertRelationshipProposalTargetMatches, BACKUP_RESTORE_PAUSE_REASON, BATCH_WAKE_CANCEL_RE, BATCH_WAKE_RECONFIRM_RE,
-  buildHubWaveEvidenceVerifier, buildUnifiedMarkdownDiff, bumpEpochInMemory, computeCombinedContinuityDigest,
+  BACKUP_RESTORE_PAUSE_REASON, BATCH_WAKE_CANCEL_RE, BATCH_WAKE_RECONFIRM_RE,
+  buildHubWaveEvidenceVerifier, bumpEpochInMemory, computeCombinedContinuityDigest,
   computeCombinedContinuityDigestV1, computeCombinedContinuityEpoch, containsExactGoalId, CONTINUITY_DIGEST_VERSION,
   doesTextMatchGoalTarget, doesWakeRecordMatchNeedle, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
   explicitTokenMatchesGoalId, extractExplicitWorkTargetIds, GoalConvergenceDoc, goalWorkspaceVersion, hasExplicitGoalReconfirmIntent,
-  hasExplicitRelationshipApprovalIntent, hasExplicitWakeCancelIntent, hasExplicitWakeReconfirmIntent, hasNegatedOrUndecidedActionClause,
+  hasExplicitWakeCancelIntent, hasExplicitWakeReconfirmIntent, hasNegatedOrUndecidedActionClause,
   hasPendingGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx, isBatchReconfirmAllGoalsIntent,
   isLedgerOwnedByStep, isLiveGoalAuthValidInTx, isPlanBackupFrozen, isWakeAllowedInCallerScope, locateWaveAndStep,
-  markAttemptHistoryOutcome, mkStepAttachment, parseContinuityTicketRef, PSYCH_EVAL_RE,
-  readContinuityHighwater, resolveCallerWakeTopicScope, runWithLedgerVerificationBarrier, sha256Hex, SINGLE_ONLY_MODIFIER_RE,
+  markAttemptHistoryOutcome, mkStepAttachment, parseContinuityTicketRef,
+  readContinuityHighwater, resolveCallerWakeTopicScope, runWithLedgerVerificationBarrier, SINGLE_ONLY_MODIFIER_RE,
   syncContinuityHighwaterAfterCommit, verifyForegroundUserEntryInTx, wakeNeedleMatchesId,
   type CircuitBreakerTriggerKind, type ExternalEffectVerificationOutcome, type FreezableCheckBackRecord,
   type FreezableGoalRecord, type FreezableWorkContinuityState, type GoalConvergenceDurableState,
   type GoalWave, type GoalWavePlan, type GoalWavePlanStatus, type GoalWaveStep, type GoalWaveStepStatus,
-  type PendingDispatchHighwaterEntry, type RelationshipEvolutionProposal, type RelationshipFactInput,
+  type PendingDispatchHighwaterEntry,
 } from "./goal-convergence-helpers.js";
-import { isUneditedIdentityPlaceholder, type KuloIdentityFiles } from "./identity-files.js";
-import { isSafeMemoryText } from "./memory-helpers.js";
-import { checkRelationshipAntiWipe, findMatchingForgottenTerm, PersonalityDoc, stripAllForgottenTermsFromMarkdown } from "./personality.js";
+import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, type ProactiveDeliveryRecord } from "./proactive-delivery.js";
 import { computeWorkTargetAuthEpoch, extractUserEntryPlainText, isAutomaticScheduleTurnEntry, resolveScheduleCallerFromState, scheduleAuthorityDenied } from "./schedule-authority.js";
@@ -729,138 +726,4 @@ export async function cancelFrozenPendingWakeInTx(
     continuityDoc.revision += 1; bumpEpochInMemory(doc);
   }
   return { cancelledWakeKeys };
-}
-
-export interface ProposeRelationshipEvolutionInput {
-  conversationId: number; proposedByEntryId?: number; topicId?: string; currentContent: string; expectedSha256: string | null;
-  directoryRevision: number; facts: readonly RelationshipFactInput[]; proposedContent?: string; summary: string; stateDir?: string; now?: number;
-}
-
-export async function proposeRelationshipEvolutionInTx(tx: Tx, input: ProposeRelationshipEvolutionInput): Promise<RelationshipEvolutionProposal> {
-  const [doc, personalDoc] = await Promise.all([tx.doc(GoalConvergenceDoc), tx.doc(PersonalityDoc)]);
-  ensureGoalConvergenceState(doc);
-  const forgotten = forgottenForScope(personalDoc, null, "relationship");
-  const validFacts = input.facts.filter((f) =>
-    f.epistemic === "confirmed" && !f.privateHealth && (!f.sourceKind || f.sourceKind === "user_entry" || f.sourceKind === "hub_grant")
-    && Boolean(f.text.trim() && isSafeMemoryText(f.text.trim()) && !PSYCH_EVAL_RE.test(f.text) && !findMatchingForgottenTerm(f.text, forgotten)));
-  if (!validFacts.length) throw new KuloHttpError(400, "no_confirmed_relationship_facts", "仅允许基于长期已确认（confirmed）且非隐私/未遗忘的事实生成演进提案。");
-  const baseClean = isUneditedIdentityPlaceholder("relationship.md", input.currentContent) ? "" : input.currentContent.trimEnd();
-  const synthesized = input.proposedContent !== undefined ? input.proposedContent : [baseClean, ...validFacts.map((f) => `- ${f.text.trim()}`).filter((l) => !baseClean.includes(l))].filter(Boolean).join("\n") + "\n";
-  if (!isSafeMemoryText(synthesized) || PSYCH_EVAL_RE.test(synthesized)) throw new KuloHttpError(400, "unsafe_relationship_proposal", "协作关系提案包含敏感信息或禁止的人格心理评价。");
-  const stripped = forgotten.length ? stripAllForgottenTermsFromMarkdown(synthesized, forgotten).content : synthesized;
-  const antiWipe = checkRelationshipAntiWipe(baseClean, stripped);
-  if (antiWipe.blocked) throw new KuloHttpError(409, "relationship_anti_wipe_blocked", antiWipe.reason ?? "拒绝大幅删减原协作关系文档。");
-  if (stripped === input.currentContent) throw new KuloHttpError(400, "relationship_unchanged", "演进提案与当前文档无实质差异。");
-  const summary = reqContinuityText(input.summary, "summary", 500), now = input.now ?? Date.now(), id = continuityUid("relprop");
-  const latestEid = input.conversationId > 0 && typeof tx.latestEntryId === "function" ? Number((await tx.latestEntryId(input.conversationId as ConversationId).catch(() => 0)) ?? 0) : 0;
-  const proposedByEntryId = input.proposedByEntryId ?? latestEid, minConfirmEntryId = Math.max(proposedByEntryId, latestEid), unifiedDiff = buildUnifiedMarkdownDiff(input.currentContent, stripped);
-  const proposal: RelationshipEvolutionProposal = {
-    id, conversationId: input.conversationId, topicId: input.topicId?.trim() || "root", status: "pending_confirmation",
-    proposedByEntryId, minConfirmEntryId, expectedSha256: input.expectedSha256, expectedRelationshipSha256: input.expectedSha256,
-    directoryRevision: input.directoryRevision, baseContent: input.currentContent, proposedContent: stripped,
-    unifiedDiff, summary, confirmedFactRefs: validFacts.map((f, idx) => f.id?.trim() || `fact-${idx + 1}`),
-    payloadHash: sha256Hex(unifiedDiff), confirmToken: continuityUid("reltok"), createdAt: now, updatedAt: now,
-  };
-  doc.relationshipProposals[id] = proposal; bumpEpochInMemory(doc); return clone(proposal);
-}
-
-export async function applyConfirmedRelationshipEvolution(
-  harness: Harness, identityFiles: KuloIdentityFiles,
-  input: { proposalId: string; conversationId: number; confirmedByEntryId: number; expectedPayloadHash?: string; confirmToken?: string; stateDir?: string; now?: number },
-  ctx: Context = BG,
-): Promise<{ proposal: RelationshipEvolutionProposal; saved: IdentitySaved }> {
-  const now = input.now ?? Date.now(), liveDisk = await identityFiles.read("relationship.md");
-  const stage1 = await harness.commit(async (tx) => {
-    if (!Number.isSafeInteger(input.confirmedByEntryId) || input.confirmedByEntryId <= 0) {
-      throw scheduleAuthorityDenied("确认应用 relationship.md 演进提案必须绑定真实前台用户消息条目凭据。");
-    }
-    const callerEntry = await tx.entry(input.confirmedByEntryId as EntryId);
-    if (!callerEntry || Number(callerEntry.conversationId) !== input.conversationId || !(KuloUserEntry.is(callerEntry) || UserEntry.is(callerEntry)) || isAutomaticScheduleTurnEntry(callerEntry)) {
-      throw scheduleAuthorityDenied("确认应用 relationship.md 演进提案关联的消息条目不存在、跨会话或并非真实前台用户消息。");
-    }
-    const callerText = extractUserEntryPlainText(callerEntry).trim();
-    if (!callerText || hasNegatedOrUndecidedActionClause(callerText, "relationship_approve")) {
-      throw scheduleAuthorityDenied("用户消息包含拒绝、否定或未决定意图，或缺少明确前台确认指令，拒绝改写 relationship.md。");
-    }
-    const [doc, personalDoc] = await Promise.all([tx.doc(GoalConvergenceDoc), tx.doc(PersonalityDoc)]);
-    ensureGoalConvergenceState(doc);
-    const prop = doc.relationshipProposals[input.proposalId]
-      ?? (input.confirmToken?.trim() ? Object.values(doc.relationshipProposals).find((p) => p.confirmToken === input.confirmToken!.trim()) : undefined);
-    if (!prop || (input.proposalId && prop.id !== input.proposalId)) throw new KuloHttpError(404, "relationship_proposal_not_found", "演进提案不存在。");
-    if ((prop.status !== "pending_confirmation" && prop.status !== "applying") || !prop.confirmToken) {
-      throw new KuloHttpError(409, "relationship_proposal_settled", "该演进提案已处理或一次性确认凭据已消费，不可重复应用。");
-    }
-    if (prop.conversationId !== input.conversationId) throw scheduleAuthorityDenied("禁止跨会话确认协作关系演进提案。");
-    const assertValidCredentialsAndContent = () => {
-      if (!input.confirmToken?.trim() || !input.expectedPayloadHash?.trim()) throw new KuloHttpError(403, "relationship_confirm_credentials_required", "确认应用协作关系演进提案必须提供非空的一次性 confirmToken 与 expectedPayloadHash。");
-      const recomputedDiff = buildUnifiedMarkdownDiff(prop.baseContent, prop.proposedContent);
-      if (recomputedDiff !== prop.unifiedDiff || sha256Hex(recomputedDiff) !== prop.payloadHash || input.expectedPayloadHash.trim() !== prop.payloadHash || input.confirmToken.trim() !== prop.confirmToken) {
-        throw new KuloHttpError(409, "relationship_proposal_tampered", "提案内容、确认凭据或版本摘要已被篡改，拒绝写入 relationship.md。");
-      }
-      if (findMatchingForgottenTerm(prop.proposedContent, forgottenForScope(personalDoc, null, "relationship"))) throw new KuloHttpError(409, "forgotten_term_conflict", "提案包含用户已撤销遗忘的词条，拒绝写入 relationship.md。");
-    };
-    const targetSha = prop.targetSha256 ?? sha256Hex(prop.proposedContent);
-    const expSha = prop.expectedRelationshipSha256 !== undefined ? prop.expectedRelationshipSha256 : prop.expectedSha256;
-    const minEid = prop.minConfirmEntryId ?? prop.proposedByEntryId ?? 0;
-
-    // Cross-turn recovery of an already-approved `applying` proposal (P3-06 Fix 3):
-    const persistedApprovalEid = prop.applyingByEntryId ?? prop.confirmedByEntryId;
-    if (prop.status === "applying" && persistedApprovalEid !== undefined && persistedApprovalEid > minEid) {
-      assertValidCredentialsAndContent();
-      const origVerified = await verifyForegroundUserEntryInTx(tx, input.conversationId, persistedApprovalEid, "复核 relationship.md 原批准消息");
-      if (hasNegatedOrUndecidedActionClause(origVerified.text, "relationship_approve") || !hasExplicitRelationshipApprovalIntent(origVerified.text, prop.id, prop.confirmToken, prop)) {
-        throw scheduleAuthorityDenied("原持久化批准消息无效或未包含明确批准意图，拒绝对账恢复。");
-      }
-      const prevConsumedOrig = doc.consumedRelationshipConfirmEntries?.[String(persistedApprovalEid)];
-      if (prevConsumedOrig && prevConsumedOrig !== prop.id) throw scheduleAuthorityDenied("原确认消息已被其他提案消费，拒绝对账恢复。");
-      for (const m of callerText.matchAll(/\brelprop[-_][A-Za-z0-9_-]+/gu)) if (m[0] !== prop.id) throw new KuloHttpError(403, "proposal_target_mismatch", "当前用户消息明确指向其他演进提案 ID，拒绝对账恢复当前提案。");
-      for (const m of callerText.matchAll(/\breltok[-_][A-Za-z0-9_-]+/gu)) if (m[0] !== prop.confirmToken) throw new KuloHttpError(403, "proposal_target_mismatch", "当前用户消息明确指向其他确认凭据，拒绝对账恢复当前提案。");
-      if (liveDisk.exists && liveDisk.version.sha256 === targetSha) {
-        delete prop.confirmToken; delete prop.applyingByEntryId;
-        doc.consumedRelationshipConfirmEntries ??= {}; doc.consumedRelationshipConfirmEntries[String(persistedApprovalEid)] = prop.id;
-        Object.assign(prop, { status: "applied" as const, confirmedByEntryId: persistedApprovalEid, appliedAt: now, updatedAt: now });
-        personalDoc.relationshipStatus.lastUpdatedAt = now;
-        bumpEpochInMemory(doc);
-        const recoveredSaved: IdentitySaved = prop.lastSavedReceipt ?? {
-          file: "relationship.md", version: liveDisk.version, backupId: liveDisk.lastBackup?.backupId ?? null,
-          unchanged: false, metadata: { operation: "save", summary: prop.summary, savedAt: new Date(now).toISOString(), restoredMissing: false },
-        };
-        return { recovered: true as const, settleConfirmEid: persistedApprovalEid, proposal: clone(prop), saved: recoveredSaved };
-      }
-      if (liveDisk.version.sha256 !== expSha) throw new KuloHttpError(409, "relationship_version_conflict", "磁盘 relationship.md 当前内容已变化（SHA-256 不匹配），请基于最新版本重新生成提案。");
-      prop.targetSha256 = targetSha; prop.updatedAt = now; bumpEpochInMemory(doc);
-      return { recovered: false as const, settleConfirmEid: persistedApprovalEid, proposal: clone(prop) };
-    }
-
-    if (input.confirmedByEntryId <= minEid) throw scheduleAuthorityDenied("协作关系演进提案必须由提案展示之后的新一轮前台用户消息确认，严禁同回合自提自批。");
-    if (!hasExplicitRelationshipApprovalIntent(callerText, prop.id, prop.confirmToken, prop)) throw scheduleAuthorityDenied("用户消息未包含明确的协作关系修改批准意图，拒绝改写 relationship.md。");
-    assertValidCredentialsAndContent();
-    const prevConsumedFor = doc.consumedRelationshipConfirmEntries?.[String(input.confirmedByEntryId)];
-    if (prevConsumedFor && prevConsumedFor !== prop.id) throw scheduleAuthorityDenied("单条确认消息仅能绑定消费一项协作关系演进提案，禁止复用同一消息批量应用其他提案。");
-    assertRelationshipProposalTargetMatches(callerText, prop, doc.relationshipProposals);
-    if (liveDisk.version.sha256 !== expSha) throw new KuloHttpError(409, "relationship_version_conflict", "磁盘 relationship.md 当前内容已变化（SHA-256 不匹配），请基于最新版本重新生成提案。");
-    Object.assign(prop, { status: "applying" as const, targetSha256: targetSha, renderedTargetContent: prop.proposedContent, applyingByEntryId: input.confirmedByEntryId, updatedAt: now });
-    bumpEpochInMemory(doc);
-    return { recovered: false as const, settleConfirmEid: input.confirmedByEntryId, proposal: clone(prop) };
-  }, ctx);
-  if (stage1.recovered) {
-    await syncContinuityHighwaterAfterCommit(harness, input.stateDir, now, ctx);
-    return { proposal: stage1.proposal, saved: stage1.saved };
-  }
-  const locked = stage1.proposal, settleEid = stage1.settleConfirmEid;
-  const expected: IdentityVersion = { directoryRevision: locked.directoryRevision, sha256: locked.expectedRelationshipSha256 ?? locked.expectedSha256 };
-  const saved = await identityFiles.saveRelationship({ expected, content: locked.proposedContent, summary: locked.summary });
-  const settled = await harness.commit(async (tx) => {
-    const [doc, personalDoc] = await Promise.all([tx.doc(GoalConvergenceDoc), tx.doc(PersonalityDoc)]);
-    ensureGoalConvergenceState(doc);
-    const live = doc.relationshipProposals[locked.id]!;
-    delete live.confirmToken; delete live.applyingByEntryId;
-    doc.consumedRelationshipConfirmEntries ??= {};
-    doc.consumedRelationshipConfirmEntries[String(settleEid)] = live.id;
-    Object.assign(live, { status: "applied" as const, confirmedByEntryId: settleEid, lastSavedReceipt: saved, appliedAt: now, updatedAt: now });
-    if (!saved.unchanged) personalDoc.relationshipStatus.lastUpdatedAt = now;
-    bumpEpochInMemory(doc); return clone(live);
-  }, ctx);
-  await syncContinuityHighwaterAfterCommit(harness, input.stateDir, now, ctx);
-  return { proposal: settled, saved };
 }

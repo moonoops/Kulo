@@ -4,11 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComputerPreviewInputEvent } from "@kulo/protocol";
 import { eq, fakeDocumentCapture, fakeKeyEvent, is, len, makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import * as rh from "../../../test/helpers/react-harness";
-import { has, ord, ssr } from "../../../test/helpers/ssr-harness";
+import { has, ssr } from "../../../test/helpers/ssr-harness";
 import { ModalFooterComposer, type ModalFooterComposerTarget } from "../chat/modal-footer-composer";
-import { KuloTaskRail } from "../tasks/task-rail";
+import { ConversationComputerPreview } from "./conversation-computer-preview";
 import {
-  ComputerPreviewModal, RemoteInputTracker, TaskCardComputerPreview,
+  ComputerPreviewModal, RemoteInputTracker,
   buildComputerPreviewTarget, formatModalSessionLabels, type ComputerPreviewActions,
 } from "./computer-preview";
 import { EMPTY_PREVIEW_STATE, type ComputerPreviewState } from "./preview-client";
@@ -33,8 +33,8 @@ const client: ComputerPreviewActions = {
   openModal: vi.fn(), closeModal: vi.fn(), select: vi.fn(), stopTask: vi.fn(), retry: vi.fn(), frameFailed: vi.fn(),
 };
 const noopAsync = async () => {};
-const renderCard = (value: ComputerPreviewState, sessions = value.sessions) =>
-  ssr(<TaskCardComputerPreview ticketId="ticket-1" ticketTitle="更新文档" showInlineControls sessions={sessions} state={value} client={client} connected onStop={noopAsync} />);
+const renderPreview = (value: ComputerPreviewState, connected = true) =>
+  ssr(<ConversationComputerPreview state={value} client={client} connected={connected} onStop={noopAsync} />);
 const mkTicket = (id: string, title: string, originTopicId?: string) =>
   makeTicket({
     id, title, role: "developer", roleLabel: "开发智能体", workspaceDir: "/project",
@@ -51,50 +51,57 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("embedded task card operation preview", () => {
-  it("renders compact preview, keeps stop/recovery while collapsed, offers permission recovery", () => {
-    const html = renderCard(baseState, [desktopSession, { ...desktopSession, id: "browser-1b", tool: "browser" as const, app: undefined }]);
+describe("conversation operation preview", () => {
+  it("uses only the conversation preview and hides the picture when collapsed or disconnected", () => {
+    expect(renderPreview(EMPTY_PREVIEW_STATE)).toBe("");
+    expect(renderPreview(baseState, false)).toBe("");
+    const html = renderPreview(baseState);
     has(html, [
       'aria-label="设备操作预览：更新文档"', 'aria-label="停止任务：更新文档"', 'aria-label="放大操作预览：更新文档"',
-      'aria-label="收起操作预览：更新文档"', "kulo-task-preview-viewport-frame", "kulo-task-preview-zoom-button", 'alt="应用窗口截图"',
-    ], ["kulo-task-preview-bar", "kulo-computer-preview-sessions", "操作截图"]);
+      'aria-label="收起操作预览：更新文档"', 'TextEdit · Mac', 'alt="应用窗口截图"', 'src="blob:preview"',
+    ], ["kulo-task-card", "kulo-computer-preview-sessions", "操作截图"]);
     expect(html).not.toMatch(/role="dialog"|aria-modal|autofocus|aria-live/);
 
-    const collapsed = renderCard({ ...baseState, collapsed: true });
+    const collapsed = renderPreview({ ...baseState, collapsed: true });
     has(collapsed, ['aria-label="展开操作预览：更新文档"', 'aria-expanded="false"', 'aria-label="停止任务：更新文档"'],
-      ['aria-label="放大操作预览：更新文档"']);
+      ['blob:preview', "<img"]);
     expect(collapsed).toMatch(/<div[^>]*hidden=""/);
-
-    has(renderCard({ ...baseState, collapsed: true, stops: { "ticket-1": { pending: false, error: "停止请求未确认" } } }),
+    has(renderPreview({ ...baseState, collapsed: true, stops: { "ticket-1": { pending: false, error: "停止请求未确认" } } }),
       ['role="alert"', "停止请求未确认", "重试停止"]);
-
-    has(renderCard({ ...baseState, displays: { "desktop-1": { state: "unavailable", permissionRequired: "screen", message: "需要录屏权限才能预览窗口" } } }),
-      ['aria-label="检查Mac的系统权限"', "检查权限"]);
-    const browserSess = [{ ...desktopSession, tool: "browser" as const, app: undefined }];
-    has(renderCard({ ...baseState, sessions: browserSess, displays: { "desktop-1": { state: "unavailable" } } }, browserSess), [], ["检查权限"]);
   });
 
-  it("embeds previews in KuloTaskRail, handles orphan card, closed modal, duplicate labels", () => {
-    const multiState: ComputerPreviewState = {
-      ...EMPTY_PREVIEW_STATE, connection: "connected", selectedId: "browser-2", activeTicketId: "ticket-2",
-      selectedByTicket: { "ticket-1": "desktop-1", "ticket-2": "browser-2" }, sessions: [desktopSession, browserSession],
-      displays: {
-        "desktop-1": { state: "live", imageUrl: "blob:p1", capturedAt: 1 },
-        "browser-2": { state: "live", imageUrl: "blob:p2", capturedAt: 2 },
-      },
-    };
-    const html = ssr(
-      <KuloTaskRail tickets={[mkTicket("ticket-2", "搜索 B 站视频"), mkTicket("ticket-1", "更新文档")]}
-        onProject={() => {}} onArchive={noopAsync} computerPreview={{ state: multiState, client, onStop: noopAsync }} />,
-    );
-    has(html, [
-      'aria-label="收起操作预览：搜索 B 站视频"', 'aria-label="展开操作预览：更新文档"', 'class="kulo-task-device-name" title="Macmini">Macmini<',
-    ], ['aria-label="归档任务：搜索 B 站视频"']);
-    ord(html, "kulo-task-card-head", "kulo-task-preview-viewport-frame", "kulo-task-card-preview-foot");
-    for (const b of html.match(/<button\b[\s\S]*?<\/button>/g) ?? []) len(b.match(/<button\b/g) ?? [], 1);
+  it("keeps recovery and permission controls specific to the selected tool", () => {
+    has(renderPreview({ ...baseState, displays: { "desktop-1": { state: "unavailable", permissionRequired: "screen", message: "需要录屏权限才能预览窗口" } } }),
+      ['aria-label="检查Mac的系统权限"', "检查权限", "需要录屏权限才能预览窗口", "重新连接"]);
+    const chatBrowser = { ...browserSession, ticketId: "chat:root:browser:remote" };
+    has(renderPreview({ ...baseState, sessions: [chatBrowser], displays: { "browser-2": { state: "unavailable" } } }),
+      ["浏览器 · Macmini", "放大操作预览", "重新连接"], ["检查权限", "停止任务", "TextEdit", "blob:preview"]);
+  });
 
-    has(ssr(<KuloTaskRail tickets={[]} onProject={() => {}} computerPreview={{ state: baseState, client, onStop: noopAsync }} />),
-      ["kulo-task-preview-orphans", 'aria-label="停止任务：更新文档"'], ["暂无后台任务"]);
+  it("distinguishes collapsing from stopping and opens the operation waiting for handoff", () => {
+    const controls = { ...client, setCollapsed: vi.fn(), openModal: vi.fn(), stopTask: vi.fn() };
+    const waiting = { ...browserSession, handoff: {
+      requestId: "request", target: "browser" as const, reason: "等待登录", interactive: true, expiresAt: Date.now() + 60_000,
+    } };
+    const state = { ...baseState, sessions: [desktopSession, waiting] };
+    has(renderPreview(state), ["浏览器 · Macmini", "2 个画面", "等待登录", "接管操作"], ["blob:preview"]);
+    const render = (value: ComputerPreviewState) => scoped.current!.renderTree(
+      <ConversationComputerPreview state={value} client={controls} connected onStop={noopAsync} />,
+      (fn) => fn === ConversationComputerPreview || fn.name === "TipBtn" || fn.name === "SmBtn",
+    );
+    rh.pressButton(render(state), "收起操作预览：搜索 B 站视频", Button);
+    expect(controls.setCollapsed).toHaveBeenCalledWith(true);
+    expect(controls.stopTask).not.toHaveBeenCalled();
+    const hidden = render({ ...state, collapsed: true });
+    rh.pressButton(hidden, "接管操作：搜索 B 站视频", Button);
+    expect(controls.openModal).toHaveBeenCalledWith("browser-2");
+    rh.pressButton(hidden, "停止任务：搜索 B 站视频", Button);
+    expect(controls.stopTask).toHaveBeenCalledWith(noopAsync, "ticket-2");
+    rh.pressButton(render(baseState), "放大操作预览：更新文档", Button);
+    expect(controls.openModal).toHaveBeenLastCalledWith("desktop-1");
+  });
+
+  it("keeps the modal closed until requested and distinguishes repeated app labels", () => {
 
     has(ssr(<ComputerPreviewModal state={baseState} client={client} connected onStop={noopAsync} />), [], ["关闭放大预览"]);
     const labels = formatModalSessionLabels([

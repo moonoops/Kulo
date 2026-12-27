@@ -3,14 +3,13 @@ import { act } from "react";
 import * as P from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness, type MockHttpReply } from "../../../test/helpers/dom-harness";
-import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, makeSettings, makeTopic, mo } from "../../../test/helpers/fixtures";
+import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, makeEnvNode, makeSettings, makeTopic, mo } from "../../../test/helpers/fixtures";
 import { setLanguage } from "../../kulo-i18n";
 
 const dom = createDomHarness();
 const { click, expectImeEnterGuard, field, fill, find, mockHttp, mount, named, press, q, qa, submitForm, toggleInput, toggleSwitch, unmount } = dom;
 let AddDeviceModal: typeof import("./add-device-modal").AddDeviceModal;
 let CredentialConfigModal: typeof import("./connection-followup").CredentialConfigModal;
-let IdentityModule: typeof import("./identity-module").IdentityModule;
 let MachinesModule: typeof import("./machines-module").MachinesModule;
 let MemorySettingsPanel: typeof import("./builtin-memory-section").MemorySettingsPanel;
 let MobilePairingPanel: typeof import("./mobile-pairing-panel").MobilePairingPanel;
@@ -23,7 +22,6 @@ beforeAll(async () => {
   await dom.setup();
   ({ AddDeviceModal } = await import("./add-device-modal"));
   ({ CredentialConfigModal } = await import("./connection-followup"));
-  ({ IdentityModule } = await import("./identity-module"));
   ({ MachinesModule } = await import("./machines-module"));
   ({ MemorySettingsPanel } = await import("./builtin-memory-section"));
   ({ MobilePairingPanel } = await import("./mobile-pairing-panel"));
@@ -406,17 +404,70 @@ describe("PublicAccessModal & device management DOM", () => {
     await click("为「work-box」填写密码或私钥", "button", dlg());
     expect(openCreds).toHaveBeenCalledWith("create", { name: "work-box", host: "192.0.2.60", port: 46222, username: "ops" });
 
-    // CredentialConfigModal quick-fill from ~/.ssh/config.
+    // CredentialConfigModal: multi-device ~/.ssh host picker, switching, save+verify, manual disclosure, and edit summary.
     await unmount();
-    mockHttp({ "GET /api/devices/ssh/local-hosts": { sshSupported: true, hosts: localHosts } });
+    const hubEnv = makeEnvNode({
+      id: "hub-mac", name: "Hub Mac", kind: "local", online: true, platform: "darwin", arch: "arm64",
+      rootDir: "/tmp/hub", executionKind: "pi-env", capabilities: [P.DEVICE_SSH_CONFIG_CAPABILITY],
+    });
+    const remoteEnv = makeEnvNode({
+      id: "peer-linux", name: "Linux Box", kind: "reverse-ws", online: true, platform: "linux", arch: "x64",
+      rootDir: "/tmp/linux", executionKind: "pi-env", capabilities: [P.DEVICE_SSH_CONFIG_CAPABILITY],
+    });
+    const offlineEnv = makeEnvNode({
+      id: "peer-off", name: "Offline Mac", kind: "reverse-ws", online: false, platform: "darwin", arch: "arm64",
+      rootDir: "/tmp/off", executionKind: "pi-env", capabilities: [P.DEVICE_SSH_CONFIG_CAPABILITY],
+    });
+    const savedDeviceSsh = makeConnection({
+      id: connId, name: "prod-web", kind: "ssh", sshDeviceId: "peer-linux", sshConfigHost: "prod-web",
+      deviceId: "peer-linux", deviceName: "Linux Box", host: "192.0.2.90", port: 2222, username: "deploy",
+      hasCredential: false, secretFields: [], status: "saved",
+    });
+    const credCalls = mockHttp({
+      "GET /api/connections/ssh-hosts?envId=hub-mac": { envId: "hub-mac", deviceName: "Hub Mac", sshSupported: true, hosts: localHosts },
+      "GET /api/connections/ssh-hosts?envId=peer-linux": {
+        envId: "peer-linux", deviceName: "Linux Box", sshSupported: true,
+        hosts: [{ alias: "prod-web", hostname: "192.0.2.90", user: "deploy", port: 2222, hasIdentityAgent: true }],
+      },
+      "POST /api/connections": { connection: savedDeviceSsh },
+      [`POST /api/connections/${connId}/test`]: { connection: { ...savedDeviceSsh, status: "verified" } },
+    });
     await mount(
-      <CredentialConfigModal open mode="create" initialKind="ssh" connected available localHost sshSupported onSaved={vi.fn()} onClose={vi.fn()} />,
+      <CredentialConfigModal open mode="create" initialKind="ssh" envs={[hubEnv, remoteEnv, offlineEnv]} localEnvId="hub-mac" currentDeviceId="hub-mac"
+        connected available localHost sshSupported onSaved={vi.fn()} onClose={vi.fn()} />,
     );
-    const importBtn = qa('button[aria-haspopup="listbox"]', dlg()).find((b) => b.textContent?.includes("选择主机自动填写"))!;
-    await press(importBtn);
-    await press(qa('[role="option"]', named("从本机 ~/.ssh 填入", '[role="listbox"]')).find((el) => el.textContent?.includes("work-box"))!);
-    eq([field("名称", dlg()).value, field("服务器地址", dlg()).value, field("端口", dlg()).value, field("用户名", dlg()).value],
-      ["work-box", "192.0.2.60", "46222", "ops"]);
+    hasBody("work-box");
+    await press(qa('[role="option"]', named("SSH 主机列表", '[role="listbox"]')).find((el) => el.textContent?.includes("work-box"))!);
+    eq(field("名称", dlg()).value, "work-box");
+    const devSelect = qa('button[aria-haspopup="listbox"]', dlg()).find((b) => b.textContent?.includes("Hub Mac"))!;
+    await press(devSelect);
+    await press(qa('[role="option"]', named("设备", '[role="listbox"]')).find((el) => el.textContent?.includes("Linux Box"))!);
+    eq(field("名称", dlg()).value, "");
+    hasBody("prod-web");
+    await press(qa('[role="option"]', named("SSH 主机列表", '[role="listbox"]')).find((el) => el.textContent?.includes("prod-web"))!);
+    eq(field("名称", dlg()).value, "prod-web");
+    // Expand manual disclosure preserves host/port/username and lets user enter password/key.
+    await click("手动填写主机与密码/私钥", "button", dlg());
+    eq([field("服务器地址", dlg()).value, field("端口", dlg()).value, field("用户名", dlg()).value],
+      ["192.0.2.90", "2222", "deploy"]);
+    // Collapse manual disclosure preserves the selected host so saving works without re-picking.
+    await click("手动填写主机与密码/私钥", "button", dlg());
+    expect(qa('[role="option"]', named("SSH 主机列表", '[role="listbox"]')).find((el) => el.textContent?.includes("prod-web"))?.getAttribute("aria-selected")).toBe("true");
+    await submitForm("保存并连接");
+    const post = credCalls.find((c) => c.key === "POST /api/connections");
+    expect(post?.body).toMatchObject({ kind: "ssh", sshDeviceId: "peer-linux", sshConfigHost: "prod-web", name: "prod-web" });
+    expect((post?.body as Record<string, unknown>)?.secrets).toBeUndefined();
+    hasBody("连接已就绪");
+
+    // Edit mode for device-config SSH shows device + host summary without password fields.
+    await unmount();
+    await mount(
+      <CredentialConfigModal open mode="edit" existing={savedDeviceSsh} envs={[hubEnv, remoteEnv, offlineEnv]} localEnvId="hub-mac" currentDeviceId="hub-mac"
+        connected available={false} localHost sshSupported onSaved={vi.fn()} onClose={vi.fn()} />,
+    );
+    hasBody("Linux Box");
+    hasBody("prod-web · deploy@192.0.2.90:2222");
+    expect(qa('input[type="password"]', dlg())).toHaveLength(0);
   });
 });
 
@@ -591,7 +642,7 @@ describe("external push channel settings DOM", () => {
   });
 });
 
-describe("IdentityModule & MemorySettingsPanel DOM", () => {
+describe("MemorySettingsPanel DOM", () => {
   it("keeps migrated chat choices scoped to the authorized folder and shows the current parent title", async () => {
     const { MemoryHistoryRow } = await import("./memory-history-row");
     const topics = [makeTopic({ id: "group", title: "新话题" }), makeTopic({
@@ -614,21 +665,12 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
     expect(requests.at(-1)?.body).toEqual({ revision: "v1", action: "select", topicIds: ["other", "item"] });
   });
 
-  it("mounts with pending initial requests and switches to long-term memory without update depth errors", async () => {
+  it("mounts MemorySettingsPanel with pending initial requests", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
-    const settings = makeSettings();
     try {
       await mount(<MemorySettingsPanel />);
       hasBody("启用记忆");
       await unmount();
-
-      await mount(<IdentityModule settings={settings} onSettingsUpdated={vi.fn()} />);
-      const tabs = qa('[role="tab"]');
-      expect(tabs.map((el) => el.textContent?.trim())).toEqual(["身份约定", "协作关系", "主动提醒偏好", "长期记忆", "近期工作"]);
-
-      await click("长期记忆", '[role="tab"]');
-      expect(named("长期记忆", '[role="tab"]').getAttribute("aria-selected")).toBe("true");
-      hasBody("启用记忆");
     } finally {
       fetchSpy.mockRestore();
     }

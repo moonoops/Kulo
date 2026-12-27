@@ -106,7 +106,7 @@ export function ExecutorPreferences({ page, settings, connected = true, onSettin
   onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useI18n();
-  const title = page === "appearance" ? t("任务栏", "Task list") : page === "memory" ? t("话题归档", "Topic archive") : t("任务执行", "Task execution");
+  const title = page === "appearance" ? t("任务消息", "Task messages") : page === "memory" ? t("话题归档", "Topic archive") : t("任务执行", "Task execution");
   const lbl = (k: Preference) => t(LABELS[k][0], LABELS[k][1]);
   const [writer] = useState(() => new ExecutorSettingWriter(settings, (rev, val) => kuloRest.saveSettingsBlock("executor", rev, val)));
   writer.accept(settings);

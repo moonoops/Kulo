@@ -214,7 +214,7 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
       <header className="kulo-window-titlebar" aria-label={t("窗口工具栏", "Window toolbar")}>
         <div className="kulo-window-navigation-control">{p.leftControl}</div>
         {p.titlebarContent}
-        <div className="kulo-window-rail-control">{rightVisible ? p.rightHeaderActions : null}{p.rightControl}</div>
+        {(rightVisible || p.rightControl) && <div className="kulo-window-rail-control">{rightVisible ? p.rightHeaderActions : null}{p.rightControl}</div>}
       </header>
       <div className="kulo-workbench-panes">
         {showInlineLeft && (

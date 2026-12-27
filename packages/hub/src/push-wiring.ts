@@ -1,3 +1,4 @@
+import { PUSH_TTL as TTL, PushOutcome, PushPermit, type AuthorizePushQuiet, type OnQuietOutcome } from "./push-quiet.js";
 import type { IncomingMessage, Server } from "node:http";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -21,7 +22,6 @@ import { RecentDedupeCache } from "./push-vault-store.js";
 import { KuloStateDoc } from "./state.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 
-const TTL = 5 * 60_000;
 type Listener = number | Pick<Server, "address"> | (() => number | undefined) | undefined;
 type TargetEdit = Extract<PushChannelUpdateRequest, { type: string }>;
 
@@ -29,6 +29,7 @@ export interface PushConfigUpdate { updatedAt: number; pushRelayEnabled: boolean
 export interface PushCoordinatorOptions {
   apnsRuntime: ApnsPushRuntime; channelsRuntime: PushChannelsRuntime; privacyTracker: PushPrivacyTracker;
   hubId?: string; bindTicketPush?: BindTicketPush;
+  authorizeQuiet?: AuthorizePushQuiet; onQuietOutcome?: OnQuietOutcome; redact?: (text: string) => string;
   onLiveTaskChange?(): void;
   subscribe: NonNullable<ApnsRuntimeOptions["subscribe"]>; isHandoverBarrierActive(): boolean;
   broadcastPushConfigUpdated(update: PushConfigUpdate): void; now?: () => number; fallbackSoftTimeoutMs?: number;
@@ -37,6 +38,7 @@ interface PushWiringOptions extends Pick<ApnsRuntimeOptions,
   "stateDir" | "hubId" | "devices" | "getCurrentTicketBoard" | "listTopics" | "getSettings" | "isHandoverBarrierActive"> {
   devices: ApnsRuntimeOptions["devices"] & { readonly localNodeId?: string; readonly legacyLocalNodeId?: string };
   harness: Pick<Harness, "commit">;
+  authorizeQuiet: AuthorizePushQuiet; onQuietOutcome?: OnQuietOutcome;
   liveTaskDelivery: LiveTaskDelivery;
   connectionManager: ApnsRuntimeOptions["connectionManager"] & ApnsRelayStoreOptions["connectionManager"];
   subscribe: PushCoordinatorOptions["subscribe"]; broadcastPushConfigUpdated: PushCoordinatorOptions["broadcastPushConfigUpdated"];
@@ -65,6 +67,9 @@ export class PushCoordinator {
     const pub = (a: PushAlertInput) => { void this.dispatchAlert(a).catch(logErr); };
     this.#unsub = options.subscribe({
       onNotification: (e) => apns.handleNotification(e, pub),
+      onUrgentPush: e => apns.handleNotification(e, alert => pub({
+        ...alert, subtitle: undefined, nativeOnly: !!alert.privateContext,
+      })),
       onTicketDelta: (d) => {
         for (const t of d.upsert) priv.observeTicket(t);
         apns.handleTicketDelta(d, pub, options.bindTicketPush);
@@ -75,12 +80,12 @@ export class PushCoordinator {
           if (!options.bindTicketPush || t.status !== "ready" || t.resultDelivery !== "submitted" || !t.completedAt ||
               apns.isAnyMobileForeground() || !options.channelsRuntime.store.listViews().some(c => c.type === "telegram" && c.enabled)) continue;
           const authorize = options.bindTicketPush(t);
-          void options.channelsRuntime.dispatchAlert({
+          void this.#telegramCompletion({
             eventId: "completed." + t.id + "." + t.completedAt, category: "reply_completed", createdAt: t.completedAt,
             title: "任务完成", summary: t.title, privateContext: apns.isTicketPrivate(t.id),
             destination: { kind: "task", ticketId: t.id, hubId: options.hubId ?? "local" },
             authorize: async () => await authorize() && !apns.isAnyMobileForeground(),
-          }, { telegramOnly: true, triggerModes: ["always_offline", "fallback_when_no_apns"] }).catch(logErr);
+          }).catch(logErr);
         }
         options.onLiveTaskChange?.();
       },
@@ -111,29 +116,83 @@ export class PushCoordinator {
     return { ...a, privateContext: Boolean(a.privateContext || contentPriv || dstPriv) };
   }
 
+  async #channels(a: PushChannelAlert, opts: Parameters<PushChannelsRuntime["dispatchAlert"]>[1], report: PushOutcome) {
+    const results = await this.#opts.channelsRuntime.dispatchAlert(a, opts);
+    for (const r of results ?? []) {
+      if (r.ok) report.record("accepted");
+      else if (r.code !== "outbound_blocked") report.record(r.code === "timeout" || r.code === "transport_error" ? "unknown" : "failed");
+    }
+  }
+
+  #duplicate(a: PushChannelAlert, now: number) {
+    this.#recent.pruneExpired(now);
+    const keys = a.dedupeKey ? [a.eventId, a.dedupeKey] : [a.eventId], dup = this.#recent.hasAny(keys, now);
+    this.#recent.record(keys, now, true);
+    return dup;
+  }
+
+  async #review(permit: PushPermit) {
+    // A decision can take longer than a recipient edit. Never reroute a
+    // single-use delivery to a device or destination added in the meantime.
+    const { apnsRuntime, channelsRuntime } = this.#opts;
+    const targets = new Map<string, number>();
+    for (const c of channelsRuntime.store.listViews()) {
+      if (c.enabled && c.ready && c.updatedAt !== undefined) targets.set((c.type === "telegram" ? "telegram:" : "channel:") + c.id, c.updatedAt);
+    }
+    for (const d of apnsRuntime.store.listDevices()) {
+      if (apnsRuntime.getDeviceRouteLabel(d.deviceId) === "pushRelay") targets.set("apns:" + d.deviceId, d.updatedAt);
+    }
+    if (!await permit.check()) return false;
+    if (permit.singleUse) permit.lease.targets = targets;
+    return true;
+  }
+
+  async #telegramCompletion(a: PushChannelAlert) {
+    if (this.#opts.authorizeQuiet && a.authorize && !await a.authorize()) return;
+    if (this.#closed || this.#opts.isHandoverBarrierActive() || this.#duplicate(a, this.#now())) return;
+    const permit = new PushPermit(a, "push", this.#now, this.#opts.authorizeQuiet, this.#opts.redact);
+    if (this.#opts.authorizeQuiet && !await this.#review(permit)) return;
+    const report = new PushOutcome(permit, this.#opts.onQuietOutcome);
+    await this.#channels({ ...a, quietLease: permit.lease }, { telegramOnly: true, triggerModes: ["always_offline", "fallback_when_no_apns"] }, report);
+    await report.finish();
+  }
+
   async dispatchAlert(a: PushAlertInput): Promise<NativeDispatchSummary> {
     if (a.authorize && !await a.authorize()) return suppressed("superseded");
     if (this.#closed || this.#opts.isHandoverBarrierActive()) return suppressed("handover");
     const now = this.#now();
     if (now - a.createdAt > TTL) return suppressed("expired");
-    this.#recent.pruneExpired(now);
-    const keys = a.dedupeKey ? [a.eventId, a.dedupeKey] : [a.eventId], dup = this.#recent.hasAny(keys, now);
-    this.#recent.record(keys, now, true);
-    if (dup) return suppressed("duplicate");
+    if (this.#duplicate(a, now)) return suppressed("duplicate");
     const { apnsRuntime: apns, channelsRuntime: ch } = this.#opts, fg = apns.isAnyMobileForeground();
     if (fg && !a.breakthrough) return suppressed("foreground");
-    const chAlert = this.#capturePrivacy(a);
-    const sendCh = (m: "always_offline" | "fallback_when_no_apns") => ch.dispatchAlert(chAlert, { triggerModes: [m] }).catch(logErr);
-    const parallel = !fg && !a.test ? sendCh("always_offline") : undefined;
+    const privacy = this.#capturePrivacy(a);
+    const permit = new PushPermit(privacy, "push", this.#now, this.#opts.authorizeQuiet, this.#opts.redact);
+    if (this.#opts.authorizeQuiet && !await this.#review(permit)) return suppressed("quiet");
+    if (!this.#active(a)) return suppressed("handover");
+    if (this.#opts.authorizeQuiet && a.authorize && !await a.authorize()) return suppressed("superseded");
+    if (permit.singleUse && !apns.isUnread(a)) return suppressed("read");
+    const report = new PushOutcome(permit, this.#opts.onQuietOutcome);
+    a = { ...a, quietLease: permit.lease };
+    const chAlert = { ...privacy, quietLease: permit.lease };
+    if (this.#opts.authorizeQuiet) chAlert.authorize = async () =>
+      (!a.authorize || await a.authorize()) && this.#active(a) && !apns.isAnyMobileForeground()
+        && (!permit.singleUse || apns.isUnread(a));
+    const sendCh = async (m: "always_offline" | "fallback_when_no_apns") => {
+      if (m === "fallback_when_no_apns" && this.#opts.authorizeQuiet) {
+        if (!await permit.check() || !this.#active(a) || vetoed || apns.isAnyMobileForeground()) return;
+      }
+      return this.#channels(chAlert, { triggerModes: [m] }, report).catch(logErr);
+    };
+    const parallel = !fg && !a.test && !a.nativeOnly ? sendCh("always_offline") : undefined;
     let fallback: ReturnType<typeof sendCh> | undefined, settled = false, vetoed = false, timer: ReturnType<typeof setTimeout> | undefined;
     this.#pending.set(a.collapseId, a);
     const clearT = () => { if (timer !== undefined) { clearTimeout(timer); this.#timers.delete(timer); timer = undefined; } };
     const sendFb = (checkRead: boolean) => {
-      if (fallback || vetoed || a.test || !this.#active(a) || this.#pending.get(a.collapseId) !== a || apns.isAnyMobileForeground()) return;
+      if (fallback || vetoed || permit.consumed || a.test || a.nativeOnly || !this.#active(a) || this.#pending.get(a.collapseId) !== a || apns.isAnyMobileForeground()) return;
       if (checkRead && !apns.hasUnreadEligibleDevice(a)) return;
       fallback = sendCh("fallback_when_no_apns");
     };
-    if (!a.test) void ch.ready.then(() => {
+    if (!a.test && !a.nativeOnly) void ch.ready.then(() => {
       if (settled || vetoed || !this.#active(a) || !ch.store.listViews().some((c) => c.enabled && c.triggerMode === "fallback_when_no_apns" && (c.categories === null || c.categories.includes(a.category)))) return;
       timer = setTimeout(() => { clearT(); sendFb(true); }, Math.max(0, now + (this.#opts.fallbackSoftTimeoutMs ?? 12_000) - this.#now()));
       timer.unref?.(); this.#timers.add(timer);
@@ -143,7 +202,11 @@ export class PushCoordinator {
       summary = await apns.dispatchAlert(a, (r) => { if (r.deliveredCount || r.unknownCount || r.status === "suppressed") { vetoed = true; clearT(); } });
       if (summary.status === "no_ready_device") sendFb(false); else if (summary.status === "all_failed") sendFb(true);
     } finally { settled = true; clearT(); if (this.#pending.get(a.collapseId) === a) this.#pending.delete(a.collapseId); }
+    if (summary.deliveredCount) report.record("accepted");
+    else if (summary.unknownCount) report.record("unknown");
+    else if (summary.failedCount) report.record("failed");
     await Promise.all([parallel, fallback]);
+    await report.finish();
     return summary;
   }
 
@@ -194,11 +257,12 @@ export function createPushWiring(o: PushWiringOptions) {
   const liveTasks = new LiveTaskPublisher(o, privacyTracker);
   const unbindPrivacy = bindPushPrivacy(o.harness, privacyTracker);
   const apnsRuntime = new ApnsPushRuntime({
-    ...shared, relayStore: new ApnsRelayStore(shared), privacy: privacyTracker, hubId: o.hubId, devices: o.devices,
+    ...shared, authorizeQuiet: o.authorizeQuiet, relayStore: new ApnsRelayStore(shared), privacy: privacyTracker, hubId: o.hubId, devices: o.devices,
     getCurrentTicketBoard: o.getCurrentTicketBoard, listTopics: o.listTopics, getSettings: o.getSettings, isHandoverBarrierActive: o.isHandoverBarrierActive,
   });
   const guard = { getForbiddenSelfPorts: () => listenerPorts(o.getInternalListeners()) };
   const channelsRuntime = new PushChannelsRuntime({
+    authorizeQuiet: o.authorizeQuiet,
     store: new GuardedPushChannelsStore({ ...shared, getDeviceId: () => o.devices.localNodeId ?? "local",
       getLegacyDeviceId: () => o.devices.legacyLocalNodeId }, guard), requester: createPushOutboundRequester(guard), privacy: privacyTracker,
     // System notifications still reach the owner. Independent members and
@@ -220,6 +284,7 @@ export function createPushWiring(o: PushWiringOptions) {
   });
   const unbindTelegram = bindTelegramStatus(o.harness, () => channelsRuntime.store.listViews().filter(c => c.type === "telegram"));
   const coordinator = new PushCoordinator({
+    authorizeQuiet: o.authorizeQuiet, onQuietOutcome: o.onQuietOutcome, redact: text => o.connectionManager.redact(text),
     hubId: o.hubId, apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe, onLiveTaskChange: liveTasks.refresh,
     bindTicketPush: bindTicketPushAuthorization(o.harness, (s) => o.connectionManager.redact(s)),
     isHandoverBarrierActive: o.isHandoverBarrierActive, broadcastPushConfigUpdated: o.broadcastPushConfigUpdated,

@@ -149,11 +149,10 @@ export class HubRuntime {
     return { ...this._rt.ticketBoard.snapshot(origin), envs: this.envManager.listEnvs() };
   }
   async readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead> {
-    if (file === "identity-agreement.md") return this.personality.readIdentity();
+    if (file === "SOUL.md") return this.personality.readSoul();
     return file ? this.identityFiles.read(file) : this.identityFiles.list();
   }
-  proposeIdentity(content: string, summary: string) { return this.personality.proposeIdentity(content, summary); }
-  updateRelationship(req: P.RelationshipWriteRequest) { return this.personality.saveRelationship(req); }
+  proposeSoul(content: string, summary: string) { return this.personality.proposeSoul(content, summary); }
   async setAgentExpression(face: P.AgentFace | "auto", cue: string | undefined, c = BG): Promise<P.AgentExpressionState | null> {
     const now = Date.now();
     const expr: P.AgentExpressionState | null = face === "auto" ? null : {
@@ -569,12 +568,12 @@ export class HubRuntime {
     const cache = await this._voiceTopic(topicId, allowArchived);
     return { conversation: cache.conversation, conversationId: Number(cache.conversation.id), topicId: cache.topicId, archived: false };
   }
-  async _recordVoiceTranscript(topicId: string, event: Extract<P.VoiceCallEvent, { type: "transcript" }>, callId: string, cid?: number, projectScope?: string | null, callGroupId?: string): Promise<boolean> {
+  async _recordVoiceTranscript(topicId: string, event: Extract<P.VoiceCallEvent, { type: "transcript" }>, callId: string, cid?: number, projectScope?: string | null, callGroupId?: string, video?: boolean): Promise<boolean> {
     if (!event.final || !event.text.trim() || this._rt.closed) return false;
     const target = await this._resolveVoiceConversation(topicId, cid, true);
     if (!target) return false;
     return VC.persistVoiceTranscript({
-      target, event, callId, callGroupId, projectScope, processUserText: async (t) => (await this.connectionManager.processText(t)).text,
+      target, event, callId, callGroupId, video, projectScope, processUserText: async (t) => (await this.connectionManager.processText(t)).text,
       redact: (t) => this.#redact(t), refreshConversation: (id) => this._rt.topics.refreshByConversation(id),
       recordTopicActivity: (id, prev, convId) => this._rt.topics.recordTopicActivity(id, prev, convId),
     }, BG);
@@ -606,10 +605,10 @@ export class HubRuntime {
       if (/SQLITE_FULL|ENOSPC|database or disk is full|no space left on device/i.test(code + " " + String(e)) &&
           now - this.#storageWarningAt >= 60_000) {
         this.#storageWarningAt = now;
-        this.#emit(l => l.onNotification?.({
+        void this._rt.quietDelivery.session({
           id: "assistant-storage-" + now, kind: "attention_required", topicId: "root", urgency: "high",
           dedupeKey: "assistant-storage", summary: "存储空间不足，未能保存新事件。请释放空间后重新同步。", createdAt: now,
-        }));
+        }, 0, false, false);
       }
       throw e;
     }

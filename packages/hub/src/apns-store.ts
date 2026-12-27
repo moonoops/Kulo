@@ -129,6 +129,7 @@ export class ApnsRelayStore {
   readonly #origin: string;
   readonly #q = new SerialQueue();
   #cfg: PushRelayConfig = DEFAULT_PUSH_RELAY_CONFIG;
+  #persisted = false;
   #keys = nullDict<DevicePushE2eeMaterial>();
   #refs?: Set<string>;
   #vErr?: string = "connection_vault_unavailable";
@@ -142,6 +143,7 @@ export class ApnsRelayStore {
 
   get relayOrigin() { return this.#origin; }
   get enabled() { return this.#cfg.enabled; }
+  get persisted() { return this.#persisted; }
   get vaultAvailable() { return this.#vErr === undefined; }
   get vaultError() { return this.#vErr; }
   getConfig(): PushRelayConfig { return { ...this.#cfg }; }
@@ -193,7 +195,9 @@ export class ApnsRelayStore {
   reloadFromDisk(): Promise<void> {
     return this.#q.run(async () => {
       this.#keys = nullDict(); this.#vErr = "connection_vault_unavailable";
-      this.#cfg = readRelayConfig(this.#file) ?? DEFAULT_PUSH_RELAY_CONFIG;
+      const disk = readRelayConfig(this.#file);
+      this.#persisted = disk !== undefined;
+      this.#cfg = disk ?? DEFAULT_PUSH_RELAY_CONFIG;
       try { await this.#loadKeys(await requireReadyVault(this.#opts.connectionManager.localVault)); }
       catch (e) {
         if (!(e instanceof ConnectionVaultError)) throw e;
@@ -207,9 +211,9 @@ export class ApnsRelayStore {
     return this.#q.run(async () => {
       if (typeof enabled !== "boolean") failRelay(400, "invalid_push_relay_config", "Expected a boolean relay setting.");
       const cur = readRelayConfig(this.#file);
-      if (cur?.enabled === enabled) { this.#cfg = cur; return this.getConfig(); }
+      if (cur?.enabled === enabled) { this.#persisted = true; this.#cfg = cur; return this.getConfig(); }
       const cfg = PushRelayConfigSchema.parse({ version: 1, enabled, updatedAt: bumpAt(this.#opts.now ?? Date.now, cur?.updatedAt ?? this.#cfg.updatedAt) });
-      writePushJson(this.#file, cfg); this.#cfg = cfg;
+      writePushJson(this.#file, cfg); this.#persisted = true; this.#cfg = cfg;
       this.#opts.onPersist?.({ vaultChanged: false });
       return this.getConfig();
     });
@@ -434,16 +438,20 @@ export class ApnsStore {
       const p = ApnsPushConfigV2UpdateRequestSchema.safeParse(request);
       if (!p.success) failStore(400, "invalid_apns_request", "Invalid push configuration.");
       const { pushRelayEnabled: en, contentPreview: cp } = p.data;
-      const relayChanged = en !== undefined && this.relayStore.enabled !== en;
+      const relayStateChanged = en !== undefined && this.relayStore.enabled !== en;
+      const writeRelay = en !== undefined && (relayStateChanged || !this.relayStore.persisted);
       if (cp === undefined || cp === this.#cfg.contentPreview) {
-        if (relayChanged) { await this.relayStore.setEnabled(en); this.#rotate(); }
+        if (writeRelay) {
+          await this.relayStore.setEnabled(en);
+          if (relayStateChanged) this.#rotate();
+        }
         return;
       }
-      const before = relayChanged ? readPushJson(this.#cfgFile, badDisk) : undefined;
+      const before = writeRelay ? readPushJson(this.#cfgFile, badDisk) : undefined;
       if (before !== undefined && !isObj(before)) throw badDisk();
       const next = { contentPreview: cp, updatedAt: bumpAt(this.#now, this.#cfg.updatedAt) };
       writePushJson(this.#cfgFile, { version: 1, ...next });
-      try { if (relayChanged) await this.relayStore.setEnabled(en); }
+      try { if (writeRelay) await this.relayStore.setEnabled(en); }
       catch (err) { if (before) writePushJson(this.#cfgFile, before); else fs.rmSync(this.#cfgFile, { force: true }); throw err; }
       this.#cfg = next; this.#rotate(); this.#opts.onPersist?.({ vaultChanged: false });
     });

@@ -132,7 +132,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     await sendAndWait(f.hub, "Hello");
     const first = f.reqs.find((r) => Boolean(secsOf(r).kulo_orchestrator))!;
     eq(secOrder(first), [
-      "kulo_identity", "kulo_orchestrator", "kulo_memory",
+      "kulo_soul", "kulo_orchestrator", "kulo_memory",
       "kulo_skills",
     ]);
     const uTxt = contentText(first.messages.findLast((m) => m.role === "user")?.content);
@@ -163,14 +163,14 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     ok(sLen > 2_000, sLen < 11_000, tLen > 3_000, tLen < 21_000, sLen + tLen < 30_500);
 
     const { api } = await f.startHttpServer();
-    const zhId = await api.get<IdentityRead>("/api/personality/identity?lang=zh-CN");
-    mo(zhId, { status: 200, data: { exists: false, content: TPL_ZH["identity-agreement.md"] } });
+    const zhId = await api.get<IdentityRead>("/api/soul?lang=zh-CN");
+    mo(zhId, { status: 200, data: { exists: false, content: TPL_ZH["SOUL.md"] } });
     for (const [rt, exp] of [
-      ["/api/personality/identity?lang=en", TPL_EN["identity-agreement.md"]],
-      ["/api/identity/file?file=relationship.md&lang=zh-CN", TPL_ZH["relationship.md"]],
-      ["/api/identity/file?file=relationship.md&lang=en", TPL_EN["relationship.md"]],
-      ["/api/personality/identity/preset?lang=zh-CN", TPL_ZH["identity-agreement.md"]],
-      ["/api/personality/identity/preset?lang=en", TPL_EN["identity-agreement.md"]],
+      ["/api/soul?lang=en", TPL_EN["SOUL.md"]],
+      ["/api/identity/file?file=proactive-preferences.md&lang=zh-CN", TPL_ZH["proactive-preferences.md"]],
+      ["/api/identity/file?file=proactive-preferences.md&lang=en", TPL_EN["proactive-preferences.md"]],
+      ["/api/soul/preset?lang=zh-CN", TPL_ZH["SOUL.md"]],
+      ["/api/soul/preset?lang=en", TPL_EN["SOUL.md"]],
     ] as const) eq((await api.get<{ content: string }>(rt)).data.content, exp);
 
     const cv = f.hub.rootConversation;
@@ -180,8 +180,8 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     } } }, ctx);
     await setTail(1);
     for (const [language, msg, idHdr, langHint, roleTxt] of [
-      ["zh-CN", "你好", "# 身份约定", "defaulting to Chinese", "侦察员"],
-      ["en", "Hello", "# Identity Agreement", "defaulting to English", "Scout"],
+      ["zh-CN", "你好", "# SOUL.md", "defaulting to Chinese", "侦察员"],
+      ["en", "Hello", "# SOUL.md", "defaulting to English", "Scout"],
     ] as const) {
       const pres = f.hub.getSettingsView().blocks.presentation;
       await f.hub.updateSettingsBlock("presentation", pres.revision, { ...pres.value, language });
@@ -193,7 +193,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       await (await f.hub.harness.submission(task.state.outcome.result.submissionId, ctx))!.wait(ctx);
       expect((await sendAndWait(f.hub, msg)).status).toBe("done");
       const s = secsOf(f.reqs.findLast(r => !!secsOf(r).kulo_orchestrator)!);
-      has(s.kulo_identity, [idHdr]);
+      has(s.kulo_soul, [idHdr]);
       has(s.kulo_orchestrator, [langHint]);
       has(s.kulo_orchestrator, ["internal thinking/reasoning"]);
       eq(s.kulo_roles, undefined);
@@ -205,10 +205,10 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     await setTail(2_048);
     const customDoc = "# Custom Identity\nKeep my own exact wording.\n";
     await f.hub.identityFiles.save({
-      file: "identity-agreement.md", expected: zhId.data.version, content: customDoc, summary: "Save", dualSignConfirmed: true,
+      file: "SOUL.md", expected: zhId.data.version, content: customDoc, summary: "Save", dualSignConfirmed: true,
     });
     for (const lang of ["zh-CN", "en"]) {
-      eq((await api.get<IdentityRead>(`/api/personality/identity?lang=${lang}`)).data.content, customDoc);
+      eq((await api.get<IdentityRead>(`/api/soul?lang=${lang}`)).data.content, customDoc);
     }
 
     await f.hub.memoryRuntime.builtinMemory.setEnabled(false, 1, ctx);
@@ -390,8 +390,8 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       }),
     }).find((s) => s.key === "kulo_roles")!;
     expect(roleSec).toBeUndefined();
-    has(TPL_ZH["identity-agreement.md"], ["统一身份表述"]);
-    has(TPL_EN["identity-agreement.md"], ["Unified self-reference"]);
+    has(TPL_ZH["SOUL.md"], ["Match the user's language", "You're becoming someone"]);
+    has(TPL_EN["SOUL.md"], ["Match the user's language", "You're becoming someone"]);
 
     const [enR, zhR] = [defaultRolePresets("en"), defaultRolePresets("zh-CN")];
     const wTk = {
@@ -534,11 +534,11 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
         return textTurn("已收到。");
       },
     });
-    let rel = "偏好简短交流。";
+    let prefs = "# 主动提醒偏好\n偏好简短交流。";
     const ext = defineExtension({
       name: "test-personality-prompt",
       sections: orchSecs("/nonexistent-personality-test", {
-        getPersonalityContext: async () => ({ identityAgreement: "身份：Kulo。", relationship: rel, recentWorkEnabled: false }),
+        getPersonalityContext: async () => ({ soul: "身份：Kulo。", proactivePreferences: prefs, recentWorkEnabled: false }),
       }),
     });
     const reg = createRegistry();
@@ -557,36 +557,36 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     };
     await send("r1");
     await send("r2");
-    rel = "偏好简短并给例子。";
+    prefs = "# 主动提醒偏好\n偏好简短并给例子。";
     await send("r3");
     eq(reqs.length, 3);
     for (let i = 1; i < reqs.length; i++) eq(reqs[i]!.messages.slice(0, reqs[i - 1]!.messages.length), reqs[i - 1]!.messages);
     const sysSecs = (r: TranscriptContext) => r.messages.filter((m) => m.role === "system").map((m) => m.sections ?? {});
     eq(reqs.map((r) => sysSecs(r).length), [1, 1, 2]);
-    eq(Object.keys(sysSecs(reqs[2]!)[1]!), ["kulo_relationship"]);
-    has(JSON.stringify(reqs[0]), ["kulo_identity", "kulo_relationship"]);
-    lacks(JSON.stringify(reqs[0]), ["kulo_recent_work"]);
+    eq(Object.keys(sysSecs(reqs[2]!)[1]!), ["kulo_preferences"]);
+    has(JSON.stringify(reqs[0]), ["kulo_soul", "kulo_preferences"]);
+    lacks(JSON.stringify(reqs[0]), ["kulo_recent_work", "kulo_relationship"]);
 
     const emptySecs = orchSecs("/nonexistent-personality-test");
-    const idSec = emptySecs.find((c) => c.key === "kulo_identity")!;
+    const idSec = emptySecs.find((c) => c.key === "kulo_soul")!;
     const st = { conversationToTicket: { "99": "t1" }, conversationToSubagent: {}, conversationToTopic: {} };
     type RenderIn = Parameters<typeof idSec.render>[0];
     const mkIn = (conversationId: number) => ({ conversationId, read: { snapshot: async () => st } }) as unknown as RenderIn;
     eq(await idSec.render(mkIn(78), ctx), undefined);
-    for (const k of ["kulo_identity", "kulo_relationship"]) {
+    for (const k of ["kulo_soul", "kulo_preferences"]) {
       eq(await emptySecs.find((c) => c.key === k)!.render(mkIn(99), ctx), undefined);
     }
-    has(await idSec.render(mkIn(Number(ROOT_CONVERSATION_ID)), ctx), ["persistent personal assistant"]);
+    has(await idSec.render(mkIn(Number(ROOT_CONVERSATION_ID)), ctx), ["You're becoming someone"]);
 
     const dir = useTempDir("k-pid-");
-    writeTree(dir, { "identity-agreement.md": "用户认可的身份约定正文", "relationship.md": "用户的称呼偏好", "extra.md": "无关文档 SECRET_EXTRA" });
+    writeTree(dir, { "SOUL.md": "用户认可的身份约定正文", "proactive-preferences.md": "用户的免打扰偏好", "extra.md": "无关文档 SECRET_EXTRA" });
     const fSecs = orchSecs(dir);
     const rootIn = { conversationId: ROOT_CONVERSATION_ID, read: { snapshot: async () => undefined } } as unknown as RenderIn;
-    const idText = await fSecs.find((i) => i.key === "kulo_identity")!.render(rootIn, ctx);
-    const relText = await fSecs.find((i) => i.key === "kulo_relationship")!.render(rootIn, ctx);
+    const idText = await fSecs.find((i) => i.key === "kulo_soul")!.render(rootIn, ctx);
+    const prefsText = await fSecs.find((i) => i.key === "kulo_preferences")!.render(rootIn, ctx);
     has(idText, ["用户认可的身份约定正文"]);
-    has(relText, ["用户的称呼偏好"]);
-    lacks(`${idText}\n${relText}`, ["SECRET_EXTRA"]);
+    has(prefsText, ["用户的免打扰偏好"]);
+    lacks(`${idText}\n${prefsText}`, ["SECRET_EXTRA"]);
   });
 });
 

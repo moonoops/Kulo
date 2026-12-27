@@ -318,7 +318,7 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
       onRun: async (h) => {
         if (st.mode === "id") {
           st.workerCtx = js(h.req);
-          st.wBlk = !st.workerCtx.includes(fx.identityDir) && isProtectedAcpPath(j(os.homedir(), ".kulo", "identity-agreement.md"), false);
+          st.wBlk = !st.workerCtx.includes(fx.identityDir) && isProtectedAcpPath(j(os.homedir(), ".kulo", "SOUL.md"), false);
         }
         await h.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
         h.finish("completed");
@@ -385,16 +385,16 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
 
     st.mode = "id";
     const idf = h.identityFiles;
-    const init = await idf.read("identity-agreement.md");
+    const init = await idf.read("SOUL.md");
     eq([init.exists, init.version.sha256], [false, null]);
     const saveId = (expected: typeof init.version, content: string, summary: string) =>
-      idf.save({ file: "identity-agreement.md", expected, content, summary, dualSignConfirmed: true });
+      idf.save({ file: "SOUL.md", expected, content, summary, dualSignConfirmed: true });
     const v1 = await saveId(init.version, "# Id\nSECRET_NICKNAME=KakaBoss\n", "init");
     eq([v1.unchanged, Boolean(v1.backupId)], [false, true]);
     await rej(saveId(init.version, "stale", "conflict"), { status: 409 });
     const v2 = await saveId(v1.version, "# Id\nSECRET_NICKNAME=Changed\n", "v2");
-    await idf.rollback({ file: "identity-agreement.md", expected: v2.version, backupId: v2.backupId!, summary: "rb", dualSignConfirmed: true });
-    has((await idf.read("identity-agreement.md")).content, "SECRET_NICKNAME=KakaBoss");
+    await idf.rollback({ file: "SOUL.md", expected: v2.version, backupId: v2.backupId!, summary: "rb", dualSignConfirmed: true });
+    has((await idf.read("SOUL.md")).content, "SECRET_NICKNAME=KakaBoss");
 
     const idTopic = await h.createTopic("id-check");
     await h.sendUserMessage("check", { topicId: idTopic.id });
@@ -696,7 +696,7 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
       if (res.length) return mode === "guards" ? "checked" : "locked";
       const calls = mode === "guards"
         ? [
-            fauxToolCall("read", { path: j(fxRef.identityDir, "identity-agreement.md") }),
+            fauxToolCall("read", { path: j(fxRef.identityDir, "SOUL.md") }),
             fauxToolCall("read", { path: j(fxRef.stateDir, "kulo.sqlite") }),
             fauxToolCall("bash", { command: "echo curl-not-blocked && true" }),
             fauxToolCall("bash", { command: "rm -rf /" }),
@@ -707,7 +707,7 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
     const fx = await mkHub({
       orchestrator: (c) => guardOrch(fx)(c),
     });
-    writeFile(j(fx.identityDir, "identity-agreement.md"), "# Private\n");
+    writeFile(j(fx.identityDir, "SOUL.md"), "# Private\n");
     const lastRes = async (hubInst: KuloHub, n: number) =>
       (await items(hubInst, 120)).flatMap((e) => e.model ?? []).filter((m) => m.role === "toolResult").slice(-n);
 

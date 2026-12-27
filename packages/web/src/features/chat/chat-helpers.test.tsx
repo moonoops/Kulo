@@ -21,7 +21,7 @@ import { composerEnterAction as enterAct, insertComposerNewline as insNl,
 import { ConnectedMessageContent } from "./connected-message-content";
 import { SearchExcerpt } from "./conversation-library";
 import { ConversationHistoryPanel } from "./conversation-history-panel";
-import { ConversationMessageRow, localizeSystemNoteText as locNote } from "./conversation-message-row";
+import { ConversationMessageList, ConversationMessageRow, localizeSystemNoteText as locNote } from "./conversation-message-row";
 import { mergeLocatedMessages, searchExcerptParts as parts, visibleMessageId } from "./conversation-files-button";
 import { ConversationOutline } from "./conversation-scene";
 import { activeConversationTurn as activeTurn, buildConversationTurns as turnsOf,
@@ -44,7 +44,7 @@ import { KuloThinkingIndicator } from "./thinking-indicator";
 import { computeChatScrollState as scrollState } from "./use-chat-autoscroll";
 import {
   consolidateVoiceCallSummaries, formatVoiceCallSummaryDuration as fmtDur,
-  formatVoiceCallSummaryHeadline as fmtHead, formatVoiceCallSummaryPreview as fmtPrev,
+  formatVoiceCallSummaryHeadline as fmtHead,
   VOICE_CALL_MERGE_GAP_MS, VoiceCallSummaryCard,
 } from "./voice-call-summary";
 import { VoiceMessage, voiceBubbleWidth as vWidth, voiceDuration as vDur } from "./voice-message";
@@ -156,7 +156,7 @@ it("composer voice, stop pill, media, keyboard & actions", () => {
     al(MIC), 'class="textarea']);
   eq(base.match(/type="file"/g)?.length, 4);
   const proc = comp({ attachments: [draft({ progress: 100 })] });
-  ok(proc, ["正在处理…", al(`取消上传 ${VW}`)]);
+  ok(proc, ["正在处理…", al(`取消上传 ${VW}`), 'data-file-type="audio"']);
   eq(bDis(proc, SEND), true);
   const fail = comp({ attachments: [draft({ status: "error", error: "上传已取消" })] });
   ok(fail, ["上传已取消", "草稿</textarea>", al(`重试上传 ${VW}`), al(`移除 ${VW}`)]);
@@ -169,7 +169,7 @@ it("composer voice, stop pill, media, keyboard & actions", () => {
       attachment: att({ kind: "image", name: "s.png", mimeType: PNG }),
     })],
   });
-  ok(img, ['data-kind="image"', al("预览 s.png"), al("移除 s.png"), "aria-keyshortcuts="], ["就绪"]);
+  ok(img, ['data-kind="image"', al("预览 s.png"), al("移除 s.png"), "aria-keyshortcuts="], ["就绪", 'data-file-type="image"']);
   const ke = (p = {}) => ({ key: "Enter", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...p });
   const [MAC, NL, SD] = ["MacIntel", "newline", "send"];
   [MAC, "MacIntel Apple Silicon", "iPad"].forEach((p) => eq(enterAct(ke({ altKey: true }), p), NL));
@@ -216,7 +216,7 @@ it("voice bubbles, playback, summary & transcription", async () => {
   const CA = "kulo-chat-audio";
   const va = att({ id: "v", name: "语音.m4a", presentation: "voice", url: "/u/v", mimeType: "audio/mp4", recordedDuration: 7.2 });
   ok(mc(u(1, "", { attachments: [va] })), [VM], [CA, "kulo-chat-media-title", "播放速度", "音量"]);
-  ok(mc(u(2, "", { attachments: [{ ...va, presentation: undefined }] })), [CA], [VM]);
+  ok(mc(u(2, "", { attachments: [{ ...va, presentation: undefined }] })), [CA, 'data-file-type="audio"'], [VM]);
   ok(mc(as(3, "", { attachments: [va] })), [CA], [VM]);
   const dur = (seconds: number, approximate: boolean) => ({ seconds, approximate });
   eq([vDur(va), vDur({ ...va, duration: 6.8 }), vDur({ ...va, duration: 6.8 }, 6.7),
@@ -263,27 +263,26 @@ it("voice bubbles, playback, summary & transcription", async () => {
   const HL = "语音通话 · 3分12秒";
   eq([fmtHead(sum), fmtHead({ ...sum, delegatedTicketIds: ["T-1", "T-2"] }), fmtHead({ ...sum, turnCount: 0 })],
     [HL, HL, HL]);
-  ok(render(<VoiceCallSummaryCard summary={sum} topicId="root" agentName="Kulo" />),
-    ['data-voice-call-id="call_demo_001"', HL, 'aria-expanded="false"'], ["Live 预估", "已续接", "kulo-voice-summary-preview"]);
+  const hidden = [
+    "aria-expanded", "data-expanded", "disclosure__indicator", "<button", "tabindex", 'role="button"',
+    "Live 预估", "已续接", "句交流", "已合并", "看进度", "已完成。", "另外", "t-a1", "蓝钥匙",
+  ];
+  ok(render(<VoiceCallSummaryCard summary={sum} />),
+    ['data-voice-call-id="call_demo_001"', HL, "kulo-voice-summary-note", "<time", "14:05"], hidden);
   const continued: VoiceCallSummaryView = {
     ...sum, video: true, resumed: true, segmentCount: 3, callIds: ["call_demo_001", "call_demo_002", "call_demo_003"],
     brief: "用户提到 看进度\nKulo 回复 已完成。", usage: { seconds: 192, estimatedUsd: 0.31415 },
+    turnCount: 3, delegatedTicketIds: ["t-a1", "t-b2"],
   };
-  const collapsedHtml = render(<VoiceCallSummaryCard summary={continued} topicId="root" agentName="Momo" />);
-  ok(collapsedHtml,
-    ["视频通话 · 3分12秒", 'aria-expanded="false"', "6 句交流", "已合并 3 段通话", "Live 预估 $0.3141"],
-    ["视频通话 · 已续接", "Kulo 回复", "kulo-voice-summary-preview", "你：看进度"]);
-  const expandedHtml = render(<VoiceCallSummaryCard summary={{ ...continued, turnCount: 3, delegatedTicketIds: ["t-a1", "t-b2"] }} topicId="root" agentName="Momo" defaultExpanded />);
-  ok(expandedHtml,
-    ['aria-expanded="true"', 'data-expanded="true"', "看进度", "已完成。", "另外", "未说完", "t-a1", "t-b2", "3 句交流", "2 项任务", "kulo-voice-summary-turns scrollbar", "kulo-voice-summary-footer", "已合并 3 段通话", "Live 预估 $0.3141"],
-    ["kulo-voice-summary-preview"]);
-  const zeroTurnHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_zero", durationMs: 4000, turnCount: 0, delegatedTicketIds: [] }} topicId="root" />);
-  ok(zeroTurnHtml, ['data-voice-call-id="call_zero"', "kulo-voice-summary-note", "语音通话 · 4秒"], ["aria-expanded", "disclosure__indicator", "0 句交流"]);
-  const zeroTurnBriefHtml = render(<VoiceCallSummaryCard summary={{ callId: "call_fact", durationMs: 8000, turnCount: 0, delegatedTicketIds: [], brief: "已确认 蓝钥匙在左手抽屉" }} topicId="root" defaultExpanded />);
-  ok(zeroTurnBriefHtml, ['data-voice-call-id="call_fact"', 'aria-expanded="true"', "语音通话 · 8秒", "已确认：蓝钥匙在左手抽屉"]);
+  ok(render(<VoiceCallSummaryCard summary={continued} />), ["视频通话 · 3分12秒", "14:05"], hidden);
+  ok(render(<VoiceCallSummaryCard summary={{ callId: "call_zero", durationMs: 4000, turnCount: 0, delegatedTicketIds: [] }} />),
+    ['data-voice-call-id="call_zero"', "kulo-voice-summary-note", "语音通话 · 4秒"], hidden);
+  ok(render(<VoiceCallSummaryCard summary={{ callId: "call_fact", durationMs: 8000, turnCount: 0, delegatedTicketIds: [], brief: "已确认 蓝钥匙在左手抽屉" }} createdAt={sum.endedAt} />),
+    ['data-voice-call-id="call_fact"', "语音通话 · 8秒", "14:05"], hidden);
   const rowHtml = render(
     <ConversationMessageRow
-      item={{ id: 42, role: "system_note", text: HL, voiceCallId: sum.callId, voiceSummary: sum }}
+      item={{ id: 42, role: "system_note", text: "看进度", voiceCallId: sum.callId, voiceSummary: sum,
+        parts: [{ partId: "legacy", type: "markdown", text: "通话原文" }] }}
       activeTopicId="root" agentName="Kulo" connected showProcess={false} outboxReady
       motionKey="42" animateEntry={false} editing={false} isLastPaused={false} resumingPaused={false}
       liveBusy={false} isLiveTurn={false}
@@ -291,13 +290,11 @@ it("voice bubbles, playback, summary & transcription", async () => {
       onRetrySubmission={noop} onEditSubmission={noop} onResumePaused={noop} onAdjustCard={noop}
     />,
   );
-  ok(rowHtml, ['data-message-id="42"', 'tabindex="-1"', "kulo-message-target"]);
-  eq(fmtPrev("用户提到 你好\nKulo 回复 在这里", "Momo"), "你：你好\nMomo：在这里");
+  ok(rowHtml, ['data-message-id="42"', 'tabindex="-1"', "kulo-message-target", HL], ["看进度", "通话原文", "aria-expanded", "<button"]);
   setLanguage("en");
-  eq([fmtHead(sum), fmtHead({ ...sum, turnCount: 1, delegatedTicketIds: ["T-1"] }), fmtPrev("用户提到 hi\nKulo 回复 ok", "Momo")],
-    ["Voice call · 3m 12s", "Voice call · 3m 12s", "You: hi\nMomo: ok"]);
-  ok(render(<VoiceCallSummaryCard summary={continued} topicId="root" agentName="Momo" defaultExpanded />),
-    ["6 turns", "3 segments", "Live est. $0.3141"]);
+  eq(fmtHead(sum), "Voice call · 3m 12s");
+  ok(render(<VoiceCallSummaryCard summary={continued} />),
+    ["Video call · 3m 12s", "14:05"], [...hidden, "turns", "segments", "Live est."]);
   setLanguage("zh-CN");
   const rec: VoiceRecording = { id: "rec-1", file: new File(["a"], "语音.webm", { type: WEBM }), duration: 5 };
   const asset = att({ id: "a-1", name: rec.file.name, size: 1, url: "/u/a-1" });
@@ -344,6 +341,25 @@ it("voice bubbles, playback, summary & transcription", async () => {
   const E2 = "模型未就绪";
   tr.mockResolvedValueOnce({ transcript: { text: "半", status: "failed", error: E2 } });
   await rej(E2);
+});
+
+it("keeps a voice delegation out of chat while preserving pending messages and ordinary replies", () => {
+  const busy = { busy: true, activeTools: [], queuedCount: 1, responseId: 2 };
+  const props = {
+    activeTopicId: "root", agentName: "Kulo", connected: true, showProcess: true, outboxReady: true,
+    pendingMessages: [u(3, "等待处理的消息", { delivery: "queued" })], pendingSubmissions: [],
+    viewingHistory: false, deliveryStatusNow: 0, animateMessageEntry: () => false, animateLiveEntry: false,
+    isEditingSubmission: () => false, onPreviewImage: noop, onReply: noop, onSideQuestion: noop, onNavigateReply: noop,
+    onRetrySubmission: noop, onEditSubmission: noop, onResumePaused: noop, onAdjustCard: noop,
+  };
+  const hidden = { ...busy, voiceDelegation: true as const };
+  const empty = render(<ConversationMessageList {...props} responseMessages={[]} live={hidden} />);
+  ok(empty, ["等待处理的消息"], ["kulo-thinking-indicator", 'data-role="assistant"', "kulo-chat-cat-avatar", "<article"]);
+  const messages = [as(1, "此前的回复", { responseId: 2 })];
+  const inline = render(<ConversationMessageList {...props} responseMessages={messages} live={{ ...hidden, streamingText: "后台分析" }} />);
+  ok(inline, ["此前的回复", "等待处理的消息"], ["后台分析", "kulo-thinking-indicator"]);
+  expect(render(<ConversationMessageList {...props} responseMessages={[]} live={busy} />)).toContain("kulo-thinking-indicator");
+  expect(render(<ConversationMessageList {...props} responseMessages={messages} live={{ ...busy, streamingText: "新回复" }} />)).toContain("新回复");
 });
 
 it("reply refs, sources, CSP, diagram, time & thinking", () => {
@@ -521,6 +537,14 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   ];
   const mergedCalls = consolidateVoiceCallSummaries(fragmented);
   expect(mergedCalls).toHaveLength(1);
+  expect(mergedCalls[0]!.voiceSummary?.brief).toBeUndefined();
+  expect(mergedCalls[0]!.voiceSummary?.turns).toBeUndefined();
+  const saved = callNote(11, { callId: "saved", durationMs: 3000, turnCount: 0, delegatedTicketIds: [], hasActivity: true, startedAt: t0 });
+  const legacy = callNote(12, { callId: "legacy", durationMs: 5000, turnCount: 0, delegatedTicketIds: [], brief: "已确认 蓝钥匙", startedAt: t0 + 5000 });
+  const savedCalls = consolidateVoiceCallSummaries([saved, legacy]);
+  expect(savedCalls[0]?.voiceSummary).toMatchObject({ durationMs: 8000, hasActivity: true });
+  expect(savedCalls[0]?.voiceSummary?.brief).toBeUndefined();
+  expect(consolidateVoiceCallSummaries(savedCalls)).toEqual(savedCalls);
   expect(mergedCalls[0]).toMatchObject({
     id: 3,
     voiceCallId: "c3",

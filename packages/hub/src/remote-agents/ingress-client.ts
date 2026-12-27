@@ -62,8 +62,26 @@ export function isAllowedBridgeTunnelSubpath(subpath: string): boolean {
   return ALLOWED_SUBPATH_RE.test(subpath);
 }
 
-const TUNNEL_HEARTBEAT_MS = 25_000;
+const TUNNEL_HEARTBEAT_MS = 45_000;
 const TUNNEL_PONG_TIMEOUT_MS = 10_000;
+const TUNNEL_RECONNECT_MAX_MS = 300_000;
+const TUNNEL_TOKEN_REUSE_MARGIN_MS = 60 * 60_000;
+
+interface CachedTunnelGrant {
+  relayBase: string;
+  routeId: string;
+  tunnelToken: string;
+  expiresAt: number;
+}
+
+function parseRetryAfterMs(raw: string | string[] | null | undefined, nowMs: number): number | undefined {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.max(0, Math.ceil(Number(trimmed) * 1000));
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? undefined : Math.max(0, parsed - nowMs);
+}
 
 export class RemoteBridgeIngressClient {
   readonly #o: RemoteBridgeIngressClientOptions;
@@ -78,6 +96,7 @@ export class RemoteBridgeIngressClient {
   #reconnectDelayMs = 1_000;
   #closed = false;
   #identity?: Ed25519Identity;
+  #cachedGrant?: CachedTunnelGrant;
   #epoch = 0;
 
   constructor(options: RemoteBridgeIngressClientOptions) {
@@ -173,6 +192,7 @@ export class RemoteBridgeIngressClient {
       });
     }
     this.#config = await this.#o.saveConfig(normalized);
+    this.#cachedGrant = undefined;
     this.#lastError = undefined;
     await this.#reconcileConnection();
     return this.getStatus();
@@ -181,6 +201,7 @@ export class RemoteBridgeIngressClient {
   async close(): Promise<void> {
     this.#closed = true;
     this.#epoch += 1;
+    this.#cachedGrant = undefined;
     this.#teardownSocket();
   }
 
@@ -204,7 +225,8 @@ export class RemoteBridgeIngressClient {
       }
       if (this.#pongTimer) return;
       try {
-        ws.send("ping");
+        // RFC 6455 protocol ping: zero DO wakeups and zero 20:1 request billing on Cloudflare Hibernation.
+        ws.ping();
       } catch {
         ws.terminate();
         return;
@@ -277,57 +299,82 @@ export class RemoteBridgeIngressClient {
     if (this.#closed || myEpoch !== this.#epoch) return;
     const relayBase = (this.#config.relayUrl?.trim() || P.DEFAULT_OFFICIAL_BRIDGE_RELAY_URL).replace(/\/+$/, "");
     const policy = remoteUrlPolicy(this.#o.allowPrivateNetwork);
+    let retryAfterMs: number | undefined;
     try {
-      const identity = await this.#loadOrCreateIdentity();
-      const hubId = this.#o.hubId() || "kulo-hub";
-      const chRes = await hubFetch(`${relayBase}/v1/tunnels/challenge`, {
-        method: "POST",
-        json: { hubId },
-        timeoutMs: 10_000,
-        baseFetch: this.#o.baseFetch,
-        policy,
-        redact: this.#o.redact,
-      });
-      if (!chRes.ok) throw new Error(`Relay challenge failed (HTTP ${chRes.status})`);
-      const chBody = JSON.parse(await readBoundedResponseText(chRes, 16_384)) as { challenge?: string };
-      if (!chBody.challenge) throw new Error("Relay challenge missing");
+      const nowMs = this.#now();
+      let routeId: string;
+      let tunnelToken: string;
+      const reusable = this.#cachedGrant
+        && this.#cachedGrant.relayBase === relayBase
+        && (!this.#config.routeId || this.#cachedGrant.routeId === this.#config.routeId)
+        && (this.#cachedGrant.expiresAt - nowMs) > TUNNEL_TOKEN_REUSE_MARGIN_MS;
+      if (reusable) {
+        routeId = this.#cachedGrant!.routeId;
+        tunnelToken = this.#cachedGrant!.tunnelToken;
+      } else {
+        const identity = await this.#loadOrCreateIdentity();
+        const hubId = this.#o.hubId() || "kulo-hub";
+        const chRes = await hubFetch(`${relayBase}/v1/tunnels/challenge`, {
+          method: "POST",
+          json: { hubId },
+          timeoutMs: 10_000,
+          baseFetch: this.#o.baseFetch,
+          policy,
+          redact: this.#o.redact,
+        });
+        if (!chRes.ok) {
+          retryAfterMs = parseRetryAfterMs(chRes.headers.get("retry-after"), this.#now());
+          throw new Error(`Relay challenge failed (HTTP ${chRes.status})`);
+        }
+        const chBody = JSON.parse(await readBoundedResponseText(chRes, 16_384)) as { challenge?: string };
+        if (!chBody.challenge) throw new Error("Relay challenge missing");
 
-      const timestamp = this.#now();
-      const payload = `kulo-bridge-register-v1\n${chBody.challenge}\n${hubId}\n${timestamp}`;
-      const signature = sign(null, Buffer.from(payload, "utf8"), identity.privateKeyObj).toString("base64url");
-      const regRes = await hubFetch(`${relayBase}/v1/tunnels/register`, {
-        method: "POST",
-        json: {
-          hubId,
-          challenge: chBody.challenge,
-          timestamp,
-          publicKeySpki: identity.publicKeySpkiB64Url,
-          signature,
-          ...(this.#config.routeId ? { preferredRouteId: this.#config.routeId } : {}),
-        },
-        timeoutMs: 10_000,
-        baseFetch: this.#o.baseFetch,
-        policy,
-        redact: this.#o.redact,
-      });
-      if (!regRes.ok) throw new Error(`Relay registration failed (HTTP ${regRes.status})`);
-      const regBody = JSON.parse(await readBoundedResponseText(regRes, 16_384)) as {
-        routeId?: string;
-        tunnelToken?: string;
-      };
-      if (!regBody.routeId || !regBody.tunnelToken) throw new Error("Relay registration response incomplete");
-      if (this.#closed || myEpoch !== this.#epoch) return;
+        const timestamp = this.#now();
+        const payload = `kulo-bridge-register-v1\n${chBody.challenge}\n${hubId}\n${timestamp}`;
+        const signature = sign(null, Buffer.from(payload, "utf8"), identity.privateKeyObj).toString("base64url");
+        const regRes = await hubFetch(`${relayBase}/v1/tunnels/register`, {
+          method: "POST",
+          json: {
+            hubId,
+            challenge: chBody.challenge,
+            timestamp,
+            publicKeySpki: identity.publicKeySpkiB64Url,
+            signature,
+            ...(this.#config.routeId ? { preferredRouteId: this.#config.routeId } : {}),
+          },
+          timeoutMs: 10_000,
+          baseFetch: this.#o.baseFetch,
+          policy,
+          redact: this.#o.redact,
+        });
+        if (!regRes.ok) {
+          retryAfterMs = parseRetryAfterMs(regRes.headers.get("retry-after"), this.#now());
+          throw new Error(`Relay registration failed (HTTP ${regRes.status})`);
+        }
+        const regBody = JSON.parse(await readBoundedResponseText(regRes, 16_384)) as {
+          routeId?: string;
+          tunnelToken?: string;
+          expiresAt?: number;
+        };
+        if (!regBody.routeId || !regBody.tunnelToken) throw new Error("Relay registration response incomplete");
+        if (this.#closed || myEpoch !== this.#epoch) return;
+        routeId = regBody.routeId;
+        tunnelToken = regBody.tunnelToken;
+        if (typeof regBody.expiresAt === "number" && Number.isSafeInteger(regBody.expiresAt)) {
+          this.#cachedGrant = { relayBase, routeId, tunnelToken, expiresAt: regBody.expiresAt };
+        }
+      }
 
-      if (this.#config.routeId !== regBody.routeId) {
-        this.#config = await this.#o.saveConfig({ ...this.#config, routeId: regBody.routeId });
+      if (this.#config.routeId !== routeId) {
+        this.#config = await this.#o.saveConfig({ ...this.#config, routeId });
       }
       const wsUrl = new URL(`${relayBase}/v1/tunnels/ws`);
       wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-      wsUrl.searchParams.set("routeId", regBody.routeId);
+      wsUrl.searchParams.set("routeId", routeId);
 
       await new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(wsUrl.href, {
-          headers: { "x-kulo-tunnel-token": regBody.tunnelToken! },
+          headers: { "x-kulo-tunnel-token": tunnelToken },
           handshakeTimeout: 10_000,
         });
         this.#ws = ws;
@@ -345,8 +392,32 @@ export class RemoteBridgeIngressClient {
           this.#startHeartbeat(ws);
           resolve();
         });
+        ws.on("pong", () => {
+          if (this.#pongTimer) {
+            clearTimeout(this.#pongTimer);
+            this.#pongTimer = null;
+          }
+        });
         ws.on("message", (data) => {
           void this.#handleTunnelFrame(ws, data.toString("utf8"));
+        });
+        ws.once("unexpected-response", (_req, res) => {
+          if (this.#ws === ws) {
+            this.#clearHeartbeat();
+            this.#ws = undefined;
+          }
+          const status = res.statusCode ?? 0;
+          if (status === 401 || status === 403) this.#cachedGrant = undefined;
+          if (status === 429 || status === 503) {
+            retryAfterMs = parseRetryAfterMs(res.headers["retry-after"], this.#now());
+          }
+          res.resume();
+          const err = new Error(`Relay WebSocket rejected (HTTP ${status})`);
+          this.#lastError = this.#o.redact(err.message);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
         });
         ws.once("error", (err) => {
           this.#lastError = this.#o.redact(err.message);
@@ -355,11 +426,12 @@ export class RemoteBridgeIngressClient {
             reject(err);
           }
         });
-        ws.once("close", () => {
+        ws.once("close", (code) => {
           if (this.#ws === ws) {
             this.#clearHeartbeat();
             this.#ws = undefined;
           }
+          if (code === 4001 || code === 4003) this.#cachedGrant = undefined;
           this.#connected = false;
           if (!this.#closed && myEpoch === this.#epoch) {
             this.#scheduleReconnect(myEpoch);
@@ -370,15 +442,20 @@ export class RemoteBridgeIngressClient {
       this.#connected = false;
       this.#lastError = this.#o.redact(err instanceof Error ? err.message : String(err));
       if (!this.#closed && myEpoch === this.#epoch) {
-        this.#scheduleReconnect(myEpoch);
+        this.#scheduleReconnect(myEpoch, retryAfterMs);
       }
     }
   }
 
-  #scheduleReconnect(myEpoch: number): void {
+  #scheduleReconnect(myEpoch: number, minDelayMs?: number): void {
     if (this.#reconnectTimer || this.#closed || myEpoch !== this.#epoch) return;
-    const delay = this.#reconnectDelayMs;
-    this.#reconnectDelayMs = Math.min(this.#reconnectDelayMs * 2, 30_000);
+    const base = this.#reconnectDelayMs;
+    this.#reconnectDelayMs = Math.min(this.#reconnectDelayMs * 2, TUNNEL_RECONNECT_MAX_MS);
+    const jittered = Math.round(base * (0.75 + Math.random() * 0.5));
+    const delay = Math.min(
+      TUNNEL_RECONNECT_MAX_MS,
+      Math.max(jittered, minDelayMs ?? 0),
+    );
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       void this.#connectOfficialRelay(myEpoch);

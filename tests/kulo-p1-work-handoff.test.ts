@@ -269,6 +269,59 @@ async function openTriEngineHub(opts: {
 }
 
 describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailbox Continuity", () => {
+  const callLoopbackTool = async (turn: FakeAcpTurnContext, name: string, args: Record<string, unknown>) => {
+    if (!turn.mcpUrl || !turn.mcpAuth) throw new Error("Missing loopback MCP server");
+    const res = await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, {
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+    });
+    const body = res.body as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+    const text = body.result?.content?.[0]?.text ?? "";
+    return { isError: Boolean(body.result?.isError), text, json: (() => { try { return JSON.parse(text); } catch { return undefined; } })() };
+  };
+
+  it("grounds personal feedback in a real ACP turn, fences its scope, then allows a change of mind", async () => {
+    const subject = "面试";
+    const pref = "- 以后少问我「面试」的结果。", prior = "# 主动提醒偏好\n- 暂停早报";
+    const prompts: string[] = [], results: { isError: boolean; text: string }[] = [];
+    const { hub, setBrainProvider } = await openTriEngineHub({
+      onAcpTurn: async (turn, n) => {
+        prompts.push(turn.promptText);
+        const update = async (content: string) => {
+          const read = await callLoopbackTool(turn, "kulo_schedule", { action: "prefs_read" });
+          const version = read.json.version;
+          results.push(await callLoopbackTool(turn, "kulo_schedule", {
+            action: "prefs_write", content, summary: "互动调整",
+            directory_revision: version.directoryRevision, expected_sha256: version.sha256 ?? "missing",
+            expected_preferences_revision: read.json.proactivePreferencesRevision,
+          }));
+        };
+        if (n === 2) {
+          await update(prior + "\n- 暂停所有主动提醒");
+          await update(prior + "\n- 以后少问我「旅游」的结果。");
+          await update(prior + "\n- 别再问我「面试」了。");
+          await update(pref);
+          await update(prior + "\n" + pref);
+        } else if (n === 3) await update(prior);
+        turn.emitText(n === 1 ? "下午那场面试怎么样了？" : "OK");
+        turn.finish("end_turn");
+      },
+    });
+    await setBrainProvider("acp:antigravity");
+    const file = "proactive-preferences.md";
+    const before = await hub.identityFiles.read(file);
+    await hub.identityFiles.saveProactivePreferences({ expected: before.version, content: prior, summary: "已有偏好" });
+    for (const request of ["今天出门了", "以后少问我这个，记下来", subject + "这件事以后可以再问我了"]) {
+      await sendAndWait(hub, request, { topicId: "root" });
+      await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
+    }
+    expect(prompts[1]?.includes('kulo_schedule(action="prefs_read")')).toBe(true);
+    expect(prompts[1]?.includes('kulo_schedule(action="prefs_write")')).toBe(true);
+    expect(results.map((r) => r.isError)).toEqual([true, true, true, true, false, false]);
+    expect(prompts[2]?.includes("- 少问我这个，记下来")).toBe(false);
+    expect(prompts[2]?.includes(pref)).toBe(true);
+    expect((await hub.identityFiles.read(file)).content).toBe(prior);
+  });
+
   it("1. Four-tier handoff: record preserves owed & prevents re-flow, attach_next stays private, wake_owner handles Kulo vs Member dual scenarios, deliver arbitrates tracks", async () => {
     const { harness, rootConv, rootCid, coderCid } = await openBareHarness();
     const now = 1_760_000_000_000;
@@ -602,7 +655,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       content: "# 主动提醒偏好\n- 22:30 到 08:00 静默免打扰\n- 关于「秘密代号朱雀」以后别提醒\n",
       summary: "写入主动偏好",
     });
-    await hub.personality.forgetFromRelationship("秘密代号朱雀", "用户要求遗忘");
+    await hub.personality.forgetFromPersonalDocs("秘密代号朱雀", "用户要求遗忘");
     for (const provider of ["acp:antigravity", "acp:pi"] as const) {
       await setBrainProvider(provider);
       const beforeIdx = seenMainBrainPayloads.length;
@@ -1695,16 +1748,6 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     let scenario: "transfer" | "prefs_flow" | "ui_block" = "transfer";
     const mcpResults: Record<string, unknown> = {};
 
-    const callLoopbackTool = async (turn: FakeAcpTurnContext, name: string, args: Record<string, unknown>) => {
-      if (!turn.mcpUrl || !turn.mcpAuth) throw new Error("Missing loopback MCP server");
-      const res = await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, {
-        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
-      });
-      const body = res.body as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
-      const text = body.result?.content?.[0]?.text ?? "";
-      return { isError: Boolean(body.result?.isError), text, json: (() => { try { return JSON.parse(text); } catch { return undefined; } })() };
-    };
-
     const { hub, setBrainProvider } = await openTriEngineHub({
       onAcpTurn: async (turn) => {
         if (scenario === "transfer") {
@@ -1767,7 +1810,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
 
     // (b) Real external MCP `kulo_schedule(prefs_read / prefs_write)` writes CAS preferences, bumps `proactivePreferencesRevision`,
     //     and filters tombstoned `forgottenTerms` on read!
-    await hub.personality.forgetFromRelationship("绝密代号玄武", "用户要求遗忘");
+    await hub.personality.forgetFromPersonalDocs("绝密代号玄武", "用户要求遗忘");
     scenario = "prefs_flow";
     await sendAndWait(hub, "帮我把直播带货加入免打扰偏好", { topicId: "root" });
     await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
@@ -2399,7 +2442,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
         relayAssistant: JSON.parse(JSON.stringify(st.topics!.root!.assistant)),
       };
     }, BG);
-    await hub.personality.forgetFromRelationship("绝密废案青龙", "用户要求彻底遗忘青龙专项");
+    await hub.personality.forgetFromPersonalDocs("绝密废案青龙", "用户要求彻底遗忘青龙专项");
 
     // Transfer `realTid` `"owner"` to Kulo while Kulo is on `acp:pi`, verify:
     // 1) `kulo_tasks(status)` sees `realTid` and NEVER leaks `"绝密废案青龙"`!
@@ -5348,7 +5391,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     void rootConv;
   });
 
-  it("22. Gate 2-4 R10 (#398 Astra R9 P2-03 #3.1 & #3.2: ProactiveDeliveryRecord durable deferredDraftText/deferredDisposition metadata & project-topic personal relationship forgottenTerms union on attach_next)", async () => {
+  it("22. Gate 2-4 R10 (#398 Astra R9 P2-03 #3.1 & #3.2: ProactiveDeliveryRecord durable deferredDraftText/deferredDisposition metadata & project-topic personal forgottenTerms union on attach_next)", async () => {
     const { harness, rootCid } = await openBareHarness();
     const projConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
     const projCid = Number(projConv.id);
@@ -5411,7 +5454,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(defSnap2.records[defKeyB]?.deferredDraftText).toBeUndefined();
     expect(defSnap2.records[defKeyB]?.deferredSupplementaryEventIds).toBeUndefined();
 
-    // --- 2. P2-03 #3.2: Project topic (`projectId !== null`) MUST revoke `attach_next` items matching personal (`projectId = null`, relationship.md) `forgottenPreferences` across `summary` AND `why`! ---
+    // --- 2. P2-03 #3.2: Project topic (`projectId !== null`) MUST revoke `attach_next` items matching personal (`projectId = null`) `forgottenPreferences` across `summary` AND `why`! ---
     await harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
       const projDoc = await tx.doc(KuloProjectsDoc);
@@ -5454,7 +5497,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     );
     expect(selBeforeForget.ids).toEqual(["att-r10-proj-summary", "att-r10-proj-why", "att-r10-proj-clean"]);
 
-    // Delete personal preference from `relationship.md` -> writes `forgottenPreferences` with `projectId: null` (while `forgottenTerms` is empty and project `proj-r10-dolphin` has no project-scoped forgotten preference):
+    // Delete personal preference -> writes `forgottenPreferences` with `projectId: null` (while `forgottenTerms` is empty and project `proj-r10-dolphin` has no project-scoped forgotten preference):
     await harness.commit(async (tx) => {
       const pDoc = await tx.doc(PersonalityDoc);
       pDoc.forgottenTerms = [];

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="dark" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -13,7 +13,7 @@
       (function () {
         try {
           var raw = localStorage.getItem("kulo:appearance");
-          var mode = "system";
+          var mode = "dark";
           if (raw) {
             if (raw === "light" || raw === "dark" || raw === "system") {
               mode = raw;

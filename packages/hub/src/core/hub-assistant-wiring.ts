@@ -1,3 +1,5 @@
+import { affectedScheduleCount } from "../schedule-quiet.js";
+import { assertQuietToolTurn, effectiveQuietHours, QuietPolicyError, saveQuietHours } from "../quiet-policy.js";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Conversation, ConversationId, JsonObject } from "@earendil-works/pi-durable";
@@ -11,7 +13,7 @@ import { AssistantProactiveWakeService, submitWakeOrContextOnly } from "../assis
 import { isCriticalSafetyAlert } from "../assistant-proactive-guard.js";
 import {
   AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState, isAssistantAppActive,
-  listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
+  listEffectiveWatchRules,  updateWatchRuleInDoc, type AssistantDurableState,
 } from "../assistant-state.js";
 import { BackstageBudgetDoc } from "../backstage-review.js";
 import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../chat-control.js";
@@ -59,6 +61,7 @@ import { compact } from "./validation.js";
 const BG = BACKGROUND_CONTEXT;
 
 export interface HubAssistantWiringState {
+  readonly quietDelivery: import("../quiet-delivery.js").HubQuietDelivery;
   readonly activeRootConversation: Conversation;
   readonly closed: boolean;
   readonly recovering: boolean;
@@ -88,6 +91,7 @@ export interface HubAssistantWiringDeps {
 }
 
 export interface HubAssistantAssembly {
+  quietLarkBinding: (profile: string) => { deviceId: string; accountFingerprint: string; epoch: string } | undefined;
   assistantLedger: AssistantLedger;
   ambientModel: AmbientModelService;
   sparkMail: SparkMailService;
@@ -220,6 +224,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
 
   const haLanAudio = new HaLanAudioRelay();
   const homeAssistant = new HomeAssistantService({
+    canAnnounce: () => _rt.quietDelivery.canAlert(), prepareDeviceAlert: input => _rt.quietDelivery.prepareDeviceAlert(input),
     vault: cm.localVault, ledger: assistantLedger, stateDir: config.stateDir, lanAudioRelay: haLanAudio, redact: redactAsst,
     rememberToken: token => cm.rememberSecrets([token]),
     actionBinding: () => homeAssistantActionBinding(rt),
@@ -266,6 +271,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     onTopicsChanged: (ts: P.TopicSummary[]) => lazy.topics().emitTopics(ts),
     canEmitNotification: () => deps.hasNotificationListeners(),
     emitNotification: (ev: P.MainSessionNotificationEvent): boolean => {
+      if (!_rt.quietDelivery.allowsLocal()) return false;
       let delivered = false;
       emit((l) => {
         if (typeof l.onNotification === "function") {
@@ -348,6 +354,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       uploads.bindAttachments([asset], `conversation:${convId}`, "assistant:home-assistant");
       return asset;
     },
+    considerUrgency: (id, target, ids, needsRule, approved) => _rt.quietDelivery.consider(id, target, ids, needsRule, approved),
     executeProactiveWake: (input) => superagent.executeCoordinatorWake(input),
     onBackgroundActivitySettled: (tid) => superagent.maybeScheduleQuietTending(tid),
     reconcileProactiveDeliveries: (ctx) => assistantProactiveWake.reconcilePendingDeliveries(ctx).then(() => {}),
@@ -377,7 +384,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   const assistantWatchRules: AssistantWatchRuleHost = {
     list: async () => {
       const s = await snapAsst();
-      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours, mutedApps: s?.mutedApps ? [...s.mutedApps] : [] });
+      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: effectiveQuietHours(s?.quietHours), mutedApps: s?.mutedApps ? [...s.mutedApps] : [] });
     },
     create: (draft) => harness.commit(async (tx) => {
       const doc = await tx.doc(AssistantDoc);
@@ -396,12 +403,20 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       return rule;
     }, BG),
     remove: (ruleId) => commitAsst((doc) => deleteWatchRuleInDoc(doc, ruleId)),
-    setQuietHours: async (qh) => {
-      const next = await commitAsst((doc) => setQuietHoursInDoc(doc, qh));
+    setQuietHours: async (qh, turn) => {
+      const { next, affectedSchedules } = await harness.commit(async tx => {
+        if (!asstShared.canMutateState()) throw new QuietPolicyError(409, "quiet_busy", "Hub 正在切换，请稍后重试。");
+        const doc = await tx.doc(AssistantDoc);
+        if (turn) await assertQuietToolTurn(tx, turn, qh, doc.quietHours);
+        const next = saveQuietHours(doc, qh);
+        return { next, affectedSchedules: await affectedScheduleCount(tx, next) };
+      }, BG);
+      _rt.quietDelivery.changed(next);
+      emit(l => l.onQuietHours?.(next));
       if (asstShared.canMutateState()) {
-        await assistantProactiveWake.reconcilePendingDeliveries(BG).catch(() => {});
+        await assistantProactiveWake.reconcilePendingDeliveries(BG).catch(e => console.warn("[QuietHours] reconcile", e instanceof Error ? e.name : "error"));
       }
-      return next;
+      return { ...next, affectedSchedules };
     },
   };
 
@@ -732,6 +747,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     reconcileOwnerWakes: (ctx) => reconcileOwnerWakes(ctx),
     canMutateState: asstShared.canMutateState,
     sleepActive: () => rt.memoryRuntime.builtinMemory.sleepActive,
+    memoryActive: () => rt.memoryRuntime.builtinMemory.isEffectiveActive(),
     isForegroundBusy: () => lazy.voiceCalls().hasActiveCalls() || lazy.topics().inspectBusyTopics().length > 0,
     isVoiceCallActive: asstShared.isVoiceCallActive,
     getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
@@ -747,6 +763,10 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
 
   return {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
+    quietLarkBinding(profile) {
+      const binding = devices.get(profile), epoch = devices.epoch(profile);
+      return binding && epoch ? { deviceId: binding.deviceId, accountFingerprint: binding.accountFingerprint, epoch } : undefined;
+    },
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
     assistantWatchRules, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
   };

@@ -14,13 +14,14 @@ export interface HubAuthorityDevices {
   readonly enabled: boolean; readonly localNodeId: string;
   authenticateClient(token: string | undefined): string | undefined;
   isLocalPrincipal(id: string): boolean; isActivePairedPrincipal(id: string): boolean;
+  mobileIdentity?(id: string): { platform?: string } | undefined;
   isMobilePrincipal(id: string): boolean; isSshPrincipal(id: string): boolean;
 }
 export interface HubRequestAuthority {
   readonly principalId: string | undefined; readonly authSource: "bearer" | "query" | undefined;
   readonly isDirectLoopback: boolean; readonly isSameOrigin: boolean; readonly isHubLocalDisplay: boolean;
   readonly isTrustedPairedPeer: boolean; readonly hasOwnerHubControl: boolean; readonly hasSecureOwnerTransport: boolean;
-  readonly isMobilePrincipal: boolean; readonly isVerifiedMobileConnector: boolean; readonly isTrustedMobilePeer: boolean;
+  readonly mobilePlatform?: string; readonly isMobilePrincipal: boolean; readonly isVerifiedMobileConnector: boolean; readonly isTrustedMobilePeer: boolean;
   readonly canManageDevices: boolean; readonly isSshPrincipal: boolean;
   readonly canManageStandby: boolean; readonly canManagePublicAccess: boolean;
 }
@@ -107,6 +108,7 @@ export function resolveHubRequestAuthority(input: {
   const isTrustedMobilePeer = isVerifiedMobileConnector && isSameOrigin && isActivePaired && isMobilePrincipal && credOk;
   return {
     principalId, authSource, isDirectLoopback, isSameOrigin, isHubLocalDisplay, isTrustedPairedPeer,
+    mobilePlatform: isMobilePrincipal ? devices.mobileIdentity?.(principalId)?.platform : undefined,
     hasOwnerHubControl, hasSecureOwnerTransport, isMobilePrincipal, isVerifiedMobileConnector, isTrustedMobilePeer,
     canManageDevices: hasOwnerHubControl || isTrustedMobilePeer, isSshPrincipal,
     canManageStandby: hasOwnerHubControl && !isSshPrincipal,

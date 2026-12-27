@@ -257,7 +257,7 @@ export async function settleCardWatchRulesInTx(
   const topic = stateDoc.topics?.[p.topicId];
   let prefsText = "";
   let prefsFailed = Boolean(p.prefsReadFailed);
-  if (!p.isCritical && !prefsFailed) {
+  if (!prefsFailed) {
     try {
       prefsText = (await resolveProactivePreferencesTextInTx(tx, {
         explicitText: p.proactivePreferencesText, ledgerDbPath: p.ledgerDbPath, projectId: topic?.projectId,
@@ -272,19 +272,17 @@ export async function settleCardWatchRulesInTx(
       ruleId: r.id, topicId: p.topicId, now: p.now, recordedVersion: ruleVersion(r),
     }),
   );
-  const effQuiet = p.isCritical
-    ? { quiet: false, nextEffectiveWakeAt: null }
-    : evaluateEffectiveQuietWindow({
+  const effQuiet = evaluateEffectiveQuietWindow({
         nowMs: p.now, quietHours: doc.quietHours, proactivePreferencesText: prefsText,
         isCritical: false, isWatchRule: hasQuietExemptRule, timezone: doc.quietHours?.timezone,
       });
-  const prefEval = p.isCritical || prefsFailed
+  const prefEval = prefsFailed
     ? { allowed: true, action: "allow" as const }
     : evaluateProactivePreferencesText(prefsText, {
         track: effTrack, isCritical: false, topicId: p.topicId, topicTitle: topic?.title,
         sourceApp: p.sourceApp, title: p.title, summary: p.summary, nowMs: p.now, timezone: doc.quietHours?.timezone,
       });
-  const txQuiet = !p.isCritical && (prefsFailed || effQuiet.quiet || prefEval.action === "defer_quiet_hours");
+  const txQuiet = (prefsFailed || effQuiet.quiet || prefEval.action === "defer_quiet_hours");
   if (!liveRules.length) return { quietDeferred: txQuiet, pendingDeliveries: [], continuousRules: [] };
 
   const allRuleIds = liveRules.map((r) => r.id);
@@ -484,7 +482,7 @@ export async function deliverOrDeferCardAlert(
     ensureAssistantState(doc);
     let prefsText = "";
     const topic = st.topics?.[p.targetTopicId];
-    if (!p.isCritical && !prefsReadFailed) {
+    if (!prefsReadFailed) {
       try {
         prefsText = (await resolveProactivePreferencesTextInTx(tx, {
           explicitText: explicitPrefs, ledgerDbPath: p.ledgerDbPath, projectId: topic?.projectId,
@@ -512,7 +510,7 @@ export async function deliverOrDeferCardAlert(
         }),
       ).length;
     }
-    if (!p.isCritical) {
+    {
       if (!prefsReadFailed) {
         const prefEval = evaluateProactivePreferencesText(prefsText, {
           track: p.track, isCritical: false, topicId: p.targetTopicId, topicTitle: topic?.title,

@@ -9,7 +9,7 @@ import { redactSensitiveText } from "@kulo/protocol";
 import { extractRawUserQuery, formatMemoryDate, isRealUserEntry } from "./builtin-memory-entries.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
-import { isChitchatRecallQuery } from "./memory-text-tokens.js";
+import { shouldSkipAutoRecall } from "./memory-text-tokens.js";
 import { requestedQuoteSubject } from "./authorized-history-request.js";
 import { resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
@@ -149,7 +149,7 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     const userEntries = [...(page?.items ?? [])].reverse().filter((e: EntryRecord) => wanted.has(Number(e.id)) && isRealUserEntry(e));
     if (!userEntries.length) return undefined;
     const query = userEntries.map(extractRawUserQuery).filter(Boolean).join("\n").slice(0, MAIN_BRAIN_AUTO_RECALL.maxQueryChars);
-    if (isChitchatRecallQuery(query) || isShortDeicticFollowUp(query)) return undefined;
+    if (shouldSkipAutoRecall(query) || isShortDeicticFollowUp(query)) return undefined;
     return { cid, key: ids.join(","), query };
   };
 

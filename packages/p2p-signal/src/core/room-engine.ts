@@ -62,6 +62,7 @@ export interface SignalSocketAttachment {
   deviceHash: string; grantGeneration: number; roomEpoch: number; clusterEpoch: number;
   exp: number; winStart: number; msgCount: number; attempts: Record<string, number>;
   dialExp?: number; dialAttemptId?: string;
+  recentHubNonces?: Array<[string, number]>;
 }
 export interface PersistedRoomMeta { maxClusterEpoch: number; minRoomEpoch: number; revokedGrants: Record<string, number> }
 export interface PersistedPairingSession {
@@ -83,6 +84,7 @@ export interface SignalRoomHost {
 export interface ConnectPeerParams {
   kind: "room" | "pairing"; role: "hub" | "client"; roomId: string; hubId: string; spkiSHA256: string;
   deviceId?: string; deviceHash: string; grantGeneration: number; roomEpoch: number; clusterEpoch: number; exp: number;
+  hubProofNonce?: { nonce: string; expiresAt: number };
 }
 export interface RoomRevokeCommand {
   target?: { deviceHash: string; grantGeneration: number; expiresAt: number };
@@ -147,9 +149,41 @@ const makeAttachment = (p: ConnectPeerParams, now: number, exp: number, deviceId
 export class SignalRoomEngine {
   #metaCache?: PersistedRoomMeta;
   #alarmAt?: number;
+  readonly #recentHubNonces = new Map<string, number>();
   constructor(private readonly host: SignalRoomHost) {}
   #socks(tag?: string) { return this.host.getWebSockets(tag); }
   #peers(role: "hub" | "client") { return this.#socks(role === "hub" ? "role:client" : "role:hub"); }
+  #hydrateHubNonces(now: number): void {
+    for (const ws of this.#socks("role:hub")) {
+      const att = readAttachment(ws);
+      if (!Array.isArray(att?.recentHubNonces)) continue;
+      for (const entry of att.recentHubNonces) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "number" && entry[1] > now) {
+          const prev = this.#recentHubNonces.get(entry[0]) ?? 0;
+          if (entry[1] > prev) this.#recentHubNonces.set(entry[0], entry[1]);
+        }
+      }
+    }
+    for (const [n, exp] of this.#recentHubNonces) if (exp <= now) this.#recentHubNonces.delete(n);
+  }
+  consumeHubProofNonce(nonce: string, expiresAt: number, now = this.host.now()): boolean {
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) return false;
+    this.#hydrateHubNonces(now);
+    const existing = this.#recentHubNonces.get(nonce);
+    if (existing !== undefined && existing > now) return false;
+    this.#recentHubNonces.set(nonce, expiresAt);
+    while (this.#recentHubNonces.size > 64) {
+      const oldest = this.#recentHubNonces.keys().next().value;
+      if (oldest === undefined) break;
+      this.#recentHubNonces.delete(oldest);
+    }
+    return true;
+  }
+  #snapshotRecentHubNonces(now: number): Array<[string, number]> | undefined {
+    this.#hydrateHubNonces(now);
+    if (!this.#recentHubNonces.size) return undefined;
+    return Array.from(this.#recentHubNonces.entries()).slice(-8);
+  }
   async #readMeta(): Promise<PersistedRoomMeta> {
     return (this.#metaCache ??= (await this.host.storage.get<PersistedRoomMeta>(ROOM_META_KEY)) ?? defaultMeta());
   }
@@ -274,6 +308,8 @@ export class SignalRoomEngine {
         if (stale) return rejectPending(ws, S.WS_CLOSE_STALE_CLUSTER_EPOCH, "stale_cluster_epoch");
       }
       closeAll(this.#socks("role:hub"), S.WS_CLOSE_SESSION_REPLACED, "session_replaced");
+      const recent = this.#snapshotRecentHubNonces(now);
+      if (recent) state.recentHubNonces = recent;
       return this.#acceptAndInit(ws, ["role:hub"], state, meta.minRoomEpoch, now);
     }
     const deviceTag = `device:${p.deviceId!}`;

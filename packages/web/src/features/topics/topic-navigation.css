@@ -1,12 +1,13 @@
 @reference "../../kulo.css";
 
+.kulo-topic-tree { gap: 2px; }
 .kulo-topic-tree .kulo-topic-row {
   color: var(--foreground);
   --kulo-topic-action-size: 24px;
   --kulo-topic-action-gap: 0px;
   --kulo-topic-action-inset: 2px;
 }
-.kulo-topic-tree .kulo-topic-row[data-tree="topic"] { --kulo-topic-row-height: max(42px, var(--kulo-navigation-row-height)); }
+.kulo-topic-tree .kulo-topic-row[data-tree="topic"] { --kulo-topic-row-height: var(--kulo-nav-entry-height); }
 .kulo-topic-tree .kulo-topic-row[data-tree="item"] {
   margin-inline-start: 28px;
   padding-inline-start: 6px;
@@ -17,8 +18,8 @@
 }
 .kulo-topic-tree .kulo-topic-row[data-done="true"] .checkbox { opacity: .65; }
 .kulo-topic-tree .kulo-topic-disclosure {
-  width: 22px;
-  min-width: 22px;
+  width: var(--kulo-nav-leading);
+  min-width: var(--kulo-nav-leading);
   height: var(--kulo-control-height-compact);
   padding: 0;
 }
@@ -29,5 +30,5 @@
 
 @media (pointer: coarse) {
   .kulo-topic-tree .kulo-topic-row { --kulo-topic-action-size: 44px; }
-  .kulo-topic-tree .kulo-topic-disclosure { width: 36px; min-width: 36px; height: 44px; }
+  .kulo-topic-tree .kulo-topic-disclosure { height: 44px; }
 }

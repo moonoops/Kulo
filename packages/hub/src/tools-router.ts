@@ -10,7 +10,7 @@ import { compact } from "./core/validation.js";
 import { BACKUP_RESTORE_PAUSE_REASON, GoalConvergenceDoc } from "./goal-convergence.js";
 import { hasExplicitProactivePreferenceIntent, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import type { MemoryCallerContext } from "./memory-helpers.js";
-import { relationshipForModel, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
+import { filterForgottenMarkdown, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
 import {
   KULO_DISPATCH_DESCRIPTION, KULO_DISPATCH_EXECUTE_AT_DESCRIPTION, KULO_DISPATCH_GOAL_DESCRIPTION,
   KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION, KULO_STOP_DESCRIPTION,
@@ -132,7 +132,7 @@ export interface OrchestratorController {
   ): Promise<P.StagedWorkspaceApplyResult | Record<string, unknown>>;
   getBoardSnapshot(context: Context, originConversationId?: number): Promise<{ tickets: P.TicketCardView[]; slots: P.SlotSummary; envs: P.EnvNodeDescriptor[] }>;
   readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead>;
-  proposeIdentity(content: string, summary: string): Promise<P.IdentityProposal>;
+  proposeSoul(content: string, summary: string): Promise<P.SoulProposal>;
   readonly harness?: Harness;
   readonly identityFiles?: KuloIdentityFiles;
   onCheckBackScheduleChanged?(context: Context): Promise<void>;
@@ -143,7 +143,7 @@ export interface OrchestratorController {
     },
     source: { conversationId: number }, context: Context,
   ): Promise<P.IdentitySaved & { proactivePreferencesRevision: number }>;
-  getForgottenTerms?(projectId?: string, source?: "relationship"): Promise<ForgottenTermEntry[]>;
+  getForgottenTerms?(projectId?: string, source?: "personal" | "relationship"): Promise<ForgottenTermEntry[]>;
   forgetMemory?(
     term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal,
   ): Promise<MemoryForgetOutcome>;
@@ -301,6 +301,7 @@ export function createOrchestratorToolsExtension(
       });
       return H.jsonToolResult(compact({
         ticket_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
+        next_action: out.ticket.quietWarning && "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。",
         browser_session_inherited: out.browserSessionInherited,
         browser_session_inherit_reason: out.browserSessionInheritReason,
         blocked_by_pending_merge: out.blockedByPendingMerge ? {
@@ -509,76 +510,65 @@ export function createOrchestratorToolsExtension(
     },
   );
 
-  const identityReadTool = defMain(
-    "kulo_identity_read",
-    "Read Kulo's Identity Agreement ('identity-agreement.md') or Working Relationship ('relationship.md') "
-    + "(Orchestrator only). Identity changes require `kulo_identity_propose`. The user edits collaboration in Settings. "
-    + "关键词：读取身份协议 协作关系 身份文档 人设",
-    { file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) },
-    true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
-    async (a, api, ctx) => {
-      const readFloor = () => api.snapshot(WorkContinuityDoc, ctx).then((s) => s?.proactivePreferencesRevision ?? 0).catch(() => 0);
+  const soulReadTool = defMain(
+    "kulo_soul_read", "Read Kulo's SOUL.md. Changes require kulo_soul_propose and user review. 关键词 读取灵魂 人设",
+    { file: optEnum(["SOUL.md"] as const) },
+    true, "Only the Kulo Orchestrator may read SOUL.md.",
+    async (_a, api, ctx) => {
+      const data = await ctl.readIdentityFiles("SOUL.md");
+      if ("files" in data || data.file !== "SOUL.md") throw new Error("SOUL.md unavailable");
+      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_soul_propose"]);
+      return pretty({ ...data, lastBackup: null }, addTools.length ? { control: { addTools } } : undefined);
+    }, "safe",
+  );
+
+  const preferencesReadTool = defMain(
+    "kulo_proactive_preferences_read", "Read proactive-preferences.md before changing contact preferences. 关键词 主动提醒偏好 少问我 别再问 以后少联系 进度汇报 恢复 退订",
+    { file: optEnum([PROACTIVE_PREFERENCES_FILE] as const) },
+    true, "Only the Kulo Orchestrator may read proactive preferences.",
+    async (_a, api, ctx) => {
+      const readFloor = () => api.snapshot(WorkContinuityDoc, ctx).then((s) => s?.proactivePreferencesRevision ?? 0);
       const [data, state] = await Promise.all([
-        a.file === PROACTIVE_PREFERENCES_FILE && ctl.identityFiles
+        ctl.identityFiles
           ? ctl.identityFiles.read(PROACTIVE_PREFERENCES_FILE, { readRevisionFloor: readFloor })
-          : ctl.readIdentityFiles(a.file as P.IdentityFile | undefined),
+          : ctl.readIdentityFiles(PROACTIVE_PREFERENCES_FILE),
         api.snapshot(KuloStateDoc, ctx),
       ]);
+      if ("files" in data || data.file !== PROACTIVE_PREFERENCES_FILE) throw new Error("Preferences unavailable");
       const cid = Number(api.conversationId), topicId = state?.conversationToTopic?.[String(cid)];
       const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
-      const prefsFileMeta = "files" in data
-        ? data.files.find((f) => f.file === PROACTIVE_PREFERENCES_FILE)
-        : (data.file === PROACTIVE_PREFERENCES_FILE ? data : undefined);
-      const prefsRev = prefsFileMeta?.version.preferencesRevision ?? 0;
-      const turnInfo = prefsFileMeta ? await resolveLatestTurnUserEntry(cid, ctx) : undefined;
-      if (prefsFileMeta && turnInfo && !turnInfo.automatic) {
+      const preferencesRevision = data.version.preferencesRevision ?? 0;
+      const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
+      if (turnInfo && !turnInfo.automatic) {
         recordSingleUseTurnPrefsRead(cid, {
-          userEntryId: Number(turnInfo.entry.id),
-          directoryRevision: prefsFileMeta.version.directoryRevision,
-          sha256: prefsFileMeta.version.sha256,
-          preferencesRevision: prefsRev,
+          userEntryId: Number(turnInfo.entry.id), directoryRevision: data.version.directoryRevision,
+          sha256: data.version.sha256, preferencesRevision,
         });
       }
-      // Backup summaries can contain text since forgotten, even when listing documents.
-      const isPersonalDoc = !("files" in data) && (data.file === "relationship.md" || data.file === "proactive-preferences.md");
-      const current = "files" in data
-        ? {
-            ...data,
-            files: data.files.map((file) => ({
-              ...file, lastBackup: null,
-              ...(file.file === PROACTIVE_PREFERENCES_FILE
-                ? { version: { ...file.version, preferencesRevision: file.version.preferencesRevision ?? 0 }, proactivePreferencesRevision: file.version.preferencesRevision ?? 0 }
-                : {}),
-            })),
-          }
-        : {
-            ...data, lastBackup: null,
-            ...(data.file === PROACTIVE_PREFERENCES_FILE
-              ? { version: { ...data.version, preferencesRevision: prefsRev }, proactivePreferencesRevision: prefsRev }
-              : {}),
-            content: !isPersonalDoc ? data.content
-              : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "",
-          };
-      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_identity_write"]);
+      const current = {
+        ...data, lastBackup: null, version: { ...data.version, preferencesRevision },
+        proactivePreferencesRevision: preferencesRevision,
+        content: ctl.getForgottenTerms ? filterForgottenMarkdown(data.content, await ctl.getForgottenTerms(projectId, "personal")) : "",
+      };
+      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_proactive_preferences_write"]);
       return pretty(current, addTools.length ? { control: { addTools } } : undefined);
-    },
-    "safe",
+    }, "safe",
   );
 
-  const identityProposalTool = defMain(
-    "kulo_identity_propose",
-    "Propose a complete revised Identity Agreement as a reviewable diff without overwriting the active file; "
-    + "ask the user to review and confirm in Identity & Memory. 关键词：修改身份协议 人设提案 自我介绍 语气性格",
+  const soulProposalTool = defMain(
+    "kulo_soul_propose",
+    "Propose a complete revised SOUL.md as a reviewable diff without overwriting the active file; "
+    + "ask the user to review and confirm in Agents → Kulo → SOUL.md. 关键词：修改 SOUL 人设提案 自我介绍 语气性格",
     { content: reqStr(), summary: reqStr() },
     true, "Forbidden: only the Kulo Orchestrator may propose identity changes.",
-    async (a) => H.jsonToolResult({ proposal: await ctl.proposeIdentity(a.content, a.summary), requiresUserConfirmation: true }),
+    async (a) => H.jsonToolResult({ proposal: await ctl.proposeSoul(a.content, a.summary), requiresUserConfirmation: true }),
   );
 
-  const identityWriteTool = H.defineJsonTool({
-    name: "kulo_identity_write", deferred: true,
+  const preferencesWriteTool = H.defineJsonTool({
+    name: "kulo_proactive_preferences_write", deferred: true,
     description:
       "Update or roll back 'proactive-preferences.md' ONLY during a live root user turn when the user explicitly sets "
-      + "or unsubscribes durable proactive reminder preferences (quiet hours, muted topics, morning brief). "
+      + "or retracts ongoing contact preferences. Use the specific topic in quotes. Asking less never means mute all. Preserve unrelated entries. "
       + "Never call on single-card dismiss or automatic wake/worker turns. 关键词：写入主动提醒偏好 免打扰偏好 退订话题 静默时段",
     parameters: toolObj({
       file: strEnum([PROACTIVE_PREFERENCES_FILE] as const, "Only 'proactive-preferences.md' is writable via this tool."),
@@ -596,7 +586,7 @@ export function createOrchestratorToolsExtension(
       const poppedLease = singleUseReadPrefsByConv.get(cid);
       singleUseReadPrefsByConv.delete(cid);
       if (a.file !== PROACTIVE_PREFERENCES_FILE) {
-        return H.rawToolResult(H.toolErrorResult("kulo_identity_write 仅允许写入 proactive-preferences.md；身份约定请使用 kulo_identity_propose，协作关系请在设置中编辑。"));
+        return H.rawToolResult(H.toolErrorResult("kulo_proactive_preferences_write 仅允许写入 proactive-preferences.md；SOUL.md 请使用 kulo_soul_propose。"));
       }
       const main = await isMainOrchestratorApi(api, ctx);
       if (
@@ -640,20 +630,6 @@ export function createOrchestratorToolsExtension(
     },
   });
 
-  const relationshipUpdateTool = defMain(
-    "kulo_relationship_update",
-    "Legacy action. Cannot write relationship.md. Direct the user to edit and save Collaboration in Settings. "
-    + "关键词：更新协作关系 记住偏好 相处习惯 称呼背景",
-    {
-      content: reqStr(), summary: reqStr(), expected_directory_revision: num(),
-      expected_sha256: reqStr("Last read SHA-256, or 'missing'."),
-    },
-    true, "Forbidden: only the Kulo Orchestrator may access working relationship.",
-    async () => H.jsonToolResult({
-      saved: false, requiresUserConfirmation: true, message: "协作关系由用户在设置中编辑和保存。本次未写入。",
-    }),
-  );
-
   const expressionTool = defMain(
     "kulo_expression",
     "Update Kulo's live LED matrix avatar expression in the sidebar ('idle' | 'thinking' | 'working' | "
@@ -674,16 +650,15 @@ export function createOrchestratorToolsExtension(
     description:
       "Search, read, or update coordinator-verified Task Boards ('search' | 'read' | 'write'), or manage authorized "
       + "Work Continuity Goals, one-shot CheckBacks, unified Agenda, backstage review configuration, proactive why traces, Goal convergence waves, "
-      + "restored backup goal reconfirmation, and confirmed relationship.md evolution ('agenda' | 'create_goal' | "
+      + "restored backup goal reconfirmation ('agenda' | 'create_goal' | "
       + "'schedule_check_back' | 'control_check_back' | 'configure_backstage' | 'explain_proactive_why' | 'create_wave_plan' | "
-      + "'advance_wave_step' | 'reconfirm_restored_goal' | 'reconfirm_restored_wake' | 'cancel_frozen_wake' | 'propose_relationship_evolution' | 'confirm_relationship_evolution'). "
-      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 幕后审议授权 提醒原因 多波次收敛 备份恢复确认 冻结唤醒清理 协作关系演进 goal check_back agenda wave why relationship backstage",
+      + "'advance_wave_step' | 'reconfirm_restored_goal' | 'reconfirm_restored_wake' | 'cancel_frozen_wake'). "
+      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 幕后审议授权 提醒原因 多波次收敛 备份恢复确认 冻结唤醒清理 goal check_back agenda wave why backstage",
     parameters: toolObj({
       action: strEnum([
         "search", "read", "write", "agenda", "create_goal", "schedule_check_back", "control_check_back",
         "configure_backstage", "explain_proactive_why", "create_wave_plan", "advance_wave_step",
         "reconfirm_restored_goal", "reconfirm_restored_wake", "cancel_frozen_wake",
-        "propose_relationship_evolution", "confirm_relationship_evolution",
       ] as const),
       query: optStr("Search query."), include_archived: optBool("Include archived boards."),
       board_id: optStr("TaskBoard ID."), command_id: optStr("Idempotency key for write."),
@@ -720,11 +695,6 @@ export function createOrchestratorToolsExtension(
       cancel_wake: optBool("Cancel frozen wake when calling reconfirm_restored_goal with wake_key."),
       evidence_ids: optStrArr("Persisted ledger/ticket evidence IDs for Hub verification in advance_wave_step."),
       asset_ids: optStrArr("Managed upload asset IDs for Hub verification in advance_wave_step."),
-      facts_json: optStr("JSON array of confirmed facts for propose_relationship_evolution."),
-      proposed_content: optStr("Optional full markdown for propose_relationship_evolution."),
-      proposal_id: optStr("Proposal ID for confirm_relationship_evolution."),
-      expected_payload_hash: optStr("Required expected payloadHash for confirm_relationship_evolution."), proposed_patch_hash: optStr("Alias of expected_payload_hash."),
-      confirm_token: optStr("Required one-time confirmToken for confirm_relationship_evolution."),
     }),
     execute: async (a, api, ctx) => {
       const cid = Number(api.conversationId);
@@ -732,13 +702,8 @@ export function createOrchestratorToolsExtension(
         a.action === "configure_backstage" || a.action === "explain_proactive_why" || a.action === "create_wave_plan"
         || a.action === "advance_wave_step" || a.action === "reconfirm_restored_goal"
         || a.action === "reconfirm_restored_wake" || a.action === "cancel_frozen_wake"
-        || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
       ) {
         if (!ctl.handleSuperagentTool) return H.rawToolResult(H.toolErrorResult("Superagent 收敛与溯源服务未初始化。"));
-        const effPayloadHash = a.expected_payload_hash?.trim() || a.proposed_patch_hash?.trim();
-        if (a.action === "confirm_relationship_evolution" && (!a.proposal_id?.trim() || !a.confirm_token?.trim() || !effPayloadHash)) {
-          throw new KuloHttpError(403, "relationship_confirm_credentials_required", "confirm_relationship_evolution 必须提供非空 proposal_id、confirm_token 与 expected_payload_hash。");
-        }
         const [turnInfo, stSnap] = await Promise.all([resolveLatestTurnUserEntry(cid, ctx), api.snapshot(KuloStateDoc, ctx)]);
         const callerTopicId = stSnap?.conversationToTopic?.[String(cid)];
         const parseJsonField = <T>(raw: string | undefined, label: string): T | undefined => {
@@ -765,10 +730,7 @@ export function createOrchestratorToolsExtension(
           expectedOperationDigest: a.expected_operation_digest?.trim() || undefined,
           evidenceIds: a.evidence_ids, assetIds: a.asset_ids,
           resumeCheckBackDueAt: dueAt,
-          facts: parseJsonField<SuperagentToolInput["facts"]>(a.facts_json, "facts_json"),
-          proposedContent: a.proposed_content, summary: a.note?.trim() || a.goal?.trim() || undefined,
-          proposalId: a.proposal_id?.trim() || undefined, expectedPayloadHash: effPayloadHash || undefined,
-          confirmToken: a.confirm_token?.trim() || undefined,
+          summary: a.note?.trim() || a.goal?.trim() || undefined,
         }), ctx);
       }
       if (a.action === "search" || a.action === "read" || a.action === "write") {
@@ -870,7 +832,7 @@ export function createOrchestratorToolsExtension(
       ...(ctl.askUserForTicket ? [ticketAskUserTool] : []),
       ...(ctl.inspectStagedDiff ? [inspectStagedDiffTool] : []),
       ...(ctl.applyStagedChanges ? [applyStagedChangesTool] : []),
-      identityReadTool, identityProposalTool, identityWriteTool, relationshipUpdateTool, expressionTool,
+      soulReadTool, soulProposalTool, preferencesReadTool, preferencesWriteTool, expressionTool,
       createWebFetchTool({ getSearch, ...ctl.webFetchContext }),
       createWebSearchTool(getSearch), ...memoryForgetTools, ...builtinMemoryTools,
       ...(ctl.connections ? createConnectionTools(ctl.connections, "orchestrator") : []),

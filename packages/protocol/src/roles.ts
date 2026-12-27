@@ -207,22 +207,15 @@ export function areInternalRolesAtDefaults(roles: Readonly<Record<string, RolePr
   });
 }
 
-// --- Personality & Relationship Settings ---
+// --- Personality & Identity Settings ---
 
-export interface RelationshipUpdateSettings { enabled: boolean; intervalDays: number }
-export interface PersonalitySettings { relationshipUpdate: RelationshipUpdateSettings; recentWorkEnabled: boolean }
-export interface RelationshipUpdateStatus {
-  lastCheckedAt: number | null; lastUpdatedAt: number | null; nextRunAt: number | null;
-  lastResult: "never" | "unchanged" | "updated" | "skipped" | "error"; lastError?: string;
-}
-export interface IdentityProposal { id: string; content: string; summary: string; expected: IdentityVersion }
+export interface PersonalitySettings { recentWorkEnabled: boolean }
+export interface SoulProposal { id: string; content: string; summary: string; expected: IdentityVersion }
 export interface PersonalitySnapshot {
   revision: number; settings: PersonalitySettings;
-  relationshipStatus: RelationshipUpdateStatus; identityProposal: IdentityProposal | null;
+  soulProposal: SoulProposal | null;
 }
 export interface PersonalitySettingsRequest extends PersonalitySettings { expectedRevision: number }
-export interface RelationshipWriteRequest { expected: IdentityVersion; content: string; summary: string }
-export interface RelationshipRollbackRequest { expected: IdentityVersion; backupId: string; summary: string }
 export interface RecentWorkSnapshot { enabled: boolean; content: string; revision: string; topicId?: string; projectId?: string }
 
 // --- Settings Assistant ---
@@ -233,7 +226,7 @@ export const SETTINGS_ASSISTANT_MODULES = [
 export type SettingsAssistantModule = (typeof SETTINGS_ASSISTANT_MODULES)[number];
 export type SettingsAssistantAppearance = "system" | "light" | "dark";
 export const SETTINGS_ASSISTANT_INTENTS = [
-  "add-api", "add-oauth", "edit-identity", "configure-memory", "add-connection", "add-ssh-credential", "add-device", "join-device",
+  "add-api", "add-oauth", "edit-soul", "configure-memory", "add-connection", "add-ssh-credential", "add-device", "join-device",
 ] as const;
 export type SettingsAssistantIntent = (typeof SETTINGS_ASSISTANT_INTENTS)[number];
 export type SettingsAssistantDecision = "confirm" | "reject" | "undo" | "client-applied" | "client-failed";

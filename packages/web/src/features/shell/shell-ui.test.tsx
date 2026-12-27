@@ -35,9 +35,9 @@ describe("TopicContextMenu & WorkbenchTitlebar", () => {
           activeTopicId: "root", activeTopicTitle: "主对话", activeTopic: top("root", 1, true),
           locatingMessage: false, envs: [], selectedTargetDeviceId: "", connected: true,
           liveBusy: false, liveContext: ctx, filesRevision: "1:1", isLocalTopic: false,
-          activeTopicTaskCount: 0, rightExpanded: false, previewSessions: [],
+          filesOpen: false,
           onCloseProjection: noop, onSelectTargetDevice: noop, onOpenConversationSearch: noop,
-          onNavigateConversation: noop, onPatchTopic: noop, onToggleRightPanel: noop, onOpenPreviewModal: noop,
+          onNavigateConversation: noop, onPatchTopic: noop, onOpenConversationFiles: noop,
           ...over,
         } as BarP)}
       />,
@@ -58,25 +58,22 @@ describe("TopicContextMenu & WorkbenchTitlebar", () => {
     has(menu({ context: { ...c128, tokens: 100_000, source: "usage", compactionError: "超时" } }), ["上下文整理异常", "text-danger"]);
   });
 
-  it("offers pending results only while the task panel is hidden and a result is waiting", () => {
-    has(bar({ pendingResultCount: 2 }), [al("展开任务栏，有 2 项结果待查看"), "待查看 2"]);
-    has(bar({ pendingResultCount: 2, rightExpanded: true }), [], ["待查看"]);
-    has(bar({ pendingResultCount: 0 }), [], ["待查看"]);
-    has(bar({ pendingResultCount: 1, settingsMode: true }), [], ["待查看"]);
+  it("keeps history and file entry points with their own expanded state", () => {
+    has(bar({ filesOpen: true }), [al("对话文件"), al("搜索聊天记录")], ["任务栏", "提醒与任务", "待查看"]);
+    has(bar({ settingsMode: true }), [], [al("对话文件"), al("搜索聊天记录")]);
   });
 
   it("marks titlebar buttons as kulo-window-control", () => {
     const shared: Partial<BarP> = {
-      activeTopicId: "t1", activeTopicTitle: "排查", activeTopicTaskCount: 2, activeTopic: top("t1", 2),
+      activeTopicId: "t1", activeTopicTitle: "排查", activeTopic: top("t1", 2),
       envs: [env("local", "Macmini.local", "local"), env("mb", "MacBook", "reverse-ws")],
       liveContext: { ...ctx, tokens: 12_000 },
-      previewSessions: [{ id: "p1", ticketId: "T-1", envId: "local", deviceName: "Macmini.local", title: "浏览", tool: "browser" }],
     };
-    for (const [o, n] of [[shared, 6], [{ ...shared, projectedTicketId: "T-1", projectedTitle: "详情" }, 2]] as const) {
+    for (const [o, n] of [[shared, 5], [{ ...shared, projectedTicketId: "T-1", projectedTitle: "详情" }, 1]] as const) {
       const h = bar(o);
       const bs = h.match(/<button\b[^>]*>/g) ?? [];
       expect(bs).toHaveLength(n);
-      if (n === 6) has(h, [al("执行设备"), al("搜索聊天记录")], [al("对话文件"), al("搜索对话正文")]);
+      if (n === 5) has(h, [al("执行设备"), al("搜索聊天记录"), al("对话文件")], [al("搜索对话正文")]);
       for (const b of bs) expect(b).toMatch(/\bkulo-window-control\b/);
     }
   });

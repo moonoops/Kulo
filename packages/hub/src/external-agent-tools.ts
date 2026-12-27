@@ -8,6 +8,7 @@ import {
 } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 import type { AndroidCalls } from "./capability-kernel.js";
+import { ProgressEvidence } from "./work-progress-evidence.js";
 
 interface OutputCall { name: string; args: Record<string, unknown>; callId?: string }
 const readFields = new Set(["archive_id", "tool_call_id", "start_line", "end_line", "max_bytes"]);
@@ -22,12 +23,20 @@ export class McpOutputTurn {
   #scheduled = false;
   readonly #tasks = new Set<string>();
   readonly #store: ReturnType<typeof toolOutputArchive>;
+  readonly #progress: ProgressEvidence;
 
   constructor(
     stateDir: string, private readonly key: string, private readonly scope: ToolArchiveScope,
     private readonly isCurrent: (tasks: ReadonlySet<string>) => Promise<boolean>, private readonly redact: (s: string) => string,
     private readonly inputEntryId?: number,
-  ) { this.#store = toolOutputArchive(stateDir); }
+  ) {
+    this.#store = toolOutputArchive(stateDir);
+    this.#progress = new ProgressEvidence(redact);
+  }
+
+  async progressEvidence() {
+    return await this.#check() ? this.#progress : undefined;
+  }
 
   ownsTicket(s: ExternalAgentToolScope) {
     return this.scope.ticketId === s.taskId && this.scope.runEpoch === s.runEpoch;
@@ -35,6 +44,7 @@ export class McpOutputTurn {
 
   discard() {
     this.#closed = true;
+    this.#progress.close();
     this.#store.discard(this.key);
   }
 
@@ -82,6 +92,7 @@ export class McpOutputTurn {
       const value = await execute();
       if (privateMetadata(value)) this.discard();
       if (this.#closed || !eligible) return value;
+      if (name === "kulo_web") this.#progress.record(name, call.callId || randomUUID(), value);
       const raw = JSON.stringify(value);
       if (!raw || Buffer.byteLength(raw) <= 32 * 1024) return value;
       if (/"type":"(?:image|audio|video)"|"mimeType":"(?:image|audio|video)\//.test(raw)) return value;
@@ -238,9 +249,6 @@ function parseConnOp(args: Record<string, unknown>, readOnly: boolean): Connecti
       if (p.arguments !== undefined && !isRecord(p.arguments)) badArg("arguments 须为对象。");
       return compact({ kind: "mcp" as const, action: "call_tool" as const, tool: p.tool, arguments: p.arguments as Record<string, unknown> | undefined });
     }
-    case "information":
-      if (args.action !== "read") badArg("仅支持 read。");
-      return { kind: "information", action: "read" };
     default: badArg("不支持的连接操作。");
   }
 }

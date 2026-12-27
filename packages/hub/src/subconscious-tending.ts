@@ -9,14 +9,14 @@ import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext } from "./identity-files.js";
 import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry } from "./personality-doc.js";
 import { computeProactiveAuthEpoch, ensureProactiveDeliveryState, ProactiveDeliveryDoc, type HandoffDisposition, type ProactiveDeliveryRecord, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
+import { FOLLOWUP_SOURCE, type PersonalFollowups } from "./personal-followup-state.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
-import { cloneContinuity as clone, continuityUid, ensureWorkContinuityState, hasAuthorizedQuietExemptRecordedRule, isCommitmentOwed, isLiveWatchRuleQuietExemptAuthorized, isWithinQuietHours, redactContinuitySummary, resolveGoalInContinuityDoc, reviewDecisionBasisInTx, ruleVersion, WorkContinuityDoc, type DecisionBasisRecord, type GoalRecord, type WorkCommitmentEpistemic, type WorkCommitmentRecord } from "./work-continuity.js";
+import { cloneContinuity as clone, continuityUid, ensureWorkContinuityState, isCommitmentOwed, isWithinQuietHours, redactContinuitySummary, resolveGoalInContinuityDoc, reviewDecisionBasisInTx, WorkContinuityDoc, type DecisionBasisRecord, type GoalRecord, type WorkCommitmentEpistemic, type WorkCommitmentRecord } from "./work-continuity.js";
 import { ensureWorkHandoffState, executeWorkHandoffInTx, isMaintenanceRecordDigested, WorkHandoffDoc, type ExecuteWorkHandoffResult } from "./work-handoff.js";
 
 export type SignalCoverage = "complete" | "partial" | "unavailable";
 export type SubconsciousRuntimeMode = "shadow" | "active";
-export const MAX_DAILY_UNREQUESTED_NORMAL = 2, MAX_DAILY_UNREQUESTED_TIME_SENSITIVE = 3;
 const MAX_PACK_EV = 16, MAX_WHY = 160, MAX_SHADOW = 160, MAX_PARTIALS = 128, QUIET_GAP_MS = 45_000, DEDUPE_MS = 12 * 3600_000, L0_STAGE_LEASE_MS = 60_000;
 const ASCII_TERM_RE = /^[a-z0-9][a-z0-9 _.-]*[a-z0-9]$|^[a-z0-9]{2,}$/i;
 const NO_REPLY_RE = /对方(?:尚)?未回复|对方还没回|对方没回|一直没(?:有)?回复?|(?:尚)?未收到(?:对方)?回复|未见(?:对方)?回复|没人回复|\bno\s+reply\s+yet\b|\bhas(?:n't|\s+not)\s+replied\b|\bhaven't\s+heard\s+back\b/iu;
@@ -40,12 +40,12 @@ export interface BlockerPromptRecord { blockerKey: string; firstPromptedAt: numb
 export interface L1ExtractedFact { id: string; claim: string; epistemic: WorkCommitmentEpistemic; evidenceRefs: string[]; recordedAt: number; entities?: string[]; dueAt?: number; coverage: SignalCoverage; coverageGapNote?: string }
 export interface L1PartialProgressProposal { id: string; topicId: string; conversationId: number; goalId?: string; targetCommitmentId?: string; targetSituationId?: string; completedSummary: string; remainingOpenSummary: string; evidenceRefs: string[]; keepObligationOpen: true; requiresBackstageReview: boolean; coverage: SignalCoverage; coverageGapNote?: string; createdAt: number }
 export interface ProactiveEvidenceChain { worthMentioningReason: string; evidenceRefs: string[]; epistemic?: WorkCommitmentEpistemic; coverage: SignalCoverage; coverageGapNote?: string; challengedDecisionBasisId?: string; capturedAt: number }
-export type UnrequestedGateName = "changes_next_action" | "timely_now" | "novel_info" | "blocker_once" | "lock_screen_safe" | "proactive_preferences" | "daily_quota";
+export type UnrequestedGateName = "personal_followup" | "changes_next_action" | "timely_now" | "novel_info" | "blocker_once" | "lock_screen_safe" | "proactive_preferences";
 export interface UnrequestedGateStepVerdict { gate: UnrequestedGateName; passed: boolean; detail?: string }
-export interface ProactiveDeliveryChain { mode: SubconsciousRuntimeMode; track: ProactiveDeliveryTrack; gates: UnrequestedGateStepVerdict[]; quotaSnapshot?: { dayKey: string; timeSensitive: boolean; usedBefore: number; limit: number; exempt: boolean }; suppressed: boolean; suppressionReason?: string; shadowIntercepted: boolean; wouldDisposition: HandoffDisposition; finalDisposition: HandoffDisposition; blockerKey?: string; deliveryKey?: string; publicationRef?: string; decidedAt: number }
+export interface ProactiveDeliveryChain { mode: SubconsciousRuntimeMode; track: ProactiveDeliveryTrack; gates: UnrequestedGateStepVerdict[]; quotaSnapshot?: { dayKey: string; timeSensitive: boolean; usedBefore: number; exempt: boolean }; suppressed: boolean; suppressionReason?: string; shadowIntercepted: boolean; wouldDisposition: HandoffDisposition; finalDisposition: HandoffDisposition; blockerKey?: string; deliveryKey?: string; publicationRef?: string; decidedAt: number }
 export interface ProactiveWhyTraceRecord { candidateKey: string; situationKey?: string; supersedesDigested?: boolean; deliveryKey?: string; publicationRef?: string; topicId: string; conversationId: number; projectId?: string | null; track: ProactiveDeliveryTrack; title: string; summary: string; evidenceChain: ProactiveEvidenceChain; deliveryChain: ProactiveDeliveryChain; createdAt: number; updatedAt: number }
 export interface SubconsciousShadowLogEntry { id: string; candidateKey: string; backend: string; modelId?: string; coldStart?: boolean; latencyMs: number; inputTokens?: number; outputTokens?: number; totalTokens?: number; costUSD?: number; track: ProactiveDeliveryTrack; wouldDeliver: boolean; wouldDisposition: HandoffDisposition; suppressionReason?: string; preservedOwedObligation?: boolean; at: number }
-export interface SubconsciousTendingDurableState { revision: number; mode: SubconsciousRuntimeMode; gates: Record<string, L0GateCursorState>; dailyQuota: Record<string, DailyUnrequestedQuotaBucket>; blockerPromptedByKey: Record<string, BlockerPromptRecord>; whyRecords: Record<string, ProactiveWhyTraceRecord>; shadowTelemetry: SubconsciousShadowLogEntry[]; partialProposals: Record<string, L1PartialProgressProposal> }
+export interface SubconsciousTendingDurableState { lastPersonalContactAt?: number; personal?: PersonalFollowups; revision: number; mode: SubconsciousRuntimeMode; gates: Record<string, L0GateCursorState>; dailyQuota: Record<string, DailyUnrequestedQuotaBucket>; blockerPromptedByKey: Record<string, BlockerPromptRecord>; whyRecords: Record<string, ProactiveWhyTraceRecord>; shadowTelemetry: SubconsciousShadowLogEntry[]; partialProposals: Record<string, L1PartialProgressProposal> }
 
 export const SubconsciousTendingDoc = defineDoc<SubconsciousTendingDurableState & JsonObject>({
   kind: "kulo.subconscious_tending", version: 1, scope: "session",
@@ -319,7 +319,7 @@ function checkAuthLive(snap: SubconsciousAuthSnapshot, stateDoc: Readonly<KuloDu
   }
   return { ok: true };
 }
-export interface SubconsciousDeliveryCandidateInput { key: string; wakeId?: string; deliveryRecordKey?: string; matchedRuleIds?: readonly string[]; goalId?: string; commitmentId?: string; checkBackId?: string; publicationRef?: string; _fromL1Model?: boolean; topicId?: string; conversationId?: number; projectId?: string | null; track?: ProactiveDeliveryTrack; title: string; summary: string; worthMentioningReason?: string; evidenceRefs?: readonly string[]; epistemic?: WorkCommitmentEpistemic; coverage?: SignalCoverage; coverageGapNote?: string; changesNextAction?: boolean; timelyNow?: boolean; deadlineAt?: number; timeSensitive?: boolean; isCritical?: boolean; kind?: string; sourceApp?: string; sourceLabel?: string; sender?: string; keywords?: readonly string[]; situationId?: string; situationKey?: string; supersedesDigested?: boolean; blockerKey?: string; asksToPauseBlocker?: boolean; lockScreenSafe?: boolean; privateHealth?: boolean; privateContext?: boolean; challengedDecisionBasisId?: string; preferredDisposition?: "deliver" | "attach_next"; proactivePreferencesText?: string; identityDir?: string; timezone?: string; mode?: SubconsciousRuntimeMode; executeHandoff?: boolean; telemetry?: { backend?: string; modelId?: string; coldStart?: boolean; latencyMs?: number; inputTokens?: number; outputTokens?: number; totalTokens?: number; costUSD?: number }; redact?: (text: string) => string; now?: number }
+export interface SubconsciousDeliveryCandidateInput { personalLease?: string; reviewedSmartQuiet?: boolean; key: string; wakeId?: string; deliveryRecordKey?: string; matchedRuleIds?: readonly string[]; goalId?: string; commitmentId?: string; checkBackId?: string; publicationRef?: string; _fromL1Model?: boolean; topicId?: string; conversationId?: number; projectId?: string | null; track?: ProactiveDeliveryTrack; title: string; summary: string; worthMentioningReason?: string; evidenceRefs?: readonly string[]; epistemic?: WorkCommitmentEpistemic; coverage?: SignalCoverage; coverageGapNote?: string; changesNextAction?: boolean; timelyNow?: boolean; deadlineAt?: number; timeSensitive?: boolean; isCritical?: boolean; kind?: string; sourceApp?: string; sourceLabel?: string; sender?: string; keywords?: readonly string[]; situationId?: string; situationKey?: string; supersedesDigested?: boolean; blockerKey?: string; asksToPauseBlocker?: boolean; lockScreenSafe?: boolean; privateHealth?: boolean; privateContext?: boolean; challengedDecisionBasisId?: string; preferredDisposition?: "deliver" | "attach_next"; proactivePreferencesText?: string; identityDir?: string; timezone?: string; mode?: SubconsciousRuntimeMode; executeHandoff?: boolean; telemetry?: { backend?: string; modelId?: string; coldStart?: boolean; latencyMs?: number; inputTokens?: number; outputTokens?: number; totalTokens?: number; costUSD?: number }; redact?: (text: string) => string; now?: number }
 export interface L1AmbientModelClient { completeZeroToolJson: AmbientModelService["completeZeroToolJson"] }
 export interface RunL1SubconsciousTendingInput extends AssembleBoundedWorkPackInput { ambientModel: Pick<AmbientModelService, "completeZeroToolJson">; watermarks?: Record<string, string>; evidenceDigests?: readonly string[]; goalRevision?: number; commitmentDigest?: string; leaseTtlMs?: number; mode?: SubconsciousRuntimeMode; backendLabel?: string; coldStart?: boolean; proactivePreferencesText?: string; identityDir?: string; timezone?: string; executeHandoff?: boolean; deferWatermarkCommitToBackstage?: boolean; isForegroundBusy?: () => boolean; lastForegroundActivityAt?: number; minQuietGapMs?: number; signal?: AbortSignal; maxTokens?: number }
 export interface L1RejectedItem { kind: "fact" | "partial_proposal" | "candidate" | "direct_resolution" | "side_effect"; reason: string; detail?: string }
@@ -634,7 +634,9 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
   const explicitMatchedRuleIds = [...new Set((candidate.matchedRuleIds ?? []).map((r) => r.trim()).filter(Boolean))].filter((rid) => isLiveWatchRuleValid(asstDoc, rid, topicId, now));
   const refRuleIds = [...(candidate.evidenceRefs ?? []).flatMap((r) => (r.startsWith("watch:") ? [r.slice(6).trim()] : [])), ...(linkedDelivery?.ruleIds ?? [])].filter((rid) => Boolean(rid) && isLiveWatchRuleValid(asstDoc, rid, topicId, now));
   const liveVerifiedRuleIds = [...new Set([...explicitMatchedRuleIds, ...refRuleIds])];
+  const personal = candidate.kind === "personal_followup" && candidate.sourceApp === FOLLOWUP_SOURCE && !candidate._fromL1Model;
   const verifyHubRequestedAuthority = (): boolean => {
+    if (personal) return false;
     if (candidate._fromL1Model) return explicitMatchedRuleIds.length > 0;
     if (candidate.track !== "requested" && !candidate.isCritical && explicitMatchedRuleIds.length === 0) return false;
     if (candidate.isCritical === true || liveVerifiedRuleIds.length > 0) return true;
@@ -663,7 +665,11 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
     rawPrefs = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, pick) ? "" : pick;
   }
   const prefEval = evaluateProactivePreferencesText(rawPrefs ? scrubText(rawPrefs, 16_000, terms, candidate.redact).text : "", { track, isCritical: candidate.isCritical, kind: candidate.kind, topicId, topicTitle: topic?.title, sourceApp: candidate.sourceApp, sender: candidate.sender, keywords: candidate.keywords, title: candidate.title, summary: candidate.summary, nowMs: now, timezone: tz });
-  const inQuietHours = !candidate.isCritical && isWithinQuietHours(asstDoc.quietHours, now), gates: UnrequestedGateStepVerdict[] = [];
+  const rule = asstDoc.quietHours ?? P.defaultQuietHours();
+  const inQuietHours = personal
+    ? !P.isEffectiveQuietHours(rule) || (P.isQuietAt(rule, now) && !(rule.mode === "smart" && candidate.reviewedSmartQuiet))
+    : !candidate.isCritical && isWithinQuietHours(asstDoc.quietHours, now);
+  const gates: UnrequestedGateStepVerdict[] = [];
   let suppressionReason: string | undefined = srcOff ? `connector_disabled:${candidate.sourceApp}` : covCheck.ok ? undefined : `coverage_honesty_violation:${covCheck.violation}`;
   let quotaSnapshot: ProactiveDeliveryChain["quotaSnapshot"];
   const bKey = candidate.blockerKey?.trim(), isBlockerPrompt = Boolean(bKey && candidate.asksToPauseBlocker !== false);
@@ -676,8 +682,15 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
   if (track === "unrequested") {
     const bucket = await reconcileDailyUnrequestedQuotaInTx(tx, tendingDoc, deliveryDoc, dayKey, tz, now);
     if (!Array.isArray(bucket.deliveredPubRefs)) bucket.deliveredPubRefs = [];
-    const g1 = Boolean(candidate.changesNextAction === true && covCheck.ok && !srcOff);
-    gates.push({ gate: "changes_next_action", passed: g1, detail: g1 ? "changes_user_next_step" : (suppressionReason ?? "no_action_change") });
+    if (personal) {
+      const shared = topicId === "root" && conversationId === tendingDoc.personal?.conversationId && !!candidate.personalLease
+        && !!tendingDoc.personal?.candidates.some(c => c.key === candidate.key && c.lease?.leaseId === candidate.personalLease
+          && !c.attached && c.dueAt <= now && now < c.expiresAt && now < c.lease!.until);
+      gates.push({ gate: "personal_followup", passed: shared && covCheck.ok && !srcOff, detail: shared ? "authorized_chat" : "missing_followup" });
+    } else {
+      const g1 = Boolean(candidate.changesNextAction === true && covCheck.ok && !srcOff);
+      gates.push({ gate: "changes_next_action", passed: g1, detail: g1 ? "changes_user_next_step" : (suppressionReason ?? "no_action_change") });
+    }
     const g2 = Boolean(candidate.timelyNow !== false && (candidate.deadlineAt === undefined || now < candidate.deadlineAt));
     gates.push({ gate: "timely_now", passed: g2, detail: g2 ? "on_time" : "too_late_or_untimely" });
     const digested = !candidate.supersedesDigested && isMaintenanceRecordDigested(handoffDoc, candidate.key);
@@ -707,11 +720,10 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
     gates.push({ gate: "lock_screen_safe", passed: g4, detail: g4 ? "safe" : "lock_screen_privacy_risk" });
     const g5 = prefEval.allowed && !inQuietHours;
     gates.push({ gate: "proactive_preferences", passed: g5, detail: !prefEval.allowed ? (prefEval.reason ?? prefEval.action) : inQuietHours ? "quiet_hours" : "allowed" });
-    const ts = candidate.timeSensitive === true, limit = ts ? MAX_DAILY_UNREQUESTED_TIME_SENSITIVE : MAX_DAILY_UNREQUESTED_NORMAL;
+    const ts = candidate.timeSensitive === true;
     const usedBefore = mode === "shadow" ? (ts ? bucket.shadowTimeSensitiveCount : bucket.shadowNormalCount) : (ts ? bucket.timeSensitiveCount : bucket.normalCount);
-    const wantsDeliver = (candidate.preferredDisposition ?? "deliver") === "deliver", gQuota = !wantsDeliver || usedBefore < limit;
-    quotaSnapshot = { dayKey, timeSensitive: ts, usedBefore, limit, exempt: false };
-    gates.push({ gate: "daily_quota", passed: gQuota, detail: gQuota ? `${usedBefore}/${limit}` : (ts ? "daily_time_sensitive_quota_exceeded" : "daily_normal_quota_exceeded") });
+    const wantsDeliver = (candidate.preferredDisposition ?? "deliver") === "deliver";
+    quotaSnapshot = { dayKey, timeSensitive: ts, usedBefore, exempt: false };
     if (!gates.every((g) => g.passed)) {
       const failed = gates.find((g) => !g.passed); suppressionReason ??= failed?.detail ?? failed?.gate ?? "gate_rejected";
     } else if (wantsDeliver && mode === "shadow") {
@@ -723,12 +735,9 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
       if (ts) bucket.timeSensitiveCount++; else bucket.normalCount++;
     }
   } else {
-    quotaSnapshot = { dayKey, timeSensitive: Boolean(candidate.timeSensitive), usedBefore: 0, limit: 0, exempt: true };
-    const allowWatchBypass = asstDoc.quietHours?.allowWatchRules === true && explicitMatchedRuleIds.length > 0 && (linkedDelivery
-      ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linkedDelivery, topicId, now) && explicitMatchedRuleIds.some((rid) => isLiveWatchRuleQuietExemptAuthorized(asstDoc.watchRules, { ruleId: rid, topicId, now, recordedVersion: linkedDelivery.ruleVersions?.[rid] }))
-      : !candidate.privateHealth && !candidate.privateContext && !(candidate.sourceApp && isHealthAppId(candidate.sourceApp)) && explicitMatchedRuleIds.some((rid) => { const r = asstDoc.watchRules?.find((x) => x.id === rid); return Boolean(r && isLiveWatchRuleQuietExemptAuthorized(asstDoc.watchRules, { ruleId: rid, topicId, now, recordedVersion: ruleVersion(r) })); }));
-    const ok = !srcOff && prefEval.allowed && !(inQuietHours && !allowWatchBypass);
-    const detail = srcOff ? `connector_disabled:${candidate.sourceApp}` : !prefEval.allowed ? (prefEval.reason ?? prefEval.action) : ok ? "requested_exempt_quota" : "quiet_hours_deferred";
+    quotaSnapshot = { dayKey, timeSensitive: Boolean(candidate.timeSensitive), usedBefore: 0, exempt: true };
+    const ok = !srcOff && prefEval.allowed && !inQuietHours;
+    const detail = srcOff ? `connector_disabled:${candidate.sourceApp}` : !prefEval.allowed ? (prefEval.reason ?? prefEval.action) : ok ? "requested_authorized" : "quiet_hours_deferred";
     gates.push({ gate: "proactive_preferences", passed: ok, detail });
     if (!ok) suppressionReason ??= detail;
   }
@@ -790,9 +799,11 @@ export async function explainProactiveWhyInTx(tx: Tx, query: ExplainProactiveWhy
   const gap = matched.evidenceChain.coverage !== "complete" ? (clean(matched.evidenceChain.coverageGapNote ?? "", 240) || "部分外部来源视野不完整") : undefined;
   const refCount = matched.evidenceChain.evidenceRefs.length, trackLabel = matched.track === "requested" ? "这是你此前明确交办或设置关注的事项" : "这属于可能影响你下一步安排的动态";
   const delivDesc = matched.deliveryChain.shadowIntercepted ? "当前处于静默校准期，因此仅在后台记录判断而未打扰你"
-    : matched.deliveryChain.suppressed ? `当时因未通过免打扰或频次筛选（${matched.deliveryChain.suppressionReason ?? "已抑制"}）未主动推送`
-    : matched.deliveryChain.finalDisposition === "attach_next" ? "已暂存为顺带提示，仅在你聊到相关话题时补充" : "确认来得及处理、无锁屏隐私风险且在每日提醒配额内后才向你发出";
-  const explanationText = [`${trackLabel}：${reason}${refCount ? `（依据 ${refCount} 条增量记录核对）` : ""}。`, gap ? `需要如实说明的是：${gap}。` : "", `在投递环节，${delivDesc}。`].filter(Boolean).join("");
+    : matched.deliveryChain.suppressed ? `当时因未通过提醒条件检查（${matched.deliveryChain.suppressionReason ?? "已抑制"}）未主动推送`
+    : matched.deliveryChain.finalDisposition === "attach_next" ? "已暂存为顺带提示，仅在你聊到相关话题时补充" : "确认时机合适、符合你的主动提醒偏好且没有锁屏隐私风险后才提醒你";
+  const explanationText = matched.deliveryChain.gates.some(g => g.gate === "personal_followup" && g.passed)
+    ? `${reason}。这次是我主动接着聊，你不用特意回复。`
+    : [`${trackLabel}：${reason}${refCount ? `（依据 ${refCount} 条增量记录核对）` : ""}。`, gap ? `需要如实说明的是：${gap}。` : "", `在投递环节，${delivDesc}。`].filter(Boolean).join("");
   const record: ProactiveWhyTraceRecord = { ...clone(matched), title: clean(matched.title, 160) || "已脱敏提醒", summary: clean(matched.summary, 600) || "已按隐私或遗忘规则脱敏", evidenceChain: { ...clone(matched.evidenceChain), worthMentioningReason: reason, ...(gap ? { coverageGapNote: gap } : {}) } };
   return { found: true, record, explanationText };
 }

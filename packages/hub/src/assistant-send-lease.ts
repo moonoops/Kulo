@@ -405,7 +405,7 @@ export async function claimProactiveNotificationSend(
 
   let explicitPrefs = p.proactivePreferencesText;
   let prefsReadFailed = false;
-  if (!preRec.isCritical && verifiedStatus === "alive" && p.getPreferencesText) {
+  if (verifiedStatus === "alive" && p.getPreferencesText) {
     try {
       const loaded = await p.getPreferencesText();
       if (loaded !== undefined) explicitPrefs = loaded;
@@ -432,7 +432,7 @@ export async function claimProactiveNotificationSend(
     }
     const topic = state.topics?.[curRec.target];
     let resolvedPrefsText = "";
-    if (!curRec.isCritical && verifiedStatus === "alive" && !prefsReadFailed) {
+    if (verifiedStatus === "alive" && !prefsReadFailed) {
       try {
         resolvedPrefsText = (await resolveProactivePreferencesTextInTx(tx, {
           explicitText: explicitPrefs, ledgerDbPath: p.ledgerDbPath, projectId: topic?.projectId,
@@ -494,8 +494,8 @@ export async function claimProactiveNotificationSend(
       return blockNotificationInTx("compensation_revoked");
     }
 
-    if (!curRec.isCritical) {
-      const qh = p.quietHours ?? doc.quietHours;
+    {
+      const qh = doc.quietHours ?? p.quietHours;
       const hasAuthorizedWatchRule = survivingRuleIds.length > 0
         && hasAuthorizedQuietExemptRecordedRule(doc, curRec, curRec.target, effNow);
       if (!prefsReadFailed) {

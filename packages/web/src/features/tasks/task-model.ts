@@ -9,7 +9,7 @@ type Timing = StatusTk & { createdAt: number };
 type StrSet = Dispatch<SetStateAction<string | undefined>>;
 export type IdSet = ReadonlySet<string>;
 export type TaskTone = "ask" | "run" | "fail" | "done" | "wait" | "draft";
-export type TaskRow = { ticket: Tk; present: boolean; enter: boolean; instantExit?: boolean };
+
 export interface TaskChatReturn { topicId: string; top: number; requested: boolean }
 
 export const composerDraftKey = (topicId: string, ticketId?: string) => (ticketId ? `ticket:${ticketId}` : `topic:${topicId}`);
@@ -173,6 +173,19 @@ export const ticketTone = (s: P.TicketStatus): TaskTone =>
 export const taskRailTone = (tk: Tk): TaskTone =>
   tk.cleanupPending || tk.pendingWorkspaceApply || hasUndeliveredResult(tk) ? "ask" : isRec(tk) ? "run"
   : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : isRetainedDraft(tk) ? "draft" : isWaitingExternalPermission(tk) ? "wait" : ticketTone(tk.status);
+// Worker activity stays private. A relayed result already has a chat message.
+export function isConversationUpdate(tk: Tk) {
+  if (tk.status === "closed") return false;
+  if (tk.resultReview) return tk.resultReview.state === "read" || tk.resultReview.state === "unread" || Boolean(tk.cleanupPending);
+  if (isRec(tk)) return !!tk.cleanupPending;
+  if (needAttn(tk) || hasUnmergedChanges(tk) || isTicketRunHealthStuck(tk)) return true;
+  return tk.status === "ready" && (!tk.resultDelivery || hasUndeliveredResult(tk));
+}
+
+// When the Hub withholds a result, its source is deliberately absent. Only
+// offer the opaque review action in the main chat. Never project its contents.
+export const conversationTaskOwner = (tk: Tk) => tk.resultReview ? "root" : norm(tk.originTopicId);
+
 export const taskHasExpired = (tk: Tk, now: number, hrs: number | null) =>
   hrs !== null && isExpirable(tk) && !needAttn(tk) && (endedAt(tk) ?? Infinity) + hrs * 3_600_000 <= now;
 
@@ -246,55 +259,28 @@ export function taskComposerState(card?: Tk) {
 export const taskRank = (tk: Tk) =>
   needAttn(tk) ? 0 : isRec(tk) || isRun(tk.status) ? 1 : tk.status === "queued" ? 2 : tk.status === "waiting" ? 3 : 4;
 
-function collectSuperseded(all: readonly Tk[], roots: readonly Tk[], skipClosed: boolean, out = new Set<string>()) {
+function collectSuperseded(all: readonly Tk[]) {
+  const out = new Set<string>();
   const byId = new Map(all.map((tk) => [tk.id, tk]));
-  for (const r of roots) {
+  for (const r of all) {
+    if (isClosed(r.status) || !r.supersedes?.length) continue;
     const seen = new Set([r.id]);
     for (const q = [...(r.supersedes ?? [])]; q.length;) {
       const id = q.pop()!;
       const a = !seen.has(id) ? byId.get(id) : undefined;
       seen.add(id);
-      if (!a || (skipClosed && a.status === "closed") || norm(r.originTopicId) !== norm(a.originTopicId) || r.projectId !== a.projectId) continue;
+      if (!a || norm(r.originTopicId) !== norm(a.originTopicId) || r.projectId !== a.projectId) continue;
       if (a.status === "failed") out.add(a.id);
       if (a.supersedes) q.push(...a.supersedes);
     }
   }
   return out;
 }
-export const expandClearAllTicketIds = (all: readonly Tk[], vis: readonly Tk[]) =>
-  [...collectSuperseded(all, vis, true, new Set(vis.map((tk) => tk.id)))];
-export function groupVisibleTaskCards(vis: readonly Tk[], topicId: string) {
-  const cur = (tk: Tk) => norm(tk.originTopicId) === norm(topicId);
-  return { current: vis.filter(cur), other: vis.filter((tk) => !cur(tk)) };
-}
-export function buildTopicTitleMap(topics?: readonly P.TopicSummary[], mainTitle?: string) {
-  const main = mainTitle?.trim();
-  if (!topics && !main) return;
-  const map = new Map<string, string>(main ? [["root", main]] : []);
-  for (const tp of topics ?? []) {
-    const lbl = tp.deletedAt === undefined ? ((tp.master || tp.id === "root" ? main : undefined) || tp.title.trim()) : "";
-    if (!lbl) continue;
-    map.set(tp.id, lbl);
-    if (tp.master && !map.has("root")) map.set("root", lbl);
-  }
-  return map;
-}
 export function visibleTaskCards(tks: readonly Tk[], now: number, hrs: number | null, keep: IdSet = new Set()) {
-  const sup = collectSuperseded(tks, tks.filter((tk) => !isClosed(tk.status)), false);
+  const sup = collectSuperseded(tks);
   return tks
     .filter((tk) => tk.status !== "closed" && (keep.has(tk.id) || (!sup.has(tk.id) && !taskHasExpired(tk, now, hrs))))
     .sort((a, b) => taskRank(a) - taskRank(b)
       || (isExpirable(a) && isExpirable(b) ? (endedAt(b) ?? b.createdAt) - (endedAt(a) ?? a.createdAt) : b.createdAt - a.createdAt)
       || a.id.localeCompare(b.id));
-}
-export function reconcileTaskRows(prev: readonly TaskRow[], want: readonly Tk[], fresh: IdSet) {
-  const ids = new Set(want.map((tk) => tk.id));
-  const map = new Map(prev.map((r) => [r.ticket.id, r]));
-  const rows: TaskRow[] = want.map((ticket) => ({ ticket, present: true, enter: map.get(ticket.id)?.enter ?? fresh.has(ticket.id) }));
-  prev.forEach((row, i) => {
-    if (ids.has(row.ticket.id)) return;
-    const next = prev.slice(i + 1).find((n) => ids.has(n.ticket.id));
-    rows.splice(next ? rows.findIndex((n) => n.ticket.id === next.ticket.id) : rows.length, 0, { ...row, present: false });
-  });
-  return rows;
 }

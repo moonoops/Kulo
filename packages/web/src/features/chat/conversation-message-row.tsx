@@ -23,6 +23,7 @@ import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, 
 import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
 import { SenderAvatar } from "./sender-avatar";
+import { sameSpeechSegment } from "./speech-segments";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { VoiceCallSummaryCard } from "./voice-call-summary";
 import "./chat-bubbles.css";
@@ -30,7 +31,7 @@ import "./chat-ui.css";
 
 export {
   consolidateVoiceCallSummaries, formatVoiceCallSummaryDuration, formatVoiceCallSummaryHeadline,
-  formatVoiceCallSummaryPreview, formatVoiceCallTimeRange, isEmptyVoiceCallSummary, isExpandableVoiceCallSummary,
+  isEmptyVoiceCallSummary,
   VOICE_CALL_MERGE_GAP_MS, VoiceCallSummaryCard, type VoiceCallSummaryCardProps, type VoiceMergedDisplayItem,
 } from "./voice-call-summary";
 
@@ -40,11 +41,16 @@ const mergeBy = <T,>(a: T[] | undefined, b: T[] | undefined, key: (item: T) => s
 
 export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly T[]) {
   const merged: (T & { mergedMessageIds?: readonly number[] })[] = [];
+  const delivered = new Set<number>();
   for (const item of items) {
     if (item.role === "dispatch") continue;
+    if (item.speech) {
+      if (delivered.has(item.id)) continue;
+      delivered.add(item.id);
+    }
     const prev = merged.at(-1);
     if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" ||
-      prev.responseId !== item.responseId || !sameResponseAuthor(prev.author, item.author)) {
+      prev.responseId !== item.responseId || !sameResponseAuthor(prev.author, item.author) || !sameSpeechSegment(prev.speech, item.speech)) {
       merged.push(item);
       continue;
     }
@@ -68,7 +74,7 @@ export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly
 export const liveResponseMessageId = (items: readonly ChatDisplayItem[], live: LiveStreamState): number | undefined => {
   const last = items.at(-1);
   return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId
-    && sameResponseAuthor(last.author, live.author) && hasContent(last) ? last.id : undefined;
+    && sameResponseAuthor(last.author, live.author) && sameSpeechSegment(last.speech, live.speech) && hasContent(last) ? last.id : undefined;
 };
 
 export type ChatToolCallItem = NonNullable<ChatDisplayItem["toolCalls"]>[number];
@@ -298,7 +304,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
     return item.voiceSummary
       ? (
         <div data-message-id={item.id} tabIndex={-1} className="kulo-message-target w-full">
-          <VoiceCallSummaryCard summary={item.voiceSummary} topicId={tid} agentName={p.agentName} createdAt={item.createdAt} />
+          <VoiceCallSummaryCard summary={item.voiceSummary} createdAt={item.createdAt} />
         </div>
       )
       : <div className="max-w-full self-center break-words rounded-2xl bg-surface-secondary px-3 py-1 text-center text-xs text-muted">{localizeSystemNoteText(item.text, t)}</div>;
@@ -342,6 +348,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
 });
 
 export interface ConversationMessageListProps extends RowSharedProps {
+  updates?: readonly { at: number; node: ReactNode }[];
   topic?: TopicSummary;
   responseMessages: readonly ChatViewItem[]; pendingMessages: readonly ChatViewItem[]; pendingSubmissions: readonly PendingSubmissionBackup[];
   viewingHistory: boolean; live: LiveStreamState; deliveryStatusNow: number; lastPausedMessageId?: number; resumingQueuedTopic?: string;
@@ -349,18 +356,20 @@ export interface ConversationMessageListProps extends RowSharedProps {
 }
 
 export function ConversationMessageList(p: ConversationMessageListProps) {
-  const { topic, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, ...shared } = p;
+  const { topic, updates: extra, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, ...shared } = p;
   const { activeTopicId: tid, showProcess: proc } = shared;
+  const updates = !viewingHistory && extra?.length ? extra : undefined;
   const { chatStyle } = useChatDisplayPreferences();
   const cat = useCatPreferences();
   const userProfile = useUserProfilePreferences();
   const group = topic?.collaboration?.kind === "topic" || topic?.collaboration?.kind === "item";
   const bubbleMode = group || chatStyle === "bubble";
-  const liveId = !viewingHistory ? liveResponseMessageId(responseMessages, live) : undefined;
-  const hasStandaloneLive = !viewingHistory && live.busy && liveId === undefined;
+  const showLiveReply = !viewingHistory && live.busy && !live.voiceDelegation;
+  const liveId = showLiveReply ? liveResponseMessageId(responseMessages, live) : undefined;
+  const hasStandaloneLive = showLiveReply && liveId === undefined;
   const toolIds = useMemo(() => new Set(live.activeTools.map((x) => x.callId)), [live.activeTools]);
   const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live),
-    [responseMessages, pendingMessages, live.responseId, live.author?.id, live.author?.thinkingLevelOverride, live.author?.thinkingLevelLabel]);
+    [responseMessages, pendingMessages, live.responseId, live.speech, live.author?.id, live.author?.thinkingLevelOverride, live.author?.thinkingLevelLabel]);
   const pendingMap = useMemo(() => new Map(pendingSubmissions.map((s) => [submissionKey(s), s])), [pendingSubmissions]);
 
   const groupMeta = useMemo(() => {
@@ -374,14 +383,22 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
       ...visiblePending.map((i) => (i.role === "user" ? "user" as const : i.role === "system_note" ? "system" as const : "assistant" as const)),
     ];
     const flags = resolveChatGroupFlags(speakers);
+    // A task or reminder between two messages breaks the speaker group, including a live reply.
+    let boundary = 0;
+    for (const update of updates ?? []) {
+      while (boundary < visibleResponse.length && (visibleResponse[boundary]!.createdAt ?? 0) <= update.at) boundary++;
+      const before = flags[boundary - 1], after = flags[boundary];
+      if (before?.hasNextSame) flags[boundary - 1] = { ...before, hasNextSame: false };
+      if (after?.continued) flags[boundary] = { ...after, continued: false };
+    }
     let idx = 0;
     for (const item of visibleResponse) byKey.set(`r:${item.id}:${item.requestId ?? ""}`, flags[idx++]!);
     const liveFlags = hasStandaloneLive ? flags[idx++]! : { continued: false, hasNextSame: false };
     for (const item of visiblePending) byKey.set(`p:${item.id}:${item.requestId ?? ""}`, flags[idx++]!);
     return { byKey, liveFlags };
-  }, [responseMessages, pendingMessages, proc, hasStandaloneLive, group]);
+  }, [responseMessages, pendingMessages, proc, hasStandaloneLive, group, updates]);
 
-  const liveInner = !viewingHistory && live.busy ? (
+  const liveInner = showLiveReply && !(liveId !== undefined && live.speech && live.streamingText === responseMessages.at(-1)?.text) ? (
     <MessageMotion key={scopes.live} as={liveId === undefined ? "article" : "div"} className="flex w-full min-w-0 flex-col gap-2" scopeKey={scopes.live} animateEntry={animateLiveEntry && liveId === undefined}>
       {live.streamingText
         ? <StreamingMessage text={live.streamingText} bubbleMode={bubbleMode} onPreviewImage={shared.onPreviewImage} />
@@ -415,7 +432,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     const rowKey = sys ? item.id : user ? messageMotionKey(item) : (scopes.messages.get(item.id) ?? messageMotionKey(item));
     const backup = user && item.clientSubmission ? pendingMap.get(item.clientSubmission.key) : undefined;
     const paused = user && item.id === lastPausedMessageId;
-    const isLive = Boolean(asst && proc && item.toolCalls?.length && !viewingHistory && live.busy && sameResponseAuthor(item.author, live.author)
+    const isLive = Boolean(asst && proc && item.toolCalls?.length && showLiveReply && sameResponseAuthor(item.author, live.author) && sameSpeechSegment(item.speech, live.speech)
       && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id))));
     const g = groupMeta.byKey.get(`${bucket}:${item.id}:${item.requestId ?? ""}`);
     const day = group && isVisibleRow(item, proc) ? conversationDay(item.createdAt) : undefined;
@@ -440,5 +457,14 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
   };
   // React scopes keys to a sibling list. Keep queued and committed user
   // rows in one list so promotion preserves the DOM node and keyboard focus.
-  return <>{[...responseMessages.map(renderRow("r")), standaloneLiveNode, ...pendingMessages.map(renderRow("p"))]}</>;
+  const rows: ReactNode[] = [];
+  const responseRow = renderRow("r");
+  let index = 0;
+  for (const item of responseMessages) {
+    while (updates && index < updates.length && item.createdAt !== undefined && updates[index]!.at < (item.createdAt ?? 0)) rows.push(updates[index++]!.node);
+    rows.push(responseRow(item));
+  }
+  while (updates && index < updates.length) rows.push(updates[index++]!.node);
+  rows.push(standaloneLiveNode, ...pendingMessages.map(renderRow("p")));
+  return <>{rows}</>;
 }

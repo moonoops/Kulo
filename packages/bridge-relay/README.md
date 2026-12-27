@@ -9,6 +9,7 @@ Distributed under the [Apache-2.0 license](LICENSE), the relay runs independentl
 - **Strict path isolation**: Only `/b/<routeId>/mcp`, `/b/<routeId>/webhook/<provider>`, and `/b/<routeId>/artifacts/<token>` are forwarded. All other paths (including Hub `/api/*`) are rejected at the relay edge (`403`) and again inside the Hub tunnel client.
 - **Ed25519 Hub identity binding**: Each Hub registers with a signed single-use challenge using its Ed25519 keypair. The `routeId` is deterministically derived from `SHA-256(SPKI)`, preventing route hijacking while staying stable across restarts.
 - **Bounded payload & zero disk logging**: Request and response bodies are strictly capped at `256 KiB` and never written to disk or logs.
+- **Edge-native rate limiting & pre-auth**: Cloudflare deployments attach `[[ratelimits]]` bindings (`RL_BRIDGE_FORWARD`, `RL_BRIDGE_AUTH_IP`, `RL_BRIDGE_WS_IP`) so forwarding and tunnel handshakes incur zero DO rate-limit writes; `/v1/tunnels/ws` verifies the sealed `tunnelToken` in edge memory before evaluating rate limits.
 - **Public-safe tier**: Because third-party SaaS apps speak standard HTTPS/JSON to the relay edge, Kulo's Hub client enforces `public_safe` privacy screening (secret & PEM redaction/blocking) on official relay routes. Users who need private end-to-end tunnels without any third-party relay can use their own Cloudflare Tunnel or self-host this image.
 
 ## Configuration

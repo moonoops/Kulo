@@ -22,6 +22,7 @@ export interface ApnsRelaySendInput {
   relayOrigin: string; request: PushRelaySendRequest; createdAt: number;
   generation?: number; proxyUrl?: string; shouldSend?: () => boolean;
   authorize?: () => Promise<boolean>;
+  shouldRetry?: () => boolean;
 }
 export interface ApnsRelaySendResult {
   ok: boolean; status?: number; reason?: string; apnsId?: string;
@@ -210,7 +211,9 @@ export class ApnsRelaySender {
   async send(input: ApnsRelaySendInput): Promise<ApnsRelaySendResult> {
     const gen = input.generation ?? this.#gen;
     this.rotate(gen);
-    const sig = this.#active.signal, deadline = Math.min(this.#now(), input.createdAt) + TTL;
+    const expiration = input.request.expiration;
+    const sig = this.#active.signal, deadline = Math.min(Math.min(this.#now(), input.createdAt) + TTL,
+      expiration ? expiration * 1000 - 1 : Infinity);
     const gate = () => this.#closed || sig.aborted || gen !== this.#gen || input.shouldSend?.() === false ? "DispatchSuppressed"
       : this.#now() > deadline ? "EventExpired" : this.#now() < this.#breakerUntil ? "RelayCircuitOpen" : undefined;
     try {
@@ -227,7 +230,7 @@ export class ApnsRelaySender {
           if (!sig.aborted && gen === this.#gen) this.#breakerUntil = this.#now() + 60_000;
           return result;
         }
-        if (!retryable || retry >= 2) return result;
+        if (!retryable || retry >= 2 || input.shouldRetry?.() === false) return result;
         const wait = Math.max((result.status === 429 ? 2000 : 1000) * 4 ** retry, result.retryAfterMs ?? 0);
         const canceled = gate();
         if (canceled) return { ok: false, reason: canceled };

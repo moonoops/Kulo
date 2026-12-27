@@ -216,7 +216,6 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
 
   async execute(c: ConnectionRecordView, secrets: ConnectionSecrets, op: ConnectionUseOperation, signal?: AbortSignal): Promise<ConnectionUseResult> {
     signal?.throwIfAborted();
-    check(op.kind !== "information", "资料读取需要通过任务的连接授权。", "connection_application_operation_invalid");
     check(op.kind !== "mcp" && c.kind !== "mcp", "MCP 连接须通过受管 MCP 连接池执行。", "connection_mcp_operation_invalid");
     if (c.kind === "app") {
       check(c.appId && op.kind === "app", "请使用该应用提供的操作。", "connection_application_operation_invalid");

@@ -354,14 +354,13 @@ export function SettingsAssistantPanel(p: {
   const autoPanel: ImagePanel | null = imageDraft && (!imageDiscovery || imageDraft.updatedAt >= imageDiscovery.createdAt) ? "draft" : imageDiscovery ? "discovery" : null;
   const imagePanel = ui.imgSel?.key === imageKey ? ui.imgSel.panel : autoPanel, imageDisabled = !connected || Boolean(ui.imgPrep) || busy;
   const lastUser = [...messages].reverse().find((i) => i.role === "user");
-  const infoOnly = p.page === "memory";
-  const connInputs = conns?.inputs.filter((i) => (i.category === "information") === infoOnly) ?? [];
+  const connInputs = conns?.inputs ?? [];
   const activeConnInput = connInputs.find((i) => i.clientId === clientId && i.status === "pending");
   const nativeConnInput = conns?.applications?.some((app) => app.id === activeConnInput?.appId && app.authentication === "macos") ? activeConnInput?.id : undefined;
   const hasForm = Boolean(
     showModelCard || (imageView && (imagePanel || ui.imgPrep || ui.imgErr))
     || (module === "workers" && ui.agent) || (ui.info && (!ui.info.scope || ui.info.scope === module))
-    || (module === "connections" && (activeConnInput || ui.followup)) || (infoOnly && activeConnInput)
+    || (module === "connections" && (activeConnInput || ui.followup))
     || (module === "capabilities" && (visibleSetupInputs(capabilityInputs, clientId, c.target).length > 0 || (!formsOnly && c.setupCompletion))),
   );
   const hasScrollContent = hasConv || hasForm || Boolean(c.localAppearance);
@@ -598,7 +597,7 @@ export function SettingsAssistantPanel(p: {
               onConnected={(res) => p.onSettingsUpdated?.(res.settings)} onClose={() => closePanel({ agent: undefined })}
             />
           )}
-          {(module === "connections" || infoOnly) && conns && (
+          {module === "connections" && conns && (
             <ConnectionSetupInputs
               inputs={connInputs} connections={conns.connections} {...ctxProps} available={conns.vault.available}
               localHost={conns.localHost} canManageHub={conns.canManageHub} applications={conns.applications}

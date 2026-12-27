@@ -54,7 +54,7 @@ vi.mock("../voice/voice-context", () => ({
 vi.mock("../../kulo-appearance", () => ({
   CHAT_FONT_SIZE_OPTIONS: [{ value: 14 }, { value: 15 }, { value: 16 }, { value: 18 }],
   useKuloAppearance: () => ({
-    mode: "system", resolved: "light", setMode: vi.fn(), chatFontSize: 15, setChatFontSize: vi.fn(),
+    mode: "system", resolved: "light", preset: "mist", setTheme: vi.fn(), chatFontSize: 15, setChatFontSize: vi.fn(),
     customization: null, resetCustomization: vi.fn(), appearanceError: null,
   }),
 }));

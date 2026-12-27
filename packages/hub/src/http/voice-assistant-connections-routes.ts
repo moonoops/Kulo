@@ -152,7 +152,8 @@ function assertLocalMcp(c: HubHttpRouteContext, payload: Record<string, unknown>
       if (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) throw httpErr(403, "connection_mcp_local_host_required", "本机命令（Stdio）或内网/环回地址的 MCP 连接请通过受信任的 Kulo 客户端配置。");
     }
   }
-  if ("allAgentsAvailable" in payload || "remark" in payload || existing?.kind === "connector" ||
+  if ("allAgentsAvailable" in payload || "remark" in payload || "sshDeviceId" in payload || "sshConfigHost" in payload ||
+      existing?.kind === "connector" || P.isDeviceConfigSsh(existing as P.ConnectionFields | undefined) ||
       (c.authority.isMobilePrincipal && (restricted(existing?.kind) || restricted(payload.kind)))) assertConnectionOwner(c);
 }
 
@@ -308,6 +309,12 @@ const router = createHubRouter<HubHttpRouteContext>([
     const clientId = qStr(c, "clientId");
     if (clientId && (clientId.length > 160 || /[\x00-\x20\x7f]/.test(clientId))) throw httpErr(400, "", "窗口标识无效。");
     return { ...(await cm(c).snapshot(clientId)), ...hostFlags(c) };
+  }],
+  ["GET", "/api/connections/ssh-hosts", async (c) => {
+    assertConnectionOwner(c);
+    const envId = qStr(c, "envId")?.trim();
+    if (envId && (envId.length > 128 || !/^[a-zA-Z0-9._:-]+$/.test(envId))) throw httpErr(400, "invalid_connection", "设备标识无效。");
+    return c.hub.deviceConnections.discoverSshHosts(envId || undefined, c.signal);
   }],
   ["GET", "/api/connections/discover", async (c) => {
     assertConnectionOwner(c);

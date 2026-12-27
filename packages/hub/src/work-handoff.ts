@@ -14,7 +14,7 @@ import {
   isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext,
 } from "./identity-files.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
-import { relationshipForModel } from "./personality.js";
+import { filterForgottenMarkdown } from "./personality.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, bindProactiveRequestIdToGeneration,
   classifyProactiveTrack, enqueuePrivateAttachNextInTx, ensureProactiveDeliveryState,
@@ -33,6 +33,7 @@ import {
 import { resolveNaturalTurnWorkTransferPlan } from "./work-handoff-parse.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
+import { authorizedPersonalAttach } from "./personal-followup-state.js";
 import {
   applyCommitmentStatus, assertNotBackupRestoreFrozen, ensureWorkContinuityState, findLinkedCommitmentsInDoc, isCommitmentOwed,
   preserveCommitmentsOwedInDoc, resolveGoalInContinuityDoc, WorkContinuityDoc,
@@ -84,7 +85,7 @@ export async function prepareMainBrainNaturalTurnInTx(
   ]);
   const mappedTid = state.conversationToTopic?.[String(opts.cid)] ?? "root";
   const pendingAttach = !opts.scoped
-    ? selectPendingAttachNext(freshDelivery, opts.cid, opts.projectScope, opts.redact, state, settingsDoc?.model, {
+    ? selectPendingAttachNext(await authorizedPersonalAttach(tx, opts.harness, entries, freshDelivery), opts.cid, opts.projectScope, opts.redact, state, settingsDoc?.model, {
         assistantDoc, personalityDoc: personalDoc, projectId: state.topics?.[mappedTid]?.projectId ?? null,
         ...(opts.harness ? { observedConnectorEpoch: (src) => getObservedConnectorEpoch(opts.harness, assistantDoc, src) } : {}),
       }, opts.claim?.attach)
@@ -106,7 +107,7 @@ export async function resolveProactivePreferencesTextInTx(
     const candidate = diskDoc?.text ?? (dir ? getLatestProactivePreferencesDirectorySnapshot(dir)?.content : undefined) ?? continuity.proactivePreferencesSnapshot ?? "";
     raw = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, candidate) ? "" : candidate;
   }
-  const filtered = raw ? relationshipForModel(raw, forgottenForScope(personal, opts?.projectId)).trim() : "";
+  const filtered = raw ? filterForgottenMarkdown(raw, forgottenForScope(personal, opts?.projectId)).trim() : "";
   return { text: filtered, revision: continuity.proactivePreferencesRevision ?? 0 };
 }
 

@@ -60,6 +60,12 @@ export function computeQuietHoursEndAfter(qh: AssistantQuietHours | undefined, n
   return pred ? findNextWakeTimestamp(pred, nowMs) : null;
 }
 
+export function nextQuietBoundary(rule: AssistantQuietHours, nowMs: number): number | null {
+  const pred = quietHoursPred(rule);
+  if (!pred) return null;
+  return findNextWakeTimestamp(pred(nowMs) ? pred : at => !pred(at), nowMs);
+}
+
 export interface EffectiveQuietEvaluation {
   quiet: boolean;
   systemQuiet: boolean;
@@ -75,10 +81,8 @@ export function evaluateEffectiveQuietWindow(input: {
   isWatchRule?: boolean;
   timezone?: string;
 }): EffectiveQuietEvaluation {
-  if (input.isCritical) return { quiet: false, systemQuiet: false, preferenceQuiet: false, nextEffectiveWakeAt: null };
   const tz = input.timezone?.trim() || input.quietHours?.timezone?.trim() || undefined;
-  const sysBypassed = Boolean(input.isWatchRule && input.quietHours?.allowWatchRules === true);
-  const sysPred = sysBypassed ? undefined : quietHoursPred(input.quietHours);
+  const sysPred = quietHoursPred(input.quietHours);
   const prefWindows = extractProactivePreferenceQuietWindows(input.proactivePreferencesText);
   const fmt = prefWindows.length ? makeClockFormatter(tz) : undefined;
   const prefPreds = prefWindows.map((w) => windowPred(w.startMin, w.endMin, fmt!));

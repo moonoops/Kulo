@@ -22,6 +22,7 @@ import {
   type DesktopPermissionState,
 } from "../packages/desktop/src/system-permissions.js";
 import * as browserDriver from "../packages/env/src/computer-browser-batch.js";
+import { macPermissions as nativeMacPermissions } from "../packages/env/src/computer-permissions.js";
 import { AgentCliError, runAgentCli, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
 import {
   parseMacosChromeBackgroundTasksStatus, resolveManagedBrowserExecutable,
@@ -161,6 +162,7 @@ function svcFx(
   const open = vi.fn(opts.openSystemSettings ?? (async () => {}));
   const svc = new ComputerUseService({
     rootDir, platform: "darwin", browserEnabled: true, desktopEnabled: true,
+    macPermissions: { request: async () => "unknown", automationStatus: async () => ({ automation: "unknown", "automation-mail": "unknown", "automation-messages": "unknown" }) },
     resolveBrowserExecutable: () => ({}), checkMacosChromeBackgroundTasks: async () => btm,
     ...rest, runner, openSystemSettings: open,
   });
@@ -1345,7 +1347,10 @@ describe("computer preview transport & WebSocket upgrade", () => {
 const spRaw = { accessibility: { state: "denied" }, screen_recording: { state: "granted" } };
 const pair = (a: string, s: string) => [{ kind: A, state: a }, { kind: S, state: s }];
 const spSnap = { platform: "darwin", permissions: pair("denied", "granted") };
-const mic = (state: string, platform = "darwin") => ({ platform, permissions: [{ kind: M, state }] });
+const basicPermissions = (res: ComputerUseResult) => (res.data as typeof spSnap).permissions.slice(0, 2);
+const mic = (state: string, platform = "darwin") => ({
+  platform, permissions: [{ kind: M, state }, { kind: "camera", state: platform === "linux" ? UNSUP : "granted" }],
+});
 const deskReq = (action: typeof P | typeof PG, extra = {}) => ({ tool: "desktop", action, ...extra }) as never;
 const failWith = (msg: string) => async () => boom(new Error(msg));
 
@@ -1354,7 +1359,7 @@ function spDeskFx(initial: Exclude<DesktopPermissionState, "unsupported"> = "not
   const status = vi.fn(() => state);
   const ask = vi.fn(async () => ((state = "granted"), true));
   const open = vi.fn<(url: string) => Promise<void>>(async () => {});
-  const perms = mkPerms({ platform, microphoneStatus: status, askForMicrophone: ask, openExternal: open });
+  const perms = mkPerms({ platform, mediaStatus: (kind) => kind === M ? status() : "granted", askForMedia: ask, openExternal: open });
   return {
     status, ask, open, perms, reqMic: () => perms.requestMicrophone(),
     set: (s: typeof state) => (state = s),
@@ -1370,11 +1375,21 @@ describe("system permission protocol & Env service", () => {
         [{ tool: "desktop", action, sessionId: "s" }, false], [{ tool: "desktop", action, request: true }, false],
       ]),
       [deskReq(PG, { kind: A }), true], [deskReq(PG, { kind: S }), true],
+      [deskReq(PG, { kind: "full-disk-access" }), true], [deskReq(PG, { kind: "automation-mail" }), true],
+      [deskReq(PG, { kind: "camera" }), false], [deskReq(PG, { kind: "automation-finder" }), false],
       [deskReq(PG, { kind: M }), false], [deskReq(P, { kind: A }), false],
       [{ tool: "desktop", action: "permissions --request" }, false],
     ].forEach(([r, valid]) => is(isComputerUseRequest(r), valid));
     eq([isPerms(spSnap), isPerms({ ...spSnap, guide: "started" })], [true, true]);
+    is(isPerms({ platform: "linux", linuxSession: "headless", permissions: pair("unknown", "not-required") }), true);
     [
+      { ...spSnap, permissions: pair("granted", "not-required") },
+      { ...spSnap, linuxSession: "x11" },
+      { platform: "win32", permissions: pair("not-required", "not-required") },
+      { ...spSnap, platform: "linux", permissions: [...spSnap.permissions, { kind: "automation", state: "unknown" }] },
+      ...["files-folders", "full-disk-access", "local-network"].map((kind) => ({
+        ...spSnap, permissions: [...spSnap.permissions, { kind, state: "granted" }],
+      })),
       { ...spSnap, guide: "granted" },
       { ...spSnap, permissions: [spSnap.permissions[0], spSnap.permissions[0]] },
       { ...spSnap, permissions: [{ kind: M, state: "granted" }, spSnap.permissions[1]] },
@@ -1393,20 +1408,24 @@ describe("system permission protocol & Env service", () => {
       return { f, res: await f.svc.request(req), args: () => f.runner.mock.calls.map(([c]) => c.args) };
     };
     const q = await call({ ...spRaw, automation: { state: "unknown", private: "x" }, launcher: "/priv" }, deskReq(P));
-    mo(q.res, { ok: true, data: spSnap });
+    mo(q.res, { ok: true, data: { platform: "darwin" } });
+    eq(basicPermissions(q.res), spSnap.permissions);
     eq([q.args(), js(q.res).includes("private")], [[[P]], false]);
     const g = await call(spRaw, deskReq(PG, { kind: A }));
-    mo(g.res, { ok: true, data: { ...spSnap, guide: "started" } });
+    mo(g.res, { ok: true, data: { guide: "started" } });
+    eq(basicPermissions(g.res), spSnap.permissions);
     cWith(g.f.open, permUrl(A), expect.any(AbortSignal));
     eq([g.args(), g.args().flat().some((a) => a === "--guide" || a === "--request")], [[[P], [P]], false]);
     const gr = await call(spRaw, deskReq(PG, { kind: S }));
-    mo(gr.res, { ok: true, data: { ...spSnap, guide: "not_needed" } });
+    mo(gr.res, { ok: true, data: { guide: "not_needed" } });
+    eq(basicPermissions(gr.res), spSnap.permissions);
     called(gr.f.open, 0);
     const leg = await call({ accessibility: { state: "granted" }, screen_recording: { state: "denied" } }, deskReq(PG));
-    mo(leg.res, { ok: true, data: { platform: "darwin", permissions: pair("granted", "denied"), guide: "started" } });
+    mo(leg.res, { ok: true, data: { platform: "darwin", guide: "started" } });
+    eq(basicPermissions(leg.res), pair("granted", "denied"));
     cWith(leg.f.open, permUrl(S), expect.any(AbortSignal));
     await runSeq([
-      [{ ...spRaw, accessibility: { state: "future" } }, deskReq(P), {}, { ok: true, data: { permissions: pair("unknown", "granted") } }, [[P]]],
+      [{ ...spRaw, accessibility: { state: "future" } }, deskReq(P), {}, { ok: true, data: { permissions: expect.arrayContaining(pair("unknown", "granted")) } }, [[P]]],
       [{ accessibility: { state: "granted" } }, deskReq(P), {}, { ok: false, error: { code: "CLI_INVALID_OUTPUT" } }, [[P]]],
       [spRaw, deskReq(PG, { kind: A }), { openSystemSettings: failWith("fail") }, { ok: false, error: { code: "OPERATION_FAILED" } }, [[P]]],
       [spRaw, deskReq(PG), { desktopEnabled: false }, { ok: false, error: { code: "CAPABILITY_DISABLED" } }, []],
@@ -1416,10 +1435,62 @@ describe("system permission protocol & Env service", () => {
       eq(r.args(), expArgs);
     });
     await runSeq(["linux", "win32"] as const, async (platform) => {
-      const f = svcFx({ runner: failWith("no"), platform });
-      mo(await f.svc.request(deskReq(P)), { ok: true, data: { platform, permissions: pair(UNSUP, UNSUP) } });
-      called(f.runner, 0);
+      const { f, res } = await call({ accessibility: { state: "granted" }, screen_recording: { state: "not_required" } }, deskReq(P), { platform });
+      mo(res, { ok: true, data: { platform, permissions: pair("granted", "not-required") } });
+      called(f.runner, 1);
+      called(f.open, 0);
     });
+  });
+
+  it("registers only the requested macOS permission before opening settings, then rechecks the executor", async () => {
+    const order: string[] = [];
+    const macPermissions = {
+      request: vi.fn(async (kind: string) => { order.push(kind); return "unknown" as const; }),
+      automationStatus: async () => ({ automation: "granted" as const, "automation-mail": "unknown" as const, "automation-messages": "unknown" as const }),
+    };
+    const f = svcFx({
+      macPermissions, runner: async () => {
+        order.push("read");
+        return { ok: true, data: { accessibility: { state: "denied" }, screen_recording: { state: "denied" } } };
+      },
+      openSystemSettings: async (url) => { order.push(url); },
+    });
+    const read = await f.svc.request(deskReq(P));
+    eq(order, ["read"]);
+    mo(read.data, { permissions: expect.arrayContaining([{ kind: "full-disk-access", state: "unknown" }, { kind: "automation", state: "granted" }]) });
+    const r = await f.svc.request(deskReq(PG, { kind: S }));
+    mo(r.data, { guide: "started" });
+    eq(order, ["read", "read", S, permUrl(S), "read"]);
+    eq(basicPermissions(r), pair("denied", "denied"));
+    const manual = await f.svc.request(deskReq(PG, { kind: "full-disk-access" }));
+    mo(manual.data, { guide: "started", permissions: expect.arrayContaining([{ kind: "full-disk-access", state: "unknown" }]) });
+    called(macPermissions.request);
+    cWith(f.open, permUrl("full-disk-access"), expect.any(AbortSignal));
+    const abort = new AbortController();
+    macPermissions.request.mockImplementationOnce(async () => { abort.abort(); return "unknown"; });
+    const canceled = await f.svc.request(deskReq(PG, { kind: "files-folders" }), () => true, abort.signal);
+    mo(canceled, { ok: false, error: { code: "OPERATION_CANCELLED" } });
+    called(f.open, 2);
+  });
+
+  it("requests the three fixed folders without enumerating, following links, or continuing after cancel", async () => {
+    const close = vi.fn(async () => {});
+    const handle = { close } as unknown as fs.promises.FileHandle;
+    const open = vi.spyOn(fs.promises, "open").mockResolvedValue(handle);
+    const mac = nativeMacPermissions("unused");
+    const abort = new AbortController();
+    try {
+      open.mockRejectedValueOnce(Object.assign(new Error(), { code: "EPERM" }));
+      is(await mac.request("files-folders", abort.signal), "unknown");
+      eq(open.mock.calls, ["Desktop", "Documents", "Downloads"].map((name) => [
+        path.join(os.homedir(), name), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
+      ]));
+      called(close, 2);
+      open.mockImplementationOnce(async () => { abort.abort(); return handle; });
+      await expect(mac.request("files-folders", abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+      called(open, 4);
+      called(close, 3);
+    } finally { open.mockRestore(); }
   });
 });
 
@@ -1467,6 +1538,25 @@ describe("system permission HTTP boundary", () => {
     });
     eq([(await guide({ kind: S })).status, exec.mock.calls.length], [409, 0]);
     desc = base;
+    for (const kind of ["full-disk-access", "files-folders", "automation-mail", "local-network"]) {
+      mo(await guide({ kind }), { status: 403, data: { code: `${SP}local_required` } });
+    }
+    called(exec, 0);
+    for (const platform of ["linux", "win32"] as const) {
+      desc = { ...base, platform };
+      const data = { platform, permissions: pair("granted", "not-required") };
+      exec.mockResolvedValueOnce({ tool: "desktop", action: P, platform, ok: true, data });
+      mo(await req(), { status: 200, data });
+      mo(await req(), { status: 502, data: { code: `${SP}invalid_response` } });
+      is((await guide({ kind: S })).status, 409);
+    }
+    desc = { ...base, kind: "local" };
+    const disk = { kind: "full-disk-access", state: "unknown" };
+    const result = { ...spSnap, permissions: [...spSnap.permissions, disk], guide: "started" };
+    exec.mockResolvedValueOnce({ tool: "desktop", action: PG, platform: "darwin", ok: true, data: result });
+    mo(await guide({ kind: disk.kind }), { status: 200, data: result });
+    mo(await guide({ kind: disk.kind }), { status: 502, data: { code: `${SP}invalid_response` } });
+    desc = base;
     const baseRes = { tool: "desktop" as const, action: P, platform: "darwin" as const };
     await runSeq([
       [{ ok: false, error: { code: "INVALID_INPUT", message: "secret-diag" } }, `${SP}update_required`],
@@ -1495,18 +1585,23 @@ describe("desktop permissions, IPC & native CLI", () => {
     dis.ask.mockImplementation(async () => ((dis.set("denied")), false));
     mo(await dis.reqMic(), mic("denied"));
     called(dis.open, 0);
-    await runSeq(["granted", "restricted", "unknown"] as const, async (s) => {
+    await runSeq(["granted", "restricted"] as const, async (s) => {
       const m = spDeskFx(s);
       mo(await m.reqMic(), mic(s));
       eq(m.counts().slice(1), [0, 0]);
     });
-    await runSeq(["linux", "win32"] as const, async (p) => {
-      const m = spDeskFx("granted", p);
-      eq(m.perms.status(), mic(UNSUP, p));
-      mo(await m.reqMic(), mic(UNSUP, p));
-      await rThr(m.perms.openSettings(M), "不支持");
-      eq(m.counts(), [0, 0, 0]);
-    });
+    const unknown = spDeskFx("unknown");
+    mo(await unknown.reqMic(), mic("unknown"));
+    cWith(unknown.open, `${PREF}Microphone`);
+    const linux = spDeskFx("granted", "linux");
+    eq(linux.perms.status(), mic(UNSUP, "linux"));
+    mo(await linux.reqMic(), mic(UNSUP, "linux"));
+    await rThr(linux.perms.openSettings(M), "不支持");
+    eq(linux.counts(), [0, 0, 0]);
+    const windows = spDeskFx("denied", "win32");
+    eq(await windows.reqMic(), mic("denied", "win32"));
+    cWith(windows.open, "ms-settings:privacy-microphone");
+    called(windows.ask, 0);
     const c = spDeskFx();
     const pend = createDeferred<boolean>();
     c.ask.mockImplementationOnce(() => pend.promise);
@@ -1518,14 +1613,15 @@ describe("desktop permissions, IPC & native CLI", () => {
     called(c.ask, 2);
     const u = spDeskFx();
     const valid = [
-      [A, `${PREF}Accessibility`], [S, `${PREF}ScreenCapture`],
+      [A, `${PREF}Accessibility`], [S, `${PREF}ScreenCapture`], ["camera", `${PREF}Camera`],
+      ["files-folders", `${PREF}FilesAndFolders`],
       ["full-disk-access", `${PREF}AllFiles`], ["automation", `${PREF}Automation`],
       ["local-network", `${PREF}LocalNetwork`],
       ["notifications", "x-apple.systempreferences:com.apple.Notifications-Settings.extension"],
     ] as const;
     await runSeq(valid, ([k]) => u.perms.openSettings(k));
     eq(u.open.mock.calls.map(([x]) => x), valid.map(([, x]) => x));
-    await runSeq(["camera", "microphone?foo", "__proto__", "https://ex.com", undefined, {}, [M]], (bad) => rThr(u.perms.openSettings(bad), "类型无效"));
+    await runSeq(["camera?foo", "microphone?foo", "__proto__", "https://ex.com", undefined, {}, [M]], (bad) => rThr(u.perms.openSettings(bad), "类型无效"));
     u.open.mockRejectedValueOnce(new Error("Settings failed"));
     await rThr(u.perms.openSettings(M), "Settings failed");
   });

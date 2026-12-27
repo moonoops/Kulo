@@ -185,14 +185,4 @@ describe("connection access", () => {
     expect(switches().every((el) => el.disabled)).toBe(true);
     expect(named("添加连接").hasAttribute("disabled")).toBe(true);
   });
-
-  it("moves only reference records to memory and preserves their id without loading Telegram or discovery", async () => {
-    const info = makeConnection({ id: "ref", kind: "custom", name: "旧资料", category: "information" });
-    const calls = mockHttp({});
-    await show({ connections: [record(), info] }, { informationOnly: true });
-    await click("编辑旧资料");
-    expect(prepare).toHaveBeenCalledWith({ category: "information", connectionId: "ref" });
-    expect(document.body.textContent).not.toContain("飞书");
-    expect(calls).toEqual([]);
-  });
 });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Separator } from "@heroui/react";
+import { Button, Separator, Tooltip } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
@@ -10,7 +10,7 @@ import { unfinishedTicket, type SidebarSharedProps } from "../projects/project-m
 import { useDesktopUpdater } from "../settings/desktop-updater";
 import type { SettingsModuleId } from "../settings/settings-helpers";
 import { SettingsNavigation } from "../settings/settings-navigation";
-import { modulePage, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
+import { modulePage, pageIcon, pageTitle, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
 import { hasSidebarVoiceCall } from "../voice/voice-call-panel";
 import { useVoiceWorkspace } from "../voice/voice-context";
 import { PersonalBotSidebarList } from "../personal-bots/personal-bot-sidebar-list";
@@ -24,6 +24,7 @@ import { focusEl, indexTopicNotifications, raf } from "./use-topic-activity";
 
 export interface TopicsSidebarProps extends Omit<SidebarSharedProps, "onProjectsChange"> {
   agentName: string; terminalEntries: readonly AgentTerminalEntry[]; agentLive?: P.LiveStreamState;
+  assistantNotice?: "attention" | "unread";
   onAgentClick: () => void; settingsMode: boolean; settingsModule: SettingsModuleId; settingsPage?: SettingsPage; onSelectSettingsPage?: (id: SettingsPage) => void;
   onSelectSettingsModule: (id: SettingsModuleId) => void; onEnterSettings: () => void; onExitSettings: () => void;
   settings: P.KuloSettingsView | null; onSettingsUpdated: (settings: P.KuloSettingsView) => void;
@@ -115,6 +116,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
     if (conn && available) editTopic();
   };
   const setLbl = t("设置", "Settings");
+  const plansLabel = pageTitle("schedules");
   const selectPage = p.onSelectSettingsPage ?? ((id: SettingsPage) => onMod(SETTINGS_PAGES[id][1]));
   const navigation = inSet ? (
     <div className={navClass}>
@@ -159,7 +161,15 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
       )}
       <footer className="kulo-navigation-footer flex shrink-0 items-center justify-between gap-2 pt-2">
         <Button size="sm" variant="ghost" className="kulo-navigation-footer-action min-w-0 justify-start gap-2 px-3" onPress={onSet}>{icon("settings")}{setLbl}</Button>
-        <ExternalAgentQuotaPopover key={p.deliveryScope} settings={p.settings} envs={p.envs} />
+        <div className="flex shrink-0 items-center gap-1">
+          <Tooltip delay={350} closeDelay={0}>
+            <Button isIconOnly variant="ghost" aria-label={plansLabel} aria-haspopup="dialog" onPress={() => selectPage("schedules")}>
+              {icon(pageIcon("schedules"), 18)}
+            </Button>
+            <Tooltip.Content placement="top">{plansLabel}</Tooltip.Content>
+          </Tooltip>
+          <ExternalAgentQuotaPopover key={p.deliveryScope} settings={p.settings} envs={p.envs} />
+        </div>
       </footer>
     </>
   );
@@ -178,13 +188,13 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
       {(!inSet || hasSidebarVoiceCall(voice?.call.call)) && (
         <div className="shrink-0">
           <AgentTerminal agentName={main?.name ?? p.agentName} connected={conn} entries={p.terminalEntries} live={p.agentLive} activityScope={tid} tickets={tickets}
-            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}
+            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated} assistantNotice={p.assistantNotice}
             mainChatSelected={!inSet && !ptid && !p.activePersonalBotId && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
         </div>
       )}
       {!inSet && (people.length > 0 || (!!p.personalBots?.length && p.onSelectPersonalBot)) && (
         <div className="scrollbar flex max-h-[35%] min-h-0 flex-col gap-0.5 overflow-y-auto">
-          {people.length > 0 && <AgentNavigation agents={people} activeId={selectedId} activity={act} />}
+          {people.length > 0 && <AgentNavigation agents={people} activeId={selectedId} activity={act} notices={notices} />}
           {!!p.personalBots?.length && p.onSelectPersonalBot && <PersonalBotSidebarList
             bots={p.personalBots} selectedBotId={ptid ? null : (p.activePersonalBotId ?? null)}
             connected={conn} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />}

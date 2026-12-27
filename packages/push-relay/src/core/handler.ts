@@ -114,6 +114,7 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
   }
   async function sendToApns(input: A.ApnsTransportInput) {
     checkCircuit();
+    if (input.canSend && !input.canSend()) return { ok: false, status: 409, reason: "EventExpired" } as S.PushRelaySendResponse;
     let result;
     try { result = await deps.apnsTransport.send(input); } catch { throw fail(502, "apns_transport_error"); }
     const checked = S.validatePushRelaySendResponse(result);
@@ -134,7 +135,10 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
       clientBucket ? store.checkRateLimit(clientBucket, limits.client, 60_000, rateNow) : undefined,
     ]);
     for (const l of lims) if (l && !l.allowed) throw fail(429, "rate_limited", l.retryAfterMs);
-    const input = { env: s.env, apnsToken: s.apnsToken, payload: S.buildApnsPushPayload(r), headers: S.buildApnsPushHeaders(r, s) };
+    const input = {
+      env: s.env, apnsToken: s.apnsToken, payload: S.buildApnsPushPayload(r), headers: S.buildApnsPushHeaders(r, s),
+      ...(r.expiration ? { canSend: () => now() < r.expiration! * 1000 } : {}),
+    };
     const jwt = await deps.apnsJwt.getToken(now());
     let res = await sendToApns({ ...input, jwt });
     if (res.status === 403 && res.reason === "ExpiredProviderToken") {

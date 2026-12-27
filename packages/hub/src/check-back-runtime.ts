@@ -1,5 +1,7 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
+import { AssistantDoc } from "./assistant-state.js";
+import { alarmSkipMessage, alarmSkipOutcome, isAlarmRequest } from "./schedule-quiet.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
@@ -174,9 +176,18 @@ export class CheckBackRuntime {
     if (this.#executing.has(execKey) || this.#blocked()) return false;
     this.#executing.add(execKey);
     try {
-      const pre = await this.#harness.commit((tx) => verifyClaimedCheckBackBeforeDispatchInTx(tx, {
-        id: record.id, expectedGeneration: claimedGen, now: this.#now(),
-      }), ctx);
+      const pre = await this.#harness.commit(async tx => {
+        const input = { id: record.id, expectedGeneration: claimedGen, now: this.#now() };
+        const verified = await verifyClaimedCheckBackBeforeDispatchInTx(tx, input);
+        if (verified.ok && effectiveClaimant === "timer" && isAlarmRequest(verified.record.title)) {
+          const skip = alarmSkipOutcome((await tx.doc(AssistantDoc)).quietHours, verified.record.dueAt, input.now);
+          if (skip) {
+            await completeCheckBackInTx(tx, { ...input, outcome: alarmSkipMessage[skip] });
+            return { ok: false as const };
+          }
+        }
+        return verified;
+      }, ctx);
       if (!pre.ok || this.#blocked()) {
         if (!pre.ok) this.#disarmRetry(record.id, claimedGen);
         return false;

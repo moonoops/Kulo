@@ -143,6 +143,16 @@ export function subscriptionLabel(p: ProviderCatalogItem) {
   return p.name?.trim() || SUBSCRIPTION_PROVIDERS.find((s) => s.id === (p.oauthProviderId ?? p.id))?.label || p.id;
 }
 
+export function subscriptionSubtitle(p: ProviderCatalogItem, displayName = subscriptionLabel(p)): string {
+  const vendorId = p.oauthProviderId ?? p.id;
+  const vendorLabel = SUBSCRIPTION_PROVIDERS.find((s) => s.id === vendorId)?.label ?? vendorId;
+  const account = p.oauthAccountLabel?.trim();
+  if (!account) return vendorLabel;
+  return displayName.trim().toLowerCase() === vendorLabel.trim().toLowerCase()
+    ? account
+    : `${vendorLabel} · ${account}`;
+}
+
 export const MODALITIES: Array<{ value: ModelModality; label: string }> = [
   { value: "text", label: "文本" }, { value: "image", label: "图片" },
   { value: "audio", label: "音频" }, { value: "video", label: "视频" }, { value: "pdf", label: "PDF" },
@@ -171,6 +181,7 @@ export function normalizeWireForApi(wire: string, api: CustomProviderApi): strin
 export interface ProviderModelGroup {
   providerId: string;
   label: string;
+  accountLabel?: string;
   models: ProviderModelItem[];
 }
 export function isOfficialPresetOrigin(
@@ -296,7 +307,8 @@ export function buildProviderModelGroups(
     const configuredIds = new Set(configured.map((m) => m.id));
     const catalog = p.modelCatalogSource !== "preset" || hasSubscriptionPresets(p) ? p.models : [];
     const models = [...configured, ...catalog.filter((m) => !configuredIds.has(m.id))].filter(isConversationModel);
-    if (models.length > 0) groups.push({ providerId: p.id, label: subscriptionLabel(p), models });
+    const accountLabel = p.oauthAccountLabel?.trim() || undefined;
+    if (models.length > 0) groups.push({ providerId: p.id, label: subscriptionLabel(p), ...(accountLabel ? { accountLabel } : {}), models });
   };
   if (!modelValue.gatewayDisabled) {
     seenProviders.add("kulo-gateway");

@@ -14,7 +14,7 @@ export interface CollaborationContextValue {
   loading?: boolean;
   error?: string;
   reload: () => Promise<void>;
-  editAgent: (id?: string) => void;
+  editAgent: (id?: string, tab?: "basic" | "soul" | "instructions" | "memory") => void;
   editTopic: (id?: string, parentId?: string) => void;
   editLegacyModel?: (topic: TopicSummary) => void;
   openTopic: (id: string) => void;

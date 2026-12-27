@@ -11,6 +11,7 @@ import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
 import { plainJson } from "./memory-helpers.js";
+import { interactionFeedback } from "./interaction-feedback.js";
 import { historyQuery } from "./history-relevance.js";
 import { safePreference as safe, sensitivePreference as sensitive } from "./memory-preferences-safety.js";
 import { preferenceInstruction, preferenceSubject, tidyPreference as tidy } from "./memory-preference-language.js";
@@ -218,7 +219,9 @@ export async function capturePreferencesInTx(
     const entry = Number(first.id);
     if (entry <= floor || (ids && !ids.includes(entry)) || c.doc.preferences?.revokedSources?.[cid + ":" + entry]) continue;
     const raw = sourceText(c, access, first, origin.grant);
-    if (!raw || isMemberMemoryRequest(raw)) continue;
+    // Contact feedback is resolved and confirmed by the preference tool. A
+    // second raw default (e.g. “less of this”) would survive a later undo.
+    if (!raw || isMemberMemoryRequest(raw) || (origin.topic.id === "root" && interactionFeedback(raw))) continue;
     const at = asRecord(first.data)?.createdAt ?? first.model?.[0]?.timestamp;
     const source = { cid, entry, grant: origin.grant, at: typeof at === "number" ? at : Date.now() };
     const instruction = preferenceInstruction(raw);

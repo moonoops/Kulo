@@ -110,6 +110,8 @@ describe("CloudP2pStore persistence, Vault & grants", () => {
       onPersist: (info) => persistEvents.push(info),
     });
     await store1.ready;
+    is(store1.enabled, true);
+    await store1.setEnabled(false);
     is(store1.enabled, false);
     await store1.setEnabled(true);
     const refs = await tv.liveVault.storedRefs();
@@ -165,10 +167,14 @@ describe("CloudP2pCoordinator Standby, replay & routes", () => {
     });
     await coordinator.setEnabled(true);
     eq([calls(ensureConnector), cfgs.at(-1), broadcasts.at(-1)], [0, { enabled: false, signalOrigin: SIG }, { enabled: true, hubGrantReady: false }]);
+    is(coordinator.hasActiveTransportNeed(), false);
     standby = false;
     await coordinator.reloadFromDisk();
     is(calls(ensureConnector), 1);
     has(cfgs.at(-1)!, { enabled: true, signalOrigin: SIG, roomId: coordinator.store.roomId, clusterEpoch: 5 });
+    await coordinator.setEnabled(false);
+    is(coordinator.hasActiveTransportNeed(), false);
+    await coordinator.setEnabled(true);
     handover = true;
     await coordinator.syncConnector();
     eq(cfgs.at(-1), { enabled: false, signalOrigin: SIG });

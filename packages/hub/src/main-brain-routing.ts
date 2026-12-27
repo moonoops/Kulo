@@ -13,7 +13,7 @@ import { workspacePrompt } from "./workspace-context.js";
 import { RESELECT_KULO_MODEL } from "./settings-roles.js";
 import { isSystemSpecialist, workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 import { contextAuthorityStampInTx, nativeMemoryScopeInTx } from "./native-memory-scope.js";
-import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, historySearchEnabled } from "./summary-source-doc.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 
 export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, requestId?: string) {
@@ -50,7 +50,8 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
     }
     // Stamp the exact transaction that produced the workspace projection.
     const authority = await contextAuthorityStampInTx(tx, cid), memoryScope = await nativeMemoryScopeInTx(tx);
-    return cloneDurable({ authority, memoryScope, mb: route?.mainBrain, workspace, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
+    return cloneDurable({ authority, memoryScope, historyEnabled: historySearchEnabled(memory),
+      mb: route?.mainBrain, workspace, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
   }, BG);
 }
 

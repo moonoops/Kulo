@@ -144,7 +144,7 @@ async function setupCf(opts: { env?: Partial<CF.CloudflareSignalWorkerEnv>; secr
     expect(res.status).toBe(200);
     return res.body as { clientSignalToken: string; hubSignalToken: string; grantGeneration: number; expiresAt: number };
   };
-  return { env, handler, req, open, send, grant, visits, shard, auth: auth!,
+  return { env, handler, req, open, send, grant, visits, authVisits: SIGNAL_AUTH.visits, shard, auth: auth!,
     now: () => clock, setNow: (t: number) => { clock = t; }, adv: (ms: number) => {
       clock += ms; },
   };
@@ -371,11 +371,16 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     });
     expect([badProof.status, await badProof.json(), cf.visits]).toEqual([401, { ok: false, code: "invalid_hub_proof" }, []]);
 
+    const authVisitsBefore = cf.authVisits.length;
     const hub5Proof = hub.signWsProof({ clusterEpoch: 5, ts: NOW, nonce: "nonce-1234567890abcdef" });
     const hub5 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 5, hubProof: hub5Proof });
     expect([hub5.closed, J(hub5.received[0]!)]).toEqual([false, expect.objectContaining({ type: "ice_config", roomEpoch: 1 })]);
+    // Hub WS proof nonce is checked inside HubSignalRoomDurableObject with ZERO SIGNAL_AUTH DO visits.
+    expect(cf.authVisits.length).toBe(authVisitsBefore);
+    // Replay is still rejected with 401 even after Room DO Hibernation.
+    cf.shard(`room:${hub.roomId}`).hib();
     const replayedProof = await wsReq(cf.handler, "/v1/room/ws", { token: gA.hubSignalToken, clusterEpoch: 5, hubProof: hub5Proof });
-    expect([replayedProof.status, await replayedProof.json()]).toEqual([401, { ok: false, code: "invalid_hub_proof" }]);
+    expect([replayedProof.status, await replayedProof.json(), cf.authVisits.length]).toEqual([401, { ok: false, code: "invalid_hub_proof" }, authVisitsBefore]);
     const stale4 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 4,
       hubProof: hub.signWsProof({ clusterEpoch: 4, ts: NOW, nonce: "nonce-stale-1234567890" }) });
     expect([stale4.closeCode, stale4.closeReason, hub5.closed]).toEqual([4010, "stale_cluster_epoch", false]);

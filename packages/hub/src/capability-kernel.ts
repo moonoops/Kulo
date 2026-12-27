@@ -3,6 +3,7 @@ import type { SharedBrowserPool } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
+import type { DeviceAlertPermit, PrepareDeviceAlert } from "./device-alert.js";
 import type { KuloSearch } from "./search.js";
 import type { KuloSkills, ProjectableSkillBundle } from "./skills.js";
 import { validatePublicWebUrl } from "./web-content.js";
@@ -15,7 +16,7 @@ const SKILL_MGMT_ACTIONS = new Set(["import", "enable", "disable", "update", "ro
 const PRESENT_METHOD_MAP = {
   ui_show: "uiShow", ui_update: "uiUpdate", diagram: "diagram", publish_asset: "publishAsset",
   inspect_asset: "inspectAsset", synthesize_speech: "synthesizeSpeech", generate_image: "generateImage",
-  generate_video: "generateVideo", media_status: "mediaStatus",
+  generate_video: "generateVideo", media_status: "mediaStatus", report_progress: "reportProgress",
 } as const;
 
 export type PresentAction = keyof typeof PRESENT_METHOD_MAP;
@@ -24,11 +25,12 @@ export type PresentAction = keyof typeof PRESENT_METHOD_MAP;
 // uncertain outcomes. Never keep screen contents or user input after dispatch.
 interface AndroidIntent {
   fingerprint: string; deadline: number; pending?: Promise<unknown>; uncertain?: boolean;
-  writeRequest?: string; running?: boolean;
+  writeRequest?: string; running?: boolean; silenced?: boolean; alertPermit?: DeviceAlertPermit;
 }
 export type AndroidCalls = Map<string, AndroidIntent>;
 
 export interface CapabilityCallContext {
+  progressEvidence?: import("./work-progress-evidence.js").ProgressEvidence;
   inputEntryId?: number;
   /** From the authenticated main turn only, never from presentation tool arguments. */
   reportReview?: { requestId: string; assistant: P.TopicAssistant };
@@ -56,8 +58,10 @@ export interface DesktopComputerUsePort {
 }
 export interface AndroidCapabilityPort {
   hubId(): string;
+  canNotify?: () => Promise<boolean>;
+  prepareDeviceAlert?: PrepareDeviceAlert;
   assertActive?(ctx: CapabilityCallContext, deviceId: string, allowPaused?: boolean): Promise<void>;
-  execute(deviceId: string, request: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult>;
+  execute(deviceId: string, request: P.AndroidRequest, signal?: AbortSignal, permit?: DeviceAlertPermit): Promise<P.AndroidResult>;
   listDevices?: (ctx: CapabilityCallContext) => Promise<unknown> | unknown;
   grantedDeviceIds?: (ctx: CapabilityCallContext, allowPaused?: boolean) => Promise<readonly string[]> | readonly string[];
   resolveInput?: (
@@ -74,6 +78,7 @@ export type PresentationHandlerFn = (
   ctx: CapabilityCallContext, action: PresentAction, args: Record<string, unknown>,
 ) => Promise<unknown>;
 export interface PresentationPort {
+  reportProgress?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
   handle?: PresentationHandlerFn;
   uiShow?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
   uiUpdate?(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
@@ -384,8 +389,34 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       calls?.set(key, intent);
       let staging = false;
       const send = async () => {
-        const res = await port.execute(deviceId, req, ctx.signal);
+        if (act === "notify") {
+          let allowed = false;
+          if (!intent.silenced) {
+            try {
+              if (port.prepareDeviceAlert) {
+                const permit = intent.alertPermit ??= await port.prepareDeviceAlert({
+                  eventId: req.operationId, target: deviceId, kind: "android_notify",
+                  text: [actionArgs.title, actionArgs.text].filter(Boolean).join("\n").slice(0, 512),
+                  createdAt: intent.deadline - 120_000, expiresAt: intent.deadline,
+                });
+                if (permit?.eventId !== undefined) req.quietEventId = permit.eventId;
+                allowed = !!permit && P.isAndroidRequest(req) && await permit.recheck();
+              } else {
+                allowed = await port.canNotify?.() === true;
+              }
+            } catch { console.warn("Android notification policy could not be verified."); }
+          }
+          if (allowed) await check();
+          if (!allowed || (intent.alertPermit && !intent.alertPermit.isCurrent())) {
+            intent.silenced = true;
+            return toJson({ deviceId, ...P.suppressedAndroidNotification(req) });
+          }
+        }
+        const res = await port.execute(deviceId, req, ctx.signal, intent.alertPermit);
         if (!P.isAndroidResult(res, req)) fail("android_receipt_mismatch", "Android 操作回执与当前任务不匹配。");
+        if (act === "notify" && res.status === "cancelled" && isRecord(res.data) && res.data.skippedReason === "quiet_hours") {
+          intent.silenced = true;
+        }
         intent.running = res.status === "running";
         if (res.status === "unknown") intent.uncertain = true;
         await check();
@@ -486,6 +517,9 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       const args = assertSafeObject(rawArgs, "present args"), action = reqStr(args.action, "action");
       if (!Object.hasOwn(PRESENT_METHOD_MAP, action)) fail("invalid_arguments", `不支持的 present 操作 '${action}'。`);
       const act = action as PresentAction;
+      if (act === "report_progress" && (ctx.scope !== "main" || ctx.topicId !== "root" || ctx.ticketId || !ctx.inputEntryId)) {
+        fail("capability_forbidden", "只有当前主会话可以发表进展。");
+      }
       if (ctx.readOnly && act !== "inspect_asset" && act !== "media_status") {
         fail("capability_readonly", "当前角色只读，禁止修改展示卡片或生成媒体资产。");
       }

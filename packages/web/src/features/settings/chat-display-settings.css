@@ -1,4 +1,7 @@
-/* Settings controls for chat bubble tints, live preview, and user profile row. */
+/* Shared appearance choices, live preview, and user profile row. */
+.kulo-appearance-color-label { min-inline-size: 8em; }
+.kulo-appearance-color-label:lang(en) { min-inline-size: 9em; }
+
 .kulo-bubble-swatch-group {
   display: flex;
   flex-wrap: wrap;
@@ -9,6 +12,8 @@
 
 .kulo-bubble-swatch {
   position: relative;
+  isolation: isolate;
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -16,26 +21,41 @@
   height: 26px;
   padding: 0;
   border-radius: 50%;
-  border: 1.5px solid color-mix(in oklab, var(--foreground) 18%, transparent);
+  border: 1px solid color-mix(in oklab, var(--foreground) 12%, transparent);
   background: var(--kulo-swatch-color);
   color: var(--kulo-swatch-check, #ffffff);
   cursor: pointer;
   transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
 }
 
+.kulo-swatch-split {
+  position: absolute;
+  inset: 0 0 0 50%;
+  z-index: -1;
+  border-radius: 0 999px 999px 0;
+  background: var(--kulo-swatch-second);
+}
+
+.kulo-swatch-split + .mc-icon { mix-blend-mode: difference; }
+
+/* Include both saved personal tones alongside the built-in pairs. */
+@media (pointer: fine) {
+  .kulo-bubble-swatch-group:has(> :nth-child(10)) { gap: 6px; }
+  .kulo-bubble-swatch-group:has(> :nth-child(10)) .kulo-bubble-swatch { width: 22px; height: 22px; }
+}
+
 .kulo-bubble-swatch:hover {
   transform: scale(1.08);
-  border-color: color-mix(in oklab, var(--foreground) 40%, transparent);
+  border-color: color-mix(in oklab, var(--foreground) 32%, transparent);
 }
 
 .kulo-bubble-swatch[aria-checked="true"] {
-  border-color: var(--foreground);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--foreground);
+  box-shadow: 0 0 0 2px var(--kulo-list-background), 0 0 0 3.5px color-mix(in oklab, var(--foreground) 75%, transparent);
 }
 
 .kulo-bubble-swatch:focus-visible {
   outline: 2px solid var(--focus);
-  outline-offset: 3px;
+  outline-offset: 4px;
 }
 
 .kulo-chat-preview-card {
@@ -79,6 +99,7 @@
 }
 
 @media (pointer: coarse) {
+  .kulo-bubble-swatch-group { gap: var(--kulo-space-3); }
   .kulo-bubble-swatch {
     width: 32px;
     height: 32px;

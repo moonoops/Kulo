@@ -1,5 +1,5 @@
 /** Workbench settings, ticket projection, overlays, and keyboard shortcuts. */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { toast } from "@heroui/react";
 import {
   previewText, redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type ConnectionWorkspaceSnapshot,
@@ -10,7 +10,7 @@ import { getCatPreferences, saveCatPreferences } from "../../components/cat-pref
 import {
   DEFAULT_USER_AVATAR, getUserProfilePreferences, isUserAvatarValue, saveUserProfilePreferences,
 } from "../../components/user-profile-preferences";
-import { errMsg, getAuthTokenFromUrl, kuloRest, readStored, writeStored, type AssistantWorkspaceView, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
+import { errMsg, kuloRest, readStored, writeStored, type AssistantWorkspaceView, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
 import type { PreviewableImage } from "../../kulo-composer";
 import { getLanguage, hasStoredLanguage, setLanguage, translate as t } from "../../kulo-i18n";
 import { useWorkspaceSnapshot } from "../../lib/async-hooks";
@@ -18,7 +18,7 @@ import { messageQuote } from "../chat/message-actions";
 import { listenAll } from "../chat/message-motion";
 import { getFrozenTargetUnavailableReason, type ModalFooterComposerTarget, type PreviewCommandContextValue } from "../chat/modal-footer-composer";
 import { blockerDraftKey, newDeliveryId, type ChatViewItem, type PendingSubmissionBackup } from "../chat/reliable-outbox";
-import { ComputerPreviewClient, EMPTY_PREVIEW_STATE, type PreviewSocket } from "../computer-preview/preview-client";
+import { useComputerPreview } from "../computer-preview/use-computer-preview";
 import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
 import type { ConnectionPrepare } from "../settings/connections-module";
 import { syncPresentationLanguage } from "../settings/language-sync";
@@ -40,7 +40,6 @@ import { readSettingsRailWidth, writeSettingsRailWidth, type WindowSizeClass } f
 
 export { errMsg, readStored as readStoredPref, writeStored as writeStoredPref };
 export type HubConnection = ReturnType<typeof useKuloHubConnection>;
-export type ConversationSearchScope = "all" | "current";
 export interface ShellNavState {
   sizeClass: WindowSizeClass; settingsMode: boolean; setSettingsMode: Dispatch<SetStateAction<boolean>>;
   settingsDirty: boolean; setSettingsDirty: Dispatch<SetStateAction<boolean>>;
@@ -107,7 +106,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     else setSheet("right");
   };
   const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView }) => {
-    const page = module === "connections" && opts?.intent?.tab === "information" ? "memory" : opts?.page ?? modulePage(module, opts?.intent?.intent);
+    const page = opts?.page ?? modulePage(module, opts?.intent?.intent);
     if (isCollection(page)) return home.openCollection(page);
     resetShell(true);
     setNav((c) => ({
@@ -214,9 +213,9 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   });
   const caps = useCapabilitiesWorkspace({ enabled: mode, active: mode && nav.module === "capabilities", connected, clientId: asstCtrl.clientId, updateVersion: hub.capabilitiesUpdateVersion ?? 0, assistantBusy: sa.live.busy });
   const conns = useWorkspaceSnapshot<ConnectionWorkspaceSnapshot>({
-    enabled: mode && (nav.page === "memory" || nav.module === "connections" || nav.module === "machines" || nav.module === "capabilities"),
+    enabled: mode && (nav.module === "connections" || nav.module === "machines" || nav.module === "capabilities"),
     connected,
-    poll: mode && (nav.page === "memory" || nav.module === "connections"),
+    poll: mode && nav.module === "connections",
     pollMs: 2500,
     assistantBusy: sa.live.busy,
     deps: [asstCtrl.clientId],
@@ -238,9 +237,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     patchNav({ prep: true });
     try {
       const res = await kuloRest.prepareConnection({ clientId: asstCtrl.clientId, ...fields });
-      patchNav(res.category === "information" || fields?.category === "information"
-        ? { module: "identity", page: "memory", target: undefined }
-        : { module: "connections", page: "connections", target: res.connectionId ? { kind: "connection", id: res.connectionId } : undefined });
+      patchNav({ module: "connections", page: "connections", target: res.connectionId ? { kind: "connection", id: res.connectionId } : undefined });
       revealAsst();
       await conns.refresh();
     } finally {
@@ -360,8 +357,6 @@ export function useTicketProjection(
   const pendingAnswer = pendRec?.envelope.type === "ticket.steer" ? { text: pendRec.envelope.text, commandId: pendRec.envelope.commandId } : undefined;
   const pendingStop = Boolean(detail && outbox.some((r) => r.envelope.type === "ticket.stop" && r.envelope.ticketId === detail.ticket.id && activeOutbox(r.state)));
 
-  const topicTaskCount = tickets.filter((i) => (i.originTopicId ?? "root") === ctx.activeTopicId && isTaskUnfinished(i)).length;
-  const pendingResultCount = tickets.filter((i) => i.resultReview?.state === "unread").length;
   const originId = detail?.ticket.originTopicId ?? "root";
   const originTopic = ctx.topics.find((tp) => tp.id === originId);
   const callProjId = detail?.ticket.projectId ?? originTopic?.projectId;
@@ -421,9 +416,9 @@ export function useTicketProjection(
   const errMatch = Boolean(pid && hub.inspectError?.ticketId === pid);
   return {
     ticketById, title: guarded ? taskReviewTitle(card?.resultReview) : title,
-    card: guarded ? undefined : card, aboutTitle: detail?.ticket.title && previewText(detail.ticket.title), pendingResultCount,
+    card: guarded ? undefined : card, aboutTitle: detail?.ticket.title && previewText(detail.ticket.title),
     reviewView: review.view ?? (errMatch ? { state: "error" as const, message: hub.inspectError?.message } : { state: "loading" as const }),
-    failedSub, pendingSub, topicTaskCount, previewTarget: { topicId: originId, conversationId: originTopic?.conversationId },
+    failedSub, pendingSub, previewTarget: { topicId: originId, conversationId: originTopic?.conversationId },
     voiceTarget, project, close, retry, archive,
     projectionProps: detail ? {
       ...shared, detail, detailLoading: Boolean(pid && insp?.ticket.id !== pid && !errMatch), detailError: errMatch ? hub.inspectError?.message ?? null : null,
@@ -435,54 +430,23 @@ export function useTicketProjection(
         ctx.selectTopic(originId);
       } : undefined,
     } : null,
-    railProps: {
-      ...shared, tickets, assistantItems: hub.assistantItems, onAssistantItemAction: onItemAction, projectedTicketId: pid,
-      completedTaskDisplayHours: hub.settings?.blocks.executor.value.completedTaskDisplayHours, loaded: hub.ticketsLoaded,
-      snapshotVersion: hub.ticketSnapshotVersion, onProject: project, onIgnore: ignore, onArchive: archive,
+    messageProps: {
+      ...shared, onAssistantItemAction: onItemAction,
+      onProject: project, onIgnore: ignore, onArchive: archive,
     },
   };
 }
 
-export function computerPreviewSocketUrl(topicId: string) {
-  const u = new URL("/ws/computer-preview", window.location.href);
-  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
-  u.searchParams.set("topicId", topicId);
-  const tok = getAuthTokenFromUrl();
-  if (tok) u.searchParams.set("token", tok);
-  return u.toString();
-}
-
-function useComputerPreview(topicId: string, enabled: boolean, surfaceVisible = true) {
-  const client = useMemo(() => new ComputerPreviewClient({ connect: () => new WebSocket(computerPreviewSocketUrl(topicId)) as unknown as PreviewSocket }), [topicId]);
-  const state = useSyncExternalStore(client.subscribe, client.getSnapshot, () => EMPTY_PREVIEW_STATE);
-  useEffect(() => client.setSurfaceVisible(surfaceVisible), [client, surfaceVisible]);
-  useEffect(() => {
-    if (!enabled) return;
-    client.start();
-    const onVis = () => client.setPageVisible(document.visibilityState !== "hidden");
-    onVis();
-    document.addEventListener("visibilitychange", onVis);
-    return () => {
-      document.removeEventListener("visibilitychange", onVis);
-      client.close();
-    };
-  }, [client, enabled]);
-  return { client, state };
-}
-
-export function useWorkbenchOverlays(p: { connected: boolean; deliveryScope?: string; settingsMode: boolean; rightExpanded: boolean; sendWsWithAck: HubConnection["sendWsWithAck"] }) {
-  const [search, setSearch] = useState<{ open: boolean; scope: ConversationSearchScope; ver: number }>({ open: false, scope: "all", ver: 0 });
+export function useWorkbenchOverlays(p: { connected: boolean; deliveryScope?: string; previewTopicId?: string; sendWsWithAck: HubConnection["sendWsWithAck"] }) {
+  const [searchOpen, setSearchOpen] = useState(false);
   const [lightbox, setLightbox] = useState<PreviewableImage | null>(null);
-  const setSearchOpen = useCallback((open: boolean) => setSearch((c) => ({ ...c, open })), []);
-  const openSearch = useCallback((scope: ConversationSearchScope) => setSearch((c) => ({ open: true, scope, ver: c.ver + 1 })), []);
   useEffect(() => setSearchOpen(false), [p.deliveryScope, setSearchOpen]);
-  const preview = useComputerPreview("*", p.connected && !p.settingsMode, !p.settingsMode && p.rightExpanded);
+  const preview = useComputerPreview(p.previewTopicId ?? "", p.connected && !!p.previewTopicId, !!p.previewTopicId, p.deliveryScope);
   const stopPreview = useCallback((ticketId: string) => p.sendWsWithAck({ type: "ticket.stop", ticketId, reason: "手动停止" }).then(() => undefined), [p.sendWsWithAck]);
   const previewBinding = useMemo(() => ({ state: preview.state, client: preview.client, onStop: stopPreview }), [preview.state, preview.client, stopPreview]);
   return {
-    searchOpen: search.open, setSearchOpen, searchScope: search.scope, searchVer: search.ver, openSearch,
+    searchOpen, setSearchOpen,
     lightbox, setLightbox, closeLightbox: () => setLightbox(null), preview, stopPreview, previewBinding,
-    openPreview: (id: string) => preview.client.openModal(id),
   };
 }
 
@@ -505,7 +469,8 @@ function latestReply(live: LiveStreamState, messages: readonly ChatViewItem[]): 
 }
 
 export function useWorkbenchShortcuts(params: {
-  ov: Pick<ReturnType<typeof useWorkbenchOverlays>, "searchOpen" | "searchScope" | "setSearchOpen" | "openSearch">;
+  ov: Pick<ReturnType<typeof useWorkbenchOverlays>, "searchOpen" | "setSearchOpen">;
+  onFindInConversation: (() => void) | undefined;
   settingsMode: boolean; projectedTicketId?: string; topics: readonly TopicSummary[]; live: LiveStreamState;
   responseMessages: readonly ChatViewItem[]; runGuarded: (action: () => void, onCancelled?: () => void) => void;
   onCreateTopic: () => void | Promise<void>; onEnterSettings: () => void; onExitSettings: () => void;
@@ -514,14 +479,30 @@ export function useWorkbenchShortcuts(params: {
 }): void {
   const ref = useRef(params);
   ref.current = params;
+  const findAfterSearch = useRef(false);
+  useEffect(() => {
+    // Wait for the search modal to release its focus trap and inert background.
+    if (params.ov.searchOpen || !findAfterSearch.current) return;
+    findAfterSearch.current = false;
+    ref.current.onFindInConversation?.();
+  }, [params.ov.searchOpen]);
   useEffect(() => {
     const run = (cmd: AppShortcutCommand): boolean => {
       const p = ref.current;
       const inChat = !p.settingsMode && !p.projectedTicketId;
-      if (cmd === "search-conversations" || cmd === "find-in-conversation") {
-        if ((cmd === "find-in-conversation" && !inChat) || hasBlockingOverlay(document, { allowSelector: '[data-kulo-overlay="conversation-search"]' })) return false;
-        if (cmd === "search-conversations" && p.ov.searchOpen && p.ov.searchScope === "all") p.ov.setSearchOpen(false);
-        else p.ov.openSearch(cmd === "find-in-conversation" ? "current" : "all");
+      if (cmd === "find-in-conversation") {
+        if (!p.onFindInConversation || hasBlockingOverlay(document, {
+          allowSelector: '[data-kulo-overlay="conversation-search"], [data-kulo-overlay="workbench-drawer"]',
+        })) return false;
+        if (p.ov.searchOpen) {
+          findAfterSearch.current = true;
+          p.ov.setSearchOpen(false);
+        } else p.onFindInConversation();
+        return true;
+      }
+      if (cmd === "search-conversations") {
+        if (hasBlockingOverlay(document, { allowSelector: '[data-kulo-overlay="conversation-search"]' })) return false;
+        p.ov.setSearchOpen(!p.ov.searchOpen);
         return true;
       }
       if (cmd === "toggle-left-panel" || cmd === "toggle-right-panel") {

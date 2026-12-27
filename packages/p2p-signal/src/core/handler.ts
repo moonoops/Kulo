@@ -94,6 +94,7 @@ export interface SignalLogEvent { event: Route; status: number; code?: S.SignalE
 export interface SignalHandlerDeps {
   teamId: string; sealKeys: E.SealKeyRing; authStore: SignalAuthStateStore; roomBroker: SignalRoomBroker;
   attestMode?: "strict" | "secret"; registerSecret?: string; allowSandbox?: boolean; requireHubWsProof?: boolean;
+  deferHubWsNonceToRoom?: boolean;
   trustedRoots?: readonly Uint8Array[]; playIntegrityCertDigests?: readonly string[];
   playIntegrityPublicKeys?: ReadonlyMap<string, E.WebCryptoKey> | readonly K.PlayIntegrityJwk[];
   decodePlayIntegrityToken?: (token: string) => Promise<K.PlayIntegrityPayload>;
@@ -248,6 +249,7 @@ export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundl
     const s = await S.unsealSignalToken(ring, token, t);
     if (s.env === "sandbox" && !deps.allowSandbox) throw fail(403, "sandbox_disabled");
     let clusterEpoch = 0;
+    let hubProofNonce: { nonce: string; expiresAt: number } | undefined;
     if (s.scope === "hub") {
       const rawEpoch = req.headers.get("x-kulo-cluster-epoch")?.trim();
       if (rawEpoch !== undefined) {
@@ -257,10 +259,15 @@ export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundl
       const rawProof = req.headers.get("x-kulo-hub-proof");
       const proof = rawProof !== null ? K.parseHubWsProofHeader(rawProof) : undefined;
       if (rawProof !== null) {
-        const ok = !!proof && !!s.roomPublicKey
-          && await K.verifyHubWsProof({ roomPublicKey: s.roomPublicKey, roomId: s.roomId, clusterEpoch, ...proof, now: t })
-          && await store.consumeOneTimeNonce(`hub-ws:${s.roomId}`, proof.nonce, t + K.HUB_PROOF_MAX_SKEW_MS * 2, t);
-        if (!ok) throw fail(401, "invalid_hub_proof");
+        const sigOk = !!proof && !!s.roomPublicKey
+          && await K.verifyHubWsProof({ roomPublicKey: s.roomPublicKey, roomId: s.roomId, clusterEpoch, ...proof, now: t });
+        if (!sigOk) throw fail(401, "invalid_hub_proof");
+        const nonceExp = t + K.HUB_PROOF_MAX_SKEW_MS * 2;
+        if (deps.deferHubWsNonceToRoom) {
+          hubProofNonce = { nonce: proof!.nonce, expiresAt: nonceExp };
+        } else if (!await store.consumeOneTimeNonce(`hub-ws:${s.roomId}`, proof!.nonce, nonceExp, t)) {
+          throw fail(401, "invalid_hub_proof");
+        }
       } else if (deps.requireHubWsProof !== false) {
         throw fail(401, "invalid_hub_proof");
       }
@@ -269,6 +276,7 @@ export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundl
       kind: "room", role: s.scope, roomId: s.roomId, hubId: s.hubId, spkiSHA256: s.spkiSHA256,
       ...(s.deviceId ? { deviceId: s.deviceId } : {}), deviceHash: s.deviceHash,
       grantGeneration: s.grantGeneration, roomEpoch: s.roomEpoch, clusterEpoch, exp: s.exp,
+      ...(hubProofNonce ? { hubProofNonce } : {}),
     };
   }
   async function dispatch(http: Request, route: Route, ctx: SignalRequestContext): Promise<Response> {

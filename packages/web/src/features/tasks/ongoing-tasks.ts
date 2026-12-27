@@ -4,7 +4,7 @@ import { getLanguage, translate as t } from "../../kulo-i18n";
 
 const PATH = "/api/ongoing-tasks";
 const readList = (response: OngoingTaskListResponse) => {
-  if (!Array.isArray(response?.tasks)) throw new Error(t("持续任务列表格式无效", "Invalid ongoing tasks response"));
+  if (!Array.isArray(response?.tasks)) throw new Error(t("计划列表格式无效", "Invalid plans response"));
   return response.tasks;
 };
 
@@ -35,6 +35,19 @@ export function displayTime(at: number, timezone?: string) {
     if (!(error instanceof RangeError)) throw error;
     return new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" }).format(at) + " UTC";
   }
+}
+
+export function planTrigger(row: Pick<OngoingTask, "source" | "trigger">) {
+  const raw = row.trigger;
+  // Only shorten exact intervals. A fixed 24 hours need not mean a local calendar day.
+  const match = row.source === "ticket" || row.source === "checkin" ? /^每 (\d+) (秒|分钟)$/.exec(raw) : null;
+  if (!match) return raw;
+  const seconds = Number(match[1]) * (match[2] === "分钟" ? 60 : 1);
+  if (!Number.isSafeInteger(seconds) || seconds < 60 || seconds % 60) return raw;
+  const minutes = seconds / 60;
+  if (minutes % 60) return t(`每 ${minutes} 分钟`, minutes === 1 ? "Every minute" : `Every ${minutes} minutes`);
+  const hours = minutes / 60;
+  return t(`每 ${hours} 小时`, hours === 1 ? "Every hour" : `Every ${hours} hours`);
 }
 
 export type TaskChoice = OngoingTaskAction | "changeTime";
@@ -71,7 +84,7 @@ export function taskActionTitle(choice: TaskChoice) {
   return {
     pause: t("暂停计划", "Pause plan"), resume: t("恢复计划", "Resume plan"),
     stop: t("停止本次", "Stop this run"), cancel: t("取消计划", "Cancel plan"),
-    archive: t("归档任务", "Archive task"), restore: t("还原任务", "Restore task"),
+    archive: t("归档计划", "Archive plan"), restore: t("还原计划", "Restore plan"),
     skip: t("跳过下次", "Skip next run"), reschedule: t("只改下一次", "Change next run"),
     changeTime: t("改整个计划", "Change schedule"),
   }[choice];

@@ -90,6 +90,7 @@ export interface MainBrainScheduleTurn {
 }
 
 export interface MainBrainCapabilitySource {
+  progressEvidence?: import("./work-progress-evidence.js").ProgressEvidence;
   relayRequestId?: string;
   assistant?: TopicAssistant;
   conversationId: number;
@@ -188,7 +189,7 @@ const SCHEDULE_FIELDS = [
   "schedule_kind", "hour", "minute", "timezone", "days_of_week", "every_seconds", "cron_expr",
   "rule_id", "label", "mode", "apps", "senders", "keywords", "chat_ids", "condition",
   "bind_current_topic", "expires_in_hours", "quiet_enabled", "quiet_start", "quiet_end",
-  "quiet_timezone", "allow_watch_rules",
+  "quiet_timezone", "quiet_mode", "expected_revision",
 ] as const;
 
 const ROOT_PLAN_ACTION_MAP = {
@@ -619,13 +620,13 @@ export async function dispatchMainBrainSchedule(
       throw scheduleAuthorityDenied("仅主会话或排程管理会话在当前本人指令下可修改全局免打扰时段。");
     }
     const qh = sanitizeQuietHoursInput({
-      enabled: h.optBool(a.quiet_enabled, "quiet_enabled") !== false,
+      enabled: h.optBool(a.quiet_enabled, "quiet_enabled"),
       start: h.optText(a.quiet_start, "quiet_start", 16),
       end: h.optText(a.quiet_end, "quiet_end", 16),
       timezone: h.optText(a.quiet_timezone, "quiet_timezone", 128),
-      allowWatchRules: h.optBool(a.allow_watch_rules, "allow_watch_rules"),
+      mode: a.quiet_mode, revision: h.optInt(a.expected_revision, "expected_revision", 0, Number.MAX_SAFE_INTEGER),
     });
-    return { quietHours: await deps.watchRules.setQuietHours(qh) };
+    return { quietHours: await deps.watchRules.setQuietHours(qh, { conversationId: turn.conversationId, inputEntryIds: turn.inputEntryIds ?? [] }) };
   }
   if (action === "watch_create") {
     const bindTopic = h.optBool(a.bind_current_topic, "bind_current_topic") !== false && turn.topicId !== "root" ? turn.topicId : undefined;
@@ -749,7 +750,7 @@ export function createGuardedMainBrainScheduleDeps(
             throw scheduleAuthorityDenied("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。");
           }
           const userText = extractUserEntryPlainText(entry).trim();
-          if (!hasExplicitProactivePreferenceWriteIntent(userText)) {
+          if (!hasExplicitProactivePreferenceWriteIntent(userText, act)) {
             throw scheduleAuthorityDenied("当前用户消息未包含明确的提醒或免打扰偏好修改意图，禁止顺手改写偏好。");
           }
           if (cmdKey && cont.proactivePreferencesCommandDigests?.[cmdKey] && cont.proactivePreferencesCommandDigests[cmdKey] !== opDigest) {

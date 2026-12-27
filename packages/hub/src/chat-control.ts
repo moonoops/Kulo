@@ -1,5 +1,6 @@
 import type * as D from "@earendil-works/pi-durable";
 import { isMainBrainProviderId } from "@kulo/protocol";
+import { isolateVoiceInput } from "./voice-delivery.js";
 import { asRecord, compact } from "./core/validation.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { isDetachedOwner } from "./main-brain-state.js";
@@ -66,6 +67,7 @@ export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHan
     const entry = buildContextOnlyWriteEntry(extractDraftText(d.content), S.CoordinatorEventEntry.kind, data);
     return conv.admit(tx, compact({ type: "write" as const, requestId: reqId, entry }));
   }
+  if (!def && asRecord(d.entry.data)?.voiceReply) await isolateVoiceInput(tx, conv.id, true);
   if (!def) return conv.admit(tx, d);
   if (reqId && (def.some((i) => i.requestId === reqId) || (await tx.submissionByRequest(conv.id, reqId)))) return;
   def.push(clone(d) as D.InputSubmissionDraft);

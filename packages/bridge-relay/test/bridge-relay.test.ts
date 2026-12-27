@@ -349,11 +349,29 @@ describe("@kulo/bridge-relay", () => {
       return actor;
     });
 
+    const rlKeys: string[] = [];
+    const mkRl = (tag: string) => ({
+      limit: async ({ key }: { key: string }) => {
+        rlKeys.push(`${tag}:${key}`);
+        return { success: true };
+      },
+    });
     const handle = await CF.createCloudflareBridgeRelayWorkerHandler({
       BRIDGE_SEAL_KEYS: SEAL_SETTING,
       BRIDGE_AUTH,
       BRIDGE_TUNNEL,
+      RL_BRIDGE_FORWARD: mkRl("fwd"),
+      RL_BRIDGE_AUTH_IP: mkRl("auth"),
+      RL_BRIDGE_WS_IP: mkRl("ws"),
     });
+
+    // Unauthenticated WS upgrade is rejected in Worker memory BEFORE hitting BRIDGE_AUTH or rate limiter.
+    BRIDGE_AUTH.visits.length = 0;
+    const unauthWs = await handle(new Request("https://bridge.kulo.dev/v1/tunnels/ws?routeId=r_aaaaaaaaaaaaaaaa", {
+      method: "GET",
+      headers: { upgrade: "websocket", "x-kulo-tunnel-token": "kbt.k1.invalid" },
+    }));
+    expect([unauthWs.status, BRIDGE_AUTH.visits.length, rlKeys.length]).toEqual([401, 0, 0]);
 
     const hub = makeHubIdentity("cf-hub-1");
     const chRes = await handle(new Request("https://bridge.kulo.dev/v1/tunnels/challenge", { method: "POST" }));
@@ -373,11 +391,13 @@ describe("@kulo/bridge-relay", () => {
     expect(regRes.status).toBe(200);
     const { routeId, tunnelToken } = (await regRes.json()) as { routeId: string; tunnelToken: string };
 
+    BRIDGE_AUTH.visits.length = 0;
     const upRes = await handle(new Request(`https://bridge.kulo.dev/v1/tunnels/ws?routeId=${routeId}`, {
       method: "GET",
       headers: { upgrade: "websocket", "x-kulo-tunnel-token": tunnelToken },
     }));
     expect(upRes.headers.get("x-mock-upgrade")).toBe("101");
+    expect(BRIDGE_AUTH.visits).toEqual([]);
     const clientWs = clientSockets.get(upRes)!;
     const serverWs = clientWs.peer!;
     clientWs.onReceive = (raw) => {
@@ -394,6 +414,7 @@ describe("@kulo/bridge-relay", () => {
       );
     };
 
+    BRIDGE_AUTH.visits.length = 0;
     const fwdRes = await handle(new Request(`https://bridge.kulo.dev/b/${routeId}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -401,6 +422,8 @@ describe("@kulo/bridge-relay", () => {
     }));
     expect(fwdRes.status).toBe(200);
     expect(await fwdRes.json()).toEqual({ via: "cf-do", path: "/mcp" });
+    // Hot-path forwarding uses edge RL_BRIDGE_FORWARD with ZERO BRIDGE_AUTH DO visits.
+    expect(BRIDGE_AUTH.visits).toEqual([]);
 
     // Account-scoped MCP + OAuth 2.1 discovery & endpoints forward cleanly
     const accMcp = await handle(new Request(`https://bridge.kulo.dev/b/${routeId}/a/gemini-agent/mcp`, {

@@ -1,8 +1,10 @@
-import type { DesktopSystemPermissions, SystemPermissionStatus } from "@kulo/protocol";
+import type { DesktopSystemPermissions } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "../../kulo-api";
 import { isMicrophonePermissionFailure } from "./permission-recovery";
 import { PermissionStatusLoader } from "./permission-status-loader";
+import { authorizeMedia, authorizeNotifications, readClientPermissions } from "./system-permissions";
+import { effectiveState, sessionHint } from "./permission-guide";
 import { authorizeMicrophone, guideDesktopPermissions, noteMicrophoneAccess, openNativeAppPermissionSettings,
   readDesktopPermissions, readMicrophonePermission, requestSystemPermissionHelp, } from "./system-permissions";
 
@@ -23,6 +25,40 @@ function browser(state?: PermissionState) {
 }
 
 describe("system-permissions and permission-recovery", () => {
+  it("never activates media on inspection, releases a video-only stream and checks native Linux notifications separately", async () => {
+    const { getUserMedia, stop } = browser("prompt");
+    const notify = vi.fn().mockResolvedValue(true);
+    const openSettings = vi.fn();
+    const status = vi.fn(async () => ({ platform: "linux", permissions: [] }));
+    vi.stubGlobal("window", { isSecureContext: true, kuloDesktop: { notify, systemPermissions: { status, openSettings } } });
+    expect((await readClientPermissions()).permissions).toEqual([
+      { kind: "microphone", state: "not-determined" }, { kind: "camera", state: "not-determined" },
+      { kind: "notifications", state: "unknown" },
+    ]);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(await authorizeMedia("camera")).toEqual({ kind: "camera", state: "granted" });
+    expect(getUserMedia).toHaveBeenCalledWith({ video: true });
+    expect(stop).toHaveBeenCalledOnce();
+    await authorizeNotifications();
+    expect(notify).toHaveBeenCalledOnce();
+    expect(openSettings).not.toHaveBeenCalled();
+    status.mockResolvedValue({ platform: "win32", permissions: [] });
+    await authorizeNotifications();
+    expect(openSettings).toHaveBeenCalledWith("notifications");
+  });
+
+  it("keeps Linux session restrictions separate from OS permissions", () => {
+    const linux = { platform: "linux", permissions: [] };
+    const headless = { ...linux, linuxSession: "headless" as const };
+    expect(effectiveState("accessibility", "granted", headless)).toBe("unknown");
+    expect(effectiveState("screen", "not-required", headless)).toBe("unsupported");
+    expect(effectiveState("screen", "not-required", { ...linux, linuxSession: "wayland" })).toBe("unsupported");
+    expect(effectiveState("screen", "not-required", { ...linux, linuxSession: "x11" })).toBe("not-required");
+    expect(sessionHint(headless)).toContain("图形会话");
+    expect(sessionHint({ platform: "win32", permissions: [] })).toContain("UAC");
+  });
+
   it("reads/authorizes browser and desktop microphone permissions, validates remote guides, and opens settings safely", async () => {
     const dev = browser("prompt");
     expect(await readMicrophonePermission()).toEqual({ kind: "microphone", state: "not-determined" });
@@ -80,7 +116,7 @@ describe("system-permissions and permission-recovery", () => {
 });
 
 describe("PermissionStatusLoader", () => {
-  const mic: SystemPermissionStatus = { kind: "microphone", state: "granted" };
+  const mic = { platform: "browser", permissions: [{ kind: "microphone" as const, state: "granted" as const }] };
   const snap = (state: "granted" | "denied"): DesktopSystemPermissions => ({
     platform: "darwin", permissions: [{ kind: "accessibility", state }, { kind: "screen", state }],
   });
@@ -109,7 +145,10 @@ describe("PermissionStatusLoader", () => {
     await settle();
     first.resolve(snap("denied"));
     await settle();
+    loader.acceptGuide("first", { ...snap("denied"), guide: "started" });
     expect(loader.getSnapshot()).toMatchObject({ desktop: snap("granted"), checking: false });
+    loader.acceptGuide("second", { ...snap("denied"), guide: "started" });
+    expect(loader.getSnapshot().desktop).toMatchObject(snap("denied"));
     loader.dispose();
 
     const stale = deferred<DesktopSystemPermissions>();
@@ -128,17 +167,17 @@ describe("PermissionStatusLoader", () => {
     expect(micFn).toHaveBeenCalledTimes(3);
     loader2.dispose();
 
-    const pendingMic = deferred<SystemPermissionStatus>();
+    const pendingMic = deferred<typeof mic>();
     const mic3 = vi.fn().mockReturnValueOnce(pendingMic.promise).mockResolvedValueOnce(mic);
     const loader3 = new PermissionStatusLoader(mic3, vi.fn());
     loader3.configure("", false, "No device");
     loader3.dispose();
     pendingMic.resolve(mic);
     await settle();
-    expect(loader3.getSnapshot().microphone).toBeNull();
+    expect(loader3.getSnapshot().client).toBeNull();
     loader3.configure("", false, "No device");
     await settle();
-    expect(loader3.getSnapshot()).toMatchObject({ microphone: mic, checking: false });
+    expect(loader3.getSnapshot()).toMatchObject({ client: mic, checking: false });
     loader3.dispose();
   });
 });

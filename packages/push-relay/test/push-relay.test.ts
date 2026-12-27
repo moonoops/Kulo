@@ -366,6 +366,24 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     await expect(R.computeApnsKeyFingerprint("not-a-key")).rejects.toThrow("invalid_apns_signing_key");
   });
 
+  it("forwards the absolute APNs expiration and stops at the deadline, including JWT retries", async () => {
+    const f = await fixture();
+    const expiration = Math.floor(START / 1000) + 40;
+    const alert = { ...f.bg, pushType: "e2ee_alert", locale: "zh", category: "KULO_HUB_NOTIFICATION", urgent: true };
+    expect((await f.push(alert)).status).toBe(200);
+    expect(f.send.mock.calls[0]![0].headers["apns-expiration"]).toBe("0");
+    expect((await f.push({ ...alert, expiration })).status).toBe(200);
+    expect(f.send.mock.calls[1]![0].headers["apns-expiration"]).toBe(String(expiration));
+    f.send.mockImplementationOnce(async () => {
+      f.setTime(expiration * 1000);
+      return apnsErr(403, "ExpiredProviderToken");
+    });
+    expect((await f.push({ ...alert, expiration })).status).toBe(409);
+    expect((await f.push({ ...alert, expiration })).status).toBe(409);
+    expect(f.send).toHaveBeenCalledTimes(3);
+    expect(f.send.mock.calls[1]![0].canSend?.()).toBe(false);
+  });
+
   it("handles APNs receipts, ExpiredProviderToken retry, async invalidation, and 60s circuit breaker",
     async () => {
     const expired = apnsErr(403, "ExpiredProviderToken");

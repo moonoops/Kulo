@@ -20,6 +20,8 @@ export interface ChatVoiceTarget {
 }
 
 export interface ChatDeliveryDraft {
+  clientInput?: true;
+  seenSpeechIds?: number[];
   assistant?: P.TopicAssistant; assistantRevision?: number;
   topicId: string; conversationId: number; targetDeviceId: string; content: string; attachmentIds: string[];
   projectScope?: string | null; sourceProjectScopes?: Record<string, string>;

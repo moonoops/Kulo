@@ -15,7 +15,7 @@ import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import {
   BackstageBudgetDoc, BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BACKSTAGE_THINKING_HEADROOM_TOKENS,
-  claimExpiredBackstageDraftForRecoveryInTx, collectScopedForgottenTerms, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
+  claimExpiredBackstageDraftForRecoveryInTx, collectScopedForgottenTerms,
   evaluateWakeViaBackstageReview, formatBackstageDayKey, grantBackstageDirectApiInTx,
   grantBackstageSubscriptionInTx, hasInFlightBackstageReview, inspectBackstageInferenceAuthorization,
   inspectBackstageWakePolicy, inspectBackstageWakeRestriction,
@@ -423,7 +423,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       for (const client of [agy, pi]) {
         await setKuloBrain(client);
 
-        // 1) Without explicit consent -> immediately blocked with 0 LLM calls (daily quota alone never authorizes!)
+        // 1) Without explicit consent -> immediately blocked with 0 LLM calls
         const noConsent = await runBackstageReview(host, {
           candidateKey: `sub-no-consent-${client.kind}`,
           title: "迁移报告更新",
@@ -482,8 +482,8 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
     });
   });
 
-  describe("3. Three-track budget, <=4/day unrequested cap, zero-delta 0-call & foreground preemption", () => {
-    it("enforces zero-delta 0-call, <=4/day unrequested cap, independent requested track, and foreground preemption", async () => {
+  describe("3. Three-track usage, zero-delta 0-call & foreground preemption", () => {
+    it("counts distinct reviews without a daily cap and preserves duplicate suppression, requested accounting and foreground preemption", async () => {
       let ambientCalls = 0;
       const fx = await createHubFixture({
         ambient: () => {
@@ -516,8 +516,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(zeroDelta.llmCalls).toBe(0);
       expect(ambientCalls).toBe(0);
 
-      // 2) Spontaneous unrequested daily cap <= 4 (4 succeed, unchanged fingerprint skips with 0 calls, 5th distinct is blocked)
-      expect(DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP).toBe(4);
+      // Four distinct spontaneous reviews, then a duplicate and a fresh fifth review.
       for (let i = 1; i <= 4; i++) {
         const res = await runBackstageReview(host, {
           candidateKey: `cand-unreq-${i}`,
@@ -541,17 +540,16 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(dupFp.llmCalls).toBe(0);
       expect(ambientCalls).toBe(4);
 
-      // 5th distinct unrequested call on same day -> blocked by daily cap!
+      // Fresh input on the same day is still reviewed.
       const fifth = await runBackstageReview(host, {
         candidateKey: "cand-unreq-5",
         track: "unrequested",
         title: "自发事件 5",
         summary: "增量内容 5",
       });
-      expect(fifth.outcome).toBe("blocked");
-      expect(fifth.outcomeReason).toBe("unrequested_daily_cap_reached");
-      expect(fifth.llmCalls).toBe(0);
-      expect(ambientCalls).toBe(4);
+      expect(fifth.outcome).toBe("silent_decided");
+      expect(fifth.llmCalls).toBe(1);
+      expect(ambientCalls).toBe(5);
 
       // 3) Explicit `requested` track uses independent budget and STILL runs!
       const requestedRes = await runBackstageReview(host, {
@@ -564,16 +562,16 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(requestedRes.outcome).toBe("silent_decided");
       expect(requestedRes.deliveryStatus).toBe("owed");
       expect(requestedRes.llmCalls).toBe(1);
-      expect(ambientCalls).toBe(5);
+      expect(ambientCalls).toBe(6);
 
       const budgetSnap = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
       const dayKey = formatBackstageDayKey(fixedNow, "UTC");
       const bucket = budgetSnap.buckets[dayKey]!;
-      expect(bucket.unrequestedCalls).toBe(4);
+      expect(bucket.unrequestedCalls).toBe(5);
       expect(bucket.requestedCalls).toBe(1);
-      expect(bucket.llmCalls).toBe(5);
+      expect(bucket.llmCalls).toBe(6);
       expect(bucket.zeroDeltaSkips).toBe(2);
-      expect(bucket.meteredThinkingHeadroomTokens).toBe(5 * BACKSTAGE_THINKING_HEADROOM_TOKENS);
+      expect(bucket.meteredThinkingHeadroomTokens).toBe(6 * BACKSTAGE_THINKING_HEADROOM_TOKENS);
 
       // 4) Foreground priority preemption -> immediately yields as `uncertain` (0 extra LLM calls, never `silent_decided`)
       fgBusy = true;
@@ -689,7 +687,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
   });
 
   describe("5. Unified voice loading (§3.1 6 contracts), forgottenTerms filtering & privateHealth redline", () => {
-    it("loads edited identity/relationship/proactive-preferences, filters forgottenTerms, skips unedited placeholders, and excludes privateHealth", async () => {
+    it("loads default SOUL.md and edited proactive-preferences, filters forgottenTerms, skips unedited placeholders, and excludes privateHealth", async () => {
       const seenSystemPrompts: string[] = [];
       const fx = await createHubFixture({
         ambient: (ctx) => {
@@ -704,19 +702,13 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         },
       });
 
-      // Write edited relationship.md (containing a forgotten term "ProjectPhantom" + valid habit)
-      // Leave identity-agreement.md unedited (template) first, and write proactive-preferences.md
-      const relRead = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
-      await fx.hub.identityFiles.saveRelationship({
-        expected: relRead.version,
-        summary: "test relationship",
-        content: "# 协作默契\n- 沟通喜欢直奔重点，先给结论。\n- 曾参与 ProjectPhantom 旧秘密专项。\n",
-      });
+      // Write edited proactive-preferences.md (containing a forgotten term "ProjectPhantom" + valid rule)
+      // Leave SOUL.md unedited (not saved on disk) — default SOUL.md MUST still be injected!
       const prefRead = await fx.hub.identityFiles.read("proactive-preferences.md", { language: "zh-CN" });
       await fx.hub.identityFiles.saveProactivePreferences({
         expected: prefRead.version,
         summary: "test prefs",
-        content: "# 主动提醒偏好\n- 免打扰话题：「广告营销」\n- 晚上 23:00 - 07:00 安静时段勿扰\n",
+        content: "# 主动提醒偏好\n- 沟通喜欢直奔重点，先给结论。\n- 曾参与 ProjectPhantom 旧秘密专项。\n- 免打扰话题：「广告营销」\n- 晚上 23:00 - 07:00 安静时段勿扰\n",
       });
 
       // Add "ProjectPhantom" to forgottenTerms tombstone
@@ -750,13 +742,13 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(res.draftText).not.toContain("TOP_SECRET_TOKEN");
 
       const sys = seenSystemPrompts[0]!;
-      // Unedited identity-agreement.md template is skipped (0 boilerplate injection)
-      expect(sys).not.toContain("## identity-agreement.md");
-      // Edited relationship.md & proactive-preferences.md are injected, while forgottenTerm "ProjectPhantom" is stripped!
-      expect(sys).toContain("## relationship.md");
+      // Default SOUL.md is injected even when SOUL.md has not been saved on disk!
+      expect(sys).toContain("## SOUL.md");
+      expect(sys).toContain("You're becoming someone");
+      // Edited proactive-preferences.md is injected, while forgottenTerm "ProjectPhantom" is stripped!
+      expect(sys).toContain("## proactive-preferences.md");
       expect(sys).toContain("沟通喜欢直奔重点");
       expect(sys).not.toContain("ProjectPhantom");
-      expect(sys).toContain("## proactive-preferences.md");
       // User name & §3.1 6 tone contracts & partial signalCoverage warning are present
       expect(sys).toContain("Alex");
       expect(sys).toContain("§3.1");
@@ -1036,7 +1028,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
   });
 
   describe("7. Gate 3 P2-01, P2-02 & P2-04 Closure Counterexamples", () => {
-    it("P2-01: blocks ALL backstage reviews with backstage_model_ungranted when ambient model is off & shadow without grant, and enforces <=4/day cap using real execution clock across 2-day backlog", async () => {
+    it("P2-01: blocks ALL backstage reviews with backstage_model_ungranted when ambient model is off & shadow without grant, and meters the entire two-day backlog on the day of execution", async () => {
       let apiCalls = 0;
       const fx = await createHubFixture({
         ambient: () => {
@@ -1102,7 +1094,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(await isBackstageInferenceAuthorized(host, b1, t1)).toBe(true);
 
       // 3) Reproduce 2-day backlog counterexample: 10 unrequested wakes with historical `now` (`ev.at`) spanning 2026-12-23 and 2026-12-24
-      //    processed on 2026-12-25 MUST all charge against 2026-12-25 and trigger strictly 4 short inferences (NOT 8)!
+      //    all recorded on the day of processing (2026-12-25).
       const dayMinus2 = Date.parse("2026-12-23T09:00:00Z");
       const dayMinus1 = Date.parse("2026-12-24T09:00:00Z");
       const outcomes: string[] = [];
@@ -1118,12 +1110,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         });
         outcomes.push(r.outcome);
       }
-      expect(apiCalls).toBe(4);
-      expect(outcomes.slice(0, 4)).toEqual(["silent_decided", "silent_decided", "silent_decided", "silent_decided"]);
-      expect(outcomes.slice(4)).toEqual(["blocked", "blocked", "blocked", "blocked", "blocked", "blocked"]);
+      expect(apiCalls).toBe(10);
+      expect(outcomes).toEqual(Array(10).fill("silent_decided"));
       const bAfterBacklog = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
       expect(Object.keys(bAfterBacklog.buckets)).toEqual(["2026-12-25"]);
-      expect(bAfterBacklog.buckets["2026-12-25"]?.unrequestedCalls).toBe(4);
+      expect(bAfterBacklog.buckets["2026-12-25"]?.unrequestedCalls).toBe(10);
 
       // Also verify `revokeBackstageSubscriptionInTx` sets consent="declined"
       const declined = await fx.hub.harness.commit((tx) => revokeBackstageSubscriptionInTx(tx), BG);
@@ -1402,7 +1393,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(budget.reviewTasks?.["p204-silent-settled"]?.status).toBe("settled");
     });
 
-    it("R6 P2-01 exact audit reproductions: active without bg/cost grant makes 0 direct calls, Pi subscriptionGrant never authorizes direct API in shadow, beforeSend revocation aborts transport, and cross-midnight clock atomic deduction caps Day 2 at 4 (not 5)", async () => {
+    it("R6 P2-01 exact audit reproductions: active without bg/cost grant makes 0 direct calls, Pi subscriptionGrant never authorizes direct API in shadow, beforeSend revocation aborts transport, and cross-midnight usage accounting includes all five Day 2 calls", async () => {
       let directCalls = 0;
       let beforeSendHook: (() => Promise<void>) | undefined;
       const fx = await createHubFixture({
@@ -1555,9 +1546,9 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(["backstage_model_ungranted", "backstage_model_declined"]).toContain(bgOffAtBeforeSend.errorCode);
       expect(directCalls).toBe(0);
 
-      // 4) Cross-midnight atomic daily cap deduction inside `beforeSend`:
+      // 4) Cross-midnight usage accounting inside `beforeSend`:
       //    3 calls run on 2026-12-25; 4th call enters at 2026-12-25T23:59:59Z and clock crosses midnight to 2026-12-26T00:00:02Z before `beforeSend`!
-      //    Then 4 more unrequested calls arrive on 2026-12-26 -> Day 2 MUST execute strictly 4 calls total (NOT 5) and record 4!
+      //    All four additional requests must be counted on Day 2.
       await fx.hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
       for (let i = 1; i <= 3; i++) {
         const r = await runBackstageReview(host, {
@@ -1595,12 +1586,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         });
         day2Outcomes.push(r.outcome);
       }
-      // Cross-midnight call already took slot 1/4 of 2026-12-26, so only 3 of the 4 next-day calls run (total 4 calls on Day 2, NEVER 5)!
-      expect(day2Outcomes).toEqual(["silent_decided", "silent_decided", "silent_decided", "blocked"]);
-      expect(directCalls).toBe(7); // 3 on 2026-12-25 + 4 on 2026-12-26
+      expect(day2Outcomes).toEqual(Array(4).fill("silent_decided"));
+      expect(directCalls).toBe(8); // 3 on 2026-12-25 + 5 on 2026-12-26
       const finalBudget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
       expect(finalBudget.buckets["2026-12-25"]?.unrequestedCalls).toBe(3);
-      expect(finalBudget.buckets["2026-12-26"]?.unrequestedCalls).toBe(4);
+      expect(finalBudget.buckets["2026-12-26"]?.unrequestedCalls).toBe(5);
     });
 
     it("R6 P2-02 & P2-04 exact audit reproductions: blocks mid-query original-event forgottenTerms, beforeSend supplementary revocation, 2->1->2 Lark profile oscillation, defaults check_back coverage to partial, clears in_flight on unauthorized evidence, and preserves wake_owner retry on handoff rollback", async () => {
@@ -1828,7 +1818,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(thirdWakeSkip).toMatchObject({ outcome: "silent_decided", outcomeReason: "unchanged_fingerprint", llmCalls: 0 });
     });
 
-    it("R7 Astra P2-01/P2-02/P2-03(#2) regressions: shadow mode post-grant block, 23:59:59->00:00:02 SDK onPayload wire-send daily cap, omitted-sourceApps [a,b]->[a]->[a,b] restamped-epoch block, relationship.md-only forgottenTerm before onPayload, and usedEvidenceSources propagation", async () => {
+    it("R7 Astra P2-01/P2-02/P2-03(#2) regressions: shadow mode post-grant block, 23:59:59->00:00:02 SDK onPayload wire-send accounting, omitted-sourceApps [a,b]->[a]->[a,b] restamped-epoch block, proactive-preferences.md-only forgottenTerm before onPayload, and usedEvidenceSources propagation", async () => {
       let wireCalls = 0;
       const seenSysPrompts: string[] = [];
       const seenUsrPayloads: string[] = [];
@@ -1927,7 +1917,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
       expect(wireCalls).toBe(0);
 
-      // (2) P2-01 #3: Entry `beforeSend` at 23:59:59, SDK `onPayload` at 00:00:02 next day -> charges next day (1/4), capping next day at 4 actual sends (NEVER 5)!
+      // (2) P2-01 #3: Entry `beforeSend` at 23:59:59, SDK `onPayload` at 00:00:02 next day -> charge the following day.
       await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
       queryWithoutSourceApps = false;
       for (let i = 1; i <= 3; i++) {
@@ -1969,11 +1959,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         });
         day2Results.push(r.outcome);
       }
-      expect(day2Results).toEqual(["publish_requested", "publish_requested", "publish_requested", "blocked"]);
-      expect(wireCalls).toBe(7); // 3 on 2026-12-25 + 4 on 2026-12-26 (5th blocked!)
+      expect(day2Results).toEqual(Array(4).fill("publish_requested"));
+      expect(wireCalls).toBe(8); // 3 on 2026-12-25 + 5 on 2026-12-26
       const bSnap = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
       expect(bSnap.buckets["2026-12-25"]?.unrequestedCalls).toBe(3);
-      expect(bSnap.buckets["2026-12-26"]?.unrequestedCalls).toBe(4);
+      expect(bSnap.buckets["2026-12-26"]?.unrequestedCalls).toBe(5);
 
       // (3) P2-02 #1: Omitted `sourceApps` in `needs_evidence` + `[a,b] -> [a] -> [a,b]` rotation during `fetchAuthorizedEvidence`
       //     EVEN WHEN callback stamps latest post-rotation `authEpoch` and `observedEpoch` onto old `lark:b` item!
@@ -2017,12 +2007,12 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(wireCalls).toBe(callsBeforeOsc + 1); // Pass 2 NEVER ran!
       expect(seenUsrPayloads.join("\n")).not.toContain("绝不可流入第二轮模型的旧账户 b 证据");
 
-      // (4) P2-02 #2: Phrase present ONLY in `relationship.md` added to `forgottenTerms` right before SDK `onPayload` -> 0 wire sends containing phrase!
-      const rel0 = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
-      await fx.hub.identityFiles.saveRelationship({
-        expected: rel0.version,
-        summary: "rel secret",
-        content: "# 协作关系\n- 汇报节奏保持简洁\n- 专属绝密短语青松暗语99\n",
+      // (4) P2-02 #2: Phrase present ONLY in `proactive-preferences.md` added to `forgottenTerms` right before SDK `onPayload` -> 0 wire sends containing phrase!
+      const pref0 = await fx.hub.identityFiles.read("proactive-preferences.md", { language: "zh-CN" });
+      await fx.hub.identityFiles.saveProactivePreferences({
+        expected: pref0.version,
+        summary: "pref secret",
+        content: "# 主动提醒偏好\n- 汇报节奏保持简洁\n- 专属绝密短语青松暗语99\n",
       });
       queryWithoutSourceApps = false;
       passNum = 0;
@@ -2039,7 +2029,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         track: "requested",
         requested: true,
         title: "完全不含遗忘词的用户载荷",
-        summary: "遗忘词仅存在于 relationship.md 系统提示词中",
+        summary: "遗忘词仅存在于 proactive-preferences.md 系统提示词中",
       });
       expect(relTombCancelled).toMatchObject({
         outcome: "cancelled",
@@ -2075,11 +2065,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         { sourceApp: "lark:a", authEpoch: expect.any(String), observedEpoch: expect.stringMatching(/^p\d+:o\d+$/) },
         { sourceApp: "spark", authEpoch: expect.any(String), observedEpoch: expect.stringMatching(/^p\d+:o\d+$/) },
       ]);
-      // And previously forgotten "青松暗语99" in relationship.md is ALSO stripped cleanly on fresh systemPrompt build!
+      // And previously forgotten "青松暗语99" in proactive-preferences.md is ALSO stripped cleanly on fresh systemPrompt build!
       expect(seenSysPrompts.at(-1)).not.toContain("青松暗语99");
     });
 
-    it("R8 Astra P2-01(#2/#3), P2-02 & P2-03(#1/#4) regressions: local bg running with empty grants never calls paid direct Main Brain, 23:59:59 queued onWireSend tx releasing at 00:00:02 charges new day, relationship.md forgottenTerm committed during last async connector check makes 0 sends/0 budget charge, and deferTaskSettleToCaller holds active in_flight lease + exports usedEvidenceEventIds", async () => {
+    it("R8 Astra P2-01(#2/#3), P2-02 & P2-03(#1/#4) regressions: local bg running with empty grants never calls paid direct Main Brain, 23:59:59 queued onWireSend tx releasing at 00:00:02 charges new day, proactive-preferences.md forgottenTerm committed during last async connector check makes 0 sends/0 budget charge, and deferTaskSettleToCaller holds active in_flight lease + exports usedEvidenceEventIds", async () => {
       // --- Part A: P2-01 (#2) Local background model running + empty grants + active mode NEVER calls paid direct Main Brain ---
       let localChatHits = 0;
       const localSrv = http.createServer((req, res) => {
@@ -2289,7 +2279,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(queuedStraddle.outcome).toBe("publish_requested");
       expect(wireCalls).toBe(4);
 
-      // Next 4 calls on 2026-12-26: only 3 more succeed, 4th is blocked (strictly 4 total sends on 2026-12-26, NEVER 5!)
+      // Four more distinct reviews must be counted on the second day.
       const r8Day2: string[] = [];
       for (let i = 1; i <= 4; i++) {
         clockNow = Date.parse("2026-12-26T08:00:00Z") + i * 60_000;
@@ -2302,19 +2292,19 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         });
         r8Day2.push(r.outcome);
       }
-      expect(r8Day2).toEqual(["publish_requested", "publish_requested", "publish_requested", "blocked"]);
-      expect(wireCalls).toBe(7);
+      expect(r8Day2).toEqual(Array(4).fill("publish_requested"));
+      expect(wireCalls).toBe(8);
       const afterDay2Budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
       expect(afterDay2Budget.buckets["2026-12-25"]?.unrequestedCalls).toBe(3);
-      expect(afterDay2Budget.buckets["2026-12-26"]?.unrequestedCalls).toBe(4);
+      expect(afterDay2Budget.buckets["2026-12-26"]?.unrequestedCalls).toBe(5);
 
-      // --- Part C: P2-02 `relationship.md`-only forgottenTerm committed DURING `onWireSend`'s last async `isConnectorEnabled` check ---
+      // --- Part C: P2-02 `proactive-preferences.md`-only forgottenTerm committed DURING `onWireSend`'s last async `isConnectorEnabled` check ---
       clockNow = Date.parse("2026-12-27T10:00:00Z");
-      const rel0 = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
-      await fx.hub.identityFiles.saveRelationship({
-        expected: rel0.version,
+      const pref0 = await fx.hub.identityFiles.read("proactive-preferences.md", { language: "zh-CN" });
+      await fx.hub.identityFiles.saveProactivePreferences({
+        expected: pref0.version,
         summary: "r8 secret",
-        content: "# 协作默契\n- 先给结论\n- 仅在关系文档出现的绝密词松涛暗语R8\n",
+        content: "# 主动提醒偏好\n- 先给结论\n- 仅在偏好文档出现的绝密词松涛暗语R8\n",
       });
       const callsBeforeP202 = wireCalls;
       connCheckCount = 0;
@@ -2337,7 +2327,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         sourceApp: "lark",
         track: "unrequested",
         title: "用户消息不含任何敏感词",
-        summary: "在最后一次异步连接器检查期间提交 relationship.md 遗忘词",
+        summary: "在最后一次异步连接器检查期间提交 proactive-preferences.md 遗忘词",
         events: [{ id: "ev-clean-1", sourceApp: "lark", summary: "普通飞书进展" }],
       });
       onConnectorCheck = undefined;
@@ -2353,6 +2343,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(p202Budget.buckets["2026-12-27"]?.unrequestedCalls ?? 0).toBe(0); // 0 budget deducted!
 
       // --- Part D: P2-03 (#1 & #4) `deferTaskSettleToCaller: true` holds active `in_flight` lease + persists draft + exports `usedEvidenceEventIds` ---
+      clockNow = Math.max(clockNow, Date.now());
       emitNeedsEvidence = true;
       nextDisposition = "deliver";
       passNum = 0;
@@ -3156,7 +3147,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
     });
 
-    it("R10 Astra P2-03 (#3.2): project-topic review unions personal (projectId = null) relationship forgottenTerms ('通知偏好蓝色海豚') across initial load, pre-wire gates, verdict parsing, and final commit", async () => {
+    it("R10 Astra P2-03 (#3.2): project-topic review unions personal (projectId = null) forgottenTerms ('通知偏好蓝色海豚') across initial load, pre-wire gates, verdict parsing, and final commit", async () => {
       const seenSysPrompts: string[] = [];
       const seenPayloads: string[] = [];
       let nextDraft = "项目评审已更新，请今天确认。";
@@ -3181,11 +3172,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
 
       const createdConv = await fx.hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
       const projConvId = Number(createdConv.id);
-      const rel0 = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
-      await fx.hub.identityFiles.saveRelationship({
-        expected: rel0.version,
-        summary: "seed personal relationship preference",
-        content: "# 协作默契\n- 汇报保持简明扼要\n- 紧急提醒使用通知偏好蓝色海豚暗号\n",
+      const pref0 = await fx.hub.identityFiles.read("proactive-preferences.md", { language: "zh-CN" });
+      await fx.hub.identityFiles.saveProactivePreferences({
+        expected: pref0.version,
+        summary: "seed personal preference",
+        content: "# 主动提醒偏好\n- 汇报保持简明扼要\n- 紧急提醒使用通知偏好蓝色海豚暗号\n",
       });
 
       const clockNow = Date.parse("2026-12-30T14:00:00Z");
@@ -3253,7 +3244,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
       expect(seenSysPrompts).toHaveLength(0);
 
-      // 2b) When primary event is clean, project topic review strips personal `通知偏好蓝色海豚` from `relationship.md` while keeping unrelated `其他项目独立偏好`!
+      // 2b) When primary event is clean, project topic review strips personal `通知偏好蓝色海豚` from `proactive-preferences.md` while keeping unrelated `其他项目独立偏好`!
       const cleanRes = await runBackstageReview(host, {
         candidateKey: "r10-proj-dolphin-clean",
         topicId: "topic-proj-dolphin",

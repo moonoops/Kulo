@@ -150,6 +150,7 @@ jobs:
           KULO_APPLE_API_ISSUER_ID: ${{ secrets.KULO_APPLE_API_ISSUER_ID }}
           KULO_APPLE_API_KEY_P8: ${{ secrets.KULO_APPLE_API_KEY_P8 }}
           KULO_UPDATE_TRUST_FILE: ${{ env.KULO_UPDATE_TRUST_FILE }}
+          KULO_REQUIRE_NOTARIZE: ${{ matrix.platform == 'darwin' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
         run: node packages/desktop/scripts/package.mjs ${{ matrix.extra_flags }}
 
       - name: Clean up temporary signing material
@@ -166,17 +167,43 @@ jobs:
         run: |
           mkdir -p dist/release-upload dist/unsigned-preview
           shopt -s nullglob
+          IS_TAG_RELEASE="${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}"
           for f in dist/desktop/*.dmg dist/desktop/*.zip; do
-            if /usr/bin/codesign -dvv "$f" 2>&1 | grep -q "Authority=Developer ID Application:"; then
-              cp -f "$f" dist/release-upload/
-              [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/release-upload/
-            elif [[ "$f" == *.zip ]] && /usr/bin/codesign -dvv "dist/desktop/Kulo-darwin-arm64/Kulo.app" 2>&1 | grep -q "Authority=Developer ID Application:"; then
-              cp -f "$f" dist/release-upload/
-              [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/release-upload/
-            else
-              echo "::warning::Skipping ad-hoc macOS artifact from GitHub Release upload (configure KULO_MAC_CERT_P12 for CI Developer ID signing): $f"
-              cp -f "$f" dist/unsigned-preview/
-              [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/unsigned-preview/
+            if [[ "$f" == *.dmg ]]; then
+              SIG_OK=0
+              if /usr/bin/codesign -dvv "$f" 2>&1 | grep -q "Authority=Developer ID Application:" && /usr/bin/xcrun stapler validate "$f" >/dev/null 2>&1; then
+                SIG_OK=1
+              fi
+              if [ "$SIG_OK" = "1" ]; then
+                cp -f "$f" dist/release-upload/
+                [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/release-upload/
+              elif [ -n "$IS_TAG_RELEASE" ]; then
+                echo "::error::macOS DMG failed Developer ID / Apple Notarization gate: $f"
+                exit 1
+              else
+                echo "::warning::Skipping unnotarized macOS DMG from release upload: $f"
+                cp -f "$f" dist/unsigned-preview/
+                [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/unsigned-preview/
+              fi
+            elif [[ "$f" == *.zip ]]; then
+              APP_PATH="dist/desktop/Kulo-darwin-arm64/Kulo.app"
+              SIG_OK=0
+              if /usr/bin/codesign -dvv "$APP_PATH" 2>&1 | grep -q "Authority=Developer ID Application:" \
+                && /usr/bin/codesign -dvv "$APP_PATH" 2>&1 | grep -Eq "flags=0x[0-9a-f]+\([^)]*runtime" \
+                && /usr/bin/xcrun stapler validate "$APP_PATH" >/dev/null 2>&1; then
+                SIG_OK=1
+              fi
+              if [ "$SIG_OK" = "1" ]; then
+                cp -f "$f" dist/release-upload/
+                [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/release-upload/
+              elif [ -n "$IS_TAG_RELEASE" ]; then
+                echo "::error::macOS updater ZIP failed Developer ID / Hardened Runtime / Apple Notarization gate: $f"
+                exit 1
+              else
+                echo "::warning::Skipping unnotarized macOS ZIP from release upload: $f"
+                cp -f "$f" dist/unsigned-preview/
+                [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/unsigned-preview/
+              fi
             fi
           done
           for f in \

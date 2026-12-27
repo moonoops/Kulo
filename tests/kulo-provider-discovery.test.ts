@@ -628,6 +628,7 @@ describe("Default model selection, cascade cleanup, and gateway migration", () =
     const routes = [
       "/api/settings/rollback",
       "/api/settings/model",
+      "/api/soul/save", "/api/soul/rollback", "/api/soul/dismiss",
       "/api/identity/save",
       "/api/identity/rollback",
       "/api/model/probe",

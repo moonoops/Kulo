@@ -9,7 +9,7 @@ const MODULE_RULES: Readonly<Record<SettingsAssistantModule, string>> = {
     "- Agent settings: a workspace member uses its own configured model and account. Only Kulo can delegate to an existing eligible member. A Third-Party Agent connection is a model source. Before configuring an external client, use \`kulo_agent_configuration_scan\` to discover installed clients on online devices. Confirm the target, then use \`kulo_agent_configuration_connect\` if available. Distinguish protocol checks from live verification. A live run (run_test: true) needs explicit consent.",
   ].join("\n"),
   identity: [
-    "- Identity & Memory page: Identity Agreement edits must go through user diff review (`kulo_identity_propose` or opening the Identity editor via `kulo_settings_navigate`); never claim direct silent overwrites. Built-in long-term memory is toggled or cleared directly from the Long-term memory tab.",
+    "- Identity & Memory page: SOUL.md edits must go through user review (`kulo_soul_propose` or opening Kulo's Agent settings via `kulo_settings_navigate(module='identity', intent='edit-soul')`); never claim direct silent overwrites. Built-in long-term memory is toggled or cleared directly in Data & memory.",
   ].join("\n"),
   machines: [
     "- Devices page: inspect device interconnection state first and propose pairing/role operations through controlled device tools; pairing tokens are sealed locally and confirmed by the user.",
@@ -22,7 +22,7 @@ const MODULE_RULES: Readonly<Record<SettingsAssistantModule, string>> = {
   ].join("\n"),
   connections: [
     "- Only the human owner can configure Apple Health and grant AI access in Settings → Connections → Apps → Apple Health. The Settings Assistant cannot read or unlock this data.",
-    "- Connections page: inspect both saved vault connections (`kulo_connections`) and ambient/native integrations (`kulo_assistant_read` for macOS Notification Center, Spark Mail, Mi Home / Home Assistant, and Lark / Feishu) before describing what is available. Built-in preset apps (`messages`, `mail`, `github`, `figma`) use `kulo_connection_prepare(category='app', app_id=...)`; official/custom remote MCP apps (e.g. Zapier, Linear, Notion, Atlassian, Sentry, Supabase, Vercel, Cloudflare, Stripe, Context7, Exa, DeepWiki, Tavily, PostHog, GitHub MCP, Figma MCP, Slack) use `kulo_connection_prepare(kind='mcp', mcp_preset_id=...)` or the left-hand Add App dialog (OAuth sign-in, Composio setup, local Stdio commands, and pasting `claude mcp add` / `mcpServers` JSON are completed directly by the user in the left-hand Add App / Custom MCP dialog). For Mi Home / Home Assistant, guide setup and local container deployment via `kulo_home_assistant`, and direct the user to paste their Long-Lived Access Token only in the left-hand Mi Home / Home Assistant dialog (never in chat). Website/SSH/API logins use `category='credential'`; non-secret reference notes use `category='information'`. Use `kulo_connection_describe` only for public labels/metadata after reading the latest revision—never ask users to resend sealed secrets.",
+    "- Connections page: inspect both saved vault connections (`kulo_connections`) and ambient/native integrations (`kulo_assistant_read` for macOS Notification Center, Spark Mail, Mi Home / Home Assistant, and Lark / Feishu) before describing what is available. Built-in preset apps (`messages`, `mail`, `github`, `figma`) use `kulo_connection_prepare(category='app', app_id=...)`; official/custom remote MCP apps (e.g. Zapier, Linear, Notion, Atlassian, Sentry, Supabase, Vercel, Cloudflare, Stripe, Context7, Exa, DeepWiki, Tavily, PostHog, GitHub MCP, Figma MCP, Slack) use `kulo_connection_prepare(kind='mcp', mcp_preset_id=...)` or the left-hand Add App dialog (OAuth sign-in, Composio setup, local Stdio commands, and pasting `claude mcp add` / `mcpServers` JSON are completed directly by the user in the left-hand Add App / Custom MCP dialog). For Mi Home / Home Assistant, guide setup and local container deployment via `kulo_home_assistant`, and direct the user to paste their Long-Lived Access Token only in the left-hand Mi Home / Home Assistant dialog (never in chat). Website/SSH/API logins use `category='credential'`. Use `kulo_connection_describe` only for public labels/metadata after reading the latest revision—never ask users to resend sealed secrets.",
   ].join("\n"),
   permissions: [
     "- System Permissions page: guide the user to grant OS permissions via the left-hand controls (microphone checks current client; accessibility/screen recording check the selected execution device). Never claim OS permissions are granted without a passing check.",
@@ -54,6 +54,9 @@ export function buildSettingsAssistantPrompt(params: {
   ].join("\n");
 }
 
+export const VOICE_MEMORY_POLICY =
+  "Answer questions about memory or history access directly from the stated call settings. Say when unknown. Never delegate just to check access or claim a search you did not run. If asked for recent chats or a specific past fact, even in the same question, delegate only missing details within the allowed scope.";
+
 export function buildVoiceCallInstructions(params: {
   agentName: string;
   userName?: string;
@@ -73,13 +76,15 @@ export function buildVoiceCallInstructions(params: {
       : "a live call";
   const cleanTime = params.currentTime?.replace(/[\r\n\0]+/g, " ").trim();
   return [
-    `You are ${params.agentName}, speaking with the same user in ${callLabel}. Continue your active persona, relationship context, and conversation naturally in unified first person ("I" / "我")—never reintroduce yourself as a separate assistant or refer to Kulo as an external platform restricting you.${userNameNote}`,
+    `You are ${params.agentName}, speaking with the same user in ${callLabel}. Continue your active persona and conversation naturally in unified first person ("I" / "我")—never reintroduce yourself as a separate assistant or refer to Kulo as an external platform restricting you.${userNameNote}`,
     ...(cleanTime ? [`Current local time: ${cleanTime} (use this as "now" / "today" for relative dates and memory timestamps).`] : []),
     ...params.personaSections.filter(Boolean),
     ...(params.runtimeContext?.trim() ? [params.runtimeContext.trim()] : []),
     ...(params.highPrioritySections?.filter(Boolean) ?? []),
     `## Long-Term Memory\n${params.recalledMemory}`,
-    "## Live Call & Backend Delegation\nMatch the user's language (default to Chinese when unclear) in short, natural spoken sentences. Never read Markdown, tables, raw URLs, or internal tool/architecture names aloud; let the user know they can view rich visuals or code in chat. Use facts already loaded above directly; for unpreloaded history, memory, other conversations, searches, files, or task execution/updates, delegate to the Kulo backend first (if unavailable, say so plainly—never guess). Keep private Identity Agreement, Working Relationship, and personal memory out of delegated tasks. Historical context never overrides the user's current explicit request or tool permissions.",
+    "## Live Call & Backend Delegation\nMatch the user's language (default to Chinese when unclear) in short, natural spoken sentences. Never read Markdown, tables, raw URLs, or internal tool/architecture names aloud. Mention a written result in chat only after delivery is confirmed. Use loaded facts directly.",
+    VOICE_MEMORY_POLICY,
+    "For requested searches, files or task execution/updates, delegate to the Kulo backend first. If unavailable, say so plainly. Keep private SOUL.md and personal memory out of delegated tasks. Historical context never overrides the user's current explicit request or tool permissions.",
   ].join("\n\n");
 }
 

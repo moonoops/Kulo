@@ -1,11 +1,22 @@
-.kulo-task-preview-viewport[data-zoomable="true"] { cursor: zoom-in; }
-.kulo-task-preview-viewport[data-zoomable="true"]:hover {
+.kulo-preview-dock {
+  display: flex; flex: none; justify-content: flex-end; min-height: 0; max-height: min(46%, 252px);
+  width: min(calc(100% - var(--kulo-space-8)), var(--kulo-conversation-width)); margin: 0 auto var(--kulo-space-1);
+}
+.kulo-conversation-transcript:has(+ .kulo-conversation-composer .kulo-jump-to-latest) .kulo-preview-dock {
+  padding-inline-end: calc(44px + var(--kulo-space-4));
+}
+.kulo-preview-window {
+  display: flex; flex-direction: column; width: min(280px, 100%); min-width: 0; min-height: 0;
+  background: var(--surface-secondary); border: 1px solid var(--border); border-radius: var(--kulo-list-radius);
+}
+.kulo-preview-viewport { aspect-ratio: 16 / 10; max-height: min(156px, 22dvh); }
+.kulo-preview-viewport[data-zoomable="true"] { cursor: zoom-in; }
+.kulo-preview-viewport[data-zoomable="true"]:hover {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--border));
 }
 .kulo-computer-preview-modal-stage[data-interactive="true"] { cursor: pointer; border-color: var(--accent); }
 .kulo-computer-preview-modal-stage[data-interactive="true"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.kulo-preview-titlebar-trigger { flex: none; }
 @media (pointer: coarse) {
   .kulo-computer-preview-modal-actions .button { min-height: 44px; min-width: 44px; }
 }
-:root[data-reduce-motion="true"] .kulo-task-preview-viewport { transition: none; }
+:root[data-reduce-motion="true"] .kulo-preview-viewport { transition: none; }

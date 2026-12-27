@@ -20,7 +20,7 @@ export function useHomeCollections(connected: boolean) {
   }, [abort]);
   const onTopicArchived = (id: string) => {
     void runGuarded(readOngoingTasks, (tasks) => setCount(independentPlanCount(tasks, id)),
-      () => toast.warning(t("对话已归档，未能核实仍在运行的计划。请查看持续任务。", "Archived. Check ongoing tasks to verify which plans are running.")));
+      () => toast.warning(t("对话已归档，未能核实仍在运行的计划。请在「计划」中查看。", "Archived. Check Plans to verify which plans are running.")));
   };
   return {
     onTopicArchived, openCollection,

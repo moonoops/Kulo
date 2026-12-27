@@ -88,18 +88,23 @@ async function handleSystemPermissions(c: RCtx, guide: boolean) {
   const badId = () => spErr("invalid_device", "设备标识无效。");
   const envId = decodeUriParam(c.match![1]!, badId);
   if (!envId || envId.length > 256 || /[\x00-\x1f\x7f]/.test(envId)) throw badId();
-  let kind: "accessibility" | "screen" | undefined;
+  let kind: P.DesktopPermissionKind | undefined;
   if (guide) {
+    if (!isDesktopOwnerAuth(c.authority, c.parsedUrl)) throw spErr("owner_required", "请在已配对的电脑上发起授权。", 403);
     const bad = () => spErr("invalid_request", "请选择需要授权的桌面权限。");
     const b = await readCheckedObj(c, ["kind"], bad, 1024);
-    if (b.kind !== "accessibility" && b.kind !== "screen") throw bad();
+    if (!P.isDesktopPermissionKind(b.kind)) throw bad();
     kind = b.kind;
   }
   const desc = c.hub.envManager.getEnvDescriptor(envId);
   if (!desc) throw spErr("device_not_found", "未找到此设备，请刷新设备列表。", 404);
   if (!desc.online) throw spErr("device_offline", "设备已离线，请连接后重新检查。", 503);
-  if (desc.platform !== "darwin") {
-    if (guide) throw spErr("unsupported", "此设备不支持 macOS 系统权限引导。", 409);
+  if (guide && desc.platform !== "darwin") throw spErr("unsupported", "此设备不支持 macOS 系统权限引导。", 409);
+  if (kind && kind !== "accessibility" && kind !== "screen" &&
+      !(desc.kind === "local" ? c.authority.isHubLocalDisplay : c.authority.isTrustedPairedPeer && c.authority.principalId === envId)) {
+    throw spErr("local_required", "请在目标电脑的 Kulo 中发起此授权。", 403);
+  }
+  if (desc.platform !== "darwin" && (!["linux", "win32"].includes(desc.platform) || !desc.capabilities.includes("agent-desktop"))) {
     return {
       platform: desc.platform,
       permissions: [{ kind: "accessibility", state: "unsupported" }, { kind: "screen", state: "unsupported" }],
@@ -111,12 +116,14 @@ async function handleSystemPermissions(c: RCtx, guide: boolean) {
     throw spErr("device_unavailable", "设备未能确认权限状态，请检查连接后重试；旧版本设备需要先更新。", 503);
   });
   if (!result.ok) {
+    if (result.error?.code === "LOCAL_NETWORK_UNAVAILABLE") throw spErr("network_unavailable", "请先让目标电脑接入本地网络，再重新申请。", 409);
     const old = ["INVALID_INPUT", "CLI_INVALID_OUTPUT", "INVALID_TOOL_OUTPUT"].includes(result.error?.code ?? "");
     const msg = old ? "目标设备尚不支持此权限操作，请更新设备后重试。"
       : guide ? "未能开启系统权限引导，请在目标设备检查系统设置后重试。" : "未能检查系统权限，请检查目标设备的桌面工具后重试。";
     throw spErr(old ? "update_required" : "check_failed", msg, 502);
   }
-  if (!P.isDesktopSystemPermissions(result.data) || result.data.platform !== desc.platform ||
+  if (!P.isDesktopSystemPermissions(result.data) || result.platform !== desc.platform || result.data.platform !== desc.platform ||
+      (kind && !result.data.permissions.some((p) => p.kind === kind)) ||
       (guide ? result.data.guide === undefined : result.data.guide !== undefined)) {
     throw spErr("invalid_response", "目标设备返回的权限状态无效，请更新设备后重新检查。", 502);
   }

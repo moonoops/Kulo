@@ -555,7 +555,7 @@ export const createWebSearchTool = (getSearch?: () => KuloSearch) => defineJsonT
   },
 });
 
-const isBoundary = (e: EntryRecord) => e.kind === WORKSPACE_REPLY || (UserEntry.is(e) && !isLegacyInternalUserEntry(e)) || e.kind === "kulo.user";
+const isBoundary = (e: EntryRecord) => e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY || (UserEntry.is(e) && !isLegacyInternalUserEntry(e)) || e.kind === "kulo.user";
 
 function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
   if (isRecoveryInputBoundary(entry) || entry.kind === WORKSPACE_REPLY) {
@@ -580,7 +580,7 @@ function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
     return compact({
       id: entry.id, conversationId: entry.conversationId,
       kind: isLegacyInternalUserEntry(entry) ? CoordinatorEventEntry.kind : entry.kind,
-      model: [{ role: "user", content: "", timestamp: 0 }], data,
+      model: [{ role: "user", content: "", timestamp: 0 }], data: rawData?.voiceReply ? { ...data, voiceReply: rawData.voiceReply } : data,
     }) as EntryRecord;
   }
   if (AssistantEntry.is(entry)) {

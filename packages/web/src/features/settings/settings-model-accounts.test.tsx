@@ -129,6 +129,23 @@ describe("model connection accounts", () => {
     expect(named("编辑OpenAI Codex")).toBeDefined();
   });
 
+  it("shows oauthAccountLabel in the subscription table subtitle for default, renamed, and missing accounts", async () => {
+    const alice = { ...a, oauthAccountLabel: "alice@example.com" };
+    const bob = { ...b, oauthAccountLabel: "bob@example.com" };
+    const plain = { ...b, id: "oauth-openai-codex-000000000000000000000003", name: "备用" };
+    await show({ "GET /api/providers": { providers: [alice, bob, plain] } });
+    const table = dom.q('[aria-label="订阅接入"]');
+    const rowSubs = dom.qa(".kulo-settings-table-stack", table).map((el) => [
+      el.querySelector(".kulo-item-title")?.textContent,
+      el.querySelector(".kulo-item-description")?.textContent,
+    ]);
+    expect(rowSubs).toEqual([
+      ["OpenAI Codex", "alice@example.com"],
+      ["工作", "OpenAI Codex · bob@example.com"],
+      ["备用", "OpenAI Codex"],
+    ]);
+  });
+
   it("lets an empty legacy Hub subscription be named, then offers a manually added model to the Agent selector", async () => {
     const empty = { ...b, name: "新订阅", models: [], modelCatalogSource: "preset", supportsModelDiscovery: false };
     const rename = `POST /api/providers/${b.id}/rename`;

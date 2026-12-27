@@ -185,10 +185,7 @@ The monorepo spans **10 packages** (**~175k LOC TypeScript**, **133 test suites*
 
 Download packages from [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest):
 
-- **macOS 14+ (Apple Silicon)**: Download **`Kulo-v0.1.15-macOS-arm64.dmg`** and drag `Kulo.app` into `Applications`. Signed with a Developer ID Application certificate (not yet Apple-notarized); on first launch, right-click **Open** or run once:
-  ```sh
-  xattr -cr "/Applications/Kulo.app"
-  ```
+- **macOS 14+ (Apple Silicon)**: Download the latest **`Kulo-*-darwin-arm64.dmg`** and drag `Kulo.app` into `Applications`. Official releases are signed with a Developer ID Application certificate (Hardened Runtime) and notarized/stapled by Apple so they open directly.
 - **Linux (x64 / arm64)**: Available as `.deb` packages and `AppImage`.
 - **Attach Mode**: Desktop apps can attach directly to a standalone `kulo host` running on a Mac mini or Linux server.
 

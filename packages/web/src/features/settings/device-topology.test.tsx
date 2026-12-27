@@ -37,10 +37,19 @@ describe("device topology", () => {
     expect(details().textContent).toContain("macOS 26.2");
     expect(details().textContent).not.toContain("25.2.0");
     expect(details().textContent).toContain("16 GB");
+    expect(qa(".kulo-device-specs dt", details()).map((e) => e.textContent)[0]).toBe("最后在线");
+    expect(qa('[aria-label="常用 IP 地址"]', details())).toHaveLength(0);
+    const ipBtn = named("查看Host的全部 2 个 IP 地址");
+    expect(ipBtn.textContent).toContain("192.0.2.7");
+    expect(ipBtn.textContent).toContain("+1");
     await click("查看Host的全部 2 个 IP 地址");
     expect(q('[role="dialog"]').textContent).toContain("IPv6");
     await click("复制 192.0.2.7");
     expect(dom.clipboardWrites).toEqual(["192.0.2.7"]);
+    await show(makeDeviceView([{ ...host, info: { ...info, ips: ["198.51.100.42"] } }], { enabled: false }));
+    expect(details().textContent).toContain("198.51.100.42");
+    await click("复制 198.51.100.42");
+    expect(dom.clipboardWrites).toEqual(["192.0.2.7", "198.51.100.42"]);
   });
 
   it("keeps the selected Watch across reroutes, detaches and expiry, without inferring via pairing", async () => {
@@ -53,6 +62,11 @@ describe("device topology", () => {
     expect(details().textContent).toContain("Apple Watch Ultra 2 (49mm)");
     expect(q('[title="Watch7,5"]', details()).textContent).toContain("Ultra 2");
     expect(details().textContent).not.toContain("处理器");
+    const fullTimeRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2}$/;
+    const nowMs = Date.now();
+    expect(model.deviceTime(nowMs)).toMatch(fullTimeRe);
+    expect(model.deviceTime(watch.lastSeenAt)).toMatch(fullTimeRe);
+    expect(model.deviceTime(nowMs, true)).toMatch(/^\d{2}:\d{2}$/);
     expect(details().textContent).toContain(model.deviceTime(watch.lastSeenAt));
     expect(qa("ol li", details()).map((e) => e.textContent)).toEqual(["Host", "iPhone", "Watch"]);
     expect(qa('.kulo-topology-branch[data-active="true"]')).toHaveLength(2);

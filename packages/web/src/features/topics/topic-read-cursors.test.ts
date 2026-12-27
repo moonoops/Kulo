@@ -111,6 +111,13 @@ describe("topic read cursors", () => {
     expect(check(reloaded, 30, 1, [makeTicket({ id: "fail", status: "running", originTopicId: "A" })]).states.A?.unread).toBe(true);
   });
 
+  it("does not carry a superseded failure into the chat badge during a retry", () => {
+    const failed = makeTicket({ id: "old", status: "failed", originTopicId: "A" });
+    const retry = makeTicket({ id: "retry", status: "running", originTopicId: "A", supersedes: ["old"] });
+    expect(topicNotifications([failed, retry], "A")).toEqual({ failureCount: 0, attentionCount: 0 });
+    expect(topicNotifications([failed, { ...retry, originTopicId: "B" }], "A")).toEqual({ failureCount: 1, attentionCount: 0 });
+  });
+
   it("applies an acknowledgement received before the message but never to a later reply", () => {
     const advance = (seen: SeenTopicActivities, id: number) => reconcileTopicActivity({
       topics: [topic], tickets: [], seen, topicReadAt: { A: 30 },

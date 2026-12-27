@@ -347,7 +347,7 @@ export function buildSuppEpochsMap(sources: readonly CapturedEvidenceSource[], p
 }
 
 export async function publishBackstageDraftInTx(
-  tx: Tx, p: { convId: number; wakeId: string; deliveryKey?: string; text: string; projectScope: string | null; now: number },
+  tx: Tx, p: { convId: number; wakeId: string; deliveryKey?: string; text: string; projectScope: string | null; now: number; speech?: P.SpeechSegment },
 ) {
   const [memScope, priorLatestEid, delivDoc] = await Promise.all([
     publicationMemoryScopeInTx(tx),
@@ -364,7 +364,7 @@ export async function publishBackstageDraftInTx(
     }
   }
   const entry = await tx.appendEntry(ContentPublicationEntry, p.convId as ConversationId, {
-    data: compact({ parts: [{ partId: `superagent:${p.wakeId}`, type: "markdown", text: p.text }], fallbackText: p.text, wakeId: p.wakeId, deliveryKey: p.deliveryKey, projectScope: p.projectScope, memoryScope: memScope, createdAt: p.now }) as unknown as ContentPublicationData & JsonObject,
+    data: compact({ parts: [{ partId: `superagent:${p.wakeId}`, type: "markdown", text: p.text }], fallbackText: p.text, wakeId: p.wakeId, speech: p.speech, deliveryKey: p.deliveryKey, projectScope: p.projectScope, memoryScope: memScope, createdAt: p.now }) as unknown as ContentPublicationData & JsonObject,
   });
   const txWithPub = new Proxy(tx, {
     get(target, prop) {

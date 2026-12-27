@@ -32,7 +32,7 @@ export async function buildNativeApplications({ outputPath, universal = false } 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-native-build-"));
   try {
     const info = path.join(scratch, "Info.plist"), entitlements = path.join(scratch, "entitlements.plist");
-    fs.writeFileSync(info, '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.kulo.native-applications</string><key>CFBundleName</key><string>Kulo Applications</string><key>NSAppleEventsUsageDescription</key><string>Kulo需要读取您授权的信息和邮件，并按任务发送消息或保存草稿。</string></dict></plist>', { mode: 0o600 });
+    fs.writeFileSync(info, '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.kulo.native-applications</string><key>CFBundleName</key><string>Kulo Applications</string><key>NSAppleEventsUsageDescription</key><string>Kulo 按你的授权通过系统事件操作应用，或通过信息和邮件读取、发送内容。</string><key>NSLocalNetworkUsageDescription</key><string>Kulo 按任务访问和诊断同一局域网内的设备与本地服务。</string></dict></plist>', { mode: 0o600 });
     fs.writeFileSync(entitlements, '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>', { mode: 0o600 });
     const input = path.join(scratch, "applications.m");
     fs.writeFileSync(input, `#define KULO_JXA_SOURCE ${JSON.stringify(javascript)}\n${source}`, { mode: 0o600 });

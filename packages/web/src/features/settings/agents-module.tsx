@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button, Spinner, Table } from "@heroui/react";
 import type { EnvNodeDescriptor, KuloSettingsView, WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
@@ -14,6 +14,7 @@ import type { PersonalBotsController } from "../personal-bots/use-personal-bots"
 import { chatModelPicker } from "./main-brain-provider-options";
 import { buildProviderModelGroups } from "./settings-helpers";
 import { SettingsSection } from "./settings-layout";
+import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { useSettingsPending } from "./settings-save-activity";
 import { cellCls, srSwitch, TableCols, td } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
@@ -27,14 +28,21 @@ function agentRank(agent: WorkspaceAgent) {
 }
 
 export function AgentsModule({
-  settings, envs, personalBots, onOpenPersonalBot, connected = true,
+  settings, envs, personalBots, onOpenPersonalBot, entryIntent, onIntentHandled, connected = true,
 }: {
   settings: KuloSettingsView; envs?: EnvNodeDescriptor[];
   connected?: boolean; personalBots?: PersonalBotsController;
   onOpenPersonalBot?: (accountId: string) => void;
+  entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
 }) {
   const { t, locale } = useI18n();
   const { agents, editAgent, loading, error, reload } = useCollaboration();
+  useEffect(() => {
+    if (entryIntent?.module !== "identity" || entryIntent.intent !== "edit-soul") return;
+    if (!agents.some((a) => a.id === "kulo")) return;
+    editAgent("kulo", "soul");
+    onIntentHandled?.(entryIntent.id);
+  }, [entryIntent?.id, agents, editAgent, onIntentHandled]);
   const orderedAgents = useMemo(() => {
     const names = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
     return [...agents].sort((a, b) => agentRank(a) - agentRank(b) || names.compare(a.name, b.name));
@@ -83,7 +91,7 @@ export function AgentsModule({
               const model = a.assistant ? { ...base, ...a.assistant, mainBrain: a.assistant.mainBrain, defaultProvider: a.assistant.defaultProvider } : base;
               const picker = chatModelPicker(model, groups, role ? specialistClients(settings) : settings.externalClients, envs, a.id === "kulo" ? "kulo" : "member");
               const selected = picker.selected?.models.find((m) => m.id === picker.active.modelId);
-              const source = selected ? picker.selected?.label : picker.missing ?? (loadingModels ? t("加载中…", "Loading…") : t("不可用", "Unavailable"));
+              const source = selected ? [picker.selected?.label, picker.selected?.accountLabel].filter(Boolean).join(" · ") : picker.missing ?? (loadingModels ? t("加载中…", "Loading…") : t("不可用", "Unavailable"));
               const label = a.assistant ? [source, selected?.name ?? picker.active.modelId].filter(Boolean).join(" · ")
                 : role ? t("跟随 Kulo", "Follow Kulo") : t("未选择", "Not selected");
               return (
@@ -94,11 +102,15 @@ export function AgentsModule({
                   </div>)}
                   {td("model", <span className="wrap-anywhere text-muted">{label}</span>)}
                   <Table.Cell className={cellCls("toggle")} focusMode={canToggle ? "child" : "cell"} allowsArrowNavigation>
-                    {canToggle ? <div className="kulo-settings-table-toggle-group">
-                      {srSwitch({ label: t(`启用 ${a.name}`, `Enable ${a.name}`), isSelected: a.enabled !== false,
-                        isDisabled: !connected || conflict || !!error, isReadOnly: changing || loading,
-                        onChange: enabled => setEnabled(a, enabled) })}
-                    </div> : <span className="text-muted" aria-label={t("始终启用", "Always enabled")}>—</span>}
+                    <div className="kulo-settings-table-toggle-group">
+                      {srSwitch({
+                        label: canToggle ? t(`启用 ${a.name}`, `Enable ${a.name}`) : t(`${a.name} 始终启用`, `${a.name} always enabled`),
+                        isSelected: canToggle ? a.enabled !== false : true,
+                        isDisabled: !canToggle || !connected || conflict || !!error,
+                        isReadOnly: canToggle && (changing || loading),
+                        onChange: canToggle ? (enabled) => setEnabled(a, enabled) : () => {},
+                      })}
+                    </div>
                   </Table.Cell>
                   <Table.Cell className={cellCls("actions")} focusMode="child" allowsArrowNavigation>
                     <Button isIconOnly variant="ghost" size="sm" isDisabled={saving}

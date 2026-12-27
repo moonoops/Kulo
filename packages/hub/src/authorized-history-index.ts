@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS fragments(
   first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, digest TEXT NOT NULL,
   offset INTEGER NOT NULL, normalized TEXT NOT NULL, UNIQUE(cid,eid,offset)
 );
+CREATE INDEX IF NOT EXISTS idx_recent_messages ON fragments(cid,created DESC,eid DESC) WHERE offset=0;
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(normalized, content='fragments', content_rowid='id', tokenize='trigram');
 INSERT INTO words(words,rank) VALUES('secure-delete',1);
 -- Contentless deletes only leave tombstones, even in FTS secure-delete mode.
@@ -399,6 +400,18 @@ export class AuthorizedHistoryIndex {
       ${trigram ? "JOIN words ON words.rowid=f.id" : ""}
       WHERE ${where.join(" AND ")} GROUP BY f.cid,f.eid
       ORDER BY (f.role='user') DESC, f.created DESC, f.eid DESC, f.cid DESC LIMIT ? OFFSET ?`).all(...params, count, offset) as Array<HistoryCandidate & { role: "user" | "assistant"; created: number }>;
+  }
+  /** One fragment per message. Never rank, expand neighbors or cross a conversation boundary. */
+  recent(source: HistorySourceAccess, beforeEntryId: number, count: number) {
+    const last = this.#db.prepare("SELECT last FROM positions WHERE cid=? AND version=?")
+      .get(source.cid, source.version)?.last as number | undefined;
+    if (last == null) return { hits: [], last };
+    const hits = this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,p.version
+      FROM fragments f JOIN positions p ON p.cid=f.cid
+      WHERE f.cid=? AND p.version=? AND f.offset=0 AND f.last_id<?
+      ORDER BY f.created DESC,f.eid DESC LIMIT ?`)
+      .all(source.cid, source.version, beforeEntryId, count) as HistoryCandidate[];
+    return { hits, last };
   }
   link(candidate: HistoryCandidate, caller: number, scope: P.MemoryHistoryScope, policy: string, offset: number) {
     const { cid, eid } = candidate;

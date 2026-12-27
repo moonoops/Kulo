@@ -6,6 +6,7 @@ import { makeSettings, makeTicket, makeTopic, mockFetchRoutes } from "../test/he
 import { PUSH_CONFIG_UPDATED_EVENT } from "./features/settings/apns-api";
 import { useTicketReview } from "./features/tasks/use-ticket-review";
 import { useTopicActivity } from "./features/topics/use-topic-activity";
+import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
 import { kuloRest, useKuloHubConnection } from "./kulo-api";
 
 void isValidElement;
@@ -83,7 +84,7 @@ async function mount() {
     WebSocket: WS, window: Object.assign(new EventTarget(), { location: new URL("http://localhost") }),
     document: new EventTarget(), navigator: { onLine: true }, localStorage: { getItem: () => null, setItem() {} },
   })) vi.stubGlobal(k, v);
-  mockFetchRoutes({ "/api/providers": { providers: [] }, "/api/media/session": { expiresAt: Date.now() + 3e5 } });
+  mockFetchRoutes({ "/api/quiet-hours": { enabled: false, timezone: "UTC", revision: 0, start: "23:00", end: "08:00", mode: "smart" }, "/api/providers": { providers: [] }, "/api/media/session": { expiresAt: Date.now() + 3e5 } });
   ren();
   await adv(0);
   WS.list[0]!.open();
@@ -95,6 +96,301 @@ const activity = (id: number, busy = false) => ({ busy, queuedCount: 0, lastAssi
 const drawTopics = (viewing = true, selected?: string) => renderH(() => {
   const hub = useKuloHubConnection();
   return useTopicActivity(hub, hub.topics, selected ?? hub.activeTopicId, viewing);
+});
+
+const notice = (topicId: string, messageAt: number, kind = "reply_completed") => F("notification", {
+  event: { id: `${kind}-${topicId}-${messageAt}`, topicId, kind, messageAt, createdAt: messageAt + 100 },
+});
+
+async function mountNotifications(snapshot = vs(0, "root", { topicReadAt: {} })) {
+  const ws = await mount();
+  let focused = false;
+  const setBadge = vi.fn(async (_n: number) => {});
+  const notify = vi.fn(async () => {});
+  const invalidateNotifications = vi.fn(async (_change: string | number | null) => {});
+  const onOpenTopic = vi.fn();
+  let open!: (target: { topicId: string; eventId: string }) => void;
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => focused });
+  Object.assign(window, { kuloDesktop: {
+    preferences: { get: async () => ({ backgroundRunning: true }) }, notify, setBadge, invalidateNotifications,
+    onNotificationOpen: (fn: typeof open) => { open = fn; },
+  } });
+  const draw = () => renderH(() => {
+    const hub = useKuloHubConnection();
+    useKuloNotifications(hub, { agentName: "Kulo", onOpenTopic });
+  });
+  ws.rx(snapshot);
+  draw();
+  await adv(0);
+  draw();
+  return { ws, draw, notify, invalidateNotifications, open, onOpenTopic, badge: () => setBadge.mock.calls.at(-1)?.[0] ?? 0,
+    focus() { focused = true; window.dispatchEvent(new Event("focus")); draw(); } };
+}
+
+const urgentId = (n: number) => "quiet-urgent:" + n.toString(16).padStart(64, "0");
+const urgent = (n: number, extra = {}) => F("notification", { event: {
+  id: urgentId(n), topicId: "A", kind: "assistant_alert", privateContext: true, urgency: "critical", createdAt: 100,
+  summary: "private details", breakthroughForeground: true, soundOverride: true, ...extra,
+} });
+
+it("forwards a smart alert to the desktop without consuming a claim or incrementing a badge", async () => {
+  const { ws, draw, notify, focus, badge, invalidateNotifications } = await mountNotifications();
+  vi.setSystemTime(new Date("2026-08-01T23:30:00Z"));
+  const policy = { enabled: true, timezone: "UTC", revision: 2, start: "23:00", end: "08:00", mode: "smart" };
+  const calls = mockFetchRoutes({ "/api/quiet-hours": policy });
+  ws.rx(urgent(1), urgent(1), urgent(2, { privateContext: false }), urgent(3, { id: "quiet-urgent:fake" }));
+  draw(); await adv(0);
+  expect(notify).toHaveBeenCalledOnce();
+  expect(notify).toHaveBeenCalledWith({ eventId: urgentId(1), topicId: "A", title: "Kulo", body: "有一件需要尽快处理的事。" });
+  expect(badge()).toBe(0);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 100 } }), urgent(4));
+  draw(); await adv(0);
+  expect(invalidateNotifications).toHaveBeenCalledWith(urgentId(1));
+  focus();
+  ws.rx(urgent(5, { createdAt: 200 }));
+  draw(); await adv(0);
+  expect(notify).toHaveBeenCalledOnce();
+  expect(calls.every(c => c.method === "GET")).toBe(true);
+});
+
+it("claims a smart browser alert exactly once and never falls back on a failed grant or strict rule", async () => {
+  const ws = await mount();
+  vi.setSystemTime(new Date("2026-08-01T23:30:00Z"));
+  Object.assign(document, { title: "Kulo", hidden: true, hasFocus: () => false, querySelector: () => null });
+  const shown = vi.fn();
+  vi.stubGlobal("BroadcastChannel", undefined);
+  vi.stubGlobal("Notification", class {
+    static permission = "granted";
+    constructor(_title: string, details: unknown) { shown(details); }
+  });
+  const policy = { enabled: true, timezone: "UTC", revision: 2, start: "23:00", end: "08:00", mode: "smart" };
+  const grant = { allowed: true, revision: 2, expiresAt: Date.now() + 3000 };
+  const post = vi.fn().mockReturnValueOnce(grant).mockReturnValueOnce({ ...grant, allowed: false })
+    .mockReturnValueOnce({ ...grant, expiresAt: Date.now() }).mockReturnValueOnce({ ...grant, revision: 1 })
+    .mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce({ allowed: true });
+  const calls = mockFetchRoutes({ "/api/quiet-hours": policy, "POST /api/quiet-hours/claim": post });
+  ws.rx(vs(0, "root", { topicReadAt: {} }));
+  renderH(() => useKuloNotifications(useKuloHubConnection(), { agentName: "Kulo", onOpenTopic: vi.fn() }));
+  await adv(0);
+  for (let i = 10; i < 16; i++) {
+    ws.rx(urgent(i), urgent(i));
+    await adv(0);
+  }
+  policy.mode = "strict";
+  policy.revision++;
+  ws.rx(urgent(16));
+  await adv(0);
+  policy.enabled = false;
+  policy.revision++;
+  ws.rx(urgent(17));
+  await adv(0);
+  expect(calls.filter(c => c.method === "POST").map(c => c.body)).toEqual(
+    Array.from({ length: 6 }, (_, i) => ({ eventId: urgentId(i + 10), topicId: "A" })));
+  expect(shown).toHaveBeenCalledOnce();
+  expect(shown).toHaveBeenCalledWith({ body: "有一件需要尽快处理的事。", silent: true });
+  expect(document.title).toBe("Kulo");
+});
+
+it("abandons a granted browser alert when a read, stricter policy, or disconnect arrives during the claim", async () => {
+  const ws = await mount();
+  vi.setSystemTime(new Date("2026-08-01T23:30:00Z"));
+  Object.assign(document, { title: "Kulo", hidden: true, hasFocus: () => false, querySelector: () => null });
+  const shown = vi.fn();
+  vi.stubGlobal("Notification", class { static permission = "granted"; constructor() { shown(); } });
+  const policy = { enabled: true, timezone: "UTC", revision: 2, start: "23:00", end: "08:00", mode: "smart" };
+  let finish!: (value: unknown) => void;
+  const post = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  mockFetchRoutes({ "/api/quiet-hours": () => policy, "POST /api/quiet-hours/claim": post });
+  ws.rx(vs(0, "root", { topicReadAt: {} }));
+  renderH(() => useKuloNotifications(useKuloHubConnection(), { agentName: "Kulo", onOpenTopic: vi.fn() }));
+  await adv(0);
+  for (let i = 0; i < 3; i++) {
+    ws.rx(urgent(30 + i, { createdAt: 100 + i }));
+    await adv(0);
+    expect(post).toHaveBeenCalledTimes(i + 1);
+    const grant = { allowed: true, revision: policy.revision, expiresAt: Date.now() + 3000 };
+    if (!i) ws.rx(F("read_cursors", { topicReadAt: { A: 100 } }));
+    else if (i === 1) {
+      ws.rx({ type: "quiet_hours_changed", quietHours: { ...policy, mode: "strict", revision: 3 } });
+      policy.revision = 4;
+    } else ws.close();
+    finish(grant);
+    await adv(0);
+    expect(shown).not.toHaveBeenCalled();
+  }
+});
+
+it("revokes in-flight policy checks and cannot force through strict or smart quiet hours", async () => {
+  const { ws, draw, badge, notify, invalidateNotifications } = await mountNotifications();
+  vi.setSystemTime(new Date("2026-08-01T23:30:00Z"));
+  const policy = { enabled: true, timezone: "UTC", revision: 2, start: "23:00", end: "08:00", mode: "strict" };
+  const alert = (id: string) => F("notification", { event: {
+    id, topicId: "A", kind: "assistant_alert", createdAt: 40, urgency: "critical", breakthroughForeground: true, soundOverride: true,
+  } });
+  ws.rx(alert("before-change"), { type: "quiet_hours_changed", quietHours: policy });
+  draw(); await adv(0);
+  expect(invalidateNotifications).toHaveBeenCalledWith(2);
+  mockFetchRoutes({ "/api/quiet-hours": policy });
+  ws.rx(alert("strict"), notice("A", 40));
+  draw(); await adv(0);
+  policy.mode = "smart";
+  policy.revision++;
+  ws.rx(alert("smart"), notice("B", 60));
+  draw(); await adv(0);
+  expect(notify).not.toHaveBeenCalled();
+  expect(badge()).toBe(0);
+  vi.setSystemTime(new Date("2026-08-02T08:00:00Z"));
+  ws.rx(notice("A", 50));
+  draw(); await adv(0);
+  expect(notify).toHaveBeenCalledOnce();
+  expect(badge()).toBe(1);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 50 } }));
+  draw();
+  expect(invalidateNotifications).toHaveBeenCalledWith("reply_completed-A-50");
+});
+
+it("recalculates actual unread badges at 08:00 without replaying the previous night's notifications", async () => {
+  const { ws, draw, badge, notify } = await mountNotifications();
+  vi.setSystemTime(new Date("2026-08-02T07:59:59Z"));
+  const policy = { enabled: true, timezone: "UTC", revision: 3, start: "23:00", end: "08:00", mode: "strict" };
+  mockFetchRoutes({ "/api/quiet-hours": policy });
+  ws.rx({ type: "quiet_hours_changed", quietHours: policy }, vs(0, "root", {
+    topicReadAt: { root: 10, A: 10 }, topicActivities: { root: activity(2), A: activity(2) },
+  }));
+  draw(); await adv(100);
+  expect(badge()).toBe(0);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 20 } }));
+  draw(); await adv(899);
+  expect(badge()).toBe(0);
+  await adv(1);
+  expect(badge()).toBe(1);
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it("does not publish outdated, offline, unauthorized or malformed approvals", async () => {
+  const { ws, draw, badge, notify } = await mountNotifications();
+  ws.rx(notice("A", 30), F("read_cursors", { topicReadAt: { A: 30 } }));
+  draw(); await adv(0);
+  for (const [id, value] of [new Response(null, { status: 403 }), { enabled: false }, () => { throw new Error("offline"); }].entries()) {
+    mockFetchRoutes({ "/api/quiet-hours": value });
+    ws.rx(notice("A", 40 + id));
+    draw(); await adv(0);
+  }
+  expect(notify).not.toHaveBeenCalled();
+  expect(badge()).toBe(0);
+});
+
+it("checks the browser banner, sound and title badge even for foreground breakthrough events", async () => {
+  const ws = await mount();
+  vi.setSystemTime(new Date("2026-08-01T23:30:00Z"));
+  const policy = { enabled: true, timezone: "UTC", revision: 2, start: "23:00", end: "08:00", mode: "strict" };
+  mockFetchRoutes({ "/api/quiet-hours": policy });
+  Object.assign(document, { title: "Kulo", hidden: true, hasFocus: () => false, querySelector: () => null });
+  Object.assign(localStorage, { getItem: () => JSON.stringify({ enabled: true, sound: true, badge: true }) });
+  const played = vi.fn(), shown = vi.fn();
+  vi.stubGlobal("BroadcastChannel", undefined);
+  vi.stubGlobal("Notification", class { static permission = "granted"; constructor() { shown(); } });
+  vi.stubGlobal("AudioContext", class { constructor() { played(); } });
+  ws.rx(vs(0, "root", { topicReadAt: {} }));
+  renderH(() => useKuloNotifications(useKuloHubConnection(), { agentName: "Kulo", onOpenTopic: vi.fn() }));
+  const alert = (id: string) => F("notification", { event: {
+    id, topicId: "A", kind: "run_failed", createdAt: 40, breakthroughForeground: true, soundOverride: true,
+  } });
+  ws.rx(alert("browser-strict"));
+  await adv(0);
+  expect(document.title).toBe("Kulo");
+  expect(shown).not.toHaveBeenCalled();
+  expect(played).not.toHaveBeenCalled();
+  policy.enabled = false;
+  policy.revision++;
+  ws.rx(alert("browser-clear"));
+  await adv(0);
+  expect(document.title).toBe("(1) Kulo");
+  expect(shown).toHaveBeenCalledOnce();
+  expect(played).toHaveBeenCalledOnce();
+});
+
+it("removes only acknowledged replies from the background tray, including a read before a delayed notification", async () => {
+  const { ws, draw, badge, notify } = await mountNotifications();
+  ws.rx(notice("A", 10), notice("A", 10), notice("A", 20), notice("B", 10));
+  draw(); await adv(0);
+  expect(badge()).toBe(3);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 10 } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(2);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 5, B: 30 } }), notice("B", 25));
+  draw(); await adv(0);
+  expect(badge()).toBe(1);
+  expect(notify).toHaveBeenCalledTimes(3);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 20 } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(0);
+});
+
+it("does not mark chats read on window focus or notification click and keeps alerts separate", async () => {
+  const { ws, draw, badge, focus, open, onOpenTopic } = await mountNotifications();
+  ws.rx(notice("A", 20), notice("B", 30), notice("A", 10, "run_failed"), notice("A", 10, "attention_required"));
+  draw(); await adv(0);
+  expect(badge()).toBe(4);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 20 } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(3);
+  focus(); await adv(0);
+  expect(badge()).toBe(1);
+  open({ topicId: "B", eventId: "reply_completed-B-30" });
+  expect(onOpenTopic).toHaveBeenCalledOnce();
+  expect(badge()).toBe(1);
+  ws.rx(F("read_cursors", { topicReadAt: { B: 30 } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(0);
+});
+
+it("reconciles badges from reconnect snapshots and discards notifications from a previous Hub", async () => {
+  const { ws, draw, badge } = await mountNotifications();
+  ws.rx(notice("A", 10), notice("B", 20));
+  draw(); await adv(0);
+  const next = await reconn(ws, 1, true, draw);
+  expect(badge()).toBe(2);
+  next.rx(vs(0, "root", { topicReadAt: { A: 10 } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(1);
+  next.rx(vs(0, "root", { topicReadAt: {}, deliveryIdentity: { hubId: "other", principalId: "l" } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(0);
+});
+
+it("restores a known unread reply without a toast, ignores history without cursors and forgets archived or rotated topics", async () => {
+  const { ws, draw, badge, notify } = await mountNotifications(vs(0, "root", {
+    topicReadAt: { root: 10, A: 20 }, topicActivities: { root: activity(2), A: activity(2), B: activity(3) },
+  }));
+  expect(badge()).toBe(1);
+  expect(notify).not.toHaveBeenCalled();
+  ws.rx(notice("root", 20), notice("A", 30));
+  draw(); await adv(0);
+  expect(badge()).toBe(2);
+  const rotated = topics.map(t => t.id === "root" ? { ...t, conversationId: 42 } : t);
+  ws.rx(F("topics", { topics: rotated }));
+  draw(); await adv(0);
+  expect(badge()).toBe(1);
+  ws.rx(F("topics", { topics: rotated.map(t => ({ ...t, archived: t.id === "A" })) }));
+  draw(); await adv(0);
+  expect(badge()).toBe(0);
+});
+
+it("uses the Hub reply time for older notification payloads and keeps non-sharing sessions local", async () => {
+  const { ws, draw, badge, focus } = await mountNotifications();
+  const old = F("notification", { event: { topicId: "A", id: "old", kind: "reply_completed", createdAt: 105 } });
+  ws.rx(F("topic_activity", { topicId: "A", activity: activity(2) }), old);
+  draw(); await adv(0);
+  expect(badge()).toBe(1);
+  ws.rx(F("read_cursors", { topicReadAt: { A: 20 } }));
+  draw(); await adv(0);
+  expect(badge()).toBe(0);
+  ws.rx(vs(0), notice("A", 40));
+  draw(); await adv(0);
+  expect(badge()).toBe(1);
+  focus(); await adv(0);
+  expect(badge()).toBe(0);
 });
 
 it("merges read acknowledgements monotonically, scopes them to the Hub and leaves legacy Hubs local", async () => {
@@ -181,6 +477,55 @@ it("publishes only rendered, focused, selected replies and consumes remote reads
   ws.rx(F("read_cursors", { topicReadAt: { root: 40 } }));
   expect(drawTopics().root?.unread).toBe(false);
   eq(ofT(ws, "topic.read").length, 2);
+});
+
+it("advances the speech cursor only through displayed rows while work continues", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  const messages = [2, 3].map((id, index) => ({ ...reply(id), speech: { groupId: "g", index, kind: "reply" } }));
+  ws.rx(vs(0, "root", { topicReadAt: { root: 10 }, messages, topicActivities: { root: activity(3, true) } }));
+  let height = 50;
+  const box = (top: number, bottom: number) => ({ top, bottom, left: 0, right: 50, width: 50, height: bottom - top });
+  const el = Object.assign(new EventTarget(), {
+    ownerDocument: document, getBoundingClientRect: () => box(0, height),
+    querySelector: (selector: string) => ({ getBoundingClientRect: () => selector.includes('"2"') ? box(0, 50) : box(50, 100) }),
+  });
+  const scroller = { current: el as unknown as HTMLElement };
+  const draw = () => renderH(() => {
+    const hub = useKuloHubConnection();
+    return useTopicActivity(hub, hub.topics, hub.activeTopicId, true, scroller);
+  });
+  draw();
+  expect(draw().root?.unread).toBe(true);
+  eq(ofT(ws, "topic.read").map(m => m.readAt), [20]);
+  height = 100;
+  el.dispatchEvent(new Event("scroll"));
+  expect(draw().root?.unread).toBe(false);
+  eq(ofT(ws, "topic.read").map(m => m.readAt), [20, 30]);
+});
+
+it("waits for a modal covering the active conversation to close before reporting its reply as read", async () => {
+  const ws = await mount();
+  const root = { inert: false, getAttribute: () => null };
+  let changed = () => {};
+  vi.stubGlobal("MutationObserver", class {
+    constructor(cb: () => void) { changed = cb; }
+    observe() {}
+    disconnect() {}
+  });
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true, getElementById: () => root });
+  ws.rx(vs(0, "root", { topicReadAt: { root: 10 }, messages: [reply(1)], topicActivities: { root: activity(1) } }));
+  drawTopics();
+  root.inert = true;
+  changed();
+  ws.rx(F("topic_activity", { topicId: "root", activity: activity(2) }),
+    F("messages", { topicId: "root", selectionVersion: 0, messages: [reply(2)] }));
+  expect(drawTopics().root?.unread).toBe(true);
+  eq(ofT(ws, "topic.read"), []);
+  root.inert = false;
+  changed();
+  expect(drawTopics().root?.unread).toBe(false);
+  eq(ofT(ws, "topic.read"), [{ type: "topic.read", topicId: "root", readAt: 20 }]);
 });
 
 it("retries unacknowledged reads after reconnect, including after switching topics", async () => {

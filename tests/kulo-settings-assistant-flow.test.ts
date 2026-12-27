@@ -613,23 +613,15 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
 });
 
 describe("settings assistant safety boundaries", () => {
-  it("opens reference forms in Data & memory, including edits from another identity page", async () => {
+  it("rejects retired reference card forms and keeps credential forms in Connections", async () => {
     const f = makeFixture({ enableLocalEnv: false });
     f.provider.setResponses([() => txt("ready")]);
     const hub = await openHub(f.init), sa = hub.settingsAssistant;
     await sa.send("prepare", { ...ctx, module: "connections" }, "conn-start");
     await settledText(hub, "ready");
     const navigate = async (id: string) => (await snap(hub)).actions.find((a) => a.id === `connection-page:${id}`);
-    const input = await sa.prepareConnection({ category: "information", kind: "custom", name: "打印机位置" }, "note");
-    mo(await navigate("note"), { module: "identity", intent: "configure-memory", clientId: ctx.clientId });
-    const saved = await hub.connectionManager.submitInput(input.id, ctx.clientId, {
-      name: "打印机位置", category: "information", kind: "custom", typeLabel: "参考信息",
-      credentialFields: [{ key: "content", label: "内容" }], secrets: { content: "楼梯旁" },
-    });
+    await rej(sa.prepareConnection({ category: "information" as never, kind: "custom", name: "打印机位置" }, "note"));
     sa.updateContext({ ...ctx, module: "identity" });
-    const edit = await sa.prepareConnection({ connectionId: saved.id }, "edit-note");
-    mo(edit, { category: "information", connectionId: saved.id, expectedRevision: saved.revision });
-    mo(await navigate("edit-note"), { module: "identity", intent: "configure-memory" });
     await sa.prepareConnection({ category: "credential", kind: "ssh", name: "开发机" }, "credential");
     mo(await navigate("credential"), { module: "connections", clientId: ctx.clientId });
   });
@@ -1069,9 +1061,7 @@ describe("settings session titles & appearance customization", () => {
   });
 });
 
-const [ID_F, REL_F, REL_H, PROP_TOOL] = ["identity-agreement.md", "relationship.md", "# 协作关系\n", "kulo_identity_propose"] as const;
-const REL_API = `/api/identity/file?file=${REL_F}`;
-const rs = (s: P.PersonalitySnapshot) => s.relationshipStatus;
+const [ID_F, PREF_F, PREF_H, PROP_TOOL] = ["SOUL.md", "proactive-preferences.md", "# 主动提醒偏好\n", "kulo_soul_propose"] as const;
 const writeAsst = async (hub: KuloHub, msg: AssistantMessage) =>
   (await hub.rootConversation.submit({ type: "write", entry: { kind: AssistantEntry.kind, model: [msg] } }, BG)).wait(BG);
 
@@ -1083,14 +1073,14 @@ async function unitFx(opts: { dir?: string; dbPath?: string } = {}) {
   const files = new KuloIdentityFiles(() => ({ directory: dir, directoryRevision: 1 }));
   const p = new KuloPersonality({ harness, identityFiles: files });
   registerCleanup(() => p.close());
-  const enable = async (over?: Partial<P.PersonalitySettings["relationshipUpdate"]>) => {
+  const updateLegacy = async (over: Record<string, unknown>) => {
     const s = await p.snapshot();
-    return p.updateSettings(s.revision, { ...s.settings, relationshipUpdate: { ...s.settings.relationshipUpdate, enabled: true, ...over } });
+    return p.updateSettings(s.revision, { ...s.settings, ...over });
   };
-  const [doc, rel] = [() => harness.snapshot(PersonalityDoc, BG), () => files.read(REL_F)];
+  const [doc, pref] = [() => harness.snapshot(PersonalityDoc, BG), () => files.read(PREF_F)];
   const saveId = (expected: P.IdentityVersion, content: string, summary = "s") =>
     files.save({ file: ID_F, expected, content, summary, dualSignConfirmed: true });
-  return { p, files, harness, dir, enable, doc, rel, saveId, closeHarness };
+  return { p, files, harness, dir, updateLegacy, doc, pref, saveId, closeHarness };
 }
 
 async function httpFx(opts: {
@@ -1110,25 +1100,23 @@ describe("KuloPersonality unit & durability", () => {
   it("validates files, presets, backups, concurrent proposal race & corrupt/oversized files", async () => {
     const f = await unitFx();
     await f.p.start();
-    is(rs(await f.p.snapshot()).nextRunAt, null);
-    await runSeq([1.5, 366], (d) => rejS(f.enable({ intervalDays: d }), 400));
-    eq((await f.files.list()).files.map((e) => e.file), [ID_F, REL_F, "proactive-preferences.md"]);
-    await runSeq(["identity.md", "principles.md", "focus.md"], (rm) => rejS(f.files.read(rm), 400));
-    const id0 = await f.p.readIdentity();
-    eq([id0.file, id0.exists, id0.content.includes("Identity Agreement")], [ID_F, false, true]);
+    eq((await f.files.list()).files.map((e) => e.file), [ID_F, PREF_F]);
+    await runSeq(["identity.md", "principles.md", "focus.md", "relationship.md"], (rm) => rejS(f.files.read(rm), 400));
+    const id0 = await f.p.readSoul();
+    eq([id0.file, id0.exists, id0.content.includes("You're becoming someone")], [ID_F, false, true]);
     const s1 = await f.saveId(id0.version, "新身份。");
-    is((await f.p.context()).identityAgreement, "新身份。");
+    is((await f.p.context()).soul, "新身份。");
     const s2 = await f.saveId(s1.version, "第二版。", "s2");
     is((await f.files.readBackup(ID_F, s2.backupId)).content, "新身份。");
     await f.files.rollback({ file: ID_F, expected: s2.version, backupId: s2.backupId, summary: "r", dualSignConfirmed: true });
-    is((await f.p.context()).identityAgreement, "新身份。");
+    is((await f.p.context()).soul, "新身份。");
 
-    const p1 = await f.p.proposeIdentity("# P1", "m1");
-    await rejS(f.p.dismissIdentityProposal("stale"), 409);
+    const p1 = await f.p.proposeSoul("# P1", "m1");
+    await rejS(f.p.dismissSoulProposal("stale"), 409);
     await f.saveId(p1.expected, p1.content, p1.summary);
-    eq([(await f.p.snapshot()).identityProposal, (await f.doc())?.identityProposal], [null, null]);
+    eq([(await f.p.snapshot()).soulProposal, (await f.doc())?.soulProposal], [null, null]);
 
-    const acc = await f.p.proposeIdentity("# P2", "m2");
+    const acc = await f.p.proposeSoul("# P2", "m2");
     await f.saveId(acc.expected, acc.content, acc.summary);
     const origRead = f.files.read.bind(f.files);
     const [paused, resume] = [deferred(), deferred()];
@@ -1144,9 +1132,9 @@ describe("KuloPersonality unit & durability", () => {
     };
     const refreshing = f.p.snapshot();
     await paused.promise;
-    const newer = await f.p.proposeIdentity("# P3", "m3");
+    const newer = await f.p.proposeSoul("# P3", "m3");
     resume.resolve();
-    eq((await refreshing).identityProposal, newer);
+    eq((await refreshing).soulProposal, newer);
 
     const bDir = useTempDir("kulo-id-bad-");
     const bFiles = new KuloIdentityFiles(() => ({ directory: bDir, directoryRevision: 1 }));
@@ -1154,20 +1142,25 @@ describe("KuloPersonality unit & durability", () => {
     await rejS(bFiles.read(ID_F), 503);
     writeFile(j(bDir, ID_F), "a".repeat(65_537));
     await rejS(bFiles.read(ID_F), 413);
-    await rejS(f.files.saveRelationship({ content: "x".repeat(65_537), expected: (await f.rel()).version, summary: "big" }), 413);
+    await rejS(f.files.saveProactivePreferences({ content: "x".repeat(65_537), expected: (await f.pref()).version, summary: "big" }), 413);
   });
 
   it("retires overdue legacy reviews and pending writes across a SQLite reopen without changing user files", async () => {
     const dir = useTempDir("kulo-psql-"), dbPath = j(dir, "state.sqlite");
     const first = await unitFx({ dir, dbPath });
-    const saved = await first.p.saveRelationship({ expected: (await first.rel()).version, content: "手动维护", summary: "手动" });
-    const savedBefore = await first.rel();
+    const saved = await first.files.saveProactivePreferences({ expected: (await first.pref()).version, content: "手动维护", summary: "手动" });
+    const savedBefore = await first.pref();
     await first.harness.commit(async tx => {
       (await tx.doc(RelationshipReviewsDoc)).conversationIds = [8, 17];
-      const state = await tx.doc(PersonalityDoc);
-      Object.assign(state.settings.relationshipUpdate, { enabled: true, intervalDays: 2, time: "03:00", timeZone: "Asia/Shanghai" });
+      const state = await tx.doc(PersonalityDoc) as unknown as {
+        revision: number;
+        settings: Record<string, unknown>;
+        relationshipStatus?: unknown;
+        pendingUpdate?: unknown;
+      };
+      state.settings.relationshipUpdate = { enabled: true, intervalDays: 2, time: "03:00", timeZone: "Asia/Shanghai" };
       state.settings.recentWorkEnabled = false;
-      state.relationshipStatus.nextRunAt = 1;
+      state.relationshipStatus = { nextRunAt: 1 };
       state.pendingUpdate = { id: "legacy", expected: saved.version, content: "未经确认", summary: "恢复", cursor: 1, checkedAt: 1, settingsRevision: state.revision };
     }, BG);
     const revision = (await first.doc())!.revision;
@@ -1177,40 +1170,42 @@ describe("KuloPersonality unit & durability", () => {
     const collect = vi.spyOn(second.harness, "conversation");
     await second.p.start();
     const snapshot = await second.p.snapshot();
-    eq(snapshot.settings, { relationshipUpdate: { enabled: false, intervalDays: 2 }, recentWorkEnabled: false });
-    eq([snapshot.revision, rs(snapshot).nextRunAt, (await second.doc())?.pendingUpdate], [revision + 1, null, null]);
+    eq(snapshot.settings, { recentWorkEnabled: false });
+    const afterDoc = await second.doc() as unknown as Record<string, unknown>;
+    eq([snapshot.revision, "relationshipStatus" in afterDoc, "pendingUpdate" in afterDoc], [revision + 1, false, false]);
     await second.p.start();
     is((await second.p.snapshot()).revision, snapshot.revision);
-    await rejS(second.enable(), 400);
+    await rejS(second.updateLegacy({ relationshipUpdate: { enabled: true, intervalDays: 2 } }), 400);
+    eq((await second.updateLegacy({ recentWorkEnabled: true, relationshipUpdate: { enabled: false } })).settings, { recentWorkEnabled: true });
     expect(collect).not.toHaveBeenCalled();
     eq((await second.harness.snapshot(RelationshipReviewsDoc, BG))?.conversationIds, [8, 17]);
-    eq(await second.rel(), savedBefore);
+    eq(await second.pref(), savedBefore);
   });
 
   it("masks forgotten and revoked lines at read time, preserving the user file, version and rollback history", async () => {
     const f = await unitFx();
-    const content = REL_H + "# Former Employer\n- former    EMPLOYER\n- 前**公司**\n- ~~已撤销~~\n- catalog\n- cat\n- 保留的约定";
-    await f.saveId((await f.p.readIdentity()).version, "身份由用户维护");
-    const save = async (text: string) => f.p.saveRelationship({ expected: (await f.rel()).version, content: text, summary: "u" });
+    const content = PREF_H + "# Former Employer\n- former    EMPLOYER\n- 前**公司**\n- ~~已撤销~~\n- catalog\n- cat\n- 保留的约定";
+    await f.saveId((await f.p.readSoul()).version, "身份由用户维护");
+    const save = async (text: string) => f.files.saveProactivePreferences({ expected: (await f.pref()).version, content: text, summary: "u" });
     await save(content);
-    const before = await f.rel();
+    const before = await f.pref();
     await f.p.addForgottenTerm("former employer");
     await f.p.addForgottenTerm("前公司");
-    eq(await f.p.forgetFromRelationship("cat"), { removedLines: 1 });
-    const safe = REL_H + "- catalog\n- 保留的约定";
-    eq(await f.p.context(), { identityAgreement: "身份由用户维护", relationship: safe, recentWorkEnabled: true });
-    eq(await f.rel(), before);
+    eq(await f.p.forgetFromPersonalDocs("cat"), { removedLines: 1 });
+    const safe = PREF_H + "- catalog\n- 保留的约定";
+    eq(await f.p.context(), { soul: "身份由用户维护", proactivePreferences: safe, recentWorkEnabled: true });
+    eq(await f.pref(), before);
     const edited = await save("新的约定");
-    const restored = await f.p.rollbackRelationship({ expected: edited.version, backupId: edited.backupId!, summary: "回滚" });
+    const restored = await f.files.rollback({ file: PREF_F, expected: edited.version, backupId: edited.backupId!, summary: "回滚", dualSignConfirmed: true });
     is(restored.version.sha256, before.version.sha256);
-    is((await f.rel()).content, content);
-    is((await f.p.context()).relationship, safe);
+    is((await f.pref()).content, content);
+    is((await f.p.context()).proactivePreferences, safe);
   });
 });
 
 describe("personality HTTP, user-managed files, tool boundary & usage", () => {
-  it("exposes settings CAS, proposals, relationship routes, recent-work & usage stats", async () => {
-    const proposed = "# 身份约定\n自然直接。";
+  it("exposes settings CAS, proposals, recent-work & usage stats", async () => {
+    const proposed = "# SOUL.md\n自然直接。";
     const f = await httpFx({
       reply: (ctx) => ctx.messages.some((m) => m.role === "toolResult" && m.toolName === PROP_TOOL)
         ? txt("请审阅。")
@@ -1247,39 +1242,32 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
 
     is((await get("", null)).status, 401);
     const init = await pSnap();
-    mo(init.settings, { relationshipUpdate: { enabled: false, intervalDays: 1 }, recentWorkEnabled: true });
+    eq(init.settings, { recentWorkEnabled: true });
     is((await setReq(init, { relationshipUpdate: { enabled: true, intervalDays: 0 } })).status, 400);
     is((await setReq(init, { relationshipUpdate: { enabled: true, intervalDays: 1 } })).status, 400);
     const ch = await setReq(init, { relationshipUpdate: { enabled: false, intervalDays: 2 } });
-    eq([ch.status, rs(ch.data).nextRunAt, (await setReq(init)).status], [200, null, 409]);
+    eq([ch.status, ch.data.settings], [200, { recentWorkEnabled: true }]);
 
-    const id0 = (await get<P.IdentityRead>("/identity")).data;
+    const id0 = (await f.api.get<P.IdentityRead>("/api/soul")).data;
     await sendAndWait(f.hub, "提出身份调整建议。");
-    const pend = (await pSnap()).identityProposal!;
+    const pend = (await pSnap()).soulProposal!;
     mo(pend, { content: proposed, summary: "调整表达", expected: id0.version });
     is(fs.existsSync(j(f.identityDir, ID_F)), false);
     const pay = { file: ID_F, content: pend.content, expected: pend.expected, summary: pend.summary };
-    const idSave = (body: object) => f.api.post<P.IdentitySaved>("/api/identity/save", body);
+    const idSave = (body: object) => f.api.post<P.IdentitySaved>("/api/soul/save", body);
     is((await idSave(pay)).status, 400);
+    is((await f.api.post("/api/identity/save", { ...pay, dualSignConfirmed: true })).status, 400);
+    is((await idSave({ ...pay, file: PREF_F, dualSignConfirmed: true })).status, 400);
+    is((await f.api.get("/api/identity/file?file=SOUL.md")).status, 400);
     const saved = await idSave({ ...pay, dualSignConfirmed: true });
-    eq([saved.status, Boolean(saved.data.backupId), (await get<P.IdentityRead>("/identity")).data.content], [200, true, proposed]);
+    expect(saved.data.backupId).toMatch(/^SOUL[.]md[.]/);
+    is((await f.api.get(`/api/soul/backup?file=SOUL.md&backupId=${saved.data.backupId}`)).status, 200);
+    eq([saved.status, Boolean(saved.data.backupId), (await f.api.get<P.IdentityRead>("/api/soul")).data.content], [200, true, proposed]);
     eq([
       (await idSave({ ...pay, content: "过期", dualSignConfirmed: true })).status,
-      (await post("/identity/dismiss", { id: pend.id })).status,
-      (await pSnap()).identityProposal,
+      (await f.api.post("/api/soul/dismiss", { id: pend.id })).status,
+      (await pSnap()).soulProposal,
     ], [409, 200, null]);
-
-    const rel0 = (await f.api.get<P.IdentityRead>(REL_API)).data;
-    const postRel = (p: string, body: object) => post<P.IdentitySaved>(`/relationship${p}`, body);
-    is((await postRel("", { file: ID_F, expected: id0.version, content: "bad", summary: "s" })).status, 400);
-    const r1 = (await postRel("", { expected: rel0.version, content: "称呼：小李。", summary: "s1" })).data;
-    const r2 = (await postRel("", { expected: r1.version, content: "称呼：阿李。", summary: "s2" })).data;
-    eq([
-      (await postRel("/rollback", { file: ID_F, expected: r2.version, backupId: r2.backupId, summary: "b" })).status,
-      (await postRel("/rollback", { expected: r2.version, backupId: r2.backupId, summary: "ok" })).status,
-      (await f.api.get<P.IdentityRead>(REL_API)).data.content,
-      (await postRel("", { expected: rel0.version, content: "旧", summary: "s" })).status,
-    ], [400, 200, "称呼：小李。", 409]);
 
     const rw0 = (await get<P.RecentWorkSnapshot>("/recent-work")).data;
     const histSpy = vi.spyOn(f.hub.harness, "conversation");
@@ -1307,7 +1295,7 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
     });
     const extReqs: P.ExternalAgentRequest[] = [];
     const toolRejects: string[] = [];
-    const pTools = [PROP_TOOL, "kulo_relationship_update", "kulo_identity_read"];
+    const pTools = [PROP_TOOL, "kulo_soul_read"];
     memberId = (await saveFixtureMember(f.hub, "Coder", "codex")).id;
     installMockExternalWorker(f.hub, {
       confirmSelectedModel: true,
@@ -1323,7 +1311,9 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
     });
     await f.hub.sendUserMessage("检查 Worker 边界。");
     await waitFor(async () => (await f.hub.getBoardSnapshot()).tickets[0]?.status === "ready");
-    eq((await f.hub.rootConversation.agent(BG)).deferred.map((t) => t.name), expect.arrayContaining(pTools.slice(0, 2)));
+    const deferredNames = (await f.hub.rootConversation.agent(BG)).deferred.map((t) => t.name);
+    eq(deferredNames, expect.arrayContaining([PROP_TOOL]));
+    no(deferredNames.includes("kulo_relationship_update"));
     const extReq = extReqs.find((r): r is Extract<P.ExternalAgentRequest, { operation: "run" }> => r.operation === "run")!;
     eq(toolRejects, pTools.map(() => "external_task_tool_unknown"));
     pTools.forEach((n) => eq([
@@ -1334,27 +1324,24 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
 
   });
 
-  it("never exposes forgotten lines or old backup summaries through assistant tools and refuses legacy writes", async () => {
-    const read = "kulo_identity_read", write = "kulo_relationship_update";
-    for (const [name, args] of [[read, { file: REL_F }], [read, {}], [write, {
-      expected_directory_revision: 1, expected_sha256: "missing", content: "替代文本", summary: "调整",
-    }]] as const) {
+  it("never exposes forgotten lines or old backup summaries through assistant tools", async () => {
+    const read = "kulo_proactive_preferences_read";
+    for (const [name, args] of [[read, { file: PREF_F }], [read, {}]] as const) {
       const f = await httpFx({
         reply: ctx => ctx.messages.some(m => m.role === "toolResult" && m.toolName === name)
           ? txt("完成。")
           : collectContextTools(ctx).has(name) ? call(name, args) : call("tool_search", { query: name, limit: 3 }),
       });
-      const before = await f.hub.identityFiles.read(REL_F);
-      const content = REL_H + "- 继续用中文\n- PRIVATE_MARKER";
-      const saved = await f.hub.personality.saveRelationship({ expected: before.version, content, summary: "PRIVATE_MARKER" });
+      const before = await f.hub.identityFiles.read(PREF_F);
+      const content = PREF_H + "- 22:30 后静默\n- PRIVATE_MARKER";
+      const saved = await f.hub.identityFiles.saveProactivePreferences({ expected: before.version, content, summary: "PRIVATE_MARKER" });
       await f.hub.personality.addForgottenTerm("PRIVATE_MARKER");
-      await sendAndWait(f.hub, "检查协作关系。");
+      await sendAndWait(f.hub, "检查主动偏好。");
       const result = f.reqs.flatMap(req => req.messages).find(m => m.role === "toolResult" && m.toolName === name);
       expect(result).toBeDefined();
       no(js(f.reqs), "PRIVATE_MARKER");
-      if (name === write) has(js(result), "本次未写入");
-      else has(js(result), "file" in args ? "继续用中文" : REL_F);
-      mo(await f.hub.identityFiles.read(REL_F), { version: saved.version, content });
+      has(js(result), "file" in args ? "22:30 后静默" : PREF_F);
+      mo(await f.hub.identityFiles.read(PREF_F), { version: saved.version, content });
     }
   });
 });

@@ -59,16 +59,18 @@ it("retains tools, unrelated lines, newer re-use and the latest user instruction
   const old = "书架配色用远山青";
   const terms = [{ term: old, normalized: old, addedAt: 8, projectId: null }];
   const system = { role: "system" as const, timestamp: 3, content: "Rules", toolsAdded: [],
-    sections: { kulo_identity: "Alice", kulo_relationship: "书签用银杏\n" + old } };
+    sections: { kulo_soul: "Alice", kulo_preferences: "书签用银杏\n" + old, kulo_relationship: "legacy\n" + old } };
   const user = (content: string, timestamp: number) => ({ role: "user" as const, content, timestamp });
   const later = user(old, 10);
   const now = user("给刚才的图加上远山青", 12);
   const answer = textTurn("照办");
   const messages = [user("书架配色呢", 2), system, toolTurn("lookup"), textTurn("远山青"), later, answer, now];
   const kept = withoutForgottenPreferences(messages, terms);
-  expect(kept).toEqual([{ ...system, sections: { ...system.sections, kulo_relationship: "书签用银杏" } }, later, answer, now]);
+  expect(kept).toEqual([{ ...system, sections: { kulo_soul: "Alice", kulo_preferences: "书签用银杏" } }, later, answer, now]);
+  expect(system.sections.kulo_preferences).toContain(old);
   expect(system.sections.kulo_relationship).toContain(old);
-  expect(withoutForgottenPreferences(messages, [{ ...terms[0]!, term: "..." }])).toBeUndefined();
+  const modernSystem = { ...system, sections: { kulo_soul: "Alice", kulo_preferences: "书签用银杏\n" + old } };
+  expect(withoutForgottenPreferences([user("书架配色呢", 2), modernSystem, now], [{ ...terms[0]!, term: "..." }])).toBeUndefined();
 });
 
 it("suppresses superseded summaries without rewriting the actual conversation", () => {
@@ -80,7 +82,7 @@ it("suppresses superseded summaries without rewriting the actual conversation", 
   expect(messages[0]!.content).toEqual(preview);
 });
 
-it.each(["clear", "disable"])("removes earlier relationship sections on %s even without a prior quoted answer", async action => {
+it.each(["clear", "disable"])("removes earlier preferences sections on %s even without a prior quoted answer", async action => {
   let sent = "";
   const { hub } = await createHubFixture({ orchestrator: ctx => {
     sent = JSON.stringify(ctx.messages);

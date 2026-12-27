@@ -3,7 +3,7 @@ import type { ProjectView, TopicSummary } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../../kulo-i18n";
 import { AppearanceModule } from "../settings/appearance-module";
-import { AssistantRailSection } from "../tasks/assistant-rail-section";
+import { AssistantChatMessages } from "../tasks/assistant-chat-messages";
 import { DEFAULT_NOTIFICATION_PREFERENCES, NOTIFICATION_PREFERENCES_STORAGE_KEY, parseNotificationPreferences,
   readBrowserNotificationPreferences, saveBrowserNotificationPreferences, } from "./notification-preferences";
 import { formatMainSessionNotification, NEUTRAL_HEALTH_SUMMARY_EN,
@@ -127,23 +127,13 @@ describe("main-session notification formatting", () => {
     expect(formatMainSessionNotification({ id: "e7", kind: "reply_completed", topicId: "topic_1", summary: NEUTRAL_HEALTH_SUMMARY_ZH, createdAt: 7 }, { topics, agentName: "Kulo" }).body)
       .toBe(NEUTRAL_HEALTH_SUMMARY_EN);
 
-    const railHtml = renderToStaticMarkup(
-      <AssistantRailSection
-        state={{
-          visibleItems: [{ id: "h1", revision: 1, situationId: "s1", kind: "alert", sourceApp: "apple-health", sourceLabel: "Apple Health", title: "Health", summary: NEUTRAL_HEALTH_SUMMARY_ZH, createdAt: 1, updatedAt: 1 }],
-          busyIds: new Set(), setBusyIds: vi.fn(), hoveredId: undefined, setHoveredId: vi.fn(),
-          focusedId: undefined, setFocusedId: vi.fn(), openMenuId: undefined, setOpenMenuId: vi.fn(),
-          optimisticDismissed: new Map(), setOptimisticDismissed: vi.fn(),
-        }}
-        now={10_000}
-        connected
-        hasTasks={false}
-        scrollRef={{ current: null }}
-        listRef={{ current: null }}
-        onActionError={vi.fn()}
-      />,
+    const chatHtml = renderToStaticMarkup(
+      <AssistantChatMessages connected agentName="Kulo" assistantItems={[
+        { id: "h1", revision: 1, situationId: "s1", kind: "alert", sourceApp: "apple-health", sourceLabel: "Apple Health",
+          title: "Health", summary: NEUTRAL_HEALTH_SUMMARY_ZH, createdAt: 1, updatedAt: Date.now() },
+      ]} />,
     );
-    expect(railHtml).toContain(NEUTRAL_HEALTH_SUMMARY_EN.replaceAll("&", "&amp;"));
-    expect(railHtml).not.toContain(NEUTRAL_HEALTH_SUMMARY_ZH);
+    expect(chatHtml).toContain(NEUTRAL_HEALTH_SUMMARY_EN.replaceAll("&", "&amp;"));
+    expect(chatHtml).not.toContain(NEUTRAL_HEALTH_SUMMARY_ZH);
   });
 });

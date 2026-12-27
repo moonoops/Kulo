@@ -16,6 +16,7 @@ import {
   desktopFileBridge, downloadFileAsset, filePreviewKind, isOversizedOfficeFile, movePreview,
   openFileInDefaultApp, openHtmlInBrowser, prepareHtmlPreview, readFileAsset, readTextPreview, type FilePreviewKind,
 } from "./file-actions";
+import { FileIcon } from "./file-icon";
 import { ModalFooterComposer, usePreviewCommandContext, type ModalFooterComposerTarget } from "./modal-footer-composer";
 import { PreviewFeedback, useElementSize } from "./office-preview-shell";
 import "./chat-content.css";
@@ -405,8 +406,7 @@ export function FileMessage({
   };
 
   const ext = html ? "HTML" : (asset.name.includes(".") ? asset.name.split(".").at(-1)?.toUpperCase() : undefined);
-  const icon = <KuloIcon name={html ? "code" : "document"} size={20} />;
-  const thumb = <span className="grid size-10 flex-none place-items-center rounded-[10px] border border-[var(--kulo-card-edge)] bg-surface-tertiary text-muted" aria-hidden="true">{icon}</span>;
+  const icon = <FileIcon file={asset} size={38} />;
   const detail = (
     <span className="flex min-w-20 flex-1 flex-col">
       <span className="kulo-item-title kulo-chat-truncate" title={asset.name}>{asset.name}</span>
@@ -450,8 +450,8 @@ export function FileMessage({
         {isCompact ? (
           <div className="kulo-artifact-compact-row flex min-w-0 flex-wrap items-center gap-2 p-2">
             {previewable
-              ? <Button ref={(el) => void (refs.current.compact = el)} variant="ghost" className="kulo-artifact-compact-trigger flex h-auto min-w-0 flex-1 items-center justify-start gap-3 p-1 text-start" aria-label={lbl("预览文件", "Preview file")} onPress={() => openLarge(false)}>{thumb}{detail}</Button>
-              : <div className="flex min-w-[140px] flex-1 items-center gap-3 p-1">{thumb}{detail}</div>}
+              ? <Button ref={(el) => void (refs.current.compact = el)} variant="ghost" className="kulo-artifact-compact-trigger flex h-auto min-w-0 flex-1 items-center justify-start gap-3 p-1 text-start" aria-label={lbl("预览文件", "Preview file")} onPress={() => openLarge(false)}>{icon}{detail}</Button>
+              : <div className="flex min-w-[140px] flex-1 items-center gap-3 p-1">{icon}{detail}</div>}
             <div className="kulo-artifact-actions flex flex-wrap items-center gap-2">{previewable ? menu : <>{openBtn}{dlBtn}</>}</div>
           </div>
         ) : (

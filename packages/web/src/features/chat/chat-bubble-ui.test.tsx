@@ -13,7 +13,7 @@ import { AppearanceModule } from "../settings/appearance-module";
 import { resolveChatGroupFlags, splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import {
   applyChatDisplayToRoot, DEFAULT_CHAT_DISPLAY, getChatDisplayPreferences,
-  parseChatDisplayPreferences, saveChatDisplayPreferences,
+  getUserBubblePreset, parseChatDisplayPreferences, saveChatDisplayPreferences,
 } from "./chat-display-preferences";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { ConversationMessageList } from "./conversation-message-row";
@@ -86,21 +86,21 @@ describe("Plan C adaptive bubble markdown splitting & grouping", () => {
 });
 
 describe("chat display & user profile preferences", () => {
-  it("defaults to document mode, iMessage blue right bubble, and neutral left bubble", () => {
+  it("defaults to bubble mode, Morandi slate blue right bubble, and neutral left bubble", () => {
     expect(parseChatDisplayPreferences(undefined)).toEqual({
-      chatStyle: "document",
+      chatStyle: "bubble",
       userBubbleColor: "blue",
       assistantBubbleColor: "neutral",
     });
     expect(parseChatDisplayPreferences("{invalid")).toEqual(DEFAULT_CHAT_DISPLAY);
-    expect(parseChatDisplayPreferences({ chatStyle: "bubble", userBubbleColor: "green", assistantBubbleColor: "mist" })).toEqual({
-      chatStyle: "bubble",
+    expect(parseChatDisplayPreferences({ chatStyle: "document", userBubbleColor: "green", assistantBubbleColor: "mist" })).toEqual({
+      chatStyle: "document",
       userBubbleColor: "green",
       assistantBubbleColor: "mist",
     });
   });
 
-  it("applies Apple iMessage blue CSS custom properties per light/dark theme", () => {
+  it("applies Morandi slate blue CSS custom properties per light/dark theme and keeps dark neutral/graphite distinct", () => {
     const vars = new Map<string, string>();
     const dataset: Record<string, string> = {};
     const root = {
@@ -112,14 +112,17 @@ describe("chat display & user profile preferences", () => {
     } as unknown as HTMLElement;
 
     applyChatDisplayToRoot(DEFAULT_CHAT_DISPLAY, "light", root);
-    expect(dataset.chatStyle).toBe("document");
-    expect(vars.get("--kulo-user-bubble-bg")).toBe("#007AFF");
+    expect(dataset.chatStyle).toBe("bubble");
+    expect(vars.get("--kulo-user-bubble-bg")).toBe("#4A6FA5");
     expect(vars.get("--kulo-user-bubble-fg")).toBe("#FFFFFF");
 
-    applyChatDisplayToRoot({ chatStyle: "bubble", userBubbleColor: "blue", assistantBubbleColor: "mist" }, "dark", root);
-    expect(dataset.chatStyle).toBe("bubble");
-    expect(vars.get("--kulo-user-bubble-bg")).toBe("#0A84FF");
-    expect(vars.get("--kulo-assistant-bubble-bg")).toBe("#1E2938");
+    applyChatDisplayToRoot({ chatStyle: "document", userBubbleColor: "blue", assistantBubbleColor: "mist" }, "dark", root);
+    expect(dataset.chatStyle).toBe("document");
+    expect(vars.get("--kulo-user-bubble-bg")).toBe("#3F6490");
+    expect(vars.get("--kulo-user-bubble-fg")).toBe("#F5F5F7");
+    expect(vars.get("--kulo-assistant-bubble-bg")).toBe("#212933");
+
+    expect(getUserBubblePreset("neutral").swatch.dark).not.toBe(getUserBubblePreset("graphite").swatch.dark);
   });
 
   it("defaults user avatar to high-contrast shiba, migrates legacy aliases, and preserves sibling presentation fields on sync", async () => {
@@ -177,7 +180,7 @@ describe("chat display & user profile preferences", () => {
 });
 
 describe("bubble mode rendering across main chat, personal bots, and settings", () => {
-  it("renders document mode cleanly by default and switches to adaptive bubbles with avatars", () => {
+  it("renders bubble mode cleanly by default and switches to document mode when selected", () => {
     stubStorage();
     const messages: P.ChatDisplayItem[] = [
       { id: 1, role: "user", text: "给我看一段代码", createdAt: 1000 },
@@ -209,10 +212,6 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
       onAdjustCard: noop,
     };
 
-    const docHtml = ssr(<ConversationMessageList {...commonProps} />);
-    has(docHtml, ["kulo-chat-user-text", "kulo-chat-code"], ["kulo-assistant-bubble", "kulo-user-avatar"]);
-
-    saveChatDisplayPreferences({ chatStyle: "bubble", userBubbleColor: "blue", assistantBubbleColor: "mist" });
     saveUserProfilePreferences({ userName: "阿卡", userAvatar: "clay-capybara" });
     expect(getChatDisplayPreferences().chatStyle).toBe("bubble");
     expect(getUserProfilePreferences().userAvatar).toBe("capybara");
@@ -228,6 +227,12 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
       'data-spacer="true"',
       "/mascots/animals/capybara.webp",
     ]);
+
+    saveChatDisplayPreferences({ chatStyle: "document", userBubbleColor: "blue", assistantBubbleColor: "mist" });
+    expect(getChatDisplayPreferences().chatStyle).toBe("document");
+
+    const docHtml = ssr(<ConversationMessageList {...commonProps} />);
+    has(docHtml, ["kulo-chat-user-text", "kulo-chat-code"], ["kulo-assistant-bubble", "kulo-user-avatar"]);
 
     // Non-markdown parts (like GenUI fallback / code part) render outside .kulo-assistant-bubble
     const codePartHtml = ssr(
@@ -293,19 +298,22 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
     ]);
   });
 
-  it("reveals reply bubble color swatches and avatar preview when switched to bubble style in Settings", () => {
+  it("shows reply bubble color swatches and avatar preview by default and hides reply swatches in document mode", () => {
     stubStorage();
-    saveChatDisplayPreferences({ chatStyle: "bubble", userBubbleColor: "indigo", assistantBubbleColor: "sage" });
     saveUserProfilePreferences({ userName: "阿卡", userAvatar: "shiba" });
-    const html = ssr(<AppearanceModule settings={makeSettings()} />);
-    has(html, [
-      "对方气泡底色",
-      "我的气泡底色",
+    const defaultHtml = ssr(<AppearanceModule settings={makeSettings()} />);
+    has(defaultHtml, [
+      "Agent 气泡颜色",
+      "我的气泡颜色",
       "对话样式预览",
       "好的，阿卡！",
       "kulo-assistant-bubble",
       "kulo-user-avatar",
       "kulo-chat-cat-avatar",
     ]);
+
+    saveChatDisplayPreferences({ chatStyle: "document", userBubbleColor: "indigo", assistantBubbleColor: "sage" });
+    const docHtml = ssr(<AppearanceModule settings={makeSettings()} />);
+    has(docHtml, ["我的气泡颜色", "对话样式预览", "好的，阿卡！"], ["Agent 气泡颜色", "kulo-assistant-bubble"]);
   });
 });

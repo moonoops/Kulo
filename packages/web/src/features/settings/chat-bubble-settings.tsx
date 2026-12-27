@@ -1,10 +1,9 @@
-import type { CSSProperties } from "react";
 import { CatAvatar } from "../../components/cat-avatar";
 import { useCatPreferences } from "../../components/cat-preferences";
 import { UserAvatar } from "../../components/user-avatar";
 import { useUserProfilePreferences } from "../../components/user-profile-preferences";
 import { useI18n } from "../../kulo-i18n";
-import { KuloIcon } from "../../kulo-icon";
+import { AppearanceColorRow } from "./appearance-color-row";
 import {
   ASSISTANT_BUBBLE_PRESETS,
   USER_BUBBLE_PRESETS,
@@ -17,55 +16,19 @@ import "../chat/chat-bubbles.css";
 import "../chat/chat-content.css";
 import "./chat-display-settings.css";
 
-function BubbleColorSwatchRow<Id extends string>({
-  label,
-  value,
-  presets,
-  resolvedTheme,
-  checkTone,
-  onChange,
-}: {
+function BubbleColorSwatchRow<Id extends string>({ label, value, presets, resolvedTheme, onChange }: {
   label: string;
   value: Id;
   presets: readonly BubbleColorPreset<Id>[];
   resolvedTheme: "light" | "dark";
-  checkTone: "contrast" | "foreground";
   onChange: (next: Id) => void;
 }) {
   const { t } = useI18n();
-  return (
-    <div className="kulo-settings-row">
-      <span className="kulo-field-label text-sm text-foreground">{label}</span>
-      <div className="kulo-field-control kulo-bubble-swatch-group" role="radiogroup" aria-label={label}>
-        {presets.map((preset) => {
-          const selected = preset.id === value;
-          const swatchColor = preset.swatch[resolvedTheme];
-          const checkColor = checkTone === "foreground" || preset.id === "neutral"
-            ? "var(--foreground)"
-            : "#ffffff";
-          const presetLabel = t(preset.labelZh, preset.labelEn);
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              aria-label={presetLabel}
-              title={presetLabel}
-              className="kulo-bubble-swatch"
-              style={{
-                "--kulo-swatch-color": swatchColor,
-                "--kulo-swatch-check": checkColor,
-              } as CSSProperties}
-              onClick={() => onChange(preset.id)}
-            >
-              {selected && <KuloIcon name="check" size={14} />}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
+  return <AppearanceColorRow label={label} choices={presets.map((preset) => ({
+    id: preset.id, name: t(preset.labelZh, preset.labelEn),
+    color: preset.swatch[resolvedTheme], ink: preset[resolvedTheme].fg,
+    selected: preset.id === value, choose: () => onChange(preset.id),
+  }))} />;
 }
 
 export function UserBubbleColorRow({
@@ -80,11 +43,10 @@ export function UserBubbleColorRow({
   const { t } = useI18n();
   return (
     <BubbleColorSwatchRow
-      label={t("我的气泡底色", "My bubble color")}
+      label={t("我的气泡颜色", "My bubble color")}
       value={value}
       presets={USER_BUBBLE_PRESETS}
       resolvedTheme={resolvedTheme}
-      checkTone="contrast"
       onChange={onChange}
     />
   );
@@ -102,11 +64,10 @@ export function AssistantBubbleColorRow({
   const { t } = useI18n();
   return (
     <BubbleColorSwatchRow
-      label={t("对方气泡底色", "Reply bubble color")}
+      label={t("Agent 气泡颜色", "Agent bubble color")}
       value={value}
       presets={ASSISTANT_BUBBLE_PRESETS}
       resolvedTheme={resolvedTheme}
-      checkTone="foreground"
       onChange={onChange}
     />
   );

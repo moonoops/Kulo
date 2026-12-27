@@ -97,7 +97,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   const state: HubServerState = {
     host: devices.enabled && options.host === undefined ? "0.0.0.0" : (options.host ?? hub.config.host),
     port: requestedPort, closing: false,
-    isCloudP2pEnabled: () => pushWiring.cloudP2p.enabled,
+    isCloudP2pEnabled: () => pushWiring.cloudP2p.hasActiveTransportNeed(),
     resolvePrincipalForClient: (clientId) => wsHub.resolvePrincipalForClient(clientId),
     startMobileUpstream: () => {
       if (state.closing) return Promise.reject(new DeviceConnectionError("Hub 正在关闭。", 503));
@@ -157,6 +157,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   });
   const wsHub = await createHubWsHub(hub, cluster, state, () => pushWiring);
   const pushWiring = createPushWiring({
+    authorizeQuiet: hub._rt.quietDelivery.authorizeQuiet, onQuietOutcome: hub._rt.quietDelivery.onQuietOutcome,
     stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager, harness: hub.harness,
     subscribe: (l) => hub.subscribe(l), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(), liveTaskDelivery: wsHub.liveTaskDelivery,
     listTopics: () => hub.listTopics(), getSettings: () => hub.getSettingsView(),

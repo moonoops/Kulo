@@ -43,6 +43,8 @@ const catalog = (envId: string) => ({ devices: [desktop, laptop], scannedAt: 1, 
 ] });
 async function open(routes: Record<string, unknown> = {}, initial = makeSettings(), agent = member, second = laptop) {
   const calls = mockHttp({ "GET /api/providers": { providers: [] }, "GET /api/devices": { currentDeviceId: "local" },
+    "GET /api/soul?lang=zh-CN": { file: "SOUL.md", content: "# SOUL.md", exists: false, configured: true, version: "preset" },
+    "GET /api/personality": { revision: 1, settings: { recentWorkEnabled: true }, soulProposal: null },
     [scan]: ({ envId }: { envId: string }) => catalog(envId), [save]: member, ...routes });
   const onClose = vi.fn(), changed = vi.fn();
   function Editor() {
@@ -213,4 +215,37 @@ it("keeps an offline computer visible, and never treats signing out as an availa
   expect(panel().textContent).not.toContain("OpenCode");
   expect(calls.filter(c => c.key === scan)).toHaveLength(1);
   expect(calls.some(c => c.key === connect)).toBe(false);
+});
+
+it("shows oauthAccountLabel under OAuth sources in the model picker and selected field trigger", async () => {
+  const { makeProvider, makeProviderModel } = await import("../../../test/helpers/fixtures");
+  const { providerCatalog } = await import("../../kulo-api");
+  providerCatalog.setScope("oauth-picker-label");
+  const oauth = makeProvider({
+    id: "openai-codex", name: "OpenAI Codex", builtin: true, authType: "oauth", modelCatalogSource: "remote",
+    oauthAccountLabel: "alice@example.com",
+    models: [makeProviderModel({ id: "gpt-5.6-codex", name: "GPT-5.6 Codex" })],
+  });
+  const api = makeProvider({
+    id: "api-demo", name: "Demo API", builtin: false, supportsOAuth: false, authType: "api_key", api: "openai-responses",
+    models: [makeProviderModel({ id: "demo-chat", name: "Demo Chat" })],
+  });
+  const withProviders = makeSettings({
+    blocks: { model: { value: {
+      ...makeSettings().blocks.model.value,
+      gatewayDisabled: true,
+      customProviders: [{ id: "api-demo", name: "Demo API", api: "openai-responses", baseUrl: "https://api.example.com/v1", models: [{ id: "demo-chat", name: "Demo Chat" }] }],
+    } } },
+  });
+  await open({ "GET /api/providers": { providers: [api, oauth] } }, withProviders);
+  const oauthRow = named("OpenAI Codex", '[role="row"]', panel());
+  expect(oauthRow.textContent).toContain("OpenAI Codex");
+  expect(oauthRow.textContent).toContain("alice@example.com");
+  const apiRow = named("Demo API", '[role="row"]', panel());
+  expect(apiRow.textContent).toBe("Demo API");
+  expect(apiRow.querySelector(".kulo-item-description")).toBeNull();
+  await press(oauthRow);
+  await click("GPT-5.6 Codex", '[role="option"]', panel());
+  const trigger = named("选择模型");
+  expect(trigger.textContent).toContain("OpenAI Codex · alice@example.com · GPT-5.6 Codex");
 });

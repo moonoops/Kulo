@@ -9,10 +9,7 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { ExecutorPreferences, ExecutorSettingConflict, ExecutorSettingWriter, executorSettingValue } from "./executor-preferences";
-import { IdentityModule } from "./identity-module";
 import { HelpTip } from "./model-selection-fields";
-import { usePersonalityControls } from "./personality-controls";
-import { recentWorkUpdateKey } from "./recent-work-updates";
 import { SearchModule, SearchPlanFields, searchPlanDraft, searchPlanDraftDirty } from "./search-module";
 import { SettingsNumberField } from "./settings-layout";
 import { SkillSettingsFields, SkillsModule, skillDraftDirty } from "./skills-module";
@@ -229,119 +226,6 @@ describe("ExecutorSettingWriter and ExecutorPreferences autosave", () => {
     p3.ui().trust.props.onChange("sandboxed");
     await p3.waitUpd(2);
     eq(save.mock.calls.at(-1), ["executor", 2, { ...baseVal, executionTrustMode: "sandboxed" }]);
-  });
-});
-
-describe("personality preferences, display name, and recent-work invalidation", () => {
-  const hook = () => {
-    rh.reactHarness.beginRender();
-    return usePersonalityControls();
-  };
-  const pers = (revision = 1, enabled = true, intervalDays = 1, recentWorkEnabled = true): P.PersonalitySnapshot => ({
-    revision, settings: { relationshipUpdate: { enabled, intervalDays }, recentWorkEnabled },
-    relationshipStatus: { lastCheckedAt: null, lastUpdatedAt: null, nextRunAt: null, lastResult: "never" },
-    identityProposal: null,
-  });
-  async function loadPers(value = pers()) {
-    vi.spyOn(kuloRest, "getPersonality").mockResolvedValue(value);
-    await hook().refresh();
-    return hook();
-  }
-  const pres = (revision = 1, agentName = "Kulo", workbenchName = "Saved workspace") =>
-    makeSettings({ globalRevision: revision, blocks: { presentation: { revision, value: { agentName, workbenchName } } } });
-
-  function renderIdentity(value = pres(), onSettingsUpdated = vi.fn()) {
-    rh.reactHarness.beginRender();
-    const tree = IdentityModule({ settings: value, onSettingsUpdated });
-    const one = <T,>(type: unknown) => rh.findElements<T>(tree, type)[0]!;
-    return {
-      field: one<ComponentProps<typeof TextField>>(TextField),
-      input: one<ComponentProps<typeof Input>>(Input),
-      tabs: one<ComponentProps<typeof Tabs.ListContainer> & { inert?: boolean }>(Tabs.ListContainer),
-      retry: () => rh.pressButton(rh.findElements<ComponentProps<typeof StatusAlert>>(tree, StatusAlert)[0]!.props.action, "重试", Button),
-    };
-  }
-
-  it("never reactivates legacy relationship writes and preserves recent-work retries", async () => {
-    await loadPers(pers(1, true, 8));
-    const pend = deferred<P.PersonalitySnapshot>();
-    const save = vi.spyOn(kuloRest, "savePersonalitySettings").mockReturnValueOnce(pend.promise);
-    const req = hook().setRecentEnabled(false);
-    expect(hook().saving).toBe(true);
-    expect(await hook().setRecentEnabled(false)).toBe(false);
-    expect(save).toHaveBeenCalledTimes(1);
-    eq(save.mock.calls[0]?.[0], { expectedRevision: 1, relationshipUpdate: { enabled: false, intervalDays: 8 }, recentWorkEnabled: false });
-    pend.resolve(pers(2, false, 8, false));
-    await req;
-    expect(hook().snapshot?.settings.recentWorkEnabled).toBe(false);
-
-    vi.mocked(kuloRest.getPersonality).mockResolvedValue(pers(4, false, 3, false));
-    save.mockRejectedValueOnce(new KuloApiError(409, "Changed")).mockResolvedValueOnce(pers(5, false, 3, true));
-    await hook().setRecentEnabled(true);
-    expect(hook().recentError).toContain("Changed");
-    await hook().retryRecent();
-    eq(save.mock.calls.at(-1)?.[0], { expectedRevision: 4, relationshipUpdate: { enabled: false, intervalDays: 3 }, recentWorkEnabled: true });
-    eq([hook().snapshot?.settings.recentWorkEnabled, hook().recentError], [true, undefined]);
-
-    save.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce(pers(6, false, 3, false));
-    await hook().setRecentEnabled(false);
-    expect(hook().recentError).toBe("Offline");
-    await hook().retryRecent();
-    eq([hook().snapshot?.settings.recentWorkEnabled, hook().recentError], [false, undefined]);
-  });
-
-  it("saves display name on blur/Enter, ignores IME Enter, retries 409, invalidates recent-work", async () => {
-    let updated: P.KuloSettingsView = pres();
-    const onUpdated = vi.fn((next: P.KuloSettingsView) => { updated = next; });
-    const id = () => renderIdentity(updated, onUpdated);
-    const pending = deferred<{ settings: P.KuloSettingsView; summary: string }>();
-    const save = vi.spyOn(kuloRest, "saveSettingsBlock").mockReturnValue(pending.promise);
-    id().field.props.onChange?.("Kulo New");
-    id().input.props.onKeyDown?.(fakeKeyEvent({ isComposing: true }) as never);
-    expect(save).not.toHaveBeenCalled();
-    id().input.props.onBlur?.({} as never);
-    const busy = id();
-    eq([state.pending, busy.field.props.isReadOnly, busy.tabs.props.inert], [true, true, undefined]);
-    expect(save).toHaveBeenCalledWith("presentation", 1, { agentName: "Kulo New", workbenchName: "Saved workspace", language: "zh-CN" });
-    pending.resolve({ settings: pres(2, "Kulo New"), summary: "saved" });
-    await vi.waitFor(() => expect(onUpdated).toHaveBeenCalledOnce());
-
-    save.mockRejectedValueOnce(new KuloApiError(409, "Conflict"))
-      .mockResolvedValueOnce({ settings: pres(5, "新名称", "Latest"), summary: "saved" });
-    vi.spyOn(kuloRest, "getSettings").mockResolvedValue(pres(4, "Other", "Latest"));
-    id().field.props.onChange?.("新名称");
-    id().input.props.onBlur?.({} as never);
-    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-    id().retry();
-    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(3));
-    eq(save.mock.calls[2], ["presentation", 4, { agentName: "新名称", workbenchName: "Latest", language: "zh-CN" }]);
-
-    const source = {
-      tickets: [makeTicket({ id: "a", title: "工作 a" }), makeTicket({ id: "b", title: "工作 b" })],
-      topics: [makeTopic({ id: "root", title: "话题" })], projects: [{ id: "p1" }, { id: "p2" }],
-    };
-    const before = recentWorkUpdateKey(source), noisy = structuredClone(source);
-    noisy.tickets.forEach((i) => Object.assign(i, { updatedAt: 999, latestReport: { state: "progress", summary: "步骤", at: 999 } }));
-    noisy.tickets.reverse();
-    noisy.topics[0]!.title = "111";
-    noisy.topics.push(makeTopic({ id: "other", conversationId: 2 }));
-    noisy.projects.push({ id: "unrelated" });
-    expect(recentWorkUpdateKey(noisy)).toBe(before);
-
-    Object.assign(source.tickets[0]!, { status: "waiting", waiting: { reason: "user", since: 2, detail: "确认范围" } });
-    const waiting = recentWorkUpdateKey(source);
-    expect(waiting).not.toBe(before);
-    source.tickets[0]!.waiting!.since = 300;
-    expect(recentWorkUpdateKey(source)).toBe(waiting);
-    source.tickets[0]!.waiting!.detail = "确认交付物";
-    expect(recentWorkUpdateKey(source)).not.toBe(waiting);
-
-    source.tickets[0]!.status = "closed";
-    const closed = recentWorkUpdateKey(source);
-    source.tickets[0]!.title = "清理后";
-    expect(recentWorkUpdateKey(source)).toBe(closed);
-    Object.assign(source.topics[0]!, { projectId: "p1", archived: true });
-    expect(recentWorkUpdateKey(source)).not.toBe(closed);
   });
 });
 

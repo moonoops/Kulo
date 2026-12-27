@@ -367,6 +367,10 @@ export async function verifyRealPublicationOrReceiptInTx(
     const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
 
     if (ContentPublicationEntry.is(entry)) {
+      const kind = entry.data.speech?.kind;
+      if (kind === "progress" || kind === "reply") return false;
+      if (kind === "followup" && (rec?.track !== "unrequested" || rec.key !== expKey || rec.wakeId !== expWake
+        || entry.data.deliveryKey !== rec.key || rec.deliveryStatus === "owed" || rec.preExistingOwed)) return false;
       if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
       const eMeta = asRecord(entry.data), eSrc = asRecord(eMeta?.source), pRaw = eMeta?.proactiveRef ?? eSrc?.proactiveRef;
       const pRec = isRecord(pRaw) ? pRaw : undefined;
@@ -384,7 +388,7 @@ export async function verifyRealPublicationOrReceiptInTx(
         if (fastWakeEid !== undefined && eid <= fastWakeEid) return false;
         return verifyAttributedPublicationPayload({
           data: effPubData, conversationId: opts.conversationId, entryId: eid, wakeEntryId: fastWakeEid, baselineEntryId: effBaselineEid,
-          expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
+          expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId, track: rec?.track,
           linkedCommitmentIds: linked.map((c) => c.id), verifiedWakeToolCall: false, floorAt: effFloorAt,
           allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds, excludedWakeIds: priorClaims.claimedWakeIds,
         }) ? claimPub() : false;
@@ -437,7 +441,7 @@ export async function verifyRealPublicationOrReceiptInTx(
         : false;
       return verifyAttributedPublicationPayload({
         data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid, baselineEntryId: effBaselineEid,
-        expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
+        expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId, track: rec?.track,
         linkedCommitmentIds: linked.map((c) => c.id), verifiedWakeToolCall, floorAt: effFloorAt,
         allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds, excludedWakeIds: priorClaims.claimedWakeIds,
       }) ? claimPub() : false;
@@ -755,6 +759,7 @@ export function selectPendingAttachNext(
   const targetScope = currentProjectScope ?? null;
   const liveReceiverEpoch = liveTp.hasTopics && liveTp.expectedTid ? computeAttachNextReceiverAuthEpoch(state, liveTp.expectedTid, conversationId, fallbackModel) : undefined;
   const matching = list.filter((item) => {
+    if (item.sourceApp === "kulo:personal-followup" && !item.summary) return false;
     if (claim && !claim.some(t => t.id === item.id && t.revision === (item.revision ?? 1))) return false;
     if (Number(item.conversationId) !== Number(conversationId) || (item.projectScope ?? null) !== targetScope) return false;
     if (isAttachNextItemRevokedInDocs(item, doc, state, liveAuth)) return false;
@@ -838,7 +843,7 @@ export async function publicationContext(api: HookApi, ctx: Context, redact: (t:
   for (let i = eligible.length - 1; i >= 0; i--) {
     const e = eligible[i]!;
     if (AssistantEntry.is(e) && isNonToolCallAssistantEntry(e)) { if (++assistantTurnsAfter > 12) break; continue; }
-    if (!ContentPublicationEntry.is(e) || (e.data.source?.conversationId === cid && e.data.source.callId)) continue;
+    if (!ContentPublicationEntry.is(e) || (!e.data.speech && e.data.source?.conversationId === cid && e.data.source.callId)) continue;
     const pubProj = asRecord(e.data)?.projectScope;
     if (pubProj !== undefined && pubProj !== currentScope) continue;
     const summary = summarizeContentPublicationData(e.data, { conversationId: cid, entryId: Number(e.id), redact });
@@ -846,5 +851,5 @@ export async function publicationContext(api: HookApi, ctx: Context, redact: (t:
     if (pubSummariesRev.length >= MAX_INJECTED_PUBS || usedChars + summary.length > MAX_TOTAL_PUB_CHARS) break;
     pubSummariesRev.push(summary); usedChars += summary.length;
   }
-  if (pubSummariesRev.length) return `<kulo_delivered_publications>\n以下为本会话近期正式交付给用户的内容摘要（请自然衔接，用户追问其中条目时直接据此作答，勿复述内部标记）：\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`;
+  if (pubSummariesRev.length) return `<kulo_delivered_publications>\n以下是本会话近期发给用户的内容。工作进展仍待正式交付。请自然衔接，用户追问时据此作答，勿复述内部标记。\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`;
 }

@@ -163,7 +163,7 @@ export interface AssistantWatchRule {
   apps?: string[]; senders?: string[]; keywords?: string[]; chatIds?: string[]; condition?: string;
   targetTopicId?: string; expiresAt?: number; createdAt: number; updatedAt: number; lastTriggeredAt?: number; triggerCount?: number;
 }
-export interface AssistantQuietHours { enabled: boolean; start: string; end: string; timezone?: string; allowWatchRules?: boolean }
+export interface AssistantQuietHours { enabled: boolean; start: string; end: string; timezone?: string; mode?: "smart" | "strict"; revision?: number }
 
 // --- Sensitivity & Runtime Guards ---
 

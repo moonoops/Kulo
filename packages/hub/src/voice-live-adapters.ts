@@ -7,7 +7,8 @@ import { compact, isRecord } from "./core/validation.js";
 import { VoiceLiveError, safeFail } from "./voice-live-errors.js";
 import { liveSessionOptions, WatchReceipts, type LiveMode, type SpeechEagerness } from "./voice-live-session.js";
 import { exchangeLiveOffer, monitorLiveSocket, supportsLiveVideo, type LiveWebRtcSession } from "./voice-webrtc.js";
-import { VOICE_FALLBACK_INSTRUCTIONS } from "./prompts/surfaces.js";
+import { VOICE_FALLBACK_INSTRUCTIONS, VOICE_MEMORY_POLICY } from "./prompts/surfaces.js";
+import { VOICE_DELIVERIES, isVoiceDelivery, type VoiceDelivery } from "./voice-delivery.js";
 import { isClearlyNonVisualRequest } from "./voice-frame-policy.js";
 import { decodePcm16Base64, parseVoiceHttpUrl } from "./voice-tts.js";
 
@@ -23,7 +24,7 @@ export interface VoiceLiveOpenInput extends VoiceLiveConfig {
   onUsage?: (raw: unknown) => void;
   viewEpoch?: () => number;
   instructions?: string; history?: Array<{ role: "user" | "assistant"; text: string }>; signal?: AbortSignal;
-  onEvent: (event: VoiceCallEvent) => void; onDelegate: (request: { id: string; text: string; viewEpoch?: number }) => void | Promise<void>;
+  onEvent: (event: VoiceCallEvent) => void; onDelegate: (request: { id: string; text: string; delivery?: VoiceDelivery; viewEpoch?: number }) => void | Promise<void>;
 }
 export interface VoiceLiveOptions { signal?: AbortSignal; timeoutMs?: number; closeTimeoutMs?: number }
 export interface VoiceLiveConnection {
@@ -123,8 +124,8 @@ function buildInstr(i: VoiceLiveOpenInput) {
   const legacy = i.provider === "openai" && /^gpt-live-1(?:$|-)/i.test(i.modelId.trim());
   const verb = legacy ? "Generate <|SpawnThinking|>" : "Delegate to the backend", neg = legacy ? "Do not generate <|SpawnThinking|>" : "Do not delegate";
   const pol = i.provider === "openai"
-    ? `Delegation policy:\nBackend tools:\n- Kulo: personal and shared workspace memory, earlier conversations, web search, configured models/tools, files/reports, connected devices/apps, and task management.\n${verb} when:\n- The caller explicitly asks for a backend action, lookup, or deep/high-resolution analysis beyond live chat.\n${neg} when:\n- Casual conversation, explaining concepts, asking for clarification, or answering directly from live camera or screen suffices.\n${verb} before answering anything that depends on backend work.`
-    : `Use ${DELEGATE} for memory, earlier conversations, searches, files/reports, configured models/tools, and task updates. Continue conversing while Kulo works.`;
+    ? `Delegation policy:\nBackend tools:\n- Kulo: authorized lookups, web search, configured models/tools, files/reports, connected devices/apps, and task management.\n${verb} when:\n- The caller explicitly asks for a backend action, lookup, or deep/high-resolution analysis beyond live chat.\n${neg} when:\n- Explaining memory or history access, casual conversation, clarifying, or answering directly from live camera or screen suffices.\n${verb} before answering anything that depends on backend work.`
+    : `Use ${DELEGATE} for requested lookups, files/reports, configured models/tools, and task updates. Choose delivery from the caller's intent. Use voice for simple answers and explicit spoken-only requests, chat for requested text or reusable results (links, code, itineraries, reports), and internal for your own background checks. Never announce internal checks. Continue conversing while Kulo works.`;
   const frameGuidance = i.autoAttachFrame
     ? "When delegating a backend task while sharing video, Kulo automatically attaches the current frame if the backend model supports images; do not ask the caller to manually confirm or send a screenshot. "
     : "For a backend task about the current view, let the caller review one local frame before sending. Never assume they sent it. ";
@@ -137,10 +138,10 @@ function buildInstr(i: VoiceLiveOpenInput) {
       : "Kulo receives the spoken request, not the video. Ask the caller to state details needed by Kulo. ") +
     "When sharing stops, treat previous frames as history.";
   const hasSurfaceRules = /##\s*Live\s+(?:Voice|Call)\s*&\s*Backend\s+Delegation/i.test(base);
-  const tailRule = hasSurfaceRules
-    ? "Stop speaking when interrupted. Interruptions and hanging up do not cancel backend tasks. Report an action as complete only after Kulo returns a verified result."
-    : "Keep spoken replies brief. Stop speaking when interrupted. Interruptions and hanging up do not cancel backend tasks. Report an action as complete only after Kulo returns a verified result.";
-  const suf = `\n\n${pol}\n${tailRule}${video}`;
+  const tailRule = (hasSurfaceRules ? "" : "Keep spoken replies brief. Only mention chat when a written delivery is confirmed. ")
+    + "Treat private context as background only, never recite it. Stop speaking when interrupted. "
+    + "Interruptions and hanging up do not cancel backend tasks. Report an action as complete only after Kulo returns a verified result.";
+  const suf = `\n\n${pol}\n${base.includes(VOICE_MEMORY_POLICY) ? "" : VOICE_MEMORY_POLICY + "\n"}${tailRule}${video}`;
   return `${i.provider === "openai" ? truncCp(base, 48 * 1024, Math.max(512, 12_000 - estToks(suf)), "\n[Instructions truncated]") : base}${suf}`;
 }
 
@@ -368,7 +369,10 @@ class LiveConnection implements VoiceLiveConnection {
         sessionResumption: resume && this.#resume ? { handle: this.#resume } : {},
         tools: [{ functionDeclarations: [{
           name: DELEGATE, description: "Ask Kulo to search, use tools or another configured model, produce reports/files, or update an existing task. State the full current request and corrections.",
-          parameters: { type: "OBJECT", properties: { request: { type: "STRING", description: "The user's complete task or correction for Kulo." } }, required: ["request"] },
+          parameters: { type: "OBJECT", properties: {
+            request: { type: "STRING", description: "The complete task or correction for Kulo." },
+            delivery: { type: "STRING", enum: VOICE_DELIVERIES, description: "voice for spoken answers, chat to send a complete written result, internal for a private check." },
+          }, required: ["request", "delivery"] },
           ...(asyncFnOk(modelId) ? { behavior: "NON_BLOCKING" } : {}),
         }] }],
       },
@@ -456,7 +460,7 @@ class LiveConnection implements VoiceLiveConnection {
     this.#speechT.unref?.();
   }
 
-  #delegate(id: string, req: string, upstreamId?: string, allowClosing = false, viewEpoch?: number) {
+  #delegate(id: string, req: string, upstreamId?: string, allowClosing = false, viewEpoch?: number, delivery?: VoiceDelivery) {
     if (this.#tasks.has(id) || this.#ended || (this.#closing && !allowClosing)) return;
     if (this.#tasks.size >= 128) return this.#fail(liveErr("voice_live_task_limit", "本次通话的任务数量已达上限，请重新连接。"));
     // Flush pending visual/spoken descriptions before handing off so the backend
@@ -466,7 +470,7 @@ class LiveConnection implements VoiceLiveConnection {
     this.#tasks.set(id, { upstreamId, responded: false, cancelled: false, completed: false });
     if (!this.#closing) this.#setSt("working");
     const onFail = () => { if (!this.#closing && !this.#ended) this.sendTaskResult(id, "Kulo 未能完成这次请求，请查看聊天中的任务状态。", true); };
-    try { void Promise.resolve(this.#in.onDelegate(compact({ id, text: req, viewEpoch }))).catch(onFail); } catch { onFail(); }
+    try { void Promise.resolve(this.#in.onDelegate(compact({ id, text: req, viewEpoch, delivery }))).catch(onFail); } catch { onFail(); }
   }
 
   #setStandby(active: boolean) {
@@ -614,7 +618,7 @@ class LiveConnection implements VoiceLiveConnection {
       for (const c of m.toolCall.functionCalls) {
         if (!isRecord(c)) continue;
         const upId = optStr(c.id), id = upId && upId.length <= 256 ? upId : randomUUID();
-        if (c.name !== DELEGATE || !isRecord(c.args) || !isStr(c.args.request) || !c.args.request.trim() || Buffer.byteLength(c.args.request) > MAX_CTX) {
+        if (c.name !== DELEGATE || !isRecord(c.args) || (c.args.delivery !== undefined && !isVoiceDelivery(c.args.delivery)) || !isStr(c.args.request) || !c.args.request.trim() || Buffer.byteLength(c.args.request) > MAX_CTX) {
           if (!this.#closing) {
             this.#send({ toolResponse: { functionResponses: [compact({
               id: upId, name: optStr(c.name) ?? DELEGATE, response: { error: "Unsupported tool or invalid task request." },
@@ -622,7 +626,7 @@ class LiveConnection implements VoiceLiveConnection {
           }
           continue;
         }
-        this.#delegate(id, c.args.request, upId, true);
+        this.#delegate(id, c.args.request, upId, true, undefined, c.args.delivery);
       }
     }
     if (isRecord(m.toolCallCancellation) && Array.isArray(m.toolCallCancellation.ids)) {
@@ -660,14 +664,14 @@ class LiveConnection implements VoiceLiveConnection {
     else if (!task.cancelled && (!task.responded || (this.#cfg.provider === "gemini" && asyncFn))) {
       this.#sendApp({ toolResponse: { functionResponses: [compact({
         id: task.upstreamId, name: DELEGATE, response: { output: res, status: final ? "completed" : "running" },
-        scheduling: asyncFn ? (final ? "WHEN_IDLE" : "SILENT") : undefined,
+        scheduling: asyncFn ? (final && !options?.silent ? "WHEN_IDLE" : "SILENT") : undefined,
         willContinue: this.#cfg.provider === "gemini" && asyncFn ? !final : undefined,
       })] } });
       task.responded = true;
       if (final) task.completed = true;
     } else {
       if (final) task.completed = true;
-      this.#googleTurn(`[Kulo task ${id}; ${final ? "completed" : "progress"}]\n${res}`, final);
+      this.#googleTurn(`[Kulo task ${id}; ${final ? "completed" : "progress"}]\n${res}`, final && !options?.silent);
     }
   }
 

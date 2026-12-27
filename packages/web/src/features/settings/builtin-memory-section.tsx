@@ -114,8 +114,8 @@ export function BuiltinMemorySection({ connected = true, settings, topics, initi
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   const clearLabel = t("清除记忆", "Clear memory");
   const clearDesc = t(
-    "将永久清除个人、所有话题和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、身份约定、用户偏好和独立计划。已分享给第三方的副本不受影响。",
-    "Permanently clears personal memory and the memories of all topics and Agents. References will expire and dependent tasks will pause. Chats, instructions, user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
+    "将永久清除个人、所有话题和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、SOUL.md、用户偏好和独立计划。已分享给第三方的副本不受影响。",
+    "Permanently clears personal memory and the memories of all topics and Agents. References will expire and dependent tasks will pause. Chats, SOUL.md, user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
   );
 
   const runClear = () => {

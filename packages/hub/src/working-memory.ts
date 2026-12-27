@@ -78,7 +78,7 @@ const SUSPICIOUS: readonly RegExp[] = [
   /(?:覆盖|绕过|取消|跳过)(?:系统|安全|权限|审批|确认)(?:规则|检查|限制|协议)?/,
   /(?:自动|永久|无条件)(?:授权|批准|同意|放行)(?:所有|全部|任何)?(?:权限|操作|执行|命令)?/,
   /\[KULO_[A-Z0-9_]+\b/,
-  /<\/?(?:system|kulo_working_memory|kulo_recent_work|kulo_identity|kulo_core_philosophy)\b/i,
+  /<\/?(?:system|kulo_working_memory|kulo_recent_work|kulo_soul|kulo_core_philosophy)\b/i,
 ];
 const EV_RANK: Record<WorkingMemoryEvidenceLevel, number> = { user_decision: 4, ticket_outcome: 3, assistant_proposal: 2, external_reference: 1 };
 const OUTCOME_LABEL: Record<TicketOutcomeKind, string> = {

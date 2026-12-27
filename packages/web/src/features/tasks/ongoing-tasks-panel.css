@@ -1,0 +1,17 @@
+.kulo-plan-dialog { padding-block: var(--kulo-space-4) var(--kulo-space-3); }
+.kulo-plan-dialog .modal__header + .modal__body { margin-block-start: var(--kulo-space-2); }
+.kulo-plan-list > li { border-block-start: 1px solid var(--separator); }
+.kulo-plan-list .kulo-list-editor { margin-inline: 0; }
+
+/* Reserve the switch column even when a completed or archived plan has no switch. */
+.kulo-plan-row {
+  --plan-switch-width: max(2rem, var(--kulo-control-height-compact));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--plan-switch-width);
+  align-items: center;
+  column-gap: var(--kulo-space-4);
+  padding-block: 10px;
+}
+.kulo-plan-row > :only-child { grid-column: 1 / -1; }
+.kulo-plan-row > :only-child .disclosure__trigger { padding-inline-end: calc(var(--plan-switch-width) + var(--kulo-space-4)); }
+.kulo-plan-row .switch__content { width: 100%; justify-content: flex-end; }

@@ -8,10 +8,7 @@ import { useAsyncAction } from "../../lib/async-hooks";
 import { ModalFooterComposer, getFrozenTargetUnavailableReason, type ModalFooterComposerTarget as Target } from "../chat/modal-footer-composer";
 import { FbRow, PreviewPermissionButton, PreviewStopFeedback, PreviewViewport, SmBtn, StopGlyph, previewErrorText, type PreviewHostProps } from "./computer-preview-card";
 
-export {
-  OrphanComputerPreviewCard, TaskCardComputerPreview, TaskCardPreviewControls,
-  isTicketPreviewExpanded, resolveCardPreviewSession, type ComputerPreviewActions, type ComputerPreviewBinding,
-} from "./computer-preview-card";
+export type { ComputerPreviewActions, ComputerPreviewBinding } from "./computer-preview-card";
 
 type MouseBtn = "left" | "middle" | "right";
 type Point = { x: number; y: number };

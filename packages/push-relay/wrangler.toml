@@ -16,6 +16,22 @@ class_name = "AttestKeyDurableObject"
 tag = "v1"
 new_sqlite_classes = ["AttestKeyDurableObject"]
 
+# Edge-native rate limiting bindings (zero DO RPC / zero SQLite writes on hot paths).
+[[ratelimits]]
+name = "RL_PUSH_DEVICE"
+namespace_id = "2001"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "RL_PUSH_IP"
+namespace_id = "2002"
+simple = { limit = 240, period = 60 }
+
+[[ratelimits]]
+name = "RL_AUTH_IP"
+namespace_id = "2003"
+simple = { limit = 60, period = 60 }
+
 [vars]
 # Keep the official relay in strict mode.
 ATTEST_MODE = "strict"

@@ -205,7 +205,7 @@ export interface DeviceConnection {
 }
 export interface ConnectionAccessUpdate { expectedRevision: number; remark?: string; allAgentsAvailable?: boolean }
 export interface ConnectionBindRequest { candidateId: string; remark?: string; allAgentsAvailable?: boolean }
-export type ConnectionCategory = "app" | "credential" | "information";
+export type ConnectionCategory = "app" | "credential";
 export type ConnectionApplicationId = "messages" | "mail" | "github" | "figma";
 export type ConnectionAuthType = "bearer" | "basic" | "header";
 export type McpTransportKind = "http" | "stdio";
@@ -240,7 +240,8 @@ export interface ConnectionCredentialField { key: string; label: string }
 export interface ConnectionFields {
   remark?: string; allAgentsAvailable?: boolean;
   name: string; kind: ConnectionKind; category?: ConnectionCategory; appId?: ConnectionApplicationId;
-  host?: string; port?: number; username?: string; url?: string; authType?: ConnectionAuthType;
+  host?: string; port?: number; username?: string; sshDeviceId?: string; sshConfigHost?: string;
+  url?: string; authType?: ConnectionAuthType;
   headerName?: string; typeLabel?: string; instructions?: string;
   credentialFields?: ConnectionCredentialField[]; mcpTransport?: McpTransportKind; mcpPresetId?: string;
   mcpAuthMode?: McpAuthMode; mcpOAuthClientId?: string; mcpOAuthScope?: string;
@@ -248,13 +249,23 @@ export interface ConnectionFields {
   mcpComposioUserId?: string; mcpComposioSessionId?: string; mcpAllowedToolkits?: string[];
   mcpDisabled?: boolean; mcpAppsEnabled?: boolean;
 }
+export const isDeviceConfigSsh = (
+  r: { kind?: string; sshDeviceId?: string; sshConfigHost?: string } | undefined,
+): boolean => Boolean(r && r.kind === "ssh" && r.sshDeviceId && r.sshConfigHost);
+export interface DeviceSshConfigHostsResponse {
+  envId: string;
+  deviceName: string;
+  sshSupported: boolean;
+  unsupportedReason?: "offline" | "windows" | "upgrade_required" | "unavailable";
+  hosts: import("./devices.js").LocalSshConfigHost[];
+}
 export interface ConnectionRecordView extends ConnectionFields {
   deviceId?: string; deviceName?: string; driverId?: DeviceConnectionDriver; accountLabel?: string; profile?: string;
   transport?: "native" | "api" | "cli" | "mcp" | "ssh" | "webhook" | "sync" | "channel";
   deviceStatus?: "offline" | "unsupported" | "needs_auth" | "paused";
   id: string; revision: number; status: "saved" | "verified" | "error" | "incomplete";
   hasCredential: boolean; secretFields: string[]; error?: string; hostFingerprint?: string;
-  createdAt: number; updatedAt: number; source?: "form" | "chat"; canReadInformation?: boolean;
+  createdAt: number; updatedAt: number; source?: "form" | "chat";
   mcpTools?: McpToolSummary[]; mcpToolsUpdatedAt?: number; mcpServerName?: string; mcpOAuthAuthorized?: boolean;
 }
 export interface ConnectionSaveRequest extends ConnectionFields { id?: string; expectedRevision?: number; secrets?: ConnectionSecrets }
@@ -289,17 +300,17 @@ export type ConnectionUseOperation =
   | { kind: "ssh"; command: string; timeoutMs?: number }
   | { kind: "http"; path: string; method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"; body?: string; headers?: Record<string, string> }
   | { kind: "app"; action: string; params?: Record<string, unknown> }
-  | { kind: "information"; action: "read" }
   | { kind: "mcp"; action: "list_tools"; query?: string; refresh?: boolean; limit?: number }
   | { kind: "mcp"; action: "call_tool"; tool: string; arguments?: Record<string, unknown> };
 export interface ConnectionUseResult {
-  kind: "ssh" | "http" | "app" | "information" | "mcp"; output: string;
+  kind: "ssh" | "http" | "app" | "mcp"; output: string;
   exitCode?: number; status?: number; mcpApp?: McpAppInlineMeta;
 }
 export type ConnectionTestErrorCode =
   | "connection_local_network_blocked" | "connection_host_scan_failed" | "connection_host_mismatch"
   | "connection_auth_failed" | "connection_key_invalid" | "connection_program_unavailable"
-  | "connection_cancelled" | "connection_execution_failed";
+  | "connection_cancelled" | "connection_execution_failed"
+  | "connection_device_offline" | "connection_device_unsupported" | "connection_ssh_proxy_trust_manual";
 export interface ConnectionTestResult {
   connection: ConnectionRecordView; fingerprint?: string; previousFingerprint?: string;
   requiresTrust?: boolean; hostMismatch?: boolean; errorCode?: ConnectionTestErrorCode;

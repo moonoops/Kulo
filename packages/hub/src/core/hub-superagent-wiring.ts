@@ -12,10 +12,10 @@ import { filterAuthorizedRecordedRuleIds, hasAuthorizedQuietExemptRecordedRule, 
 import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, inspectBackstageWakePolicy, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, runBackstageReview, settleBackstageReviewTaskInTx, type BackstageReviewHost, type BackstageReviewTaskRecord } from "../backstage-review.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
 import { DeliveryReceiptDoc } from "../delivery-receipts.js";
-import { advanceHubGoalWaveStep, applyConfirmedRelationshipEvolution, BACKUP_RESTORE_PAUSE_REASON, cancelFrozenPendingWakeInTx, createGoalWavePlanInTx, GoalConvergenceDoc, isLiveGoalAuthValidInTx, proposeRelationshipEvolutionInTx, reconcileGoalConvergenceOnStartup, reconfirmRestoredGoalInTx, reconfirmRestoredWakeInTx, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, type CreateGoalWavePlanInput, type ExternalEffectVerificationOutcome, type FreezableGoalRecord, type FreezableWorkContinuityState, type ReconcileGoalConvergenceResult, type RelationshipFactInput, type StepRunnerOutput } from "../goal-convergence.js";
+import { advanceHubGoalWaveStep, BACKUP_RESTORE_PAUSE_REASON, cancelFrozenPendingWakeInTx, createGoalWavePlanInTx, GoalConvergenceDoc, isLiveGoalAuthValidInTx, reconcileGoalConvergenceOnStartup, reconfirmRestoredGoalInTx, reconfirmRestoredWakeInTx, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, type CreateGoalWavePlanInput, type ExternalEffectVerificationOutcome, type FreezableGoalRecord, type FreezableWorkContinuityState, type ReconcileGoalConvergenceResult, type StepRunnerOutput } from "../goal-convergence.js";
 import { PROACTIVE_PREFERENCES_FILE, readIdentityContext, type KuloIdentityFiles } from "../identity-files.js";
 import type { PlanAuthority } from "../ongoing-plan.js";
-import { findMatchingForgottenTerm, relationshipForModel } from "../personality.js";
+import { filterForgottenMarkdown, findMatchingForgottenTerm } from "../personality.js";
 import { PersonalityDoc } from "../personality-doc.js";
 import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, enqueuePrivateAttachNextInTx, ProactiveDeliveryDoc, resolveDeliveryObligationId, settleProactiveDeliveryInTx, type EnqueuePrivateAttachNextInput } from "../proactive-delivery.js";
 import { computeQuietHoursEndAfter, evaluateEffectiveQuietWindow } from "../quiet-window.js";
@@ -24,7 +24,7 @@ import { isActiveSettingsConversation, SettingsAssistantDoc } from "../settings-
 import { isActiveRootConversation, KuloStateDoc } from "../state.js";
 import { aggregateSignalCoverage, assessSourceCoverage, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, runL1SubconsciousTendingPass, snapshotObservedConnectorEpochs, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode, type WorkPackEvidenceItem } from "../subconscious-tending.js";
 import type { KuloUploadStore } from "../uploads.js";
-import { assertGoalAuthorityCurrent, ensureWorkContinuityState, isCommitmentOwed, registerCheckBackScheduleListener, resolveGoalInContinuityDoc, WorkContinuityDoc } from "../work-continuity.js";
+import { assertGoalAuthorityCurrent, ensureWorkContinuityState, registerCheckBackScheduleListener, resolveGoalInContinuityDoc, WorkContinuityDoc } from "../work-continuity.js";
 import { ensureWorkHandoffState, executeWorkHandoffInTx, isMaintenanceRecordDigested, resolveProactivePreferencesTextInTx, WorkHandoffDoc, type KuloBackstageWakeEvent, type ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import {
   areUsedSourcesValidInDocs, bindBackstageWhyRefsInTx, buildSuppEpochsMap, checkBackstageReadyAndAuthorized,
@@ -37,6 +37,7 @@ import {
   type CapturedEvidenceSource, type EvidenceItemWithEvents, type RecoverableBackstageDeliveryRec,
 } from "./hub-superagent-helpers.js";
 import { compact } from "./validation.js";
+import { createPersonalFollowupRuntime } from "./hub-personal-followup.js";
 
 export { checkBackstageReadyAndAuthorized, configureBackstageInTx, hasExplicitBackstageConfigIntent, inspectDirectBackstageGrant, projectRightRailAssistantItems };
 
@@ -45,8 +46,7 @@ const QUIET_IDLE_DELAY_MS = 45_000;
 export interface SuperagentToolInput {
   action:
     | "explain_proactive_why" | "configure_backstage" | "create_wave_plan" | "advance_wave_step"
-    | "reconfirm_restored_goal" | "reconfirm_restored_wake" | "cancel_frozen_wake"
-    | "propose_relationship_evolution" | "confirm_relationship_evolution";
+    | "reconfirm_restored_goal" | "reconfirm_restored_wake" | "cancel_frozen_wake";
   conversationId: number; userEntryId?: number; automaticTurn?: boolean; now: number; candidateKey?: string; deliveryKey?: string; publicationRef?: string;
   subconsciousMode?: SubconsciousRuntimeMode; subscriptionConsent?: "granted" | "declined"; backstageRole?: "kulo" | "orchestrator";
   topicId?: string; projectId?: string | null; goalId?: string; ticketId?: string; wakeKey?: string; cancel?: boolean;
@@ -54,7 +54,7 @@ export interface SuperagentToolInput {
   waveId?: string; stepId?: string; fallbackSource?: string; externalEffectKey?: string;
   expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;
   evidenceIds?: readonly string[]; assetIds?: readonly string[];
-  resumeCheckBackDueAt?: number; facts?: readonly RelationshipFactInput[]; proposedContent?: string; summary?: string; proposalId?: string; expectedPayloadHash?: string; confirmToken?: string;
+  resumeCheckBackDueAt?: number; summary?: string;
 }
 export type ExternalEffectProbe = {
   goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string;
@@ -65,12 +65,15 @@ export interface HubSuperagentWiringDeps {
   uploads: KuloUploadStore; proactiveWake: AssistantProactiveWakeService; checkBackRuntime: CheckBackRuntime; redactAsst: (text: string) => string;
   available?: PlanAuthority; canEmitNotification?: () => boolean; isSourceLive?: (source: string) => boolean | Promise<boolean>; reconcileOwnerWakes?: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
   sleepActive?: () => boolean;
+  memoryActive?: () => boolean;
   canMutateState: () => boolean; isForegroundBusy: () => boolean; isVoiceCallActive: () => boolean; getIdentityDir: () => string; getAgentName: () => string;
   getUserName: () => string | undefined; getLanguage: () => P.KuloLanguage | undefined; getRootConversationId: () => number; refreshTopic: (topicId: string) => void;
   onItemsChanged: (rev: number, items: P.AssistantItemView[]) => void;
   validateWakeTargetLiveInTx: (tx: Tx, guard: { idempotencyKey?: string; ownerId: string; wakeKey?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string }) => Promise<boolean>;
 }
 export interface HubSuperagentAssembly {
+  startPersonalFollowups: (reset?: boolean) => Promise<void>;
+  runPersonalFollowupPass: ReturnType<typeof createPersonalFollowupRuntime>["flush"];
   readonly backstageHost: BackstageReviewHost; handleKuloBackstageWake: (ev: KuloBackstageWakeEvent) => Promise<boolean>; executeCoordinatorWake: (input: ExecuteProactiveWakeInput) => Promise<ExecuteProactiveWakeOutcome>;
   noteForegroundActivity: (now?: number) => void; maybeScheduleQuietTending: (topicId?: string) => void; explainProactiveWhy: (query: ExplainProactiveWhyQuery, ctx?: Context) => Promise<ProactiveWhyExplanation>;
   runQuietSubconsciousPass: (opts?: { topicId?: string; goalId?: string; now?: number; minQuietGapMs?: number }, ctx?: Context) => Promise<L1SubconsciousTendingResult | undefined>;
@@ -148,6 +151,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
   };
 
   const resolveEffectiveBackstageHost = () => resolveEffectiveBackstageHostInHarness(harness, backstageHost, deps.defaultProviderId);
+  const personal = createPersonalFollowupRuntime({ ...deps, readyHost: resolveEffectiveBackstageHost });
   const makeScopedHost = (baseHost: BackstageReviewHost, captured: CapturedEvidenceSource[]): BackstageReviewHost => ({
     ...baseHost,
     fetchAuthorizedEvidence: async (req) => {
@@ -318,7 +322,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           return { kind: "skipped" as const };
         }
         const rawDraftOrAttach = isAttachNext ? (res.draftText ?? p.summary) : res.draftText!;
-        const cleanDraft = relationshipForModel(rawDraftOrAttach, terms).trim();
+        const cleanDraft = filterForgottenMarkdown(rawDraftOrAttach, terms).trim();
         if (!cleanDraft || findMatchingForgottenTerm(cleanDraft, terms)) {
           purgeWakeAttachNextInDoc(deliveryDoc as never);
           clearDeferredBackstageDraftOnRec(curRec);
@@ -542,9 +546,9 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           return { kind: "done" as const };
         }
         const draftHasTombstone = Boolean(review.draftText && findMatchingForgottenTerm(review.draftText, terms));
-        const filteredDraft = review.draftText && !draftHasTombstone ? relationshipForModel(review.draftText, terms).trim() : undefined;
+        const filteredDraft = review.draftText && !draftHasTombstone ? filterForgottenMarkdown(review.draftText, terms).trim() : undefined;
         const draftClean = filteredDraft && !findMatchingForgottenTerm(filteredDraft, terms) ? filteredDraft : undefined;
-        const body = draftClean ?? relationshipForModel(ev.summary, terms).trim();
+        const body = draftClean ?? filterForgottenMarkdown(ev.summary, terms).trim();
         const prefsText = (await resolveProactivePreferencesTextInTx(tx, { explicitText: liveDiskPrefs, ledgerDbPath: assistantLedger.dbPath, projectId: pre.projectId })).text;
         const effQuiet = evaluateEffectiveQuietWindow({ nowMs: now, quietHours: asstDoc.quietHours, proactivePreferencesText: prefsText, isCritical: false, isWatchRule: false, timezone: asstDoc.quietHours?.timezone });
         const quietEndsAt = effQuiet.nextEffectiveWakeAt ?? computeQuietHoursEndAfter(asstDoc.quietHours, now);
@@ -759,30 +763,34 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     const incrementalEvidence: WorkPackEvidenceItem[] = recent.items.filter((d) => !isHealthAppId(d.appId)).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, summary: d.digest, occurredAt: d.createdAt, watermark: String(d.id) }));
     return runL1SubconsciousTendingPass(harness, { ambientModel, topicId: opts.topicId, goalId: opts.goalId, incrementalEvidence, identityDir: deps.getIdentityDir(), redact: redactAsst, executeHandoff: true, isForegroundBusy: deps.isForegroundBusy, lastForegroundActivityAt: lastForegroundAt, minQuietGapMs: opts.minQuietGapMs, now }, ctx);
   };
+  const pendingTopics = new Set<string>();
   const maybeScheduleQuietTending = (topicId = "root") => {
-    if (closed || quietTimer || !deps.canMutateState()) return;
-    void Promise.all([harness.snapshot(SubconsciousTendingDoc, BG), harness.snapshot(WorkContinuityDoc, BG), harness.snapshot(AssistantDoc, BG)]).then(([td, cd, ad]) => {
-      const hasWork = Object.values(cd?.goals ?? {}).some((g) => g.status === "active") || Object.values(cd?.commitments ?? {}).some(isCommitmentOwed) || td?.mode === "active";
-      if (closed || quietTimer || td?.mode !== "active" || !hasWork || !ad || ad.backgroundModel.mode === "off") return;
-      quietTimer = setTimeout(() => { quietTimer = null; void runQuietSubconsciousPass({ topicId }).catch(() => {}); }, QUIET_IDLE_DELAY_MS); quietTimer.unref?.();
-    }).catch(() => {});
+    if (closed || !deps.canMutateState()) return;
+    void Promise.all([harness.snapshot(SubconsciousTendingDoc, BG), harness.snapshot(AssistantDoc, BG)]).then(([td, ad]) => {
+      if (closed || td?.mode !== "active" || !ad || ad.backgroundModel.mode === "off") return;
+      pendingTopics.add(topicId);
+      if (quietTimer) return;
+      quietTimer = setTimeout(async () => {
+        quietTimer = null;
+        const topics = [...pendingTopics];
+        pendingTopics.clear();
+        for (const id of topics) {
+          if (closed) break;
+          try { await runQuietSubconsciousPass({ topicId: id }); }
+          catch { if (!closed) console.warn("[Kulo] Quiet tending failed"); }
+        }
+      }, QUIET_IDLE_DELAY_MS);
+      quietTimer.unref?.();
+    }).catch(() => { if (!closed) console.warn("[Kulo] Could not schedule quiet tending"); });
   };
 
   const handleTool: HubSuperagentAssembly["handleTool"] = async (inp, ctx = BG) => {
     if (inp.action === "explain_proactive_why") return { why: await harness.commit(async (tx) => plainJson(await explainProactiveWhyInTx(tx, { candidateKey: inp.candidateKey, deliveryKey: inp.deliveryKey, publicationRef: inp.publicationRef, topicId: inp.topicId, conversationId: inp.conversationId, projectId: inp.projectId, redact: redactAsst })), ctx) };
-    if (inp.automaticTurn) throw scheduleAuthorityDenied("自动后台唤醒或回调回合严禁推进波次、重确认恢复目标、修改协作关系或配置后台授权。");
+    if (inp.automaticTurn) throw scheduleAuthorityDenied("自动后台唤醒或回调回合严禁推进波次、重确认恢复目标或配置后台授权。");
     if (inp.action === "configure_backstage") {
       const cfg = await harness.commit(async (tx) => plainJson(await configureBackstageInTx(tx, { conversationId: inp.conversationId, userEntryId: inp.userEntryId ?? 0, automaticTurn: inp.automaticTurn, subconsciousMode: inp.subconsciousMode, subscriptionConsent: inp.subscriptionConsent, roleId: inp.backstageRole, defaultProviderId: deps.defaultProviderId, now: inp.now })), ctx);
       await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx); return cfg;
     }
-    if (inp.action === "propose_relationship_evolution") {
-      if (!isActiveRootConversation(inp.conversationId, await harness.snapshot(KuloStateDoc, ctx))) throw scheduleAuthorityDenied("协作关系演进提案仅允许在活跃的 Kulo 主会话中生成。");
-      const cur = await identityFiles.read("relationship.md");
-      const proposal = await harness.commit(async (tx) => plainJson(await proposeRelationshipEvolutionInTx(tx, { conversationId: inp.conversationId, proposedByEntryId: inp.userEntryId, topicId: "root", currentContent: cur.exists ? cur.content : "", expectedSha256: cur.version.sha256, directoryRevision: cur.version.directoryRevision, facts: inp.facts ?? [], proposedContent: inp.proposedContent, summary: inp.summary ?? "更新长期已确认协作偏好", now: inp.now })), ctx);
-      await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
-      return { proposal, unifiedDiff: proposal.unifiedDiff, confirmToken: proposal.confirmToken, requiresUserConfirmation: true };
-    }
-    if (inp.action === "confirm_relationship_evolution") return applyConfirmedRelationshipEvolution(harness, identityFiles, { proposalId: inp.proposalId ?? "", conversationId: inp.conversationId, confirmedByEntryId: inp.userEntryId ?? 0, expectedPayloadHash: inp.expectedPayloadHash, confirmToken: inp.confirmToken, stateDir, now: inp.now }, ctx);
     if (inp.action === "cancel_frozen_wake" || (inp.action === "reconfirm_restored_goal" && inp.cancel === true && inp.wakeKey?.trim())) {
       const res = await harness.commit(async (tx) => {
         const [st, sa] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(SettingsAssistantDoc)]);
@@ -820,10 +828,11 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
   };
 
   return {
-    backstageHost, handleKuloBackstageWake, executeCoordinatorWake, noteForegroundActivity: (now = Date.now()) => { lastForegroundAt = now; },
+    startPersonalFollowups: personal.start, runPersonalFollowupPass: personal.flush,
+    backstageHost, handleKuloBackstageWake, executeCoordinatorWake, noteForegroundActivity: (now = Date.now()) => { lastForegroundAt = now; personal.noteForegroundActivity(now); },
     maybeScheduleQuietTending, runQuietSubconsciousPass, explainProactiveWhy: (q, ctx = BG) => harness.commit(async (tx) => plainJson(await explainProactiveWhyInTx(tx, { ...q, redact: q.redact ?? redactAsst })), ctx),
     reconcileStartup: (o, ctx = BG) => reconcileGoalConvergenceOnStartup(harness, { stateDir, unverifiedReplica: o?.unverifiedReplica, assistantLedger, uploads, redact: redactAsst, isSourceLive: deps.isSourceLive, verifyExternalEffect: o?.verifyExternalEffect ?? extVerifier }, ctx),
     setExternalEffectVerifier: (fn) => { extVerifier = fn ?? ((p) => verifyExternalEffectInHub(harness, p, BG)); }, setWaveStepRunner: (fn) => { waveRunner = fn; }, handleTool,
-    close: () => { closed = true; commitObs?.detach(); unsubHighwater(); if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; } },
+    close: () => { closed = true; personal.close(); commitObs?.detach(); unsubHighwater(); if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; } },
   };
 }

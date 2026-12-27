@@ -13,7 +13,7 @@ const TopicEditor = lazy(() => import("../topics/topic-editor").then(m => ({ def
 const LegacyTopicModel = lazy(() => import("../topics/legacy-topic-model").then(m => ({ default: m.LegacyTopicModel })));
 const AgentEditor = lazy(() => import("../settings/agent-editor").then(m => ({ default: m.AgentEditor })));
 
-type Editor = { kind: "agent" | "topic"; id?: string; parentId?: string } | { kind: "model"; topic: TopicSummary };
+type Editor = { kind: "agent"; id?: string; tab?: "basic" | "soul" | "instructions" | "memory" } | { kind: "topic"; id?: string; parentId?: string } | { kind: "model"; topic: TopicSummary };
 type Props = Pick<SidebarSharedProps, "topics" | "activeTopicId" | "connected" | "projects" | "envs" | "onProjectsChange" | "onTopicsChange"> & {
   changeAssistant: (id: string, change: TopicAssistantChange) => Promise<void>;
   scope?: string;
@@ -21,7 +21,6 @@ type Props = Pick<SidebarSharedProps, "topics" | "activeTopicId" | "connected" |
   settings: KuloSettingsView | null;
   onSettingsUpdated: (settings: KuloSettingsView) => void;
   openTopic: (id: string) => void;
-  onShowIdentity?: () => void;
 };
 
 export function workspaceComposerSetup(
@@ -98,7 +97,7 @@ export function useWorkspaceCollaboration(p: Props) {
   openTopic.current = p.openTopic;
   const value = useMemo<CollaborationContextValue>(() => ({
     agents, efforts, error, loading: p.connected && loading, available: agents.length > 0,
-    reload, openTopic: id => openTopic.current(id), editAgent: id => setEditor({ kind: "agent", id }),
+    reload, openTopic: id => openTopic.current(id), editAgent: (id, tab) => setEditor({ kind: "agent", id, tab }),
     editTopic: (id, parentId) => setEditor({ kind: "topic", id, parentId }),
     editLegacyModel: topic => setEditor({ kind: "model", topic }),
   }), [agents, efforts, error, p.connected, loading, reload]);
@@ -107,8 +106,8 @@ export function useWorkspaceCollaboration(p: Props) {
     {editor.kind === "model" ?
       <LegacyTopicModel topic={editor.topic} settings={p.settings} envs={p.envs} connected={p.connected} onClose={onClose}
         onSettingsUpdated={p.onSettingsUpdated} onChangeAssistant={p.changeAssistant} /> : editor.kind === "agent" ?
-      <AgentEditor key={editor.id ?? "new"} id={editor.id} settings={p.settings} topics={p.topics} onCreated={p.settingsMode ? undefined : p.openTopic} envs={p.envs} connected={p.connected}
-        onSettingsUpdated={p.onSettingsUpdated} onShowIdentity={p.onShowIdentity} onClose={onClose} /> :
+      <AgentEditor key={editor.id ?? "new"} id={editor.id} initialTab={editor.tab} settings={p.settings} topics={p.topics} onCreated={p.settingsMode ? undefined : p.openTopic} envs={p.envs} connected={p.connected}
+        onSettingsUpdated={p.onSettingsUpdated} onClose={onClose} /> :
       <TopicEditor key={editor.id ?? "new"} id={editor.id} parentId={editor.parentId} topics={p.topics} projects={p.projects} envs={p.envs}
         connected={p.connected} activeTopicId={p.activeTopicId} settings={p.settings}
         onProjectsChange={p.onProjectsChange} onTopicsChange={p.onTopicsChange} onClose={onClose} />}
@@ -121,22 +120,39 @@ export function useWorkspaceCollaboration(p: Props) {
   return { value, dialogs, historyOnly };
 }
 
-export function useHistoryRail(scope: string | undefined, conversationMode: boolean, expanded: boolean, toggle: () => void) {
-  const [search, setSearch] = useState(false);
-  useEffect(() => { setSearch(false); }, [scope, conversationMode]);
-  const history = search && conversationMode && expanded;
-  const openHistory = () => {
-    if (!expanded || history) toggle();
-    setSearch(!history);
-  };
-  const toggleTasks = () => {
-    setSearch(false);
-    if (!history) toggle();
-  };
+type HistoryMode = "messages" | "file";
+
+export function useHistoryRail(
+  scope: string | undefined, topicId: string | undefined, inline: boolean, drawerOpen: boolean, toggleDrawer: () => void,
+) {
+  const [panel, setPanel] = useState<{
+    scope?: string; topicId: string; initial: HistoryMode; current: HistoryMode; version: number;
+  }>();
+  const visible = panel?.topicId === topicId && panel?.scope === scope && (inline || drawerOpen) ? panel : undefined;
+  useEffect(() => {
+    if (panel && !visible) setPanel(undefined);
+  }, [panel, visible]);
   const closeHistory = () => {
-    setSearch(false);
-    if (expanded) toggle();
-    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("[data-chat-history]")?.focus({ preventScroll: true }));
+    setPanel(undefined);
+    if (!inline && drawerOpen) toggleDrawer();
+    const trigger = visible?.initial === "file" ? "[data-chat-files]" : "[data-chat-history]";
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(trigger)?.focus({ preventScroll: true }));
   };
-  return { history, openHistory, toggleTasks, closeHistory };
+  const open = (mode: HistoryMode) => {
+    if (!topicId) return;
+    if (visible?.current === mode) return closeHistory();
+    if (!inline && !drawerOpen) toggleDrawer();
+    setPanel({ scope, topicId, initial: mode, current: mode, version: (visible?.version ?? 0) + 1 });
+  };
+  return {
+    history: !!visible, files: visible?.current === "file", version: visible?.version,
+    initialFilter: visible?.initial === "file" ? "file" as const : undefined,
+    openHistory: () => open("messages"), openFiles: () => open("file"), closeHistory,
+    findInConversation: topicId ? () => {
+      if (!visible) return open("messages");
+      document.querySelector<HTMLInputElement>(".kulo-history input")?.focus({ preventScroll: true });
+    } : undefined,
+    toggleHistory: () => visible ? closeHistory() : open("messages"),
+    onFilesChange: (file: boolean) => setPanel((p) => p && { ...p, current: file ? "file" : "messages" }),
+  };
 }

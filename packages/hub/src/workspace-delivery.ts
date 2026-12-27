@@ -29,6 +29,7 @@ export async function publishMemberUpdate(tx: Tx, ticket: TicketRecord) {
     data: compact({
       workspaceAuthor: workspaceAuthor(member, m.thinkingLevelOverride, m.thinkingLevelLabel), ticketId: ticket.id, runEpoch: ticket.runEpoch,
       waitingSince: ticket.waiting?.since, question, memberUpdate: report.state,
+      speech: report.state === "progress" ? { groupId: "progress-" + key, index: 0, kind: "progress" } : undefined,
       projectScope: ticket.originProjectId ?? null, memoryScope: await nativeMemoryScopeInTx(tx),
     }) as unknown as JsonObject,
     model: [buildMainBrainAssistantMessage(content, a.mainBrain?.modelId ?? a.defaultModel, report.at,

@@ -39,6 +39,8 @@ import { androidTargetsOf } from "../ticket-dispatch.js";
 import { assertMediaSourcePolicy, canUseUploadSource, snapshotUploadScope } from "../upload-access.js";
 import type { KuloVoiceService } from "../voice-service.js";
 import { isWorkerProjectGrantCurrent } from "../worker-project-scope.js";
+import { progressArguments } from "../work-progress-evidence.js";
+import { reportMainProgressInTx } from "../work-progress.js";
 import { compact, isRecord } from "./validation.js";
 
 export interface HubCapabilityAssemblyDeps {
@@ -60,6 +62,9 @@ export interface HubCapabilityAssemblyDeps {
   connectionsBridge: HubConnectionsBridge;
   mediaDelivery?: Pick<HubMediaDelivery, "mediaSource" | "validateMediaInput" | "stageWorkerArtifact">;
   getAndroidHubId: () => string;
+  canNotify?: () => Promise<boolean>;
+  prepareDeviceAlert?: import("../device-alert.js").PrepareDeviceAlert;
+  permitsAlert?: () => boolean;
   getMainBrainPosture?: () => P.MainBrainPosture | undefined;
   redact: (text: string) => string;
 }
@@ -234,11 +239,6 @@ function buildConnectionUseOp(args: Record<string, unknown>): P.ConnectionUseOpe
     const tool = typeof p.tool === "string" && /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/.test(p.tool) ? p.tool : badArg("MCP tool 名称无效。");
     if (p.arguments !== undefined && !isRecord(p.arguments)) return badArg("MCP arguments 必须是对象。");
     return compact({ kind: "mcp" as const, action: "call_tool" as const, tool, arguments: p.arguments as Record<string, unknown> | undefined });
-  }
-  if (op === "information") {
-    const sub = args.sub_action ?? args.subAction;
-    if (sub !== undefined && sub !== "read") return badArg("information 仅支持 sub_action='read'。");
-    return { kind: "information", action: "read" };
   }
   return badArg(`不支持的连接操作 '${op}'。`);
 }
@@ -453,7 +453,10 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     android: {
       hubId: d.getAndroidHubId,
       assertActive: assertAndroidActive,
-      execute: (deviceId, req, sig) => d.envManager.requestAndroid(deviceId, req, sig),
+      canNotify: d.canNotify,
+      prepareDeviceAlert: d.prepareDeviceAlert,
+      execute: (deviceId, req, sig, permit) =>
+        d.envManager.requestAndroid(deviceId, req, sig, permit ? () => permit.isCurrent() : d.permitsAlert),
       listDevices: (ctx) => {
         const allowed = ctx.androidDeviceIds !== undefined ? new Set(ctx.androidDeviceIds) : undefined;
         return d.envManager.listEnvs()
@@ -518,6 +521,17 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       return compact({ ok: true, action: inp.action, scope: inp.scope, projectId: inp.projectId, summary });
     },
     presentation: {
+      reportProgress: async (ctx, raw) => {
+        const args = progressArguments(raw);
+        if (!args) return badArg("进展需要一条简短的新发现与本轮来源原文。");
+        const cid = requireMainChat(ctx, "只有主会话可以汇报进展。");
+        const inputId = ctx.inputEntryId, proof = ctx.progressEvidence, callId = ctx.callId;
+        if (!inputId || !proof || !callId) return { published: false, reason: "unverified" };
+        await ctx.assertScope?.();
+        return d.harness.commit(tx => reportMainProgressInTx(tx, {
+          conversationId: cid, callId, args, origin: { kind: "external", inputId, proof },
+        }), BACKGROUND_CONTEXT);
+      },
       uiShow: async (ctx, a) => {
         const input = parseCardInput(a), cid = requireMainChat(ctx, "仅主对话可以展示交互卡片。");
         const callId = ctx.callId ?? `ui_show:${randomUUID()}`;
@@ -664,6 +678,10 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     web: (src, args) => capKernel.web(capCtxFromMain(src), args),
     present: (src, args) => {
       const ctx = capCtxFromMain(src);
+      if (args.action === "report_progress") {
+        ctx.progressEvidence = src.progressEvidence;
+        ctx.assertScope = src.assertScope;
+      }
       if (args.action === "inspect_asset" && src.relayRequestId && src.assistant) {
         ctx.reportReview = { requestId: src.relayRequestId, assistant: src.assistant };
       }
@@ -678,7 +696,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         const id = reqCapStr(args.connection_id, "connection_id", 256);
         const expectedRevision = reqCapInt(args.expected_revision, "expected_revision", 1, 1_000_000_000);
         const category: P.ConnectionCategory | undefined = args.category === undefined ? undefined
-          : (args.category === "credential" || args.category === "information" ? args.category : badArg("category 无效。"));
+          : (args.category === "credential" ? args.category : badArg("category 无效。"));
         return d.connectionsBridge.describe(caller, compact({
           id, expectedRevision, category, name: optCapStr(args.name, "name", 120),
           typeLabel: optCapStr(args.type_label, "type_label", 120), instructions: optCapStr(args.instructions, "instructions", 8000),

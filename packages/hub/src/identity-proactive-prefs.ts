@@ -2,7 +2,7 @@ import {
   KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, isUneditedIdentityPlaceholder,
 } from "./prompts/identity-templates.js";
 
-export const IDENTITY_AGREEMENT_FILE = "identity-agreement.md" as const;
+export const SOUL_FILE = "SOUL.md" as const;
 export const PROACTIVE_PREFERENCES_FILE = "proactive-preferences.md" as const;
 export const PROACTIVE_PREFERENCES_PENDING_FILE = ".proactive-preferences.pending.json" as const;
 export const MANAGED_IDENTITY_DIRECTORY_KEY = "managed:identity";
@@ -37,23 +37,7 @@ export interface ProactivePreferenceEvaluation {
 export const shouldPersistProactivePreferenceForCardAction = (action: "dismiss" | "snooze" | "resolve" | "explicit_unsubscribe") =>
   action === "explicit_unsubscribe";
 
-/** Verifies whether a live user message explicitly instructs Kulo to set, update, mute/unsubscribe, or roll back durable proactive preferences (`MF-13`). */
-export function hasExplicitProactivePreferenceIntent(rawText: string, _action: "write" | "rollback" = "write"): boolean {
-  const trimmed = rawText.trim();
-  if (!trimmed || trimmed.startsWith('{"type":"kulo.ui.action"') || /^\[KULO_[A-Z0-9_]+\]/.test(trimmed)) return false;
-  const clean = trimmed.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").trim();
-  if (!clean) return false;
-  if (/(?:不要|别|不用|无需|禁止|\b(?:do not|don't|never)\b)\s*(?:改|修改|更新|动|调整|写入|回滚|\b(?:change|update|modify|edit|write|touch)\b).{0,12}(?:偏好|免打扰|静默|勿扰|提醒设置|preferences?|quiet\s+hours?|\bdnd\b)/iu.test(clean)) return false;
-  return (
-    /(?:免打扰|静默时段|静默免打扰|安静时段|勿扰|退订|打扰偏好|提醒偏好|主动提醒偏好|打扰边界)/iu.test(clean)
-    || /(?:别(?:再)?|不要(?:再)?|不用(?:再)?|不再|停止|取消|关闭|暂停|恢复|开启|打开|加上|加入|设为|设置|改成|修改|调整|记录|记住|更新).{0,20}(?:主动)?(?:提醒|打扰|通知|推送|早报|晨报|静音|免打扰|静默|偏好)/iu.test(clean)
-    || /(?:早报|晨报|主动提醒|提醒偏好|免打扰|静默).{0,16}(?:暂停|关闭|取消|停止|开启|恢复|改成|修改|调整|别发|不要发|去掉|删掉)/iu.test(clean)
-    || /(?:\d{1,2}\s*(?:[:：]\d{2}|点|时)).{0,20}(?:别打扰|不要打扰|别提醒|不要提醒|免打扰|静默|勿扰|留到早)/iu.test(clean)
-    || /(?:撤销|回滚|回退|还原|恢复).{0,20}(?:刚才|上一版|之前|早报|晨报|偏好|免打扰|静默|提醒|那条)/iu.test(clean)
-    || /\b(?:quiet\s+hours?|do\s+not\s+disturb|\bdnd\b|mute(?:d)?\s+topics?|unsubscribe|morning\s+brief(?:ing)?s?|proactive\s+(?:preferences?|reminders?|notifications?|check-?ins?))\b/iu.test(clean)
-    || /\b(?:stop|don't|do\s+not|never|disable|pause|turn\s+off|enable|resume|update|change|set|roll\s*back|undo|revert)\b.{0,28}\b(?:remind(?:ing|ers?)?|interrupt(?:ing)?|notif(?:y|ications?)|brief(?:ing)?s?|preferences?|quiet|mute)\b/iu.test(clean)
-  );
-}
+export { hasExplicitProactivePreferenceIntent } from "./interaction-feedback.js";
 
 const STOP_TOPIC_WORDS = new Set(["这种", "这类", "这些", "那个", "这个", "以后", "之后", "再也", "所有", "全部", "主动", "提醒", "this", "that", "these", "those", "all", "any", "future", "proactive", "reminders", "reminder"]);
 const PROACTIVE_BOILERPLATE_LINES = new Set<string>(
@@ -86,7 +70,7 @@ function parseQuietWindowFromLine(line: string): { startMin: number; endMin: num
 
 export interface ParsedPreferenceQuietWindow { startMin: number; endMin: number; start: string; end: string; line: string }
 
-function cleanPreferenceDirectiveLines(prefsText: string): string[] {
+export function cleanPreferenceDirectiveLines(prefsText: string): string[] {
   return prefsText.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim())
     .filter((l) => Boolean(l && !PROACTIVE_BOILERPLATE_LINES.has(l) && !l.startsWith("#") && !l.startsWith("<!--") && !/^[-*]\s*~~.+~~$/.test(l) && !/^~~.+~~$/.test(l)))
     .map((l) => l.replace(/^[-*•\d.)\s]+/, "").trim()).filter(Boolean);
@@ -128,7 +112,7 @@ export function evaluateProactivePreferencesText(prefsText: string | undefined |
     }
     const listHdr = /^(?:免打扰(?:话题|主题|关键词|来源)?|退订(?:话题|主题)?|不再(?:自发|主动)?提醒|muted?\s+topics?|unsubscribed?(?:\s+topics?)?)\s*[:：]\s*(.+)$/i.exec(line);
     if (listHdr) { addMuted(listHdr[1]!, line); continue; }
-    if (/(?:别(?:再)?(?:自发|主动)?提醒|不要(?:再)?(?:自发|主动)?提醒|不再(?:自发|主动)?提醒|免打扰|退订|别推|勿扰|mute|unsubscribe|don't\s+remind|do\s+not\s+remind|stop\s+reminding|no\s+reminders?)/i.test(line)) {
+    if (/(?:别再(?:主动)?(?:问|追问|提起)|不要再(?:主动)?(?:问|追问|提起)|不再(?:主动)?(?:问|追问|提起)|stop asking|never ask|别(?:再)?(?:自发|主动)?提醒|不要(?:再)?(?:自发|主动)?提醒|不再(?:自发|主动)?提醒|免打扰|退订|别推|勿扰|mute|unsubscribe|don't\s+remind|do\s+not\s+remind|stop\s+reminding|no\s+reminders?)/i.test(line)) {
       let matchedQuoted = false;
       for (const qm of line.matchAll(/[「『"“']([^」』"”'\n]{2,48})[」』"”']/g)) {
         addMuted(qm[1]!, line);

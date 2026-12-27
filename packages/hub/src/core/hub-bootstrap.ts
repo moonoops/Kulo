@@ -24,6 +24,8 @@ import { AssistantDoc } from "../assistant-state.js";
 import { migrateBackground } from "../specialist-models.js";
 import type { SyncedProviderImageSource } from "../capabilities.js";
 import { observeChatAttachmentGrants } from "../chat-attachment-deliveries.js";
+import { withSpeechModels } from "../speech-stream.js";
+import { closePendingSpeech } from "../speech-publication.js";
 import { withKuloCompactionModels } from "../compaction-redaction.js";
 import { buildAdaptiveCompactionPolicy, resolveHubConfig } from "../config.js";
 import { LocalConnectionVault } from "../connection-vault.js";
@@ -59,6 +61,7 @@ import { composeOrchestratorExtensions } from "../tool-surface.js";
 import { canUseUploadSource, snapshotUploadScope } from "../upload-access.js";
 import { KuloUploadStore } from "../uploads.js";
 import type { SyncedVoiceModelCandidate } from "../voice-service.js";
+import { VoiceInboxPolicy } from "../voice-delivery.js";
 import { reconcileDispatchedConfirmations } from "./hub-confirmations.js";
 import { buildHubExtensions, normalizeModelConfig, resolveAgentModelAndThinking, type KuloHubInitOptions } from "./hub-extensions.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
@@ -293,6 +296,7 @@ function resolveProtectedRuntimePaths(): string[] {
 }
 
 interface StartupOpts {
+  voiceInbox: VoiceInboxPolicy;
   rootConversation: Conversation; bootGate: RG.BootGateStartResult; bootWasFailover: boolean; unverifiedRestore?: boolean;
   activeRootConvId: number; hasCustomStorage: boolean;
   computeMemScrubDigest: () => Promise<string | undefined>; isKnownSecret: (t: string) => boolean;
@@ -333,6 +337,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   await rt.mainArchive.finalizeMainArchive(ctx).catch((e: unknown) => console.warn("[KuloMainArchive] Startup finalize deferred", e));
 
   const [unfinished, st] = await Promise.all([hub.harness.inspect(ctx), hub.harness.snapshot(S.KuloStateDoc, ctx)]);
+  await o.voiceInbox.observe(hub.harness, new Set(unfinished.submissions.filter(s => s.status === "queued").map(s => s.conversationId)), ctx);
   const activeConvs = new Set(unfinished.submissions.map((s) => Number(s.conversationId)));
   for (const topic of Object.values(st?.topics ?? {})) {
     if (!topic.deletedAt && topic.title) rt.topics.setCachedTitle(topic.id, topic.title);
@@ -380,6 +385,8 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   // racing callers that attach Env handlers immediately after openHubRuntime.
   await rt.ticketReconciler.queueWaitReconcile();
   await rt.ticketReconciler.queueEnvReconcile();
+  await rt.quietDelivery.start(Boolean(o.unverifiedRestore));
+  await rt.chat.inputWindow.recover(Boolean(o.unverifiedRestore));
   await rt.superagent.reconcileStartup({ unverifiedReplica: o.unverifiedRestore }, ctx);
   // `appleHealth.start` runs after `rt.recovering = false` (`canWrite()`) and its `onReady` hook reconciles pending health reminders once ready.
   await Promise.all([
@@ -397,6 +404,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     rt.topics.archiveInactiveTopics(ctx), hub.sideQuestions.start(ctx),
     hub.memoryRuntime.start({ hasCustomStorage: o.hasCustomStorage, isKnownSecret: o.isKnownSecret, ...(memDigest ? { watermark: { secretsDigest: memDigest } } : {}) }),
   ]);
+  await rt.superagent.startPersonalFollowups(Boolean(o.unverifiedRestore));
   rt.topics.startAutoArchive();
   if (!rt.uploadCleanupTimer && !rt.closed) {
     rt.uploadCleanupTimer = setInterval(() => {
@@ -419,6 +427,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
       errors.push(e);
     }
   };
+  rt.quietDelivery.close(); rt.chat.inputWindow.close(); closePendingSpeech(hub.harness);
   await finish(() => hub.voiceCalls.close());
   rt.closed = true;
   rt.ext.runHealth.close();
@@ -629,10 +638,11 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     const registry = createRegistry();
     ext.allExtensions.forEach((e) => registry.install(e));
 
+    const voiceInbox = new VoiceInboxPolicy();
     const harness = await Harness.open(storage, {
-      models: withKuloCompactionModels(models, redact, true), registry, identity: { attribution: null },
+      models: withKuloCompactionModels(withSpeechModels(models), redact, true), registry, identity: { attribution: null },
       settings: () => ({
-        toolExecution: "parallel", steeringMode: "all", followUpMode: "all",
+        toolExecution: "parallel", steeringMode: "all", followUpMode: voiceInbox.followUpMode,
         compaction: buildAdaptiveCompactionPolicy(ss.getCompactionConfig(), modelsForCompaction(models, ss.getModel())),
         progress: { partialIntervalMs: 80, outputIntervalMs: 120, persistWithinMs: 1_000 },
       }),
@@ -746,6 +756,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     }
     await runtime._rt.topics.collaboration.refreshFollowingAgents(ctx);
     await completeStartup(runtime, ctx, {
+      voiceInbox,
       rootConversation, bootGate, bootWasFailover: failover || unverifiedRestore, unverifiedRestore, activeRootConvId, hasCustomStorage: Boolean(init.storage), isKnownSecret,
       computeMemScrubDigest: async () => !init.storage ? computeScrubSecretsDigest(cm.knownSecrets, vault) : undefined,
     });

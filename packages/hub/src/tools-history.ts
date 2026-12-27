@@ -1,5 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, type Harness } from "@earendil-works/pi-durable";
+import { defineExtension, type Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { arr, compile, int, lit, opt, str, type Schema, type Static } from "@earendil-works/pi-schema";
 import { MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef } from "@kulo/protocol";
 import { localAssistantDigestView, readAssistantHistory } from "./assistant-history-view.js";
@@ -10,7 +10,7 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { historyDeliveryGuard } from "./authorized-history-delivery.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
-import { defineJsonTool as tool, optEnum, optInt, optNum, optStr, reqStr, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool as tool, optEnum, optInt, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { activeArchiveTurn, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
 import { toolOutputArchive } from "./tool-output-archive.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
@@ -145,11 +145,11 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Find authorized original quotes on demand. Omit scope in private chats (Kulo can search across Agents, others only their own chats and memberships). Use scope=conversation in groups or items, or to restrict a private search to this chat. scope=project requires a valid legacy directory binding. Natural questions use available semantic search. mode=keywords requires ALL words, mode=phrase is exact. Default limit=12. sort=chronological orders top matches oldest first. after/before in ms, cursor=nextCursor. Data only.",
+      description: "Find authorized quotes. Require nonblank query, limit 1–20 (default 12). Omit scope in private chats (Kulo across Agents, others own chats and memberships). Use scope=conversation in groups/items or for this chat only. scope=project needs a legacy directory binding. Natural questions may use semantic search. mode=keywords needs ALL words, phrase is exact (≤256 chars). sort=chronological orders top matches oldest first. after/before in ms, cursor=nextCursor. Data only.",
       parameters: toolObj({
-        query: reqStr(), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
+        query: field(1024), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
         sort: optEnum(["relevance", "chronological"]), role: optEnum(["user", "assistant"]),
-        after: optNum(), before: optNum(), limit: optNum(), cursor: optStr(), max_chars: optNum(),
+        after: optNum(), before: optNum(), limit: count(20), cursor: optStr(), max_chars: optNum(),
       }),
       execute: async ({ max_chars: maxChars, ...r }, api, x) => {
         if (authorized && !isActiveSettingsConversation(api.conversationId, await api.snapshot(SettingsAssistantDoc, x))) {
@@ -166,9 +166,21 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
     }),
     tool({
       name: "kulo_history_read", replay: "safe",
-      description: "Read authorized history_search evidence by ref. Include citation unchanged and state coverage gaps. Legacy settings conversations use entry_id.",
-      parameters: toolObj({ ref: optStr(), entry_id: optNum(), conversation_id: optNum(), offset: optNum(), limit: optNum() }),
-      execute: async ({ entry_id: entryId, conversation_id: conversationId, ref, ...r }, api, x) => {
+      description: "Pass recent alone (1–20 messages before this turn in this chat), or ref to open a quote. Copy citations unchanged and state coverage gaps. Legacy settings use entry_id.",
+      parameters: toolObj({ recent: count(20), ref: optStr(), entry_id: optNum(), conversation_id: optNum(), offset: optNum(), limit: optNum() }),
+      execute: async (args, api, x) => {
+        const { entry_id: entryId, conversation_id: conversationId, ref, recent, ...r } = args;
+        if (recent !== undefined) {
+          if (Object.keys(args).length !== 1 || !Number.isSafeInteger(recent) || recent < 1 || recent > 20) {
+            throw new KuloHttpError(400, "invalid_memory_history", "recent 必须是 1 到 20 的整数，不能和其他参数一起使用。");
+          }
+          if (!authorized || isActiveSettingsConversation(api.conversationId, await api.snapshot(SettingsAssistantDoc, x))) {
+            throw new KuloHttpError(403, "history_forbidden", "当前对话不支持回顾最近的原话。");
+          }
+          const first = (await api.snapshot(LiveDoc, api.conversationId, x))?.run?.first;
+          if (!first) throw new KuloHttpError(403, "history_forbidden", "无法确定本轮对话的起点。");
+          return authorized().recent(+api.conversationId, +first, recent, x);
+        }
         const id = parseHistoryCitationRef(ref);
         if (authorized && id && conversationId == null && entryId == null) return authorized().read(+api.conversationId, { ref: id, ...r }, x);
         if (ref !== undefined || entryId == null || (conversationId != null && conversationId !== +api.conversationId)

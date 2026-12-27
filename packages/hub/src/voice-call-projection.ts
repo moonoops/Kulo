@@ -3,8 +3,8 @@ import {
   type EntryRecord, type JsonObject,
 } from "@earendil-works/pi-durable";
 import {
-  isInternalCoordinatorPromptText, isSilentCoordinatorReplyText, redactSensitiveText,
-  type ChatDisplayItem, type VoiceCallSummaryView, type VoiceCallTranscriptTurn, type VoiceCallUsage,
+  isInternalCoordinatorPromptText, isSilentCoordinatorReplyText,
+  type ChatDisplayItem, type VoiceCallSummaryView, type VoiceCallUsage,
 } from "@kulo/protocol";
 import { MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
@@ -16,9 +16,8 @@ import {
 import { isContextSyncEntry } from "./task-boards.js";
 import { TurnAbortedEntry } from "./turn-aborted.js";
 import { ContentPublicationEntry, KuloUserEntry, UiActionEntry } from "./ui-cards.js";
-import {
-  buildVoiceCallBrief, isLowSignalVoiceUserSentence, splitVoiceBriefSentences, voiceBriefFields, type VoiceBrief,
-} from "./voice-brief.js";
+import type { VoiceBrief } from "./voice-brief.js";
+import { finalVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 export const VOICE_CALL_MERGE_GAP_MS = 15 * 60_000;
@@ -29,6 +28,7 @@ export interface VoiceCallSummaryData extends VoiceBrief {
   callGroupId?: string;
   durationMs: number;
   turnCount: number;
+  hasActivity?: true;
   delegatedTicketIds: string[];
   startedAt: number;
   endedAt: number;
@@ -37,15 +37,8 @@ export interface VoiceCallSummaryData extends VoiceBrief {
 
 export const VoiceCallSummaryEntry = defineEntry<VoiceCallSummaryData & JsonObject>("kulo.voice.summary");
 
-export interface OrderedVoiceTurn {
-  entryId?: number;
-  turn: VoiceCallTranscriptTurn;
-}
-
 export interface ConsolidateVoiceCallOptions {
-  vTurns?: ReadonlyMap<string, readonly OrderedVoiceTurn[]>;
   scopes?: ReadonlyMap<number, string | null>;
-  redact?: (text: string) => string;
 }
 
 export interface ResolvedVoiceCallGroup {
@@ -75,7 +68,7 @@ function withinMergeGap(prevLastActivityAt: number, nextStartAt: number): boolea
 }
 
 export function formatVoiceCallSummaryText(
-  s: Pick<VoiceCallSummaryData, "durationMs" | "turnCount" | "delegatedTicketIds"> & VoiceBrief,
+  s: Pick<VoiceCallSummaryData, "durationMs" | "video">,
 ): string {
   const sec = Math.max(0, Math.round(clampInt(s.durationMs) / 1000));
   const h = Math.floor(sec / 3600);
@@ -85,19 +78,12 @@ export function formatVoiceCallSummaryText(
     : h > 0
       ? (m > 0 ? `${h}小时${m}分` : `${h}小时`)
       : (sec % 60 > 0 ? `${m}分${sec % 60}秒` : `${m}分`);
-  const title = [
-    s.video ? "视频通话" : "语音通话",
-    s.resumed && "已续接",
-    dur,
-    `${clampInt(s.turnCount)} 句交流`,
-    s.delegatedTicketIds.length > 0 && `${s.delegatedTicketIds.length} 项任务`,
-    s.usage && `Live 预估 $${s.usage.estimatedUsd.toFixed(4)}`,
-  ].filter(Boolean).join(" · ");
-  return s.brief ? `${title}\n${s.brief}` : title;
+  return `${s.video ? "视频通话" : "语音通话"} · ${dur}`;
 }
 
 export function isEmptyVoiceCallSummary(s: {
   turnCount?: number;
+  hasActivity?: true;
   delegatedTicketIds?: readonly string[];
   brief?: string;
   turns?: readonly unknown[];
@@ -108,7 +94,7 @@ export function isEmptyVoiceCallSummary(s: {
     : 0;
   const hasBrief = isStr(s.brief) && s.brief.trim().length > 0;
   const hasTurns = Array.isArray(s.turns) && s.turns.length > 0;
-  return turnCount === 0 && tickets === 0 && !hasBrief && !hasTurns;
+  return turnCount === 0 && tickets === 0 && s.hasActivity !== true && !hasBrief && !hasTurns;
 }
 
 function entryUserText(e: EntryRecord): string {
@@ -257,6 +243,7 @@ function shouldMergeMeta(
 }
 
 export class VoiceCallClusterTracker {
+  readonly #routes = new VoiceReplyTracker();
   #recov = false;
   #active?: TrackedCluster;
   readonly #clusters: TrackedCluster[] = [];
@@ -274,6 +261,7 @@ export class VoiceCallClusterTracker {
   }
 
   push(e: EntryRecord) {
+    const voice = this.#routes.advance(e);
     if (WorkerRecoveryEntry.is(e) || (CoordinatorEventEntry.is(e) && e.data?.sourceEntryKind === WorkerRecoveryEntry.kind)) {
       this.#recov = true;
       return;
@@ -327,6 +315,8 @@ export class VoiceCallClusterTracker {
       return;
     }
 
+    if (voice && (ToolResultEntry.is(e) || (AssistantEntry.is(e) && finalVoiceReply(e, voice)?.delivery !== "chat"))) return;
+    if (voice && ContentPublicationEntry.is(e) && (voice.delivery === "internal" || voice.delivery === "voice")) return;
     if (isVisibleNonVoiceEntry(e, this.#recov)) this.#flush();
   }
 
@@ -468,77 +458,6 @@ export function resolveVoiceCallGroupFromEntries(
   return tracker.resolveGroup(opts);
 }
 
-function extractBriefMetaLines(briefs: readonly (string | undefined)[]): { requests: string[]; facts: string[] } {
-  const requests = new Set<string>();
-  const facts = new Set<string>();
-  for (const b of briefs) {
-    if (!b) continue;
-    for (const raw of b.split("\n")) {
-      const line = raw.trim();
-      if (line.startsWith("已委派 ")) {
-        const v = line.slice("已委派 ".length).trim();
-        if (v) requests.add(v);
-      } else if (line.startsWith("已确认 ")) {
-        const v = line.slice("已确认 ".length).trim();
-        if (v) facts.add(v);
-      }
-    }
-  }
-  return { requests: [...requests].slice(-2), facts: [...facts].slice(-2) };
-}
-
-function combineSegmentBriefs(briefs: readonly (string | undefined)[], redact: (t: string) => string): string | undefined {
-  let userLine: { label: string; text: string; lowSignal: boolean } | undefined;
-  let replyLine: string | undefined;
-  let followUpLine: string | undefined;
-  const requests = new Set<string>();
-  const facts = new Set<string>();
-
-  for (const b of briefs) {
-    if (!b) continue;
-    for (const raw of b.split("\n")) {
-      const line = raw.trim();
-      if (!line) continue;
-      if (line.startsWith("需求 ") || line.startsWith("用户提到 ")) {
-        const label = line.startsWith("需求 ") ? "需求" : "用户提到";
-        const rawText = line.slice(label.length + 1).trim();
-        const deduped = splitVoiceBriefSentences(rawText);
-        const text = deduped.length ? deduped.join(" ") : rawText;
-        if (!text) continue;
-        const low = isLowSignalVoiceUserSentence(text);
-        if (!userLine || !low || userLine.lowSignal) {
-          userLine = { label: low ? "用户提到" : label, text, lowSignal: low };
-        }
-      } else if (line.startsWith("Kulo 回复 ")) {
-        const text = line.slice("Kulo 回复 ".length).trim();
-        if (text) replyLine = text;
-      } else if (line.startsWith("后续建议 ")) {
-        const text = line.slice("后续建议 ".length).trim();
-        if (text) followUpLine = text;
-      } else if (line.startsWith("已委派 ")) {
-        const text = line.slice("已委派 ".length).trim();
-        if (text) requests.add(text);
-      } else if (line.startsWith("已确认 ")) {
-        const text = line.slice("已确认 ".length).trim();
-        if (text) facts.add(text);
-      }
-    }
-  }
-
-  const lines = new Map<string, string>();
-  const add = (label: string, text?: string) => {
-    const key = text?.replace(/[。！？.!?]+$/, "");
-    if (text && key) lines.set(key, `${label} ${text}`);
-  };
-  if (userLine) add(userLine.label, userLine.text);
-  add("Kulo 回复", replyLine);
-  if (followUpLine && followUpLine !== replyLine) add("后续建议", followUpLine);
-  for (const r of [...requests].slice(-2)) add("已委派", r);
-  for (const f of [...facts].slice(-2)) add("已确认", f);
-  const combined = [...lines.values()].join("\n") || undefined;
-  return voiceBriefFields({ brief: combined }, redact).brief;
-}
-
 interface ItemCluster {
   items: ChatDisplayItem[];
   callIds: Set<string>;
@@ -547,27 +466,7 @@ interface ItemCluster {
   lastActivityAt: number;
 }
 
-function collectClusterTurns(
-  callIds: readonly string[],
-  items: readonly ChatDisplayItem[],
-  vTurns?: ReadonlyMap<string, readonly OrderedVoiceTurn[]>,
-): VoiceCallTranscriptTurn[] {
-  if (vTurns) {
-    const collected: OrderedVoiceTurn[] = [];
-    for (const cid of callIds) {
-      const list = vTurns.get(cid);
-      if (list) collected.push(...list);
-    }
-    if (collected.length) {
-      collected.sort((a, b) => (a.entryId ?? 0) - (b.entryId ?? 0));
-      return collected.map((x) => x.turn);
-    }
-  }
-  return items.flatMap((it) => it.voiceSummary?.turns ?? []);
-}
-
-function mergeItemCluster(cluster: ItemCluster, opts: ConsolidateVoiceCallOptions): ChatDisplayItem {
-  const red = opts.redact ?? redactSensitiveText;
+function mergeItemCluster(cluster: ItemCluster): ChatDisplayItem {
   const items = cluster.items;
   const anchor = items[0]!;
   const anchorSummary = anchor.voiceSummary!;
@@ -628,22 +527,6 @@ function mergeItemCluster(cluster: ItemCluster, opts: ConsolidateVoiceCallOption
   const consolidated = callIdList.length > 1;
   const callGroupId = explicitGroupId ?? (consolidated ? anchorCallId || undefined : undefined);
 
-  const allTurns = collectClusterTurns(callIdList, items, opts.vTurns);
-  const hasCompleteTurns = allTurns.length > 0 && allTurns.length >= turnCount;
-  const turns = hasCompleteTurns && allTurns.length <= 32 ? allTurns : undefined;
-
-  let brief: string | undefined;
-  if (items.length === 1) {
-    brief = voiceBriefFields({ brief: anchorSummary.brief }, red).brief;
-  } else if (hasCompleteTurns) {
-    const completeHighlights = allTurns.filter((t) => !t.incomplete).map((t) => ({ role: t.role, text: t.text }));
-    const metaLines = extractBriefMetaLines(items.map((it) => it.voiceSummary?.brief));
-    brief = buildVoiceCallBrief(completeHighlights, red, metaLines)
-      ?? combineSegmentBriefs(items.map((it) => it.voiceSummary?.brief), red);
-  } else {
-    brief = combineSegmentBriefs(items.map((it) => it.voiceSummary?.brief), red);
-  }
-
   const summaryView: VoiceCallSummaryView = compact({
     callId: anchorCallId,
     callGroupId,
@@ -654,22 +537,13 @@ function mergeItemCluster(cluster: ItemCluster, opts: ConsolidateVoiceCallOption
     delegatedTicketIds,
     startedAt,
     endedAt,
-    turns,
+    hasActivity: !turnCount && !delegatedTicketIds.length ? true as const : undefined,
     video,
     resumed,
     usage,
-    brief,
   });
 
-  const text = formatVoiceCallSummaryText({
-    durationMs,
-    turnCount,
-    delegatedTicketIds,
-    video,
-    resumed,
-    usage,
-    brief,
-  });
+  const text = formatVoiceCallSummaryText(summaryView);
 
   return compact({
     ...anchor,
@@ -691,7 +565,7 @@ export function consolidateVoiceCallSummaries(
 
   const flush = () => {
     if (!cluster) return;
-    out.push(mergeItemCluster(cluster, opts));
+    out.push(mergeItemCluster(cluster));
     cluster = undefined;
   };
 
@@ -712,8 +586,7 @@ export function consolidateVoiceCallSummaries(
     const end = rawEnd !== undefined
       ? (start > 0 ? Math.max(start, rawEnd) : rawEnd)
       : (start > 0 ? start + dur : posNum(item.createdAt) ?? 0);
-    const knownTurns = (cid ? opts.vTurns?.get(cid) : undefined) ?? s.turns;
-    const empty = isEmptyVoiceCallSummary({ ...s, turns: knownTurns });
+    const empty = isEmptyVoiceCallSummary(s);
 
     if (empty) {
       if (cluster && cluster.projectScope === scope && !hasConflictingGroup(cluster, cid, gid)) {

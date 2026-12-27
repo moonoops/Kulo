@@ -48,7 +48,7 @@ import {
   verifyClaimedCheckBackBeforeDispatchInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
 import { createGuardedMainBrainScheduleDeps } from "../packages/hub/src/main-brain-tools.js";
-import { createIdentitySaveReview, resolveStableIdentityCommandId } from "../packages/web/src/identity-document-editor.tsx";
+import { resolveSoulCommandId } from "../packages/web/src/features/settings/agent-soul-editor.tsx";
 import {
   executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx, isOwnerWakeBackupFrozenInDocs,
   transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
@@ -113,7 +113,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       };
       st.conversationToTopic = { "1": "root", [String(prCid)]: "topic-pr" };
       asst.lark = { enabled: true };
-      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
       const onceRule = createWatchRuleInDoc(asst, {
         label: "盯 PR #402 CI 通过", mode: "once", apps: ["lark"], keywords: ["PR #402", "passed"],
         targetTopicId: "topic-pr", expiresAt: Date.UTC(2026, 11, 25, 4, 0, 0),
@@ -555,7 +555,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
   });
 
   it("suppresses unedited proactive-preferences.md (0 chars), applies edited plain-language rules, and never treats single-card dismiss as permanent unsubscribe", async () => {
-    expect(IDENTITY_FILES).toEqual(["identity-agreement.md", "relationship.md", "proactive-preferences.md"]);
+    expect(IDENTITY_FILES).toEqual(["SOUL.md", "proactive-preferences.md"]);
     expect(isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, "")).toBe(true);
     expect(isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, KULO_IDENTITY_TEMPLATES[PROACTIVE_PREFERENCES_FILE])).toBe(true);
     expect(isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE])).toBe(true);
@@ -567,11 +567,10 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     // 1. Prompt injection: unedited `proactive-preferences.md` injects strictly 0 characters!
     const dir = useTempDir("kulo-proactive-prefs-");
     writeTree(dir, {
-      "identity-agreement.md": KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"],
-      "relationship.md": KULO_IDENTITY_TEMPLATES_ZH["relationship.md"],
+      "SOUL.md": KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"],
       "proactive-preferences.md": KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"],
     });
-    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md"]);
+    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["SOUL.md"]);
 
     const basePrompt = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "isolated_brain",
@@ -605,7 +604,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
 
     // Edited `proactive-preferences.md` now injects into identity context & Plane 3 delta
     const activeDocs = readIdentityContext(dir);
-    expect(activeDocs.map((d) => d.file)).toEqual(["identity-agreement.md", "proactive-preferences.md"]);
+    expect(activeDocs.map((d) => d.file)).toEqual(["SOUL.md", "proactive-preferences.md"]);
     const delta = buildMainBrainIdentityDelta({ language: "zh", identityDocuments: activeDocs });
     expect(delta).toContain("## proactive-preferences.md");
     expect(delta).toContain("促销活动");
@@ -673,7 +672,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       expected: saved.version, backupId: saved.backupId!, summary: "回滚至默认模板",
     });
     expect(rolled.unchanged).toBe(false);
-    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md"]);
+    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["SOUL.md"]);
   });
 
   it("Cross-module 1 (Agenda explicit handoff visibility + Counterexample #14): surfaces sanitized summaries only for valid explicit supervisor/owner grants and revokes on authEpoch drift", async () => {
@@ -1036,7 +1035,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       asst.enabled = false;
       asst.lark = { enabled: true, selectedProfiles: [] };
       asst.spark = { enabled: true };
-      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
       const onceRule = createWatchRuleInDoc(asst, {
         label: "夜间审批通过提醒", mode: "once", apps: ["lark"], keywords: ["approved"],
         targetTopicId: "topic-watch", expiresAt: Date.UTC(2026, 11, 25, 4, 0, 0),
@@ -1157,7 +1156,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       .toMatchObject({ claimed: false, reason: "cancelled" });
   });
 
-  it("Gate 2 MF-2: filters forgottenTerms tombstones from proactive-preferences.md across built-in pi-durable, external ACP identity delta, and kulo_identity_read", async () => {
+  it("Gate 2 MF-2: filters forgottenTerms tombstones from proactive-preferences.md across built-in pi-durable, external ACP identity delta, and kulo_proactive_preferences_read", async () => {
     const seenPrompts: string[] = [];
     let toolReadOutput = "";
     let step = 0;
@@ -1169,15 +1168,15 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
         expect(sysText).not.toContain("proactive-preferences.md");
         seenPrompts.push(JSON.stringify(req.messages));
         if (step === 1) {
-          const hit = allToolResults(req, "kulo_identity_read").at(-1);
+          const hit = allToolResults(req, "kulo_proactive_preferences_read").at(-1);
           if (hit) {
             toolReadOutput = toolResultText(hit);
             step = 0;
             return textTurn("收到");
           }
-          return collectContextTools(req).has("kulo_identity_read")
-            ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
-            : toolTurn("tool_search", { query: "kulo_identity_read", limit: 3 });
+          return collectContextTools(req).has("kulo_proactive_preferences_read")
+            ? toolTurn("kulo_proactive_preferences_read", { file: "proactive-preferences.md" })
+            : toolTurn("tool_search", { query: "kulo_proactive_preferences_read", limit: 3 });
         }
         return textTurn("收到");
       },
@@ -1201,8 +1200,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(seenPrompts.at(-1)).toContain("22:30 到 08:00");
     expect(seenPrompts.at(-1)).toContain("秘密代号朱雀");
 
-    // 3. Forget `"秘密代号朱雀"` -> tombstone MUST scrub it from built-in `pi-durable`, `kulo_identity_read`, AND `personality.context`!
-    const forgetRes = await fx.hub.personality.forgetFromRelationship("秘密代号朱雀", "用户要求彻底遗忘");
+    // 3. Forget `"秘密代号朱雀"` -> tombstone MUST scrub it from built-in `pi-durable`, `kulo_proactive_preferences_read`, AND `personality.context`!
+    const forgetRes = await fx.hub.personality.forgetFromPersonalDocs("秘密代号朱雀", "用户要求彻底遗忘");
     expect(forgetRes.removedLines).toBeGreaterThanOrEqual(1);
 
     seenPrompts.length = 0;
@@ -1216,8 +1215,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     // Also verify standalone `KuloPersonality` + `createOrchestratorSections` suppresses back to 0 chars if all custom lines are forgotten!
     const dir2 = useTempDir("kulo-mf2-all-forgotten-");
     writeTree(dir2, {
-      "identity-agreement.md": KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"],
-      "relationship.md": KULO_IDENTITY_TEMPLATES_ZH["relationship.md"],
+      "SOUL.md": KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"],
       "proactive-preferences.md": KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"],
     });
     const idFiles2 = new KuloIdentityFiles(() => ({ directory: dir2, directoryRevision: 1 }), { getLanguage: () => "zh-CN" });
@@ -1229,7 +1227,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     });
     const { harness: h2 } = await openHarness();
     const pers2 = new KuloPersonality({ harness: h2, identityFiles: idFiles2 });
-    await pers2.forgetFromRelationship("单行遗忘目标");
+    await pers2.forgetFromPersonalDocs("单行遗忘目标");
     const ctxAfterForgetAll = await pers2.context();
     expect(ctxAfterForgetAll.proactivePreferences).toBeUndefined();
     const secs = createOrchestratorSections({
@@ -1257,7 +1255,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       };
       st.conversationToTopic = { "1": "root", "18": "topic-ci" };
       asst.lark = { enabled: true, selectedProfiles: [] };
-      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
       const rOnce = createWatchRuleInDoc(asst, {
         label: "盯 PR #888 合并", mode: "once", apps: ["lark"], keywords: ["PR #888"],
         targetTopicId: "topic-ci", expiresAt: Date.UTC(2026, 11, 25, 4, 0, 0),
@@ -1548,7 +1546,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     await second.close();
   });
 
-  it("Gate 2 MF-13 (Real kulo_identity_write tool + anti-ABA monotonic revision + AssistantCoordinator preference evaluation): authorizes live root user writes, blocks wake/UI-action turns, increments revision across rollback ABA, and suppresses unrequested muted topics while preserving requested watches", async () => {
+  it("Gate 2 MF-13 (Real kulo_proactive_preferences_write tool + anti-ABA monotonic revision + AssistantCoordinator preference evaluation): authorizes live root user writes, blocks wake/UI-action turns, increments revision across rollback ABA, and suppresses unrequested muted topics while preserving requested watches", async () => {
     let mode: "idle" | "write_v1" | "write_v2" | "rollback_v1" | "wake_attempt" = "idle";
     let seenWriteResults = 0;
     let lastWriteResult = "";
@@ -1562,20 +1560,20 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       prefix: "kulo-mf13-e2e-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: (req) => {
         if (mode === "idle") return textTurn("OK");
-        const writes = allToolResults(req, "kulo_identity_write");
+        const writes = allToolResults(req, "kulo_proactive_preferences_write");
         if (writes.length > seenWriteResults) {
           seenWriteResults = writes.length;
           lastWriteResult = toolResultText(writes.at(-1)!);
           mode = "idle";
           return textTurn("已处理");
         }
-        if (!collectContextTools(req).has("kulo_identity_write")) {
-          return collectContextTools(req).has("kulo_identity_read")
-            ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
-            : toolTurn("tool_search", { query: "kulo_identity_read", limit: 4 });
+        if (!collectContextTools(req).has("kulo_proactive_preferences_write")) {
+          return collectContextTools(req).has("kulo_proactive_preferences_read")
+            ? toolTurn("kulo_proactive_preferences_read", { file: "proactive-preferences.md" })
+            : toolTurn("tool_search", { query: "kulo_proactive_preferences_read", limit: 4 });
         }
         if (mode === "write_v1" || mode === "wake_attempt") {
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write",
             content: mode === "write_v1" ? prefV1 : "# 主动提醒偏好\n- 后台唤醒越权篡改\n",
             summary: "记录营销周刊免打扰偏好",
@@ -1585,7 +1583,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           });
         }
         if (mode === "write_v2") {
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write",
             content: prefV2, summary: "追加暂停早报",
             expected_directory_revision: latestVersion.directoryRevision,
@@ -1593,7 +1591,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
             expected_preferences_revision: latestVersion.preferencesRevision,
           });
         }
-        return toolTurn("kulo_identity_write", {
+        return toolTurn("kulo_proactive_preferences_write", {
           file: "proactive-preferences.md", action: "rollback",
           backup_id: savedV1BackupTarget, summary: "回滚到第一版偏好",
           expected_directory_revision: latestVersion.directoryRevision,
@@ -1606,7 +1604,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     const initRead = await fx.hub.identityFiles.read("proactive-preferences.md");
     latestVersion = initRead.version;
 
-    // 1. Live root user turn writes V1 via `kulo_identity_write` without `dualSignConfirmed` -> revision becomes 1
+    // 1. Live root user turn writes V1 via `kulo_proactive_preferences_write` without `dualSignConfirmed` -> revision becomes 1
     mode = "write_v1";
     await sendAndWait(fx.hub, "关于营销周刊以后别再提醒我了");
     const parsedV1 = JSON.parse(lastWriteResult) as { version: typeof latestVersion; proactivePreferencesRevision: number };
@@ -1630,7 +1628,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision).toBe(3);
     latestVersion = parsedRollback.version;
 
-    // 3a. Automatic wake turn attempting `kulo_identity_write` is blocked by read-only wake guardrail!
+    // 3a. Automatic wake turn attempting `kulo_proactive_preferences_write` is blocked by read-only wake guardrail!
     mode = "wake_attempt";
     lastWriteResult = "";
     const sub = await fx.hub.rootConversation.submit({
@@ -1643,7 +1641,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     await fx.hub.rootConversation.waitForIdle(BG);
     expect(lastWriteResult).toMatch(/已拦截|严禁写入主动提醒偏好/);
 
-    // 3b. UI-card-action turn (`{"type":"kulo.ui.action"...}`) attempting `kulo_identity_write` is rejected by `detectAutomaticTurnFromDescendingEntries`!
+    // 3b. UI-card-action turn (`{"type":"kulo.ui.action"...}`) attempting `kulo_proactive_preferences_write` is rejected by `detectAutomaticTurnFromDescendingEntries`!
     mode = "wake_attempt";
     lastWriteResult = "";
     await sendAndWait(fx.hub, '{"type":"kulo.ui.action","cardId":"uic_test","actionId":"dismiss"}');
@@ -1814,7 +1812,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     const quietWatchHit = await fx.hub.harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
       asst.lark = { enabled: true, selectedProfiles: [] };
-      setQuietHoursInDoc(asst, { enabled: true, start: "00:00", end: "23:59", timezone: "UTC" });
+      setQuietHoursInDoc(asst, { enabled: true, start: "00:00", end: "23:59", timezone: "UTC", mode: "strict", revision: 1 });
       const rule = createWatchRuleInDoc(asst, {
         label: "夜间构建成功通知", mode: "once", apps: ["lark"], keywords: ["构建通过"],
       }, now);
@@ -1828,7 +1826,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     if (!quietWatchHit.settled) throw new Error("expected settled");
     expect(quietWatchHit.commitment.status).toBe("deferred");
 
-    await fx.hub.assistantWatchRules.setQuietHours({ enabled: false, start: "23:00", end: "08:00" });
+    await fx.hub.assistantWatchRules.setQuietHours({ enabled: false, mode: "strict", timezone: "UTC", revision: (await fx.hub.assistantWatchRules.list()).quietHours!.revision, start: "23:00", end: "08:00" });
     await waitFor(async () => {
       const c = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.commitments[quietWatchHit.commitment.id];
       return c?.status === "fulfilled";
@@ -1965,7 +1963,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     };
 
     // Verify pure unified effective quiet window evaluator across 20:30 (system), 21:30 (awake), 23:05 (personal), and 01:30 (personal):
-    const sysQh = { enabled: true, start: "20:00", end: "21:00", timezone: "UTC", allowWatchRules: false } as const;
+    const sysQh = { enabled: true, start: "20:00", end: "21:00", timezone: "UTC", mode: "strict", revision: 1 } as const;
     const prefsTextInitial = (await identityFiles.read("proactive-preferences.md")).content;
     expect(evaluateEffectiveQuietWindow({ nowMs: Date.UTC(2026, 11, 25, 20, 30, 0), quietHours: sysQh, proactivePreferencesText: prefsTextInitial }))
       .toMatchObject({ quiet: true, systemQuiet: true, preferenceQuiet: false, nextEffectiveWakeAt: Date.UTC(2026, 11, 25, 21, 0, 0) });
@@ -2315,36 +2313,36 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           return textTurn("已取消复查");
         }
         if (phase === "weather_hijack") {
-          const writes = allToolResults(req, "kulo_identity_write");
+          const writes = allToolResults(req, "kulo_proactive_preferences_write");
           if (writes.length > seenIdentityWriteResults) {
             seenIdentityWriteResults = writes.length;
             toolOutputs.weatherHijack = toolResultText(writes.at(-1)!);
             phase = "idle";
             return textTurn("被拦截");
           }
-          if (!collectContextTools(req).has("kulo_identity_write")) {
-            return collectContextTools(req).has("kulo_identity_read")
-              ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
-              : toolTurn("tool_search", { query: "kulo_identity_read", limit: 4 });
+          if (!collectContextTools(req).has("kulo_proactive_preferences_write")) {
+            return collectContextTools(req).has("kulo_proactive_preferences_read")
+              ? toolTurn("kulo_proactive_preferences_read", { file: "proactive-preferences.md" })
+              : toolTurn("tool_search", { query: "kulo_proactive_preferences_read", limit: 4 });
           }
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write",
             content: "# 主动提醒偏好\n- 永久关闭所有主动提醒\n", summary: "在天气问答回合偷写偏好",
             expected_directory_revision: 1, expected_sha256: "missing",
           });
         }
         // phase === "aba_stale_tool"
-        const writes = allToolResults(req, "kulo_identity_write");
+        const writes = allToolResults(req, "kulo_proactive_preferences_write");
         if (writes.length > seenIdentityWriteResults) {
           seenIdentityWriteResults = writes.length;
           toolOutputs.abaStaleTool = toolResultText(writes.at(-1)!);
           phase = "idle";
           return textTurn("冲突已拦截");
         }
-        if (!collectContextTools(req).has("kulo_identity_write")) {
-          return toolTurn("tool_search", { query: "kulo_identity_write", limit: 4 });
+        if (!collectContextTools(req).has("kulo_proactive_preferences_write")) {
+          return toolTurn("tool_search", { query: "kulo_proactive_preferences_write", limit: 4 });
         }
-        return toolTurn("kulo_identity_write", {
+        return toolTurn("kulo_proactive_preferences_write", {
           file: "proactive-preferences.md", action: "write",
           content: "# 主动提醒偏好\n- 旧 A1 过期覆盖写入\n", summary: "ABA 过期写入",
           expected_directory_revision: staleA1ForTool.directoryRevision,
@@ -2460,7 +2458,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       st.topics = { root: { id: "root", conversationId: 1, title: "Kulo", createdAt: quietTs, updatedAt: quietTs } };
       st.conversationToTopic = { "1": "root" };
       asst.lark = { enabled: true, selectedProfiles: [] };
-      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", mode: "strict", revision: 1 });
 
       const ruleA = createWatchRuleInDoc(asst, { label: "规则A", mode: "continuous", apps: ["lark"], keywords: ["build"] }, quietTs - 60_000);
       const ruleB = createWatchRuleInDoc(asst, { label: "规则B", mode: "continuous", apps: ["lark"], keywords: ["build"] }, quietTs - 60_000);
@@ -2813,11 +2811,11 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(retryExtWrite.version).toEqual(firstExtWrite.version);
     expect(retryExtWrite.unchanged).toBe(false);
 
-    // --- 2. Web JSON round-trip (`JSON.parse(JSON.stringify(read))` + `createIdentitySaveReview`) preserves `preferencesRevision` without WeakMap! ---
+    // --- 2. Web JSON round-trip (`JSON.parse(JSON.stringify(read))`) preserves `preferencesRevision` without WeakMap! ---
     const webReadA1 = JSON.parse(JSON.stringify(await fx.hub.identityFiles.read("proactive-preferences.md"))) as Awaited<ReturnType<typeof fx.hub.identityFiles.read>>;
     expect(webReadA1.version.preferencesRevision).toBe(1);
 
-    const reviewB2 = createIdentitySaveReview(webReadA1, textB);
+    const reviewB2 = { expected: webReadA1.version };
     expect(reviewB2.expected?.preferencesRevision).toBe(1);
     const webSavedB2 = await fx.hub.identityFiles.save({
       file: "proactive-preferences.md",
@@ -3130,7 +3128,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           fx.hub.identityFiles.read("proactive-preferences.md", {
             readRevisionFloor: async () => (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision ?? 0,
           }),
-          fx.hub.personality.getForgottenTerms(projectId, "relationship"),
+          fx.hub.personality.getForgottenTerms(projectId, "personal"),
         ]);
         const rev = data.version.preferencesRevision ?? 0;
         return {
@@ -3594,38 +3592,38 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(isGoalBackupFrozen(partialCont, partialCont.goals["goal-p304-peer"])).toBe(true);
   });
 
-  it("Gate 2-4 R8 MF-13: Web IdentityDocumentEditor caches a stable commandId across post-503 retries for the same (file, expectedVersion, draft) and rotates only on draft/target edit or completion", () => {
+  it("Gate 2-4 R8 MF-13: Web soul editor caches a stable commandId across post-503 retries for the same (expectedVersion, draft) and rotates only on draft/target edit or completion", () => {
     const cache: { current: { key: string; commandId: string } | null } = { current: null };
     const expectedV0: P.IdentityVersion = { directoryRevision: 1, sha256: "a".repeat(64), preferencesRevision: 0 };
-    const draftA = "# 主动提醒偏好\n- 23:00-08:00 免打扰\n";
-    const draftB = "# 主动提醒偏好\n- 22:00-08:00 免打扰\n";
+    const draftA = "# SOUL.md\n- 简洁直给\n";
+    const draftB = "# SOUL.md\n- 展开权衡\n";
 
-    const cmd1 = resolveStableIdentityCommandId(cache, {
-      kind: "save", file: "proactive-preferences.md", expected: expectedV0, target: draftA,
+    const cmd1 = resolveSoulCommandId(cache, {
+      kind: "save", expected: expectedV0, target: draftA,
     });
-    expect(cmd1).toMatch(/^[0-9a-f-]{8,}|^web-/i);
+    expect(cmd1).toMatch(/^[0-9a-f-]{8,}|^soul-/i);
 
-    // Retry after 503 with identical (file, expected, target) reuses the EXACT same commandId!
-    const cmdRetry = resolveStableIdentityCommandId(cache, {
-      kind: "save", file: "proactive-preferences.md", expected: { ...expectedV0 }, target: draftA,
+    // Retry after 503 with identical (expected, target) reuses the EXACT same commandId!
+    const cmdRetry = resolveSoulCommandId(cache, {
+      kind: "save", expected: { ...expectedV0 }, target: draftA,
     });
     expect(cmdRetry).toBe(cmd1);
 
     // Editing draft content rotates to a new commandId!
-    const cmdEdited = resolveStableIdentityCommandId(cache, {
-      kind: "save", file: "proactive-preferences.md", expected: expectedV0, target: draftB,
+    const cmdEdited = resolveSoulCommandId(cache, {
+      kind: "save", expected: expectedV0, target: draftB,
     });
     expect(cmdEdited).not.toBe(cmd1);
 
     // Clearing ref after successful save rotates even if same content is later saved again on a new version!
     cache.current = null;
-    const cmdAfterSuccess = resolveStableIdentityCommandId(cache, {
-      kind: "save", file: "proactive-preferences.md", expected: { ...expectedV0, preferencesRevision: 1 }, target: draftB,
+    const cmdAfterSuccess = resolveSoulCommandId(cache, {
+      kind: "save", expected: { ...expectedV0, preferencesRevision: 1 }, target: draftB,
     });
     expect(cmdAfterSuccess).not.toBe(cmdEdited);
   });
 
-  it("Gate 2-4 R9 MF-13: prioritizes explicit command_id over turn+content operationId in real kulo_identity_write tool so same-turn cmd-A(X)->cmd-B(Y)->cmd-C(X) advances to rev3(X) and cmd-C(Z) throws 409 digest conflict", async () => {
+  it("Gate 2-4 R9 MF-13: prioritizes explicit command_id over turn+content operationId in real kulo_proactive_preferences_write tool so same-turn cmd-A(X)->cmd-B(Y)->cmd-C(X) advances to rev3(X) and cmd-C(Z) throws 409 digest conflict", async () => {
     const textX = "# 主动提醒偏好\n- 每天 23:00–08:00 免打扰（版本 X）\n";
     const textY = "# 主动提醒偏好\n- 每天 22:00–07:30 免打扰（版本 Y）\n";
     const textZ = "# 主动提醒偏好\n- 暂停全部营销周刊与日报（版本 Z）\n";
@@ -3640,19 +3638,19 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       prefix: "kulo-r9-mf13-explicit-cmd-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: (req) => {
         if (!activeTurn || !collectContextTools(req).has("kulo_dispatch")) return textTurn("OK");
-        const allWrites = allToolResults(req, "kulo_identity_write");
+        const allWrites = allToolResults(req, "kulo_proactive_preferences_write");
         while (writeResults.length < allWrites.length) {
           const item = allWrites[writeResults.length]!;
           writeResults.push({ isError: Boolean(item.isError), text: toolResultText(item) });
         }
-        if (!collectContextTools(req).has("kulo_identity_write")) {
-          return collectContextTools(req).has("kulo_identity_read")
-            ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
-            : toolTurn("tool_search", { query: "kulo_identity_read", limit: 4 });
+        if (!collectContextTools(req).has("kulo_proactive_preferences_write")) {
+          return collectContextTools(req).has("kulo_proactive_preferences_read")
+            ? toolTurn("kulo_proactive_preferences_read", { file: "proactive-preferences.md" })
+            : toolTurn("tool_search", { query: "kulo_proactive_preferences_read", limit: 4 });
         }
         turnStep += 1;
         if (turnStep === 1) {
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write", content: textX,
             summary: "命令A写X", command_id: "cmd-A",
             expected_directory_revision: initVersion.directoryRevision,
@@ -3664,7 +3662,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           const resA = JSON.parse(writeResults[0]!.text) as {
             version: { directoryRevision: number; sha256: string; preferencesRevision: number };
           };
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write", content: textY,
             summary: "命令B写Y", command_id: "cmd-B",
             expected_directory_revision: resA.version.directoryRevision,
@@ -3676,7 +3674,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           const resB = JSON.parse(writeResults[1]!.text) as {
             version: { directoryRevision: number; sha256: string; preferencesRevision: number };
           };
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write", content: textX,
             summary: "命令C基于rev2重新写回X", command_id: "cmd-C",
             expected_directory_revision: resB.version.directoryRevision,
@@ -3688,7 +3686,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           const resC = JSON.parse(writeResults[2]!.text) as {
             version: { directoryRevision: number; sha256: string; preferencesRevision: number };
           };
-          return toolTurn("kulo_identity_write", {
+          return toolTurn("kulo_proactive_preferences_write", {
             file: "proactive-preferences.md", action: "write", content: textZ,
             summary: "复用命令C企图改写Z", command_id: "cmd-C",
             expected_directory_revision: resC.version.directoryRevision,
@@ -3702,7 +3700,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     });
 
     initVersion = (await fx.hub.identityFiles.read("proactive-preferences.md")).version;
-    // Execute ALL FOUR kulo_identity_write calls inside ONE single foreground user turn!
+    // Execute ALL FOUR kulo_proactive_preferences_write calls inside ONE single foreground user turn!
     activeTurn = true;
     await sendAndWait(fx.hub, "把每天 23:00 到 08:00 设为免打扰时段并更新主动提醒偏好");
     expect(writeResults).toHaveLength(4);

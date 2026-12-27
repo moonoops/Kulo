@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import * as P from "@kulo/protocol";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
-import { asyncNoop, eq, is, len, makeProvider, makeProviderModel, makeTicket, makeTopic, mo, noop, rej } from "../../../test/helpers/fixtures";
-import { btn, has, ord, ssr } from "../../../test/helpers/ssr-harness";
+import { asyncNoop, eq, is, len, makeProvider, makeProviderModel, makeTicket, mo, noop } from "../../../test/helpers/fixtures";
+import { btn, has, ssr } from "../../../test/helpers/ssr-harness";
 import { KuloTaskProjection, KuloTaskReview, TaskStatus, TaskSubagents } from "../../kulo-tasks";
-import { AssistantRailSection, buildAssistantConfirmationReview, partitionAssistantItems, visibleAssistantItems } from "./assistant-rail-section";
+import { buildAssistantConfirmationReview, visibleAssistantItems } from "./assistant-rail-section";
 import { QuotaResumePopover, TaskFailureActions, TaskQuotaActions, buildSameEngineResumeOptions } from "./quota-resume-popover";
 import * as tm from "./task-model";
 import { HandoffStage, StagedReview } from "./staged-review";
-import { KuloTaskRail, TaskDispatchCard, TaskRailClearAllAction, archiveTicketsBatch, buildClearAllDescription } from "./task-rail";
+import { ConversationTaskMessage, TaskDispatchCard } from "./task-rail";
+import { AssistantChatMessages } from "./assistant-chat-messages";
+import { conversationTickets } from "./use-conversation-updates";
 
 const recOf = (
   id: string, title: string, role: string, workerConversationId: number, extra: Partial<P.TicketRecord> = {},
@@ -210,7 +212,7 @@ describe("quota pause & run-health stuck UI", () => {
     eq(ssr(<QuotaResumePopover ticket={pinned} mode="quota" externalClients={externalClients} onResumeOverride={asyncNoop} />), "");
     for (const card of [pinned, { ...pinned, status: "running" as const, waiting: undefined, quotaPause: undefined,
       runHealthStuck: { kind: "doom_loop" as const, reason: "重复执行", at: 2 } }]) {
-      has(ssr(<KuloTaskRail tickets={[card]} externalClients={externalClients} onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />),
+      has(ssr(<ConversationTaskMessage ticket={card} now={Date.now()} externalClients={externalClients} onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />),
         ["重试", "停止"], noSwitch);
       const pending = recOf(card.id, card.title, card.role, 5, card);
       has(projOf(pending, "开发智能体", { externalClients }), ["重试", "停止"], noSwitch);
@@ -222,14 +224,14 @@ describe("quota pause & run-health stuck UI", () => {
     expect(buildSameEngineResumeOptions({ ticket: { ...unconfirmed, externalModelId: "gpt-5-codex" }, externalClients })[0]?.current).toBe(true);
   });
 
-  it.each(["quota", "stuck"] as const)("avoids restarting an unreachable worker from the rail and detail (%s)", mode => {
+  it.each(["quota", "stuck"] as const)("avoids restarting an unreachable worker from chat and detail (%s)", mode => {
     const handoff: P.TicketHandoffView = { stage: mode === "quota" ? "needs_input" : "running",
       actions: ["inspect", "stop"], runEpoch: 1, reworkCount: 0, evidence: "unverified" };
     const card: P.TicketCardView = { ...baseCard, handoff, ...(mode === "stuck" ? {
       status: "running", waiting: undefined, quotaPause: undefined,
       runHealthStuck: { kind: "doom_loop", reason: "重复执行", at: 2 },
     } as const : {}) };
-    const rail = () => ssr(<KuloTaskRail tickets={[card]} providers={providers} onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />);
+    const rail = () => ssr(<ConversationTaskMessage ticket={card} now={Date.now()} providers={providers} onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />);
     const detail = () => projOf(recOf(card.id, card.title, card.role, 5, card), "开发智能体", { providers });
     const recovery = mode === "quota" ? "换模型继续" : "换更强模型继续";
     for (const result of [rail(), detail()]) has(result, ["停止"], [recovery, "重试"]);
@@ -238,8 +240,8 @@ describe("quota pause & run-health stuck UI", () => {
     for (const result of [rail(), detail()]) has(result, [recovery], ["无法恢复原会话"]);
   });
 
-  it("renders quota and run-health stuck controls on rail, detail, standalone", () => {
-    has(ssr(<KuloTaskRail tickets={[baseCard]} providers={providers} externalClients={externalClients}
+  it("renders quota and run-health stuck controls in the conversation, detail, standalone", () => {
+    has(ssr(<ConversationTaskMessage ticket={baseCard} now={Date.now()} providers={providers} externalClients={externalClients}
       defaultProvider="openai" defaultModel="gpt-4o" onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />),
       ["额度暂停", 'data-attention="true"', "换模型继续", "重试", "停止"]);
 
@@ -248,7 +250,7 @@ describe("quota pause & run-health stuck UI", () => {
       runHealthStuck: { kind: "doom_loop", reason: "连续 5 轮重复", at: 3 },
     };
     is(tm.isTicketRunHealthStuck(stuckCard), true);
-    has(ssr(<KuloTaskRail tickets={[stuckCard]} providers={providers} onProject={noop} onResumeOverride={asyncNoop} />),
+    has(ssr(<ConversationTaskMessage ticket={stuckCard} now={Date.now()} providers={providers} onProject={noop} onResumeOverride={asyncNoop} />),
       ["换更强模型继续"]);
 
     const stuckRec = recOf("T-2", "停滞任务", "developer", 5, {
@@ -281,7 +283,7 @@ describe("task model & lifecycle", () => {
       handoff: { stage: "delivered", evidence: "reviewed", runEpoch: 1, reworkCount: 0, actions: ["inspect"] },
       latestReport: { state: "ready", summary: "缺少核验依据", at: Date.now() },
     });
-    const rail = ssr(<KuloTaskRail tickets={[card]} onProject={noop} />);
+    const rail = ssr(<ConversationTaskMessage ticket={card} now={Date.now()} onProject={noop} />);
     const detail = projOf(recOf(card.id, card.title, card.role, 5, card), "开发智能体");
     has(rail, ["已回报"], ["已交付"]);
     has(detail, ["已回报", "执行结果", "缺少核验依据"], ["交付结果", "已交付"]);
@@ -293,11 +295,10 @@ describe("task model & lifecycle", () => {
       resultDelivery: "withheld", resultReview: { state: "unread", key: "result-key" },
       latestReport: { state: "ready", summary: "private report", at: 1 },
     });
-    const rail = ssr(<KuloTaskRail tickets={[held]} activeTopicId="root" topicTitles={new Map([["other", "private topic"]])} onProject={noop} onArchive={noop} />);
+    const rail = ssr(<ConversationTaskMessage ticket={held} now={Date.now()} onProject={noop} onArchive={noop} />);
     has(rail, ["有一项结果待查看"], ["private", "result-key", "归档任务", "暂无后台任务"]);
     const dispatch = { ticketId: held.id, title: held.title, userSummary: held.userSummary, actionLabel: "任务" };
     has(ssr(<TaskDispatchCard dispatch={dispatch} liveTicket={held} onProject={noop} />), ["有一项结果待查看"], ["private", "result-key"]);
-    eq(ssr(<TaskRailClearAllAction tickets={[held]} onArchiveAll={noop} />), "");
     eq(tm.visibleTaskCards([held], 99_000_000, 1), [held]);
     eq(tm.visibleTaskCards([{ ...held, latestReport: undefined, resultReview: { state: "read", key: "result-key" } }], 99_000_000, 1), []);
   });
@@ -376,16 +377,7 @@ describe("task model & lifecycle", () => {
     }
   });
 
-  it("reconciles rows, recovery chains, topic groups, drafts & scroll", () => {
-    const cards = ["a", "b", "c", "d"].map((id) => tk(id));
-    eq(tm.reconcileTaskRows(cards.map((t) => ({ ticket: t, present: true, enter: false })),
-      [cards[0]!, cards[3]!], new Set()).map((r) => [r.ticket.id, r.present]),
-      [["a", true], ["b", false], ["c", false], ["d", true]]);
-    const old = tk("old", { status: "ready" });
-    eq(tm.reconcileTaskRows([{ ticket: old, present: false, enter: false }],
-      [tk("new"), { ...old, status: "running" }], new Set(["new"])).map((r) => [r.ticket.id, r.present, r.enter]),
-      [["new", true, true], ["old", true, false]]);
-
+  it("keeps recovery chains in their own project and preserves drafts and scroll", () => {
     const rec = { state: "recovering" as const, attempts: 1, startedAt: 1, deadlineAt: 600_001, rootTicketId: "A" };
     const a = tk("A", { status: "failed", originTopicId: "t1", projectId: "p1", createdAt: 1, recovery: rec });
     const b = tk("B", { status: "failed", originTopicId: "t1", projectId: "p1", createdAt: 2, supersedes: ["A"], recovery: rec });
@@ -401,21 +393,9 @@ describe("task model & lifecycle", () => {
       { ...b, projectId: undefined }, { ...c, projectId: undefined, supersedes: ["B", "OLD", "OTHER"] },
       tk("OTHER", { status: "failed", originTopicId: "t2" }),
     ];
-    eq(tm.expandClearAllTicketIds(all, tm.visibleTaskCards(all, 10, 3)), ["OTHER", "C", "B", "A"]);
-
-    const grouped = tm.groupVisibleTaskCards(tm.visibleTaskCards([
-      tk("r1", { originTopicId: undefined, status: "failed" }),
-      tk("o1", { originTopicId: "t2", createdAt: 3 }),
-      tk("r2", { originTopicId: "root", createdAt: 2 }),
-    ], 10, null), "root");
-    eq([grouped.current.map((t) => t.id), grouped.other.map((t) => t.id)], [["r1", "r2"], ["o1"]]);
-
-    const titles = tm.buildTopicTitleMap([
-      makeTopic({ id: "root", master: true, title: "默认" }),
-      makeTopic({ id: "t1", title: "财报" }),
-      makeTopic({ id: "del", title: "删", deletedAt: 5 }),
-    ], "Kulo · 主会话");
-    eq([titles?.get("root"), titles?.get("t1"), titles?.get("del")], ["Kulo · 主会话", "财报", undefined]);
+    eq(conversationTickets(all, "t1", 10, null).map(t => t.id), []);
+    eq(conversationTickets(all, "t2", 10, null).map(t => t.id), ["OTHER"]);
+    eq(conversationTickets([tk("fallback", { status: "failed" })], "root", 10).map(t => t.id), ["fallback"]);
 
     const [chat, task] = [tm.composerDraftKey("c1"), tm.composerDraftKey("c1", "t1")];
     const drafts = { [chat]: "原草稿", [task]: "补充" };
@@ -435,7 +415,7 @@ describe("task model & lifecycle", () => {
   });
 });
 
-describe("background task rail", () => {
+describe("conversation updates", () => {
   const card = makeTicket({
     id: "task-1", title: "主模型派发的任务标题", userSummary: "主模型给出的派单摘要", role: "developer", roleLabel: "开发智能体",
     status: "running", envId: "private-device-id", workspaceDir: "/project", originTopicId: "other-chat", createdAt: 1, updatedAt: 1,
@@ -446,8 +426,10 @@ describe("background task rail", () => {
     id, revision: 1, situationId: id, kind: "fyi", sourceApp: "com.electron.lark", sourceLabel: "飞书", envName: "MacBook",
     title: `提醒 ${id}`, summary: `摘要 ${id}`, createdAt: Date.now() - 60_000, updatedAt: Date.now() - 60_000, ...o,
   });
-  const rail = (props: Partial<Parameters<typeof KuloTaskRail>[0]> = {}) =>
-    ssr(<KuloTaskRail tickets={[]} onProject={noop} {...props} />);
+  const update = (ticket: P.TicketCardView, actions: Partial<Parameters<typeof ConversationTaskMessage>[0]> = {}) =>
+    ssr(<ConversationTaskMessage ticket={ticket} now={Date.now()} onProject={noop} {...actions} />);
+  const reminders = (items: P.AssistantItemView[]) =>
+    ssr(<AssistantChatMessages assistantItems={items} agentName="Kulo" connected onAssistantItemAction={asyncNoop} />);
 
   it("keeps a declined draft accessible without asking again and warns before discarding it", () => {
     const draft = cp("draft", { status: "ready", stagedDraft: true, completedAt: 1 });
@@ -455,36 +437,37 @@ describe("background task rail", () => {
     expect(tm.taskStatusLabel({ ...draft, resultDelivery: "withheld" })).toBe("结果未回传");
     expect(tm.taskNeedsAttention({ ...draft, cleanupPending: true })).toBe(true);
     expect(tm.taskHasExpired(draft, 40 * 3_600_000, 1)).toBe(false);
-    has(rail({ completedTaskDisplayHours: 1, tickets: [draft], onIgnore: asyncNoop }),
-      ["已拒绝，草稿已保留", 'data-tone="draft"', "暂存 ", `aria-label="丢弃并关闭任务：${card.title}"`],
+    has(update(draft, { onIgnore: asyncNoop }),
+      ["已拒绝，草稿已保留", 'data-tone="draft"', "kulo-task-ended-at", `aria-label="丢弃并关闭任务：${card.title}"`],
       ["待合入", 'data-attention="true"', 'data-tone="ask"']);
-    expect(buildClearAllDescription([draft], (zh) => zh)).toContain("1 项未合入改动将被丢弃");
   });
-  it("renders compact cards, tones, and gates actions", () => {
-    has(rail({ tickets: [card] }), [card.title, "运行中", "耗时 不到 1 分钟", 'data-tone="run"'],
-      [card.roleLabel, card.userSummary!, card.latestReport!.summary, "后台任务", "private-device-id", "other-chat", "kulo-task-enter", "kulo-task-ended-at"]);
-    has(rail({ completedTaskDisplayHours: null,
-      tickets: [cp(card.id, { status: "ready", externalAgentKind: "claude-code", completedAt: Date.now() })] }),
-      ["已完成", 'data-tone="done"', "kulo-task-card-timing", "kulo-task-duration", "kulo-task-ended-at", "完成 "]);
-    has(rail({ completedTaskDisplayHours: null,
-      tickets: [cp("stopped-1", { status: "stopped", stoppedAt: Date.now() - 86_400_000, accumulatedRunningMs: 25_000, startedRunningAt: undefined })] }),
-      ["已停止", "kulo-task-card-timing", "耗时 不到 1 分钟", "kulo-task-ended-at", "结束 "]);
-    has(rail({ completedTaskDisplayHours: 1,
-      tickets: [cp("staged-1", { status: "ready", pendingWorkspaceApply: true, completedAt: 1 })], onIgnore: asyncNoop }),
-      ["待合入", 'data-tone="ask"', 'data-attention="true"', `aria-label="丢弃并关闭任务：${card.title}"`]);
-    has(rail({ completedTaskDisplayHours: null,
-      tickets: [cp("u", { status: "ready", startedRunningAt: undefined, accumulatedRunningMs: undefined, completedAt: 1 })] }),
-      ["kulo-task-ended-at", "完成 "], ["kulo-task-duration"]);
+
+  it("only returns actionable or undelivered updates for their own conversation", () => {
+    const now = Date.now();
+    const rows = [
+      card, cp("soon", { status: "waiting", waiting: { reason: "time", since: 1 } }),
+      cp("user", { status: "waiting", waiting: { reason: "user", since: 1, detail: "还需要哪个城市？" } }),
+      cp("failure", { status: "failed" }),
+      cp("r", { status: "failed", recovery: { state: "recovering", attempts: 1, startedAt: 1, deadlineAt: now + 1000 } }),
+      cp("draft", { status: "ready", pendingWorkspaceApply: true, completedAt: 1 }),
+      cp("done", { status: "ready", completedAt: now }),
+      ...(["submitted", "inline", "pending"] as const).map(resultDelivery => cp(resultDelivery, { status: "ready", resultDelivery })),
+      cp("held", { status: "ready", resultReview: { state: "unread", key: "safe" }, resultDelivery: "withheld" }),
+      cp("elsewhere", { status: "blocked", originTopicId: "elsewhere" }),
+    ];
+    expect(conversationTickets(rows, "other-chat", now).map(r => r.id).sort()).toEqual(["done", "draft", "failure", "user"]);
+    expect(conversationTickets(rows, "root", now).map(r => r.id)).toEqual(["held"]);
+    expect(conversationTickets(rows, "elsewhere", now).map(r => r.id)).toEqual(["elsewhere"]);
+    expect(conversationTickets(rows, "unknown", now)).toEqual([]);
+    has(update(rows[2]!), ["还需要哪个城市？", "待确认"], ["private-device-id", "other-chat"]);
+    has(update(rows[5]!, { onIgnore: asyncNoop }), ["待合入", 'data-tone="ask"', "丢弃并关闭任务"]);
+    has(update(rows[6]!), ["已完成", "kulo-task-ended-at", "dateTime="], ["队友运行中"]);
     has(projOf(recOf("T-DONE", "已完成任务", "scout", 10, { status: "ready", completedAt: Date.now(), accumulatedRunningMs: 12_000 }), "侦察员"),
       ["用时 不到 1 分钟", "完成 "]);
 
-    const recHtml = rail({
-      tickets: [cp(card.id, { status: "failed", recovery: { state: "recovering", attempts: 1, startedAt: 1, deadlineAt: 600_001 } })],
-      onRetry: asyncNoop, onIgnore: asyncNoop,
-    });
-    has(recHtml, ["恢复中", 'data-state="recovering"', `aria-label="重试任务：${card.title}"`], ["data-attention"]);
-    for (const b of recHtml.match(/<button\b[\s\S]*?<\/button>/g) ?? []) len(b.match(/<button\b/g) ?? [], 1);
-
+    const failure = update(rows[3]!, {onRetry: asyncNoop, onIgnore: asyncNoop});
+    has(failure, ["重试任务", "忽略任务"]);
+    for (const b of failure.match(/<button\b[\s\S]*?<\/button>/g) ?? []) len(b.match(/<button\b/g) ?? [], 1);
     const failBtns = (connected: boolean, canQueueActions?: boolean, cleanupPending = false) =>
       ssr(<TaskFailureActions ticket={{ id: "f1", title: "验证消息交付", cleanupPending }} connected={connected}
         canQueueActions={canQueueActions} onRetry={asyncNoop} onIgnore={asyncNoop} />).match(/<button\b[^>]*>/g) ?? [];
@@ -495,56 +478,27 @@ describe("background task rail", () => {
     eq([retryBtn!.includes("disabled"), ignoreBtn!.includes("disabled")], [true, false]);
 
     const ready = cp(card.id, { status: "ready", completedAt: 1 });
-    const rOn = rail({ completedTaskDisplayHours: null, tickets: [ready], connected: false, canQueueActions: true, onArchive: asyncNoop });
-    const rOff = rail({ completedTaskDisplayHours: null, tickets: [ready], connected: false, canQueueActions: false, onArchive: asyncNoop });
-    const rBusy = rail({
-      completedTaskDisplayHours: null, tickets: [ready], connected: true, canQueueActions: true,
-      clearingAll: true, clearAllError: "部分任务删除失败，请重试。", onArchive: asyncNoop,
-    });
-    eq([rOn, rOff, rBusy].map((h) => btn(h, `归档任务：${card.title}`).includes("disabled")), [false, true, true]);
-    has(rBusy, ['class="kulo-task-rail-error" role="alert">部分任务删除失败，请重试。</p>']);
-
-    const cOn = ssr(<TaskRailClearAllAction completedTaskDisplayHours={null} tickets={[ready]} canQueueActions onArchiveAll={asyncNoop} />);
-    const cOff = ssr(<TaskRailClearAllAction completedTaskDisplayHours={null} tickets={[ready]} canQueueActions={false} onArchiveAll={asyncNoop} />);
-    has(cOn, ["kulo-window-control"]);
-    eq([btn(cOn, "一键全删所有任务卡片").includes("disabled"), btn(cOff, "一键全删所有任务卡片").includes("disabled"),
-      ssr(<TaskRailClearAllAction tickets={[]} onArchiveAll={asyncNoop} />),
-      ssr(<TaskRailClearAllAction completedTaskDisplayHours={1} tickets={[ready]} onArchiveAll={asyncNoop} />)], [false, true, "", ""]);
+    for (const enabled of [true, false]) {
+      const html = update(ready, { connected: false, canQueueActions: enabled, onArchive: asyncNoop });
+      expect(btn(html, `归档任务：${card.title}`).includes("disabled")).toBe(!enabled);
+    }
   });
 
-  it("formats clear-all, archives batch, pins assistant items, groups topics", async () => {
-    const t = (zh: string) => zh;
-    has(buildClearAllDescription([cp("r1"), cp("m1", { status: "ready", pendingWorkspaceApply: true }), cp("d1", { status: "ready" })], t),
-      ["全部 3 张任务卡片", "1 项进行中任务将被停止", "1 项未合入改动将被丢弃"]);
-    is(buildClearAllDescription([cp("a", { originTopicId: "topic-a", status: "ready" }),
-      cp("b", { originTopicId: "topic-a", status: "ready" })], t, "topic-a"), "将删除右侧全部 2 张任务卡片。");
-    has(buildClearAllDescription([cp("a", { originTopicId: "topic-a" }),
-      cp("b", { originTopicId: "topic-b", status: "ready" }), cp("c", { originTopicId: undefined, status: "ready" })], t, "topic-a"),
-      ["含当前话题 1 张、其他话题 2 张"]);
-
-    const seen: string[] = [];
-    await archiveTicketsBatch(["a", "b", "a"], async (id) => { seen.push(id); }, "fallback");
-    eq(seen, ["a", "b"]);
-    await rej(archiveTicketsBatch(["ok", "bad"], async (id) => { if (id === "bad") throw new Error("network down"); }, "fallback"), "network down");
-
+  it("renders assistant actions without exposing unrelated tickets or a bulk delete action", () => {
     const now = Date.now();
     const alert = mkAsst("asst-1", {
       kind: "alert", sourceApp: "com.apple.mail", sourceLabel: "邮件",
       envName: "MacBook Pro", title: "Q4 预算表待确认", primaryActionLabel: "展开讨论",
     });
-    const combined = rail({ tickets: [card], assistantItems: [alert], onAssistantItemAction: asyncNoop });
-    has(combined, [], ["仅完成规则检查"]);
-    has(rail({ assistantItems: [{ ...alert, rulesOnly: true }], onAssistantItemAction: asyncNoop }), ["仅完成规则检查"]);
-    has(combined, ['data-has-tasks="true"', "邮件 · MacBook Pro"]);
-    ord(combined, "kulo-assistant-rail-section", 'class="kulo-task-list"');
-    has(combined.slice(combined.indexOf('class="kulo-task-list"')), [], ['data-assistant-item-id="asst-1"']);
+    has(reminders([alert]), ["邮件 · MacBook Pro"], ["仅完成规则检查", "全部知道了", "一键全删"]);
+    has(reminders([{ ...alert, rulesOnly: true }]), ["仅完成规则检查"]);
 
     const baseAction = {
       actionId: "a1", kind: "lark_send_reply" as const, label: "确认发送", targetLabel: "群聊",
       previewText: "会议改期通知", driverId: "lark-cli" as const, operation: "send_reply", params: { chatId: "oc_1", text: "会议改期通知" },
     };
     const rDec = (pendingAction: P.AssistantItemView["pendingAction"]) =>
-      rail({ assistantItems: [{ ...alert, kind: "decision", primaryActionLabel: undefined, pendingAction }], onAssistantItemAction: asyncNoop });
+      reminders([{ ...alert, kind: "decision", primaryActionLabel: undefined, pendingAction }]);
     has(rDec(baseAction), ["会议改期通知", "查看全文"], [">确认发送<"]);
     has(rDec({ ...baseAction, executionState: "dispatched", dispatchedAt: now }), ["执行中…"], [">确认发送<", ">查看全文<"]);
     has(rDec({ ...baseAction, executionState: "unknown", lastError: "连接超时" }), ["连接超时", "查看全文"], [">确认发送<", ">已核对，收起<"]);
@@ -651,35 +605,11 @@ describe("background task rail", () => {
     eq(active.map((i) => i.id), ["dec-1", "ha-alert", "alert-1", "fyi-1", "fyi-2", "fyi-3", "fyi-4"]);
     is(visibleAssistantItems(items, now, new Set(["fyi-expired"])).some((i) => i.id === "fyi-expired"), true);
     is(visibleAssistantItems(items, now, new Set(), new Map([["fyi-1", 1]])).some((i) => i.id === "fyi-1"), false);
-    const collapsed = partitionAssistantItems(active, false, new Set(["fyi-2"]));
-    eq([collapsed.displayed.map((i) => i.id), collapsed.hiddenCount, collapsed.dismissibleItems.map((i) => i.id)],
-      [["dec-1", "ha-alert", "alert-1"], 4, ["ha-alert", "alert-1", "fyi-1", "fyi-3", "fyi-4"]]);
-    const decs = [1, 2, 3, 4].map((n) => mkAsst(`dec-${n}`, { kind: "decision", updatedAt: now - n * 1_000 }));
-    eq(partitionAssistantItems([...decs, mkAsst("extra")], false).displayed.map((i) => i.id),
-      ["dec-1", "dec-2", "dec-3", "dec-4"]);
-
-    has(rail({ assistantItems: items, onAssistantItemAction: asyncNoop }), ["还有 4 条提醒", "全部知道了"]);
-    has(rail({ assistantItems: [mkAsst("exp", { updatedAt: now - P.ASSISTANT_FYI_TTL_MS - 60_000 })], onAssistantItemAction: asyncNoop }),
-      ["暂无后台任务"]);
-
-    const rec = { state: "recovering" as const, attempts: 1, startedAt: 1, deadlineAt: 600_001, rootTicketId: "fail-1" };
-    has(rail({
-      tickets: [
-        cp("fail-1", { title: "首次尝试失败", status: "failed", originTopicId: "topic-a", recovery: rec }),
-        cp("rep-2", { title: "替代方案执行中", originTopicId: "topic-a", supersedes: ["fail-1"], recovery: rec }),
-      ],
-    }), ["替代方案执行中"], ["首次尝试失败", "恢复中"]);
-
-    const titles = new Map([["root", "Kulo · 主会话"], ["topic-a", "当前话题标题"], ["topic-b", "项目规划"]]);
-    has(rail({ tickets: [cp("c1", { title: "整理周报", originTopicId: "topic-a" })], activeTopicId: "topic-a", topicTitles: titles }),
-      [], ["kulo-task-group-header"]);
-    has(rail({
-      tickets: [
-        cp("c1", { title: "整理周报", originTopicId: "topic-a" }), cp("o1", { title: "核对账单", originTopicId: "topic-b" }),
-        cp("o2", { title: "未知来源", originTopicId: "secret-raw-topic-id" }), cp("r1", { title: "主会话任务", originTopicId: undefined }),
-      ],
-      activeTopicId: "topic-a", topicTitles: titles,
-    }), ['data-group="current"', 'data-group="other"', "项目规划", "Kulo · 主会话"], ["secret-raw-topic-id", "当前话题标题"]);
+    has(reminders(items), ["提醒 fyi-4", "提醒 dec-1"], ["提醒 fyi-expired", "全部知道了", "暂无后台任务"]);
+    const recovery = { state: "recovering" as const, attempts: 1, startedAt: 1, deadlineAt: 600_001, rootTicketId: "fail-1" };
+    expect(conversationTickets([
+      cp("fail-1", { status: "failed", recovery }), cp("rep-2", { supersedes: ["fail-1"], recovery }),
+    ], "other-chat", now)).toEqual([]);
 
     is(ssr(<TaskSubagents subagents={[]} />), "");
     const subs: P.SubagentCardView[] = [
@@ -689,18 +619,14 @@ describe("background task rail", () => {
     ];
     has(projOf(recOf("T1", "排查状态机", "architect", 10), "架构师", {}, subs, true),
       ["协作队友", "1 运行中", "侦察员 · 只读 · ×2", "开发者 · 可写"]);
-    has(rail({
-      tickets: [
-        cp("a", { subagentSummary: { running: 2, total: 3, revision: 1 } }),
-        cp("b", { status: "ready", subagentSummary: { running: 0, total: 3, revision: 2 } }),
-      ],
-    }), ["2 队友运行中"], ["0 队友运行中"]);
+    has(update(cp("a", { status: "blocked", subagentSummary: { running: 2, total: 3, revision: 1 } })), ["待确认"], ["队友运行中"]);
   });
 
   it("opens full-text confirmation modal independently without breaking title promote_to_topic click", async () => {
     const dom = createDomHarness();
     await dom.setup();
     try {
+      vi.stubGlobal("Image", window.Image);
       const longBody = `尊敬的合作伙伴：\n${"这是完整的 5000 字报价条款与核对明细。".repeat(240)}\n【末尾全文锚点：FULL-5000-TAIL】`;
       const item: P.AssistantItemView = {
         id: "dec-dom-1", revision: 2, situationId: "sit-dom-1", kind: "decision",
@@ -720,21 +646,7 @@ describe("background task rail", () => {
       };
       const onAction = vi.fn(async () => {});
       await dom.mount(
-        <AssistantRailSection
-          state={{
-            visibleItems: [item], busyIds: new Set(), setBusyIds: vi.fn(),
-            hoveredId: undefined, setHoveredId: vi.fn(), focusedId: undefined, setFocusedId: vi.fn(),
-            openMenuId: undefined, setOpenMenuId: vi.fn(),
-            optimisticDismissed: new Map(), setOptimisticDismissed: vi.fn(),
-          }}
-          now={10_000}
-          connected
-          hasTasks={false}
-          scrollRef={{ current: null }}
-          listRef={{ current: null }}
-          onAssistantItemAction={onAction}
-          onActionError={vi.fn()}
-        />,
+        <AssistantChatMessages assistantItems={[item]} connected agentName="Kulo" onAssistantItemAction={onAction} />,
       );
       expect(document.body.textContent).not.toContain("【末尾全文锚点：FULL-5000-TAIL】");
       expect(document.body.textContent).not.toContain("确认存为草稿");
@@ -755,6 +667,7 @@ describe("background task rail", () => {
     } finally {
       await dom.cleanup();
       dom.teardown();
+      vi.unstubAllGlobals();
     }
   });
 });

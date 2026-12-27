@@ -19,6 +19,7 @@ export const OngoingPauseUntilSchema = z.strictObject({
 }).refine(v => new Set(v.changes.map(item => item.id)).size === v.changes.length);
 
 export interface OngoingTask {
+  quietWarning?: string;
   id: string; version: string; source: "checkin" | "ticket" | "watch"; sourceId: string; title: string;
   status: "active" | "paused" | "running" | "stopping" | "completed" | "cancelled" | "expired";
   enabled: boolean; archived: boolean; independent: boolean; topicId?: string;

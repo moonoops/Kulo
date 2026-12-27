@@ -53,19 +53,13 @@ export function privateConnectionExecutor(m?: Member) {
     !!m.grantKey && (!m.assistant.mainBrain || P.isKuloMainBrainProvider(m.assistant.mainBrain.provider));
 }
 
-export function editableInformation(record: P.ConnectionRecordView | undefined) {
-  return record?.category === "information" && record.canReadInformation === true;
+export function connectionPermitted(record: P.ConnectionRecordView, privileged: boolean) {
+  return privileged || record.allAgentsAvailable === true;
 }
 
-export function connectionPermitted(record: P.ConnectionRecordView, privileged: boolean, grantedInformation = false) {
-  if (privileged) return true;
-  if (record.category === "information") return grantedInformation && record.canReadInformation === true;
-  return record.allAgentsAvailable === true;
-}
-
-export function requireAllowedConnection(manager: Manager, id: string, privileged: boolean, grantedInformation = false) {
+export function requireAllowedConnection(manager: Manager, id: string, privileged: boolean) {
   const rec = manager.getConnectionRecord(id);
-  if (!rec || !connectionPermitted(rec, privileged, grantedInformation)) {
+  if (!rec || !connectionPermitted(rec, privileged)) {
     throw Object.assign(new KuloHttpError(404, "connection_not_found", "此连接不可用或不存在。"), { connectionId: id });
   }
   return rec;
@@ -76,7 +70,7 @@ export function assignmentConnections(manager: Manager, ids: readonly string[], 
   expected?: Readonly<Record<string, number>>, privilegedOrigin = true) {
   if (ids.length && m?.previewOnly) throw new KuloHttpError(403, "connection_access_denied", "预览任务不能使用连接。");
   return Object.fromEntries(ids.map(id => {
-    const record = requireAllowedConnection(manager, id, privilegedOrigin && privateConnectionExecutor(m), privilegedOrigin);
+    const record = requireAllowedConnection(manager, id, privilegedOrigin && privateConnectionExecutor(m));
     if (expected && record.revision !== expected[id]) throw new KuloHttpError(403, "connection_access_revoked", "任务连接权限已变更。");
     return [id, record.revision];
   }));
@@ -98,6 +92,6 @@ export function liveTicketConnections(manager: Manager, t: Readonly<P.TicketReco
   if (!m || m.previewOnly || t.parentTicketId || !t.delegation || m.memberId !== t.agentAssignment?.agentId || m.memberId !== t.role) return [];
   return (t.connectionIds ?? []).filter(id => {
     const record = manager.getConnectionRecord(id);
-    return record && record.revision === t.connectionRevisions?.[id] && connectionPermitted(record, privateConnectionExecutor(m), true);
+    return record && record.revision === t.connectionRevisions?.[id] && connectionPermitted(record, privateConnectionExecutor(m));
   });
 }

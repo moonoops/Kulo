@@ -1,3 +1,4 @@
+import { PUSH_TTL as TTL, PushPermit, type AuthorizePushQuiet, type PushQuietLease } from "./push-quiet.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -30,8 +31,8 @@ export interface PushChannelsStoreOptions {
 }
 export interface PushChannelAlert {
   eventId: string; category: P.ApnsPushCategory; createdAt: number; destination?: P.ApnsPushDestination;
-  title?: string; subtitle?: string; summary?: string; dedupeKey?: string;
-  urgent?: boolean; breakthrough?: boolean; privateContext?: boolean; locale?: "zh" | "en";
+  title?: string; subtitle?: string; summary?: string; dedupeKey?: string; messageAt?: number;
+  urgent?: boolean; breakthrough?: boolean; privateContext?: boolean; locale?: "zh" | "en"; expiresAt?: number; quietLease?: PushQuietLease;
   authorize?: PushAuthorization;
 }
 export class PushChannelStoreError extends KuloHttpError {
@@ -65,6 +66,7 @@ type Policy = Pick<P.PushChannelConfig, "name" | "enabled" | "triggerMode" | "co
 type Material = Omit<P.TelegramPushChannelConfig, keyof Policy> | (Omit<P.BarkPushChannelConfig, keyof Policy | "deviceKey"> & { deviceKey?: string })
   | Omit<P.NtfyPushChannelConfig, keyof Policy> | Omit<P.WebhookPushChannelConfig, keyof Policy>;
 type RuntimeOpts = {
+  authorizeQuiet?: AuthorizePushQuiet;
   store: PushChannelsStore; requester: PushOutboundRequester; privacy: PushPrivacyPort;
   allowTelegramPreview?: (destination: P.ApnsPushDestination | undefined) => Promise<boolean>;
   getGlobalContentPreview: () => P.ApnsContentPreviewMode; getHubName: () => string; redact: (text: string) => string;
@@ -75,7 +77,6 @@ type Queue = { active: Map<AbortController, QueuedJob>; waiting: QueuedJob[] };
 type Projection = WebhookAdapterPayload & { urgent: boolean };
 
 const MAX_CHANNELS = 32;
-const TTL = 5 * 60_000;
 const optBarkKey = P.BarkPushChannelConfigSchema.partial({ deviceKey: true });
 const INTERRUPTED = { ok: false, code: "transport_error" } as const;
 const REVOKED = { ok: false, code: "outbound_blocked" } as const;
@@ -469,12 +470,20 @@ export class PushChannelsRuntime {
     this.#challenges = new TelegramChallenges(options.requester, this.#now,
       () => !this.#closed && !options.isHandoverBarrierActive(), () => this.store.deviceId);
   }
+  #testPermit(target: string) {
+    const now = this.#now();
+    return new PushPermit({ eventId: "test." + randomUUID(), category: "assistant_alert", test: true, createdAt: now },
+      target, this.#now, this.#opts.authorizeQuiet);
+  }
   async beginTelegram(owner: string, input: ReturnType<typeof P.TelegramBeginSchema.parse>) {
     const t = parseOr(P.TelegramBeginSchema, input, badInput);
     if (t.replace) this.store.requireTelegram(t.replace);
     if (!this.store.vaultAvailable) fail(503, "connection_vault_unavailable", "请先解锁凭据库。");
     this.store.rememberTelegramSecrets(t);
-    return this.#challenges.begin(owner, t, () => !t.replace || this.store.getView(t.replace.id)?.updatedAt === t.replace.updatedAt);
+    const permit = this.#testPermit("telegram:" + (t.replace?.id ?? "binding"));
+    if (!await permit.check()) fail(409, "quiet_hours", "免打扰时段内暂停发送验证码。");
+    return this.#challenges.begin(owner, t, () => !t.replace || this.store.getView(t.replace.id)?.updatedAt === t.replace.updatedAt,
+      consume => permit.check(consume));
   }
   async confirmTelegram(owner: string, input: ReturnType<typeof P.TelegramConfirmSchema.parse>) {
     const v = parseOr(P.TelegramConfirmSchema, input, badInput);
@@ -523,18 +532,29 @@ export class PushChannelsRuntime {
       destination: cfg.type === "webhook" && dst ? { ...dst } : undefined,
     });
   }
-  async #attempt(cfg: P.PushChannelConfig, req: PushChannelOutboundRequest, parent: AbortSignal, authorize?: PushAuthorization): Promise<Res> {
+  async #attempt(cfg: P.PushChannelConfig, req: PushChannelOutboundRequest, parent: AbortSignal, permit: PushPermit, authorize?: PushAuthorization): Promise<Res> {
     if (parent.aborted) return INTERRUPTED;
+    if (this.#opts.authorizeQuiet && !await permit.check()) return REVOKED;
     const timeoutMs = this.#opts.timeoutMs ?? 8_000;
     const maxResponseBytes = this.#opts.maxResponseBytes ?? 65_536;
     const to = new AbortController();
     const sig = AbortSignal.any([parent, to.signal]);
+    let vetoed = false;
+    const active = () => !sig.aborted && !this.#closed && !this.#opts.isHandoverBarrierActive() && permit.valid();
+    const final = async () => {
+      // A smart review can race a read, recipient change, or revocation.
+      const allowed = active() && (!authorize || await authorize()) && active() && await permit.check(true)
+        && (!permit.singleUse || !authorize || await authorize()) && active();
+      if (!allowed) vetoed = true;
+      return allowed;
+    };
     const timer = setTimeout(() => to.abort(), timeoutMs);
     const onFail = () => ({ ok: false, code: to.signal.aborted ? "timeout" : "transport_error" } as const);
     let res: PushOutboundHttpResult;
-    try { res = await raceAbort(() => this.#opts.requester({ ...req, timeoutMs, maxResponseBytes }, sig, authorize), sig, onFail); }
+    try { res = await raceAbort(() => this.#opts.requester({ ...req, timeoutMs, maxResponseBytes }, sig, final), sig, onFail); }
     catch { return onFail(); }
     finally { clearTimeout(timer); }
+    if (vetoed || permit.denied) return REVOKED;
     if (!res.ok) return compact({ ok: false as const, code: res.code, status: res.status });
     if (res.status < 200 || res.status >= 300) return { ok: false, code: "http_error", status: res.status };
     if (cfg.type === "telegram") return interpretTelegramResponse(cfg, res);
@@ -587,7 +607,7 @@ export class PushChannelsRuntime {
     this.#recent.record(keys, now);
     return true;
   }
-  async #deliver(original: ChannelMeta, a: PushChannelAlert, modes: readonly P.PushChannelTriggerMode[], sig: AbortSignal): Promise<Res> {
+  async #deliver(original: ChannelMeta, a: PushChannelAlert, modes: readonly P.PushChannelTriggerMode[], sig: AbortSignal, permit: PushPermit): Promise<Res> {
     const { id } = original;
     const active = () => !sig.aborted && this.#canDispatch(a);
     if (a.authorize && !await a.authorize()) return REVOKED;
@@ -599,19 +619,19 @@ export class PushChannelsRuntime {
     const input = previewAllowed ? a : { ...a, privateContext: true };
     const proj = this.#project(ch.config, input);
     const req = makeReq(ch.config, proj, this.#now());
-    if (ch.config.type === "telegram") {
-      if (original.updatedAt !== ch.meta.updatedAt) return REVOKED;
-      const authorize = async () => {
-        if (a.authorize && !await a.authorize()) return false;
-        if (proj.contentPreview !== "none" && this.#opts.allowTelegramPreview && !await this.#opts.allowTelegramPreview(a.destination)) return false;
-        const cur = this.store.getResolvedChannel(id);
-        return active() && cur?.config?.type === "telegram" && cur.meta.updatedAt === original.updatedAt &&
-          subscribed(cur, a.category, modes) && isDeepStrictEqual(this.#project(cur.config, input), proj);
-      };
-      return this.#attempt(ch.config, req, sig, authorize);
-    }
-    const first = await this.#attempt(ch.config, req, sig, a.authorize);
-    if (!isRetryable(first) || !active()) return first;
+    const sentTo = ch.config;
+    const authorize = async () => {
+      if (a.authorize && !await a.authorize()) return false;
+      if (sentTo.type === "telegram" && proj.contentPreview !== "none" && this.#opts.allowTelegramPreview
+        && !await this.#opts.allowTelegramPreview(a.destination)) return false;
+      const cur = this.store.getResolvedChannel(id);
+      return active() && !!cur?.config && cur.meta.updatedAt === original.updatedAt
+        && subscribed(cur, a.category, modes) && isDeepStrictEqual(targetKey(cur.config), targetKey(sentTo))
+        && isDeepStrictEqual(this.#project(cur.config, input), proj);
+    };
+    if (original.updatedAt !== ch.meta.updatedAt && (ch.config.type === "telegram" || permit.singleUse)) return REVOKED;
+    const first = await this.#attempt(ch.config, req, sig, permit, authorize);
+    if (ch.config.type === "telegram" || permit.consumed || !isRetryable(first) || !active()) return first;
     const ms = this.#opts.retryDelayMs ?? 1_000;
     if (ms > 0) {
       try { await delay(ms, undefined, { signal: sig }); }
@@ -621,7 +641,7 @@ export class PushChannelsRuntime {
     const cur = this.store.getResolvedChannel(id);
     if (!cur?.config || !subscribed(cur, a.category, modes) || !isDeepStrictEqual(targetKey(cur.config), targetKey(ch.config)) ||
         !isDeepStrictEqual(this.#project(cur.config, a), proj)) return first;
-    return this.#attempt(cur.config, req, sig, a.authorize);
+    return this.#attempt(cur.config, req, sig, permit, authorize);
   }
   async dispatchAlert(a: PushChannelAlert, opts: { triggerModes: readonly P.PushChannelTriggerMode[]; telegramOnly?: boolean }) {
     if (!this.#canDispatch(a) || !P.ApnsPushCategorySchema.safeParse(a.category).success) return [];
@@ -634,6 +654,12 @@ export class PushChannelsRuntime {
       const id = ch.meta.id;
       const keys = a.dedupeKey && a.dedupeKey !== a.eventId ? [`${id}\0${a.eventId}`, `${id}\0${a.dedupeKey}`] : [`${id}\0${a.eventId}`];
       if (!this.#reserve(id, keys)) continue;
+      const target = (ch.meta.type === "telegram" ? "telegram:" : "channel:") + id;
+      const p = this.#opts.privacy, dst = a.destination;
+      const privateContext = a.privateContext || p.mentionsHealth(a.title, a.subtitle, a.summary)
+        || (dst?.kind === "topic" && p.isTopicPrivate(dst.topicId)) || (dst?.kind === "task" && p.isTicketPrivate(dst.ticketId));
+      const permit = new PushPermit({ ...a, privateContext }, target, this.#now, this.#opts.authorizeQuiet, this.#opts.redact);
+      if (!permit.stillRegistered(ch.meta.updatedAt) || (this.#opts.authorizeQuiet && !await permit.check())) continue;
       if (ch.meta.type === "telegram") {
         try { if (!this.store.telegramReceipts.reserve(keys, this.#now(), TTL)) continue; }
         catch {
@@ -642,13 +668,13 @@ export class PushChannelsRuntime {
           continue;
         }
       }
-      jobs.push(this.#enqueue(ch, keys, (s) => this.#deliver(ch.meta, a, opts.triggerModes, s)).then((r) => ({ channelId: id, ...r })));
+      jobs.push(this.#enqueue(ch, keys, (s) => this.#deliver(ch.meta, a, opts.triggerModes, s, permit)).then((r) => ({ channelId: id, ...r })));
     }
     return Promise.all(jobs);
   }
-  #test(cfg: P.PushChannelConfig, sig: AbortSignal) {
+  #test(cfg: P.PushChannelConfig, sig: AbortSignal, permit: PushPermit, authorize?: PushAuthorization) {
     const now = this.#now();
-    return this.#attempt(cfg, makeReq(cfg, this.#project(cfg, { eventId: randomUUID(), category: "assistant_alert", createdAt: now, title: "Kulo 测试通知", summary: "这是一条推送通道测试消息。" }), now), sig);
+    return this.#attempt(cfg, makeReq(cfg, this.#project(cfg, { eventId: randomUUID(), category: "assistant_alert", createdAt: now, title: "Kulo 测试通知", summary: "这是一条推送通道测试消息。" }), now), sig, permit, authorize);
   }
   async sendTest(id: string, telegramRevision?: number): Promise<Res> {
     await this.ready;
@@ -656,6 +682,8 @@ export class PushChannelsRuntime {
     if (!ch) fail(404, "push_channel_not_found", "推送通道不存在。");
     if (telegramRevision !== undefined) this.store.requireTelegram({ id, updatedAt: telegramRevision });
     else if (ch.meta.type === "telegram") throw badType();
+    const permit = this.#testPermit((ch.meta.type === "telegram" ? "telegram:" : "channel:") + id);
+    if (this.#opts.authorizeQuiet && !await permit.check()) return REVOKED;
     return P.PushChannelTestResponseSchema.parse(await this.#enqueue(ch, [], async (sig) => {
       const cur = this.store.getResolvedChannel(id);
       if (cur?.config?.type === "telegram") {
@@ -664,18 +692,25 @@ export class PushChannelsRuntime {
         if (!await current()) return REVOKED;
         const req = buildTelegramRequest(cur.config, { category: "assistant_alert", timestamp: this.#now(), contentPreview: "none",
           title: "Kulo", body: "测试通知 · " + randomUUID().slice(0, 8), genericBody: "你有一条新通知。" });
-        return this.#attempt(cur.config, req, sig, current);
+        return this.#attempt(cur.config, req, sig, permit, current);
       }
-      return cur?.config ? this.#test(cur.config, sig) : unavailable(cur);
+      if (!cur?.config) return unavailable(cur);
+      const current = async () => {
+        const latest = this.store.getResolvedChannel(id);
+        return latest?.meta.updatedAt === ch.meta.updatedAt && isDeepStrictEqual(latest.config, ch.config);
+      };
+      return await current() ? this.#test(cur.config, sig, permit, current) : REVOKED;
     }));
   }
   async sendTestPreview(input: P.PushChannelCreateRequest): Promise<Res> {
     const data = parseOr(P.PushChannelCreateRequestSchema, input, () => new PushChannelStoreError(400, "invalid_push_channel", "推送通道参数无效。"));
     if (this.#closed) return P.PushChannelTestResponseSchema.parse(INTERRUPTED);
+    const permit = this.#testPermit("channel:preview");
+    if (this.#opts.authorizeQuiet && !await permit.check()) return REVOKED;
     const cfg = data.type === "webhook" ? { ...data, signingSecret: secret() } : data;
     const c = new AbortController();
     this.#previews.add(c);
-    try { return P.PushChannelTestResponseSchema.parse(await this.#test(cfg, c.signal)); }
+    try { return P.PushChannelTestResponseSchema.parse(await this.#test(cfg, c.signal, permit)); }
     finally { this.#previews.delete(c); }
   }
 }

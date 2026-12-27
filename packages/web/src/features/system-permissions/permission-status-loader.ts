@@ -1,20 +1,21 @@
-import type { DesktopSystemPermissions, SystemPermissionStatus } from "@kulo/protocol";
-import { readDesktopPermissions, readMicrophonePermission } from "./system-permissions";
+import type { DesktopSystemPermissions } from "@kulo/protocol";
+import { readDesktopPermissions, readClientPermissions } from "./system-permissions";
+import type { ClientPermissions } from "./system-permissions";
 
 export interface PermissionStatusSnapshot {
-  microphone: SystemPermissionStatus | null; desktop: DesktopSystemPermissions | null;
-  microphoneError: string | null; desktopError: string | null;
-  microphoneChecking: boolean; desktopChecking: boolean; checking: boolean;
+  client: ClientPermissions | null; desktop: DesktopSystemPermissions | null;
+  clientError: string | null; desktopError: string | null;
+  clientChecking: boolean; desktopChecking: boolean; checking: boolean;
 }
 
 export class PermissionStatusLoader {
-  private state: PermissionStatusSnapshot = { microphone: null, desktop: null, microphoneError: null, desktopError: null, microphoneChecking: false, desktopChecking: false, checking: false };
+  private state: PermissionStatusSnapshot = { client: null, desktop: null, clientError: null, desktopError: null, clientChecking: false, desktopChecking: false, checking: false };
   private readonly listeners = new Set<() => void>();
-  private gens = { desktop: 0, microphone: 0 };
+  private gens = { desktop: 0, client: 0 };
   private ctrl?: AbortController;
-  private target?: { envId: string; available: boolean; error: string | null };
+  private target?: { envId: string; available: boolean; error: string | null; showClient: boolean };
   private disposed = false;
-  constructor(private readonly readMic = readMicrophonePermission, private readonly readDesk = readDesktopPermissions) {}
+  constructor(private readonly readClient = readClientPermissions, private readonly readDesk = readDesktopPermissions) {}
   getSnapshot = () => this.state;
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
@@ -22,10 +23,10 @@ export class PermissionStatusLoader {
   };
   private publish(change: Partial<PermissionStatusSnapshot>) {
     this.state = { ...this.state, ...change };
-    this.state.checking = this.state.microphoneChecking || this.state.desktopChecking;
+    this.state.checking = this.state.clientChecking || this.state.desktopChecking;
     for (const fn of this.listeners) fn();
   }
-  private async runSlot<K extends "desktop" | "microphone">(slot: K, load: () => Promise<PermissionStatusSnapshot[K]>) {
+  private async runSlot<K extends "desktop" | "client">(slot: K, load: () => Promise<PermissionStatusSnapshot[K]>) {
     const gen = ++this.gens[slot];
     const active = () => !this.disposed && gen === this.gens[slot];
     this.publish({ [`${slot}Checking`]: true, [`${slot}Error`]: null } as Partial<PermissionStatusSnapshot>);
@@ -36,15 +37,16 @@ export class PermissionStatusLoader {
       if (active()) this.publish({ [slot]: null, [`${slot}Error`]: e instanceof Error ? e.message : String(e) } as Partial<PermissionStatusSnapshot>);
     } finally { if (active()) this.publish({ [`${slot}Checking`]: false } as Partial<PermissionStatusSnapshot>); }
   }
-  configure(envId: string, available: boolean, error: string | null) {
-    if (!this.disposed && envId === this.target?.envId && available === this.target?.available && error === this.target?.error) return;
+  configure(envId: string, available: boolean, error: string | null, showClient = true) {
+    if (!this.disposed && envId === this.target?.envId && available === this.target?.available && error === this.target?.error && showClient === this.target.showClient) return;
     this.disposed = false;
-    this.target = { envId, available, error };
-    this.publish({ desktop: null, desktopError: error });
+    this.target = { envId, available, error, showClient };
+    this.gens.client++;
+    this.publish({ desktop: null, desktopError: error, client: null, clientError: null, clientChecking: false });
     void this.refresh();
   }
   async refresh(): Promise<PermissionStatusSnapshot> {
-    if (!this.disposed) await Promise.all([this.refreshMicrophone(), this.refreshDesktop()]);
+    if (!this.disposed) await Promise.all([this.refreshClient(), this.refreshDesktop()]);
     return this.state;
   }
   async refreshDesktop() {
@@ -58,11 +60,17 @@ export class PermissionStatusLoader {
     }
     await this.runSlot("desktop", () => this.readDesk(this.target!.envId, ctrl.signal));
   }
-  async refreshMicrophone() { if (!this.disposed) await this.runSlot("microphone", () => this.readMic()); }
+  acceptGuide(envId: string, snapshot: DesktopSystemPermissions) {
+    if (this.disposed || !this.target?.available || this.target.envId !== envId) return;
+    this.ctrl?.abort();
+    this.gens.desktop++;
+    this.publish({ desktop: snapshot, desktopError: null, desktopChecking: false });
+  }
+  async refreshClient() { if (!this.disposed && this.target?.showClient) await this.runSlot("client", () => this.readClient()); }
   dispose() {
     this.disposed = true;
     this.gens.desktop++;
-    this.gens.microphone++;
+    this.gens.client++;
     this.ctrl?.abort();
     this.listeners.clear();
   }

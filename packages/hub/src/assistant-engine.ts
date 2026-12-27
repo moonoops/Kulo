@@ -49,6 +49,7 @@ interface CoordinatorHost {
   onMutedAppsChanged?(apps: string[]): void;
   materializeSnapshot?(ref: string, convId: number): Promise<P.ChatAttachment | undefined>;
   executePendingAction?(action: P.AssistantPendingAction): Promise<{ ok: boolean; preDispatch?: boolean; error?: string }>;
+  considerUrgency?(situationId: string, topicId: string, eventIds: readonly string[], requiresRule: boolean, approved: () => void): void;
   executeProactiveWake?(i: Pr.ExecuteProactiveWakeInput): Promise<Pr.ExecuteProactiveWakeOutcome>;
   reconcileProactiveDeliveries?(ctx: Context): Promise<void>;
   onCardAlertNotification?(i: { situationId: string; topicId?: string; title: string; summary: string; isCritical?: boolean; notificationId?: string }): boolean | void;
@@ -78,6 +79,10 @@ export class AssistantCoordinator {
   #emitItems = (c?: ItemsSnap) => c && this.host.onItemsChanged(c.revision, c.items);
   #surface = (sitId: string, kind: P.AssistantItemKind, d: StoredAssistantDigest, title: string, summary: string) =>
     this.host.onAlertSurfaced?.({ situationId: sitId, kind, sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, urgency: d.urgency });
+  #reviewAlert(id: string, target: string, d: StoredAssistantDigest, watched: boolean) {
+    this.host.considerUrgency?.(id, target, d.eventIds, watched,
+      () => this.#surface(id, "alert", d, "Kulo", "有一件需要尽快处理的事。"));
+  }
   async #commitItems<T>(fn: (doc: S.AssistantDurableState, now: number, tx: Tx) => T | null | Promise<T | null>, ctx: Context = BG): Promise<T | null> {
     const res = await this.host.harness.commit(async (tx) => {
       const doc = await tx.doc(S.AssistantDoc), now = this.#now(), val = await fn(doc, now, tx);
@@ -339,7 +344,11 @@ export class AssistantCoordinator {
       if (!committedPromise) return false;
       if (recipient) recipient.reason = "partial_reply_obligation";
       if (committedPromise.settled) {
-        if (committedPromise.settled.quietDeferred) { await this.#quietTimer.sync(false); return true; }
+        if (committedPromise.settled.quietDeferred) {
+          if (!pPrefsErr) this.#reviewAlert(sitId, target, d, true);
+          await this.#quietTimer.sync(false);
+          return true;
+        }
         const res = await deliverOrDeferCardAlert(h.harness, {
           sitId, sitKey: cleanKey, kind: "alert", topicId: committedPromise.topicId, targetTopicId: target,
           sourceApp: d.appId, sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds,
@@ -355,6 +364,7 @@ export class AssistantCoordinator {
           if (recipient) { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
           return false;
         }
+        if (res === "deferred" && !pPrefsErr) this.#reviewAlert(sitId, target, d, true);
         if (res === "delivered") this.#surface(sitId, "alert", d, pTitle, pSummary);
         else if (recipient) recipient.reason = res === "deferred" ? "quiet_card" : "card";
       }
@@ -463,10 +473,10 @@ export class AssistantCoordinator {
       return;
     }
     const liveQh = (await h.harness.snapshot(S.AssistantDoc, BG))?.quietHours ?? snap?.quietHours;
-    const realQuiet = prefsErr ? { quiet: !isCritical } : evaluateEffectiveQuietWindow({
+    const realQuiet = prefsErr ? { quiet: true } : evaluateEffectiveQuietWindow({
       nowMs: this.#now(), quietHours: liveQh, proactivePreferencesText: prefsText, isCritical, isWatchRule: matchedRules.length > 0, timezone: liveQh?.timezone,
     });
-    const quietSuppressed = (realQuiet.quiet || prefEval.action === "defer_quiet_hours") && !isCritical;
+    const quietSuppressed = realQuiet.quiet || prefEval.action === "defer_quiet_hours";
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: activeBatchEvents, title, summary, envName,
@@ -485,6 +495,7 @@ export class AssistantCoordinator {
         this.#surface(sitId, "alert", d, title, summary);
         return true;
       }
+      if (out.status === "fallback_notified" && out.reason === "quiet_hours_deferred") this.#reviewAlert(sitId, target, d, matchedRules.length > 0);
       return out.status === "fallback_notified";
     }
     const kind: P.AssistantItemKind = dec.action === "wake_chat" || hasOpenPromise ? "alert" : (dec.kind ?? (d.urgency === "high" ? "alert" : "fyi"));
@@ -569,6 +580,9 @@ export class AssistantCoordinator {
     });
     if (!committed) return false;
     if (committed.quietDeferred) {
+      if (!prefsErr && committed.kind === "alert") {
+        this.#reviewAlert(committed.sitId, target, d, matchedRules.length > 0 || effectivePreIds.length > 0);
+      }
       if (matchedRules.length || effectivePreIds.length) await this.#quietTimer.sync(false);
       if (recipient) recipient.reason = "quiet_card";
       return true;
@@ -589,6 +603,7 @@ export class AssistantCoordinator {
       if (postAlert === "rejected" && !queuedNoListener) { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
       else recipient.reason = postAlert === "deferred" ? "quiet_card" : "card";
     }
+    if (postAlert === "deferred" && !prefsErr && committed.kind === "alert") this.#reviewAlert(committed.sitId, target, d, matchedRules.length > 0 || effectivePreIds.length > 0);
     if (postAlert !== "delivered") return postAlert === "deferred" || queuedNoListener;
     this.#surface(committed.sitId, committed.kind, d, title, summary);
     return true;

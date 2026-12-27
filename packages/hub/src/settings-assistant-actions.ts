@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { PreparedDeviceRoleChange } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { editableInformation, privateConnectionChat } from "./connection-access.js";
+import { privateConnectionChat } from "./connection-access.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { validateConfigurationModel } from "./model-configuration.js";
 import { supportsNativeWebSearch } from "./model-native-tools.js";
@@ -426,7 +426,7 @@ export async function readSettingsSection(
         if (!callerConvId || !privateConnectionChat(st, callerConvId)) return { unavailable: true };
         return manager.snapshot(cid);
       }
-      return { connections: manager.listConnectionRecords().filter(editableInformation) };
+      return { connections: [] };
     }
     case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Use Orchestrator or the ongoing tasks page to manage schedules, subscriptions and check-ins." } : { unavailable: true };
     case "archives": {

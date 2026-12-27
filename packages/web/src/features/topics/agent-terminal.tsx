@@ -1,3 +1,4 @@
+import { KuloIcon } from "../../kulo-icon";
 import { useEffect, useRef, useState, type Ref } from "react";
 import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
@@ -133,6 +134,7 @@ export function useAgentCompanion(p: Snap & { voice: VoiceWorkspace | null }) {
   return { activity: act, attentionTarget: null };
 }
 export function AgentProfileCard(p: {
+  assistantNotice?: "attention" | "unread";
   agentName: string; connected: boolean; activity: Act; selected?: boolean;
   callView?: "audio" | "video";
   settings?: P.KuloSettingsView | null; onSettingsUpdated?: (next: P.KuloSettingsView) => void;
@@ -157,10 +159,15 @@ export function AgentProfileCard(p: {
         aria-label={t(`${name} 设置`, `${name} settings`)}>{portrait}</Button>
         : <CatPicker connected={on} settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}>{portrait}</CatPicker>}
       <Button ref={p.buttonRef} variant="ghost" className="kulo-agent-profile-overview"
-        aria-label={t(`${name} 主会话`, `${name} main chat`)} aria-current={p.selected ? "page" : undefined} onPress={open}>
+        aria-label={p.assistantNotice === "attention" ? t(`${name} 主会话，有待处理事项`, `${name} main chat, needs attention`)
+          : p.assistantNotice ? t(`${name} 主会话，有新消息`, `${name} main chat, unread`) : t(`${name} 主会话`, `${name} main chat`)} aria-current={p.selected ? "page" : undefined} onPress={open}>
         <span className="flex w-full min-w-0 flex-1 flex-col items-start gap-1">
           <span className="flex w-full min-w-0 items-center justify-between gap-2">
-            <strong className="min-w-0 truncate text-lg font-semibold" title={name}>{name}</strong>
+            <span className="flex min-w-0 items-center gap-2">
+              <strong className="min-w-0 truncate text-lg font-semibold" title={name}>{name}</strong>
+              {p.assistantNotice === "attention" ? <span className="kulo-topic-attention"><KuloIcon name="schedule" size={14} /></span>
+                : p.assistantNotice && <span className="kulo-topic-unread shrink-0" />}
+            </span>
             <span className="inline-flex flex-none items-center gap-1 text-xs font-normal" role="status" aria-label={t("连接状态", "Connection status")} aria-atomic="true">
               <i data-connected={on} aria-hidden="true" className={`size-1.5 flex-none rounded-full ${on ? "bg-success" : "bg-muted"}`} />{on ? t("在线", "Online") : t("重连中", "Reconnecting")}
             </span>
@@ -172,7 +179,7 @@ export function AgentProfileCard(p: {
   );
 }
 export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
-  agentName: string; tickets?: readonly P.TicketCardView[]; activityScope?: string; mainChatSelected?: boolean;
+  agentName: string; tickets?: readonly P.TicketCardView[]; activityScope?: string; mainChatSelected?: boolean; assistantNotice?: "attention" | "unread";
   settings?: P.KuloSettingsView | null; onSettingsUpdated?: (next: P.KuloSettingsView) => void;
   onAgentClick: () => void; onOpenCallTopic: (topicId: string) => void; onCallClosed?: () => void;
 }) {
@@ -192,7 +199,7 @@ export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
   const off = !on || !!(voice?.loading || voice?.recordingActive);
   return (
     <section className="kulo-agent-profile" data-calling={!!sc} aria-label={t(`${name} 主会话与通话`, `${name} main chat and call`)}>
-      <AgentProfileCard {...comp} callView={callView} buttonRef={chatRef} agentName={name} connected={on}
+      <AgentProfileCard {...comp} assistantNotice={p.assistantNotice} callView={callView} buttonRef={chatRef} agentName={name} connected={on}
         settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}
         selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
       {sc && voice && (

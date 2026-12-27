@@ -6,13 +6,13 @@ import {
   type RunningTask, type TaskId, type TaskRuntime, type Tx,
 } from "@earendil-works/pi-durable";
 import {
-  buildMainCheckinOccurrenceKey, escapeUntrustedText, isAssistantItemExpired, MainCheckinCreateInputSchema,
+  buildMainCheckinOccurrenceKey, defaultQuietHours, escapeUntrustedText, isAssistantItemExpired, MainCheckinCreateInputSchema,
   MainCheckinSchema, MainCheckinUpdateInputSchema, safeJsonForXmlTag,
   type MainCheckin, type MainCheckinCreateInput, type MainCheckinDomain, type MainCheckinOutcome,
   type MainCheckinPausedReason, type MainCheckinUpdateInput,
   type OngoingTaskActionInput,
 } from "@kulo/protocol";
-import { computeQuietHoursEndAfter, submitWakeOrContextOnly } from "./assistant-proactive.js";
+import { submitWakeOrContextOnly } from "./assistant-proactive.js";
 import { AssistantDoc, isAssistantSourceEnabled, isLarkAppId } from "./assistant-state.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { LarkCheckinObservation } from "./connectors/lark-connector.js";
@@ -32,10 +32,11 @@ import {
   isAutomaticScheduleTurnEntry, resolveScheduleCallerFromState, scheduleAuthorityDenied, type ScheduleCaller,
 } from "./schedule-authority.js";
 import { controlApproved, executeApproved } from "./recurring-run.js";
+import { alarmSkipOutcome, checkinSlot, confirmScheduleInTx, isTimedReminder, scheduleWarning } from "./schedule-quiet.js";
 
 export { computeNextMainCheckinRunAt, KuloMainCheckinsDoc, type StoredCheckin };
 export const MAIN_CHECKIN_TASK_NAME = "kulo.main_checkin";
-const OVERDUE_SKIP_MS = 2 * 3_600_000, MAX_QUIET_DEFER_MS = 2 * 3_600_000;
+const OVERDUE_SKIP_MS = 2 * 3_600_000;
 
 export interface SchedulerHost {
   recurring?: RecurringHost;
@@ -54,9 +55,9 @@ const completed = () => ({ status: "terminal", outcome: { status: "completed", r
 const sleep = (until: number, checkpoint: TaskCp) => ({ status: "sleeping", until, checkpoint } as const);
 const findRec = (doc: Readonly<CheckinsState> | undefined, id: string) =>
   doc && Object.hasOwn(doc.checkins, id) ? doc.checkins[id] : undefined;
-const publicView = ({ activeTaskId: _a, lastDeliveredOccurrenceKey: _l, quietDeferredForOccurrenceKey: _q, lastLarkCheck: _c,
-  plan: _p, independent: _i, onceFor: _f, lastOccurrenceAt: _o, work: _w, ...v }: StoredCheckin) =>
-  MainCheckinSchema.parse(v);
+const publicView = ({ activeTaskId: _a, lastDeliveredOccurrenceKey: _l, lastLarkCheck: _c,
+  plan: _p, independent: _i, onceFor: _f, lastOccurrenceAt: _o, work: _w, ...v }: StoredCheckin, quietWarning?: string) =>
+  MainCheckinSchema.parse(quietWarning ? { ...v, quietWarning } : v);
 const occKey = (r: StoredCheckin, at: number) =>
   buildMainCheckinOccurrenceKey({ checkinId: r.id, planVersion: r.version, scheduledAtMs: at, boundConversationId: r.boundConversationId });
 
@@ -90,7 +91,7 @@ async function requireBinding(tx: Tx, b: Binding) {
 function stopPlan(r: StoredCheckin, reason: MainCheckinPausedReason, now: number) {
   r.enabled = false; r.pausedReason = reason; r.updatedAt = now;
   delete r.onceFor;
-  delete r.activeTaskId; delete r.nextRunAt; delete r.quietDeferredForOccurrenceKey;
+  delete r.activeTaskId; delete r.nextRunAt;
 }
 async function ownedTaskId(tx: Tx, r: StoredCheckin): Promise<TaskId | undefined> {
   if (r.activeTaskId === undefined) return;
@@ -98,8 +99,6 @@ async function ownedTaskId(tx: Tx, r: StoredCheckin): Promise<TaskId | undefined
   if (task?.kind === MAIN_CHECKIN_TASK_NAME && task.state.status !== "terminal" && (task.input as TaskInput).checkinId === r.id) return task.id;
 }
 function repairTime(r: StoredCheckin, now: number): number {
-  const k = r.quietDeferredForOccurrenceKey;
-  if (k) { const orig = Number(k.split(":").at(-2)); if (Number.isSafeInteger(orig) && occKey(r, orig) === k) return orig; }
   return r.nextRunAt ?? computeNextMainCheckinRunAt(r.schedule, now);
 }
 
@@ -192,9 +191,11 @@ export class MainCheckinScheduler {
       const now = this.#now(), rec: StoredCheckin = { ...parsed, id, version: 1, createdAt: now, updatedAt: now };
       if (parsed.domain === "general" && parsed.delivery) rec.independent = true;
       if (rec.domain === "general") await this.#authorize(tx, rec);
-      if (rec.enabled) { rec.nextRunAt = computeNextMainCheckinRunAt(rec.schedule, now); await this.#spawn(tx, rec, rec.nextRunAt); }
+      if (rec.enabled) rec.nextRunAt = computeNextMainCheckinRunAt(rec.schedule, now);
+      const warning = await confirmScheduleInTx(tx, checkinSlot(rec));
+      if (rec.nextRunAt) await this.#spawn(tx, rec, rec.nextRunAt);
       doc.checkins[id] = rec;
-      return { value: publicView(rec) };
+      return { value: publicView(rec, warning) };
     }, ctx))!;
   }
 
@@ -245,6 +246,7 @@ export class MainCheckinScheduler {
         plan: { revision: 1 }, work,
       };
       if (account) rec.sources = ["lark"];
+      await confirmScheduleInTx(tx, checkinSlot(rec));
       await this.#spawn(tx, rec, firstAt);
       doc.checkins[id] = rec;
       return { value: id };
@@ -282,7 +284,7 @@ export class MainCheckinScheduler {
       if (patch.sources) r.sources = patch.sources;
       if (patch.preferenceIds) r.preferenceIds = patch.preferenceIds;
       delete r.onceFor;
-      r.enabled = patch.enabled ?? r.enabled; r.version++; r.updatedAt = now; delete r.quietDeferredForOccurrenceKey;
+      r.enabled = patch.enabled ?? r.enabled; r.version++; r.updatedAt = now;
       if (r.enabled) {
         await requireBinding(tx, r);
         if (r.domain === "general") await this.#authorize(tx, r);
@@ -292,7 +294,9 @@ export class MainCheckinScheduler {
           if (r.plan.pausedSlot.at === r.nextRunAt) r.onceFor = r.plan.pausedSlot.originalAt;
           delete r.plan.pausedSlot;
         }
+        const warning = await confirmScheduleInTx(tx, checkinSlot(r));
         await this.#spawn(tx, r, r.nextRunAt);
+        return { value: publicView(r, warning), abortId };
       } else stopPlan(r, patch.enabled === false ? reason : r.pausedReason ?? reason, now);
       return { value: publicView(r), abortId };
     }, ctx);
@@ -317,8 +321,9 @@ export class MainCheckinScheduler {
       }
       if (at !== undefined && !Number.isSafeInteger(at)) throw planError("请选择有效的执行时间。");
       const input = at === undefined ? { action: "skip" as const } : { action: "reschedule" as const, at };
+      const qh = (await tx.doc(AssistantDoc)).quietHours;
       const abortId = await this.controlInTx(tx, r, input, this.#now());
-      return { value: publicView(r), abortId };
+      return { value: publicView(r, scheduleWarning(qh, checkinSlot(r))), abortId };
     }, ctx);
   }
 
@@ -330,7 +335,10 @@ export class MainCheckinScheduler {
       const old = await ownedTaskId(tx, r);
       const changed = await controlApproved(tx, this.#host.recurring, r, input, now, reason);
       if (!changed) return;
-      if (r.enabled && r.nextRunAt) await this.#spawn(tx, r, r.nextRunAt);
+      if (r.enabled && r.nextRunAt) {
+        if (input.action === "resume" || input.action === "reschedule") await confirmScheduleInTx(tx, checkinSlot(r));
+        await this.#spawn(tx, r, r.nextRunAt);
+      }
       return old;
     }
     const plan = revisePlan(r);
@@ -357,7 +365,6 @@ export class MainCheckinScheduler {
     }
     const base = r.onceFor ?? scheduled;
     delete r.onceFor;
-    delete r.quietDeferredForOccurrenceKey;
     delete r.pausedReason;
     r.enabled = true;
     if (input.at !== undefined) {
@@ -371,6 +378,7 @@ export class MainCheckinScheduler {
       r.nextRunAt = computeNextMainCheckinRunAt(r.schedule, input.action === "skip" ? Math.max(base, now) : now);
     }
     delete plan.pausedSlot;
+    if (input.action === "resume" || input.action === "reschedule") await confirmScheduleInTx(tx, checkinSlot(r));
     await this.#spawn(tx, r, r.nextRunAt);
     return old;
   }
@@ -391,9 +399,10 @@ export class MainCheckinScheduler {
     ctx: Context = BACKGROUND_CONTEXT,
     caller?: Readonly<ScheduleCaller>,
   ): Promise<MainCheckin[]> {
-    const [doc, state] = await Promise.all([
+    const [doc, state, assistant] = await Promise.all([
       this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx),
       caller ? this.#host.harness.snapshot(KuloStateDoc, ctx) : Promise.resolve(undefined),
+      this.#host.harness.snapshot(AssistantDoc, ctx),
     ]);
     return Object.values(doc?.checkins ?? {})
       .filter((c) => !c.work && !c.plan?.cancelledAt
@@ -402,13 +411,14 @@ export class MainCheckinScheduler {
         && (!caller || canInspectScheduleTarget(state, caller, { topicId: c.topicId })))
       .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
       .map((c) => {
-        const view = publicView(c);
+        const view = publicView(c, scheduleWarning(assistant?.quietHours, checkinSlot(c)));
         return caller && !caller.isManagement && c.topicId !== caller.topicId ? { ...view, instruction: "" } : view;
       });
   }
   async get(id: string, ctx: Context = BACKGROUND_CONTEXT): Promise<MainCheckin | null> {
     const r = findRec(await this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx), id);
-    return r && !r.work && !r.plan?.cancelledAt ? publicView(r) : null;
+    if (!r || r.work || r.plan?.cancelledAt) return null;
+    return publicView(r, scheduleWarning((await this.#host.harness.snapshot(AssistantDoc, ctx))?.quietHours, checkinSlot(r)));
   }
 
   async reconcile(ctx: Context = BACKGROUND_CONTEXT) {
@@ -479,7 +489,6 @@ export class MainCheckinScheduler {
       const key = occKey(r, scheduledAtMs);
       const advance = (outcome?: MainCheckinOutcome) => {
         if (outcome) { r.lastOutcome = outcome; r.lastRunAt = now; }
-        delete r.quietDeferredForOccurrenceKey;
         const base = r.onceFor ?? scheduledAtMs;
         delete r.onceFor;
         const next = followingOccurrence(r.schedule, base, now)!;
@@ -488,15 +497,6 @@ export class MainCheckinScheduler {
       };
       if (r.lastDeliveredOccurrenceKey === key || r.lastOccurrenceAt === scheduledAtMs) return advance();
       if (now - scheduledAtMs > OVERDUE_SKIP_MS && !r.independent) return advance("skipped_missed");
-      if (r.quietDeferredForOccurrenceKey === key && (r.nextRunAt ?? 0) > now) return sleep(r.nextRunAt!, cp);
-
-      const quietEnd = computeQuietHoursEndAfter(asst.quietHours, now);
-      if (quietEnd !== null) {
-        if (r.quietDeferredForOccurrenceKey === key || quietEnd <= now || quietEnd - scheduledAtMs > MAX_QUIET_DEFER_MS) return advance("skipped_quiet");
-        r.quietDeferredForOccurrenceKey = key; r.nextRunAt = quietEnd; r.updatedAt = now; doc.revision++; changed = true;
-        return sleep(quietEnd, cp);
-      }
-
       const id = r.boundConversationId as ConversationId;
       if (state.pausedChats?.[String(id)] || (r.domain === "health" && !isAssistantSourceEnabled(asst, "apple-health"))) return advance("skipped_paused");
       const incremental = r.domain === "general" && r.delivery === "lark_changes";
@@ -510,6 +510,14 @@ export class MainCheckinScheduler {
       if (!(await tx.conversation(id))) return pause("topic_deleted");
       const [live, inbox] = await Promise.all([tx.doc(LiveDoc, id), tx.doc(InboxDoc, id)]);
       if (live.run === undefined && inbox.items.length > 0) return advance("skipped_paused");
+
+      const timed = isTimedReminder(r), qh = asst.quietHours ?? defaultQuietHours();
+      // A missed alarm is no longer a timely reminder. Never re-arm it at
+      // quiet end. Smart requests still pass through the notification gate.
+      const skip = timed && alarmSkipOutcome(qh, scheduledAtMs, now);
+      if (skip) return advance(skip);
+      // Background checks continue on schedule. Gate their user-facing delivery separately.
+
       const checkpoint = () => {
         if (observation && scan?.configRevision === asst.revision) {
           r.lastLarkCheck = { revision: observation.revision, through: observation.through };

@@ -189,6 +189,7 @@ export async function createNativePushFixture(opts: {
   localVault?: ApnsRuntimeOptions["connectionManager"]["localVault"];
   relayStore?: ApnsRelayStore;
   relaySender?: ApnsRuntimeOptions["relaySender"];
+  authorizeQuiet?: ApnsRuntimeOptions["authorizeQuiet"];
   initialMobs?: string[];
   extraMobs?: string[];
   initialSecrets?: string[];
@@ -250,7 +251,7 @@ export async function createNativePushFixture(opts: {
   let events!: Parameters<NonNullable<ApnsRuntimeOptions["subscribe"]>>[0];
   const runtime = createApnsRuntime({
     stateDir, hubId, devices, connectionManager: cm, relayStore, privacy,
-    relaySender: opts.relaySender ?? relay, now: () => clock.now,
+    relaySender: opts.relaySender ?? relay, authorizeQuiet: opts.authorizeQuiet, now: () => clock.now,
     getCurrentTicketBoard: () => ({ tickets: clock.ticketBoard }),
     listTopics: async () => clock.topicList,
     isHandoverBarrierActive: () => clock.barrier,
@@ -460,6 +461,8 @@ export function clusterJsonInit(method: string, body?: unknown, token?: string):
 
 export async function createPushCoordinatorFixture(opts: {
   softTimeoutMs?: number;
+  onQuietOutcome?: PushCoordinatorOptions["onQuietOutcome"];
+  bindTicketPush?: PushCoordinatorOptions["bindTicketPush"];
   hubId?: string;
   channels?: ReadonlyArray<{ type: "webhook"; url: string; triggerMode: "always_offline" | "fallback_when_no_apns" }>;
 } & Partial<Parameters<typeof createNativePushFixture>[0]> = {}) {
@@ -474,7 +477,7 @@ export async function createPushCoordinatorFixture(opts: {
   const chStore = new PushChannelsStore({ stateDir: f.stateDir, connectionManager: f.cm, now });
   const request = vi.fn<PushChannelOutboundRequester>(async () => ({ ok: true, status: 200, bodyText: "" }));
   const chRt = new PushChannelsRuntime({
-    store: chStore, requester: request, privacy: f.privacy, now,
+    store: chStore, requester: request, privacy: f.privacy, now, authorizeQuiet: opts.authorizeQuiet,
     getGlobalContentPreview: () => f.runtime.store.getContentPreview(), getHubName: () => "Studio",
     redact: f.cm.redact, isHandoverBarrierActive: () => handover,
   });
@@ -488,6 +491,7 @@ export async function createPushCoordinatorFixture(opts: {
   let events!: Parameters<PushCoordinatorOptions["subscribe"]>[0];
   const coord = new PushCoordinator({
     apnsRuntime: f.runtime, channelsRuntime: chRt, privacyTracker: f.privacy, now, fallbackSoftTimeoutMs: opts.softTimeoutMs,
+    authorizeQuiet: opts.authorizeQuiet, onQuietOutcome: opts.onQuietOutcome, bindTicketPush: opts.bindTicketPush,
     subscribe: (fn) => {
       events = fn;
       return unsubscribe;

@@ -32,6 +32,7 @@ export * from "./search.js";
 export * from "./android.js";
 export * from "./android-validation.js";
 export * from "./assistant.js";
+export * from "./quiet-hours.js";
 export * from "./shell-safety-floor.js";
 export * from "./url-hygiene.js";
 export * from "./project-dotfiles.js";

@@ -6,8 +6,8 @@
     --kulo-control-edge-strong: color-mix(in oklab, var(--foreground) 36%, var(--surface));
     --kulo-control-hover: color-mix(in oklab, var(--foreground) 6%, transparent);
     --kulo-control-pressed: color-mix(in oklab, var(--foreground) 10%, transparent);
-    --kulo-list-background: color-mix(in oklab, var(--surface) 75%, var(--surface-secondary));
-    --kulo-list-edge: color-mix(in oklab, var(--foreground) 13%, var(--surface)); --kulo-list-shadow: var(--field-shadow);
+    --kulo-list-background: var(--overlay);
+    --kulo-list-edge: color-mix(in srgb, var(--foreground) 9%, var(--overlay)); --kulo-list-shadow: var(--kulo-sheet-shadow);
   }
   .kulo-ui .button { border-radius: var(--kulo-control-radius); }
   .kulo-ui :is(.button--primary, .button--secondary, .button--outline) {
@@ -25,13 +25,26 @@
   .kulo-ui .kulo-composer-configure { border-radius: 999px; }
   .kulo-ui :is(.kulo-cat-picker-trigger, .kulo-cat-picker-choice) { border-radius: 50%; }
   .kulo-ui .kulo-agent-profile-overview { border-radius: var(--kulo-list-radius); }
+  .kulo-ui .kulo-settings-navigation-item[aria-current="page"] {
+    --button-bg: var(--surface-tertiary); --button-bg-hover: var(--surface-tertiary); border-color: transparent;
+  }
   .kulo-ui .kulo-agent-profile[data-calling="true"] .kulo-agent-profile-overview { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-  .kulo-ui :is(.kulo-composer-control, .kulo-voice-call-circle:not(.button--danger)) {
+  .kulo-ui .kulo-composer-control {
+    --button-bg: color-mix(in srgb, var(--foreground) 5%, transparent);
+    --button-bg-hover: var(--kulo-control-pressed);
+    --button-bg-pressed: color-mix(in srgb, var(--foreground) 14%, transparent);
+    --button-fg: color-mix(in srgb, var(--foreground) 88%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--foreground) 4%, transparent);
+    --tw-shadow: 0 1px 2px color-mix(in srgb, var(--background) 10%, transparent);
+  }
+  .kulo-ui .kulo-voice-call-circle:not(.button--danger) {
     --button-bg: color-mix(in oklab, var(--foreground) 8%, var(--surface-tertiary));
     --button-bg-hover: color-mix(in oklab, var(--foreground) 12%, var(--surface-tertiary));
     --button-bg-pressed: color-mix(in oklab, var(--foreground) 16%, var(--surface-tertiary)); --button-fg: var(--foreground);
     border: 1px solid color-mix(in oklab, var(--foreground) 10%, var(--border));
     --tw-shadow: 0 1px 2px color-mix(in oklab, var(--foreground) 5%, transparent);
+  }
+  .kulo-ui :is(.kulo-composer-control, .kulo-voice-call-circle:not(.button--danger)) {
     box-shadow: var(--tw-inset-shadow, 0 0 transparent), var(--tw-inset-ring-shadow, 0 0 transparent), var(--tw-ring-offset-shadow, 0 0 transparent), var(--tw-ring-shadow, 0 0 transparent), var(--tw-shadow);
   }
   .kulo-ui :is(.kulo-voice-bubble, .kulo-jump-to-latest, .kulo-composer-attachment-action, .kulo-composer-retry-upload, .kulo-cat-picker-remove) {
@@ -67,12 +80,13 @@
   }
   .kulo-ui :is(.select__popover, .combo-box__popover, .dropdown__popover, .popover, .toast) { border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); }
   .kulo-ui :is(.menu-item, .list-box-item) { border-radius: var(--kulo-control-radius); }
-  .kulo-ui .kulo-task-preview-zoom-button {
-    --button-bg: color-mix(in oklab, var(--background) 80%, transparent);
-    --button-bg-hover: color-mix(in oklab, var(--background) 94%, transparent); --button-bg-pressed: var(--background);
-    --button-fg: var(--foreground); border: 1px solid color-mix(in oklab, var(--foreground) 20%, transparent);
-    --tw-shadow: 0 1px 4px color-mix(in oklab, var(--foreground) 14%, transparent);
-    box-shadow: var(--tw-inset-shadow, 0 0 transparent), var(--tw-inset-ring-shadow, 0 0 transparent), var(--tw-ring-offset-shadow, 0 0 transparent), var(--tw-ring-shadow, 0 0 transparent), var(--tw-shadow);
+  .kulo-ui .modal__backdrop:has(.kulo-plan-dialog) { background-color: var(--kulo-dialog-backdrop); }
+  .kulo-ui .kulo-plan-dialog {
+    border-radius: 18px;
+    box-shadow: inset 0 0 0 0.5px var(--kulo-list-edge), var(--kulo-dialog-shadow);
+  }
+  .kulo-ui .kulo-plan-dialog .modal__header .button--ghost {
+    --button-fg: color-mix(in srgb, var(--foreground) 84%, var(--overlay));
   }
   .kulo-ui :is(.kulo-topic-select, .kulo-personal-bot-select, .kulo-agent-profile-overview, .kulo-cat-picker-trigger, .kulo-task-card-button) {
     --button-bg: transparent; --button-bg-hover: transparent; --button-bg-pressed: transparent; --button-fg: currentColor; color: inherit;
@@ -87,7 +101,15 @@
   }
   .kulo-ui .kulo-topic-action:is(:hover, [data-hovered="true"], [data-focus-visible="true"], [aria-expanded="true"], [aria-pressed="true"]) { --button-fg: var(--foreground); }
   .kulo-ui .kulo-topic-action[aria-pressed="true"] { --button-bg: var(--kulo-control-hover); --button-bg-hover: var(--kulo-control-pressed); }
-  .kulo-ui :is(.kulo-message-action, .kulo-task-archive-button, .kulo-task-clear-all) { --button-fg: var(--muted); }
+  .kulo-ui :is(.kulo-history-choice, .kulo-history-reset, .kulo-history-close) { --button-fg: var(--muted); }
+  .kulo-ui :is(.kulo-history-choice, .kulo-history-reset, .kulo-history-close):is([data-hovered], [data-focus-visible], [aria-expanded="true"]) {
+    --button-fg: var(--foreground);
+  }
+  .kulo-ui .kulo-history-choice[data-filtered] { --button-fg: var(--foreground); }
+  .kulo-ui .kulo-history-choice[aria-pressed="true"], .kulo-ui .kulo-history-chip {
+    --button-fg: var(--foreground); --button-bg: var(--default); --button-bg-hover: var(--default-hover);
+  }
+  .kulo-ui :is(.kulo-message-action, .kulo-task-archive-button) { --button-fg: var(--muted); }
   .kulo-ui :is(.kulo-voice-call-mute, .kulo-voice-call-media)[aria-pressed="true"] {
     --button-bg: var(--foreground); --button-bg-hover: color-mix(in oklab, var(--foreground) 88%, var(--background));
     --button-bg-pressed: var(--button-bg-hover); --button-fg: var(--background);

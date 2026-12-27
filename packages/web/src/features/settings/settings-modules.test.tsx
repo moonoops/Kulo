@@ -393,10 +393,14 @@ describe("system permissions and cross-platform convergence", () => {
     const allThree = ssr(<SystemPermissionsModule envs={[offlineMac, darwinEnv, localMac]} currentDeviceId="local" />);
     expect(allThree.split('<span class="kulo-device-local-tag">本机</span>').length - 1).toBeGreaterThanOrEqual(2);
     ord(allThree.slice(allThree.indexOf('role="listbox"')), "MacBook-Pro.local", "办公室 Mac", "离线工作站");
-    has(allThree, ["辅助功能", "屏幕录制"]);
+    has(allThree, ["辅助功能", "屏幕录制", "自动化 · 邮件", "本地网络", "文件与文件夹", "完全磁盘访问权限", "摄像头"]);
 
     const rem = ssr(<SystemPermissionsModule envs={[localMac, { ...darwinEnv, id: "macmini", name: "MacMini" }]} currentDeviceId="local" entry={{ id: "e1", kind: "accessibility", envId: "macmini" }} />);
-    has(rem.slice(rem.indexOf('aria-label="系统权限列表"')), ["辅助功能"], ["麦克风"]);
+    has(rem.slice(rem.indexOf('aria-label="系统权限列表"')), ["辅助功能", "在目标电脑设置"], ["麦克风", "摄像头"]);
+
+    const win = makeEnvNode({ id: "pc", name: "Windows", platform: "win32", capabilities: ["agent-desktop"] });
+    const remotePC = ssr(<SystemPermissionsModule envs={[localMac, win]} currentDeviceId="local" entry={{ id: "pc", kind: "screen", envId: "pc" }} />);
+    has(remotePC.slice(remotePC.indexOf('aria-label="系统权限列表"')), ["桌面操作", "Windows UI 自动化", "窗口预览"], ["麦克风", "摄像头", "完全磁盘访问权限"]);
 
     const lin = ssr(<SystemPermissionsModule envs={[
       makeEnvNode({ id: "linux-local", name: "LocalStation", kind: "local", platform: "linux", capabilities: ["fs", "bash"] }),

@@ -1,6 +1,6 @@
 import { asksAboutHistory } from "./history-relevance.js";
 import { compactionIntent } from "./history-questions.js";
-import { isChitchatRecallQuery } from "./memory-text-tokens.js";
+import { shouldSkipAutoRecall } from "./memory-text-tokens.js";
 
 // Compaction recovery is deliberately stricter than ordinary memory recall.
 // It runs in the foreground request path, so a routine acknowledgement or
@@ -10,7 +10,7 @@ const historicalQuestion = /(?:为什么|为何|为啥|原因(?:是|呢|是什�
 /** Return true only when hidden pre-compaction user text can answer this turn. */
 export function shouldRecallCompactedEvidence(raw: string): boolean {
   const text = raw.trim();
-  if (!text || isChitchatRecallQuery(text)) return false;
+  if (shouldSkipAutoRecall(text)) return false;
   const intent = compactionIntent(text);
   if (intent.declined) return false;
   const asking = intent.question || historicalQuestion.test(text) || asksAboutHistory(text, false);

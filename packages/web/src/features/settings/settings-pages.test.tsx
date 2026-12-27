@@ -26,16 +26,20 @@ describe("settings entry points", () => {
     expect(findSettingsPages()).toHaveLength(9);
     expect(html).not.toContain("第三方 Personal Agent");
     for (const word of ["服务与凭据", "连接器", "飞书", "Telegram"]) expect(findSettingsPages(word)).toContain("connections");
-    for (const word of ["其他信息", "参考信息"]) expect(findSettingsPages(word)).toContain("memory");
-    for (const path of ["?settings=connections&tab=information", "#/settings/connections/information", "#settings:connections?tab=information", "#/settings/information"]) {
-      expect(settingsLink(new URL("https://kulo.invalid/" + path))).toBe("memory");
+    for (const word of ["其他信息", "参考信息"]) expect(findSettingsPages(word)).toEqual([]);
+    expect(settingsLink(new URL("https://kulo.invalid/?settings=connections&tab=information"))).toBe("connections");
+    for (const path of ["#/settings/connections/information", "#settings:connections?tab=information", "#/settings/information"]) {
+      expect(settingsLink(new URL("https://kulo.invalid/" + path))).toBeUndefined();
     }
     expect(findSettingsPages("USER.md")).toEqual(["profile"]);
-    expect(findSettingsPages("助理身份")).toEqual(["assistantProfile"]);
+    expect(findSettingsPages("SOUL.md")).toEqual(["roles"]);
+    expect(findSettingsPages("助理身份")).toEqual(["roles"]);
+    expect(settingsLink(new URL("https://kulo.invalid/#settings/assistantProfile"))).toBe("roles");
     expect(findSettingsPages("执行权限")).toEqual(["permissions"]);
     expect(findSettingsPages("沙箱")).toEqual(["permissions"]);
     expect(findSettingsPages("自动归档")).toEqual(["memory"]);
     expect(findSettingsPages("已完成任务显示时长")).toEqual(["appearance"]);
+    for (const term of ["免打扰时段", "免打扰强度", "绝不打扰", "Quiet Hours", "Do Not Disturb"]) expect(findSettingsPages(term)).toEqual(["appearance"]);
     expect(findSettingsPages("高级网络选项")).toEqual(["roles"]);
     expect(findSettingsPages("运行设置")).toEqual([]);
     expect(findSettingsPages("Personal Bots")).toEqual(["roles"]);
@@ -73,7 +77,7 @@ describe("settings entry points", () => {
       expect(settingsLink(new URL("https://kulo.invalid/#settings/" + key))).toBeUndefined();
     }
     expect(modulePage("identity", "configure-memory")).toBe("memory");
-    expect(modulePage("identity", "edit-identity")).toBe("assistantProfile");
+    expect(modulePage("identity", "edit-soul")).toBe("roles");
     expect(modulePage("models", "add-api")).toBe("models");
     expect(modulePage("models", "add-oauth")).toBe("models");
     expect(pageTitle("models", "en")).toBe("Models & subscriptions");

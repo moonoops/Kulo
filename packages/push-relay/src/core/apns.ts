@@ -8,6 +8,8 @@ export interface ApnsJwtProvider {
 }
 export interface ApnsJwtSigner { readonly teamId: string; readonly keyId: string; sign(nowMs?: number): Promise<string> }
 export interface ApnsTransportInput {
+  /** Local deadline check after a connection wait. Never serialized. */
+  canSend?(): boolean;
   env: PushRelayAttestRequest["env"]; apnsToken: string; headers: Record<string, string>; payload: object; jwt: string;
 }
 export interface ApnsTransport { send(input: ApnsTransportInput): Promise<PushRelaySendResponse> }

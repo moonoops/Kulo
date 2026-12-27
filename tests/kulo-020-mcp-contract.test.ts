@@ -246,7 +246,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       await tx.appendEntry(defineEntry<JsonObject>(AssistantEntry.kind), cid, { data: {}, model: [textTurn("收到")] });
     }, BG);
     await hub.memoryRuntime.builtinMemory.history.drain();
-    const msgPromise = hub.sendUserMessage("Run full capability audit", {}, BG);
+    const msgPromise = hub.sendUserMessage("Run full capability audit. Set quiet hours to strict, 23:00 to 07:00 UTC.", {}, BG);
     await waitFor(() => turnToken.length > 0);
     const mbMcp = await startMainBrainMcp({
       runId, taskId, runEpoch, cwd: dir, conversationId: 1, turnToken,
@@ -352,7 +352,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await cli.call("kulo_schedule", { action: "checkin_pause", checkin_id: chkId })).isError).toBe(false);
     expect((await cli.call("kulo_schedule", { action: "checkin_resume", checkin_id: chkId })).isError).toBe(false);
     expect((await cli.call("kulo_schedule", { action: "checkin_delete", checkin_id: chkId })).json.deleted).toBe(true);
-    expect((await cli.call("kulo_schedule", { action: "set_quiet_hours", quiet_enabled: true, quiet_start: "23:00", quiet_end: "07:00" })).isError).toBe(false);
+    const quietWrite = await cli.call("kulo_schedule", { action: "set_quiet_hours", quiet_enabled: true, quiet_start: "23:00", quiet_end: "07:00", quiet_timezone: "UTC", quiet_mode: "strict", expected_revision: 0 });
+    expect(quietWrite.isError, quietWrite.text).toBe(false);
     const wr = await cli.call("kulo_schedule", { action: "watch_create", label: "VIP", mode: "continuous", keywords: ["urgent"] });
     expect(wr.isError).toBe(false);
     expect((await cli.call("kulo_schedule", { action: "watch_delete", rule_id: wr.json.rule.id })).json.deleted).toBe(true);
@@ -399,14 +400,13 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "app", sub_action: "notes.list", params_json: '{"folder":"work"}' });
     await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "mcp", sub_action: "list_tools", params_json: '{"query":"ping","limit":5}' });
     await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "mcp", sub_action: "call_tool", params_json: '{"tool":"ping","arguments":{"v":1}}' });
-    await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "information" });
+    expect((await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "information" })).error?.code).toBe(-32602);
     expect(connUseSpy.mock.calls.map((c) => c[1])).toEqual([
       { connectionId: "conn-1", operation: { kind: "ssh", command: "uptime", timeoutMs: 5000 } },
       { connectionId: "conn-1", operation: { kind: "http", path: "/v1/ping", method: "POST", body: "{}", headers: { "Content-Type": "application/json" } } },
       { connectionId: "conn-1", operation: { kind: "app", action: "notes.list", params: { folder: "work" } } },
       { connectionId: "conn-1", operation: { kind: "mcp", action: "list_tools", query: "ping", limit: 5 } },
       { connectionId: "conn-1", operation: { kind: "mcp", action: "call_tool", tool: "ping", arguments: { v: 1 } } },
-      { connectionId: "conn-1", operation: { kind: "information", action: "read" } },
     ]);
     expect(cuSpy).toHaveBeenCalled();
 

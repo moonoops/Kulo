@@ -402,7 +402,6 @@ describe("connection permission tools & extensions", () => {
     const opH = (x: Rec = {}) => ({ operation: "http", path: "/", ...x });
     const opA = (action: string, x: Rec = {}) => ({ operation: "app", action, ...x });
     const opS = (x: Rec = {}) => ({ operation: "ssh", command: "t", ...x });
-    const opI = (action = "read", x: Rec = {}) => ({ operation: "information", action, ...x });
     await w.use(opS({ command: "systemctl status", timeout_ms: 10_000 }));
     await w.use(opH({ path: "/v1/r", method: "PATCH", body: '{"a":1}', content_type: "application/json; charset=utf-8", headers: { "X-T": "1" } }));
     vi.mocked(w.ctrl.use).mockClear();
@@ -417,14 +416,13 @@ describe("connection permission tools & extensions", () => {
       ["操作 ID", ["", "SEND", "mail..send"].map((a) => opA(a))],
       ["不支持的字段", [
         opS({ path: "/" }), opS({ content_type: "application/json" }), opA("send", { command: "t" }),
-        opA("send", { appId: "mail" }), opA("send", { params: {} }), opI("read", { params_json: "{}" }),
-        opI("read", { canReadInformation: true }),
+        opA("send", { appId: "mail" }), opA("send", { params: {} }),
       ]],
       ["应用参数", [
         '{"__proto__":{"polluted":true}}', '{"to":[{"constructor":{"prototype":{"polluted":true}}}]}',
         "[]", js({ text: "界".repeat(22_000) }), {},
       ].map((params_json) => opA("send", { params_json }))],
-      ["仅支持", [opI("write")]],
+      ["无效", [{ operation: "information", action: "read" }]],
     ];
     for (const [msg, list] of groups) for (const args of list) await rThr(w.use(args), msg);
     is(vi.mocked(w.ctrl.use).mock.calls.length, 0);
@@ -445,9 +443,7 @@ describe("connection permission tools & extensions", () => {
     const ro = toolFx({ readOnly: true });
     for (const args of [opS({ command: "true" }), opH({ method: "DELETE" })]) await rThr(ro.use(args), "只读 Worker");
     await ro.use(opH({ method: "HEAD" }));
-    vi.mocked(ro.ctrl.use).mockResolvedValueOnce({ kind: "information", output: "偏好：简洁" });
-    mo(await ro.use(opI()), { output: [{ type: "text", text: sc("偏好：简洁") }] });
-    has(ro.tools.find((t) => t.name === T.list)!.description, "canReadInformation=true");
+    expect(ro.tools.find((t) => t.name === T.list)!.description).not.toContain("canReadInformation");
     await rThr(ro.use(opA("create_issue", { readOnly: false })), "不支持的字段");
 
     const o4 = toolFx({ cid: 4 });
@@ -455,10 +451,10 @@ describe("connection permission tools & extensions", () => {
     await o4.inv(T.gr, { ticket_id: "T-0001", connection_ids: ["conn-a", "conn-a"] });
     eq(vi.mocked(o4.ctrl.grant).mock.calls[0], [{ kind: "orchestrator", conversationId: 4 }, { ticketId: "T-0001", connectionIds: ["conn-a"] }, BG]);
     await rThr(o4.inv(T.gr, { ticket_id: "T-0001", connection_ids: [] }), "1 到 32");
-    await o4.inv(T.desc, { connection_id: "conn-a", expected_revision: 1, name: "DNS", category: "information" });
+    await o4.inv(T.desc, { connection_id: "conn-a", expected_revision: 1, name: "DNS", category: "credential" });
     eq(o4.tools.find((t) => t.name === T.desc)!.replay, "safe");
     for (const [inp, msg] of [
-      [{ category: "app" }, "不能更改应用身份"], [{ appId: "mail" }, "只允许整理"],
+      [{ category: "information" }, "不能更改应用身份"], [{ category: "app" }, "不能更改应用身份"], [{ appId: "mail" }, "只允许整理"],
       [{ secrets: { a: "b" } }, "不接收"], [{ expected_revision: 0, type_label: "x" }, "有效版本"],
     ] as const) await rThr(o4.inv(T.desc, { connection_id: "c", expected_revision: 1, ...inp }), msg);
 
@@ -555,20 +551,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     const trAll = f.transcripts.join("\n");
     eq([trAll.includes("messages read"), trAll.includes(CRED)], [true, false]);
 
-    await f.mgr.processText("请记住我的饮食偏好：不吃芹菜", { requestId: "rf" });
-    const info = (await f.mgr.snapshot()).connections.find((c) => c.category === "information")!;
-    await runW("wf-info", async (run) => {
-      await f.safeCall(run, T.use, { connection_id: info.id, operation: "information", action: "read" });
-      await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
-      run.finish("completed");
-    }, { workspaceMode: "read_only", connectionIds: [info.id] });
-    has(f.transcripts.join("\n"), "不吃芹菜");
-    const prot = await f.mgr.save({ kind: "custom", category: "credential", name: "凭据", secrets: { o: CRED } });
-    const moved = await f.mgr.describe({ id: prot.id, expectedRevision: prot.revision, category: "information" });
-    await rThr(f.hub.connections.use(
-      { kind: "orchestrator", conversationId: Number(f.hub.rootConversation.id) },
-      { connectionId: moved.id, operation: { kind: "information", action: "read" } }, BG,
-    ), /受保护|不能/);
+    eq((await f.mgr.processText("请记住我的饮食偏好：不吃芹菜", { requestId: "rf" })).saved, false);
 
     const t3 = await runW(
       "wf-http",
@@ -781,7 +764,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     const gh = await fg.mgr.submitInput(g1.id, "w1", ghBody("gh1"));
     await rej(fg.mgr.submitInput(g2.id, "w2", ghBody("gh2")), "application_exists");
     await rej(fg.mgr.save({ ...gh, expectedRevision: gh.revision, appId: "figma" }), "application_identity_changed");
-    await rej(fg.mgr.describe({ id: gh.id, expectedRevision: gh.revision, category: "information" }), "application_identity_changed");
+    await rej(fg.mgr.describe({ id: gh.id, expectedRevision: gh.revision, category: "credential" }), "application_identity_changed");
 
     fg.mgr.grant("Tg", 1, [gh.id]);
     const ge = await fg.mgr.prepare({ appId: "github", connectionId: gh.id, clientId: "w2" });

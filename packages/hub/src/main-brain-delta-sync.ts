@@ -1,3 +1,4 @@
+import { holdsSpeechPrefix, readSpeech } from "./speech-format.js";
 import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
 import { createHash } from "node:crypto";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
@@ -23,7 +24,8 @@ import {
   attachCommittedIdentityStateMeta, buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainSurgicalIdentityDelta,
   captureMainBrainIdentitySnapshot, clearMainBrainIdentitySnapshotCaches, estimateMainBrainSkillIndexChars,
-  formatMainBrainMessageHeader, INLINE_CONTEXT_DELTA_WRAPPER_CHARS, recordPendingProgressiveSyncCursor,
+  formatMainBrainMessageHeader, INLINE_CONTEXT_DELTA_WRAPPER_CHARS, MAX_COMBINED_EN_CHARS, MAX_COMBINED_ZH_CHARS,
+  recordPendingProgressiveSyncCursor,
   recordPlannedIdentitySnapshot, resolveIdentityBaselineState, usesOutOfBandStaticSoulChannel,
   verifyMainBrainTurnIdentityDelivery,
   type MainBrainPromptContext, type RenderedIdentityDocBlock,
@@ -35,6 +37,7 @@ import { TurnAbortedEntry, formatTurnAbortedModelContent } from "./turn-aborted.
 import { extractPublicationPlainText, wakeConsumptionRef } from "./proactive-delivery.js";
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { parseUserEntryContent } from "./uploads.js";
+import { finalVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 // --- Local-Managed Ambient Fallback (never calls paid cloud APIs) ---
@@ -236,6 +239,7 @@ export async function generateMainBrainFallback(input: MainBrainFallbackInput): 
 const DELTA_MAX_CHARS = 24_000, RESET_DELTA_MAX_CHARS = 8_000, RESET_DELTA_MAX_ENTRIES = 12;
 
 export interface MainBrainLiveOverlay {
+  voiceDelegation?: true;
   busy: boolean; responseId?: string; streamingText: string; streamingThinking: string;
   activeTools: Array<{ id: string; name: string; status: string }>;
   queuedCount?: number; contextUsage?: ExternalAgentContextUsage;
@@ -250,7 +254,8 @@ export function mergeMainBrainLiveOverlay(base: LiveStreamState, overlay: MainBr
     : base.context;
   return compact({
     ...base, context, busy: base.busy || overlay.busy,
-    streamingText: overlay.streamingText || base.streamingText,
+    voiceDelegation: overlay.busy ? overlay.voiceDelegation : base.voiceDelegation,
+    streamingText: !holdsSpeechPrefix(overlay.streamingText) ? overlay.streamingText : base.streamingText,
     streamingThinking: overlay.streamingThinking || base.streamingThinking,
     activeTools: [
       ...base.activeTools,
@@ -312,8 +317,9 @@ export function extractMainBrainEntryPlainText(
     if (!text) return undefined;
     const createdAt = typeof entry.data.createdAt === "number" && Number.isFinite(entry.data.createdAt) && entry.data.createdAt > 0
       ? entry.data.createdAt : fallbackTs;
+    const medium = entry.data.video === true ? "视频通话" : entry.data.video === false ? "语音通话" : "通话";
     return compact({
-      role: entry.data.role === "assistant" ? "Kulo（通话）" : "用户（通话）",
+      role: `${entry.data.role === "assistant" ? "Kulo" : "用户"}（${medium}）`,
       isUser: entry.data.role === "user",
       text,
       createdAt,
@@ -486,7 +492,9 @@ export function buildMainBrainDeltaContext(opts: {
   const markSkippedPub = (id: number) => { firstSkippedPublicationId = firstSkippedPublicationId === undefined ? id : Math.min(firstSkippedPublicationId, id); };
 
   let speaker: string | undefined;
+  const routes = new VoiceReplyTracker();
   for (const entry of orderedEntries) {
+    const route = routes.advance(entry);
     if (KuloUserEntry.is(entry) || UserEntry.is(entry) || entry.kind === WORKSPACE_REPLY || entry.kind === "kulo.voice.delegation") {
       speaker = readWorkspaceAuthor(entry.data)?.name;
     }
@@ -539,6 +547,11 @@ export function buildMainBrainDeltaContext(opts: {
       uploads: opts.handover && !voice ? undefined : uploads, redact, conversationId: opts.conversationId,
     });
     if (!ext) continue;
+    if (route && AssistantEntry.is(entry)) {
+      const result = finalVoiceReply(entry, route);
+      if (result?.delivery !== "chat") continue;
+      ext.text = redact(result.text);
+    }
     if (!resetSession && ext.publicationRef && opts.consumedPublicationRefs?.has(ext.publicationRef)) continue;
     if (opts.handover && ext.isUser && !voice && !isVoiceTranscript) {
       if (!ext.retryPromptText) continue;
@@ -549,7 +562,8 @@ export function buildMainBrainDeltaContext(opts: {
     if (handoverBudget) {
       if (AssistantEntry.is(entry) && (isSilentCoordinatorReplyText(ext.text) || entry.model?.some(m =>
         m.role === "assistant" && (m.stopReason !== "stop" || m.content.some(block => block.type === "toolCall"))))) continue;
-      const role = ext.isUser ? ext.role : isPublication ? "历史发布" : "助手";
+      const speech = readSpeech(entry.data);
+      const role = ext.isUser ? ext.role : speech?.kind === "reply" ? "助手" : speech?.kind === "progress" ? "助手进展" : isPublication ? "历史发布" : "助手";
       const text = redact(ext.text);
       const quote = !ext.isUser && !isPublication && ext.role !== "Kulo" ? { author: redact(ext.role), text } : text;
       const quoted = JSON.stringify(quote).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
@@ -667,7 +681,7 @@ export function planMainBrainTurnInstructions(opts: {
   targetIdentityHash: string; identityDelivered: boolean; sessionSeed?: string; contextDelta?: string; livingSummaryHash?: string;
 } {
   const { promptCtx, reanchor, prev, preferences, preferencesHash, livingSummary } = opts;
-  const combinedCap = isEnLang(promptCtx.language) ? 3_800 : 2_200;
+  const combinedCap = isEnLang(promptCtx.language) ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
   const fullIdentityDelta = buildMainBrainIdentityDelta(
     { language: promptCtx.language, userName: promptCtx.userName, identityDocuments: promptCtx.identityDocuments, redact: promptCtx.redact },
     { emitClearedWhenEmpty: true },
@@ -691,8 +705,8 @@ export function planMainBrainTurnInstructions(opts: {
   });
   const staticHash = shortPromptHash(staticPrompt);
   if (identityChanged && baselineDiff && !baselineDiff.hasKnownBaseline && prev?.staticHash === staticHash) {
-    const idBody = curSnap.docs.get("identity-agreement.md");
-    if (idBody !== undefined) baselineDiff.docs.set("identity-agreement.md", { status: "unchanged", changeStart: idBody.length, changeEnd: idBody.length });
+    const idBody = curSnap.docs.get("SOUL.md");
+    if (idBody !== undefined) baselineDiff.docs.set("SOUL.md", { status: "unchanged", changeStart: idBody.length, changeEnd: idBody.length });
   }
   const bindingHash = shortPromptHash(JSON.stringify({ p: promptCtx.topicProjectId ?? "", d: promptCtx.topicTargetDeviceId ?? "" }));
   const effectiveSeparateStatic = Boolean(opts.separateStaticChannel) && usesOutOfBandStaticSoulChannel(promptCtx.kind, promptCtx.posture);

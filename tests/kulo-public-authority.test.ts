@@ -1064,7 +1064,7 @@ describe("HTTP proxy transport & Hub management auth", () => {
       is((await api.get(p, { token: null })).status, 401, p),
     );
     const sensitive: Array<["GET" | "POST", string]> = [
-      ["GET", "/api/settings"], ["GET", "/api/identity/file?file=identity-agreement.md"],
+      ["GET", "/api/settings"], ["GET", "/api/soul"],
       ["POST", "/api/settings/memory"], ["POST", "/api/topics"],
     ];
     await runSeq([undefined, `Bearer ${NODE_TOKEN}`, ADMIN], (auth) => runSeq(sensitive, async ([method, p]) => {

@@ -148,6 +148,37 @@ describe("Live voice adapters", () => {
     await closeC(gm.conn);
   });
 
+  it("distinguishes access questions from requests for past details on every Live provider", async () => {
+    const { instructions } = await ctxFx().run();
+    const mixed = "你能查历史吗？我们上周定了哪天出发？";
+    for (const provider of ["openai", "gemini", "vertex"] as const) {
+      const s = await ready(provider, undefined, { instructions });
+      const first = s.socket.sent[0]!;
+      const prompt = provider === "openai" ? first.session.instructions : first.setup.systemInstruction.parts[0].text;
+      hasAll(prompt, ["Never delegate just to check access", "recent chats or a specific past fact", "even in the same question"]);
+      expect(prompt).not.toContain("Use delegate_to_kulo for memory, earlier conversations");
+      await closeC(s.conn);
+    }
+
+    const s = await ready("gemini");
+    s.socket.receive(gTool("mixed", mixed));
+    expect(s.delegated).toHaveBeenCalledExactlyOnceWith({ id: "mixed", text: mixed });
+    await closeC(s.conn);
+  });
+
+  it.each(["gemini", "vertex"] as const)("passes the Live delivery choice through %s and rejects unknown values", async provider => {
+    const { socket, conn, delegated } = await ready(provider, "gemini-3.8-live");
+    const tool = socket.sent[0]!.setup.tools[0].functionDeclarations[0];
+    expect(tool.parameters.properties.delivery.enum).toEqual(["voice", "chat", "internal"]);
+    for (const delivery of ["voice", "chat", "internal", "invalid"]) {
+      socket.receive({ toolCall: { functionCalls: [{ name: tool.name, id: delivery, args: { request: "查询", delivery } }] } });
+    }
+    expect(delegated.mock.calls.map(([req]) => req.delivery)).toEqual(["voice", "chat", "internal"]);
+    conn.sendTaskResult("internal", "核实中", true, { silent: true });
+    match(socket.sent.at(-1), { toolResponse: { functionResponses: [{ scheduling: "SILENT" }] } });
+    await closeC(conn);
+  });
+
   it("validates inputs and handles OpenAI audio, transcripts, delegations, notifications", async () => {
     for (const [patch, code] of [[{ apiKey: "k\r\nx" }, "voice_live_missing_credential"], [{ modelId: "gpt-live-1?key=x" }, "voice_live_invalid_model"]] as const) {
       await expect(openVoiceLive({ ...cfg(), ...patch, onEvent: vi.fn(), onDelegate: vi.fn() })).rejects.toMatchObject({ code });
@@ -410,7 +441,7 @@ function ctxFx(o: { enabled?: boolean, privateOnly?: boolean, project?: boolean,
   const big = (s: string) => (o.oversized ? s.repeat(20000) : "");
   const sections = [
     { key: "kulo_orchestrator", render },
-    ...Object.entries({ kulo_identity: `id-k${big("身😀")}`, kulo_relationship: `rel-l${big("关😀")}`, kulo_recent_work: "p-light" })
+    ...Object.entries({ kulo_soul: `id-k${big("身😀")}`, kulo_preferences: `pref-l${big("关😀")}`, kulo_recent_work: "p-light" })
       .map(([key, text]) => ({ key, render: vi.fn(async () => text) })),
   ];
   const cid = o.project ? 77 : ROOT_CONVERSATION_ID;
@@ -438,7 +469,7 @@ describe("Live context and hidden speech history", () => {
   it("reuses persona without Router tools, scopes recall, handles failures, bounds redaction", async () => {
     const off = ctxFx();
     const r0 = await off.run();
-    hasAll(r0.instructions, ["id-k", "rel-l", "p-light", "Long-term memory is currently disabled"]);
+    hasAll(r0.instructions, ["id-k", "pref-l", "p-light", "Long-term memory and history search are unavailable"]);
     eq([off.render.mock.calls.length, memory.execute.mock.calls.length, r0.history.at(-1), r0.messageIds], [0, 0, { role: "user", text: "v0" }, [1, 2]]);
     expect(r0.instructions).not.toContain("r-rule");
 
@@ -446,12 +477,12 @@ describe("Live context and hidden speech history", () => {
     const proj = await ctxFx({ enabled: true, project: true }).run();
     expect(memory.execute).toHaveBeenCalledOnce();
     expect(memory.execute).toHaveBeenCalledWith(oc({ conversationId: 77, projectId: "p1" }));
-    hasAll(proj.instructions, ["warm", "proj-note", "Keep private Identity Agreement, Working Relationship, and personal memory out of delegated tasks"]);
+    hasAll(proj.instructions, ["warm", "proj-note", "Keep private SOUL.md and personal memory out of delegated tasks"]);
 
     memory.execute.mockRejectedValue(new Error("store unavailable"));
     const fail = await ctxFx({ enabled: true }).run();
-    hasAll(fail.instructions, ["rel-l", "Built-in long-term memory is active", "delegate to the Kulo backend first"]);
-    expect(fail.instructions).not.toContain("warm");
+    hasAll(fail.instructions, ["pref-l", "Startup recall failed", "History search status is unknown"]);
+    expect(fail.instructions).not.toMatch(/warm|store unavailable|No notes loaded|no matching historical notes/);
 
     memory.execute.mockResolvedValue({ privateText: `sec-c${"记忆😀".repeat(20000)}`, sharedText: "" });
     const big = await ctxFx({ enabled: true, oversized: true }).run();

@@ -549,6 +549,27 @@ describe("blind HTTPS relay sender", () => {
     vi.stubEnv("no_proxy", "*");
   });
 
+  it("rechecks quiet policy on the TLS socket and ignores expired requests before and during retries", async () => {
+    const receiver = await relay();
+    const input = rIn(receiver.origin);
+    const client = relayCli();
+    const authorize = vi.fn(async () => false);
+    await sendEq(client, { ...input, authorize }, fail("DispatchSuppressed"));
+    expect(authorize).toHaveBeenCalledTimes(1);
+    await sendEq(client, { ...input, request: { ...input.request, expiration: Math.floor(input.createdAt / 1000) } }, fail("EventExpired"));
+    expect(receiver.deliveries).toHaveLength(0);
+    const expiration = Math.floor(input.createdAt / 1000) + 30;
+    let clock = input.createdAt;
+    const retry = await relay(({ res }) => reply(res, 429, { ok: false, code: "rate_limited" }));
+    await sendEq(relayCli({ now: () => clock, sleep: async () => { clock = expiration * 1000; } }),
+      { ...input, relayOrigin: retry.origin, request: { ...input.request, expiration } }, fail("EventExpired"));
+    expect(retry.deliveries).toHaveLength(1);
+    expect(JSON.parse(retry.deliveries[0]!.body).expiration).toBe(expiration);
+    const once = await client.send({ ...input, relayOrigin: retry.origin, shouldRetry: () => false });
+    expect(once.status).toBe(429);
+    expect(retry.deliveries).toHaveLength(2);
+  });
+
   it("posts validated requests, enforces endpoint/TLS/receipt bounds, loopback override", async () => {
     const rcpt = fail("Unregistered", { status: 410, apnsId: ok200.apnsId, timestamp: 1_796_000_123_456 });
     const [hub, sleep] = [await relay(({ res }, i) => reply(res, i === 1 ? 200 : 410, rcpt)), vi.fn(async () => {})];
@@ -850,6 +871,7 @@ async function startRtHub(opts: { directory?: string; publicIngress?: PublicIngr
   });
   const admin = (p: string, m = "GET", b?: unknown) => fetch(new URL(p, fx.server!.url), jsonReq(m, b, HUB_TEST_ADMIN_TOKEN));
   is((await admin("/api/devices", "PATCH", { enabled: true })).status, 200);
+  is((await admin("/api/mobile/cloud/p2p/config", "PUT", { enabled: false })).status, 200);
   return { directory, paths, hub: fx.hub, server: fx.server!, admin, close: fx.close };
 }
 type RtHub = Awaited<ReturnType<typeof startRtHub>>;

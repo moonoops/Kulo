@@ -83,9 +83,9 @@ const BINDING_KEYS = [
 ] as const;
 export async function saveMainBrainBinding(
   harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,
-  turn?: SpecialistTurnScope, assertAuthority?: (tx: D.Tx) => Promise<void>,
+  turn?: SpecialistTurnScope, assertAuthority?: (tx: D.Tx) => Promise<void>, suppressReuse = false,
 ) {
-  if (prev && prev.sessionId && BINDING_KEYS.every((k) => prev[k] === next[k])
+  if (!suppressReuse && prev && prev.sessionId && BINDING_KEYS.every((k) => prev[k] === next[k])
     && JSON.stringify(prev.consumedPublicationRefs ?? null) === JSON.stringify(next.consumedPublicationRefs ?? null)
     && JSON.stringify(prev.assistant) === JSON.stringify(next.assistant)
     && JSON.stringify(prev.instructionState ?? null) === JSON.stringify(next.instructionState ?? null)) return;
@@ -106,5 +106,6 @@ export async function saveMainBrainBinding(
         memoryScope: next.memoryScope,
       });
     }
+    if (suppressReuse) await forgetMainBrainSession(tx, cid, next.sessionId);
   }, BG);
 }

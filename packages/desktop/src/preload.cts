@@ -3,7 +3,7 @@ import type { DesktopAppCommand } from "./desktop-menu.js";
 import type { DesktopPickDirectoryOptions } from "./directory-picker.js";
 import type { DesktopPreferences, DesktopPreferencesPatch } from "./desktop-preferences.js";
 import type { DesktopNotificationPayload } from "./notifications.js";
-import type { DesktopMicrophonePermissions, DesktopPermissionSettingsKind } from "./system-permissions.js";
+import type { DesktopMediaPermissions, DesktopPermissionSettingsKind } from "./system-permissions.js";
 
 const PREF = "kulo:desktop-preferences-", PERM = "kulo:system-permissions-", UPD = "kulo:desktop-updater-";
 const APP_COMMANDS = new Set<string>(
@@ -44,6 +44,7 @@ if (process.isMainFrame) {
     pickDirectory: (opts?: DesktopPickDirectoryOptions) =>
       opts === undefined ? invoke<string | null>("kulo:pick-directory", "目录选择") : invoke<string | null>("kulo:pick-directory", "目录选择", opts),
     notify: (payload: DesktopNotificationPayload): Promise<boolean> => ipcRenderer.invoke("kulo:notify", payload),
+    invalidateNotifications: (change: string | number | null): Promise<void> => ipcRenderer.invoke("kulo:notifications-invalidate", change),
     setBadge: (count: number | boolean): Promise<void> => ipcRenderer.invoke("kulo:badge-set", count),
     onNotificationOpen: (cb: (target: { topicId: string; eventId?: string }) => void) =>
       listen("kulo:notification-open", (p) => {
@@ -58,8 +59,10 @@ if (process.isMainFrame) {
       onChange: (cb: (prefs: DesktopPreferences) => void) => listen(`${PREF}changed`, parsePrefs, cb),
     },
     systemPermissions: {
-      status: () => invoke<DesktopMicrophonePermissions>(`${PERM}status`, "系统权限操作"),
-      requestMicrophone: () => invoke<DesktopMicrophonePermissions>(`${PERM}request-microphone`, "系统权限操作"),
+      status: () => invoke<DesktopMediaPermissions>(`${PERM}status`, "系统权限操作"),
+      requestMicrophone: () => invoke<DesktopMediaPermissions>(`${PERM}request-microphone`, "系统权限操作"),
+      requestCamera: () => invoke<DesktopMediaPermissions>(`${PERM}request-camera`, "系统权限操作"),
+      revealApp: () => invoke<void>(`${PERM}reveal-app`, "定位 Kulo"),
       openSettings: (kind: DesktopPermissionSettingsKind) => invoke<void>(`${PERM}open-settings`, "系统权限操作", kind),
     },
     updater: {

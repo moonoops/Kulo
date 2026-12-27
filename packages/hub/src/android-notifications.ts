@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import {
-  isAndroidNotificationDecision, isProtectedAndroidNotification,
+  isAndroidNotificationDecision, isProtectedAndroidNotification, redactSecrets, redactSensitiveText,
   type AndroidNotificationClassification, type AndroidNotificationClassificationResult, type AndroidNotificationDecision,
 } from "@kulo/protocol";
+import type { DeviceAlertInput } from "./device-alert.js";
+import { PUSH_TTL } from "./push-quiet.js";
 import { writeFileAtomic } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
 import { NOTIFICATION_CLASSIFIER_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
@@ -39,7 +41,13 @@ export class KuloAndroidNotifications {
   readonly #host: ClassifierHost;
   readonly #file: string;
   readonly #cache = new Map<string, { inputHash: string; at: number; decision: AndroidNotificationDecision }>();
-  readonly #pending = new Map<string, { inputHash: string; result: Promise<AndroidNotificationDecision> }>();
+  readonly #pending = new Map<string, {
+    inputHash: string; result: Promise<AndroidNotificationDecision>; device: string; source: string; superseded?: boolean;
+  }>();
+  // Only live sources may justify an interruption. Never persist their body with the classifier cache.
+  readonly #notices = new Map<string, {
+    device: string; source: string; hub: string; postedAt: number; text: string; timer: ReturnType<typeof setTimeout>;
+  }>();
   readonly #rate = new Map<string, number[]>();
   readonly #ctls = new Set<AbortController>();
   #closed = false; #storageErr = false; #onWrite?: () => void;
@@ -68,6 +76,12 @@ export class KuloAndroidNotifications {
     const id = androidNotificationDecisionId(req);
     const resp = (data: Pick<AndroidNotificationClassificationResult, "decision" | "error">) => ({ ...identity, decisionId: id, ...data });
     if (this.#closed || req.hubId !== this.#host.hubId()) return resp({ error: "notification_hub_unavailable" });
+    for (const [key, job] of this.#pending) {
+      if (job.device === req.deviceId && job.source === req.notificationId && key !== id) job.superseded = true;
+    }
+    for (const [key, n] of this.#notices) {
+      if (n.device === req.deviceId && n.source === req.notificationId && key !== id) this.#discard(key);
+    }
     if (isProtectedAndroidNotification(req.notification)) return resp({ decision: { action: "retain" } });
     if (this.#storageErr) return resp({ error: "notification_storage_unavailable" });
     const hash = createHash("sha256").update(canonical({ ruleText: req.ruleText, defaultRule: req.defaultRule, notification: req.notification })).digest("hex");
@@ -88,11 +102,48 @@ export class KuloAndroidNotifications {
           try { this.#save(); } catch (e) { this.#cache.delete(id); throw e; }
           return decision;
         }).finally(() => this.#pending.delete(id));
-        this.#pending.set(id, (pend = { inputHash: hash, result }));
+        this.#pending.set(id, (pend = { inputHash: hash, result, device: req.deviceId, source: req.notificationId }));
       }
       const decision = await pend.result;
+      if (!signal.aborted && !this.#closed && !pend.superseded && this.#cache.has(id)) this.#notice(id, req, decision);
       return signal.aborted ? resp({ error: "notification_cancelled" }) : resp({ decision });
     } catch (e) { return resp({ error: e instanceof Error && KNOWN.has(e.message) ? e.message : "notification_model_unavailable" }); }
+  }
+
+  #notice(id: string, req: AndroidNotificationClassification, decision: AndroidNotificationDecision) {
+    if (this.#notices.has(id) || !(decision.action === "collect" || decision.action === "notify" || decision.important)) return;
+    const { appName, title, text, postedAtMs } = req.notification;
+    // Android schedules a retained important item five or ten minutes after posting.
+    const remaining = decision.important ? postedAtMs + 600_000 + PUSH_TTL - Date.now() : PUSH_TTL;
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => this.#discard(id), Math.min(remaining, 600_000 + PUSH_TTL));
+    timer.unref();
+    const summary = redactSecrets(redactSensitiveText(this.#host.redact([appName, title, text].join(" ")))).slice(0, 440);
+    this.#notices.set(id, { device: req.deviceId, source: req.notificationId, hub: req.hubId,
+      postedAt: postedAtMs, text: summary, timer });
+    while (this.#notices.size > 1024) this.#discard(this.#notices.keys().next().value!);
+  }
+
+  #discard(id: string) {
+    clearTimeout(this.#notices.get(id)?.timer);
+    this.#notices.delete(id);
+  }
+
+  reviewAlert(device: string, id: string, stage: "replacement" | "reminder"): DeviceAlertInput | undefined {
+    const notice = this.#notices.get(id), entry = this.#cache.get(id);
+    if (!notice || !entry || notice.device !== device) return;
+    const reminder = stage === "reminder";
+    const { action, important } = entry.decision;
+    if (reminder ? action !== "retain" || !important : action !== "collect" && action !== "notify") return;
+    const createdAt = reminder ? notice.postedAt + 300_000 : entry.at;
+    const expiresAt = (reminder ? notice.postedAt + 600_000 : entry.at) + PUSH_TTL;
+    const current = () => !this.#closed && notice.hub === this.#host.hubId() && this.#notices.get(id) === notice &&
+      this.#cache.get(id) === entry && Date.now() >= createdAt && Date.now() < expiresAt;
+    if (!current()) return;
+    return {
+      eventId: id + "." + stage, target: device, kind: "android_notify", current, createdAt, expiresAt,
+      text: (reminder ? "重要通知仍未处理，已到再次提醒时间。 " : "通知整理后的提示。 ") + notice.text,
+    };
   }
 
   async #generate(req: AndroidNotificationClassification, signal: AbortSignal): Promise<AndroidNotificationDecision> {
@@ -126,5 +177,9 @@ export class KuloAndroidNotifications {
     this.#onWrite?.();
   }
 
-  close() { this.#closed = true; for (const c of this.#ctls) c.abort(); }
+  close() {
+    this.#closed = true;
+    for (const id of this.#notices.keys()) this.#discard(id);
+    for (const c of this.#ctls) c.abort();
+  }
 }
