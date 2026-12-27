@@ -8,7 +8,7 @@ export type AppShortcutCommand = (typeof APP_SHORTCUT_COMMANDS)[number];
 
 export interface ShortcutKeyLike {
   key: string; code?: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
-  defaultPrevented?: boolean; isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean };
+  defaultPrevented?: boolean; isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number };
 }
 
 const PRIMARY_KEY_MAP: Record<string, AppShortcutCommand> = { k: "search-conversations", f: "find-in-conversation", s: "save-active" };
@@ -17,7 +17,7 @@ const NON_TEXT_INPUTS = new Set(["button", "checkbox", "radio", "submit", "reset
 
 export const isMacShortcutPlatform = (platform: string) => /Mac|iPhone|iPad|iPod/i.test(platform);
 export const isComposingKeyboardEvent = (event: Pick<ShortcutKeyLike, "isComposing" | "keyCode" | "nativeEvent">) =>
-  Boolean(event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229);
+  Boolean(event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229 || event.nativeEvent?.keyCode === 229);
 
 export function resolveKeyboardShortcut(event: ShortcutKeyLike, options: { platform: string; desktopManaged: boolean }): AppShortcutCommand | "escape-layer" | undefined {
   if (event.defaultPrevented || isComposingKeyboardEvent(event)) return undefined;

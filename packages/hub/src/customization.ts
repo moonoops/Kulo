@@ -521,12 +521,21 @@ function readHostMetadata(root: string, manifest: RecoveryReleaseManifest) {
       throw new Error("更新信任公钥无效。");
     keys[id] = pem;
   }
-  let feedUrl: string | undefined, source: { repositoryUrl: string; commit: string; version: string } | undefined;
+  let feedUrl: string | undefined, feedUrls: string[] | undefined, source: { repositoryUrl: string; commit: string; version: string } | undefined;
+  const badFeed = (): never => { throw new Error("官方更新必须使用不含凭据的固定 HTTPS 地址。"); };
   if (input.feedUrl !== undefined) {
     if (typeof input.feedUrl !== "string" || input.feedUrl.length > 2048) throw new Error("官方更新地址无效。");
-    feedUrl = parseUrlNoAuth(input.feedUrl, () => {
-      throw new Error("官方更新必须使用不含凭据的固定 HTTPS 地址。");
-    }, { httpsOnly: true }).href;
+    feedUrl = parseUrlNoAuth(input.feedUrl, badFeed, { httpsOnly: true }).href;
+  }
+  if (input.feedUrls !== undefined) {
+    if (!Array.isArray(input.feedUrls) || input.feedUrls.length > 8) throw new Error("官方更新地址列表无效。");
+    feedUrls = input.feedUrls.map((raw) => {
+      if (typeof raw !== "string" || raw.length > 2048) throw new Error("官方更新地址无效。");
+      return parseUrlNoAuth(raw, badFeed, { httpsOnly: true }).href;
+    });
+  }
+  if (input.macTeamId !== undefined && (typeof input.macTeamId !== "string" || !/^[A-Z0-9]{10}$/.test(input.macTeamId))) {
+    throw new Error("macOS 签名团队标识无效。");
   }
   if (input.source !== undefined) {
     if (!isRecord(input.source) || typeof input.source.repositoryUrl !== "string" || !isCommitHex(input.source.commit) || typeof input.source.version !== "string" || !input.source.version.trim() || input.source.version.length > 80)
@@ -538,7 +547,7 @@ function readHostMetadata(root: string, manifest: RecoveryReleaseManifest) {
     if (url.hostname !== "github.com" || !/^\/[\w.-]+\/[\w.-]+(?:\.git)?\/?$/.test(url.pathname)) badRepo();
     source = { repositoryUrl: url.href, commit: input.source.commit, version: input.source.version };
   }
-  return compact({ keys, source, feedUrl });
+  return compact({ keys, source, feedUrl: feedUrl ?? feedUrls?.[0], feedUrls });
 }
 
 export async function createDesktopCustomizationService(config: KuloHubConfig, redact: (text: string) => string): Promise<KuloCustomizationService> {

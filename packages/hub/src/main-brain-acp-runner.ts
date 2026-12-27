@@ -822,8 +822,8 @@ export class MainBrainAcpRunner {
       let combined = joinCarried(this.#redact(run.text).trim()).trim() || (a.deferredSteers.length ? ""
         : DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1)));
       const sessionId = run.sessionId || prevSessionId;
-      const usage = DS.mainBrainReplyUsage(client, envMgr.getEnvDescriptor(client.envId)?.name, mb.modelId,
-        run.id === a.runId && run.runEpoch === a.runEpoch && run.taskId === `main-brain-conv-${cid}` ? run.tokenUsage : undefined, item.carriedUsage);
+      const ownRun = run.id === a.runId && run.runEpoch === a.runEpoch && run.taskId === `main-brain-conv-${cid}`;
+      const usage = DS.mainBrainReplyUsage(client, envMgr.getEnvDescriptor(client.envId)?.name, mb.modelId, ownRun ? run.tokenUsage : undefined, item.carriedUsage, ownRun ? run.contextUsage : undefined);
       if (a.deferredSteers.length) {
         await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
         await syncOutOfOrderInputs(sessionId);

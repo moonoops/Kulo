@@ -56,3 +56,26 @@ export function estimateBudgetTokens(messages: readonly Message[], from = 0): nu
   for (let i = from; i < messages.length; i++) tokens += estimateBudgetMessageTokens(messages[i]!);
   return tokens;
 }
+
+/** Convert a target `keepRecentTokens` budget (in calibrated real tokens) into
+ * `pi-durable`'s unweighted native token units for the active conversation suffix. */
+export function calibrateNativeKeepRecentTokens(messages: readonly Message[] | undefined, keepRecentTokens: number, ratio = 1): number {
+  if (!messages?.length || keepRecentTokens <= 512) return keepRecentTokens;
+  const r = Number.isFinite(ratio) && ratio > 1 ? ratio : 1;
+  let native = 0, calibrated = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role === "system") continue;
+    native += estimateMessageTokens(m);
+    calibrated += Math.ceil(estimateBudgetMessageTokens(m) * r);
+    if (calibrated >= keepRecentTokens) {
+      return calibrated > native && native > 0
+        ? Math.max(512, Math.min(keepRecentTokens, Math.round(native * (keepRecentTokens / calibrated))))
+        : keepRecentTokens;
+    }
+  }
+  if (calibrated > native && native > 0) {
+    return Math.max(512, Math.min(keepRecentTokens, Math.floor(keepRecentTokens * (native / calibrated))));
+  }
+  return keepRecentTokens;
+}

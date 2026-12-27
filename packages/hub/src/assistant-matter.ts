@@ -35,6 +35,7 @@ export function isPassiveDevToolApp(appId: string, appLabel?: string): boolean {
 export const isLarkAppId = (id: string) => /^lark:/i.test(id.trim()) || LARK_FAMILY.has(id.trim().toLowerCase());
 export const isSparkAppId = (id: string) => SPARK_FAMILY.has(id.trim().toLowerCase());
 export const isHealthAppId = (id: string) => /^(?:apple-health|com\.apple\.health)$/i.test(id.trim());
+const normApp = (id: string) => id.trim().toLowerCase();
 
 export const isSameAssistantAppFamily = (first: string, second: string): boolean => {
   const a = first.trim().toLowerCase(), b = second.trim().toLowerCase();
@@ -79,7 +80,8 @@ export function buildAssistantMatterIdentity(events: readonly StoredAssistantEve
   const sample = events.at(-1);
   if (!sample) return undefined;
   const first = events[0]!;
-  const accountKey = sample.appId.startsWith("lark:") ? sample.appId : `${sample.driverId}:${sample.appId}`;
+  const lowerApp = normApp(sample.appId);
+  const accountKey = lowerApp.startsWith("lark:") ? lowerApp : `${sample.driverId}:${sample.appId}`;
   const chatId = readNonEmptyString(sample.messageMeta?.chatId || sample.threadHint, 128);
   const threadId = readNonEmptyString(sample.messageMeta?.threadId ?? events.find((e) => e.messageMeta?.threadId)?.messageMeta?.threadId, 128);
   const replyToMessageId = readNonEmptyString(sample.messageMeta?.replyToMessageId ?? events.find((e) => e.messageMeta?.replyToMessageId)?.messageMeta?.replyToMessageId, 128);
@@ -148,7 +150,7 @@ export function canCoordinatorOperateOnItem(opts: {
 }): boolean {
   const { mode, item, itemSituation, incomingApp, incomingMatter } = opts;
   if (isAssistantDecisionItem(item)) return false;
-  if (mode === "merge" && (item.sourceApp === "home-assistant" || incomingApp === "home-assistant")) return false;
+  if (mode === "merge" && (normApp(item.sourceApp) === "home-assistant" || normApp(incomingApp) === "home-assistant")) return false;
   const itemMatter = item.matterIdentity ?? itemSituation?.matterIdentity;
   if (!isCompatibleAssistantAccount(item.sourceApp, incomingApp, itemMatter, incomingMatter)) return false;
   const itemTopic = item.linkedTopicId ?? itemSituation?.linkedTopicId ?? "root";
@@ -331,7 +333,7 @@ const parseMsgPos = (raw: string | undefined): number | undefined =>
 
 export function doesOutgoingMatchMatter(target: OutgoingMatchTarget, ev: StoredAssistantEvent): boolean {
   if (ev.direction !== "outgoing" || ev.messageMeta?.deleted || ev.messageMeta?.backfill) return false;
-  if (target.sourceApp === "home-assistant" || !isCompatibleAssistantAccount(target.sourceApp, ev.appId, target.matter)) return false;
+  if (normApp(target.sourceApp) === "home-assistant" || !isCompatibleAssistantAccount(target.sourceApp, ev.appId, target.matter)) return false;
   if (target.minOccurredAt !== undefined) {
     if (ev.occurredAt < target.minOccurredAt) return false;
     if (ev.occurredAt === target.minOccurredAt && target.minMessagePosition !== undefined) {
@@ -347,8 +349,8 @@ export function doesOutgoingMatchMatter(target: OutgoingMatchTarget, ev: StoredA
 
   const msgIds = new Set<string>(target.incomingMessageIds ?? []);
   const rawMatterMsg = target.matter?.messageId?.trim();
-  const normMatterMsg = rawMatterMsg?.startsWith("lark:im:") ? rawMatterMsg.slice(8) : rawMatterMsg;
-  if (normMatterMsg && !normMatterMsg.startsWith("lark:")) msgIds.add(normMatterMsg);
+  const normMatterMsg = rawMatterMsg && /^lark:im:/i.test(rawMatterMsg) ? rawMatterMsg.slice(8) : rawMatterMsg;
+  if (normMatterMsg && !/^lark:/i.test(normMatterMsg)) msgIds.add(normMatterMsg);
   if (target.matter?.replyToMessageId) msgIds.add(target.matter.replyToMessageId);
   const effectiveThread = target.matter?.threadId?.trim() ?? /:thread:([^:]+)$/i.exec(target.situationKey ?? "")?.[1];
   const keyMsg = /:msg:([^:]+)$/i.exec(target.situationKey ?? "")?.[1];
@@ -467,12 +469,13 @@ export function evaluateOutgoingResolution(opts: {
     const incThread = readNonEmptyString(inc.messageMeta?.threadId, 128) ?? matter?.threadId;
     const incDirectIds = new Set<string>(
       [inc.messageMeta?.messageId, inc.messageMeta?.replyToMessageId]
-        .map((x) => (x?.startsWith("lark:im:") ? x.slice(8) : x))
-        .filter((x): x is string => Boolean(x && !x.startsWith("lark:"))),
+        .map((x) => (x && /^lark:im:/i.test(x) ? x.slice(8) : x))
+        .filter((x): x is string => Boolean(x && !/^lark:/i.test(x))),
     );
+    const incLowerApp = normApp(inc.appId);
     const incMatter: AssistantMatterIdentity | undefined = incDirectIds.size || incThread || matter
       ? compact({
-          accountKey: matter?.accountKey ?? (inc.appId.startsWith("lark:") ? inc.appId : `${inc.driverId}:${inc.appId}`),
+          accountKey: matter?.accountKey ?? (incLowerApp.startsWith("lark:") ? incLowerApp : `${inc.driverId}:${inc.appId}`),
           chatId: readNonEmptyString(inc.messageMeta?.chatId || inc.threadHint, 128) ?? matter?.chatId,
           threadId: incThread,
           messageId: readNonEmptyString(inc.messageMeta?.messageId, 128),
@@ -726,7 +729,7 @@ export function normalizeSorterDisposition(
   if (sample.messageMeta?.deleted) return parsed.disposition === "notify_brain" ? { ...parsed, disposition: "archive", urgency: "low" } : parsed;
   if (sample.messageMeta?.backfill) return { ...parsed, disposition: "archive" };
   if (opts.hasMatchedRule) return { ...parsed, disposition: "notify_brain", urgency: "high" };
-  if (parsed.disposition !== "notify_brain" || sample.appId === "home-assistant") return parsed;
+  if (parsed.disposition !== "notify_brain" || normApp(sample.appId) === "home-assistant") return parsed;
   const downgrade = (sample.messageMeta?.mutedChat && !sample.messageMeta?.mentionsMe) ||
     (sample.messageMeta?.mentionsAll && !sample.messageMeta?.mentionsMe) || parsed.urgency === "low" ||
     (isPassiveDevToolApp(sample.appId, sample.appLabel) && parsed.category !== "security" && parsed.urgency !== "high");
@@ -800,7 +803,7 @@ export function parseCoordinatorDecision(raw: string, allowedRuleIds?: ReadonlyS
 export function fallbackCoordinatorDecision(
   digest: Pick<StoredAssistantDigest, "appId" | "appLabel" | "category" | "urgency" | "digest">, opts: { hasMatchedRule?: boolean } = {},
 ): CoordinatorDecision {
-  const wake = Boolean(opts.hasMatchedRule || digest.appId === "home-assistant" || digest.category === "security");
+  const wake = Boolean(opts.hasMatchedRule || normApp(digest.appId) === "home-assistant" || digest.category === "security");
   return wake || digest.urgency === "high"
     ? { action: wake ? "wake_chat" : "upsert_card", kind: "alert", title: digest.appLabel, summary: digest.digest }
     : { action: "ignore" };

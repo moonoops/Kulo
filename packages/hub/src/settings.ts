@@ -281,6 +281,7 @@ function sanitizeCustomProviders(raw: unknown): P.CustomProviderConfig[] {
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(id) || id === PC.KULO_GATEWAY_PROVIDER_ID) {
       err(`自定义提供商 ID "${id}" 格式非法（仅限小写字母、数字、-、_，且不可为 kulo-gateway）。`);
     }
+    if (PC.isReservedBuiltinProviderId(id)) err(`自定义提供商不能使用内置保留 ID "${id}"。`);
     if (oauthAccountBase(id)) err("自定义提供商不能使用订阅连接的 ID。");
     if (seen.has(id)) err(`自定义提供商 ID "${id}" 重复。`);
     seen.add(id);

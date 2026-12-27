@@ -8,6 +8,7 @@ import {
   nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray,
 } from "electron";
 import { RecoveryManager, readReleaseIdentity, verifyReleaseIdentity } from "@kulo/recovery";
+import type { KuloDesktopUpdateStatus, RemoteDeviceUpdateResult, RemoteDeviceUpdateStatusReport } from "@kulo/protocol";
 import { buildRuntimeEnvironment } from "./runtime-config.js";
 import { startNodeService, type NodeService } from "./child-service.js";
 import { chooseDataUnlock } from "./data-unlock.js";
@@ -16,6 +17,7 @@ import { registerTrustedIpc, writeSecureFileSync } from "./desktop-fs.js";
 import * as menu from "./desktop-menu.js";
 import { configureDesktopDirectoryPickerHandlers, createDesktopDirectoryPicker } from "./directory-picker.js";
 import { configureDesktopPreferenceHandlers, createDesktopPreferencesStore, DESKTOP_PREFERENCES_CHANNELS } from "./desktop-preferences.js";
+import { configureDesktopUpdaterHandlers, createDesktopUpdaterController, DESKTOP_UPDATER_CHANNELS } from "./desktop-updater.js";
 import { createDesktopTrayController, loadDesktopTrayIcon } from "./desktop-tray.js";
 import { createDesktopFileActions, type DesktopFileConnection } from "./file-actions.js";
 import { createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
@@ -33,7 +35,7 @@ interface ShellState {
   watcher?: fs.FSWatcher; origin?: string; csp?: string; token?: string; conn?: DesktopFileConnection;
   failure?: Error; recovery?: RecoveryManager; attempt?: Awaited<ReturnType<RecoveryManager["prepareLaunch"]>>;
   recoveryFor?: string; rolledBackFrom?: string; requestId: string; transition: Promise<void>;
-  quitting: boolean; booting: boolean; ready: boolean; dialog: boolean; attached: boolean;
+  quitting: boolean; booting: boolean; ready: boolean; dialog: boolean; attached: boolean; attachedPid?: number;
 }
 
 const identity = cfg.resolveDesktopAppIdentity(), appName = identity.appName, dataDir = app.getPath("userData");
@@ -42,6 +44,8 @@ const assetsDir = fileURLToPath(new URL("../assets", import.meta.url));
 const uiReady = new DesktopStartupReady(), closeCtrl = menu.createMainWindowCloseController(), bootIntentQueue = createDesktopIntentQueue();
 
 let window: BrowserWindow | undefined;
+let remoteUpdateListener: ((status: KuloDesktopUpdateStatus) => void) | undefined;
+let remoteUpdating = false;
 const st: ShellState = {
   requestId: "", transition: Promise.resolve(), quitting: false, booting: false, ready: false, dialog: false, attached: false,
 };
@@ -100,6 +104,32 @@ const dirPicker = createDesktopDirectoryPicker({
 const sysPerms = createDesktopSystemPermissions({
   platform: plat, microphoneStatus: () => systemPreferences.getMediaAccessStatus("microphone"),
   askForMicrophone: () => systemPreferences.askForMediaAccess("microphone"), openExternal: (u) => shell.openExternal(u),
+});
+const updater = createDesktopUpdaterController({
+  currentVersion: app.getVersion(),
+  currentDataVersion: STATE_VER,
+  isPackaged: app.isPackaged,
+  isDevMode: () => Boolean(st.dev),
+  isAttached: () => st.attached,
+  getAutoUpdate: () => prefs.get().autoUpdate,
+  appRoot: app.getAppPath(),
+  dataDir,
+  nodePath: app.isPackaged ? cfg.resolvePackagedNodePath(process.resourcesPath, plat) : process.env.KULO_DESKTOP_NODE_PATH,
+  execPath: process.execPath,
+  bundleId: identity.bundleId,
+  platform: plat,
+  onStatusChange: (next) => {
+    send(DESKTOP_UPDATER_CHANNELS.changed, next);
+    remoteUpdateListener?.(next);
+  },
+  onBeforeApply: async () => {
+    if (st.attached && st.attachedPid && st.attachedPid !== process.pid) {
+      try { process.kill(st.attachedPid, "SIGTERM"); } catch { /* host may already be exiting */ }
+      return { hostPid: st.attachedPid };
+    }
+  },
+  onQuit: () => app.quit(),
+  onLog: log,
 });
 
 function applyBadge(count: number) {
@@ -245,7 +275,13 @@ function updateMenu() {
     onFocusWindow: focusWindow, onOpenDataDir: () => { void shell.openPath(dataDir); },
     onOpenLog: () => { flushLog(); void shell.openPath(join(dataDir, "desktop.log")); },
     onRestartServices: () => requestStart(st.dev), onUseInstalled: () => requestStart(undefined),
-    onCopyRepair: () => { void copyRepairInstructions(); }, onCommand: runCmd,
+    onCopyRepair: () => { void copyRepairInstructions(); },
+    onCheckForUpdates: () => {
+      focusWindow();
+      runCmd("open-settings");
+      void updater.check({ silent: false });
+    },
+    onCommand: runCmd,
     onReload: (focused) => { const w = liveWin(); if (w && (!focused || focused === w)) closeCtrl.requestReload(w); else focused?.webContents?.reload(); },
   })));
 }
@@ -260,10 +296,10 @@ async function copyRepairInstructions() {
 
 async function preparePackagedStateStorage(nodePath: string, appDir: string, manifest: ReturnType<typeof readReleaseIdentity>) {
   const marker = join(dataDir, "hub", "state-version.json");
-  if (manifest.dataVersion !== STATE_VER || !fs.existsSync(marker)) return;
+  if (manifest.dataVersion < STATE_VER || !fs.existsSync(marker)) return;
   let ver: unknown;
   try { ver = (JSON.parse(fs.readFileSync(marker, "utf8")) as { version?: unknown })?.version; } catch { return; }
-  if (typeof ver !== "number" || !Number.isSafeInteger(ver) || ver < 1 || ver >= STATE_VER) return;
+  if (typeof ver !== "number" || !Number.isSafeInteger(ver) || ver < 1 || ver >= manifest.dataVersion) return;
   await verifyReleaseIdentity(appDir, manifest);
   const env = buildRuntimeEnvironment(process.env, { dataDir, webDir: join(appDir, manifest.webDir) });
   await execFileAsync(nodePath, [join(appDir, manifest.runtimeEntry), "--prepare-state-storage"], { cwd: dataDir, env, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true });
@@ -291,7 +327,7 @@ async function mountRendererWindow({ origin, html, title, dev, sandbox, status, 
 }
 
 async function stopServices(releaseLease = true) {
-  uiReady.cancel(); st.origin = undefined; st.ready = false; st.attached = false;
+  uiReady.cancel(); st.origin = undefined; st.ready = false; st.attached = false; st.attachedPid = undefined;
   const [vite, hub] = [st.devServer, st.runtime];
   st.devServer = undefined; st.runtime = undefined; st.conn = undefined;
   const failed = (await Promise.allSettled([vite?.close(), hub?.close()])).find((r) => r.status === "rejected");
@@ -318,7 +354,7 @@ async function tryMountAttachedHost(appDir: string) {
   const host = await tryAttachExternalHostRuntime(dataDir);
   if (!host) return false;
   if (st.quitting) return true;
-  st.attached = true; st.token = host.token; st.conn = host; st.origin = host.url;
+  st.attached = true; st.attachedPid = host.pid; st.token = host.token; st.conn = host; st.origin = host.url;
   createWindow().webContents.setBackgroundThrottling(true);
   const get = (p: string, ms: number) => fetch(host.url + p, { headers: { Authorization: `Bearer ${host.token}` }, signal: AbortSignal.timeout(ms) });
   const [fetched, sandbox] = await Promise.all([
@@ -385,7 +421,75 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
   st.token = ready.token; st.conn = ready;
   const html = fs.readFileSync(join(webDir, "index.html"), "utf8");
   service.child.on("message", (m: unknown) => {
-    const msg = m as { type?: unknown; mcpAppSandboxOrigin?: unknown } | null;
+    const msg = m as { type?: unknown; mcpAppSandboxOrigin?: unknown; requestId?: unknown; expectedVersion?: unknown } | null;
+    if (msg?.type === "remote-update-request" && typeof msg.requestId === "string" && st.runtime === service && !st.quitting) {
+      const requestId = msg.requestId;
+      const sendReply = (result: RemoteDeviceUpdateResult) => {
+        if (st.runtime === service && service.child.connected) {
+          service.child.send({ type: "remote-update-reply", requestId, result }, () => {});
+        }
+      };
+      const sendStatus = (status: RemoteDeviceUpdateStatusReport) => {
+        if (st.runtime === service && service.child.connected) {
+          service.child.send({ type: "remote-update-status", status }, () => {});
+        }
+      };
+      const curStatus = updater.getStatus();
+      if (!app.isPackaged || Boolean(st.dev) || !curStatus.canAutoApply || curStatus.state === "unconfigured") {
+        sendReply({ status: "failed", errorCode: "update_unconfigured", error: "此桌面端未配置在线更新信任信息。" });
+        return;
+      }
+      if (remoteUpdating) {
+        sendReply({ status: "failed", errorCode: "update_in_progress", error: "此桌面端正在执行更新，请稍候。" });
+        return;
+      }
+      remoteUpdating = true;
+      const expectedVersion = typeof msg.expectedVersion === "string" ? msg.expectedVersion : undefined;
+      sendReply({ status: "accepted", version: app.getVersion(), ...(expectedVersion ? { targetVersion: expectedVersion } : {}) });
+      const prevListener = (next: KuloDesktopUpdateStatus) => {
+        if (next.state === "checking" || next.state === "downloading" || next.state === "verifying") {
+          sendStatus({
+            state: next.state,
+            ...(next.availableVersion ? { targetVersion: next.availableVersion } : {}),
+            ...(next.downloadedBytes !== undefined ? { downloadedBytes: next.downloadedBytes } : {}),
+            ...(next.totalBytes !== undefined ? { totalBytes: next.totalBytes } : {}),
+          });
+        } else if (next.state === "error") {
+          sendStatus({ state: "error", ...(next.availableVersion ? { targetVersion: next.availableVersion } : {}), error: next.error ?? "远程更新失败。" });
+        }
+      };
+      remoteUpdateListener = prevListener;
+      void (async () => {
+        try {
+          let cur = updater.getStatus();
+          if (cur.state !== "ready") {
+            cur = await updater.check({ silent: false });
+            if (cur.state === "available") cur = await updater.download();
+          }
+          if (cur.state === "up-to-date") {
+            sendStatus({ state: "up-to-date", targetVersion: app.getVersion() });
+            return;
+          }
+          if (cur.state === "ready") {
+            sendStatus({ state: "restarting", ...(cur.availableVersion ? { targetVersion: cur.availableVersion } : {}) });
+            await new Promise((r) => setTimeout(r, 250));
+            await updater.applyAndRestart();
+            return;
+          }
+          if (cur.state === "error") {
+            sendStatus({ state: "error", error: cur.error ?? "远程更新失败。" });
+          } else {
+            sendStatus({ state: "error", error: "此桌面端暂无法自动完成远程升级。" });
+          }
+        } catch (err) {
+          sendStatus({ state: "error", error: errMsg(err, "远程更新失败。") });
+        } finally {
+          if (remoteUpdateListener === prevListener) remoteUpdateListener = undefined;
+          remoteUpdating = false;
+        }
+      })();
+      return;
+    }
     if (msg?.type !== "data-restarted" || st.runtime !== service || !st.origin || st.quitting) return;
     const sandbox = cfg.localHttpOrigin(msg.mcpAppSandboxOrigin);
     st.csp = cfg.desktopContentSecurityPolicy(html, st.origin, Boolean(mode), { mcpAppSandboxOrigin: sandbox !== ready.url ? sandbox : undefined });
@@ -497,7 +601,7 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
     e.preventDefault();
     if (st.quitting) return;
     st.quitting = true; bootIntentQueue.clear(); winState.flush(); winState.detach();
-    notifs.dispose(); applyBadge(0); trayController.dispose(); st.watcher?.close(); st.watcher = undefined;
+    updater.dispose(); notifs.dispose(); applyBadge(0); trayController.dispose(); st.watcher?.close(); st.watcher = undefined;
     void Promise.all([stopServices(), fileActions.close()]).then(async () => {
       fs.rmSync(statusFile, { force: true }); await logger.flush().catch(() => {}); flushLog(); app.exit(0);
     }).catch((err: unknown) => { log(errMsg(err, "后台关闭失败。")); flushLog(); app.exit(1); });
@@ -520,7 +624,9 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
     });
     configureDesktopDirectoryPickerHandlers({ ...ipcCtx, picker: dirPicker });
     configureDesktopPreferenceHandlers({ ...ipcCtx, preferences: prefs });
+    configureDesktopUpdaterHandlers({ ...ipcCtx, updater });
     configureDesktopSystemPermissionHandlers({ ...ipcCtx, permissions: sysPerms });
+    updater.start();
     trayController.sync(bgRun());
     nativeTheme.on("updated", () => {
       trayController.refreshTheme();

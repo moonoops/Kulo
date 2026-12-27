@@ -6,6 +6,7 @@ import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useAsyncAction, useCopyText, usePolling } from "../../lib/async-hooks";
+import { guardImeEnter } from "./device-api";
 import { SUBSCRIPTION_PROVIDERS, normalizeClientOAuthOptionLabel, normalizeClientOAuthProgress, normalizeClientOAuthPromptLabel, suggestConnectionName } from "./settings-helpers";
 
 const SUBSCRIPTION_OPTIONS = SUBSCRIPTION_PROVIDERS.map((s) => ({ value: s.id, label: s.label }));
@@ -170,7 +171,8 @@ export function OAuthSubscriptionModal({
                   ))}
                 </div>
               ) : (
-                <form className="kulo-field-action-row" onSubmit={(e) => { e.preventDefault(); void submitAction.run(promptInput); }}>
+                <form className="kulo-field-action-row" onKeyDown={guardImeEnter}
+                  onSubmit={(e) => { e.preventDefault(); if (submitAction.busy || !promptInput.trim()) return; void submitAction.run(promptInput); }}>
                   <TextField variant="primary" className="kulo-context-field min-w-0 flex-1" fullWidth aria-label={promptLabel}
                     type={session.prompt.type === "secret" ? "password" : "text"} value={promptInput} onChange={setPromptInput}>
                     <Input className="kulo-field-action-input" placeholder={session.prompt.placeholder || ""} autoFocus />

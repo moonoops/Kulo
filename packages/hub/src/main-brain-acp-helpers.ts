@@ -517,6 +517,7 @@ export function createExternalRunStreamController(params: {
       publishOverlay({
         busy: !termFail, responseId: turnId, streamingText: a.isWake && isSilentAckPrefix(rawStream) ? "" : rawStream,
         streamingThinking: redact(snap.streamingThinking ?? ""), activeTools: activeTool ? [activeTool] : [],
+        contextUsage: snap.contextUsage,
       }, termFail || sawFirstToken);
     },
     applyOneDelta(delta: P.ExternalAgentStreamDelta): boolean {

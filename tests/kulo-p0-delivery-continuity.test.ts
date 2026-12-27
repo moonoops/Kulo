@@ -1856,6 +1856,43 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     expect(raceFinalRec).toMatchObject({ reviewOutcome: "cancelled", deliveryStatus: "none", summary: "" });
     expect(Boolean(raceFinalRec.notificationPending)).toBe(false);
 
+    // 3b. Published fast-path TOCTOU: stale pre-commit snapshot sees published + notificationPending=true,
+    //     while concurrent tx cancels/supersedes before commit -> MUST return shouldNotify: false without writing notificationId!
+    const pubRaceKey = "pub-fastpath-race:root";
+    await hub.harness.commit(async (tx) => {
+      const dd = await tx.doc(ProactiveDeliveryDoc);
+      dd.records ??= {};
+      dd.records[pubRaceKey] = {
+        key: pubRaceKey, wakeId: "w-pub-race", target: "root", conversationId: rootCid, generation: 2,
+        obligationId: "obl-pub-race", track: "requested", situationId: "sit_pub_race", situationKey: "lark:work:sit_pub_race",
+        sourceApp: "lark:work", sourceLabel: "飞书", title: "已撤回发布", summary: "s", ruleIds: [],
+        requestId: "req-pub-race", reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "published",
+        publicationRef: "pub:race-1", supersededAt: now + 1810, notificationPending: true,
+        createdAt: now + 1800, updatedAt: now + 1810,
+      };
+    }, BG);
+    const origSnap = hub.harness.snapshot.bind(hub.harness);
+    const snapSpy = vi.spyOn(hub.harness, "snapshot").mockImplementationOnce((async (...args: Parameters<typeof origSnap>) => {
+      const res = await origSnap(...args);
+      if (args[0] === ProactiveDeliveryDoc && res && typeof res === "object" && "records" in res) {
+        const clone = structuredClone(res) as { records: Record<string, Record<string, unknown>> };
+        clone.records[pubRaceKey] = {
+          ...clone.records[pubRaceKey]!,
+          reviewOutcome: "publish_requested", supersededAt: undefined, notificationPending: true, generation: 2,
+        };
+        return clone as never;
+      }
+      return res;
+    }) as typeof origSnap);
+    const pubRaceRes = await commitProactiveWakeFailureOrCompensation(hub.harness, {
+      recKey: pubRaceKey, wakeId: "w-pub-race", topicId: "root", track: "requested",
+      situationId: "sit_pub_race", title: "已撤回发布", summary: "s", ruleIds: [],
+      reviewOutcome: "failed", reason: "timeout", now: () => now + 1820,
+    }, BG);
+    snapSpy.mockRestore();
+    expect(pubRaceRes).toEqual({ shouldNotify: false });
+    expect((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records![pubRaceKey]!.notificationId).toBeUndefined();
+
     // 4. MF-10 Apple Health `once` reminder recovery with non-empty ordinary `assistantLedger`:
     //    `assistantLedger` ALREADY has Feishu events from above (`hasAnyRow === true`)!
     //    Health synthetic event recovery MUST verify against Apple Health `health_event_log` & `clearEpoch` (NOT `assistantLedger`)!

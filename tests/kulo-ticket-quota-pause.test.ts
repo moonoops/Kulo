@@ -1724,6 +1724,8 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     const nowIso = new Date().toISOString();
     for (const bad of [{ executeAt: "not-a-date" }, { executeAt: "2026-11-16T09:00:00" },
         { executeAt: "2026-99-99T00:00:00Z" },
+        { executeAt: "2026-02-29T10:00:00Z" }, { executeAt: "2026-02-31T10:00:00Z" },
+        { executeAt: "2026-04-31T08:00:00+08:00" }, { executeAt: "2026-02-31T10:00:00+08:00" },
       { repeatEverySeconds: 60 }, { executeAt: nowIso, repeatEverySeconds: 0 },
         { executeAt: nowIso, repeatEverySeconds: -1 },
           { executeAt: nowIso, repeatEverySeconds: 0.5 },

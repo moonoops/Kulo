@@ -27,19 +27,20 @@ function readInt64BE(buf: Uint8Array, offset: number): number {
   return Number.isFinite(num) ? num : 0;
 }
 
-function readLength(buf: Uint8Array, pos: number, info: number): { length: number; nextPos: number } {
+function readLength(buf: Uint8Array, pos: number, info: number, maxOffset: number): { length: number; nextPos: number } {
   if (info !== 0x0f) return { length: info, nextPos: pos };
-  if (pos >= buf.byteLength) throw new Error("bplist_out_of_bounds");
+  if (pos >= maxOffset) throw new Error("bplist_out_of_bounds");
   const marker = buf[pos]!, size = 1 << (marker & 0x0f);
   if ((marker & 0xf0) !== 0x10 || size > 8) throw new Error("bplist_invalid_length");
+  if (pos + 1 + size > maxOffset) throw new Error("bplist_out_of_bounds");
   const length = size === 8 ? readInt64BE(buf, pos + 1) : readUIntBE(buf, pos + 1, size);
   if (length < 0 || !Number.isSafeInteger(length)) throw new Error("bplist_invalid_length");
   return { length, nextPos: pos + 1 + size };
 }
 
-function decodeUtf16BE(buf: Uint8Array, offset: number, codeUnits: number): string {
+function decodeUtf16BE(buf: Uint8Array, offset: number, codeUnits: number, maxOffset: number): string {
   const byteLength = codeUnits * 2;
-  if (byteLength > MAX_STRING_BYTES || offset + byteLength > buf.byteLength) throw new Error("bplist_string_too_large");
+  if (byteLength > MAX_STRING_BYTES || offset + byteLength > maxOffset) throw new Error("bplist_string_too_large");
   const swapped = Buffer.allocUnsafe(byteLength);
   for (let i = 0; i < byteLength; i += 2) { swapped[i] = buf[offset + i + 1]!; swapped[i + 1] = buf[offset + i]!; }
   return swapped.toString("utf16le");
@@ -79,6 +80,7 @@ export function parseBinaryPlist(input: Uint8Array): PlistValue {
       if (kind === 0x1) {
         const size = 1 << info;
         if (size > 8) throw new Error("bplist_int_too_large");
+        if (start + 1 + size > tableOffset) throw new Error("bplist_out_of_bounds");
         return size === 8 ? readInt64BE(input, start + 1) : readUIntBE(input, start + 1, size);
       }
       if (kind === 0x2) {
@@ -95,7 +97,7 @@ export function parseBinaryPlist(input: Uint8Array): PlistValue {
         return Number.isFinite(sec) ? Math.round(APPLE_EPOCH_OFFSET_MS + sec * 1000) : 0;
       }
       if (kind === 0x4 || kind === 0x5) {
-        const { length, nextPos } = readLength(input, start + 1, info);
+        const { length, nextPos } = readLength(input, start + 1, info, tableOffset);
         if (length > MAX_STRING_BYTES || nextPos + length > tableOffset) {
           throw new Error(kind === 0x4 ? "bplist_data_too_large" : "bplist_string_too_large");
         }
@@ -104,20 +106,22 @@ export function parseBinaryPlist(input: Uint8Array): PlistValue {
           : Buffer.from(input.buffer, input.byteOffset + nextPos, length).toString("latin1");
       }
       if (kind === 0x6) {
-        const { length, nextPos } = readLength(input, start + 1, info);
-        return decodeUtf16BE(input, nextPos, length);
+        const { length, nextPos } = readLength(input, start + 1, info, tableOffset);
+        return decodeUtf16BE(input, nextPos, length, tableOffset);
       }
       if (kind === 0x8) {
-        if (info + 1 > 8) throw new Error("bplist_uid_too_large");
-        return readUIntBE(input, start + 1, info + 1);
+        const size = info + 1;
+        if (size > 8) throw new Error("bplist_uid_too_large");
+        if (start + 1 + size > tableOffset) throw new Error("bplist_out_of_bounds");
+        return readUIntBE(input, start + 1, size);
       }
       if (kind === 0xa || kind === 0xc) {
-        const { length, nextPos } = readLength(input, start + 1, info);
+        const { length, nextPos } = readLength(input, start + 1, info, tableOffset);
         if (length > MAX_OBJECTS || nextPos + length * refSize > tableOffset) throw new Error("bplist_array_too_large");
         return Array.from({ length }, (_, i) => parseObject(readUIntBE(input, nextPos + i * refSize, refSize), depth + 1));
       }
       if (kind === 0xd) {
-        const { length, nextPos } = readLength(input, start + 1, info);
+        const { length, nextPos } = readLength(input, start + 1, info, tableOffset);
         if (length > MAX_OBJECTS || nextPos + length * 2 * refSize > tableOffset) throw new Error("bplist_dict_too_large");
         const dict: Record<string, unknown> = Object.create(null);
         for (let i = 0; i < length; i += 1) {

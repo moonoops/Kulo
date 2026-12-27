@@ -722,6 +722,12 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     expect(shaLaunch.slugs.has("genui-cards")).toBe(true);
     expect(shaLaunch.slugs.has("a".repeat(64))).toBe(false);
     expect(fs.existsSync(j(shaLaunch.agyAddDirs[0]!, ".agents", "skills", "genui-cards", "SKILL.md"))).toBe(true);
+    const mixedLaunch = prepareAgentSkillLaunch({
+      stateDir, kind: "antigravity", skillBundlePaths: [dshProj.bundleRoot, shaDir],
+    });
+    expect([...mixedLaunch.slugs]).toEqual(["demo-skill", "genui-cards"]);
+    expect(mixedLaunch.indexPrompt).toContain("- demo-skill");
+    expect(mixedLaunch.indexPrompt).toContain("- genui-cards");
     const shaMbCfg = prepareMainBrainAcpLaunchConfig({
       stateDir: j(root, "state-sha-mb"),
       kind: "antigravity",

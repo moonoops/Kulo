@@ -1,7 +1,7 @@
 import type { Context as Ctx } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import * as DR from "./delivery-receipts.js";
-import { KuloStateDoc } from "./state.js";
+import { KuloStateDoc, ownRecordValue } from "./state.js";
 
 export class KeyedSerialQueue {
   readonly #q = new Map<string, Promise<unknown>>();
@@ -47,7 +47,7 @@ export class HubDeliveryCoordinator {
       if (r?.phase === "complete") return replay(r);
       if (!r || r.phase === "empty") {
         const st = await this.#h.snapshot(KuloStateDoc, ctx);
-        if (st?.processedCommands?.[i.id] || st?.commandIndex[i.id]) DR.legacyDeliveryConflict();
+        if (ownRecordValue(st?.processedCommands, i.id) || ownRecordValue(st?.commandIndex, i.id)) DR.legacyDeliveryConflict();
         for (const [k, c] of Object.entries(st?.processedCommands ?? {})) {
           if (c.action === "chat.send" && k === `req:${c.ticketId}:${i.id}` && (i.action !== "chat.send" || i.topicId !== c.ticketId)) DR.legacyDeliveryConflict();
         }

@@ -1,7 +1,7 @@
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateMessageTokens as estimateNativeMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { estimateBudgetMessageTokens as estimateMessageTokens, estimateBudgetTokens } from "./context-token-estimate.js";
-import { DEFAULT_CONTEXT_WINDOW, tokenLimit, type ComputedContextThresholds } from "./config.js";
+import { tokenLimit, type ComputedContextThresholds } from "./config.js";
 import { fingerprint, type NativeSearchMessage } from "./model-native-tools.js";
 
 type Projection = ReturnType<typeof fingerprint>;
@@ -32,10 +32,10 @@ export function fitGenerationRequest(messages: readonly Message[], model: Model<
   const anchor = measuredPrefix(messages, model, previous);
   const estimate = estimateBudgetTokens(messages, (anchor?.end ?? -1) + 1);
   const input = (anchor?.tokens ?? 0) + Math.ceil(estimate * ratio);
-  // On a small model the fixed prompt alone can consume the reserve. If
-  // there isn't enough history for a cut, fit a shorter reply instead.
-  // Durable uses its own unweighted counter to decide whether a cut exists.
-  const canShrink = budget.window <= DEFAULT_CONTEXT_WINDOW && input > budget.blocking &&
+  // If Durable's unweighted counter cannot find a legal cut below
+  // keepRecentTokens, fit a shorter reply within the remaining window instead
+  // of throwing an unrecoverable overflow before any compaction is possible.
+  const canShrink = input > budget.blocking &&
     messages.reduce((n, m) => m.role === "system" ? n : n + estimateNativeMessageTokens(m), 0) < budget.keepRecentTokens;
   const limit = budget.enabled && !canShrink ? budget.blocking : budget.window - 1;
   if (input > limit || input >= budget.window) {

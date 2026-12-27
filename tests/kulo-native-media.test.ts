@@ -717,5 +717,19 @@ describe("External ACP native audio & Main Brain video fallback", () => {
     expect(ctx).toContain("已附带原生音频输入");
     expect(ctx).not.toContain("无语音转写");
     expect(ctx).toContain("已回退为 2 帧关键画面（时间点：0:00、0:01）并附带视频原声音频轨");
+
+    const multiAudCtx = buildMainBrainAttachmentPromptContext({
+      attachmentIds: ["a1", "a2"],
+      fallbackAttachments: [
+        { id: "a1", name: "first.wav", kind: "audio", mimeType: "audio/wav", size: 120, url: "/u/a1", transcript: { status: "done", text: "TRANSCRIPT_1" } },
+        { id: "a2", name: "second.wav", kind: "audio", mimeType: "audio/wav", size: 140, url: "/u/a2" },
+      ],
+      modelContent: [{
+        type: "text",
+        text: "<!--kulo-attachment-context-->\n<audio_transcript>\nTRANSCRIPT_1\n</audio_transcript>\n<audio_transcript>\nTRANSCRIPT_2\n</audio_transcript>",
+      }],
+    });
+    expect(multiAudCtx).toContain('<audio_transcript id="a1">\nTRANSCRIPT_1\n</audio_transcript>');
+    expect(multiAudCtx).toContain('<audio_transcript id="a2">\nTRANSCRIPT_2\n</audio_transcript>');
   });
 });

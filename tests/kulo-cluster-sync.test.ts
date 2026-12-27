@@ -14,6 +14,9 @@ import {
   startDevicePeer, verifyAndDecryptClusterEnvelope as decEnv,
   type ClusterEncryptedEnvelope, type DevicePeerRuntime,
 } from "@kulo/env";
+import { Readable } from "node:stream";
+import type http from "node:http";
+import { createPeerClusterController } from "../packages/env/src/peer-cluster.js";
 import { KuloHub, createStandbyHostBridge, getClusterProtectedPaths, recoverInterruptedClusterTransition as recoverProm, resolveClusterPaths, runPreStartFence, startKuloHubServer, type KuloHubServer } from "@kulo/hub";
 import { ApnsStore } from "../packages/hub/src/apns-store.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
@@ -1157,5 +1160,109 @@ describe("cluster authority ordering and security primitives", () => {
       { timeoutMs: 2_000, staggerMs: 100 },
     );
     eq([raced, aborted.includes("http://100.88.1.2:7788")], [{ url: "http://192.168.1.10:7788", value: "lan-ok" }, false]);
+  });
+
+  it("serializes StandbyReplicator.syncForHandover against concurrent triggerSync and pending reschedules", async () => {
+    const c = await setupPair();
+    const { svc, peer } = await c.startMock({ skipManifest: true });
+    const gen = (await svc.flushNow()).generation;
+    let active = 0;
+    let maxConcurrent = 0;
+    const origFetch = globalThis.fetch;
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (...args) => {
+      const isManifest = String(args[0]).includes("/api/cluster/sync/manifest");
+      if (isManifest) {
+        active += 1;
+        maxConcurrent = Math.max(maxConcurrent, active);
+      }
+      try {
+        if (isManifest) await new Promise((r) => setTimeout(r, 25));
+        return await origFetch(...args);
+      } finally {
+        if (isManifest) active -= 1;
+      }
+    });
+    try {
+      const p1 = peer.triggerSync();
+      const p2 = peer.triggerSync();
+      const pHandover = peer.syncForHandover(gen);
+      const [, , ho] = await Promise.all([p1, p2, pHandover]);
+      eq([maxConcurrent, ho.generation], [1, gen]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("rejects non-integer/negative/unsafe epochs, finalGeneration, and non-numeric leaseMs in peer cluster prepare-promote and handover-accept", async () => {
+    const syncSecret = "sync-secret-0123456789abcdef";
+    const mkCtrl = () => {
+      const cfg: DevicePeerConfig = {
+        version: 1, deviceId: "sb-2", name: "Standby 2", hubUrl: "http://127.0.0.1:7788",
+        hubId: "hub-alpha", envToken: "et", clientToken: "ct", rootDir: "/tmp",
+        standby: { syncToken: syncSecret },
+        cluster: {
+          hubId: "hub-alpha", epoch: 5, primaryNodeId: "pri-1", preferredPrimaryNodeId: "sb-1",
+          updatedAt: 1, hubs: [{ nodeId: "pri-1", name: "Pri", role: "primary", priority: 0, urls: ["http://127.0.0.1:7788"], online: true }],
+        },
+      };
+      return createPeerClusterController({
+        st: { cfg, hub: new URL(cfg.hubUrl), act: { origin: cfg.hubUrl }, closed: false, resumeUntil: 0, prom: false },
+        ep: { handoverTarget: () => undefined } as never,
+        roles: { canLeave: true } as never,
+        standby: {
+          isRevokedDevice: () => false,
+          resolveClusterSyncSecret: () => syncSecret,
+          resolveClusterClientSecret: () => undefined,
+          canPromote: () => true,
+          getIdentityPublicKey: () => undefined,
+        } as never,
+        nonceGuard: new ClusterNonceGuard(),
+        observed: new Map(),
+        probeMs: 5_000, offMs: 15_000, minFails: 2,
+        isRegistered: () => true, isStandby: () => true, isOnline: () => true, canUpgrade: () => false,
+        curSync: () => ({ state: "synced", syncedAt: 1, syncedGeneration: 1 }),
+        switchPrimary: () => {}, switchRouteOrigin: () => {}, probeConnection: () => {},
+      });
+    };
+    const send = async (ctrl: ReturnType<typeof mkCtrl>, url: string, nodeId: string, payload: Record<string, unknown>) => {
+      const bodyStr = JSON.stringify(payload);
+      const { header } = signCluster({ secret: syncSecret, nodeId, method: "POST", pathWithQuery: url, body: bodyStr });
+      const req = Object.assign(Readable.from([Buffer.from(bodyStr)]), {
+        method: "POST", url, headers: { "content-type": "application/json", [AUTH_HDR]: header },
+      }) as unknown as http.IncomingMessage;
+      let status = 0, out = "";
+      const res = {
+        writeHead: (code: number) => { status = code; return res; },
+        end: (chunk?: string | Buffer) => { out = chunk ? String(chunk) : ""; return res; },
+        once: () => res,
+      } as unknown as http.ServerResponse;
+      await ctrl.handleRemoteCluster(req, res);
+      return { status, body: out ? JSON.parse(out) : null };
+    };
+
+    const ctrl = mkCtrl();
+    for (const bad of [
+      { hubId: "hub-alpha", nodeId: "sb-1", epoch: 7.5 },
+      { hubId: "hub-alpha", nodeId: "sb-1", epoch: -1 },
+      { hubId: "hub-alpha", nodeId: "sb-1", epoch: 0 },
+      { hubId: "hub-alpha", nodeId: "sb-1", epoch: 1e308 },
+      { hubId: "hub-alpha", nodeId: "sb-1", epoch: 6, leaseMs: "abc" },
+      { hubId: "hub-alpha", nodeId: "sb-1", epoch: 6, leaseMs: -100 },
+    ]) {
+      eq((await send(ctrl, "/_kulo/cluster/prepare-promote", "sb-1", bad)).status, 400);
+    }
+    const ok = await send(ctrl, "/_kulo/cluster/prepare-promote", "sb-1", {
+      hubId: "hub-alpha", nodeId: "sb-1", epoch: 6, isPreferredPrimary: true, leaseMs: 5_000,
+    });
+    eq([ok.status, ok.body?.granted, Number.isSafeInteger(ok.body?.expiresAt)], [200, true, true]);
+
+    for (const badHo of [
+      { hubId: "hub-alpha", targetEpoch: 5.5, finalGeneration: 1 },
+      { hubId: "hub-alpha", targetEpoch: 6, finalGeneration: -1 },
+      { hubId: "hub-alpha", targetEpoch: 6, finalGeneration: 1.5 },
+      { hubId: "hub-alpha", targetEpoch: 1e308, finalGeneration: 1 },
+    ]) {
+      eq((await send(ctrl, "/_kulo/cluster/handover-accept", "pri-1", badHo)).status, 400);
+    }
   });
 });

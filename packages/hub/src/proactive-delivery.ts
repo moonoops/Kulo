@@ -7,7 +7,7 @@ import {
 import * as P from "@kulo/protocol";
 import { computeWatchRuleVersion, isHealthAppId } from "./assistant-matter.js";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
-import { AssistantDoc, isAssistantAppActive, type AssistantDurableState } from "./assistant-state.js";
+import { AssistantDoc, hasMutedAssistantApp, isAssistantAppActive, type AssistantDurableState } from "./assistant-state.js";
 import { getObservedConnectorEpoch } from "./connector-epochs.js";
 import { marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
@@ -130,11 +130,12 @@ export function computeProactiveAuthEpoch(
   doc: Readonly<AssistantDurableState> | undefined, state: Readonly<KuloDurableState> | undefined, target: string, sourceApp: string,
 ): string {
   const rawApp = sourceApp.trim(), normApp = rawApp.toLowerCase();
-  const convId = state?.topics?.[target]?.conversationId ?? 0, provEpoch = doc?.providerEpochs?.[rawApp] ?? 0;
+  const convId = state?.topics?.[target]?.conversationId ?? 0;
+  const provEpoch = doc?.providerEpochs?.[rawApp] ?? doc?.providerEpochs?.[normApp] ?? 0;
   const healthEpoch = isHealthAppId(rawApp) ? (doc?.appleHealthExt?.consentRevision ?? 0) : 0;
   if (normApp === "lark" || normApp.startsWith("lark:")) {
     const larkEpoch = doc?.providerEpochs?.["lark"] ?? 0, enabled = doc?.lark?.enabled ? 1 : 0;
-    const muted = Boolean(doc?.mutedApps?.includes(rawApp) || doc?.mutedApps?.includes("lark")) ? 1 : 0;
+    const muted = hasMutedAssistantApp(doc?.mutedApps, rawApp, "lark") ? 1 : 0;
     const profiles = doc?.lark?.enabled
       ? (doc.lark.selectedProfiles?.length ? [...new Set(doc.lark.selectedProfiles.map((p) => p.trim()).filter(Boolean))].sort().join(",") : "*")
       : "off";
@@ -632,7 +633,7 @@ export function isAttachNextItemRevokedInDocs(
         const src = k.slice(isAuth ? 10 : 9).trim();
         if (!src) continue;
         const base = src.includes(":") ? src.split(":")[0]! : src;
-        if (!src.toLowerCase().startsWith("kulo:") && (isHealthAppId(src) || !isAssistantAppActive(asst, src) || asst.mutedApps?.includes(src) || asst.mutedApps?.includes(base))) return true;
+        if (!src.toLowerCase().startsWith("kulo:") && (isHealthAppId(src) || !isAssistantAppActive(asst, src) || hasMutedAssistantApp(asst.mutedApps, src, base))) return true;
         if (isAuth && computeProactiveAuthEpoch(asst, state, item.topicId, src) !== expectedVal) return true;
         if (isObs) {
           if (live.observedConnectorEpoch) { if (String(live.observedConnectorEpoch(src) ?? "") !== expectedVal) return true; continue; }

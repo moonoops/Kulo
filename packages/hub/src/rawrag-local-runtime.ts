@@ -159,6 +159,9 @@ export class LocalRawRagRuntime {
   readonly #prepInflight = new Map<string, { promise: Promise<void>; controller: AbortController }>();
   readonly #activePrepDirs = new Set<string>();
   readonly #slots: Record<LocalRawRagRole, RoleSlot | null> = { embedding: null, rerank: null };
+  readonly #slotGen: Record<LocalRawRagRole, number> = { embedding: 0, rerank: 0 };
+  readonly #spawningChild: Record<LocalRawRagRole, ChildProcess | null> = { embedding: null, rerank: null };
+  readonly #spawningAbort: Record<LocalRawRagRole, AbortController | null> = { embedding: null, rerank: null };
   readonly #startInflight = new Map<LocalRawRagRole, { presetId: string; promise: Promise<RoleSlot> }>();
   readonly #queues: Record<LocalRawRagRole, RoleQueueState> = {
     embedding: createRoleQueue(),
@@ -302,7 +305,9 @@ export class LocalRawRagRuntime {
     const spec = findLocalRawRagPresetById(presetId);
     if (spec) {
       await this.cancelPrepare(presetId);
-      if (this.#slots[spec.role]?.presetId === presetId) await this.#stopSlot(spec.role, "deleted");
+      if (this.#slots[spec.role]?.presetId === presetId || this.#startInflight.get(spec.role)?.presetId === presetId) {
+        await this.#stopSlot(spec.role, "deleted");
+      }
       const targetDir = this.presetDir(presetId);
       const existed = existsSync(targetDir);
       await fs.rm(targetDir, { recursive: true, force: true });
@@ -372,25 +377,38 @@ export class LocalRawRagRuntime {
     slot.idleTimer.unref?.();
   }
 
-  async #stopSlot(role: LocalRawRagRole, reason: string): Promise<void> {
+  async #stopSlot(role: LocalRawRagRole, reason: string, preserveGen?: number): Promise<void> {
+    if (preserveGen === undefined) {
+      this.#slotGen[role] += 1;
+      this.#startInflight.delete(role);
+    } else {
+      this.#slotGen[role] = Math.max(this.#slotGen[role], preserveGen);
+    }
     const slot = this.#slots[role];
     this.#slots[role] = null;
-    this.#startInflight.delete(role);
+    this.#spawningAbort[role]?.abort();
+    this.#spawningAbort[role] = null;
+    const spawning = this.#spawningChild[role];
+    this.#spawningChild[role] = null;
     const q = this.#queues[role];
     q.activeController?.abort();
     q.activeController = null;
+    const killChild = async (child: ChildProcess | undefined | null) => {
+      if (!child || child.killed || child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} resolve(); }, 2_000);
+        timer.unref?.();
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+        try { child.kill("SIGTERM"); } catch { clearTimeout(timer); resolve(); }
+      });
+    };
     if (slot) {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
       slot.idleTimer = null;
-      const child = slot.child;
-      if (!child.killed && child.exitCode === null && child.signalCode === null) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} resolve(); }, 2_000);
-          timer.unref?.();
-          child.once("exit", () => { clearTimeout(timer); resolve(); });
-          try { child.kill("SIGTERM"); } catch { clearTimeout(timer); resolve(); }
-        });
-      }
+      await killChild(slot.child);
+    }
+    if (spawning && spawning !== slot?.child) {
+      await killChild(spawning);
     }
     const err = new LocalRawRagError("rawrag_worker_stopped", `本机推理进程已结束 (${reason})。`);
     for (const list of [q.interactive, q.background]) {
@@ -417,9 +435,13 @@ export class LocalRawRagRuntime {
     return new Promise<void>((resolve) => q.drainResolvers.push(resolve));
   }
 
-  async #spawnRoleSlot(spec: LocalRawRagPresetSpec, gpuOffload: boolean, timeoutMs: number): Promise<RoleSlot> {
+  async #spawnRoleSlot(spec: LocalRawRagPresetSpec, gpuOffload: boolean, timeoutMs: number, expectedGen: number): Promise<RoleSlot> {
+    if (this.#closed) failLocal("rawrag_closed", "本地 RawRAG 运行时已关闭。");
+    if (expectedGen !== this.#slotGen[spec.role]) failLocal("rawrag_worker_stopped", "本机推理进程已结束 (cancelled)。");
     const modelPath = path.join(this.presetDir(spec.id), spec.localName);
     const port = await allocateLoopbackPort();
+    if (this.#closed) failLocal("rawrag_closed", "本地 RawRAG 运行时已关闭。");
+    if (expectedGen !== this.#slotGen[spec.role]) failLocal("rawrag_worker_stopped", "本机推理进程已结束 (cancelled)。");
     const apiKey = randomBytes(24).toString("hex");
     const baseArgs = [
       "--model", modelPath,
@@ -449,6 +471,13 @@ export class LocalRawRagRuntime {
     }
 
     const child = spawn(exe, args, { env: serverEnv(exe, apiKey), stdio: ["ignore", "ignore", "pipe"], shell: false, windowsHide: true });
+    const healthAbort = new AbortController();
+    this.#spawningChild[spec.role] = child;
+    this.#spawningAbort[spec.role] = healthAbort;
+    const clearSpawning = () => {
+      if (this.#spawningChild[spec.role] === child) this.#spawningChild[spec.role] = null;
+      if (this.#spawningAbort[spec.role] === healthAbort) this.#spawningAbort[spec.role] = null;
+    };
     const stderrTail: string[] = [];
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
@@ -460,38 +489,69 @@ export class LocalRawRagRuntime {
     let exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
     child.once("exit", (code, signal) => {
       exited = { code, signal };
+      clearSpawning();
       if (this.#slots[spec.role]?.child === child) void this.#stopSlot(spec.role, `exit:${code ?? signal ?? "unknown"}`);
     });
     child.once("error", () => {
       exited = { code: -1, signal: null };
+      clearSpawning();
       if (this.#slots[spec.role]?.child === child) void this.#stopSlot(spec.role, "spawn_error");
     });
 
-    const deadline = Date.now() + Math.max(5_000, timeoutMs);
-    const fetcher = this.#opts.localFetch ?? globalThis.fetch;
-    while (Date.now() < deadline) {
-      if (this.#closed) { try { child.kill("SIGKILL"); } catch {} failLocal("rawrag_closed", "本地 RawRAG 运行时已关闭。"); }
-      if (exited) {
-        const detail = stderrTail.slice(-3).join(" | ");
-        failLocal("rawrag_worker_stopped", detail ? `本机模型启动失败：${detail}` : "本机模型推理进程异常退出。");
-      }
-      try {
-        const r = await fetcher(`http://127.0.0.1:${port}/health`, {
-          headers: { Authorization: `Bearer ${apiKey}` },
-          signal: AbortSignal.timeout(1_500),
-        });
-        if (r.ok) {
-          const slot: RoleSlot = { role: spec.role, presetId: spec.id, spec, port, apiKey, child, gpuOffload, idleTimer: null, stderrTail };
-          this.#slots[spec.role] = slot;
-          this.#bumpSlotIdle(slot);
-          return slot;
+    try {
+      const deadline = Date.now() + Math.max(5_000, timeoutMs);
+      const fetcher = this.#opts.localFetch ?? globalThis.fetch;
+      while (Date.now() < deadline) {
+        if (this.#closed) { try { child.kill("SIGKILL"); } catch {} failLocal("rawrag_closed", "本地 RawRAG 运行时已关闭。"); }
+        if (expectedGen !== this.#slotGen[spec.role]) {
+          try { child.kill("SIGKILL"); } catch {}
+          failLocal("rawrag_worker_stopped", "本机推理进程已结束 (cancelled)。");
         }
-        await r.body?.cancel().catch(() => {});
-      } catch { /* still starting */ }
-      await new Promise((r) => setTimeout(r, 80));
+        if (exited) {
+          const detail = stderrTail.slice(-3).join(" | ");
+          failLocal("rawrag_worker_stopped", detail ? `本机模型启动失败：${detail}` : "本机模型推理进程异常退出。");
+        }
+        let onHealthAbort: (() => void) | undefined;
+        try {
+          const abortWait = new Promise<never>((_, rej) => {
+            onHealthAbort = () => rej(new Error("aborted"));
+            if (healthAbort.signal.aborted) { onHealthAbort(); return; }
+            healthAbort.signal.addEventListener("abort", onHealthAbort, { once: true });
+          });
+          const r = await Promise.race([
+            fetcher(`http://127.0.0.1:${port}/health`, {
+              headers: { Authorization: `Bearer ${apiKey}` },
+              signal: AbortSignal.any([AbortSignal.timeout(1_500), healthAbort.signal]),
+            }),
+            abortWait,
+          ]);
+          if (this.#closed) { try { child.kill("SIGKILL"); } catch {} failLocal("rawrag_closed", "本地 RawRAG 运行时已关闭。"); }
+          if (expectedGen !== this.#slotGen[spec.role]) {
+            try { child.kill("SIGKILL"); } catch {}
+            failLocal("rawrag_worker_stopped", "本机推理进程已结束 (cancelled)。");
+          }
+          if (r.ok) {
+            const slot: RoleSlot = { role: spec.role, presetId: spec.id, spec, port, apiKey, child, gpuOffload, idleTimer: null, stderrTail };
+            this.#slots[spec.role] = slot;
+            this.#bumpSlotIdle(slot);
+            return slot;
+          }
+          await r.body?.cancel().catch(() => {});
+        } catch { /* still starting or aborted */ }
+        finally {
+          if (onHealthAbort) healthAbort.signal.removeEventListener("abort", onHealthAbort);
+        }
+        if (expectedGen !== this.#slotGen[spec.role]) {
+          try { child.kill("SIGKILL"); } catch {}
+          failLocal("rawrag_worker_stopped", "本机推理进程已结束 (cancelled)。");
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      try { child.kill("SIGKILL"); } catch {}
+      failLocal("rawrag_worker_timeout", "本机 GPU 模型加载超时。");
+    } finally {
+      clearSpawning();
     }
-    try { child.kill("SIGKILL"); } catch {}
-    failLocal("rawrag_worker_timeout", "本机 GPU 模型加载超时。");
   }
 
   async #ensureSlot(spec: LocalRawRagPresetSpec, timeoutMs = HARD_LOAD_WATCHDOG_MS): Promise<RoleSlot> {
@@ -505,19 +565,25 @@ export class LocalRawRagRuntime {
     }
     let inflight = this.#startInflight.get(spec.role);
     if (!inflight || inflight.presetId !== spec.id) {
+      const myGen = ++this.#slotGen[spec.role];
       const promise = (async (): Promise<RoleSlot> => {
-        if (this.#slots[spec.role]) await this.#stopSlot(spec.role, "switch_model");
+        if (this.#slots[spec.role] || this.#spawningChild[spec.role]) {
+          await this.#stopSlot(spec.role, "switch_model", myGen);
+        }
+        if (myGen !== this.#slotGen[spec.role]) {
+          failLocal("rawrag_worker_stopped", "本机推理进程已结束 (cancelled)。");
+        }
         const otherRole: LocalRawRagRole = spec.role === "embedding" ? "rerank" : "embedding";
         const other = this.#slots[otherRole];
         if (other && os.totalmem() < LOW_RAM_BYTES && spec.bytes >= LARGE_MODEL_BYTES && other.spec.bytes >= LARGE_MODEL_BYTES) {
           await this.#stopSlot(otherRole, "memory_budget");
         }
         try {
-          return await this.#spawnRoleSlot(spec, !this.#forceCpu, timeoutMs);
+          return await this.#spawnRoleSlot(spec, !this.#forceCpu, timeoutMs, myGen);
         } catch (err) {
-          if (this.#forceCpu || this.#closed || this.#opts.serverCommand) throw err;
+          if (this.#forceCpu || this.#closed || myGen !== this.#slotGen[spec.role] || this.#opts.serverCommand) throw err;
           this.#forceCpu = true;
-          return await this.#spawnRoleSlot(spec, false, timeoutMs);
+          return await this.#spawnRoleSlot(spec, false, timeoutMs, myGen);
         }
       })().finally(() => {
         if (this.#startInflight.get(spec.role)?.promise === promise) this.#startInflight.delete(spec.role);
@@ -671,15 +737,20 @@ export class LocalRawRagRuntime {
         const json = await this.#postLoopback(slot, "/v1/embeddings", { input: formatted }, signal);
         const rows = Array.isArray(json.data) ? json.data as Array<{ index?: number; embedding?: number[] }> : null;
         if (!rows || rows.length !== formatted.length) failLocal("rawrag_worker_error", "本机向量推理返回数量不匹配。");
-        const sorted = rows
-          .map((item, pos) => ({ idx: typeof item.index === "number" ? item.index : pos, raw: item.embedding }))
-          .sort((a, b) => a.idx - b.idx);
-        const out: Float32Array[] = [];
-        for (const item of sorted) {
-          if (!Array.isArray(item.raw)) failLocal("rawrag_worker_error", "本机向量推理返回无效向量。");
-          const vec = normalizeAndTruncateVector(item.raw, spec.dim);
+        const seen = new Set<number>();
+        const out = new Array<Float32Array>(formatted.length);
+        for (let pos = 0; pos < rows.length; pos += 1) {
+          const item = rows[pos];
+          const rawIdx = item && typeof item === "object" ? item.index : undefined;
+          const idx = rawIdx === undefined ? pos : rawIdx;
+          if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= formatted.length || seen.has(idx)) {
+            failLocal("rawrag_worker_error", "本机向量推理返回索引无效或重复。");
+          }
+          if (!Array.isArray(item?.embedding)) failLocal("rawrag_worker_error", "本机向量推理返回无效向量。");
+          const vec = normalizeAndTruncateVector(item.embedding, spec.dim);
           if (!vec) failLocal("rawrag_worker_error", "本机向量推理返回零向量。");
-          out.push(vec);
+          seen.add(idx);
+          out[idx] = vec;
         }
         return out;
       },
@@ -714,13 +785,22 @@ export class LocalRawRagRuntime {
         const json = await this.#postLoopback(slot, "/v1/rerank", { query: trimmedQuery, documents: trimmedDocs, top_n: topN }, signal);
         const rows = Array.isArray(json.results) ? json.results : Array.isArray(json.data) ? json.data : null;
         if (!rows) failLocal("rawrag_worker_error", "本机重排推理返回结果格式无效。");
+        const seen = new Set<number>();
         const hits: RawRagRerankHit[] = [];
-        for (const item of rows as Array<{ index?: number; relevance_score?: number; score?: number }>) {
-          const index = typeof item.index === "number" ? item.index : -1;
-          const rawScore = typeof item.relevance_score === "number" ? item.relevance_score : item.score;
-          if (index >= 0 && index < trimmedDocs.length && typeof rawScore === "number" && Number.isFinite(rawScore)) {
-            hits.push({ index, score: rawScore });
+        for (const rawItem of rows) {
+          const item = rawItem && typeof rawItem === "object"
+            ? rawItem as { index?: unknown; relevance_score?: unknown; score?: unknown }
+            : undefined;
+          const index = item?.index;
+          const rawScore = typeof item?.relevance_score === "number" ? item.relevance_score : item?.score;
+          if (
+            typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= trimmedDocs.length
+            || seen.has(index) || typeof rawScore !== "number" || !Number.isFinite(rawScore)
+          ) {
+            continue;
           }
+          seen.add(index);
+          hits.push({ index, score: rawScore });
         }
         return hits.sort((a, b) => b.score - a.score || a.index - b.index).slice(0, topN);
       },

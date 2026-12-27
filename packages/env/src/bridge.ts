@@ -27,6 +27,7 @@ import { isExternalAgentRequest, type ExternalAgentToolHandler, type MainBrainTo
 import { canonicalExecutionPath as canon, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
 import { closeServer, listenServer } from "./platform-fs.js";
 import type { AuthorizeDirectoryInput } from "./project-directories.js";
+import { detectRuntimeInstallMode } from "./remote-device-update.js";
 import {
   AbortableTaskMap, abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, failRpcMap,
   isDesktopPlatform, isOpenWs, PendingRpcChannel, sameToken, sendWsJson, tryCall, type DeviceConnectionLeaseOptions,
@@ -37,7 +38,7 @@ const STDIO_RELAY_PATH = fileURLToPath(new URL("../bin/stdio-relay.mjs", import.
 export const BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST: readonly P.ExternalAgentMcpToolName[] = P.EXTERNAL_AGENT_MCP_TOOL_NAMES;
 type ProjReq<A extends P.ProjectEnvRequest["action"]> = Omit<Extract<P.ProjectEnvRequest, { action: A }>, "action">;
 const hasTrusted = P.hasTrustedHostExecutionCapability;
-const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "computer", "hostAction", "connector"] as const;
+const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "computer", "hostAction", "connector", "remoteUpdate"] as const;
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 const hasTyped = (r: object, k: string, t: string) => k in r && typeof (r as Record<string, unknown>)[k] === t;
 function moveKey<V>(m: Map<string, V>, from: string, to: string, overwrite = true) {
@@ -55,7 +56,8 @@ export interface EnvManagerOptions {
   getCoreProtectedPaths?: () => string[]; getBlockedEnvNames?: () => Iterable<string>;
   initialExecutionTrustMode?: P.ExecutionTrustMode; streamResumeGraceMs?: number;
   pingIntervalMs?: number; maxMissedPings?: number; hubId?: string;
-  localNotificationsDbPath?: string; onChange?: (envs: P.EnvNodeDescriptor[]) => void;
+  localNotificationsDbPath?: string; localUpdateMode?: P.DeviceUpdateMode;
+  onChange?: (envs: P.EnvNodeDescriptor[]) => void;
 }
 
 export class EnvManager {
@@ -253,6 +255,11 @@ export class EnvManager {
     this.#s.hubId = c;
     this.#l?.notificationSensor?.setHubIdentity(c);
   }
+  setLocalUpdateMode(mode: P.DeviceUpdateMode): void {
+    if (!this.#s.localDescriptor || this.#s.localDescriptor.updateMode === mode) return;
+    this.#s.localDescriptor = { ...this.#s.localDescriptor, updateMode: mode };
+    this.#notify();
+  }
   setConnectorConfig(cfg: P.ConnectorSourceConfig): void {
     const s = this.#s;
     s.cCfg = normalizedConnectorConfig(cfg);
@@ -269,6 +276,19 @@ export class EnvManager {
   }
   callConnector(id: string, request: P.ConnectorCallRequest, timeoutMs = 20_000, signal?: AbortSignal): Promise<P.ConnectorCallResult> {
     return callDeviceConnector(this.#s, this.#l, id, request, timeoutMs, signal);
+  }
+  requestRemoteUpdate(id: string, request: P.RemoteDeviceUpdateRequest, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<P.RemoteDeviceUpdateResult> {
+    this.#openPi(id);
+    if (!P.isRemoteDeviceUpdateRequest(request)) throw codedErr("远程升级请求无效。", "update_unsupported");
+    const p = this.#s.peers.get(id);
+    if (!p?.descriptor.online || !isOpenWs(p.ws)) throw codedErr(`目标设备 '${id}' 当前离线。`, "device_offline");
+    if (!p.descriptor.capabilities.includes(P.REMOTE_UPDATE_CAPABILITY)) {
+      throw codedErr("目标设备运行的是旧版客户端，暂不支持远程升级。", "update_unsupported");
+    }
+    return this.#s.rpc.remoteUpdate.send(p.ws, "hub.remote_update_request", { request }, {
+      envId: id, meta: request, timeoutMs: opts?.timeoutMs ?? 30_000, signal: opts?.signal,
+      limit: 4, limitError: "Remote update request limit reached", timeoutError: "设备响应远程升级超时。",
+    });
   }
   getConnectionState(id: string): "online" | "reconnecting" | "offline" {
     return this.isLocalEnv(id) ? (this.#s.localDescriptor?.online ? "online" : "offline") : (this.#s.peers.get(id)?.state ?? "offline");
@@ -311,6 +331,7 @@ export class EnvManager {
         localDescriptor: {
           id: s.localEnvId, name: localName, kind: "local", online: true, platform: process.platform, arch: process.arch,
           rootDir, executionKind: "pi-env", connectedAt: now, lastSeenAt: now, info: collectDeviceSystemInfo(),
+          kuloVersion: P.KULO_VERSION, updateMode: this.#o.localUpdateMode ?? detectRuntimeInstallMode().mode,
           capabilities: buildNodeCapabilities({ macosCap: "macos-local", computerCapabilities: local.computer.capabilities() }),
         } as P.EnvNodeDescriptor,
       });
@@ -686,6 +707,7 @@ export class EnvManager {
       computer: before("computer-use operation completed"), hostAction: before("host action completed"),
       externalAgent: "Env manager closed; inspect existing external runs before retrying",
       connector: () => codedErr("Env manager closed", "env_manager_closed"),
+      remoteUpdate: before("remote update request completed"),
     });
     const localCleanup = Promise.allSettled([this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close()]);
     this.invalidateWorkerEnvironments();

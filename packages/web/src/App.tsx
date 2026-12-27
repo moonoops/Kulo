@@ -341,7 +341,7 @@ function AppShell() {
               activeTopicId={s.activeTopicId} activeTopicTitle={conv.activeTitle} activeTopic={s.activeTopic}
               locatingMessage={conv.locating} envs={envs} selectedTargetDeviceId={conv.targetDevice.selectedTargetDeviceId}
               targetDeviceSaving={conv.targetDevice.savingTargetDevice} connected={connected} liveBusy={ml.live.busy} liveContext={ml.live.context}
-              isMainBrain={isMainBrainProviderId(settings?.blocks.model.value.mainBrain?.provider)}
+              isMainBrain={isMainBrainProviderId((s.activeTopic?.assistant ?? settings?.blocks.model.value)?.mainBrain?.provider)}
               hasMessages={conv.messages.length > 0 || conv.canLoadHistory} onTopicArchived={ws.onTopicArchived}
               hasPendingOutbox={hub.outboxRecords.some((r) => r.envelope.type === "chat.send" && r.envelope.topicId === s.activeTopicId && (r.state === "queued" || r.state === "sending"))}
               onSelectTargetDevice={conv.targetDevice.selectTargetDevice} onOpenConversationSearch={rail.openHistory} historyOpen={rail.history} topics={s.topics}

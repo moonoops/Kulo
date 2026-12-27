@@ -199,26 +199,31 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     const principal = reqAuth(options.authenticate(req, url));
     const scope: MediaTargetScope = {};
     let sourceProjectId: string | undefined;
-    const checkTarget = async (fields: Record<string, unknown>) => {
+    const collectTarget = (fields: Record<string, unknown>) => {
       for (const key of ["projectId", "topicId"] as const) {
         const value = fields[key];
         if (value === undefined) continue;
         if (typeof value !== "string" || !value.trim() || (scope[key] !== undefined && scope[key] !== value)) upErr("无效的附件目标");
         scope[key] = value;
       }
-      if (fields.dataPolicy !== undefined || fields.data_policy !== undefined) {
-        scope.dataPolicy = fields.dataPolicy !== undefined ? fields.dataPolicy : fields.data_policy;
+      const hasCamelPolicy = Object.hasOwn(fields, "dataPolicy") && fields.dataPolicy !== undefined;
+      const hasSnakePolicy = Object.hasOwn(fields, "data_policy") && fields.data_policy !== undefined;
+      if (hasCamelPolicy && hasSnakePolicy) upErr("重复的附件目标");
+      if (hasCamelPolicy || hasSnakePolicy) {
+        if (Object.hasOwn(scope, "dataPolicy") && scope.dataPolicy !== undefined) upErr("重复的附件目标");
+        scope.dataPolicy = hasCamelPolicy ? fields.dataPolicy : fields.data_policy;
       }
+    };
+    const verifyTarget = async () => {
       if (Object.keys(scope).length) sourceProjectId = await options.assertUploadTarget?.(scope);
     };
-    for (const key of ["projectId", "topicId", "dataPolicy"]) {
+    for (const key of ["projectId", "topicId", "dataPolicy", "data_policy"]) {
       if (url.searchParams.getAll(key).length > 1) upErr("重复的附件目标");
     }
-    await checkTarget(Object.fromEntries(url.searchParams));
+    collectTarget(Object.fromEntries(url.searchParams));
     const uploadId = req.headers["x-upload-id"];
     if (uploadId !== undefined && (typeof uploadId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(uploadId))) upErr("无效的上传标识");
     const idempotencyKey = uploadId === undefined ? undefined : `upload:${JSON.stringify([principal, uploadId])}`;
-    const checkReuse = idempotencyKey ? await accessCheck(principal, false) : undefined;
     const presentation = url.searchParams.get("presentation") ?? undefined;
     if (presentation !== undefined && presentation !== "voice") upErr("无效的附件展示类型");
     const rawDur = url.searchParams.get("recordedDuration");
@@ -232,7 +237,9 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
         if (err instanceof KuloHttpError && err.status === 413) upErr("Base64 上传过大，请使用文件上传", 413);
         upErr("无效的上传内容");
       });
-      await checkTarget(body);
+      collectTarget(body);
+      await verifyTarget();
+      const checkReuse = idempotencyKey ? await accessCheck(principal, false) : undefined;
       const raw = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
       const dataUrl = /^data:([^;,\s]+)?(?:;[^,]+)?,([\s\S]+)$/i.exec(raw);
       const encoded = (dataUrl ? dataUrl[2] ?? "" : raw).replace(/\s+/g, "");
@@ -247,6 +254,8 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
         }),
       });
     }
+    await verifyTarget();
+    const checkReuse = idempotencyKey ? await accessCheck(principal, false) : undefined;
     if (Number(req.headers["content-length"]) > MAX_VIDEO_UPLOAD_BYTES) upErr("文件最大支持 250 MiB", 413);
     const hdrName = typeof req.headers["x-file-name"] === "string" ? req.headers["x-file-name"] : undefined;
     const name = url.searchParams.get("name") ?? (hdrName ? decodeUriParam(hdrName, () => new UploadError("无效的文件名编码", 400)) : undefined);

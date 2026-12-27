@@ -1,7 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KuloHub, KuloHubServer } from "@kulo/hub";
-import type { DevicePeerConfig } from "@kulo/protocol";
+import {
+  KULO_VERSION,
+  type DevicePeerConfig,
+  type DeviceUpdateMode,
+  type RemoteDeviceUpdateResult,
+  type RemoteDeviceUpdateStatusReport,
+} from "@kulo/protocol";
 import { createDataUnlockChannel } from "./data-unlock.js";
 import {
   buildRuntimeEnvironment, loadDesktopRuntimeOptions, prepareDesktopRuntime,
@@ -53,6 +60,34 @@ export async function runDesktopRuntime(optionsOverride: {
     process.send!(request, error => { if (error) unlock.cancel(); });
   });
   let restarting: Promise<void> | undefined;
+  const updateMode: DeviceUpdateMode = options.appRoot ? "desktop" : "git-checkout";
+  const remoteUpdateWaiters = new Map<string, (res: RemoteDeviceUpdateResult) => void>();
+  let activeRemoteUpdateStatus: ((status: RemoteDeviceUpdateStatusReport) => void) | undefined;
+  const requestDesktopShellUpdate = (expectedVersion?: string, onStatus?: (st: RemoteDeviceUpdateStatusReport) => void): Promise<RemoteDeviceUpdateResult> => {
+    if (!process.connected || !process.send) {
+      return Promise.resolve({ status: "failed", errorCode: "update_unsupported", error: "桌面主进程连接不可用。" });
+    }
+    const requestId = randomUUID();
+    if (onStatus) activeRemoteUpdateStatus = onStatus;
+    return new Promise<RemoteDeviceUpdateResult>((resolveReq) => {
+      const timer = setTimeout(() => {
+        if (!remoteUpdateWaiters.delete(requestId)) return;
+        if (activeRemoteUpdateStatus === onStatus) activeRemoteUpdateStatus = undefined;
+        resolveReq({ status: "failed", errorCode: "update_failed", error: "桌面主进程响应远程升级超时。" });
+      }, 10_000).unref();
+      remoteUpdateWaiters.set(requestId, (result) => {
+        clearTimeout(timer);
+        if (result.status !== "accepted" && activeRemoteUpdateStatus === onStatus) activeRemoteUpdateStatus = undefined;
+        resolveReq(result);
+      });
+      process.send!({ type: "remote-update-request", requestId, expectedVersion }, (err) => {
+        if (!err || !remoteUpdateWaiters.delete(requestId)) return;
+        clearTimeout(timer);
+        if (activeRemoteUpdateStatus === onStatus) activeRemoteUpdateStatus = undefined;
+        resolveReq({ status: "failed", errorCode: "update_failed", error: err.message });
+      });
+    });
+  };
   const safeText = (raw: string) => {
     let text = (hub ? hub.connectionManager.redact(raw) : raw).replaceAll(token, "[已隐藏]");
     for (const s of [peer?.envToken, peer?.clientToken, peer?.standby?.syncToken]) if (s) text = text.replaceAll(s, "[已隐藏]");
@@ -62,7 +97,13 @@ export async function runDesktopRuntime(optionsOverride: {
   const stop = (code: number) => {
     if (code !== 0) exitCode = code;
     return finishing ??= (async () => {
-      stopping = true; unlock.cancel(); await startup; await roles?.settled(); await restarting;
+      stopping = true; unlock.cancel();
+      for (const [id, fn] of remoteUpdateWaiters) {
+        remoteUpdateWaiters.delete(id);
+        fn({ status: "failed", errorCode: "update_failed", error: "桌面后台服务正在退出。" });
+      }
+      activeRemoteUpdateStatus = undefined;
+      await startup; await roles?.settled(); await restarting;
       try { await close(); } catch (e) { sendErr(safeMsg(e)); exitCode = 1; }
       owner?.close(); process.exit(exitCode);
     })();
@@ -70,9 +111,23 @@ export async function runDesktopRuntime(optionsOverride: {
   const fatal = (e: unknown) => { sendErr(safeMsg(e)); void stop(1); };
   process.on("message", (m: unknown) => {
     unlock.receive(m);
-    const type = m && typeof m === "object" ? (m as { type?: unknown }).type : undefined;
+    const msg = m && typeof m === "object" ? (m as { type?: unknown; requestId?: unknown; result?: unknown; status?: unknown }) : undefined;
+    const type = msg?.type;
     if (type === "shutdown") void stop(0);
     else if (type === "system-resume" && !stopping) resources.server?.probeConnection?.();
+    else if (type === "remote-update-reply" && typeof msg?.requestId === "string") {
+      const waiter = remoteUpdateWaiters.get(msg.requestId);
+      if (waiter) {
+        remoteUpdateWaiters.delete(msg.requestId);
+        waiter(msg.result as RemoteDeviceUpdateResult);
+      }
+    } else if (type === "remote-update-status" && msg?.status && activeRemoteUpdateStatus) {
+      const st = msg.status as RemoteDeviceUpdateStatusReport;
+      activeRemoteUpdateStatus(st);
+      if (st.state === "up-to-date" || st.state === "error" || st.state === "restarting") {
+        activeRemoteUpdateStatus = undefined;
+      }
+    }
   });
   for (const ev of ["disconnect", "SIGINT", "SIGTERM"] as const) process.once(ev, () => { void stop(0); });
   process.once("uncaughtException", fatal);
@@ -105,6 +160,15 @@ export async function runDesktopRuntime(optionsOverride: {
       return bind(await startDevicePeer(cfg, {
         runtimeOwner: owner, publicIngress, port, configPath: peerConfigPath, authToken: token, webDistDir: options.webDir,
         protectedPaths: [stateDir, ...sharedProt], roleTransitions: roles, standbyHost: createStandbyHostBridge({ paths: clusterPaths }), onLog,
+        updateMode,
+        ...(updateMode === "desktop" ? {
+          onRemoteUpdate: async (req, ctx) => {
+            if (req.mode !== "official") {
+              return { status: "failed", errorCode: "update_unsupported", error: "桌面端仅支持使用官方签名发布源升级。" };
+            }
+            return requestDesktopShellUpdate(req.expectedVersion, ctx.reportStatus);
+          },
+        } : {}),
       }));
     };
     const startHub = async (restore = false): Promise<string> => {
@@ -133,6 +197,12 @@ export async function runDesktopRuntime(optionsOverride: {
           runtimeOwner: owner, publicIngress, port, webDistDir: options.webDir,
           peerConfigPath, peerRootDir: workspaceDir, roleTransitions: roles, clusterPaths,
           clusterKeyStore: optionsOverride.keyStore,
+          localUpdateMode: updateMode,
+          ...(options.appRoot ? { updateTrustDir: options.trustedRoot ?? options.appRoot } : {}),
+          ...(updateMode === "desktop" ? {
+            onLocalDesktopUpdate: (onStatus: (st: RemoteDeviceUpdateStatusReport) => void) =>
+              requestDesktopShellUpdate(KULO_VERSION, onStatus),
+          } : {}),
           dataRestart: {
             close: async () => {
               await roles?.settled();

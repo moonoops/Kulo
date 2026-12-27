@@ -488,7 +488,10 @@ export class KuloSkills {
   }
   async describe(id: string, audience: SkillAudience, version?: string, runtime?: SkillRuntimeContext): Promise<SkillRecord> {
     const { record, value } = await this.#version(id, audience, version, runtime);
-    return { ...value.record, enabled: record.enabled, audiences: record.audiences };
+    return {
+      ...value.record, enabled: record.enabled, audiences: record.audiences,
+      ...(record.syncedAgents?.length ? { syncedAgents: [...record.syncedAgents] } : {}),
+    };
   }
   async readBytes(id: string, resource = "SKILL.md", audience: SkillAudience = "chat", version?: string, runtime?: SkillRuntimeContext): Promise<Uint8Array> {
     const release = version ? this.retainVersion(id, version) : undefined;
@@ -508,10 +511,11 @@ export class KuloSkills {
 
   #put(s: KuloSkillsState, p: PreparedSkill, prev?: StoredSkill) {
     const keep = prev && !prev.removed;
-    const record = {
+    const record: SkillRecord = {
       ...p.record, createdAt: prev?.record.createdAt ?? p.record.createdAt,
       enabled: keep ? prev.record.enabled : p.record.enabled,
       audiences: keep ? prev.record.audiences : p.record.audiences,
+      ...(keep && prev.record.syncedAgents?.length ? { syncedAgents: [...prev.record.syncedAgents] } : {}),
     };
     s.skills[record.id] = {
       record,
@@ -578,7 +582,10 @@ export class KuloSkills {
             st.record.enabled = false;
           } else if (input.action === "rollback") {
             const ver = [...st.order].reverse().find((x) => x !== st.record.version) ?? fail(409, "skill_no_previous_version", "没有可回退的 Skill 版本。");
-            st.record = { ...clone(st.versions[ver]!.record), enabled: st.record.enabled, audiences: st.record.audiences, createdAt: st.record.createdAt };
+            st.record = {
+              ...clone(st.versions[ver]!.record), enabled: st.record.enabled, audiences: st.record.audiences,
+              createdAt: st.record.createdAt, ...(st.record.syncedAgents?.length ? { syncedAgents: [...st.record.syncedAgents] } : {}),
+            };
           }
           st.record.updatedAt = Date.now();
         }

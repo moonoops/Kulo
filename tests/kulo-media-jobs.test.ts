@@ -287,6 +287,49 @@ describe("durable media jobs", () => {
     eq([pollReqs[0]?.[0], pollReqs[0]?.[1]?.method, new Headers(pollReqs[1]?.[1]?.headers).has("Authorization"),
       pollReqs.every(([, i]) => i?.method !== "POST")],
       [`${IMG_O}/v1/tasks/task-1`, "GET", false, true]);
+
+    // Stopping a custom-image job while an in-flight poll resolves (running or error) must keep stop notice & nextPollAt cleared
+    for (const pollFailure of [false, true]) {
+      const pollEntered = createGate();
+      const pollRelease = createGate();
+      let calls = 0;
+      const fsx = await openJobs({
+        capabilities: aCfg.capabilities, autoStart: true,
+        fetcher: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) return jRes({ id: "task-stop", status: "pending" }, 202);
+          pollEntered.resolve();
+          await pollRelease.promise;
+          if (pollFailure) throw new TypeError("network down");
+          return jRes({ id: "task-stop", status: "pending" }, 200);
+        }),
+      });
+      const jStop = await fsx.run({ operationId: `stop-poll-${String(pollFailure)}` });
+      mo(jStop, { status: RUN, remoteId: "task-stop" });
+      await fsx.harness.commit(async (tx) => {
+        (await tx.doc(KuloMediaJobsDoc)).jobs[jStop.id]!.nextPollAt = 0;
+      }, CTX);
+      await fsx.close();
+      // Re-open with immediate poll triggered on start()
+      const fsx2 = await openJobs({
+        dir: fsx.dir, capabilities: aCfg.capabilities, autoStart: true,
+        fetcher: vi.fn(async () => {
+          pollEntered.resolve();
+          await pollRelease.promise;
+          if (pollFailure) throw new TypeError("network down");
+          return jRes({ id: "task-stop", status: "pending" }, 200);
+        }),
+      });
+      await pollEntered.promise;
+      await fsx2.jobs.stop(jStop.id);
+      const stopNotice = (await fsx2.jobs.get(jStop.id)).error;
+      expect(stopNotice).toContain("已停止");
+      pollRelease.resolve();
+      await fsx2.jobs.drain();
+      const rawAfter = (await fsx2.doc())?.jobs[jStop.id];
+      eq([rawAfter?.status, rawAfter?.error, rawAfter?.nextPollAt], ["stopped", stopNotice, undefined]);
+      await fsx2.close();
+    }
   });
 
   it("enforces Gemini Interactions & Vertex generateContent wire contracts without paid retries", async () => {

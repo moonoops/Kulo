@@ -527,4 +527,40 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     });
     expect(h.getConv().submissionSlice.editingSubmissionRef.current.has("topic:root")).toBe(false);
   });
+
+  it("guards Escape reply cancellation against IME composition keyCode 229", async () => {
+    const onCancelReply = vi.fn();
+    await dom.mount(
+      <KuloComposer
+        draftText=""
+        onDraftTextChange={vi.fn()}
+        attachments={[]}
+        onEnqueueFiles={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        onSubmit={vi.fn()}
+        connected
+        allowVoice={false}
+        replyTo={{ messageId: 1, role: "assistant", text: "你好" }}
+        onCancelReply={onCancelReply}
+      />,
+    );
+    const root = document.querySelector<HTMLElement>(".kulo-composer")!;
+    await act(async () => {
+      root.dispatchEvent(Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+        key: "Escape",
+        keyCode: 229,
+        isComposing: false,
+      }));
+    });
+    expect(onCancelReply).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.dispatchEvent(Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+        key: "Escape",
+        keyCode: 27,
+        isComposing: false,
+      }));
+    });
+    expect(onCancelReply).toHaveBeenCalledTimes(1);
+  });
 });

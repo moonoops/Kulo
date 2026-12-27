@@ -201,7 +201,13 @@ export function createPeerClusterController(h: PeerClusterHost) {
         const auth = verify((id) => h.standby!.resolveClusterSyncSecret(id));
         const p = auth && parse<{ hubId?: string; epoch?: number; nodeId?: string; isPreferredPrimary?: boolean; leaseMs?: number }>("租约请求无效。");
         if (!auth || !p) return;
-        if (!p.hubId || p.hubId !== cl?.hubId || typeof p.epoch !== "number" || p.nodeId !== auth.nodeId) return reply(400, { error: "租约参数不匹配。" });
+        const validLeaseMs = p.leaseMs === undefined || (typeof p.leaseMs === "number" && Number.isFinite(p.leaseMs) && p.leaseMs > 0);
+        if (
+          !p.hubId || p.hubId !== cl?.hubId || typeof p.epoch !== "number"
+          || !Number.isSafeInteger(p.epoch) || p.epoch < 1 || !validLeaseMs || p.nodeId !== auth.nodeId
+        ) {
+          return reply(400, { error: "租约参数不匹配。" });
+        }
         const reqT: AuthorityTuple = { epoch: p.epoch, isPreferredPrimary: p.isPreferredPrimary === true, nodeId: auth.nodeId };
         const now = Date.now();
         if ((st.prom && compareAuthorityTuples(myTuple((cl?.epoch ?? 1) + 1), reqT) >= 0) || (lease && lease.expiresAt > now && compareAuthorityTuples(lease.holder, reqT) > 0)) {
@@ -223,7 +229,11 @@ export function createPeerClusterController(h: PeerClusterHost) {
         if (!verify((id) => (id === cl?.primaryNodeId ? syncToken : undefined), false)) return;
         const p = parse<{ hubId?: string; targetEpoch?: number; finalGeneration?: number; primaryUrl?: string }>("交接请求无效。");
         if (!p) return;
-        if (!cl || !syncToken || p.hubId !== cl.hubId || typeof p.targetEpoch !== "number" || p.targetEpoch <= cl.epoch || typeof p.finalGeneration !== "number") {
+        if (
+          !cl || !syncToken || p.hubId !== cl.hubId
+          || typeof p.targetEpoch !== "number" || !Number.isSafeInteger(p.targetEpoch) || p.targetEpoch <= cl.epoch
+          || typeof p.finalGeneration !== "number" || !Number.isSafeInteger(p.finalGeneration) || p.finalGeneration < 0
+        ) {
           return reply(400, { error: "交接参数无效或纪元过期。" });
         }
         return runProm(async () => {
@@ -240,7 +250,8 @@ export function createPeerClusterController(h: PeerClusterHost) {
         }, "备用主机交接失败。");
       },
     };
-    const handler = routes[`${req.method ?? ""} ${rawUrl}`];
+    const routeKey = `${req.method ?? ""} ${rawUrl}`;
+    const handler = Object.hasOwn(routes, routeKey) ? routes[routeKey] : undefined;
     if (!handler || req.headers.origin || req.headers.cookie || hasProxyHdrs(req) || req.headers["sec-fetch-site"] === "cross-site") {
       return void res.writeHead(403, { connection: "close" }).end("Forbidden");
     }

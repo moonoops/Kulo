@@ -532,8 +532,15 @@ export function prepareAgentSkillLaunch(opts: {
     agyAddDirs.push(...projected.agyAddDirs);
     nativeSkillDirs.push(...projected.nativeSkillDirs);
     if (!dshPatchPath && projected.dshPatchYaml) dshPatchPath = path.join(projected.bundleRoot, "dsh-patch.yml");
-    indexPrompt = projected.indexPrompt;
+    const rawLinesById = new Map<string, string>();
+    for (const line of projected.indexPrompt ? projected.indexPrompt.split("\n").slice(1) : []) {
+      const m = /^- ([^:\s]+)/.exec(line);
+      if (m) rawLinesById.set(m[1]!, line);
+    }
     for (const id of projected.syncedSkillIds) slugs.add(id);
+    if (slugs.size) {
+      indexPrompt = `Available Kulo Skills:\n${[...slugs].map((s) => rawLinesById.get(s) ?? `- ${s}`).join("\n")}`;
+    }
   } else if (slugs.size) {
     indexPrompt = `Available Kulo Skills:\n${[...slugs].map((s) => `- ${s}`).join("\n")}`;
   }

@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { translate as t, type KuloLanguage } from "../../kulo-i18n";
 
 export interface DesktopNotificationPreferences { enabled: boolean; sound: boolean; badge: boolean }
-export interface DesktopPreferences { backgroundRunning: boolean; notifications: DesktopNotificationPreferences; locale?: KuloLanguage }
-export interface DesktopPreferencesPatch { backgroundRunning?: boolean; notifications?: Partial<DesktopNotificationPreferences>; locale?: KuloLanguage }
+export interface DesktopPreferences { backgroundRunning: boolean; autoUpdate: boolean; notifications: DesktopNotificationPreferences; locale?: KuloLanguage }
+export interface DesktopPreferencesPatch { backgroundRunning?: boolean; autoUpdate?: boolean; notifications?: Partial<DesktopNotificationPreferences>; locale?: KuloLanguage }
 export const DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES: Readonly<DesktopNotificationPreferences> = Object.freeze({ enabled: true, sound: false, badge: true });
 
-type RawPrefs = Omit<DesktopPreferences, "notifications"> & { notifications?: Partial<DesktopNotificationPreferences> };
+type RawPrefs = Omit<DesktopPreferences, "notifications" | "autoUpdate"> & { autoUpdate?: boolean; notifications?: Partial<DesktopNotificationPreferences> };
 export interface DesktopPreferencesBridge {
   get(): Promise<RawPrefs>;
   set(patch: DesktopPreferencesPatch): Promise<RawPrefs>;
@@ -15,6 +15,7 @@ export interface DesktopPreferencesBridge {
 export interface DesktopPreferencesState {
   supported: boolean; loading: boolean; saving: boolean; preferences: DesktopPreferences | null; error: string | null;
   setBackgroundRunning(enabled: boolean): Promise<void>;
+  setAutoUpdate(enabled: boolean): Promise<void>;
   setNotifications(patch: Partial<DesktopNotificationPreferences>): Promise<void>;
   retry(): Promise<void>;
 }
@@ -39,9 +40,10 @@ export function normalizeDesktopPreferences(value: unknown): DesktopPreferences 
       notifications[k] = v;
     }
   }
+  if (value.autoUpdate !== undefined && typeof value.autoUpdate !== "boolean") throw invalidErr();
   const { locale } = value;
   if (locale !== undefined && locale !== "zh-CN" && locale !== "en") throw invalidErr();
-  return { backgroundRunning: value.backgroundRunning, notifications, ...(locale ? { locale } : {}) };
+  return { backgroundRunning: value.backgroundRunning, autoUpdate: value.autoUpdate ?? true, notifications, ...(locale ? { locale } : {}) };
 }
 
 export function useDesktopPreferences(bridgeOverride?: DesktopPreferencesBridge): DesktopPreferencesState {
@@ -104,10 +106,11 @@ export function useDesktopPreferences(bridgeOverride?: DesktopPreferencesBridge)
   }, [bridge, load]);
 
   const setBackgroundRunning = useCallback((backgroundRunning: boolean) => patch({ backgroundRunning }, errMsg("保存后台运行", "save background running")), [patch]);
+  const setAutoUpdate = useCallback((autoUpdate: boolean) => patch({ autoUpdate }, errMsg("保存自动更新", "save automatic updates")), [patch]);
   const setNotifications = useCallback((notifications: Partial<DesktopNotificationPreferences>) => patch({ notifications }, errMsg("保存通知", "save notification settings")), [patch]);
   const retry = useCallback(() => (
     st.preferences !== null && r.current.failed !== null ? patch(r.current.failed, errMsg("保存桌面客户端", "save desktop app settings")) : load()
   ), [st.preferences, load, patch]);
 
-  return { supported: Boolean(bridge), ...st, setBackgroundRunning, setNotifications, retry };
+  return { supported: Boolean(bridge), ...st, setBackgroundRunning, setAutoUpdate, setNotifications, retry };
 }

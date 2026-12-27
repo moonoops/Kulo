@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import type http from "node:http";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
@@ -8,6 +10,9 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { CapabilityConfigurationInput as CapIn } from "@kulo/protocol";
 import { KuloCapabilities, KuloCapabilitiesDoc, type KuloCapabilitiesOptions } from "../packages/hub/src/capabilities.js";
 import type { KuloModelConfig } from "../packages/hub/src/config.js";
+import { readJsonBody, readJsonObject } from "../packages/hub/src/core/http-router.js";
+import { handleAppRoutes } from "../packages/hub/src/http/app-routes.js";
+import { sendHubHttpError } from "../packages/hub/src/http/context.js";
 import { FileCredentialStore, KuloProviderManager } from "../packages/hub/src/providers.js";
 import { makeApiKeyCred, makeOAuthCred } from "./helpers/domain-fixtures.js";
 import { autoCleanup, useTempDir } from "./helpers/temp-env.js";
@@ -350,5 +355,35 @@ describe("media capability registry", () => {
     is(vs.connections.find((x) => x.id === "cus-v")?.baseUrl, `${VTX}/v1beta`);
     is(vs.connections.find((x) => x.id === "legacy-flow-conn"), undefined);
     is(vs.capabilities.find((x) => x.id === "legacy-flow-cap"), undefined);
+  });
+
+  it("returns 400 invalid_capability_input instead of 500 URIError on malformed capability input URI param", async () => {
+    const f = await fx();
+    const pathname = "/api/capabilities/inputs/%E0%A4%A";
+    const raw = str({ clientId: "c1" });
+    const req = Object.assign(Readable.from([Buffer.from(raw)]), {
+      method: "POST", url: pathname,
+      headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(raw)) },
+    }) as unknown as http.IncomingMessage;
+    let out: { status: number; payload: unknown } | undefined;
+    const res = {
+      headersSent: false, writableEnded: false, destroyed: false, setHeader: () => res,
+      writeHead: (s: number) => { out = { status: s, payload: undefined }; return res; },
+      end: (b?: Buffer | string) => { if (out && b) out.payload = JSON.parse(String(b)); return res; },
+    } as unknown as http.ServerResponse;
+    try {
+      await handleAppRoutes({
+        hub: { capabilities: f.caps, getCapabilitiesSnapshot: () => f.caps.snapshot() } as never,
+        req, res, pathname, parsedUrl: new URL(`http://127.0.0.1${pathname}`),
+        authority: { hasOwnerHubControl: true, isSshPrincipal: false, principalId: "local" } as never,
+        readJsonBody, readJsonObject,
+        sendJson: (_r: http.ServerResponse, status: number, payload: unknown) => { out = { status, payload }; },
+        requestOrigin: () => "http://127.0.0.1", currentDevice: () => "local",
+        isHubSecret: () => false, openNativePermissionSettings: async () => {},
+      } as never);
+    } catch (err) {
+      sendHubHttpError(res, pathname, err, (t) => t);
+    }
+    mo(out ?? {}, { status: 400, payload: { code: "invalid_capability_input" } });
   });
 });

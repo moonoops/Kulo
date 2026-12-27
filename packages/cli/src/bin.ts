@@ -9,13 +9,14 @@ import { createHostController, loadDotEnv, onSignal, parseCliArgs, resolveWebDis
 const STR_FLAGS = ["host", "port", "state-dir", "key-file", "root", "connect", "id", "name", "token", "invite"] as const;
 const BOOL_FLAGS = ["no-open", "no-tui", "no-local-env"] as const;
 const HELP = `Kulo v${KULO_VERSION} — SuperAgent on Pi Durable + Pi Env
-用法: kulo [dev|open|join|host|hub|env|chat|--version] [options]
+用法: kulo [dev|open|join|host|hub|env|chat|update|--version] [options]
   dev [--port 7788] [--no-tui] [--standalone] | open [--no-open]
   join --hub <url> --invite <token> [--spki <sha256>] [--root ~/Kulo] [--no-open]
   host [--data-dir <dir>] [--port <p>] [--host 127.0.0.1] [--no-local-env] [--key-file <file>]
   hub [--host 0.0.0.0] [--port 7788] [--state-dir ./.kulo-state] [--no-local-env] [--key-file <file>]
   env --connect ws://127.0.0.1:7788/ws/env --id <id> [--root ./workspace] [--token <token>]
-  chat [--url ws://127.0.0.1:7788/ws/client] [--token <token>] [--spki <sha256>]`;
+  chat [--url ws://127.0.0.1:7788/ws/client] [--token <token>] [--spki <sha256>]
+  update [--check] [--yes] [--feed <url>]`;
 
 function openBrowser(url: string | URL, token?: string): Promise<void> {
   const entry = new URL(url);
@@ -42,6 +43,11 @@ async function main(rt: { close?: () => Promise<void> }): Promise<void> {
   if (["-v", "--version", "version"].includes(sub)) return console.log(`kulo v${KULO_VERSION}`);
   if (["-h", "--help", "help"].includes(sub)) return console.log(HELP);
   if (sub === "host") { await runHeadlessHostCli(rest, resolveWebDistDir()); return; }
+  if (sub === "update") {
+    const code = await (await import("./update-cli.js")).runUpdateCli(rest);
+    if (code !== 0) process.exitCode = code;
+    return;
+  }
 
   const flags = parseCliArgs(rest, STR_FLAGS, BOOL_FLAGS);
   if (["hub", "dev", "open", "join"].includes(sub)) {

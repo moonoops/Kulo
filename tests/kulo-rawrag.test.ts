@@ -10,7 +10,7 @@ import { embedWithProvider, rerankWithProvider, RawRagClientError } from "../pac
 import { downloadPresetToDir } from "../packages/hub/src/rawrag-local-cache.js";
 import {
   DEFAULT_LOCAL_EMBEDDING_PRESET, DEFAULT_LOCAL_RERANK_PRESET,
-  isAllowedModelDownloadHost, LOCAL_EMBEDDING_PRESETS, LocalRawRagRuntime,
+  isAllowedModelDownloadHost, LOCAL_EMBEDDING_PRESETS, LOCAL_RERANK_PRESETS, LocalRawRagRuntime,
   type LocalRawRagPresetSpec,
 } from "../packages/hub/src/rawrag-local-runtime.js";
 import { createHubFixture, sendAndWait, textTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
@@ -219,6 +219,117 @@ describe("RawRAG protocol, model discovery, and adapters", () => {
     expect(await rt2.deletePreset(embSpec.id)).toEqual({ deleted: true, isLegacy: false });
     expect(fs.existsSync(presetDir)).toBe(false);
     expect((await rt2.getStatus("embedding", embSpec.id)).state).toBe("unprepared");
+  });
+
+  it("rejects duplicate/out-of-range embedding indices and aborts in-flight local slot spawns on deletePreset", async () => {
+    let embedReplyData: unknown[] = [];
+    const badSrv = await startMockServer(() => ({ json: { data: embedReplyData } }));
+    const conn = {
+      providerId: "oai-bad", modelId: "text-embedding-3-small",
+      baseUrl: `${badSrv.origin}/v1`, api: "openai-completions" as const, authMode: "none" as const,
+    };
+    for (const badData of [
+      [{ index: 0, embedding: [1, 0, 0, 0] }, { index: 0, embedding: [0, 1, 0, 0] }],
+      [{ index: 99, embedding: [0, 1, 0, 0] }, { index: -5, embedding: [1, 0, 0, 0] }],
+      [{ index: 0.5, embedding: [1, 0, 0, 0] }, { index: 1, embedding: [0, 1, 0, 0] }],
+    ]) {
+      embedReplyData = badData;
+      await expect(embedWithProvider(conn, ["doc0", "doc1"])).rejects.toMatchObject({ code: "rawrag_invalid_response" });
+    }
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-rawrag-idx-del-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const mockScript = path.join(tmp, "mock-llama.mjs");
+    const pidFile = path.join(tmp, "spawned.pid");
+    fs.writeFileSync(
+      mockScript,
+      'import fs from "node:fs"; if (process.argv[2] && !process.argv[2].startsWith("--")) fs.writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);\n',
+    );
+    const cacheRoot = path.join(tmp, "cache", "rawrag-models");
+    const embSpec = LOCAL_EMBEDDING_PRESETS.find((p) => p.id === "local-qwen3-embedding-0.6b")!;
+    const rerSpec = LOCAL_RERANK_PRESETS.find((p) => p.id === "local-qwen3-reranker-0.6b")!;
+    for (const spec of [embSpec, rerSpec]) {
+      const dir = path.join(cacheRoot, spec.id);
+      fs.mkdirSync(dir, { recursive: true });
+      const fd = fs.openSync(path.join(dir, spec.localName), "w");
+      fs.ftruncateSync(fd, spec.bytes);
+      fs.closeSync(fd);
+    }
+
+    // 1. Local embed & rerank index bounds/uniqueness
+    let localEmbedRows: unknown[] = [];
+    const rtIdx = new LocalRawRagRuntime({
+      stateDir: tmp,
+      serverCommand: [process.execPath, mockScript],
+      localFetch: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/health")) return new Response("ok", { status: 200 });
+        if (u.endsWith("/v1/embeddings")) return new Response(JSON.stringify({ data: localEmbedRows }), { status: 200 });
+        return new Response(JSON.stringify({
+          results: [
+            { index: 0, relevance_score: 0.8 },
+            { index: 0, relevance_score: 0.95 },
+            { index: 1.5, relevance_score: 0.7 },
+            { index: -1, relevance_score: 0.6 },
+            { index: 99, relevance_score: 0.5 },
+          ],
+        }), { status: 200 });
+      },
+    });
+    cleanups.push(() => rtIdx.close());
+
+    for (const badRows of [
+      [{ index: 0, embedding: [1, 0, 0, 0] }, { index: 0, embedding: [0, 1, 0, 0] }],
+      [{ index: 99, embedding: [0, 1, 0, 0] }, { index: -5, embedding: [1, 0, 0, 0] }],
+    ]) {
+      localEmbedRows = badRows;
+      await expect(rtIdx.embed(embSpec.id, ["a", "b"], "query")).rejects.toMatchObject({ code: "rawrag_worker_error" });
+    }
+    const localHits = await rtIdx.rerank(rerSpec.id, "q", ["d0", "d1"]);
+    expect(localHits).toEqual([{ index: 0, score: 0.8 }]);
+    await rtIdx.close();
+
+    // 2. deletePreset during in-flight #ensureSlot kills spawned child & rejects embed
+    let resolveHealth!: () => void;
+    let markHealthHit!: () => void;
+    const healthHit = new Promise<void>((r) => { markHealthHit = r; });
+    const healthGate = new Promise<void>((r) => { resolveHealth = r; });
+    const rtDel = new LocalRawRagRuntime({
+      stateDir: tmp,
+      serverCommand: [process.execPath, mockScript, pidFile],
+      localFetch: async (url) => {
+        if (String(url).endsWith("/health")) {
+          const waitDeadline = Date.now() + 3_000;
+          while (!fs.existsSync(pidFile) && Date.now() < waitDeadline) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          markHealthHit();
+          await healthGate;
+          return new Response("ok", { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] }), { status: 200 });
+      },
+    });
+    cleanups.push(() => rtDel.close());
+
+    let embedErr: unknown;
+    const inflightEmbed = rtDel.embed(embSpec.id, ["hello"], "query").catch((e) => { embedErr = e; });
+    try {
+      await healthHit;
+      const spawnedPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(spawnedPid) && spawnedPid > 0).toBe(true);
+
+      const delRes = await rtDel.deletePreset(embSpec.id);
+      expect(delRes).toEqual({ deleted: true, isLegacy: false });
+      expect(fs.existsSync(path.join(cacheRoot, embSpec.id))).toBe(false);
+      let alive = true;
+      try { process.kill(spawnedPid, 0); } catch { alive = false; }
+      expect(alive).toBe(false);
+    } finally {
+      resolveHealth();
+    }
+    await inflightEmbed;
+    expect(embedErr).toMatchObject({ code: "rawrag_worker_stopped" });
   });
 
   it("does not abort large streaming model downloads after header timeout elapses, while still failing over on stalled headers", async () => {

@@ -69,6 +69,19 @@ export class DeviceInterconnectionManager {
     return pin ? { spkiSHA256: pin, candidates: ((this.getSelfDeviceRecord() ?? this.#s).mobileDirectEndpoints ?? []).map((c) => ({ ...c })) } : undefined;
   }
   get sshRecords(): StoredDeviceSshRecord[] { return this.#s.devices.flatMap((d) => (d.ssh ? [d.ssh] : [])); }
+  getSshRecord(id: string): StoredDeviceSshRecord | undefined { return this.#active(id)?.ssh; }
+  getDeviceRecord(id: string): { id: string; kind: "reverse-ws" | "ssh"; mobile: boolean; kuloVersion?: string; updateMode?: P.DeviceUpdateMode; hasSsh: boolean } | undefined {
+    const d = this.#active(id);
+    if (!d) return undefined;
+    return {
+      id: d.id,
+      kind: d.kind,
+      mobile: Boolean(d.mobile),
+      kuloVersion: d.kuloVersion,
+      updateMode: d.updateMode,
+      hasSsh: Boolean(d.ssh && (isCredentialDeviceSshRecord(d.ssh) || isLocalConfigDeviceSshRecord(d.ssh))),
+    };
+  }
   #find(id: string) { return this.#s.devices.find((d) => d.id === id); }
   #patch(id: string, fn: (d: CS.StoredDevice) => CS.StoredDevice) { this.#commit({ ...this.#s, devices: this.#s.devices.map((d) => (d.id === id ? fn(d) : d)) }); }
   isLocalPrincipal(id: string) { return id === "local" || id === this.localNodeId; }
@@ -314,12 +327,17 @@ export class DeviceInterconnectionManager {
     const envs = this.#e.listEnvs(), info = collectDeviceSystemInfo();
     this.#observe(envs);
     const hubName = this.#localHubName(envs, info.hostname), isHub = this.isLocalPrincipal(curId);
+    const localEnv = envs.find((e) => e.kind === "local");
     return compact({
       enabled: this.enabled, role: (isHub ? "hub" : "joined") as P.DeviceInterconnectionView["role"],
       hubId: this.#s.hubId, hubName, currentDeviceId: isHub ? this.localNodeId : curId,
       primaryNodeId: this.primaryNodeId, preferredPrimaryNodeId: this.preferredPrimaryNodeId, clusterEpoch: this.clusterEpoch,
       sshSupported: process.platform !== "win32", hubUrls: this.localHubUrls(port, origin), failbackOffer: this.getFailbackOffer(),
-      devices: CS.buildClusterDeviceViews(this.#s, envs, { id: this.localNodeId, name: hubName, rootDir: envs.find((e) => e.kind === "local")?.rootDir ?? "", info }, this.preferredPrimaryNodeId, this.#syncs, this.mobilePresence),
+      devices: CS.buildClusterDeviceViews(this.#s, envs, {
+        id: this.localNodeId, name: hubName, rootDir: localEnv?.rootDir ?? "", info,
+        kuloVersion: localEnv?.kuloVersion ?? P.KULO_VERSION, updateMode: localEnv?.updateMode,
+        remoteUpdateCapable: localEnv?.updateMode === "desktop" || localEnv?.updateMode === "headless-runtime",
+      }, this.preferredPrimaryNodeId, this.#syncs, this.mobilePresence),
     });
   }
 

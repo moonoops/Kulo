@@ -186,13 +186,29 @@ export function parseLarkTimestampMs(raw: unknown): number | undefined {
   const t = readNonEmptyString(raw);
   if (!t) return undefined;
   if (/^\d{10,13}$/.test(t)) return parseLarkTimestampMs(Number(t));
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(t);
+  const m = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(t);
   if (m) {
-    const ms = new Date(+m[1]!, +m[2]! - 1, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0), +(m[7]?.padEnd(3, "0") ?? 0)).getTime();
+    const [y, mo, day, h, mi, s, msPart] = [+m[1]!, +m[2]!, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0), +(m[7]?.padEnd(3, "0") ?? 0)];
+    const d = new Date(y, mo - 1, day, h, mi, s, msPart);
+    if (
+      d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day
+      || d.getHours() !== h || d.getMinutes() !== mi || d.getSeconds() !== s
+    ) {
+      return undefined;
+    }
+    const ms = d.getTime();
     return Number.isFinite(ms) ? ms : undefined;
   }
   if (!/[Zz]|[+-]\d{2}:?\d{2}$/.test(t)) return undefined;
-  const ms = Date.parse(t);
+  const iso = /^(\d{4})[-/](\d{2})[-/](\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?\s*(?:[Zz]|([+-])(\d{2}):?(\d{2}))$/.exec(t);
+  if (!iso) return undefined;
+  const [y, mo, day, h, mi, s, oh, om] = [+iso[1]!, +iso[2]!, +iso[3]!, +iso[4]!, +iso[5]!, +(iso[6] ?? 0), +(iso[9] ?? 0), +(iso[10] ?? 0)];
+  if (mo < 1 || mo > 12 || day < 1 || day > 31 || h > 23 || mi > 59 || s > 59 || oh > 23 || om > 59) return undefined;
+  const utcCheck = new Date(0);
+  utcCheck.setUTCFullYear(y, mo - 1, day);
+  if (utcCheck.getUTCFullYear() !== y || utcCheck.getUTCMonth() !== mo - 1 || utcCheck.getUTCDate() !== day) return undefined;
+  const tz = iso[8] ? `${iso[8]}${iso[9]}:${iso[10]}` : "Z";
+  const ms = Date.parse(`${iso[1]}-${iso[2]}-${iso[3]}T${iso[4]}:${iso[5]}:${iso[6] ?? "00"}${iso[7] ?? ""}${tz}`);
   return Number.isNaN(ms) ? undefined : Math.floor(ms);
 }
 

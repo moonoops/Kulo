@@ -21,7 +21,7 @@ const BLOCK_MD_TAGS = new Set(["p", "div", "article", "section", "main", "ul", "
 const DECOMPRESS: Record<string, typeof gunzipSync> = { gzip: gunzipSync, br: brotliDecompressSync, deflate: inflateSync };
 class WebAddressError extends Error {}
 
-const stripBrackets = (host: string) => host.replace(/^\[|\]$/g, "");
+const stripBrackets = (host: string) => host.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
 const withTimeout = (ms: number, signal?: AbortSignal) => signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
 const resolveProxy = (url: URL, errMsg: string): URL | undefined => {
   try { return resolveHttpProxyUrlForTarget(url); } catch { throw new Error(errMsg); }
@@ -38,7 +38,9 @@ export function normalizeWebSourceUrl(value: unknown, options?: { allowPrivateNe
   let url: URL;
   try { url = new URL(value); } catch { return undefined; }
   if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return undefined;
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const rawHost = url.hostname.toLowerCase();
+  if (!rawHost.startsWith("[") && (rawHost.startsWith(".") || rawHost.includes(".."))) return undefined;
+  const host = rawHost.replace(/\.+$/, "");
   if (!host || isCloudMetadataHostOrIp(host)) return undefined;
   if (!options?.allowPrivateNetwork && (host === "localhost" || /\.(?:localhost|local|internal|lan|home)$/.test(host) || (!host.includes(".") && !isIP(stripBrackets(host))) || isRestrictedPublicAddress(host))) {
     return undefined;

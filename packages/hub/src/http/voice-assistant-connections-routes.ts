@@ -13,7 +13,7 @@ import { isNonPublicMcpUrl, textField } from "../mcp-presets.js";
 import { assertMediaTarget } from "../upload-access.js";
 import { VoiceError } from "../voice-service.js";
 import {
-  assertHttpSameOrigin, createHubRouter, jsonResponse, optBool, optStr, qStr,
+  assertHttpSameOrigin, createHubRouter, decodeUriParam, jsonResponse, optBool, optStr, qStr,
   readCheckedObj, reqBool, reqStr, runHubRouter, writeResponse,
   type HubHttpRouteContext, type HubRouteCtx, type RouteRow,
 } from "./context.js";
@@ -21,24 +21,32 @@ import { handleHealthRoutes } from "./health-routes.js";
 import { deleteAssistantEvents } from "./assistant-event-delete.js";
 
 export interface ComposioRouteContext {
-  req: http.IncomingMessage; res: http.ServerResponse; pathname: string; connections: KuloConnections;
-  authority: Pick<HubHttpRouteContext["authority"], "hasOwnerHubControl" | "isSshPrincipal">;
+  req: http.IncomingMessage; res: http.ServerResponse; pathname: string; parsedUrl?: URL; connections: KuloConnections;
+  authority: Pick<HubHttpRouteContext["authority"], "hasOwnerHubControl" | "isSshPrincipal"> &
+    Partial<Pick<HubHttpRouteContext["authority"], "isMobilePrincipal" | "principalId">>;
+  requestAuthority?: HubHttpRouteContext["requestAuthority"];
   assertSameOrigin: () => void;
   readJsonObject: (req: http.IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>;
   sendJson: (res: http.ServerResponse, status: number, payload: unknown) => void;
 }
 type ComposioCtx = ComposioRouteContext & { parsedUrl: URL };
 const httpErr = (status: number, code: string, msg: string) => new KuloHttpError(status, code, msg);
+const badConnId = () => httpErr(400, "invalid_connection", "连接标识无效。");
 const composioOpts = (c: KuloConnections) => ({ baseFetch: c.mcpBaseFetch, redact: (t: string) => c.redact(t) });
 const cm = (c: HubHttpRouteContext) => c.hub.connectionManager;
 
+function assertComposioOwner(c: ComposioCtx): void {
+  c.assertSameOrigin();
+  const live = c.requestAuthority?.(c.req, c.parsedUrl) ?? c.authority;
+  if (!live.hasOwnerHubControl || live.principalId !== c.authority.principalId || live.isSshPrincipal || live.isMobilePrincipal) {
+    throw httpErr(403, "connection_owner_required", "请在受信任的电脑上管理连接。");
+  }
+}
+
 const composioRouter = createHubRouter<ComposioCtx>([
   ["POST", "/api/connections/composio/connect-session", async (c) => {
-    c.assertSameOrigin();
+    assertComposioOwner(c);
     const { connections, body: b } = c;
-    if ((b.allAgentsAvailable !== undefined || b.remark !== undefined) && (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal)) {
-      throw httpErr(403, "connection_forbidden", "请在有管理权限的电脑上修改连接。");
-    }
     const invalid = () => httpErr(400, "invalid_connection", "共享设置或备注无效。");
     const allAgentsAvailable = optBool(b.allAgentsAvailable, invalid);
     const remark = optStr(b.remark, invalid);
@@ -54,6 +62,7 @@ const composioRouter = createHubRouter<ComposioCtx>([
     const allowedToolkits = b.allowedToolkits !== undefined ? normalizeComposioAllowedToolkits(b.allowedToolkits) : existing?.record.mcpAllowedToolkits;
     const userId = existing?.record.mcpComposioUserId ?? generateComposioUserId();
     const session = await createComposioSession(effectiveKey, { userId, allowedToolkits, ...composioOpts(connections) });
+    assertComposioOwner(c);
     const saved = await connections.saveComposioSession(compact({
       id, expectedRevision: id ? expectedRevision : undefined, name: readNonEmptyString(b.name) ?? existing?.record.name ?? "Composio",
       kind: "mcp" as const, category: "app" as const, mcpTransport: "http" as const, mcpPresetId: COMPOSIO_PRESET_ID,
@@ -65,18 +74,18 @@ const composioRouter = createHubRouter<ComposioCtx>([
     return jsonResponse(id ? 200 : 201, { connection: latest });
   }, { json: "obj", maxBytes: 64 * 1024 }],
   ["GET", "/api/connections/:id/composio/accounts", async (c) => {
-    c.assertSameOrigin();
+    assertComposioOwner(c);
     const { record, apiKey } = await c.connections.getComposioContext(c.params.id!);
     return { accounts: await listComposioAccounts(apiKey, record.mcpComposioUserId!, composioOpts(c.connections)), allowedToolkits: record.mcpAllowedToolkits ?? [] };
   }],
   ["DELETE", "/api/connections/:id/composio/accounts/:accountId", async (c) => {
-    c.assertSameOrigin();
+    assertComposioOwner(c);
     const { record, apiKey } = await c.connections.getComposioContext(c.params.id!);
     await disconnectComposioAccount(apiKey, record.mcpComposioUserId!, c.params.accountId!, composioOpts(c.connections));
     return { ok: true };
   }],
   ["POST", "/api/connections/:id/composio/link", async (c) => {
-    c.assertSameOrigin();
+    assertComposioOwner(c);
     const toolkit = typeof c.body.toolkit === "string" ? c.body.toolkit : "";
     const { record, apiKey, binding } = await c.connections.getComposioContext(c.params.id!);
     let sessionId = record.mcpComposioSessionId!;
@@ -99,7 +108,7 @@ const composioRouter = createHubRouter<ComposioCtx>([
 ]);
 
 export const handleComposioRoutes = (ctx: ComposioRouteContext): Promise<boolean> =>
-  runHubRouter(composioRouter, { ...ctx, parsedUrl: new URL(ctx.pathname, "http://localhost") });
+  runHubRouter(composioRouter, { ...ctx, parsedUrl: ctx.parsedUrl ?? new URL(ctx.pathname, "http://localhost") });
 
 const hostFlags = (c: HubHttpRouteContext) => ({ localHost: c.authority.isHubLocalDisplay, canManageHub: c.authority.hasOwnerHubControl });
 const CONN_ORIGIN = { code: "connection_origin_required", message: "请在 Kulo 中执行此连接管理操作。" };
@@ -364,7 +373,7 @@ const router = createHubRouter<HubHttpRouteContext>([
     return { ok: true };
   }, { json: "obj", maxBytes: 5 * 1024 * 1024 }],
   ["DELETE", /^\/api\/connections\/(?!prepare$|permission-settings$|composio$|oauth$|inputs$)([^/]+)$/, async (c) => {
-    const id = decodeURIComponent(c.match![1]!);
+    const id = decodeUriParam(c.match![1]!, badConnId);
     const existing = cm(c).getConnectionRecord(id);
     assertLocalMcp(c, {}, existing);
     const value = qStr(c, "expectedRevision"), revision = value === undefined ? undefined : Number(value);
@@ -376,12 +385,12 @@ const router = createHubRouter<HubHttpRouteContext>([
     return { ok: true };
   }],
   ["POST", /^\/api\/connections\/(?!oauth$|inputs$)([^/]+)\/test$/, (c) => {
-    const id = decodeURIComponent(c.match![1]!);
+    const id = decodeUriParam(c.match![1]!, badConnId);
     assertLocalMcp(c, {}, cm(c).getConnectionRecord(id));
     return cm(c).test(id, optBool(c.body.rescan, c.err) ? { rescan: true } : undefined);
   }, { keys: ["rescan"], maxBytes: 1024, err: () => httpErr(400, "invalid_connection", "连接测试参数无效。") }],
   ["POST", /^\/api\/connections\/(?!oauth$|inputs$)([^/]+)\/trust$/, async (c) => ({
-    connection: await cm(c).trust(decodeURIComponent(c.match![1]!), reqStr(c.body.fingerprint, () => httpErr(400, "", "服务器指纹无效。"))),
+    connection: await cm(c).trust(decodeUriParam(c.match![1]!, badConnId), reqStr(c.body.fingerprint, () => httpErr(400, "", "服务器指纹无效。"))),
   }), { json: "obj" }],
 ]);
 
@@ -393,7 +402,8 @@ export async function handleVoiceAssistantConnectionsRoutes(ctx: HubHttpRouteCon
   const { pathname: p } = ctx;
   if (p === "/api/assistant/health" || p.startsWith("/api/assistant/health/")) return handleHealthRoutes(ctx);
   if (p.startsWith("/api/connections/") && await handleComposioRoutes({
-    req: ctx.req, res: ctx.res, pathname: p, connections: ctx.hub.connectionManager, authority: ctx.authority,
+    req: ctx.req, res: ctx.res, pathname: p, parsedUrl: ctx.parsedUrl, connections: ctx.hub.connectionManager,
+    authority: ctx.authority, requestAuthority: ctx.requestAuthority,
     assertSameOrigin: () => assertHttpSameOrigin(ctx, CONN_ORIGIN), readJsonObject: ctx.readJsonObject, sendJson: ctx.sendJson,
   })) return true;
   if (await runHubRouter(router, ctx)) return true;

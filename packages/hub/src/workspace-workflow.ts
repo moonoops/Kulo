@@ -18,7 +18,7 @@ import {
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
 import {
-  isOrchestratorConversation, KuloStateDoc, recordProcessedCommand,
+  isOrchestratorConversation, KuloStateDoc, ownRecordValue, recordProcessedCommand,
   transitionTicketStatus, type KuloDurableState,
 } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
@@ -251,7 +251,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
         ref.ticketId === current.id && ref.runEpoch === current.runEpoch
         && (ref.key === canonicalKey || ref.key === relayKey)) ?? false),
     );
-    const indexedId = st.commandIndex[claimId] ?? st.processedCommands?.[claimId]?.ticketId;
+    const indexedId = ownRecordValue(st.commandIndex, claimId) ?? ownRecordValue(st.processedCommands, claimId)?.ticketId;
     const indexedTicket = indexedId ? st.tickets[indexedId] : undefined;
     const validIndexedId = indexedTicket && !staleIds.has(indexedTicket.id) && matchesCurrentStep(indexedTicket)
       ? indexedTicket.id

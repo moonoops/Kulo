@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import type { Harness } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { isAssistantAppActive, isHealthAppId, type AssistantDurableState } from "./assistant-state.js";
+import { hasMutedAssistantApp, isAssistantAppActive, isHealthAppId, type AssistantDurableState } from "./assistant-state.js";
 import { getObservedConnectorEpoch } from "./connector-epochs.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
@@ -117,7 +117,7 @@ export function isEvidenceItemSourceLive(
   if (!isExternalEvidenceSource(effSrc)) return true;
   if (opts.hostConnMap?.get(effSrc) === false) return false;
   const base = effSrc.includes(":") ? effSrc.split(":")[0]! : effSrc;
-  if (opts.asstDoc?.mutedApps?.includes(effSrc) || opts.asstDoc?.mutedApps?.includes(base) || (item.sourceApp?.trim() && opts.asstDoc?.mutedApps?.includes(item.sourceApp.trim()))) {
+  if (hasMutedAssistantApp(opts.asstDoc?.mutedApps, effSrc, base, item.sourceApp)) {
     return false;
   }
   if (opts.requireActive && !isAssistantAppActive(opts.asstDoc, effSrc)) return false;
@@ -188,8 +188,8 @@ export function verifyFetchedSupplementaryItems(opts: {
     const preAuthQ = computeProactiveAuthEpoch(opts.preAsst, opts.preState, opts.topicId, effQ);
     const postAuthQ = computeProactiveAuthEpoch(opts.postAsst, opts.postState, opts.topicId, effQ);
     if (!isAssistantAppActive(opts.preAsst, effQ) || !isAssistantAppActive(opts.postAsst, effQ)
-        || opts.preAsst?.mutedApps?.includes(effQ) || opts.preAsst?.mutedApps?.includes(baseQ)
-        || opts.postAsst?.mutedApps?.includes(effQ) || opts.postAsst?.mutedApps?.includes(baseQ)
+        || hasMutedAssistantApp(opts.preAsst?.mutedApps, effQ, baseQ)
+        || hasMutedAssistantApp(opts.postAsst?.mutedApps, effQ, baseQ)
         || preAuthQ !== postAuthQ || opts.preObsOf(effQ) !== opts.postObsOf(effQ)
         || opts.hostConnMap.get(effQ) === false) {
       revokedByAuth++;
@@ -352,22 +352,31 @@ export function parseBackstageVerdict(
   const rawOutcome = readNonEmptyString(parsed.outcome, 40);
   const rawWhyEv = readNonEmptyString(parsed.whyEvidence, 600), rawWhyDeliv = readNonEmptyString(parsed.whyDelivery, 600);
   const hitsForgotten = (s: string | undefined) => Boolean(s && opts.forgottenTerms.length && (findMatchingForgottenTerm(s, opts.forgottenTerms) || stripAllForgottenTermsFromMarkdown(s, opts.forgottenTerms).removedLines > 0));
-  if (rawOutcome !== "needs_evidence" && (hitsForgotten(rawWhyEv) || hitsForgotten(rawWhyDeliv))) {
+  if (hitsForgotten(rawWhyEv) || hitsForgotten(rawWhyDeliv)) {
     return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
   }
   const whyEvidence = scrubBackstageText(rawWhyEv ?? "基于幕后增量证据核验", opts.redact, 600);
   const whyDelivery = scrubBackstageText(rawWhyDeliv ?? "按双轨防打扰策略裁决", opts.redact, 600);
+  if (hitsForgotten(whyEvidence) || hitsForgotten(whyDelivery)) {
+    return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
+  }
   if (rawOutcome === "needs_evidence") {
     if (!opts.allowEvidencePass) return { ok: false, outcome: "uncertain", reason: "needs_evidence_exhausted" };
     const qRec = asRecord(parsed.evidenceQuery);
     const qStr = typeof parsed.evidenceQuery === "string" ? parsed.evidenceQuery : readNonEmptyString(qRec?.query, 300);
     if (!qStr?.trim()) return { ok: false, outcome: "uncertain", reason: "invalid_evidence_query" };
+    const qScope = readNonEmptyString(qRec?.scope, 80);
     const sourceApps = Array.isArray(qRec?.sourceApps)
       ? qRec.sourceApps.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 4)
       : undefined;
+    if (hitsForgotten(qStr) || hitsForgotten(qScope) || sourceApps?.some((app) => hitsForgotten(app))) {
+      return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
+    }
+    const cleanQuery = scrubBackstageText(qStr, opts.redact, 300);
+    if (hitsForgotten(cleanQuery)) return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
     return {
       ok: true, outcome: "needs_evidence", whyEvidence, whyDelivery,
-      query: compact({ query: scrubBackstageText(qStr, opts.redact, 300), scope: readNonEmptyString(qRec?.scope, 80), sourceApps }),
+      query: compact({ query: cleanQuery, scope: qScope, sourceApps }),
     };
   }
   if (rawOutcome !== "silent_decided" && rawOutcome !== "prepared" && rawOutcome !== "publish_requested") {

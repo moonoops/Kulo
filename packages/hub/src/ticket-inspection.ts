@@ -225,7 +225,7 @@ export class TicketBoardProjection {
     return changed;
   }
 
-  replacementsOf(id: string) { return Array.from(this.#replacements.get(id) ?? [], (c) => this.#lastProjected!.tickets[c]!); }
+  replacementsOf(id: string) { return Array.from(this.#replacements.get(id) ?? [], (c) => S.ownRecordValue(this.#lastProjected?.tickets, c)!); }
 
   refresh(
     roles: Record<string, P.RolePreset>, maxWorkers: number, currentRedactionRev: () => number,
@@ -265,7 +265,7 @@ export class TicketBoardProjection {
       const parents = t?.supersedes ?? [];
       toggle(this.#queued, id, t?.status === "queued");
       toggle(this.cleanupCandidates, id, Boolean(t?.cleanupPending));
-      for (const p of this.#lastProjected?.tickets[id]?.supersedes ?? []) {
+      for (const p of S.ownRecordValue(this.#lastProjected?.tickets, id)?.supersedes ?? []) {
         voiceChanges.add(p);
         if (parents.includes(p)) continue;
         const c = this.#replacements.get(p);
@@ -288,7 +288,7 @@ export class TicketBoardProjection {
       this.#cards.set(card.id, card);
       if (!prev || !sameVoiceFields(prev, card)) voiceChanges.add(card.id);
     }
-    for (const id of voiceChanges) for (const p of st.tickets[id]?.supersedes ?? []) voiceChanges.add(p);
+    for (const id of voiceChanges) for (const p of S.ownRecordValue(st.tickets, id)?.supersedes ?? []) voiceChanges.add(p);
     this.#lastProjected = st;
     this.#dirty = new Set();
     this.#roles = roles;
@@ -309,7 +309,7 @@ export class TicketBoardProjection {
     if (this.#failure) throw this.#failure;
     this.#ordered ??= [...this.#cards.values()].sort(P.compareTicketCards);
     const tickets = originConversationId === undefined ? this.#ordered : this.#ordered.filter((card) =>
-      !card.resultReview && card.resultDelivery !== "pending" && this.#state?.tickets[card.id]?.originConversationId === originConversationId);
+      !card.resultReview && card.resultDelivery !== "pending" && S.ownRecordValue(this.#state?.tickets, card.id)?.originConversationId === originConversationId);
     return structuredClone({ tickets, slots: this.#slots, ticketRevision: this.#revision });
   }
   close(): void {
@@ -405,7 +405,7 @@ export class TicketInspectionService {
   async #assertReadableFiles(t: Readonly<P.TicketRecord>, ctx: Context, personal: boolean) {
     await this.d.harness.commit(async (tx) => {
       const scope = await ticketReviewScope(tx);
-      const live = scope.state.tickets[t.id];
+      const live = S.ownRecordValue(scope.state.tickets, t.id);
       if (!live || live.scratchDir !== t.scratchDir || !matchesWorkerRelayRun(live, t)
         || t.finalRelay?.key !== live.finalRelay?.key || !canReadTicketFiles(scope, live, personal)) {
         delivErr(403, "task_deliverable_scope_changed", "任务文件授权已变化。");
@@ -415,7 +415,7 @@ export class TicketInspectionService {
 
   async #deliverableOptions(ticketId: string, ctx: Context, personal: boolean): Promise<TaskDeliverableOptions> {
     const { harness, envManager, projects, liveSettings, stateDir, defaultIdentityDir } = this.d;
-    const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    const t = S.ownRecordValue((await harness.snapshot(S.KuloStateDoc, ctx))?.tickets, ticketId);
     if (!t) delivErr(404, "ticket_not_found", "任务不存在。");
     await this.#assertReadableFiles(t, ctx, personal);
     if (t.executionDomain === "android") delivErr(409, "task_deliverable_unavailable", "手机任务没有可读取的工作区文件。");
@@ -449,7 +449,7 @@ export class TicketInspectionService {
   }
 
   async listTicketDeliverables(ticketId: string, ctx: Context = BG, personal = true) {
-    const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    const t = S.ownRecordValue((await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets, ticketId);
     if (!t) delivErr(404, "ticket_not_found", "任务不存在。");
     await this.#assertReadableFiles(t, ctx, personal);
     if (t.latestReport?.attachments?.length) {
@@ -479,7 +479,7 @@ export class TicketInspectionService {
 
   #review(expected: Readonly<P.TicketRecord>, ctx: Context, key?: string) {
     return this.d.harness.commit(async (tx) => {
-      const scope = await ticketReviewScope(tx), t = scope.state.tickets[expected.id];
+      const scope = await ticketReviewScope(tx), t = S.ownRecordValue(scope.state.tickets, expected.id);
       if (!t || !matchesWorkerRelayRun(t, expected) || expected.finalRelay?.key !== t.finalRelay?.key) {
         return safeTicketDetail(expected, { state: "unavailable" });
       }
@@ -496,8 +496,8 @@ export class TicketInspectionService {
 
   async inspectTicketDetail(ticketId: string, ctx: Context = BG, reviewKey?: string): Promise<TicketDetail> {
     const state = await this.d.harness.snapshot(S.KuloStateDoc, ctx);
-    const t = state?.tickets[ticketId];
-    if (!t) throw new Error(`Ticket '${ticketId}' not found`);
+    const t = S.ownRecordValue(state?.tickets, ticketId);
+    if (!state || !t) throw new Error(`Ticket '${ticketId}' not found`);
     const restricted = await this.#review(t, ctx, reviewKey);
     if (restricted) return restricted;
     const detail = await this.#loadDetail(state, t, ctx);
@@ -580,10 +580,10 @@ export class TicketInspectionService {
   }
 
   async inspectWorker(ticketId: string, ctx: Context = BG, originConversationId?: number): Promise<P.WorkerInspectResult> {
-    const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    const t = S.ownRecordValue((await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets, ticketId);
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
     const check = () => this.d.harness.commit(async (tx) => {
-      const scope = await ticketReviewScope(tx), live = scope.state.tickets[ticketId];
+      const scope = await ticketReviewScope(tx), live = S.ownRecordValue(scope.state.tickets, ticketId);
       if (!live || !matchesWorkerRelayRun(live, t) || (originConversationId !== undefined && live.originConversationId !== originConversationId)
         || t.finalRelay?.key !== live.finalRelay?.key || ticketResultReview(scope, live) || pendingTicketResult(live)
         || (live.finalRelay?.runEpoch === live.runEpoch && !await isWorkerRelayCommitted(tx, ticketId, live.finalRelay.key))) {

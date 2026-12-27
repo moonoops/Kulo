@@ -119,7 +119,7 @@ async function sendPinned(req: PushOutboundHttpRequest, t: CheckedTarget, opts: 
   const agent = proxy
     ? new HttpsProxyAgent(proxy.origin, { ca, signal: sig, rejectUnauthorized: true, headers: auth ? { "Proxy-Authorization": auth } : undefined })
     : undefined;
-  const servername = isIP(host) ? "" : host.replace(/\.$/, "");
+  const servername = isIP(host) ? "" : host.replace(/\.+$/, "");
   if (agent) {
     const connect = agent.connect.bind(agent);
     agent.connect = (r, o) => {

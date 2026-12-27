@@ -19,6 +19,7 @@ import { detectAutomaticTurnFromDescendingEntries, extractUserEntryPlainText, is
 import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
+import { parseStrictIsoScheduleMs } from "./ticket-dispatch.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import {
   controlAuthorizedCheckBack, createAuthorizedGoal, mutateProactivePreferencesWithRevision,
@@ -34,6 +35,15 @@ import { createWebSearchTool } from "./search.js";
 import { createWebFetchTool, type WebFetchToolOptions } from "./web-fetch-tool.js";
 
 const BOARD_KINDS = ["verified", "decision", "constraint", "handoff", "correction"] as const;
+
+export const parseDueTimestamp = (rawIso: string | undefined, rawMs: number | undefined, rawDelaySec: number | undefined, nowMs: number): number | undefined => {
+  if (typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0) return Math.round(rawMs);
+  if (typeof rawDelaySec === "number" && Number.isFinite(rawDelaySec) && rawDelaySec > 0) return Math.round(nowMs + rawDelaySec * 1_000);
+  const trimmed = rawIso?.trim();
+  if (!trimmed) return undefined;
+  const asNum = Number(trimmed);
+  return Number.isFinite(asNum) && asNum > 1_000_000_000_000 ? Math.round(asNum) : parseStrictIsoScheduleMs(trimmed);
+};
 
 export type MemberSettings = Parameters<typeof workspaceCandidates>[2];
 
@@ -658,16 +668,6 @@ export function createOrchestratorToolsExtension(
       expression: (await ctl.setAgentExpression(a.face as P.AgentFace | "auto", a.cue, ctx)) ?? { face: "auto" },
     }),
   );
-
-  const parseDueTimestamp = (rawIso: string | undefined, rawMs: number | undefined, rawDelaySec: number | undefined, nowMs: number): number | undefined => {
-    if (typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0) return Math.round(rawMs);
-    if (typeof rawDelaySec === "number" && Number.isFinite(rawDelaySec) && rawDelaySec > 0) return Math.round(nowMs + rawDelaySec * 1_000);
-    if (!rawIso?.trim()) return undefined;
-    const asNum = Number(rawIso.trim());
-    if (Number.isFinite(asNum) && asNum > 1_000_000_000_000) return Math.round(asNum);
-    const parsed = Date.parse(rawIso.trim());
-    return Number.isFinite(parsed) ? parsed : undefined;
-  };
 
   const boardTool = H.defineJsonTool({
     name: "kulo_task_board", deferred: true,

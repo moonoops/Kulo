@@ -124,3 +124,15 @@ it("filters a semantic window to authorized user messages and reuses it when it 
   expect(lookup).toHaveBeenCalledTimes(1);
   expect(rerank).toHaveBeenCalledTimes(1);
 });
+
+it("decomposes compound historical questions even when visibleEntryIds is omitted (external ACP Main Brain recall path)", async () => {
+  const { history, root, append } = await setup();
+  await append("云屋选月白是为了避免与紫外线警告牌混淆。");
+  await append("铜片箱不能放在通风口旁，因为铜片会发绿。");
+  await history.drain();
+  const q = intro + "云屋当时为什么选月白？铜片箱为什么不能放在通风口旁？";
+  const target = await append(q);
+  const evidence = await history.evidence(root, target, q, () => false, BG, undefined);
+  expect(evidence).toContain("紫外线警告牌");
+  expect(evidence).toContain("铜片会发绿");
+});

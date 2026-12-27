@@ -250,7 +250,8 @@ export class HomeAssistantSentinel {
         } else if (row.unavailableSince) await this.#recoverOffline(entity.entityId, row, now, false);
       }
       if (entity.domain === "sensor" && entity.deviceClass === "battery") {
-        const pct = Number(entity.state);
+        const rawPct = entity.state.trim();
+        const pct = rawPct ? Number(rawPct) : NaN;
         if (Number.isFinite(pct) && pct >= 0 && pct <= cfg.lowBatteryThresholdPct && (!row.lowBatteryAlertedAt || now - row.lowBatteryAlertedAt >= 7 * 86_400_000)) {
           await this.#patch(entity.entityId, { lowBatteryAlertedAt: now }, now);
           this.#emitEntity("battery", Math.floor(now / 86_400_000), entity, `${entity.name} 电量偏低`, `设备「${entity.name}」剩余电量 ${Math.round(pct)}%，建议更换电池或充电。`, now);

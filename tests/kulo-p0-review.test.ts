@@ -11,7 +11,11 @@ import { workerRelayKey, workerRelayOwnerKey } from "../packages/hub/src/schedul
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { buildRecentWorkSnapshot } from "../packages/hub/src/task-boards.js";
 import { bindTicketUpload, validateReviewTargetTicket } from "../packages/hub/src/ticket-dispatch.js";
-import { ticketReviewScope } from "../packages/hub/src/ticket-review.js";
+import {
+  assertTicketOperationInTx, assertTicketStopAuthorityInTx, canReadTicketUpload, ticketReviewScope,
+} from "../packages/hub/src/ticket-review.js";
+import { admitTicketStopInTx } from "../packages/hub/src/ticket-stop.js";
+import { parseDueTimestamp } from "../packages/hub/src/tools-router.js";
 import { reviewSourceKey } from "../packages/hub/src/ticket-review-source.js";
 import { canUseUploadSource } from "../packages/hub/src/upload-access.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
@@ -382,4 +386,31 @@ it("only lets a live worker recover its own staged media before publishing a rep
     (await tx.doc(KuloProjectsDoc)).projects.demo!.grantRevision++;
     expect(canUseUploadSource(access, record, false, t.id)).toBe(false);
   });
+});
+
+it("rejects Object.prototype keys in assertTicketOperationInTx, assertTicketStopAuthorityInTx and canReadTicketUpload", async () => {
+  const { hub } = await createHubFixture({ enableLocalEnv: false });
+  await hub.harness.commit(async (tx) => {
+    const scope = await ticketReviewScope(tx);
+    for (const protoKey of ["T-missing", "toString", "constructor", "valueOf", "__proto__"]) {
+      await expect(assertTicketOperationInTx(tx, protoKey)).rejects.toMatchObject({ status: 404, code: "ticket_not_found" });
+      await expect(assertTicketStopAuthorityInTx(tx, protoKey, 1)).rejects.toMatchObject({ status: 404, code: "ticket_not_found" });
+      await expect(admitTicketStopInTx(tx, { ticketId: protoKey, reason: "test" })).rejects.toMatchObject({ status: 404, code: "ticket_not_found" });
+      expect(canReadTicketUpload(scope, { id: "u1", referenceScopes: [`ticket:${protoKey}`] })).toBeUndefined();
+      expect(canReadTicketUpload(scope, { id: "u1", referenceScopes: [`ticket:${protoKey}`], ownerId: "agent:1" })).toBe(false);
+    }
+    expect("runEpoch" in Object.prototype.toString).toBe(false);
+    expect("status" in Object.prototype.toString).toBe(false);
+  }, BG);
+  for (const protoKey of ["T-missing", "toString", "constructor", "valueOf", "__proto__"]) {
+    await expect(hub.inspectTicketDetail(protoKey)).rejects.toThrow(`Ticket '${protoKey}' not found`);
+    await expect(hub.inspectWorker(protoKey)).rejects.toThrow(`Ticket '${protoKey}' not found`);
+    await expect(hub.listTicketDeliverables(protoKey)).rejects.toMatchObject({ status: 404, code: "ticket_not_found" });
+    await expect(hub.readTicketDeliverable(protoKey, "f1")).rejects.toMatchObject({ status: 404, code: "ticket_not_found" });
+  }
+  expect(parseDueTimestamp("2026-03-01T10:00:00Z", undefined, undefined, 1_700_000_000_000)).toBe(Date.parse("2026-03-01T10:00:00Z"));
+  expect(parseDueTimestamp("2024-02-29T10:00:00Z", undefined, undefined, 1_700_000_000_000)).toBe(Date.parse("2024-02-29T10:00:00Z"));
+  for (const impossible of ["2026-02-29T10:00:00Z", "2026-02-31T10:00:00Z", "2026-04-31T08:00:00+08:00"]) {
+    expect(parseDueTimestamp(impossible, undefined, undefined, 1_700_000_000_000)).toBeUndefined();
+  }
 });

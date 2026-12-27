@@ -5,7 +5,7 @@ import { AssistantEntry, UserEntry, type EntryRecord } from "@earendil-works/pi-
 import {
   EXTERNAL_CLIENT_KIND_LABELS, externalClientDisplayName, isMainBrainProviderId, isSilentCoordinatorReplyText,
   addExternalAgentTokenUsage, isExternalAccountRef, isExternalAgentTokenUsage, mainBrainProviderId,
-  redactSensitiveText, type ExternalAgentTokenUsage,
+  normalizeExternalContextUsage, redactSensitiveText, type ExternalAgentContextUsage, type ExternalAgentTokenUsage,
   type ChatAttachment, type ChatReplyReference, type EnvNodeDescriptor,
   type ExternalAgentBinding, type ExternalAgentKind, type ExternalAgentRun,
   type ExternalClientConnection, type LiveStreamState, type MainBrainInstructionDeliveryState,
@@ -238,13 +238,18 @@ const DELTA_MAX_CHARS = 24_000, RESET_DELTA_MAX_CHARS = 8_000, RESET_DELTA_MAX_E
 export interface MainBrainLiveOverlay {
   busy: boolean; responseId?: string; streamingText: string; streamingThinking: string;
   activeTools: Array<{ id: string; name: string; status: string }>;
-  queuedCount?: number; runFailure?: { reason?: MainBrainFailureReason; message: string; provider?: string; at: number };
+  queuedCount?: number; contextUsage?: ExternalAgentContextUsage;
+  runFailure?: { reason?: MainBrainFailureReason; message: string; provider?: string; at: number };
 }
 
 export function mergeMainBrainLiveOverlay(base: LiveStreamState, overlay: MainBrainLiveOverlay | undefined): LiveStreamState {
   if (!overlay) return base;
+  const cu = overlay.contextUsage ? normalizeExternalContextUsage(overlay.contextUsage) : undefined;
+  const context = cu
+    ? { tokens: cu.usedTokens, source: "usage" as const, window: cu.contextWindow ?? base.context?.window ?? 0, softLimit: 0, warnLimit: 0 }
+    : base.context;
   return compact({
-    ...base, busy: base.busy || overlay.busy,
+    ...base, context, busy: base.busy || overlay.busy,
     streamingText: overlay.streamingText || base.streamingText,
     streamingThinking: overlay.streamingThinking || base.streamingThinking,
     activeTools: [
@@ -377,13 +382,13 @@ export const clientToExternalBinding = (c: ExternalClientConnection): ExternalAg
 
 export interface MainBrainReplyUsage {
   modelId: string; provider: string; tokenUsage?: ExternalAgentTokenUsage;
-  data: { usageClientId: string; usageClientLabel: string; usageAccountRef?: string };
+  data: { usageClientId: string; usageClientLabel: string; usageAccountRef?: string; contextUsage?: ExternalAgentContextUsage };
 }
 
 /** Preserve the selected connection at the time of the reply, even if it is later renamed or removed. */
 export function mainBrainReplyUsage(
   client: ExternalClientConnection, device: string | undefined, modelId: string,
-  reported?: ExternalAgentTokenUsage, carried?: MainBrainReplyUsage,
+  reported?: ExternalAgentTokenUsage, carried?: MainBrainReplyUsage, contextUsage?: ExternalAgentContextUsage,
 ): MainBrainReplyUsage {
   const provider = mainBrainProviderId(client.kind);
   const usageAccountRef = client.kind === "codex" && isExternalAccountRef(client.accountRef) ? client.accountRef : undefined;
@@ -391,9 +396,10 @@ export function mainBrainReplyUsage(
   // A deferred steer may finish on a different connection. Never debit its predecessor to this one.
   const same = carried && carried.modelId === modelId && carried.provider === provider &&
     carried.data.usageClientId === client.id && carried.data.usageAccountRef === usageAccountRef;
+  const cu = (contextUsage ? normalizeExternalContextUsage(contextUsage) : undefined) ?? (same ? carried?.data.contextUsage : undefined);
   return {
     modelId, provider, tokenUsage: addExternalAgentTokenUsage(same ? carried.tokenUsage : undefined, reported),
-    data: compact({ usageClientId: client.id, usageClientLabel, usageAccountRef }),
+    data: compact({ usageClientId: client.id, usageClientLabel, usageAccountRef, contextUsage: cu }),
   };
 }
 

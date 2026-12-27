@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import {
-  MAIN_BRAIN_MCP_TOOL_NAMES,
+  MAIN_BRAIN_MCP_TOOL_NAMES, isCatastrophicRmTarget, isGitForcePushCommand, visitShellCommands,
   type ExecutionTrustMode, type ExternalAgentKind, type MainBrainPosture,
 } from "@kulo/protocol";
 import { isProtectedAcpPath, resolveAcpPath } from "./external-agent-drivers.js";
@@ -65,68 +65,71 @@ export function selectMainBrainPermissionChoice(title: string, choices: Readonly
 
 const ROOTISH_TARGET = /^(?:\/+\*?|~\/?\*?|\$\{?HOME\}?\/?\*?|\/(?:Users|home|etc|usr|var|bin|sbin|lib|lib64|opt|System|Library|Applications|private|boot|dev|proc|root|srv|mnt|Volumes)\/?\*?)$/;
 const HEAD_REDLINES: Readonly<Record<string, string>> = {
-  ...Object.fromEntries(["mkfs", "wipefs", "fdisk", "sfdisk", "parted", "gdisk"].map((c) => [c, "disk or partition formatting"])),
+  ...Object.fromEntries(["mkfs", "newfs", "mke2fs", "mkswap", "wipefs", "fdisk", "sfdisk", "parted", "gdisk", "sgdisk", "shred", "blkdiscard"].map((c) => [c, "disk or partition formatting"])),
   ...Object.fromEntries(["shutdown", "reboot", "halt", "poweroff"].map((c) => [c, "system shutdown or reboot"])),
   ...Object.fromEntries(["sudo", "doas", "pkexec", "su"].map((c) => [c, "privilege escalation"])),
 };
-const COMMAND_REDLINES: ReadonlyArray<readonly [label: string, re: RegExp]> = [
-  ["disk or partition formatting", /\bdiskutil\s+(?:erase\w*|zerodisk|secureerase|partitiondisk|reformat|apfs\s+delete\w*)\b/i],
+const SCRIPT_REDLINES: ReadonlyArray<readonly [label: string, re: RegExp]> = [
+  ["disk or partition formatting", /\bdiskutil\s+(?:erase\w*|zerodisk|randomdisk|secureerase|partitiondisk|reformat|apfs\s+delete\w*)\b/i],
   ["raw device write", /\bdd\b[^;&|]*\bof=\/dev\/|>\s*\/dev\/(?:sd|hd|nvme|disk|rdisk|mmcblk)/i],
   ["fork bomb", /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/],
   ["system shutdown or reboot", /(?:^|[;&|]\s*)init\s+[06]\b|\bsystemctl\s+(?:poweroff|reboot|halt|kexec)\b/i],
   ["piping remote content into an interpreter", /\b(?:curl|wget)\b[^;&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|fi)?sh\b|\b(?:curl|wget)\b[^;&]*\|\s*(?:sudo\s+)?(?:python3?|perl|ruby|node)\b|\b(?:ba|z)?sh\s+(?:-c\s+)?["']?(?:<\(|\$\()\s*(?:curl|wget)\b/i],
-  ["force-pushing git history", /\bgit\s+push\b[^;&|]*(?:\s--force(?:-with-lease)?\b|\s-f\b|\s--mirror\b|\s\+[\w./-]+)/i],
   ["keychain or credential dump", /\bsecurity\s+(?:dump-keychain|export|find-(?:generic|internet)-password\b[^;&|]*\s-[a-zA-Z]*w)/i],
   ["killing every process", /\bkill\s+-(?:9|KILL|SIGKILL)\s+-1\b|\bpkill\s+-9\s+-u\b/i],
   ["overwriting system configuration", /(?:^|[^>])>>?\s*\/etc\/|\btee\s+(?:-a\s+)?\/etc\//i],
   ["erasing scheduled jobs", /\bcrontab\s+-r\b/i],
   ["bulk delete from a root or home directory", /\bfind\s+(?:\/|~|\$\{?HOME\}?)\/?\s[^;&|]*-(?:delete|exec\s+rm)\b/i],
 ];
+const FALLBACK_FORCE_PUSH_RE = /\bgit\b[^;&|]*\bpush\b[^;&|]*(?:\s--force(?:-with-lease(?:=\S*)?|-if-includes)?\b|\s-(?!o)[A-Za-z]*f[A-Za-z]*\b|\s--mirror\b|\s\+[\w./:-]+)/i;
+const MAIN_BRAIN_WRAPPERS = new Set(["command", "env", "nice", "nohup", "time", "exec", "builtin", "timeout", "stdbuf", "xargs"]);
+const isRootishTarget = (t: string) => ROOTISH_TARGET.test(t) || Boolean(isCatastrophicRmTarget(t));
 
-const shellTokens = (segment: string) => segment.trim().split(/\s+/).map((t) => t.replace(/^["']|["']$/g, "")).filter(Boolean);
-
-const WRAPPERS = new Set(["command", "env", "nice", "nohup", "time", "exec", "xargs"]);
-
-function segmentRedline(segment: string): string | undefined {
-  const toks = shellTokens(segment.replace(/^[\s({]+/, ""));
-  while (toks.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[0]!) || WRAPPERS.has(toks[0]!))) toks.shift();
-  const head = path.basename(toks[0] ?? "").replace(/\.\w+$/, "");
-  const headHit = HEAD_REDLINES[head];
+function checkStrippedCommandRedline(base: string, stripped: readonly string[]): string | undefined {
+  const head = base.replace(/[._]\w+$/, "");
+  const headHit = HEAD_REDLINES[base] ?? HEAD_REDLINES[head];
   if (headHit) return headHit;
-  const cmd = path.basename(toks[0] ?? "");
-  const args = toks.slice(1);
-  const flags = args.filter((a) => a.startsWith("-"));
-  const targets = args.filter((a) => !a.startsWith("-"));
-  const recursive = flags.some((f) => f === "--recursive" || (/^-[A-Za-z]+$/.test(f) && /[rR]/.test(f)));
-  if (cmd === "rm" && (flags.includes("--no-preserve-root") || (recursive && targets.some((t) => ROOTISH_TARGET.test(t))))) {
-    return "recursive delete of a root or home directory";
-  }
-  if ((cmd === "chmod" || cmd === "chown" || cmd === "chgrp") && recursive && targets.slice(1).some((t) => ROOTISH_TARGET.test(t))) {
-    return "recursive permission change on a root or home directory";
+  if (base === "git" && isGitForcePushCommand(stripped)) return "force-pushing git history";
+  if (base === "rm" || base === "chmod" || base === "chown" || base === "chgrp") {
+    const dd = stripped.indexOf("--", 1);
+    const before = dd < 0 ? stripped.slice(1) : stripped.slice(1, dd);
+    const recursive = before.some((f) => f === "--recursive" || (f.startsWith("-") && !f.startsWith("--") && /[rR]/.test(f.slice(1))));
+    const operands = [...before.filter((a) => !a.startsWith("-") || a.length === 1), ...(dd < 0 ? [] : stripped.slice(dd + 1))];
+    if (base === "rm" && (before.includes("--no-preserve-root") || (recursive && operands.some(isRootishTarget)))) {
+      return "recursive delete of a root or home directory";
+    }
+    if (base !== "rm" && recursive && operands.slice(1).some(isRootishTarget)) {
+      return "recursive permission change on a root or home directory";
+    }
   }
   return undefined;
 }
 
-const SHELL_C_RE = /(?:^|[;&|]\s*)(?:(?:\/[\w./-]+)?(?:ba|z|da|k)?sh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+(?:"((?:[^"\\]|\\.)+)"|'([^']+)'|(\S+))/g;
-
 /** Returns a short label when a shell command hits a Kulo main-brain redline. */
-export function findMainBrainCommandRedline(command: string, depth = 0): string | undefined {
+export function findMainBrainCommandRedline(command: string): string | undefined {
   const normalized = command.replace(/\\\r?\n/g, " ").trim();
   if (!normalized) return undefined;
-  if (depth < 2) {
-    for (const m of normalized.matchAll(SHELL_C_RE)) {
-      const inner = (m[1]?.replace(/\\(["\\$`])/g, "$1") ?? m[2] ?? m[3] ?? "").trim();
-      if (inner) {
-        const nested = findMainBrainCommandRedline(inner, depth + 1);
-        if (nested) return nested;
-      }
-    }
+  const res = visitShellCommands(
+    normalized,
+    (base, stripped) => {
+      const hit = checkStrippedCommandRedline(base, stripped);
+      return hit ? { verdict: "block", reason: hit } : undefined;
+    },
+    {
+      strict: true,
+      wrappers: MAIN_BRAIN_WRAPPERS,
+      onScript: (script) => {
+        const hit = SCRIPT_REDLINES.find(([, re]) => re.test(script))?.[0];
+        return hit ? { verdict: "block", reason: hit } : undefined;
+      },
+    },
+  );
+  if (res.verdict === "block") return res.reason === "fork_bomb" ? "fork bomb" : res.reason;
+  if (res.verdict === "unreadable") {
+    if (FALLBACK_FORCE_PUSH_RE.test(normalized)) return "force-pushing git history";
+    return SCRIPT_REDLINES.find(([, re]) => re.test(normalized))?.[0] ?? "unreadable shell command";
   }
-  for (const segment of normalized.split(/&&|\|\||[;\n|]/)) {
-    const hit = segmentRedline(segment);
-    if (hit) return hit;
-  }
-  return COMMAND_REDLINES.find(([, re]) => re.test(normalized))?.[0];
+  return undefined;
 }
 
 // --- Edit redlines: credential stores and persistence hooks (always rejected) ---

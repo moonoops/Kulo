@@ -10,6 +10,7 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { useKeyedAction, useWorkspaceSnapshot } from "../../lib/async-hooks";
 import { AddDeviceModal } from "./add-device-modal";
 import { ApnsPushSection } from "./apns-push-section";
+import { useDesktopUpdater } from "./desktop-updater";
 import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
 import { PublicAccessModal } from "./public-access-modal";
 import { PushChannelsSection } from "./push-channels-section";
@@ -17,6 +18,7 @@ import { DeviceTopology } from "./device-topology";
 import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./settings-assistant-actions";
 import { SettingsSection } from "./settings-layout";
 import { actionBtn, focusLater, modalFooter, onSubmitForm, srSwitch } from "./settings-shared-utils";
+import { isComposingKeyboardEvent } from "../shortcuts/shortcuts";
 import "./device-interconnection.css";
 
 const isCode = (e: unknown, code: string) => e instanceof KuloApiError && e.code === code;
@@ -69,7 +71,7 @@ function JoinDeviceModal({ open, onClose, onJoined }: { open: boolean; onClose: 
       <form
         id="kulo-device-join" className="kulo-form-stack" onSubmit={onSubmitForm(() => submit(force))}
         onKeyDown={(e) => {
-          if (!e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          if (!isComposingKeyboardEvent(e) && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
             void submit(force);
           }
@@ -90,12 +92,14 @@ function JoinDeviceModal({ open, onClose, onJoined }: { open: boolean; onClose: 
 type ConfirmDlg =
   | { kind: "disable" | "leave"; error?: string }
   | { kind: "remove"; device: P.InterconnectedDevice; force?: boolean; error?: string }
-  | { kind: "unset-standby"; device: P.InterconnectedDevice; error?: string };
+  | { kind: "unset-standby"; device: P.InterconnectedDevice; error?: string }
+  | { kind: "update-force"; device: P.InterconnectedDevice; error?: string }
+  | { kind: "update-desktop-restart"; device: P.InterconnectedDevice; version: string; error?: string };
 type Dialog =
   | ConfirmDlg | { kind: "add" | "join" } | { kind: "public"; id: string }
   | { kind: "rename"; device: P.InterconnectedDevice; name: string; error?: string };
 const isConfirmDlg = (d?: Dialog): d is ConfirmDlg =>
-  Boolean(d && (d.kind === "disable" || d.kind === "leave" || d.kind === "remove" || d.kind === "unset-standby"));
+  Boolean(d && (d.kind === "disable" || d.kind === "leave" || d.kind === "remove" || d.kind === "unset-standby" || d.kind === "update-force" || d.kind === "update-desktop-restart"));
 
 export function MachinesModule({
   envs, entryIntent, onIntentHandled, onRoleChanged, clusterStatus, suppressHubOfflineAlert = false,
@@ -110,6 +114,7 @@ export function MachinesModule({
   useI18n();
   const [pushRev, setPushRev] = useState(0);
   const [dlg, setDlg] = useState<Dialog>();
+  const desktopUpdater = useDesktopUpdater();
   const act = useKeyedAction();
   const busy = Boolean(act.busy);
   const pollOn = dlg?.kind !== "join" && !(busy && dlg?.kind === "leave");
@@ -190,6 +195,37 @@ export function MachinesModule({
     });
   };
 
+  const checkUpdates = () => void act.run("check-updates", async () => {
+    const [hubRes] = await Promise.all([
+      deviceApi.checkUpdates(),
+      desktopUpdater.supported ? desktopUpdater.check() : Promise.resolve(),
+    ]);
+    applyFresh(hubRes.view);
+    if (hubRes.latestRelease) toast.success(t(`最新可用版本：v${hubRes.latestRelease.version}`, `Latest release: v${hubRes.latestRelease.version}`));
+    else if (hubRes.unconfigured) toast.success(t(`主机当前版本：v${hubRes.hubVersion}`, `Host version: v${hubRes.hubVersion}`));
+    return true;
+  }, { onError: (_m, e) => act.setError(errText(e, t("检查更新失败", "Failed to check for updates"))) });
+
+  const triggerRemoteUpdate = (d: P.InterconnectedDevice, force = false) => void act.run("update", async () => {
+    const res = await deviceApi.updateDevice(d.id, force);
+    applyFresh(res.view);
+    closeDlg();
+    toast.success(
+      res.status === "up-to-date"
+        ? t(`「${d.name}」已是最新版本`, `${d.name} is up to date`)
+        : t(`已开始升级「${d.name}」，完成后将自动重启`, `Updating ${d.name}; it will restart automatically`),
+    );
+    return true;
+  }, {
+    keepError: force,
+    onError: (_m, err) => {
+      if (!force && (isCode(err, "remote_tasks_running") || isCode(err, "local_tasks_running"))) {
+        setDlg({ kind: "update-force", device: d });
+      } else if (force) setDlgErr(errText(err, t("发起升级失败", "Failed to start update")));
+      else act.setError(errText(err, t("发起升级失败", "Failed to start update")));
+    },
+  });
+
   const findDev = (id?: string) => view?.devices.find((d) => d.id === id);
   const curDev = findDev(view?.currentDeviceId);
   const pubDev = dlg?.kind === "public" ? findDev(dlg.id) : undefined;
@@ -204,6 +240,28 @@ export function MachinesModule({
   const onDeviceAction = (d: P.InterconnectedDevice, key: string) => {
     const acts: Record<string, () => void> = {
       rename: () => setDlg({ kind: "rename", device: d, name: d.name }),
+      update: () => {
+        const isLocalCurrentDesktop = Boolean(
+          isPrimaryDevice(d) &&
+          view?.currentDeviceKnown !== false &&
+          d.id === view?.currentDeviceId &&
+          desktopUpdater.supported &&
+          desktopUpdater.status?.canAutoApply &&
+          desktopUpdater.status.state !== "unconfigured",
+        );
+        if (isLocalCurrentDesktop) {
+          const st = desktopUpdater.status!;
+          if (st.state === "ready") {
+            setDlg({ kind: "update-desktop-restart", device: d, version: st.availableVersion ?? "" });
+          } else if (st.state === "available") {
+            void desktopUpdater.download();
+          } else {
+            void desktopUpdater.check();
+          }
+          return;
+        }
+        triggerRemoteUpdate(d, false);
+      },
       "public-access": () => setDlg({ kind: "public", id: d.id }),
       "set-standby": () => setStandby(d, true),
       "unset-standby": () => setDlg({ kind: "unset-standby", device: d }),
@@ -233,6 +291,17 @@ export function MachinesModule({
     t(`取消「${confirm.device.name}」的备用主机？`, `Remove standby role from “${confirm.device.name}”?`),
     t("将停止同步并清除该设备上的备用数据，设备仍保留在互联列表中。", "Syncing will stop and standby data on that device will be cleared. The device stays paired."),
     t("取消备用主机", "Remove standby"), () => setStandby(confirm.device, false),
+  ] as const : confirm?.kind === "update-force" ? [
+    t(`中断任务并升级「${confirm.device.name}」？`, `Interrupt tasks and update “${confirm.device.name}”?`),
+    t("这台设备上仍有正在执行的任务，继续升级将中断这些任务并重启服务。", "Running tasks on this device will be interrupted and the service will restart."),
+    t("中断任务并升级", "Interrupt and update"), () => triggerRemoteUpdate(confirm.device, true),
+  ] as const : confirm?.kind === "update-desktop-restart" ? [
+    t(`重启并升级至 v${confirm.version}？`, `Restart and update to v${confirm.version}?`),
+    t("更新包已校验就绪，点击后将关闭并自动重启 Kulo。", "The update is verified and ready. Kulo will close and restart automatically."),
+    t("重启更新", "Restart to update"), () => {
+      closeDlg();
+      void desktopUpdater.applyAndRestart();
+    },
   ] as const : [
     t(`${remVerb} ${rem?.device.name ?? "设备"}？`, `${remVerb} ${rem?.device.name ?? "device"}?`),
     remBody, rem?.force ? remVerb : t("移除设备", "Remove device"), removeDevice,
@@ -270,14 +339,21 @@ export function MachinesModule({
           </div>
           <SettingsSection
             title={view.enabled ? t("设备拓扑", "Device topology") : t("主机", "Host")}
-            action={view.enabled && canShowHost && (
-              <Button size="sm" variant="primary" isDisabled={busy} onPress={() => setDlg({ kind: "add" })}>
-                <KuloIcon name="add" size={17} />{t("添加设备", "Add device")}
-              </Button>
+            action={canShowHost && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="tertiary" isDisabled={busy} isPending={act.busy === "check-updates"} onPress={checkUpdates}>
+                  {t("检查更新", "Check updates")}
+                </Button>
+                {view.enabled && (
+                  <Button size="sm" variant="primary" isDisabled={busy} onPress={() => setDlg({ kind: "add" })}>
+                    <KuloIcon name="add" size={17} />{t("添加设备", "Add device")}
+                  </Button>
+                )}
+              </div>
             )}
           >
             <DeviceTopology key={view.hubId} view={view} busy={busy} onAction={onDeviceAction}
-              failover={clusterStatus?.failoverOffer ?? view.failoverOffer} onPromote={onPromoteCandidate} />
+              failover={clusterStatus?.failoverOffer ?? view.failoverOffer} onPromote={onPromoteCandidate} desktopUpdater={desktopUpdater} />
           </SettingsSection>
           {view.enabled && canShowHost && isCurComp && <ApnsPushSection key={`apns/${view.hubId}/${view.currentDeviceId}`} refreshRevision={pushRev} />}
           {canShowHost && (!curDev || isCurComp) && <PushChannelsSection key={`${view.hubId}/${view.currentDeviceId}`} />}

@@ -51,6 +51,54 @@ export async function signMacAppBundle(bundle, opts = {}) {
   }
 }
 
+export async function createMacZip(bundle, opts = {}) {
+  const appName = opts.appName ?? basename(bundle, ".app"), ver = opts.version ?? "0.0.0", arch = opts.arch ?? process.arch;
+  const zip = join(opts.outputDir ?? dirname(dirname(bundle)), `${slug(appName)}-${ver}-darwin-${arch}.zip`);
+  await rmForce(zip);
+  await run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", bundle, zip], { maxBuffer: 4 * 1024 * 1024 });
+  await writeSha256File(zip);
+  return zip;
+}
+
+export function resolveAppleNotaryAuth(opts = {}) {
+  const env = opts.env ?? process.env;
+  const keyId = (opts.keyId ?? env.KULO_APPLE_API_KEY_ID ?? "").trim();
+  const issuerId = (opts.issuerId ?? env.KULO_APPLE_API_ISSUER_ID ?? "").trim();
+  const keyPath = (opts.keyPath ?? env.KULO_APPLE_API_KEY_PATH ?? "").trim();
+  const keyP8 = (opts.keyP8 ?? env.KULO_APPLE_API_KEY_P8 ?? "").trim();
+  if (!keyId || !issuerId || (!keyPath && !keyP8)) return null;
+  return { keyId, issuerId, ...(keyPath ? { keyPath } : {}), ...(keyP8 ? { keyP8 } : {}) };
+}
+
+export async function notarizeMacArtifact(targetPath, opts = {}) {
+  const auth = resolveAppleNotaryAuth(opts);
+  if (!auth) return false;
+  const exec = opts.run ?? run;
+  return withTempDir("kulo-notary-", async (tmp) => {
+    let keyFile = auth.keyPath;
+    if (!keyFile) {
+      keyFile = join(tmp, `AuthKey_${auth.keyId}.p8`);
+      const raw = auth.keyP8.includes("BEGIN PRIVATE KEY")
+        ? auth.keyP8
+        : Buffer.from(auth.keyP8, "base64").toString("utf8");
+      await fs.writeFile(keyFile, raw, { mode: 0o600 });
+    }
+    let submitPath = targetPath;
+    if (targetPath.endsWith(".app")) {
+      submitPath = join(tmp, `${basename(targetPath, ".app")}.zip`);
+      await exec("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", targetPath, submitPath], { maxBuffer: 4 * 1024 * 1024 });
+    }
+    await exec("/usr/bin/xcrun", [
+      "notarytool", "submit", submitPath,
+      "--key", keyFile, "--key-id", auth.keyId, "--issuer", auth.issuerId,
+      "--wait", "--timeout", "30m",
+    ], { maxBuffer: 4 * 1024 * 1024 });
+    await exec("/usr/bin/xcrun", ["stapler", "staple", targetPath], { maxBuffer: 2 * 1024 * 1024 });
+    await exec("/usr/bin/xcrun", ["stapler", "validate", targetPath], { maxBuffer: 2 * 1024 * 1024 });
+    return true;
+  });
+}
+
 export async function createMacDmg(bundle, opts = {}) {
   const appName = opts.appName ?? basename(bundle, ".app"), ver = opts.version ?? "0.0.0", arch = opts.arch ?? process.arch;
   const dmg = join(opts.outputDir ?? dirname(dirname(bundle)), `${slug(appName)}-${ver}-darwin-${arch}.dmg`);
@@ -60,7 +108,12 @@ export async function createMacDmg(bundle, opts = {}) {
     await rmForce(dmg);
     await run("/usr/bin/hdiutil", ["create", "-volname", appName, "-srcfolder", stg, "-ov", "-format", "UDZO", dmg], { maxBuffer: 4 * 1024 * 1024 });
     const signed = await resolveMacSignIdentity({ signIdentity: opts.signIdentity });
-    if (signed.identity !== "-") await run("/usr/bin/codesign", ["--force", "--sign", signed.identity, signed.useTimestamp ? "--timestamp" : "--timestamp=none", dmg]);
+    if (signed.identity !== "-") {
+      await run("/usr/bin/codesign", ["--force", "--sign", signed.identity, signed.useTimestamp ? "--timestamp" : "--timestamp=none", dmg]);
+      if (signed.label.startsWith(DEV_ID) && opts.notarize !== false) {
+        if (await notarizeMacArtifact(dmg, opts.notary)) console.log(`已完成 macOS DMG 公证：${dmg}`);
+      }
+    }
     await writeSha256File(dmg);
     return dmg;
   });
@@ -107,7 +160,12 @@ export async function packageMacApp(opts = {}) {
       const signedLabel = process.env.CI && signed.label.startsWith(DEV_ID) ? "Developer ID Application" : signed.label;
       console.log(`已构建：${bundle}（签名：${signedLabel}）`);
       if (signed.identity === "-") console.warn("提示：当前使用 ad-hoc 临时签名；配置本机签名证书或 KULO_MAC_SIGN_IDENTITY 可保留系统权限。");
-      if (opts.createDmg) console.log(`已生成安装包：${await createMacDmg(bundle, { appName, version: manifest.version, outputDir: output, signIdentity: opts.signIdentity })}`);
+      else if (signed.label.startsWith(DEV_ID) && opts.notarize !== false && (opts.createDmg || opts.createZip)) {
+        if (await notarizeMacArtifact(bundle, opts.notary)) console.log(`已完成 macOS 应用公证与钉票：${bundle}`);
+        else console.warn("提示：未配置 Apple 公证凭据（KULO_APPLE_API_KEY_ID / ISSUER_ID / P8），已跳过 notarytool 公证。");
+      }
+      if (opts.createZip) console.log(`已生成自更新包：${await createMacZip(bundle, { appName, version: manifest.version, outputDir: output })}`);
+      if (opts.createDmg) console.log(`已生成安装包：${await createMacDmg(bundle, { appName, version: manifest.version, outputDir: output, signIdentity: opts.signIdentity, notarize: opts.notarize, notary: opts.notary })}`);
       return bundle;
     },
   });

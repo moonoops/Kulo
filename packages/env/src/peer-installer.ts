@@ -157,6 +157,10 @@ for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => {
 })().catch((e) => { console.error(e?.message || String(e)); process.exitCode = 1; });`;
 }
 
+export function buildPeerDepsScript(options?: PeerInstallerRenderOptions): string {
+  return buildDepsScript(options);
+}
+
 export function renderPeerInstaller(platform: "posix" | "powershell", options?: PeerInstallerRenderOptions): string {
   const depsJs = buildDepsScript(options), nodeReq = "Kulo requires Node.js 22.24 or newer.";
   const nodeCheck = `const [a,b]=process.versions.node.split('.').map(Number);if(a<22||(a===22&&b<24))process.exit(1)`;

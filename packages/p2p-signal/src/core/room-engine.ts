@@ -24,10 +24,11 @@ export type FrameParseResult =
   | { ok: true; kind: "frame"; frame: SignalControlFrame }
   | { ok: false; reason: "binary_not_allowed" | "message_too_big" | "invalid_frame" };
 
+const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const isClean = (v: unknown, max: number): v is string =>
   typeof v === "string" && v.length >= 1 && v.length <= max && !/[\x00-\x1f\x7f]/.test(v);
 const cleanText = (max: number) => E.textMatching(v => isClean(v, max));
-const attemptId = E.textMatching(/^[A-Za-z0-9._-]{1,64}$/);
+const attemptId = E.textMatching(v => /^[A-Za-z0-9._-]{1,64}$/.test(v) && !PROTO_KEYS.has(v));
 const toDeviceId = E.optional(E.identifierReader);
 const candidates = E.optional<string[]>((v, p) =>
   Array.isArray(v) && v.length <= SIGNAL_MAX_CANDIDATES_PER_ATTEMPT && v.every(c => isClean(c, 512))
@@ -119,7 +120,8 @@ function readAttachment(ws: SignalWebSocket): SignalSocketAttachment | undefined
 function isRevoked(meta: PersistedRoomMeta, s: SignalSocketAttachment, now: number): boolean {
   if (s.roomEpoch < meta.minRoomEpoch) return true;
   if (s.role !== "client") return false;
-  const exp = meta.revokedGrants[S.deriveSignalGrantRevocationKey(s.deviceHash, s.grantGeneration)];
+  const key = S.deriveSignalGrantRevocationKey(s.deviceHash, s.grantGeneration);
+  const exp = Object.hasOwn(meta.revokedGrants, key) ? meta.revokedGrants[key] : undefined;
   return exp !== undefined && exp > now;
 }
 function pruneRevoked(grants: Record<string, number>, now: number) {
@@ -205,7 +207,8 @@ export class SignalRoomEngine {
       let alarm = earliest;
       if (cmd.target && cmd.target.expiresAt > now) {
         const key = S.deriveSignalGrantRevocationKey(cmd.target.deviceHash, cmd.target.grantGeneration);
-        kept[key] = Math.max(kept[key] ?? 0, cmd.target.expiresAt);
+        const prev = Object.hasOwn(kept, key) ? kept[key]! : 0;
+        kept[key] = Math.max(prev, cmd.target.expiresAt);
         alarm = Math.min(alarm, kept[key]!);
       }
       let minRoomEpoch = cur.minRoomEpoch;
@@ -306,11 +309,13 @@ export class SignalRoomEngine {
       return closeSaved(S.WS_CLOSE_INVALID_FRAME, "invalid_frame");
     }
     if (frame.type === "trickle_candidate") {
-      const count = state.attempts[frame.attemptId] ?? 0;
+      const hasAttempt = Object.hasOwn(state.attempts, frame.attemptId);
+      const rawCount = hasAttempt ? state.attempts[frame.attemptId] : 0;
+      const count = typeof rawCount === "number" && Number.isSafeInteger(rawCount) && rawCount >= 0 ? rawCount : 0;
       if (count >= SIGNAL_MAX_CANDIDATES_PER_ATTEMPT) return ws.serializeAttachment(state);
       const keys = Object.keys(state.attempts);
-      if (!Object.hasOwn(state.attempts, frame.attemptId) && keys.length >= MAX_TRACKED_ATTEMPTS) delete state.attempts[keys[0]!];
-      state.attempts[frame.attemptId] = count + 1;
+      if (!hasAttempt && keys.length >= MAX_TRACKED_ATTEMPTS) delete state.attempts[keys[0]!];
+      Object.defineProperty(state.attempts, frame.attemptId, { value: count + 1, writable: true, enumerable: true, configurable: true });
     } else if (frame.type === "dial_request") {
       state.dialExp = Math.min(state.exp, now + SIGNAL_ACTIVE_WINDOW_MS);
       state.dialAttemptId = frame.attemptId;

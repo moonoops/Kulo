@@ -84,11 +84,25 @@ export function extractHaTargets(
   entityId?: string, data?: Record<string, unknown>, targetObj?: Record<string, unknown>,
 ): ExtractedHaTargets {
   const bags = [data, targetObj].filter((b): b is Record<string, unknown> => Boolean(b));
-  const col = (key: string, init?: string) => [...new Set([...normList(init), ...bags.flatMap((b) => normList(b[key]))])];
+  const col = (key: string, init?: string, lower = false) =>
+    [...new Set([...normList(init), ...bags.flatMap((b) => normList(b[key]))].map((s) => (lower ? s.toLowerCase() : s)))];
   return {
-    entityIds: col("entity_id", entityId), areaIds: col("area_id"),
+    entityIds: col("entity_id", entityId, true), areaIds: col("area_id"),
     deviceIds: col("device_id"), labelIds: col("label_id"), floorIds: col("floor_id"),
   };
+}
+
+function lookupHaEntity(entities: ReadonlyMap<string, HomeAssistantEntityView> | undefined, rawId: string): HomeAssistantEntityView | undefined {
+  if (!entities) return undefined;
+  const exact = entities.get(rawId);
+  if (exact) return exact;
+  const lower = rawId.trim().toLowerCase();
+  const normHit = entities.get(lower);
+  if (normHit) return normHit;
+  for (const [k, v] of entities) {
+    if (k.trim().toLowerCase() === lower) return v;
+  }
+  return undefined;
 }
 
 export interface HaSecurityLookupContext {
@@ -128,8 +142,9 @@ export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
   if (domain === "homeassistant" && (!t.entityIds.length || t.entityIds.some((id) => id.toLowerCase() === "all"))) {
     throw secErr(`物理安防红线：通用服务「${key}」必须显式指定具体实体。`);
   }
+  const inEntityLower = input.entityId?.trim().toLowerCase();
   for (const id of t.entityIds) {
-    const dc = input.context?.entities.get(id)?.deviceClass ?? (id === input.entityId ? input.deviceClass : undefined);
+    const dc = lookupHaEntity(input.context?.entities, id)?.deviceClass ?? (id === inEntityLower ? input.deviceClass : undefined);
     if (isBlockedPhysicalEntity(id, dc)) throw secErr(`物理安防红线：实体「${id}」属于高危安防设备，不允许控制。`);
   }
   if (t.areaIds.length + t.deviceIds.length + t.labelIds.length + t.floorIds.length > 0) {
@@ -148,12 +163,12 @@ export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
       }
     }
   }
-  if (domain === "scene" && service === "turn_on") {
+  if ((domain === "scene" || domain === "homeassistant") && (service === "turn_on" || service === "toggle")) {
     for (const sid of t.entityIds) {
-      const members = input.context?.entities.get(sid)?.attributes?.entity_id;
-      if (!Array.isArray(members)) continue;
+      if (!sid.startsWith("scene.")) continue;
+      const members = normList(lookupHaEntity(input.context?.entities, sid)?.attributes?.entity_id).map((m) => m.toLowerCase());
       for (const m of members) {
-        if (isBlockedPhysicalEntity(m, input.context?.entities.get(m)?.deviceClass)) {
+        if (isBlockedPhysicalEntity(m, lookupHaEntity(input.context?.entities, m)?.deviceClass)) {
           throw secErr(`物理安防红线：场景「${sid}」包含高危安防设备「${m}」，禁止执行。`);
         }
       }
@@ -164,9 +179,9 @@ export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
 export async function assertSafeHaServiceCallDeep(input: HaServiceCallCheckInput & { visitedScripts?: Set<string> }): Promise<void> {
   assertSafeHaServiceCall(input);
   const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
-  if (domain !== "script") return;
+  if (domain !== "script" && !(domain === "homeassistant" && (service === "turn_on" || service === "toggle"))) return;
   const visited = input.visitedScripts ?? new Set<string>(), targets = extractHaTargets(input.entityId, input.serviceData, input.target);
-  const slugs = service === "turn_on" || service === "toggle"
+  const slugs = domain === "homeassistant" || service === "turn_on" || service === "toggle"
     ? targets.entityIds.filter((id) => id.startsWith("script.")).map((id) => id.slice(7))
     : service !== "turn_off" && service !== "reload" ? [service] : [];
   if (!slugs.length) return;
@@ -205,11 +220,16 @@ async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: 
     throw secErr("安全红线：不支持不透明的 Device Action，请使用显式服务调用。");
   }
   const nested = childSequences(obj);
-  if (nested) {
-    for (const seq of nested) await validateActionSequence(seq, { ...opts, depth: opts.depth + 1 });
+  const hasSafeFlow = SAFE_FLOW_KEYS.some((k) => obj[k] !== undefined);
+  if (nested || hasSafeFlow) {
+    if (obj.action !== undefined || obj.service !== undefined || obj.scene !== undefined || (obj.condition === undefined && obj.device_id !== undefined)) {
+      throw autoErr("自动化动作项不能同时包含流程控制与动作调用字段。");
+    }
+    if (nested) {
+      for (const seq of nested) await validateActionSequence(seq, { ...opts, depth: opts.depth + 1 });
+    }
     return;
   }
-  if (SAFE_FLOW_KEYS.some((k) => obj[k] !== undefined)) return;
 
   const rawCall = typeof obj.action === "string" ? obj.action : typeof obj.service === "string" ? obj.service : undefined;
   if (!rawCall) throw autoErr("自动化包含不可审计的动作类型。");
@@ -228,13 +248,13 @@ async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: 
   const targets = extractHaTargets(topEntity, dataObj, targetObj);
   if (opts.requireKnownEntities) {
     for (const eid of targets.entityIds) {
-      if (!ENTITY_ID_RE.test(eid) || !opts.context.entities.has(eid)) {
+      if (!ENTITY_ID_RE.test(eid) || !lookupHaEntity(opts.context.entities, eid)) {
         throw autoErr(`自动化引用的设备「${eid}」不在当前已同步目录中。`, "ha_unknown_entity");
       }
     }
   }
   if (opts.summarizedActions) {
-    const names = targets.entityIds.map((id) => opts.context.entities.get(id)?.name ?? id);
+    const names = targets.entityIds.map((id) => lookupHaEntity(opts.context.entities, id)?.name ?? id);
     const label = humanServiceLabel(domain, service, dataObj);
     opts.summarizedActions.push(names.length ? `${names.join("、")}（${label}）` : label);
   }
@@ -275,9 +295,9 @@ export async function validateHaAutomationDraft(
   for (const item of triggers) {
     const trig = asRecord(item);
     if (!trig) throw autoErr("触发条件格式无效。");
-    const trigEntities = normList(trig.entity_id);
+    const trigEntities = normList(trig.entity_id).map((e) => e.toLowerCase());
     for (const eid of trigEntities) {
-      const view = ENTITY_ID_RE.test(eid) ? context.entities.get(eid) : undefined;
+      const view = ENTITY_ID_RE.test(eid) ? lookupHaEntity(context.entities, eid) : undefined;
       if (!view) throw autoErr(`触发条件引用的设备「${eid}」不在目录中。`, "ha_unknown_entity");
       if (view.domain === "event" && typeof trig.to === "string" && trig.to.trim()) {
         const types = Array.isArray(view.attributes?.event_types) ? view.attributes.event_types : [];
@@ -365,8 +385,8 @@ export function curateHomeAssistantEntities(
   const entities: HomeAssistantEntityView[] = [];
   for (const row of rawStates) {
     if (!row || typeof row.entity_id !== "string" || !row.entity_id.includes(".")) continue;
-    const entityId = row.entity_id.trim(), domain = entityId.split(".")[0]!.toLowerCase(), attrs = row.attributes ?? {};
-    const reg = registry?.entities.get(entityId);
+    const rawEntityId = row.entity_id.trim(), entityId = rawEntityId.toLowerCase(), domain = entityId.split(".")[0]!, attrs = row.attributes ?? {};
+    const reg = registry?.entities.get(entityId) ?? registry?.entities.get(rawEntityId);
     const cat = typeof attrs.entity_category === "string" ? attrs.entity_category.toLowerCase() : "";
     if (reg?.disabledBy || cat === "diagnostic" || cat === "config" || domain === "update" || domain === "button" || domain === "sun") continue;
     if (NOISE_RE.some((p) => p.test(entityId))) continue;

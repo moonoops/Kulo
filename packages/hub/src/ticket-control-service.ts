@@ -122,7 +122,7 @@ export class TicketControlService {
   #online = (t: Readonly<P.TicketRecord>) => TD.areTicketDevicesOnline(t, (id) => this.#d.envManager.getEnvDescriptor(id));
   #captureEntryControl = (ticketId: string, ctx: Context) =>
     this.#d.harness.commit(async (tx) => {
-      const tk = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
+      const tk = S.ownRecordValue((await tx.doc(S.KuloStateDoc)).tickets, ticketId);
       return tk ? captureTicketControlSnapshotInTx(tx, tk) : undefined;
     }, ctx);
   #snap = (ctx: Context) => this.#d.harness.snapshot(S.KuloStateDoc, ctx);
@@ -147,7 +147,7 @@ export class TicketControlService {
   async receiptTicket(receipt: Readonly<DR.DeliveryReceipt>, ctx: Context) {
     const id = String(receipt.ack.ticketId);
     return this.#d.harness.commit(async (tx) => {
-      const scope = await ticketReviewScope(tx), t = scope.state.tickets[id];
+      const scope = await ticketReviewScope(tx), t = S.ownRecordValue(scope.state.tickets, id);
       if (!t) throw new Error(`Stored delivery refers to a missing ticket '${id}'`);
       const review = ticketResultReview(scope, t);
       return review || pendingTicketResult(t) ? safeTicketCard(t, review) : this.#card(t);
@@ -156,7 +156,7 @@ export class TicketControlService {
 
   async #replayStop(receipt: Readonly<DR.DeliveryReceipt>, ctx: Context) {
     const id = String(receipt.ack.ticketId);
-    const t = (await this.#snap(ctx))?.tickets[id];
+    const t = S.ownRecordValue((await this.#snap(ctx))?.tickets, id);
     if (!t) throw new Error(`Stored delivery refers to a missing ticket '${id}'`);
     if (t.status === "stopped") {
       await this.#d.actionConfirmations.settlePendingForTicket(id, "任务已停止", undefined, ctx);
@@ -194,7 +194,7 @@ export class TicketControlService {
     const originConvId = eff.originConversationId;
     const cleanCmdId = p.commandId?.trim();
     const snap = await this.#snap(ctx);
-    const t = snap?.tickets[p.ticketId];
+    const t = S.ownRecordValue(snap?.tickets, p.ticketId);
     if (!t) throw new Error(`Ticket '${p.ticketId}' not found`);
     if (originConvId !== undefined && originConvId !== t.originConversationId) {
       const turnInputs = norm
@@ -221,7 +221,7 @@ export class TicketControlService {
       : undefined;
     const authorize = async (tx: Tx) => {
       const state = await tx.doc(S.KuloStateDoc);
-      const live = state.tickets[t.id] ?? t;
+      const live = S.ownRecordValue(state.tickets, t.id) ?? t;
       const isDedupRestartContinue = p.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID
         && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true);
       if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl, isDedupRestartContinue ? { ignoreRunEpoch: true } : undefined);
@@ -339,7 +339,7 @@ export class TicketControlService {
           let settledManualCard: P.UiCardSnapshot | undefined;
           const card = await d.harness.commit(async (tx) => {
             const st = await tx.doc(S.KuloStateDoc);
-            const live = st.tickets[p.ticketId];
+            const live = S.ownRecordValue(st.tickets, p.ticketId);
             if (!live) throw new Error(`Ticket '${p.ticketId}' not found`);
             await authorize(tx);
             if (live.status !== "waiting" || live.waiting?.requestId !== pend.id) {
@@ -348,7 +348,7 @@ export class TicketControlService {
             if (pay.runEpoch !== undefined && live.runEpoch !== pay.runEpoch && live.runEpoch !== pay.runEpoch + 1) {
               fail(409, "ticket_authority_changed", "任务运行代次已变更，手动说明已失效。");
             }
-            if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+            if (S.ownRecordValue(st.processedCommands, cleanCmdId)) DR.legacyDeliveryConflict();
             const resolvedManual = await conf.resolveManualByIdInTx(tx, pend.id, manualText);
             if (!resolvedManual) fail(409, "ticket_authority_changed", "该确认请求已被其他操作处理。");
             if (pend.cardId) {
@@ -414,7 +414,7 @@ export class TicketControlService {
       }
       AR.assertAgentDispatchAvailable(boundRole, { envs: d.envManager.listEnvs(), envId: t.envId });
     }
-    if (cleanCmdId && snap?.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+    if (S.ownRecordValue(snap?.processedCommands, cleanCmdId)) DR.legacyDeliveryConflict();
     if (snap) assertRecoveryGuard(snap, recoveryGuard);
     if (recoveryGuard && recoveryGuard.ticketId !== p.ticketId) throw new Error("自动恢复只能推进当前失败任务。");
     if (isTicketClosed(t)) fail(409, "ticket_stopped", `Ticket '${p.ticketId}' was explicitly stopped or closed and cannot auto-resume.`);
@@ -447,7 +447,7 @@ export class TicketControlService {
     type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string; settledUiCard?: P.UiCardSnapshot };
     const res = await d.harness.commit<SteerOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
-      const live = st.tickets[eff.ticketId];
+      const live = S.ownRecordValue(st.tickets, eff.ticketId);
       if (!live || isTicketClosed(live)) fail(409, "ticket_stopped", "任务已停止，不能恢复。");
       const plan = live.schedule?.plan;
       if (plan?.cancelledAt || plan?.pauseReason && live.waiting?.reason === "time" ||
@@ -464,7 +464,7 @@ export class TicketControlService {
         (live.status === "running" && !live.waiting && !parking));
       if (!alreadyActive) assertWorkerFollowUp(live);
       if (reviewRequestId) await claimAutomaticRework(tx, live, reviewRequestId, originConvId);
-      if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+      if (S.ownRecordValue(st.processedCommands, cleanCmdId)) DR.legacyDeliveryConflict();
       assertRecoveryGuard(st, recoveryGuard);
       if (eff.resetRecovery) {
         const pr = live.recovery;
@@ -573,7 +573,7 @@ export class TicketControlService {
 
   async settleStaleTicketConfirmations(ticketId: string) {
     if (this.#d.runtimeGates.isClosed()) return;
-    const t = (await this.#snap(BG))?.tickets[ticketId];
+    const t = S.ownRecordValue((await this.#snap(BG))?.tickets, ticketId);
     if (!t || S.isTicketUnfinished(t)) return;
     const summary = t.status === "stopped" ? "任务已停止" : t.status === "closed" ? "任务已关闭" : "任务已结束";
     await this.#d.actionConfirmations.settlePendingForTicket(ticketId, summary, t.status === "ready" ? { excludeKinds: ["staged_apply"] } : undefined, BG);
@@ -629,7 +629,7 @@ export class TicketControlService {
       }
     };
     const snap = await this.#snap(ctx);
-    const t = snap?.tickets[ticketId];
+    const t = S.ownRecordValue(snap?.tickets, ticketId);
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
     const isModelOrigin = Boolean(
       callerConvId !== undefined || normTurn !== undefined || (origin && "toolTaskId" in origin && origin.toolTaskId !== undefined),
@@ -644,7 +644,7 @@ export class TicketControlService {
     };
     if (deleteSchedule && (t.status === "closed" || (t.status === "ready" && t.schedule?.repeatEverySeconds === undefined))) {
       return d.harness.commit(async (tx) => {
-        const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]!;
+        const cur = S.ownRecordValue((await tx.doc(S.KuloStateDoc)).tickets, ticketId)!;
         await authorizeStopInTx(tx, cur);
         removeSched(cur);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId });
@@ -653,16 +653,16 @@ export class TicketControlService {
     }
     if (prior?.phase === "admitted" && t.runEpoch !== Number(prior.continuation.epoch)) {
       await d.harness.commit(async (tx) => {
-        const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
+        const cur = S.ownRecordValue((await tx.doc(S.KuloStateDoc)).tickets, ticketId);
         if (cur) await authorizeStopInTx(tx, cur, true);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId });
       }, ctx);
       return this.#card(t);
     }
-    if (prior?.phase !== "admitted" && commandId && snap?.processedCommands?.[commandId]) DR.legacyDeliveryConflict();
+    if (prior?.phase !== "admitted" && S.ownRecordValue(snap?.processedCommands, commandId)) DR.legacyDeliveryConflict();
     if (t.status === "stopped" && !t.cleanupPending) {
       await d.harness.commit(async (tx) => {
-        const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]!;
+        const cur = S.ownRecordValue((await tx.doc(S.KuloStateDoc)).tickets, ticketId)!;
         await authorizeStopInTx(tx, cur, prior?.phase === "admitted");
         if (deleteSchedule) removeSched(cur);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId });
@@ -674,7 +674,7 @@ export class TicketControlService {
     if (prior?.phase === "admitted") {
       if (callerConvId !== undefined || expectedControl) {
         await d.harness.commit(async (tx) => {
-          const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
+          const cur = S.ownRecordValue((await tx.doc(S.KuloStateDoc)).tickets, ticketId);
           if (cur) await authorizeStopInTx(tx, cur, true);
         }, ctx);
       }
@@ -685,7 +685,7 @@ export class TicketControlService {
       previousEpoch = t.runEpoch - 1;
       activeTaskId = t.activeTaskId;
       epoch = await d.harness.commit(async (tx) => {
-        const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]!;
+        const cur = S.ownRecordValue((await tx.doc(S.KuloStateDoc)).tickets, ticketId)!;
         await authorizeStopInTx(tx, cur, true);
         if (deleteSchedule) removeSched(cur);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId }, "admitted", {
@@ -703,10 +703,10 @@ export class TicketControlService {
     }
     const card = await TS.finalizeTicketStop(
       this.finalizeTicketStopDeps(),
-      { ...compact({ ticketId, epoch, previousEpoch, snapshot: snap, ticket: t, activeTaskId, priorWaitingCardId, intent }), reason },
+      { ...compact({ ticketId, epoch, previousEpoch, ticket: t, activeTaskId, priorWaitingCardId, intent }), snapshot: snap, reason },
       ctx,
     );
-    const stopped = (await this.#snap(ctx))?.tickets[ticketId];
+    const stopped = S.ownRecordValue((await this.#snap(ctx))?.tickets, ticketId);
     if (stopped) {
       this.#resumeWorkspace(stopped);
       void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, stopped, "ticket_stopped", { detail: reason?.trim() || stopped.stoppedReason }, ctx).catch(() => {});
@@ -736,20 +736,20 @@ export class TicketControlService {
     type CloseOut = { card: P.TicketCardView; changed: boolean; stagedToDiscard?: P.TicketRecord };
     const { card, changed, stagedToDiscard } = await d.harness.commit<CloseOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
-      const t = st.tickets[eff.ticketId];
+      const t = S.ownRecordValue(st.tickets, eff.ticketId);
       if (!t) throw new Error(`Ticket '${eff.ticketId}' not found`);
       if (eff.originConversationId !== undefined) {
         const ctrl = await resolveTicketControlConversationInTx(tx, st, t);
         if (ctrl.transferredOwner && ctrl.effectiveConversationId !== eff.originConversationId) {
           fail(403, "ticket_scope_denied", "任务控制权已变更或失效，当前会话无权关闭该任务。");
         }
-        const topic = st.topics?.[st.conversationToTopic?.[String(eff.originConversationId)] ?? ""];
+        const topic = S.ownRecordValue(st.topics, S.ownRecordValue(st.conversationToTopic, String(eff.originConversationId)));
         const isGlobal = S.isActiveRootConversation(eff.originConversationId, st) || Boolean(topic?.master && topic.deletedAt === undefined);
         if (!isGlobal && TD.originConvIdOf(t) !== eff.originConversationId && !(topic?.projectId && t.projectId === topic.projectId)) {
           fail(403, "ticket_scope_denied", "不能跨会话关闭其他对话的任务。");
         }
       }
-      if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+      if (S.ownRecordValue(st.processedCommands, cleanCmdId)) DR.legacyDeliveryConflict();
       assertRecoveryGuard(st, recoveryGuard);
       if (recoveryGuard && eff.kind !== "superseded") throw new Error("未解决的失败不能在自动恢复中忽略。");
       if (t.status === "closed" && eff.originConversationId === undefined) {
@@ -761,7 +761,7 @@ export class TicketControlService {
       if (t.status !== "stopped") await assertTicketOperationInTx(tx, t);
       if (eff.kind === "superseded") {
         if (!eff.replacementTicketId) throw new Error("replacementTicketId is required when kind='superseded'");
-        const rep = st.tickets[eff.replacementTicketId];
+        const rep = S.ownRecordValue(st.tickets, eff.replacementTicketId);
         if (!rep || rep.status !== "ready" || !sameRecoveryScope(t, rep) || !rep.supersedes?.includes(t.id)) {
           throw new Error("替代任务尚未成功完成。");
         }
@@ -817,7 +817,7 @@ export class TicketControlService {
     if (changed) {
       await d.actionConfirmations.settlePendingForTicket(p.ticketId, "任务已关闭", undefined, ctx);
       await d.runtimeGates.broadcastTickets(ctx);
-      const closed = (await this.#snap(ctx))?.tickets[p.ticketId];
+      const closed = S.ownRecordValue((await this.#snap(ctx))?.tickets, p.ticketId);
       if (closed) this.#resumeWorkspace(closed);
       const outcome = closed ? classifyTicketOutcome(closed, { closureKind: p.kind }) : undefined;
       if (closed && outcome) {
@@ -831,7 +831,7 @@ export class TicketControlService {
     const frozenControl = await this.#captureEntryControl(ticketId, ctx);
     const stopOrigin = frozenControl ? { expectedControl: frozenControl } : undefined;
     return this.#deliver(ticketId, intent, ctx, async (r) => {
-      const t = (await this.#snap(ctx))?.tickets[ticketId];
+      const t = S.ownRecordValue((await this.#snap(ctx))?.tickets, ticketId);
       if (!t?.schedule || (t.schedule.deletedAt !== undefined && r?.phase !== "admitted")) fail(404, "schedule_not_found", "定时任务不存在。");
       if (t.status === "closed" || (t.status === "stopped" && !t.cleanupPending)) {
         await this.#ack(ticketId, intent, ctx);
@@ -845,7 +845,7 @@ export class TicketControlService {
     const frozenControl = await this.#captureEntryControl(ticketId, ctx);
     const stopOrigin = frozenControl ? { expectedControl: frozenControl } : undefined;
     return this.#deliver(ticketId, intent, ctx, async (r) => {
-      const t = (await this.#snap(ctx))?.tickets[ticketId];
+      const t = S.ownRecordValue((await this.#snap(ctx))?.tickets, ticketId);
       if (!t?.schedule) fail(404, "schedule_not_found", "定时任务不存在。");
       if (t.schedule.deletedAt !== undefined && r?.phase !== "admitted") {
         await this.#ack(ticketId, intent, ctx);

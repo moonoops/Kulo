@@ -14,17 +14,19 @@ import { CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_PUSH_V2_FILES, readApnsDevicesVersi
 import { clusterNodeUrls, fetchClusterNode } from "../cluster-sync-extras.js";
 import { buildDemotedPeerConfig, syncTlsIdentityToVault } from "../cluster-tls-identity.js";
 import type { CloudP2pCoordinator } from "../cloud-p2p-coordinator.js";
+import { KuloHttpError } from "../core/errors.js";
 import { readRawBody, type HttpMethod, type RoutePathPattern } from "../core/http-router.js";
 import { compact, isRecord } from "../core/validation.js";
 import type { DeviceSshConnector } from "../device-ssh.js";
 import type { DeviceSshJobManager } from "../device-ssh-jobs.js";
 import { DeviceConnectionError, normalizedHubUrl, type DeviceInterconnectionManager } from "../devices.js";
+import type { DeviceUpdateCoordinator } from "../device-updates.js";
 import type { KuloHub } from "../hub.js";
 import type { MobileConnector } from "../mobile-connector.js";
 import { clusterEndpointCandidates } from "../public-endpoint-candidates.js";
 import type { PublicEndpointsService } from "../public-endpoints.js";
 import {
-  createHubRouter, errMsg, isJsonSyntaxError, jsonResponse, onResponseClosed,
+  createHubRouter, decodeUriParam, errMsg, isJsonSyntaxError, jsonResponse, onResponseClosed,
   qNum, qStr, runHubRouter, writeResponse,
   type HubHttpRouteContext, type HubRouteCtx, type HubRouteOpts, type RouteRow,
 } from "./context.js";
@@ -129,7 +131,7 @@ export function preparePrimaryDemotion(input: {
 }
 
 export interface DevicesClusterRoutesDeps {
-  devices: DeviceInterconnectionManager; sshDevices: DeviceSshConnector; sshJobs?: DeviceSshJobManager;
+  devices: DeviceInterconnectionManager; deviceUpdates: DeviceUpdateCoordinator; sshDevices: DeviceSshConnector; sshJobs?: DeviceSshJobManager;
   localSshHosts?: LocalSshHostsController;
   mobileConnector: MobileConnector;
   cloudP2p?: Pick<CloudP2pCoordinator, "enabled" | "getPolicy" | "createPairingSession" | "cancelPairingSession">;
@@ -328,7 +330,7 @@ async function computerInvitationTarget(c: DeviceCtx, rawUrl: unknown, requirePi
   let origin: string | undefined;
   if (hubUrl.startsWith("https://") && devices.hasPublicOrRelayAccessConfigured()) {
     const target = new URL(hubUrl);
-    target.hostname = target.hostname.replace(/\.$/u, "");
+    target.hostname = target.hostname.replace(/\.+$/u, "");
     const view = localView(c.deps);
     for (const d of view.devices) publicEndpoints.getNodeStatus(d.id, view);
     if (publicEndpoints.routeForOrigin(target.origin)) origin = target.origin;
@@ -435,7 +437,7 @@ async function runClusterHandover(c: HubRouteCtx<DeviceCtx>) {
   }
 }
 
-const DEVICE_ID_RE = /^\/api\/devices\/(?!chat-invitations$|role-transition$|join$|invitations$|ssh$|cluster-status$|cluster-conflict-notice$|peer-routes$|pair$)([^/]+)$/;
+const DEVICE_ID_RE = /^\/api\/devices\/(?!chat-invitations$|role-transition$|join$|invitations$|ssh$|cluster-status$|cluster-conflict-notice$|peer-routes$|pair$|check-updates$|peer-bundle$|peer-deps\.cjs$)([^/]+)$/;
 
 const deviceRouter = createHubRouter<DeviceCtx>([
   devRow("GET", "/api/mobile/connection", async (c) => {
@@ -582,7 +584,7 @@ const deviceRouter = createHubRouter<DeviceCtx>([
       if (signal.aborted && closed()) return;
       throw toDeviceSshHttpError(error);
     }
-  }, { guard: "manage", enabled: true, json: "any" }),
+  }, { guard: "manage", enabled: true, json: "obj" }),
   ["GET", "/api/devices/cluster-status", (c): P.ClusterLocalStatusView => {
     const { devices, clusterPaths, getActualPort, isClusterActive } = c.deps;
     const active = isClusterActive();
@@ -598,6 +600,37 @@ const deviceRouter = createHubRouter<DeviceCtx>([
     clearConflictBackupNotice(c.deps.clusterPaths);
     return { ok: true };
   }, { guard: "owner" }),
+  devRow("GET", "/api/devices/peer-bundle", (c) => {
+    assertPerm(!c.authority.isMobilePrincipal, "移动端不支持下载节点运行包。", "mobile_update_unsupported");
+    const bundle = c.deps.deviceUpdates.readPeerBundle();
+    const body = fs.readFileSync(bundle.path);
+    writeResponse(c.res, 200, {
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-kulo-version": bundle.version,
+      "x-kulo-peer-sha256": bundle.sha256,
+    }, body);
+  }, { enabled: true }),
+  devRow("GET", "/api/devices/peer-deps.cjs", (c) => {
+    assertPerm(!c.authority.isMobilePrincipal, "移动端不支持下载节点依赖脚本。", "mobile_update_unsupported");
+    const deps = c.deps.deviceUpdates.readPeerDepsScript();
+    writeResponse(c.res, 200, {
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-kulo-deps-sha256": deps.sha256,
+    }, deps.script);
+  }, { enabled: true }),
+  devRow("POST", "/api/devices/check-updates", async (c) => {
+    const res = await c.deps.deviceUpdates.checkUpdates({ force: true, signal: c.signal });
+    return { ...res, view: sshView(c) };
+  }, { guard: "manage", json: "any", maxBytes: 4 * 1024 }),
+  devRow("POST", "/api/devices/:targetId/update", async (c) => {
+    const targetId = decodeUriParam(c.params.targetId!, () => new KuloHttpError(400, "invalid_device", "设备标识无效。"));
+    const res = await c.deps.deviceUpdates.triggerDeviceUpdate(targetId, { force: c.body.force === true, signal: c.signal });
+    return { ok: true, ...res, view: sshView(c) };
+  }, { guard: "manage", json: "obj", maxBytes: 4 * 1024 }),
   devRow("POST", "/api/devices/:targetId/standby", async (c) => {
     const d = c.deps;
     const { devices } = d;
@@ -620,11 +653,13 @@ const deviceRouter = createHubRouter<DeviceCtx>([
   }, { guard: "standby", json: "obj", maxBytes: 4 * 1024 }),
   ["POST", "/api/cluster/handover", runClusterHandover, { json: "obj", maxBytes: 8 * 1024 }],
   devRow("PATCH", DEVICE_ID_RE, (c) => {
-    c.deps.devices.rename(decodeURIComponent(c.match![1]!), c.body?.name);
+    const id = decodeUriParam(c.match![1]!, () => new KuloHttpError(400, "invalid_device", "设备标识无效。"));
+    c.deps.devices.rename(id, c.body.name as string);
     return sshView(c);
-  }, { guard: "manage", json: "any" }),
+  }, { guard: "manage", json: "obj" }),
   devRow("DELETE", DEVICE_ID_RE, async (c) => {
-    await c.deps.performRemoveDevice(decodeURIComponent(c.match![1]!), qStr(c, "force") === "true");
+    const id = decodeUriParam(c.match![1]!, () => new KuloHttpError(400, "invalid_device", "设备标识无效。"));
+    await c.deps.performRemoveDevice(id, qStr(c, "force") === "true");
     return { ok: true };
   }, { guard: "manage" }),
 ]);

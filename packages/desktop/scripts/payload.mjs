@@ -110,7 +110,7 @@ export async function readUpdateTrustFile(filename) {
   check(isAbsolute(filename), "更新信任文件必须使用绝对路径。");
   await assertNoLinkFile(filename, 64 * 1024, "更新信任文件无效。");
   const inp = await readJson(filename), keys = inp?.keys ?? {};
-  check(isObjKeys(inp, ["formatVersion", "keys", "feedUrl", "source"]) && inp.formatVersion === 1, "更新信任配置格式无效。");
+  check(isObjKeys(inp, ["formatVersion", "keys", "feedUrl", "feedUrls", "macTeamId", "source"]) && inp.formatVersion === 1, "更新信任配置格式无效。");
   check(isObj(keys) && Object.keys(keys).length <= 16, "更新信任公钥无效。");
   for (const [id, pem] of Object.entries(keys)) {
     check(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(id) && isStr(pem, 8192) &&
@@ -120,6 +120,18 @@ export async function readUpdateTrustFile(filename) {
     check(isStr(inp.feedUrl, 2048), "更新地址无效。");
     check(isCleanHttps(new URL(inp.feedUrl)), "更新地址必须是不含凭据的固定 HTTPS 地址。");
   }
+  let feedUrls;
+  if (inp.feedUrls !== undefined) {
+    check(Array.isArray(inp.feedUrls) && inp.feedUrls.length <= 8, "更新地址列表无效。");
+    feedUrls = inp.feedUrls.map((raw) => {
+      check(isStr(raw, 2048), "更新地址无效。");
+      check(isCleanHttps(new URL(raw)), "更新地址必须是不含凭据的固定 HTTPS 地址。");
+      return raw;
+    });
+  }
+  if (inp.macTeamId !== undefined) {
+    check(typeof inp.macTeamId === "string" && /^[A-Z0-9]{10}$/.test(inp.macTeamId), "macOS Team ID 无效。");
+  }
   if (inp.source !== undefined) {
     const s = inp.source;
     check(isObjKeys(s, ["repositoryUrl", "commit", "version"]) && typeof s.repositoryUrl === "string" &&
@@ -127,7 +139,13 @@ export async function readUpdateTrustFile(filename) {
     const u = new URL(s.repositoryUrl);
     check(isCleanHttps(u) && u.hostname === "github.com" && !u.port && /^\/[\w.-]+\/[\w.-]+(?:\.git)?\/?$/.test(u.pathname), "官方源码必须使用固定公开仓库地址。");
   }
-  return { formatVersion: 1, keys, ...(inp.feedUrl ? { feedUrl: inp.feedUrl } : {}), ...(inp.source ? { source: inp.source } : {}) };
+  return {
+    formatVersion: 1, keys,
+    ...(inp.feedUrl ? { feedUrl: inp.feedUrl } : {}),
+    ...(feedUrls?.length ? { feedUrls } : {}),
+    ...(inp.macTeamId ? { macTeamId: inp.macTeamId } : {}),
+    ...(inp.source ? { source: inp.source } : {}),
+  };
 }
 
 export async function createBuildIdentity(srcRoot = workspaceRoot) {

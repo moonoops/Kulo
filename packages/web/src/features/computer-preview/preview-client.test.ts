@@ -162,6 +162,22 @@ describe("computer preview lifecycle", () => {
     expect(client.getSnapshot()).toMatchObject({ expanded: false, activeTicketId: "ticket-2", selectedId: "desktop-2" });
     socket.emit({ type: "preview.sessions", sessions: [] });
     expect(client.getSnapshot()).toMatchObject({ collapsed: false, expanded: false, activeTicketId: undefined, selectedId: undefined });
+    for (const badId of ["__proto__", "prototype", "constructor", "toString", "valueOf", "hasOwnProperty"]) {
+      socket.emit({
+        type: "preview.sessions",
+        sessions: [{ id: badId, ticketId: "ticket-1", tool: "browser", envId: "local", deviceName: "Mac", title: "App" }],
+      });
+      expect(client.getSnapshot()).toMatchObject({ sessions: [], error: "invalid_preview" });
+      socket.emit({
+        type: "preview.sessions",
+        sessions: [{ id: "browser-1", ticketId: badId, tool: "browser", envId: "local", deviceName: "Mac", title: "App" }],
+      });
+      expect(client.getSnapshot()).toMatchObject({ sessions: [], error: "invalid_preview" });
+    }
+    const stopSpy = vi.fn().mockResolvedValue(undefined);
+    await client.stopTask(stopSpy, "valueOf");
+    expect(stopSpy).not.toHaveBeenCalled();
+    client.frameFailed("toString", "blob:x");
     client.close();
   });
 });

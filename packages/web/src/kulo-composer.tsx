@@ -13,7 +13,7 @@ import { formatMediaTime, MediaMessage } from "./features/chat/media-message";
 import { MessageReply } from "./features/chat/message-actions";
 import type { ComposerDeviceJoin } from "./features/chat/use-chat-submission";
 import { MicrophoneGlyph, RecordingStopGlyph, RecordingWaveform, useVoiceRecorder, type TranscribeVoice } from "./features/chat/voice-recorder";
-import { hasBlockingOverlay } from "./features/shortcuts/shortcuts";
+import { hasBlockingOverlay, isComposingKeyboardEvent } from "./features/shortcuts/shortcuts";
 import { requestSystemPermissionHelp } from "./features/system-permissions/system-permissions";
 import { CallStatusIcon } from "./features/voice/call-status-icon";
 import type { VoiceCallMode, VoiceCallTarget } from "./features/voice/use-voice-call";
@@ -459,7 +459,7 @@ export function KuloComposer(p: KuloComposerProps) {
       {...focusProps} className="kulo-composer" data-drag-active={ui.drag || undefined} data-keyboard-focus={isFocusVisible || undefined}
       onDragEnter={onDrag("enter")} onDragOver={onDrag("over")} onDragLeave={onDrag("leave")} onDrop={onDrag("drop")}
       onKeyDown={(e) => {
-        if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing || rt.current.composing) return;
+        if (e.key !== "Escape" || e.defaultPrevented || rt.current.composing || isComposingKeyboardEvent(e)) return;
         if (!voiceActive && !(p.deviceJoin && !joining) && !(p.replyTo && p.onCancelReply)) return;
         e.preventDefault();
         if (voiceActive) discardVoice();

@@ -40,7 +40,7 @@ import { createExternalAgentToolHandler } from "../packages/hub/src/external-age
 import { classifySearchMcpError, duckProxyForTarget, searchMcpStdioEnvironment,
   withSearchMcp } from "../packages/hub/src/search-mcp.js";
 import { startSearchMcpFixture } from "../packages/hub/test/search-mcp-fixture.js";
-import { parseMcpPaste } from "../packages/web/src/features/settings/mcp-paste-parser.js";
+import { isLoopbackHostname, parseMcpPaste } from "../packages/web/src/features/settings/mcp-paste-parser.js";
 import { filterAndRankMcpPresets } from "../packages/web/src/features/settings/mcp-add-modal.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as TOK } from "./helpers/hub-auth.js";
@@ -285,6 +285,19 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
     mo(sv[1], { name: "fs", mcpTransport: "stdio", mcpCommand: "npx", envFields: [{ key: "API_KEY",
       value: "", placeholderDetected: true }] });
     expect(sv[1]!.warnings.join(" ")).toMatch(/NODE_OPTIONS.*lowercase_key|lowercase_key.*NODE_OPTIONS/);
+    eq([isLoopbackHostname("localhost."), isLoopbackHostname("sub.localhost.")], [true, true]);
+    for (const dotted of ["https://localhost./mcp", "https://printer.local./mcp", "https://box.internal./mcp", "https://nas.lan./mcp"]) {
+      const blocked = p(dotted, false);
+      eq(blocked.ok, false);
+      if (!blocked.ok) has(blocked.error, "内网 MCP");
+    }
+    const escJson = `{"mcpServers":{"demo":{"command":"node","args":["-e",${JSON.stringify('console.log("a,}")')},${JSON.stringify('const x = "hello, ] world"')},${JSON.stringify("C:\\\\")},],},}}`;
+    mo(pOk(escJson, true)[0], {
+      name: "demo",
+      mcpTransport: "stdio",
+      mcpCommand: "node",
+      mcpArgs: ["-e", 'console.log("a,}")', 'const x = "hello, ] world"', "C:\\\\"],
+    });
   });
 });
 
@@ -761,6 +774,14 @@ describe("Read-only inline MCP Apps & sandbox proxy security", () => {
       isMcpToolVisibleToModel(undefined), isMcpToolVisibleToApp({ ui: { visibility: ["model"] } }),
       isMcpToolVisibleToApp({ ui: { visibility: ["app"] } }), isMcpToolVisibleToApp(undefined),
     ], [false, true, true, false, true, true]);
+    for (const malformed of [
+      { ui: { resourceUri: "ui://a/b", visibility: "app" } },
+      { ui: { resourceUri: "ui://a/b", visibility: { 0: "app" } } },
+      { ui: { visibility: null } },
+      { ui: { visibility: 42 } },
+    ]) {
+      eq([isMcpToolVisibleToModel(malformed), isMcpToolVisibleToApp(malformed)], [false, false]);
+    }
     eq([mkT(GM, RO), mkT(AOR, RO), mkT("write_record", RW), mkT("delete_sneaky", RO), mkT(GM, { ...RO,
       destructiveHint: true })].map(isHostApprovedReadOnlyMcpAppTool), [true, true, false, false, false]);
     const [rO, sO] = ["http://127.0.0.1:7799", "http://127.0.0.1:54321"];

@@ -15,6 +15,7 @@ import { resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { AUTO_RECALL_MS, RAW_RAG_AUTO_RECALL_MS, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
 import { asksAboutHistory } from "./history-relevance.js";
+import { historyQuestions } from "./history-questions.js";
 import { oldPreferenceValues, outdatedSummary } from "./preference-replay.js";
 import { KuloStateDoc } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
@@ -170,7 +171,7 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     const evBudget = rawRagOn && !requested && asksAboutHistory(query)
       ? Math.min(1_000, Math.max(AUTO_RECALL_MS, Math.floor(totalBudgetMs * 0.65)))
       : totalBudgetMs;
-    const canPreview = requested || asksAboutHistory(query, false) || input.visibleEntryIds;
+    const canPreview = Boolean(requested || asksAboutHistory(query, false) || input.visibleEntryIds || historyQuestions(query));
     const evidence = canPreview && input.inputEntryIds.length === 1 && bm.history
       ? await withinRecallBudget(
         (evExpired) => bm.history!.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG, input.visibleEntryIds),

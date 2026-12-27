@@ -225,7 +225,11 @@ export class NodeApnsTransport implements ApnsTransport {
       try {
         const session = await slot.ready;
         this.#shutdown.signal.throwIfAborted();
-        const headers = Object.fromEntries(Object.entries(input.headers).filter(([k]) => k.startsWith("apns-")));
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(input.headers)) {
+          const lk = k.toLowerCase();
+          if (lk.startsWith("apns-")) headers[lk] = v;
+        }
         let stream: ClientHttp2Stream;
         try {
           if (session.closed || session.destroyed) throw new ApnsConnError("ApnsConnectionClosed");

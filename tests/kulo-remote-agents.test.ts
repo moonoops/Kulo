@@ -1,11 +1,16 @@
 import { createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { Duplex } from "node:stream";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as F from "@kulo/edge-core/test-fixtures";
 import * as P from "@kulo/protocol";
-import { createConfiguredNodeBridgeRelayServer } from "../packages/bridge-relay/src/adapters/node-server.js";
+import {
+  NodeBridgeTunnelBroker,
+  createConfiguredNodeBridgeRelayServer,
+} from "../packages/bridge-relay/src/adapters/node-server.js";
+import { NodeBridgeWebSocket } from "../packages/bridge-relay/src/adapters/node-ws.js";
 import { extractAgentDispatchIntent, resolveAgentDispatch } from "../packages/hub/src/agent-routing.js";
 import { MCP_PRESET_CATALOG } from "../packages/hub/src/mcp-presets.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
@@ -923,5 +928,44 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
     await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets?.[relayTicket.id]?.status === "ready", 6_000);
     const done = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets?.[relayTicket.id];
     expect(done?.latestReport?.deliverable).toContain("Zero-public-IP relay E2E deliverable OK!");
+  });
+
+  it("keeps NodeBridgeTunnelBroker routes live across Hub reconnects and rejects malformed/closed initialHead sockets & Object.prototype bridge account IDs", async () => {
+    const mkDuplex = () => new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+    const broker = new NodeBridgeTunnelBroker();
+    const ws1 = new NodeBridgeWebSocket(mkDuplex());
+    broker.attachNodeWebSocket(ws1, { routeId: "r1", hubId: "h1" });
+    expect(broker.hasActiveRoute("r1")).toBe(true);
+
+    // Valid Hub reconnect must keep route active on ws2 and close ws1
+    const ws2 = new NodeBridgeWebSocket(mkDuplex());
+    broker.attachNodeWebSocket(ws2, { routeId: "r1", hubId: "h1" });
+    expect([ws1.isClosed, ws2.isClosed, broker.hasActiveRoute("r1")]).toEqual([true, false, true]);
+
+    // Subsequent reconnect must close ws2 cleanly (no orphaned socket)
+    const ws3 = new NodeBridgeWebSocket(mkDuplex());
+    broker.attachNodeWebSocket(ws3, { routeId: "r1", hubId: "h1" });
+    expect([ws2.isClosed, ws3.isClosed, broker.hasActiveRoute("r1")]).toEqual([true, false, true]);
+
+    // Malformed unmasked frame or close frame in initialHead must never evict healthy ws3
+    const badUnmasked = new NodeBridgeWebSocket(mkDuplex(), Buffer.from([0x81, 0x00]));
+    broker.attachNodeWebSocket(badUnmasked, { routeId: "r1", hubId: "h1" });
+    const badClose = new NodeBridgeWebSocket(mkDuplex(), Buffer.from([0x88, 0x80, 0, 0, 0, 0]));
+    broker.attachNodeWebSocket(badClose, { routeId: "r1", hubId: "h1" });
+    expect([badUnmasked.isClosed, badClose.isClosed, ws3.isClosed, broker.hasActiveRoute("r1")]).toEqual([true, true, false, true]);
+    broker.stop();
+
+    // PersonalBridgeManager rejects Object.prototype accountIds on upsertAccount & returns 404 on deleteAccount
+    const fx = await createHubFixture();
+    const bridge = fx.hub.remoteAgents.bridge;
+    for (const protoKey of ["toString", "constructor", "valueOf", "hasOwnProperty", "__proto__", "prototype"]) {
+      await expect(bridge.upsertAccount({ accountId: protoKey, agentKind: "dots" })).rejects.toMatchObject({
+        status: 400, code: "invalid_bridge_account_id",
+      });
+      await expect(bridge.deleteAccount(protoKey)).rejects.toMatchObject({
+        status: 404, code: "bridge_account_not_found",
+      });
+      expect(await bridge.getStoredAccount(protoKey)).toBeUndefined();
+    }
   });
 });

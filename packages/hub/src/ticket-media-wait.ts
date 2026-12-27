@@ -8,10 +8,13 @@ export function hasMediaWait(t: Readonly<TicketRecord>) {
 
 // A retry after the final detach may still need to dispatch the pending wake.
 export function matchesMediaDelivery(t: Readonly<TicketRecord>, jobId: string) {
+  if (!jobId || !jobId.trim()) return false;
   const wait = t.waiting;
   if (!wait || (wait.reason !== "external" && wait.reason !== "user")) return false;
   if (wait.externalJobIds?.length) return wait.externalJobIds.includes(jobId);
-  return wait.externalJobIds?.length === 0 && !!t.wakePending && !!t.resumePrompt?.includes(jobId);
+  if (wait.externalJobIds?.length !== 0 || !t.wakePending || !t.resumePrompt) return false;
+  const esc = jobId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`).test(t.resumePrompt);
 }
 
 /** Consume each original job once, in the same transaction as its ticket. Completed

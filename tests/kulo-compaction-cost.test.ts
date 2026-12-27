@@ -69,3 +69,20 @@ it("avoids repeating matching boundary quotes while keeping distinct reasons and
   expect(result).toContain("不要推送。");
   expect(result).not.toContain("synthetic");
 });
+
+it("excludes prose slash pairs, ratios, units and acronyms while keeping real paths and aligning multi-byte UTF-8 carry", () => {
+  const facts = checkpointFacts([
+    user("Compare UI/UX, CI/CD, TCP/IP, A/B, I/O, n/a, w/o, and/or, yes/no, true/false, input/output, iOS/Android, 24/7, 512K/1M, 2026/Q4, v1/v2, 120km/h, 45tokens/s."),
+    user("Keep packages/hub, @kulo/hub, ./scripts/run.sh, /etc/hosts and ISSUE-908."),
+  ]);
+  expect(facts.ids.sort()).toEqual(["packages/hub", "@kulo/hub", "./scripts/run.sh", "/etc/hosts", "ISSUE-908"].sort());
+
+  // Verify 3-byte CJK and 4-byte emoji boundaries at every possible byte offset never emit U+FFFD.
+  for (let pad = 0; pad < 6; pad++) {
+    const body = "a".repeat(pad) + "中文汉字🚀🎉".repeat(160) + "尾部结论";
+    const c = checkpointFacts([user("整理"), textTurn(body)]).carry;
+    expect(Buffer.byteLength(c, "utf8")).toBeLessThanOrEqual(1024);
+    expect(c).not.toContain("\uFFFD");
+    expect(c.endsWith("尾部结论")).toBe(true);
+  }
+});

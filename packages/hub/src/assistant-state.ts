@@ -153,8 +153,19 @@ export function isAssistantSourceEnabled(doc: Readonly<AssistantDurableState> | 
   if (norm === "spark" || norm === "spark-mail") return Boolean(doc.spark?.enabled);
   return isSparkAppId(norm) ? Boolean(doc.spark?.enabled || doc.enabled) : Boolean(doc.enabled);
 }
+export function hasMutedAssistantApp(
+  mutedApps: readonly string[] | undefined,
+  ...candidates: Array<string | undefined>
+): boolean {
+  if (!mutedApps?.length) return false;
+  for (const cand of candidates) {
+    const norm = cand?.trim().toLowerCase();
+    if (norm && mutedApps.some((m) => m.trim().toLowerCase() === norm)) return true;
+  }
+  return false;
+}
 export const isAssistantAppActive = (doc: Readonly<AssistantDurableState> | undefined, appId: string) =>
-  Boolean(doc && isAssistantSourceEnabled(doc, appId) && !doc.mutedApps?.includes(appId));
+  Boolean(doc && isAssistantSourceEnabled(doc, appId) && !hasMutedAssistantApp(doc.mutedApps, appId));
 
 export const AssistantDoc = defineDoc<AssistantDurableState & JsonObject>({
   kind: "kulo.assistant", version: 1, scope: "session",
@@ -415,22 +426,32 @@ export function muteAssistantAppInDoc(
   doc: AssistantDurableState, mutedApp: string, now: number, opts: { skipAssistantRevisionBump?: boolean } = {},
 ) {
   ensureAssistantState(doc);
-  const clean = mutedApp.trim();
+  const clean = mutedApp.trim(), norm = clean.toLowerCase();
   if (!clean || clean.length > 255) return { mutedAdded: false, removedCount: 0 };
-  const mutedAdded = !doc.mutedApps.includes(clean);
+  const mutedAdded = !hasMutedAssistantApp(doc.mutedApps, clean);
   if (mutedAdded) {
     doc.mutedApps = [...doc.mutedApps, clean].slice(0, 256);
     doc.revision++;
   }
   let removedCount = 0;
   doc.items = doc.items.filter((item) => {
-    if (item.sourceApp !== clean || isAssistantDecisionItem(item)) return true;
+    const src = item.sourceApp?.trim().toLowerCase() ?? "";
+    const base = src.includes(":") ? src.split(":")[0]! : src;
+    if ((src !== norm && base !== norm) || isAssistantDecisionItem(item)) return true;
     removedCount++;
     setSit(doc, item.situationId, "dismissed", now);
     return false;
   });
   if (removedCount && !opts.skipAssistantRevisionBump) doc.assistantRevision++;
   return { mutedAdded, removedCount };
+}
+
+export function unmuteAssistantAppInDoc(doc: AssistantDurableState, appId: string): boolean {
+  ensureAssistantState(doc);
+  const norm = appId.trim().toLowerCase();
+  if (!norm || !hasMutedAssistantApp(doc.mutedApps, norm)) return false;
+  doc.mutedApps = doc.mutedApps.filter((a) => a.trim().toLowerCase() !== norm);
+  return true;
 }
 
 export function dismissAssistantItemInDoc(

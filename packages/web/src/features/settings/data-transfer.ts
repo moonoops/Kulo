@@ -53,15 +53,20 @@ export async function restoreData(ticket: string) {
   // The 202 response acknowledges the request only. A fresh Hub must prove it
   // opened this particular snapshot before reloading the client.
   const deadline = Date.now() + 90_000;
+  let sawRestart = false;
+  let stalePolls = 0;
   while (Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 600));
     try {
       const status = await dataStatus(AbortSignal.timeout(5_000));
       if (status.restored === ticket) return;
-      throw new KuloApiError(409,
-        t("恢复未完成，已保留原有数据。", "Restore failed. Your previous data was kept."));
+      if (sawRestart || ++stalePolls >= 5) {
+        throw new KuloApiError(409,
+          t("恢复未完成，已保留原有数据。", "Restore failed. Your previous data was kept."));
+      }
     } catch (err) {
       if (err instanceof KuloApiError && err.status === 409) throw err;
+      sawRestart = true;
       // The supervisor is restarting. Retry only this idempotent receipt check.
     }
   }
@@ -111,7 +116,11 @@ export async function saveProtectedData(kind: SaveKind, status: DataStatus) {
     const dest = await handle.createWritable();
     await response.body.pipeTo(dest);
     const exported = await handle.getFile();
-    if (exported.size !== Number(response.headers.get("content-length"))) throw new Error("Incomplete transfer");
+    const rawLength = response.headers.get("content-length");
+    const expectedLength = rawLength !== null && rawLength.trim() !== "" ? Number(rawLength) : null;
+    if ((expectedLength !== null && (!Number.isFinite(expectedLength) || exported.size !== expectedLength)) || !exported.size) {
+      throw new Error("Incomplete transfer");
+    }
     if (isKey) await confirmKey(exported);
     return "saved";
   } catch (error) {

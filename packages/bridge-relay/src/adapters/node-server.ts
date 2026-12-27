@@ -47,7 +47,9 @@ export class NodeBridgeTunnelBroker implements H.BridgeTunnelBroker {
   }
 
   attachNodeWebSocket(ws: NodeBridgeWebSocket, meta: { routeId: string; hubId: string }): void {
+    if (typeof ws.preflight === "function" ? !ws.preflight() : ws.isClosed) return;
     const engine = this.#engineFor(meta.routeId);
+    engine.connectHubSocket(ws, meta);
     ws.attachCallbacks({
       onMessage: (sock, data) => engine.handleMessage(sock, data),
       onClose: (sock) => {
@@ -57,7 +59,6 @@ export class NodeBridgeTunnelBroker implements H.BridgeTunnelBroker {
         }
       },
     });
-    engine.connectHubSocket(ws, meta);
   }
 
   forwardHttp(routeId: string, req: BridgeForwardRequest): Promise<BridgeForwardResponse> {

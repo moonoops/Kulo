@@ -3,7 +3,9 @@ import type * as P from "@kulo/protocol";
 import { eq, is, len, mo, rej, thr } from "../../../test/helpers/fixtures";
 import { deferred } from "../../../test/helpers/react-harness";
 import { nextTransientDeliveryRevealMs, TRANSIENT_DELIVERY_DELAY_MS, visibleChatDeliveryLabel, visibleTaskSubmissionStatus } from "./conversation-scene";
-import { LIVE_WAIT_ELAPSED_THRESHOLD_SECONDS, resolveLiveWaitStatus, resolveToolActionLabel } from "./live-status";
+import {
+  LIVE_WAIT_ELAPSED_THRESHOLD_SECONDS, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel,
+} from "./live-status";
 import * as ro from "./reliable-outbox";
 import { resolveFailedChatRetryEnvelope } from "./target-device-menu";
 
@@ -42,6 +44,15 @@ describe("live wait status and tool action labels", () => {
     ["kulo_projects_write", undefined, false, EN, "Updated folder details"],
   ] as const)("tool label %#", (name, actionMeta, running, language, want) => {
     is(resolveToolActionLabel({ name, actionMeta, running, language }), want);
+  });
+
+  it("falls back safely on Object.prototype keys in resolveToolActionLabel and resolveToolActionStatusLabel", () => {
+    for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+      is(resolveToolActionLabel({ name: protoKey, language: ZH }), "执行操作");
+      is(resolveToolActionLabel({ name: "read", actionMeta: { labelKey: protoKey, status: "ok" }, language: ZH }), "读取文件");
+      is(resolveToolActionLabel({ name: protoKey, actionMeta: { labelKey: protoKey, status: "running" }, language: EN }), "Running action");
+      is(resolveToolActionStatusLabel(protoKey as never, ZH), null);
+    }
   });
 });
 

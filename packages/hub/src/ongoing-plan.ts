@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { AssistantWatchRule, MainCheckin, MainCheckinPausedReason, OngoingPlanControl, TopicSummary } from "@kulo/protocol";
-import type { AssistantDurableState } from "./assistant-state.js";
+import { hasMutedAssistantApp, type AssistantDurableState } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { validPreferenceIds } from "./memory-preferences.js";
 
@@ -57,8 +57,15 @@ export function revocationReason(
 ): MainCheckinPausedReason | undefined {
   if (target.changedOwner && topicId === target.changedOwner) return "owner_unavailable";
   if (target.topicId && topicId === target.topicId) return "topic_deleted";
-  const selected = target.source !== "lark" || !target.profiles || target.profiles.some((id) => profile === id || apps?.includes("lark:" + id));
-  if (target.source && selected && sources.includes(target.source) || target.mutedApp && apps?.includes(target.mutedApp)) return "source_revoked";
+  const normProfile = profile?.trim().toLowerCase();
+  const normApps = apps?.map((a) => a.trim().toLowerCase());
+  const selected = target.source !== "lark" || !target.profiles || target.profiles.some((id) => {
+    const pid = id.trim().toLowerCase();
+    return Boolean(pid && (normProfile === pid || normApps?.includes(`lark:${pid}`)));
+  });
+  const mutedPrefix = target.mutedApp ? `${target.mutedApp.trim().toLowerCase()}:` : "";
+  const mutedHit = Boolean(target.mutedApp && (hasMutedAssistantApp(apps, target.mutedApp) || normApps?.some((a) => a.startsWith(mutedPrefix))));
+  if ((target.source && selected && sources.includes(target.source)) || mutedHit) return "source_revoked";
   if (ids?.some((id) => target.allPreferences || target.preferenceIds?.includes(id))) return "preference_changed";
   return undefined;
 }

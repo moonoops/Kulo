@@ -1,11 +1,13 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { Button, Popover, toast } from "@heroui/react";
+import { compareReleaseSemver } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { DeviceTypeIcon, deviceDisplayKind } from "../../components/device-identity";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { deviceAddresses, errText, isPrimaryDevice } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
+import type { DesktopUpdaterState } from "./desktop-updater";
 import { buildTopology, deviceTime, hardwareModel, nodeRole, routeLabel, syncLabel, systemName, type DeviceBranch } from "./device-topology-model";
 import { TopologyLines } from "./device-topology-lines";
 import { ActionMenu } from "./model-selection-fields";
@@ -19,6 +21,106 @@ interface TopologyProps {
   onAction: (device: Device, key: string) => void;
   failover?: P.ClusterFailoverOffer;
   onPromote?: (candidate: P.ClusterFailoverCandidate) => void;
+  desktopUpdater?: DesktopUpdaterState;
+}
+
+function safeSemverGt(next?: string, cur?: string): boolean {
+  if (!next) return false;
+  if (!cur) return true;
+  try {
+    return compareReleaseSemver(next, cur) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function newestSemver(...versions: (string | undefined)[]): string | undefined {
+  let best: string | undefined;
+  for (const v of versions) {
+    if (!v) continue;
+    if (!best || safeSemverGt(v, best)) best = v;
+  }
+  return best;
+}
+
+function resolveComputerUpdateUi(
+  d: Device,
+  view: P.DeviceInterconnectionView,
+  primary: boolean,
+  canManage: boolean,
+  desktopUpdater?: DesktopUpdaterState,
+) {
+  const isLocalCurrentDesktop = Boolean(
+    primary &&
+    view.currentDeviceKnown !== false &&
+    d.id === view.currentDeviceId &&
+    desktopUpdater?.supported &&
+    desktopUpdater.status?.canAutoApply &&
+    desktopUpdater.status.state !== "unconfigured",
+  );
+  const localSt = isLocalCurrentDesktop ? desktopUpdater!.status : undefined;
+  const currentVersion = d.kuloVersion ?? localSt?.currentVersion;
+  const versionLabel = currentVersion ? `v${currentVersion}` : t("未上报", "Not reported");
+
+  const isPeerBundle = d.updateMode === "peer-bundle" || (!primary && !d.updateMode);
+  const targetVersion = isPeerBundle
+    ? view.hubVersion
+    : newestSemver(view.latestRelease?.version, localSt?.availableVersion);
+  const upgradeable = Boolean(targetVersion && safeSemverGt(targetVersion, currentVersion));
+  const supportedMode = isLocalCurrentDesktop || Boolean(d.remoteUpdateCapable);
+  const online = d.status === "online";
+
+  let phaseText: string | undefined;
+  let updateError: string | undefined;
+  if (localSt) {
+    const next = localSt.availableVersion ? ` v${localSt.availableVersion}` : "";
+    if (localSt.state === "checking") phaseText = t("检查中", "Checking");
+    else if (localSt.state === "downloading") {
+      const pct = localSt.totalBytes && localSt.totalBytes > 0 && localSt.downloadedBytes !== undefined
+        ? Math.min(100, Math.round((localSt.downloadedBytes / localSt.totalBytes) * 100))
+        : undefined;
+      phaseText = pct !== undefined
+        ? t(`正在下载${next} (${pct}%)`, `Downloading${next} (${pct}%)`)
+        : t(`正在下载${next}`, `Downloading${next}`);
+    } else if (localSt.state === "verifying") phaseText = t("正在校验", "Verifying");
+    else if (localSt.state === "applying") phaseText = t("正在重启", "Restarting");
+    else if (localSt.state === "error") updateError = localSt.error;
+    if (!updateError && desktopUpdater?.actionError) updateError = desktopUpdater.actionError;
+  } else if (d.updateStatus) {
+    const st = d.updateStatus;
+    const next = st.targetVersion ? ` v${st.targetVersion}` : "";
+    if (st.state === "checking") phaseText = t("检查中", "Checking");
+    else if (st.state === "downloading") {
+      const pct = st.totalBytes && st.totalBytes > 0 && st.downloadedBytes !== undefined
+        ? Math.min(100, Math.round((st.downloadedBytes / st.totalBytes) * 100))
+        : undefined;
+      phaseText = pct !== undefined
+        ? t(`正在下载${next} (${pct}%)`, `Downloading${next} (${pct}%)`)
+        : t(`正在下载${next}`, `Downloading${next}`);
+    } else if (st.state === "verifying") phaseText = t("正在校验", "Verifying");
+    else if (st.state === "updating") phaseText = t("正在升级", "Updating");
+    else if (st.state === "restarting") phaseText = t("正在重启", "Restarting");
+    else if (st.state === "error") updateError = st.error;
+  }
+
+  const readyRestart = localSt?.state === "ready" && localSt.availableVersion;
+  const btnLabel = readyRestart
+    ? t(`重启升级至 v${localSt.availableVersion}`, `Restart to v${localSt.availableVersion}`)
+    : upgradeable && targetVersion
+      ? isPeerBundle
+        ? t(`同步至 v${targetVersion}`, `Sync to v${targetVersion}`)
+        : t(`升级至 v${targetVersion}`, `Update to v${targetVersion}`)
+      : t("检查并升级", "Check & update");
+
+  const canAct = online && canManage && !view.hubError && supportedMode;
+  return {
+    versionLabel,
+    phaseText,
+    updateError,
+    btnLabel,
+    canTriggerInline: canAct && !phaseText && Boolean(readyRestart || upgradeable),
+    canTriggerMenu: canAct && !phaseText,
+  };
 }
 
 const glyph = (d: Device, size: number) => <DeviceTypeIcon kind={deviceDisplayKind(d)} size={size} formFactor={d.info?.formFactor} />;
@@ -88,21 +190,24 @@ function DeviceAddresses({ device }: { device: P.InterconnectedDevice }) {
   );
 }
 
-function DeviceDetails({ view, busy, onAction, onPromote, failover, device: d, path }: TopologyProps & { device: Device; path: Device[] }) {
+function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdater, device: d, path }: TopologyProps & { device: Device; path: Device[] }) {
   const { info } = d;
   const kind = deviceDisplayKind(d);
+  const isComputer = kind === "computer";
   const primary = isPrimaryDevice(d);
   const standby = !primary && d.clusterRole === "standby";
   const online = d.status === "online";
   const candidate = standby && view.hubError ? failover?.candidates.find((c) => c.nodeId === d.id && c.canPromote && c.reachable) : undefined;
   const canStandby = Boolean(view.canManageStandby && !view.hubError);
   const canManage = view.canManageHub ?? true;
-  const canPublic = Boolean(view.canManagePublicAccess) && (primary || (kind === "computer" && (d.publicRelayCapable || d.publicAccess?.enabled)));
+  const updateUi = isComputer ? resolveComputerUpdateUi(d, view, primary, canManage, desktopUpdater) : undefined;
+  const canPublic = Boolean(view.canManagePublicAccess) && (primary || (isComputer && (d.publicRelayCapable || d.publicAccess?.enabled)));
   const pubSt = d.publicAccess?.enabled && (primary || online) ? d.publicAccessStatus : undefined;
   const badge = publicAccessBadge(pubSt, primary);
   const syncSt = standby && !view.hubError ? d.syncStatus?.state : undefined;
   const baseItems: Array<{ id: string; label: string; separatorBefore?: boolean }> = [
     ...(canManage ? [{ id: "rename", label: t("重命名", "Rename") }] : []),
+    ...(updateUi?.canTriggerMenu ? [{ id: "update", label: updateUi.btnLabel }] : []),
     ...(canPublic ? [{ id: "public-access", label: primary ? t("公网直连设置", "Public connection settings") : t("公网中继设置", "Public relay settings") }] : []),
     ...(!primary && !standby && canStandby && online && d.warmStandbyCapable ? [{ id: "set-standby", label: t("设为备用主机", "Set as standby host") }] : []),
     ...(standby && canStandby && online ? [{ id: "handover", label: t("切换为主机", "Switch to host") }] : []),
@@ -114,9 +219,22 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, device: d, p
   const model = hardwareModel(d);
   const unavailable = t("未上报", "Not reported");
   const role = nodeRole(d, view);
+  const versionCell = updateUi && (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      <span className="tabular-nums">{updateUi.versionLabel}</span>
+      {updateUi.phaseText ? (
+        <span className="text-xs text-muted">{updateUi.phaseText}</span>
+      ) : updateUi.canTriggerInline ? (
+        <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => onAction(d, "update")}>
+          {updateUi.btnLabel}
+        </Button>
+      ) : null}
+    </div>
+  );
   const specs: [string, ReactNode][] = [
     [t("设备型号", "Model"), model ? <span title={model.code}>{model.label}</span> : unavailable],
     [t("操作系统", "OS"), systemName(d) || unavailable],
+    [t("Kulo 版本", "Kulo version"), isComputer ? versionCell : undefined],
     [t("处理器", "Processor"), info?.cpu !== model?.code && info?.cpu],
     [t("架构", "Architecture"), info?.arch],
     [t("内存", "Memory"), info && info.memoryBytes > 0 && Math.round(info.memoryBytes / 1024 ** 3 * 10) / 10 + " GB"],
@@ -149,7 +267,7 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, device: d, p
       <dl className="kulo-device-specs">
         {specs.map(([label, value]) => value ? <div key={label}><dt>{label}</dt><dd>{value}</dd></div> : null)}
       </dl>
-      {[d.error, standby && d.syncStatus?.state === "error" && d.syncStatus.error,
+      {[d.error, isComputer && updateUi?.updateError, standby && d.syncStatus?.state === "error" && d.syncStatus.error,
         pubSt?.state === "unreachable" && pubSt.error].map((msg, i) => (
         msg && <p key={i} role="alert" className="break-words text-xs text-danger">{msg}</p>
       ))}

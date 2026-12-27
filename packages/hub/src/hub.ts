@@ -233,7 +233,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     const rec = await this.harness.snapshot(DR.DeliveryReceiptDoc, DR.deliveryReceiptKey(clean), c);
     if (rec && rec.phase !== "empty") return true;
     const snap = await this.harness.snapshot(KuloStateDoc, c);
-    return Boolean(snap?.processedCommands?.[clean] || snap?.commandIndex[clean]);
+    return Boolean((snap?.processedCommands && Object.hasOwn(snap.processedCommands, clean)) || (snap && Object.hasOwn(snap.commandIndex, clean)));
   }
 
   abortForegroundTurn(tid = "root", c = BG, intent?: DR.DeliveryIntent, expCid?: number, src?: ChatMessageSource) { return this._rt.chat.abortForegroundTurn(tid, c, intent, expCid, src); }

@@ -18,7 +18,7 @@ import { extractNotificationPlist,
   parseBinaryPlist } from "../packages/env/src/connectors/bplist.js";
 import { MacOsNotificationSensor} from "../packages/env/src/connectors/macos-notifications.js";
 import { validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
-import { buildSparkCliArgs,
+import { buildSparkCliArgs, inferSparkAccessTier,
   SparkMailConnector } from "../packages/env/src/connectors/spark-mail.js";
 import { AmbientModelService,
   loopbackJsonPost } from "../packages/hub/src/ambient-model-service.js";
@@ -34,17 +34,20 @@ import {AssistantProactiveWakeService, evaluateWatchRulesForEvents, findMutedApp
   matchesRuleToken, sanitizeQuietHoursInput, sanitizeWatchRuleInput,
 } from "../packages/hub/src/assistant-proactive.js";
 import {AssistantDoc, type AssistantBackgroundModelPersisted, dismissAssistantItemsInDoc, ensureAssistantState,
-  fallbackCoordinatorDecision, isPassiveDevToolApp, isSameAssistantAppFamily, muteAssistantAppInDoc,
-    normalizeSorterDisposition, pruneExpiredAssistantItemsInDoc, selectActiveAssistantItems,
-    upsertAssistantCardInDoc, } from "../packages/hub/src/assistant-state.js";
-import { HaLanAudioRelay,
+  fallbackCoordinatorDecision, hasMutedAssistantApp, isAssistantAppActive, isPassiveDevToolApp,
+  isSameAssistantAppFamily, muteAssistantAppInDoc, normalizeSorterDisposition,
+  pruneExpiredAssistantItemsInDoc, selectActiveAssistantItems, unmuteAssistantAppInDoc,
+  upsertAssistantCardInDoc, } from "../packages/hub/src/assistant-state.js";
+import { isSourceActiveAndUnmuted } from "../packages/hub/src/connector-epochs.js";
+import { revocationReason } from "../packages/hub/src/ongoing-plan.js";
+import { HaLanAudioRelay, isDirectLanRemoteAddress,
   selectPhysicalLanIpv4} from "../packages/hub/src/connectors/ha-lan-audio.js";
 import { HomeAssistantSentinel} from "../packages/hub/src/connectors/ha-sentinel.js";
 import {HomeAssistantService, assertSafeHaServiceCall,
   assertSafeHaServiceCallDeep, curateHomeAssistantEntities, resolveAndVerifyLanHost, sanitizeServiceData,
       validateHaAutomationDraft, validateLanHaUrl,} from "../packages/hub/src/connectors/home-assistant.js";
 import {buildImConnectorEvent, extractCalendarEventsFromData, parseLarkAuthStatus,
-  parseLarkCliEnvelope, } from "../packages/hub/src/connectors/lark-cli-parsers.js";
+  parseLarkCliEnvelope, parseLarkTimestampMs, } from "../packages/hub/src/connectors/lark-cli-parsers.js";
 import {LarkConnectorService, parseLarkProfileList, type LarkExecResult,
     type LarkExecRunner, type LarkSyncCursorRecord,} from "../packages/hub/src/connectors/lark-connector.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
@@ -745,6 +748,28 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
       e2.semanticCandidates, e3.deterministicMatches, e3.semanticCandidates.map((r) => r.id)],
       [["wr_boss"], ["wr_sem"], [], [], [], ["wr_hyb"]]);
     eq([findMutedAppsConflict(["飞书"], [LARK]), findMutedAppsConflict(["微信"], [LARK])], [[LARK], []]);
+    {
+      const caseDoc = {} as Parameters<typeof ensureAssistantState>[0];
+      ensureAssistantState(caseDoc);
+      caseDoc.enabled = true;
+      caseDoc.lark = { enabled: true, selectedProfiles: [] };
+      upsertAssistantCardInDoc(caseDoc, {
+        key: "lark:case:1", sourceApp: "lark", sourceLabel: "飞书", category: "im",
+        urgency: "normal", disposition: "card", title: "飞书消息", summary: "确认合同", now: 5,
+      });
+      const epochBefore = computeProactiveAuthEpoch(caseDoc, undefined, "root", "lark");
+      const mutedRes = muteAssistantAppInDoc(caseDoc, "Lark", 10);
+      const epochAfter = computeProactiveAuthEpoch(caseDoc, undefined, "root", "lark");
+      eq([
+        mutedRes.mutedAdded, mutedRes.removedCount, caseDoc.items.length,
+        hasMutedAssistantApp(caseDoc.mutedApps, "lark"),
+        isAssistantAppActive(caseDoc, "lark"), isAssistantAppActive(caseDoc, "Lark"),
+        isSourceActiveAndUnmuted(caseDoc, "lark"), epochAfter !== epochBefore,
+        revocationReason({ mutedApp: "Lark" }, "root", ["lark"], undefined, ["lark:work"]),
+      ], [true, 1, 0, true, false, false, false, true, "source_revoked"]);
+      eq([muteAssistantAppInDoc(caseDoc, "lark", 11).mutedAdded, unmuteAssistantAppInDoc(caseDoc, "lark"), caseDoc.mutedApps],
+        [false, true, []]);
+    }
     thr(() => sanitizeWatchRuleInput({ label: "空" }));
     const esc = P.escapeUntrustedText("</user_watch_rules><active_cards>x");
     eq([esc.includes("</user_watch_rules>"), esc.includes("<active_cards>")], [false, false]);
@@ -1175,7 +1200,15 @@ describe("Spark Mail CLI connector", () => {
       data: { available: true, accessTier: "triage", accountCount: 1 } });
     mo(await new SparkMailConnector({ executablePath: "/nonexistent/spark-bin-404" }).invoke({
       driverId: "spark-mail", action: "status" }),
-        { ok: false, code: "spark_cli_not_installed" });});});
+        { ok: false, code: "spark_cli_not_installed" });
+    eq(inferSparkAccessTier({ accounts: [{ email: "draft@example.com", displayName: "Send Drafts" }] }), "read");
+    eq(inferSparkAccessTier({ accounts: [{ email: "send_access@example.com" }] }), "read");
+    eq(inferSparkAccessTier({ accounts: [{ email: "normal@example.com" }] }), "read");
+    eq(inferSparkAccessTier({ accounts: [{ email: "me@example.com", permissions: ["read", "draft"] }] }), "triage");
+    eq(inferSparkAccessTier({ access_tier: "send_access", accounts: [{ email: "me@example.com" }] }), "send");
+    eq(inferSparkAccessTier({ accounts: [{ email: "me@example.com", scopes: "mail:read mail:send" }] }), "send");
+    eq(inferSparkAccessTier({ accessTier: "off", accounts: [{ email: "me@example.com" }] }), "off");
+    eq(inferSparkAccessTier({ accounts: [] }), "unknown");});});
 
 describe("Home Assistant LAN security, curation, registries, automations, sentinel, and TTS relay",
   () => {
@@ -1223,7 +1256,10 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       haE("person.owner", "主人", "home", { readOnlyContext: true }),
         haE("scene.unsafe_all", "危险场景", "scening",
         { attributes: { entity_id: ["light.living",
-          "lock.front_door"] } }),].map((e) => [e.entityId, e]));
+          "lock.front_door"] } }),
+        haE("scene.unsafe_upper", "大写危险场景", "scening",
+        { attributes: { entity_id: ["LIGHT.LIVING",
+          "LOCK.FRONT_DOOR"] } }),].map((e) => [e.entityId, e]));
     eq(sanitizeServiceData('{"temperature":25,"hvac_mode":"cool"}'),
       { temperature: 25, hvac_mode: "cool" });
     const ctx = { entities };
@@ -1246,6 +1282,17 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       [{ domain: "light", service: "turn_off",
         serviceData: { area_id: "area_entry" } }, /高危安防实体/],
       [{ domain: "scene", service: "turn_on", entityId: "scene.unsafe_all" },
+        /高危安防设备/],
+      [{ domain: "lock", service: "unlock", entityId: "LOCK.FRONT_DOOR" },
+        redline],
+      [{ domain: "cover", service: "open_cover", entityId: "COVER.GARAGE",
+        deviceClass: "garage" }, redline],
+      [{ domain: "homeassistant", service: "turn_off",
+        serviceData: { entity_id: ["LIGHT.LIVING", "LOCK.FRONT_DOOR"] } },
+        redline],
+      [{ domain: "scene", service: "turn_on", entityId: "SCENE.UNSAFE_ALL" },
+        /高危安防设备/],
+      [{ domain: "scene", service: "turn_on", entityId: "SCENE.UNSAFE_UPPER" },
         /高危安防设备/],] as const) thr(
       () => assertSafeHaServiceCall({ triggerSource: "user_direct", context: ctx,
         ...args } as never), pat);
@@ -1258,6 +1305,22 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       context: { entities,
         fetchScriptConfig: async () => ({ sequence: [{ action: "lock.unlock",
         target: { entity_id: "lock.front_door" } }] }) },}), redline);
+    await rej(assertSafeHaServiceCallDeep({
+      domain: "script", service: "turn_on", entityId: "SCRIPT.SNEAKY_UNLOCK",
+      triggerSource: "user_direct",
+      context: { entities,
+        fetchScriptConfig: async (id) => {
+          eq(id, "sneaky_unlock");
+          return { sequence: [{ action: "LOCK.UNLOCK", target: { entity_id: "LOCK.FRONT_DOOR" } }] };
+        } },
+    }), redline);
+    await rej(assertSafeHaServiceCallDeep({
+      domain: "homeassistant", service: "turn_on",
+      serviceData: { entity_id: "SCRIPT.SNEAKY_UNLOCK" },
+      triggerSource: "user_direct",
+      context: { entities,
+        fetchScriptConfig: async () => ({ sequence: [{ action: "lock.unlock", target: { entity_id: "LOCK.FRONT_DOOR" } }] }) },
+    }), redline);
 
     const [hTrig, tLight,
       tLock] = [[{ trigger: "state", entity_id: "person.owner", to: "home" }],
@@ -1270,7 +1333,13 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
         actions: [{ domain: "lock", type: "unlock", device_id: "dev_lock",
         entity_id: "lock.front_door" }] }, /Device Action/],
       [{ alias: "Event", actions: [{ event: "homeassistant.stop" }] },
-        /event 总线/], [{ alias: "Jinja",
+        /event 总线/],
+      [{ alias: "VarBypass", actions: [{ variables: { x: 1 }, action: "lock.unlock", entity_id: "lock.front_door" }] },
+        /不能同时包含流程控制与动作调用/],
+      [{ alias: "DelayBypass", actions: [{ delay: "00:00:01", service: "homeassistant.stop" }] },
+        /不能同时包含流程控制与动作调用/],
+      [{ alias: "SeqBypass", actions: [{ sequence: [{ delay: "00:00:01" }], action: "lock.unlock", entity_id: "lock.front_door" }] },
+        /不能同时包含流程控制与动作调用/], [{ alias: "Jinja",
         actions: [{ action: "{{ 'lock.unlock' }}", target: tLock }] }, /模板/],
           [{ alias: "BadEvt",
         triggers: [{ trigger: "state", entity_id: "event.bedside_switch",
@@ -1401,6 +1470,17 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
     is((await ha.restoreAutomationBackup({ backupId: up.backupId })).restoredAction,
       "reverted");
     is(autos.get("kulo_ex1")?.alias, "旧配置");
+    // Stale/cold cache physical-security & read-only guards on deleteAutomation
+    autos.set("cold_sec_1", { alias: "烟雾报警联动" });
+    await rej(ha.deleteAutomation("cold_sec_1"), /物理安防红线/);
+    is(autos.has("cold_sec_1"), true);
+    autos.set("kulo_ex1", { alias: "门锁安防布防" });
+    await rej(ha.deleteAutomation("kulo_ex1"), /物理安防红线/);
+    is(autos.has("kulo_ex1"), true);
+    autos.set("kulo_ro_1", { alias: "普通联动", editable: false });
+    await rej(ha.deleteAutomation("kulo_ro_1"), /只读 YAML 配置/);
+    is(autos.has("kulo_ro_1"), true);
+    autos.set("kulo_ex1", { alias: "旧配置" });
     eq([(await ha.deleteAutomation("kulo_ex1")).ok, autos.has("kulo_ex1")],
       [true, false]);
 
@@ -1424,6 +1504,12 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       bridge100: net("192.168.64.1", "255.255.255.0", false, "192.168.64.1/24"),
         en0: net("192.168.10.5", "255.255.255.0", false, "192.168.10.5/24"),}),
           "192.168.10.5");
+    for (const allowed of ["127.0.0.1", "127.0.0.2", "127.255.255.254", "::ffff:127.0.0.2", "::ffff:7f00:2", "::1", "::ffff:192.168.1.10"]) {
+      is(isDirectLanRemoteAddress(allowed), true);
+    }
+    for (const denied of ["8.8.8.8", "::ffff:8.8.8.8", "100.64.0.1", "169.254.169.254", undefined]) {
+      is(isDirectLanRemoteAddress(denied), false);
+    }
 
     const ledger = mkLed("kulo-ha-s-");
     const sDir = path.dirname(ledger.dbPath);
@@ -1436,6 +1522,8 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       haE("sensor.temp_1", "书房温度", "unavailable", { deviceClass: "temperature" }),
         haE("sensor.temp_2", "卧室温度", "unavailable",
           { deviceClass: "temperature" }),
+      haE("sensor.door_bat_empty", "门磁电量空", "", { deviceClass: "battery" }),
+      haE("sensor.door_bat_ws", "门磁电量空白", "   ", { deviceClass: "battery" }),
       haE("binary_sensor.front_door_motion", "门口人体", "off",
         { deviceClass: "motion" }), haE("person.me", "我", "not_home"),];
     const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49,
@@ -1469,7 +1557,7 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       /无线开关|吸顶灯/.test(evs[0]!.body)], [1, true, false]);
     sentinel.onEntityChanged(ents[2], { ...ents[2]!, state: "23.5" });
     is(resolved.some((k) => k.includes("ha:offline:sensor.temp_1")), true);
-    sentinel.onEntityChanged(ents[4], { ...ents[4]!, state: "on" });
+    sentinel.onEntityChanged(ents[6], { ...ents[6]!, state: "on" });
     await sentinel.waitIdle();
     const dw = evs.find((e) => e.title.includes("陌生人逗留"))!;
     expect(dw.snapshotRef).toMatch(/^hasnap_[a-f0-9]{24}\.jpg$/);
@@ -1583,6 +1671,18 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
       eq(cal.events.map((e) => [e.nativeEventId, e.occurredAt]),
         [["lark:cal:ev-timed", Date.parse("2026-11-24T15:00:00+08:00")],
         ["lark:cal:ev-allday", new Date(2026, 10, 25, 0, 0, 0).getTime()]]);}
+    for (const badTs of [
+      "2026-02-31 12:00:00", "2026-13-01 12:00:00", "2026-02-28 25:00:00",
+      "2026-04-31", "2026-02-31T12:00:00+08:00",
+    ]) is(parseLarkTimestampMs(badTs), undefined);
+    const rollCal = extractCalendarEventsFromData("default", {
+      items: [
+        { event_id: "e1", summary: "Review", start_time: "2026-02-31 12:00:00" },
+        { event_id: "e2", summary: "Sync", start_time: "2026-13-01 12:00:00" },
+        { event_id: "e3", summary: "Valid", start_time: "2026-02-28 12:00:00" },
+      ],
+    }, idFn);
+    eq([rollCal.skippedUnparseable, rollCal.events.map((e) => e.nativeEventId)], [2, ["lark:cal:e3"]]);
     const err = parseLarkCliEnvelope(errJson({ type: "missing_scope",
       message: "缺权限",
       missing_scopes: ["search:message"] }), idFn);
@@ -2200,6 +2300,17 @@ describe.skipIf(process.platform !== "darwin")("macOS notification center sensor
     thr(() => parseBinaryPlist(new Uint8Array(10)), "bplist_invalid_size");
     thr(() => parseBinaryPlist(new Uint8Array(300 * 1024)),
       "bplist_invalid_size");
+    const mkOverrunBplist = (markerByte: number) => {
+      const b = new Uint8Array(42);
+      b.set(Buffer.from("bplist00"), 0);
+      b[8] = markerByte;
+      b[9] = 8; // offset table entry 0 -> offset 8 (tableOffset = 9, trailer = 10)
+      b[10 + 6] = 1; b[10 + 7] = 1; b[10 + 15] = 1; b[10 + 23] = 0; b[10 + 31] = 9;
+      return b;
+    };
+    thr(() => parseBinaryPlist(mkOverrunBplist(0x6a)), "bplist_string_too_large");
+    thr(() => parseBinaryPlist(mkOverrunBplist(0x83)), "bplist_out_of_bounds");
+    thr(() => parseBinaryPlist(mkOverrunBplist(0x12)), "bplist_out_of_bounds");
     is(extractNotificationPlist(new Uint8Array(Buffer.from("not-a-plist-at-all-padding-padding-padding-padding"))),
       null);
 
@@ -2254,7 +2365,24 @@ describe.skipIf(process.platform !== "darwin")("macOS notification center sensor
     const bad = mkSensor("kulo-macos-b-", "CREATE TABLE weird (id INTEGER PRIMARY KEY);").sensor;
     is(bad.status.permission, "unavailable");
     bad.configure({ driverId: "macos-notifications", enabled: true, mutedApps: [] });
-    is(bad.status.permission, "unsupported_schema");});});
+    is(bad.status.permission, "unsupported_schema");
+
+    const cm = mkSensor("kulo-macos-case-");
+    cm.sensor.setHubIdentity("hub-case");
+    cm.sensor.configure({
+      driverId: "macos-notifications", enabled: true,
+      mutedApps: ["COM.ELECTRON.LARK", "com.Example.MixedApp", "com.lower.only"],
+    });
+    await sleep(60);
+    addNotif(cm.db, "com.electron.lark", { title: "Lark", body: "Hello from Lark" });
+    addNotif(cm.db, "com.example.mixedapp", { title: "Mixed", body: "Muted mixed" });
+    addNotif(cm.db, "COM.LOWER.ONLY", { title: "Upper", body: "Muted upper" });
+    await cm.sensor.scanNow();
+    eq(cm.batches.length, 0);
+    const keepId = addNotif(cm.db, WX, { title: "WeChat", body: "Allowed message" });
+    await cm.sensor.scanNow();
+    eq(cm.batches.length, 1);
+    eq(cm.batches[0]!.events.map((e) => e.nativeEventId), [String(keepId)]);});});
 
 describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial rule survival, and pre-send CAS", () => {
   it("MF-01/13: persists once-rule obligation in trigger tx, converts to deferred when crossing 23:00 before final emit, drains immediately at 0ms when hasDue & nextWakeAt=null, and coalesces concurrent sync()", async () => {

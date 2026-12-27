@@ -4,7 +4,7 @@ import { InboxDoc, type ConversationId, type EntryId, type Harness, type Tx } fr
 import type { AssistantItemView, AssistantQuietHours, AssistantWatchRule } from "@kulo/protocol";
 import { isRecord } from "./core/validation.js";
 import {
-  AssistantDoc, ensureAssistantState, isAssistantAppActive, selectActiveAssistantItems,
+  AssistantDoc, ensureAssistantState, hasMutedAssistantApp, isAssistantAppActive, selectActiveAssistantItems,
   upsertAssistantCardInDoc, type AssistantDurableState,
 } from "./assistant-state.js";
 import { BackstageBudgetDoc } from "./backstage-review.js";
@@ -335,13 +335,13 @@ function areSupplementarySourceEpochsLive(
       const src = k.slice(10).trim();
       if (!src) continue;
       const base = src.includes(":") ? src.split(":")[0]! : src;
-      if ((!src.toLowerCase().startsWith("kulo:") && (!isAssistantAppActive(doc, src) || doc.mutedApps?.includes(base)))
+      if ((!src.toLowerCase().startsWith("kulo:") && (!isAssistantAppActive(doc, src) || hasMutedAssistantApp(doc.mutedApps, src, base)))
           || computeProactiveAuthEpoch(doc, state, rec.target, src) !== expectedVal) return false;
     } else if (k.startsWith("supp_obs:")) {
       const src = k.slice(9).trim();
       if (!src) continue;
       const base = src.includes(":") ? src.split(":")[0]! : src;
-      if ((!src.toLowerCase().startsWith("kulo:") && (!isAssistantAppActive(doc, src) || doc.mutedApps?.includes(base)))
+      if ((!src.toLowerCase().startsWith("kulo:") && (!isAssistantAppActive(doc, src) || hasMutedAssistantApp(doc.mutedApps, src, base)))
           || String(getObservedConnectorEpoch(harness, doc, src)) !== expectedVal) return false;
     }
   }
@@ -722,18 +722,27 @@ export async function commitProactiveWakeFailureOrCompensation(
     return Boolean(cur && (hasActiveInFlightBackstageReview(liveBudget, cur, nowMs)
       || hasPersistedBackstageReviewDecision(liveBudget, cur) || hasPersistedDeferredBackstageDraft(cur)));
   };
+  const isLivePublished = (r: ProactiveDeliveryRecord | undefined): r is ProactiveDeliveryRecord => Boolean(
+    r && (r.deliveryStatus === "published" || Boolean(r.publicationRef)) && r.reviewOutcome !== "cancelled"
+    && r.supersededAt === undefined && r.supersededByKey === undefined && r.title !== "[已删除]" && r.compensatedAt === undefined,
+  );
   const preRec = (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records?.[p.recKey];
   if (preRec && (preRec.deliveryStatus === "published" || Boolean(preRec.publicationRef)) && preRec.compensatedAt === undefined) {
-    if (!preRec.notificationPending || preRec.notifiedAt !== undefined) return { shouldNotify: false };
-    const obligationId = resolveDeliveryObligationId(preRec);
-    const notificationId = preRec.notificationId ?? `asst-pub:${obligationId}:${preRec.generation}`;
-    if (!preRec.notificationId) {
-      await harness.commit(async (tx) => {
-        const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
-        if (cur && cur.notificationPending && !cur.notifiedAt) cur.notificationId ??= notificationId;
-      }, ctx);
+    if (!isLivePublished(preRec) || !preRec.notificationPending || preRec.notifiedAt !== undefined) {
+      if (preRec.reviewOutcome === "cancelled") await harness.commit((tx) => settleEventReceipts(tx, p.receiptKeys ?? preRec.receiptKeys, p.now(), p.ruleIds, p.wakeId), ctx);
+      return { shouldNotify: false };
     }
-    return { shouldNotify: true, notificationId, identity: { obligationId, generation: preRec.generation, notificationId } };
+    return harness.commit(async (tx) => {
+      const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+      if (!isLivePublished(cur) || !cur.notificationPending || cur.notifiedAt !== undefined) {
+        if (cur?.reviewOutcome === "cancelled") await settleEventReceipts(tx, p.receiptKeys ?? cur.receiptKeys, p.now(), p.ruleIds, p.wakeId);
+        return { shouldNotify: false };
+      }
+      const obligationId = resolveDeliveryObligationId(cur), defId = `asst-pub:${obligationId}:${cur.generation}`;
+      const notificationId = cur.notificationId && !cur.notificationId.startsWith(`asst-pub:${obligationId}:`) ? cur.notificationId : defId;
+      if (cur.notificationId !== notificationId) cur.notificationId = notificationId;
+      return { shouldNotify: true, notificationId, identity: { obligationId, generation: cur.generation, notificationId } };
+    }, ctx);
   }
   if (p.track !== "requested") {
     return harness.commit(async (tx) => {
@@ -790,7 +799,8 @@ export async function commitProactiveWakeFailureOrCompensation(
     ensureAssistantState(doc);
     const rawTs = p.now(), curRec = deliveryDoc.records?.[p.recKey];
     const ts = curRec ? Math.max(rawTs, curRec.updatedAt ?? 0, curRec.createdAt ?? 0) : rawTs;
-    if (!curRec || curRec.reviewOutcome === "cancelled" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
+    if (!curRec || curRec.reviewOutcome === "cancelled" || curRec.supersededAt !== undefined || curRec.supersededByKey !== undefined
+        || curRec.title === "[已删除]" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
       if (curRec?.reviewOutcome === "cancelled") await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
       return { shouldNotify: false };
     }

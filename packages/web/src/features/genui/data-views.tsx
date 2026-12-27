@@ -3,6 +3,7 @@ import { Button, Checkbox, Pagination, SearchField, Table } from "@heroui/react"
 import { getUiTableRowIds, type UiValue } from "@kulo/protocol";
 import { AppModal } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
+import { isComposingKeyboardEvent } from "../shortcuts/shortcuts";
 
 export type DataColumn = { key: string; label: string };
 export type DataRow = Record<string, string | number | boolean | null>;
@@ -98,7 +99,7 @@ export function DataTable({ columns: cols, rows, caption, rowKey, selection: sel
       <div className={COL}>
         {paged && (
           <SearchField className="kulo-context-field" aria-label={t("筛选表格", "Filter table")} value={st.q} variant={v} onChange={(q) => patch({ q, p: 1 })} onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+            if (e.key !== "Enter" || isComposingKeyboardEvent(e)) return;
             e.preventDefault();
             e.stopPropagation();
           }}>

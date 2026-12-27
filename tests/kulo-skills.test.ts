@@ -307,9 +307,15 @@ describe("managed skills, presets & direct HTTP", () => {
     await f.mg("enable", { id });
     expect(await rev()).toBe(disabled.revision);
     writeSkill(f.dir, "sample", "Manual only.", "disable-model-invocation: true\n");
+    await f.skills.recordSyncedAgents([id], ["codex"]);
+    expect((await f.skills.snapshot()).skills.find(s => s.id === id)?.syncedAgents).toEqual(["codex"]);
     const manual = await f.mg("update", { id });
+    expect(manual.skills.find(s => s.id === id)?.syncedAgents).toEqual(["codex"]);
     expect(await rev()).toBe(manual.revision);
-    await f.mg("rollback", { id });
+    await f.skills.recordSyncedAgents([id], ["claude-code"]);
+    const rolled = await f.mg("rollback", { id });
+    expect(rolled.skills.find(s => s.id === id)?.syncedAgents).toEqual(["claude-code", "codex"]);
+    expect((await f.skills.describe(id, "chat")).syncedAgents).toEqual(["claude-code", "codex"]);
     expect(await rev()).toBe(manual.revision);
     const removed = await f.mg("remove", { id });
     expect(await rev()).toBe(removed.revision);

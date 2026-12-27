@@ -7,7 +7,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
   KULO_VERSION, isClusterTopology, isValidSpkiSha256,
   type ClusterConflictBackupNotice, type ClusterLocalStatusView, type ClusterSyncAvailableNotification,
-  type ClusterSyncStatus, type ClusterTopology, type DeviceChatInvitation, type DeviceInterconnectionView, type DevicePeerConfig,
+  type ClusterSyncStatus, type ClusterTopology, type DeviceChatInvitation, type DeviceInterconnectionView,
+  type DevicePeerConfig, type DeviceUpdateMode, type RemoteDeviceUpdateRequest,
+  type RemoteDeviceUpdateResult, type RemoteDeviceUpdateStatusReport,
 } from "@kulo/protocol";
 import { KuloEnvAgent } from "./agent.js";
 import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, ID_RE, isLoopbackSocket } from "./cluster-security.js";
@@ -77,6 +79,14 @@ export interface StartDevicePeerOptions {
   upgradeCheckIntervalMs?: number; standbyHost?: StandbyHostBridge; onClusterUpdate?: (config: DevicePeerConfig) => void;
   failoverProbeIntervalMs?: number; failoverOfflineThresholdMs?: number; failoverMinFailedRounds?: number;
   resumeGraceMs?: number; proxyConnectTimeoutMs?: number; onLog?: (message: string) => void;
+  updateMode?: DeviceUpdateMode;
+  onRemoteUpdate?: (
+    request: RemoteDeviceUpdateRequest,
+    ctx: {
+      signal: AbortSignal; hubOrigin: string; clientToken: string; spkiSHA256?: string; nodeId?: string;
+      configPath: string; reportStatus: (status: RemoteDeviceUpdateStatusReport) => void; closePeer: () => Promise<void>;
+    },
+  ) => Promise<RemoteDeviceUpdateResult>;
 }
 
 export async function startDevicePeer(cfgVal: DevicePeerConfig, options: StartDevicePeerOptions = {}): Promise<DevicePeerRuntime> {
@@ -566,6 +576,13 @@ async function listenDevicePeer(
       if (urls.length) void ep.probeClusterNode(urls, st.cfg.clientToken, undefined, { nodeId: nid }).then(({ url }) => switchPrimary(url, nid), () => switchPrimary(urls[0]!, nid));
     },
     onConnectionStateChange: (reg) => (reg ? clusterCtrl.resetFail() : sec.cancel()),
+    ...(opts.updateMode !== undefined && { updateMode: opts.updateMode }),
+    ...(opts.onRemoteUpdate && {
+      onRemoteUpdate: (request, ctx) => opts.onRemoteUpdate!(request, {
+        ...ctx, hubOrigin: st.hub.origin, clientToken: st.cfg.clientToken,
+        spkiSHA256: st.act.spkiSHA256, nodeId: st.act.nodeId, configPath: cfgPath, closePeer,
+      }),
+    }),
     ...(opts.heartbeatIdleMs !== undefined && { heartbeatIdleMs: opts.heartbeatIdleMs }),
     ...(opts.heartbeatTimeoutMs !== undefined && { heartbeatTimeoutMs: opts.heartbeatTimeoutMs }),
     onLog: opts.onLog,

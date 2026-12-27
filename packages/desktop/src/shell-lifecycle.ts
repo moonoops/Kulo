@@ -45,8 +45,8 @@ export function createDesktopIntentQueue() {
 
 export async function tryAttachExternalHostRuntime(dataDir: string, deps: {
   readToken?: (tokenPath: string) => string | undefined;
-  discover?: (stateDir: string, token: string) => Promise<{ url: URL } | undefined>;
-} = {}): Promise<{ url: string; token: string } | undefined> {
+  discover?: (stateDir: string, token: string) => Promise<{ url: URL; status?: { pid?: number } } | undefined>;
+} = {}): Promise<{ url: string; token: string; pid?: number } | undefined> {
   const paths = resolveDesktopRuntimePaths(dataDir);
   let token: string | undefined;
   try {
@@ -56,6 +56,10 @@ export async function tryAttachExternalHostRuntime(dataDir: string, deps: {
   try {
     const discover = deps.discover ?? (await import("@kulo/env/local-instance")).discoverKuloRuntime;
     const running = await discover(paths.stateDir, token);
-    return running ? { url: running.url.origin, token } : undefined;
+    if (!running) return undefined;
+    const pid = typeof running.status?.pid === "number" && Number.isSafeInteger(running.status.pid) && running.status.pid > 0
+      ? running.status.pid
+      : undefined;
+    return { url: running.url.origin, token, ...(pid !== undefined ? { pid } : {}) };
   } catch { return undefined; }
 }

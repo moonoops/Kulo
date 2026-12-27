@@ -335,6 +335,13 @@ describe("P0 chat admission checks", () => {
     for (const query of ["&projectId=" + id, "&topicId=" + topic.id, "&dataPolicy=device_only", "&data_policy=device_only"]) {
       expect(await upload(query)).toMatchObject({ status: 409, data: { code: "project_data_policy_unsupported" } });
     }
+    for (const dupQuery of ["&dataPolicy=public&dataPolicy=private", "&data_policy=public&data_policy=private", "&dataPolicy=public&data_policy=private"]) {
+      expect(await upload(dupQuery)).toMatchObject({ status: 400, data: { error: "重复的附件目标" } });
+    }
+    expect(await api.post("/api/uploads", { dataPolicy: "public", data_policy: "private", dataBase64: binary.toString("base64") }))
+      .toMatchObject({ status: 400, data: { error: "重复的附件目标" } });
+    expect(await api.post("/api/uploads?dataPolicy=public", { data_policy: "private", dataBase64: binary.toString("base64") }))
+      .toMatchObject({ status: 400, data: { error: "重复的附件目标" } });
     expect((await api.post("/api/uploads", { projectId: id, dataBase64: binary.toString("base64") })).status).toBe(409);
     expect((await api.post("/api/voice/transcribe", { assetId: asset.id, projectId: id })).status).toBe(409);
     expect((await api.post("/api/voice/calls", { topicId: "root", projectId: id, clientId: "web", commandId: "start" })).status).toBe(409);

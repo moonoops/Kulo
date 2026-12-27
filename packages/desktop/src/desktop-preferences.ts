@@ -3,12 +3,12 @@ import { isPlainObject, readSecureJsonFile, registerTrustedIpc, writeSecureFileS
 
 export type DesktopLocale = "zh-CN" | "en";
 export interface DesktopNotificationPreferences { enabled: boolean; sound: boolean; badge: boolean }
-export interface DesktopPreferences { backgroundRunning: boolean; notifications: DesktopNotificationPreferences; locale?: DesktopLocale }
-export interface DesktopPreferencesPatch { backgroundRunning?: boolean; notifications?: Partial<DesktopNotificationPreferences>; locale?: DesktopLocale }
+export interface DesktopPreferences { backgroundRunning: boolean; autoUpdate: boolean; notifications: DesktopNotificationPreferences; locale?: DesktopLocale }
+export interface DesktopPreferencesPatch { backgroundRunning?: boolean; autoUpdate?: boolean; notifications?: Partial<DesktopNotificationPreferences>; locale?: DesktopLocale }
 
 export const DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES: Readonly<DesktopNotificationPreferences> = Object.freeze({ enabled: true, sound: false, badge: true });
 export const DEFAULT_DESKTOP_PREFERENCES: Readonly<DesktopPreferences> = Object.freeze({
-  backgroundRunning: true, notifications: DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
+  backgroundRunning: true, autoUpdate: true, notifications: DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
 });
 export const DESKTOP_PREFERENCES_FILENAME = "desktop-preferences.json";
 export const DESKTOP_PREFERENCES_CHANNELS = {
@@ -16,12 +16,12 @@ export const DESKTOP_PREFERENCES_CHANNELS = {
 } as const;
 
 const NOTIF_KEYS = new Set(["enabled", "sound", "badge"]);
-const PATCH_KEYS = new Set(["backgroundRunning", "notifications", "locale"]);
-const STORED_KEYS = new Set(["formatVersion", "backgroundRunning", "notifications", "locale"]);
+const PATCH_KEYS = new Set(["backgroundRunning", "autoUpdate", "notifications", "locale"]);
+const STORED_KEYS = new Set(["formatVersion", "backgroundRunning", "autoUpdate", "notifications", "locale"]);
 
 export const isDesktopLocale = (v: unknown): v is DesktopLocale => v === "zh-CN" || v === "en";
 const clone = (v: DesktopPreferences): DesktopPreferences => ({
-  backgroundRunning: v.backgroundRunning, notifications: { ...v.notifications }, ...(v.locale ? { locale: v.locale } : {}),
+  backgroundRunning: v.backgroundRunning, autoUpdate: v.autoUpdate, notifications: { ...v.notifications }, ...(v.locale ? { locale: v.locale } : {}),
 });
 
 function parseNotif(raw: unknown, allowEmpty: boolean, invalidMsg: string, typeMsg: string): Partial<DesktopNotificationPreferences> {
@@ -44,6 +44,7 @@ export function parseDesktopPreferencesPatch(raw: unknown): DesktopPreferencesPa
   for (const [k, v] of Object.entries(raw)) {
     if (!PATCH_KEYS.has(k)) throw new Error("桌面偏好参数无效。");
     if (k === "backgroundRunning") { if (typeof v !== "boolean") throw new Error("后台运行配置必须是布尔值。"); patch.backgroundRunning = v; }
+    else if (k === "autoUpdate") { if (typeof v !== "boolean") throw new Error("自动更新配置必须是布尔值。"); patch.autoUpdate = v; }
     else if (k === "notifications") patch.notifications = parseNotif(v, false, "通知偏好参数无效。", "通知偏好配置必须是布尔值。");
     else if (!isDesktopLocale(v)) throw new Error("桌面语言偏好无效。");
     else patch.locale = v;
@@ -55,10 +56,11 @@ export function readDesktopPreferencesFile(file: string): DesktopPreferences {
   return readSecureJsonFile(file, 16 * 1024, "桌面偏好文件无效。", (raw) => {
     if (!isPlainObject(raw) || Object.keys(raw).some((k) => !STORED_KEYS.has(k))) throw new Error("桌面偏好格式无效。");
     if (raw.formatVersion !== undefined && raw.formatVersion !== 1) throw new Error("桌面偏好版本无效。");
-    if (typeof raw.backgroundRunning !== "boolean" || (raw.locale !== undefined && !isDesktopLocale(raw.locale))) throw new Error("桌面偏好内容无效。");
+    if (typeof raw.backgroundRunning !== "boolean" || (raw.autoUpdate !== undefined && typeof raw.autoUpdate !== "boolean") || (raw.locale !== undefined && !isDesktopLocale(raw.locale))) throw new Error("桌面偏好内容无效。");
     const notif = raw.notifications === undefined ? {} : parseNotif(raw.notifications, true, "桌面偏好格式无效。", "桌面偏好内容无效。");
     return {
       backgroundRunning: raw.backgroundRunning,
+      autoUpdate: raw.autoUpdate ?? true,
       notifications: { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES, ...notif },
       ...(raw.locale ? { locale: raw.locale } : {}),
     };
@@ -82,6 +84,7 @@ export function createDesktopPreferencesStore(opts: { dataDir: string; onChange?
       const p = parseDesktopPreferencesPatch(raw), locale = p.locale ?? cur.locale;
       const next: DesktopPreferences = {
         backgroundRunning: p.backgroundRunning ?? cur.backgroundRunning,
+        autoUpdate: p.autoUpdate ?? cur.autoUpdate,
         notifications: { ...cur.notifications, ...(p.notifications ?? {}) }, ...(locale ? { locale } : {}),
       };
       writeDesktopPreferencesFile(file, next);

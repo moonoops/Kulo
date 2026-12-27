@@ -176,6 +176,24 @@ describe("independent recovery manifests", () => {
     fs.unlinkSync(j(base.root, "external"));
     writeFile(j(base.root, ".env"), "DO_NOT_EXPORT=private");
     await rej(mkMan(base.root, "v2"), "私有");
+    fs.unlinkSync(j(base.root, ".env"));
+    for (const rel of [
+      "dist/.env", "dist/.env.local", "dist/.ENV", "dist/runtime-token",
+      "web/dist/credentials.json", "web/dist/Credentials.json",
+      "packages/sub/.npmrc", "sub/connection.json", "dist/.git/HEAD",
+    ]) {
+      writeFile(j(base.root, rel), "secret");
+      await rejCode(mkMan(base.root, "v2"), "private_release_content");
+      fs.rmSync(j(base.root, rel.endsWith("/HEAD") ? "dist/.git" : rel), { recursive: true, force: true });
+      const forged = structuredClone(base.manifest);
+      forged.files.push({ path: rel, kind: "file", size: 6, sha256: "b".repeat(64), executable: false });
+      forged.files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+      expect(() => validateReleaseManifest(forged)).toThrow(/私有配置/);
+    }
+    const symForged = structuredClone(base.manifest);
+    symForged.files.push({ path: "dist/sneaky-link", kind: "symlink", size: 7, sha256: "c".repeat(64), target: "../.env" });
+    symForged.files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+    expect(() => validateReleaseManifest(symForged)).toThrow(/私有配置/);
     const f2 = recFx();
     const p = await f2.pl("native");
     makeExecutable(p.root, "dist/helper");
@@ -1014,5 +1032,14 @@ describe("Hub restart auto-resume gate integration", () => {
     expect((await hub.retryTurn("root", "manual-retry")).retried).toBe(true);
     await hub.rootConversation.waitForIdle(rgCtx);
     expect(outbound).toBe(1);
+  });
+
+  it("rejects Object.prototype subcommand names in runRecoveryCli with invalid_arguments", async () => {
+    const f = await initFx("proto-cli");
+    for (const badCmd of ["toString", "constructor", "valueOf", "hasOwnProperty", "__proto__", "prototype"]) {
+      const res = await cli(badCmd, "--data-dir", f.dataDir);
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.output)).toMatchObject({ error: { code: "invalid_arguments" } });
+    }
   });
 });

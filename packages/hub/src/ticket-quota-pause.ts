@@ -703,7 +703,7 @@ export class TicketStagedApplyService {
       if (params.originConversationId !== undefined && TD.originConvIdOf(t) !== params.originConversationId) {
         fail(403, "ticket_scope_denied", "不能跨会话合并其他对话的任务变更。");
       }
-      const priorCmd = snap?.processedCommands?.[cleanCmdId];
+      const priorCmd = S.ownRecordValue(snap?.processedCommands, cleanCmdId);
       if (priorCmd && (priorCmd.ticketId !== t.id || priorCmd.action !== "apply_staged")) {
         DR.legacyDeliveryConflict();
       }

@@ -116,4 +116,56 @@ describe("device topology", () => {
     expect(qa('[role="listitem"]')).toHaveLength(2);
     expect(qa("button", details())).toHaveLength(0);
   });
+
+  it("shows Kulo version and upgrade controls for computers only, never mobile or watch", async () => {
+    const action = vi.fn();
+    const olderPeer = peer("Worker", { kuloVersion: "0.1.9", updateMode: "peer-bundle", remoteUpdateCapable: true });
+    const offlinePeer = peer("OfflineBox", { status: "offline", kuloVersion: "0.1.8", updateMode: "peer-bundle", remoteUpdateCapable: true });
+    const updatingPeer = peer("BusyBox", {
+      kuloVersion: "0.1.9", updateMode: "headless-runtime", remoteUpdateCapable: true,
+      updateStatus: { state: "downloading", targetVersion: "0.2.1", downloadedBytes: 50, totalBytes: 100, updatedAt: Date.now() },
+    });
+    const android = peer("Pixel", { deviceKind: "android", kuloVersion: "0.1.0", remoteUpdateCapable: true });
+    const view = makeDeviceView(
+      [
+        { ...host, kuloVersion: "0.2.0", updateMode: "desktop", remoteUpdateCapable: true },
+        olderPeer, offlinePeer, updatingPeer, phone, watch, android,
+      ],
+      { hubVersion: "0.2.0", latestRelease: { version: "0.2.1", checkedAt: Date.now() } },
+    );
+
+    await show(view, action);
+    // Primary computer shows version and upgrade button to latestRelease.
+    expect(details().textContent).toContain("Kulo 版本");
+    expect(details().textContent).toContain("v0.2.0");
+    await click("升级至 v0.2.1");
+    expect(action).toHaveBeenCalledWith(expect.objectContaining({ id: "host" }), "update");
+
+    // Older peer-bundle node shows sync button to hubVersion.
+    await click("查看Worker详情");
+    expect(details().textContent).toContain("v0.1.9");
+    await click("同步至 v0.2.0");
+    expect(action).toHaveBeenCalledWith(olderPeer, "update");
+
+    // Updating node shows real progress text and no duplicate button.
+    await click("查看BusyBox详情");
+    expect(details().textContent).toContain("正在下载 v0.2.1 (50%)");
+
+    // Offline computer keeps persisted version with no upgrade button.
+    await click("查看OfflineBox详情");
+    expect(details().textContent).toContain("v0.1.8");
+    expect(details().textContent).not.toContain("同步至");
+    expect(details().textContent).not.toContain("升级至");
+
+    // Mobile & Watch must never show Kulo version or upgrade controls.
+    for (const dev of [phone, watch, android]) {
+      await click(`查看${dev.name}详情`);
+      expect(details().textContent).not.toContain("Kulo 版本");
+      expect(details().textContent).not.toContain("升级至");
+      expect(details().textContent).not.toContain("同步至");
+      await click(`${dev.name}操作`);
+      expect(qa('[role="menuitem"]').map((m) => m.textContent).join(" ")).not.toContain("升级");
+      await click(`${dev.name}操作`);
+    }
+  });
 });

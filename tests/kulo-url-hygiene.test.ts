@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { AssistantEntry, type ConversationView, type EntryRecord } from "@earendil-works/pi-durable";
 import { sanitizeMarkdownTrackingLinks, stripTrackingParamsFromUrl } from "@kulo/protocol";
 import { normalizeWebSourceUrl } from "../packages/hub/src/web-content.js";
+import { isLoopbackHost, isNonPublicUrl, validateTargetUrl } from "../packages/hub/src/net-policy.js";
 import { selectCitedSources } from "../packages/hub/src/search-sources.js";
 import { extractDisplayMessages, extractLiveState } from "../packages/hub/src/hub-display-projection.js";
+import { selectContentEncoding } from "../packages/hub/src/http/static-assets.js";
 import { indexMessageSources, safeSourceUrl, shouldRenderCitationPill } from "../packages/web/src/features/chat/citation-sources.js";
 
 describe("URL tracking parameter hygiene and 4-way citation symmetry", () => {
@@ -91,5 +93,33 @@ describe("URL tracking parameter hygiene and 4-way citation symmetry", () => {
       },
     } as unknown as ConversationView;
     expect(extractLiveState(liveView).streamingText).toBe(`Streaming ([reuters.com](${cleanHubUrl}))`);
+  });
+
+  it("rejects malformed or out-of-range Accept-Encoding qvalues per RFC 9110 §12.4.2", () => {
+    expect(selectContentEncoding("br, gzip")).toBe("br");
+    expect(selectContentEncoding("br;q=0, gzip;q=1")).toBe("gzip");
+    expect(selectContentEncoding("br;q=abc, gzip;q=1")).toBe("gzip");
+    expect(selectContentEncoding("br;q=1.5, gzip;q=1")).toBe("gzip");
+    expect(selectContentEncoding("br;q=-1, gzip;q=0.5")).toBe("gzip");
+    expect(selectContentEncoding("br;q=0.1234, gzip;q=0.5")).toBe("gzip");
+    expect(selectContentEncoding("br;q=, gzip;q=0.25")).toBe("gzip");
+    expect(selectContentEncoding("br;q=1;q=abc, gzip;q=0.5")).toBe("gzip");
+    expect(selectContentEncoding("br;q=abc, gzip;q=1.001")).toBeNull();
+  });
+
+  it("blocks multiple trailing dots and empty DNS labels symmetrically across safeSourceUrl, normalizeWebSourceUrl and net-policy", () => {
+    for (const blocked of [
+      "https://localhost./x", "https://localhost../x", "https://printer.local./x", "https://printer.local../x",
+      "https://api.internal../x", "https://router.lan../x", "https://svc.home../x", "https://example..com/x",
+    ]) {
+      expect(safeSourceUrl(blocked)).toBeUndefined();
+      expect(normalizeWebSourceUrl(blocked)).toBeUndefined();
+      expect(isNonPublicUrl(blocked)).toBe(true);
+      expect(() => validateTargetUrl(blocked, { allowHttp: false, allowPrivateNetwork: false, blockCloudMetadata: true })).toThrow();
+    }
+    expect(isLoopbackHost("localhost.")).toBe(true);
+    expect(isLoopbackHost("localhost..")).toBe(true);
+    expect(() => validateTargetUrl("https://router.local../x", { allowHttp: false, allowPrivateNetwork: false, blockCloudMetadata: true }))
+      .toThrowError(expect.objectContaining({ code: "http_ssrf_blocked" }));
   });
 });

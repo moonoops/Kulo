@@ -64,6 +64,7 @@ export function createHostController(cfg: {
   let restarting: Promise<void> | undefined, unlock: ReturnType<typeof createCliDataUnlock> | undefined;
   let clusterP: Promise<{ mod: ClusterMod; paths: ClusterPaths; protectedPaths: string[] }> | undefined;
   const log = cfg.onLog ?? ((m: string) => console.log(m));
+  const install = cfg.envMod.detectRuntimeInstallMode(import.meta.url);
   const publicIngress = new cfg.envMod.PublicIngressManager({ stateDir: cfg.stateDir, onLog: cfg.onLog });
   const claimOwner = () => (owner ??= cfg.envMod.claimKuloRuntime(cfg.stateDir));
 
@@ -110,6 +111,16 @@ export function createHostController(cfg: {
       nextServer = await startKuloHubServer(nextHub, {
         runtimeOwner: owner, publicIngress, clusterPaths,
         clusterKeyStore: cfg.keyStore,
+        localUpdateMode: install.mode,
+        ...(install.appRoot ? { updateTrustDir: install.appRoot } : {}),
+        ...(install.mode === "headless-runtime" && install.appRoot && install.installRoot ? {
+          localHeadlessInstall: {
+            appRoot: install.appRoot,
+            installRoot: install.installRoot,
+            dataDir: cfg.dataDir,
+            closeRuntime: close,
+          },
+        } : {}),
         dataRestart: {
           close: async () => {
             await roles?.settled();
@@ -148,6 +159,32 @@ export function createHostController(cfg: {
       ...(cfg.hosted ? { configPath: cfg.peerConfigPath } : {}),
       protectedPaths: [cfg.stateDir, ...protectedPaths], standbyHost: mod.createStandbyHostBridge({ paths }),
       ...(cfg.allowRoleSwitch ? { roleTransitions: roles } : {}), onLog: log,
+      updateMode: install.mode,
+      ...(install.mode === "headless-runtime" && install.appRoot && install.installRoot ? {
+        onRemoteUpdate: async (req, ctx) => {
+          if (req.mode !== "official") {
+            return { status: "failed", errorCode: "update_unsupported", error: "无头主机仅支持使用官方签名发布源升级。" };
+          }
+          const trust = await cfg.envMod.loadReleaseUpdateTrust(install.appRoot!).catch(() => null);
+          if (!trust) {
+            return { status: "failed", errorCode: "update_unconfigured", error: "此主机未配置在线更新信任信息。" };
+          }
+          void cfg.envMod.applyHeadlessRuntimeRemoteUpdate({
+            appRoot: install.appRoot!,
+            installRoot: install.installRoot!,
+            dataDir: cfg.dataDir,
+            signal: ctx.signal,
+            onStatus: ctx.reportStatus,
+            closeRuntime: close,
+            restart: () => cfg.envMod.restartHeadlessProcess({ installRoot: install.installRoot! }),
+          }).catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : "远程升级失败。";
+            log(`远程升级失败：${msg}`);
+            ctx.reportStatus({ state: "error", ...(req.expectedVersion ? { targetVersion: req.expectedVersion } : {}), error: msg.slice(0, 2000) });
+          });
+          return { status: "accepted", version: KULO_VERSION, ...(req.expectedVersion ? { targetVersion: req.expectedVersion } : {}) };
+        },
+      } : {}),
     });
     token = peer.authToken ?? token; port = peer.port; cfg.onPort?.(port);
     return peer;

@@ -44,7 +44,8 @@ Use this EXACT format:
 - [Issues preventing progress, if any]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- **[Decision]**: [Brief rationale, dependencies, and exact date/amount base]
+- **[Cancelled or superseded item]** *(cancelled/superseded)*: [Reason or replacement — carry forward across summaries so cancelled items never become active again]
 
 ## Next Steps
 1. [Ordered list of what should happen next]
@@ -353,8 +354,12 @@ export function summaryRequestBudget(options: Pick<RedactedCompactionControllerO
   const policy = computeAgentContextThresholds(options.getCompactionConfig?.() ?? DEFAULT_COMPACTION_CONFIG,
     { ...model, id: agent.model?.modelId ?? model.id }, agent.compaction);
   const ratio = Math.max(1, options.wireRatio?.(+cid, model) ?? 1);
+  const limit = Math.floor(policy.blocking / ratio);
+  const minReserve = Math.min(4_096, Math.floor(policy.reserveTokens / 2));
+  const postLimit = Math.max(limit, Math.floor((policy.window - minReserve) / ratio));
   return {
-    limit: Math.floor(policy.blocking / ratio),
+    limit,
+    postLimit,
     output: (messages: readonly Message[]) => fitGenerationRequest(messages, model, policy, ratio).maxTokens,
   };
 }

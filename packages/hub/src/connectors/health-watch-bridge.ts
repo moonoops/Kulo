@@ -3,10 +3,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, Harness } from "@earendil-works/pi-durable";
 import { APPLE_HEALTH_DAILY_METRIC_KEYS_V2, escapeUntrustedText, safeJsonForXmlTag, type AssistantWatchRule } from "@kulo/protocol";
 import {
-  AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, isAssistantSourceEnabled, situationIdFromKey,
+  AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, hasMutedAssistantApp, isAssistantSourceEnabled, situationIdFromKey,
 } from "../assistant-state.js";
 import {
-  canAdmitHealthWatchRules, isAppleHealthWatchApp, isWithinQuietHours, matchHealthWatchRules,
+  isAppleHealthWatchApp, isWithinQuietHours, matchHealthWatchRules,
   readCommittedHealthWatchRuleIds, type ExecuteProactiveWakeInput, type ExecuteProactiveWakeOutcome,
 } from "../assistant-proactive.js";
 import type { StoredAssistantEvent } from "../assistant-ledger.js";
@@ -131,7 +131,7 @@ const isMetadataName = (name: string) => name.length <= 80 && (/^\p{L}+(?:[_-]\p
 function docBlockReason(doc: Awaited<ReturnType<HealthWatchBridgeHost["harness"]["snapshot"]>> | undefined, now: number) {
   if (!doc || !isAssistantSourceEnabled(doc as never, APP_ID)) return "source_disabled" as const;
   const d = doc as { mutedApps?: string[]; quietHours?: Parameters<typeof isWithinQuietHours>[0] & { allowWatchRules?: boolean } };
-  if (d.mutedApps?.includes(APP_ID)) return "muted" as const;
+  if (hasMutedAssistantApp(d.mutedApps, APP_ID)) return "muted" as const;
   if (d.quietHours?.allowWatchRules !== true && isWithinQuietHours(d.quietHours, now)) return "suppressed_quiet" as const;
   return undefined;
 }
@@ -197,6 +197,8 @@ export class HealthWatchBridge {
     const byTopic = groupBy(allMatched.filter((r) => !eventLog.hasDelivered(keyFor(r.id), revision)), (r) => r.targetTopicId ?? "root");
     if (!byTopic.size && !confirmedTopics.size) return { status: "deduplicated", wokenCount: 0 };
 
+    let sawDeduplicated = false;
+    let lastBlockStatus: "source_disabled" | "muted" | "suppressed_quiet" | "ignored_cleared" | undefined;
     for (const [topicId, pendingRules] of byTopic) {
       const situationKey = `${occurrence}:${topicId}:ep:${event.clearEpoch}`, situationId = situationIdFromKey(situationKey);
       const execute = (matchedRules: AssistantWatchRule[]) => {
@@ -223,8 +225,9 @@ export class HealthWatchBridge {
       let matchedRules = pendingRules, outcome = await execute(matchedRules);
       if (outcome.status === "health_rules_changed") {
         const fresh = await harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT), retryAt = (this.#host.now ?? Date.now)();
-        if (!isHealthEpochCurrent() || docBlockReason(fresh, retryAt)
-          || canAdmitHealthWatchRules(fresh!, matchedRules, [syntheticEvent], topicId, retryAt)) continue;
+        if (!isHealthEpochCurrent()) { lastBlockStatus = "ignored_cleared"; continue; }
+        const retryBlocked = docBlockReason(fresh, retryAt);
+        if (retryBlocked) { lastBlockStatus = retryBlocked; continue; }
         const ids = new Set(matchedRules.map((r) => r.id));
         matchedRules = matchHealthWatchRules(fresh!.watchRules, [syntheticEvent], retryAt).filter((r) =>
           ids.has(r.id) && (r.targetTopicId ?? "root") === topicId && !eventLog.hasDelivered(keyFor(r.id), revision),
@@ -232,12 +235,18 @@ export class HealthWatchBridge {
         if (!matchedRules.length) continue;
         outcome = await execute(matchedRules);
       }
-      if (outcome.status === "deduplicated") await recoverReceipts(topicId);
+      if (outcome.status === "deduplicated") {
+        sawDeduplicated = true;
+        await recoverReceipts(topicId);
+      }
       if (outcome.status !== "woken" && outcome.status !== "fallback_notified") continue;
       confirmedTopics.add(outcome.topicId);
       for (const id of ("deliveredRuleIds" in outcome ? outcome.deliveredRuleIds : undefined) ?? matchedRules.map((r) => r.id)) {
         record(outcome.topicId, id);
       }
+    }
+    if (!confirmedTopics.size) {
+      return { status: sawDeduplicated ? "deduplicated" : (lastBlockStatus ?? "no_match"), wokenCount: 0 };
     }
     return { status: "dispatched", wokenCount: confirmedTopics.size };
   }

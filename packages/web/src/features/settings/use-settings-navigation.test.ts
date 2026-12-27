@@ -76,12 +76,13 @@ describe("settings save activity and navigation guard", () => {
   it("loads desktop preferences, saves patches, retries failures, syncs external changes", async () => {
     vi.useRealTimers();
     let listener: ((prefs: DesktopPreferences) => void) | undefined;
-    let stored: DesktopPreferences = { backgroundRunning: true, notifications: { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES } };
+    let stored: DesktopPreferences = { backgroundRunning: true, autoUpdate: true, notifications: { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES } };
     const bridge: DesktopPreferencesBridge = {
       get: vi.fn(async () => ({ ...stored, notifications: { ...stored.notifications } })),
       set: vi.fn(async (patch) => {
         stored = {
           backgroundRunning: patch.backgroundRunning ?? stored.backgroundRunning,
+          autoUpdate: patch.autoUpdate ?? stored.autoUpdate,
           notifications: { ...stored.notifications, ...(patch.notifications ?? {}) },
           ...(patch.locale ? { locale: patch.locale } : {}),
         };
@@ -97,7 +98,7 @@ describe("settings save activity and navigation guard", () => {
     await Promise.resolve();
     await Promise.resolve();
     const loaded = renderPrefs();
-    mo(loaded, { loading: false, error: null, preferences: { backgroundRunning: true, notifications: { enabled: true, sound: false, badge: true } } });
+    mo(loaded, { loading: false, error: null, preferences: { backgroundRunning: true, autoUpdate: true, notifications: { enabled: true, sound: false, badge: true } } });
 
     await loaded.setBackgroundRunning(false);
     expect(bridge.set).toHaveBeenCalledWith({ backgroundRunning: false });
@@ -110,7 +111,7 @@ describe("settings save activity and navigation guard", () => {
     await renderPrefs().retry();
     mo(renderPrefs(), { error: null, preferences: { notifications: { enabled: true, sound: true, badge: false } } });
 
-    listener?.({ backgroundRunning: true, notifications: { enabled: false, sound: false, badge: true }, locale: "en" });
-    eq(renderPrefs().preferences, { backgroundRunning: true, notifications: { enabled: false, sound: false, badge: true }, locale: "en" });
+    listener?.({ backgroundRunning: true, autoUpdate: true, notifications: { enabled: false, sound: false, badge: true }, locale: "en" });
+    eq(renderPrefs().preferences, { backgroundRunning: true, autoUpdate: true, notifications: { enabled: false, sound: false, badge: true }, locale: "en" });
   });
 });

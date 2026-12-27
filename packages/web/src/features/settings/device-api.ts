@@ -126,6 +126,8 @@ export const deviceApi = {
   trustLocalSshHost: post<{ alias: string; fingerprint: string }, { alias: string; hostname: string; port: number; fingerprint: string }>(`${B}/ssh/local-hosts/trust`),
   rename: (id: string, name: string) => rest.patch<Dev>(idUrl(id), { name }),
   remove: (id: string, force = false) => rest.del<void>(idUrl(id, force ? "?force=true" : "")),
+  checkUpdates: () => rest.post<{ hubVersion: string; latestRelease?: P.HubLatestReleaseInfo; unconfigured?: boolean; view: Dev }>(`${B}/check-updates`, {}),
+  updateDevice: (id: string, force = false) => rest.post<{ ok: true; status: "accepted" | "up-to-date"; targetVersion?: string; view: Dev }>(idUrl(id, "/update"), { force }),
   join: (input: string, force = false, token?: string, s?: S, id?: string) =>
     transition("join", "joined", { input, force, ...(token && { token }) }, s, id).then(() => undefined),
   leave: (s?: S) => transition("leave", "hub", {}, s).then(() => undefined),
@@ -140,20 +142,58 @@ export function buildDeviceSshAddRequest(f: { connectionId?: string; sshConfigHo
   const rootDir = f.rootDir.trim();
   return { ...(connectionId ? { connectionId } : { sshConfigHost }), ...(name && { name }), ...(rootDir && { rootDir }) };
 }
-export function isShareableHubUrl(value: string): boolean {
-  try {
-    const u = new URL(value);
-    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-    const local = /^(?:(?:.+\.)?localhost$|0\.0\.0\.0$|::1?$|127\.|::ffff:(?:127\.|7f))/.test(h);
-    return /^https?:$/.test(u.protocol) && !u.username && !u.password && !u.search && !u.hash
-      && u.port !== "0" && (u.pathname === "/" || !u.pathname) && !local;
-  } catch { return false; }
-}
-
 const ipv4 = (a: string) => {
   const p = /^\d{1,3}(\.\d{1,3}){3}$/.test(a) ? a.split(".").map(Number) : undefined;
   return p?.every((n) => n <= 255) ? p : undefined;
 };
+function parseCanonicalIpv6(h: string): number[] | undefined {
+  if (!h.includes(":")) return undefined;
+  const halves = h.split("::");
+  if (halves.length > 2) return undefined;
+  const [left, right] = halves;
+  const l = left ? left.split(":") : [];
+  const r = right !== undefined ? (right ? right.split(":") : []) : [];
+  const popV4 = (parts: string[]) => {
+    if (!parts.length || !parts[parts.length - 1]!.includes(".")) return true;
+    const q = ipv4(parts.pop()!);
+    if (!q) return false;
+    parts.push(((q[0]! << 8) | q[1]!).toString(16), ((q[2]! << 8) | q[3]!).toString(16));
+    return true;
+  };
+  if (!popV4(right !== undefined ? r : l)) return undefined;
+  const fill = right !== undefined ? 8 - l.length - r.length : 0;
+  if ((right !== undefined && fill < 1) || (right === undefined && l.length !== 8)) return undefined;
+  const groups = [...l, ...Array<string>(fill).fill("0"), ...r];
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  return groups.map((g) => parseInt(g, 16));
+}
+function isLocalOrUnspecifiedHost(h: string): boolean {
+  if (!h || /^(?:.+\.)?localhost$/.test(h)) return true;
+  const v4 = ipv4(h);
+  if (v4) return v4[0] === 0 || v4[0] === 127;
+  if (h.includes(":")) {
+    const g = parseCanonicalIpv6(h);
+    if (!g) return true;
+    const zeroPrefix = (n: number) => g.slice(0, n).every((x) => x === 0);
+    if (zeroPrefix(8) || (zeroPrefix(7) && g[7] === 1)) return true;
+    const embeddedV4 = (zeroPrefix(5) && g[5] === 0xffff) || zeroPrefix(6)
+      || (zeroPrefix(4) && g[4] === 0xffff && g[5] === 0)
+      || (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0));
+    if (embeddedV4) {
+      const firstOctet = g[6]! >> 8;
+      if (firstOctet === 0 || firstOctet === 127) return true;
+    }
+  }
+  return false;
+}
+export function isShareableHubUrl(value: string): boolean {
+  try {
+    const u = new URL(value);
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    return /^https?:$/.test(u.protocol) && !u.username && !u.password && !u.search && !u.hash
+      && u.port !== "0" && (u.pathname === "/" || !u.pathname) && !isLocalOrUnspecifiedHost(h);
+  } catch { return false; }
+}
 function addrPriority(a: string): number {
   const p = ipv4(a);
   if (!p) return a.includes(":") ? (/^(fe[89ab]|::1$)/i.test(a) ? 4 : 3) : 5;
@@ -170,7 +210,7 @@ export function deviceAddresses(addresses: readonly string[]) {
 export function shareableInvitationOrigin(raw: string): string | undefined {
   if (!isShareableHubUrl(raw)) return;
   const u = new URL(raw);
-  if (u.hostname.endsWith(".") && isPeer({ route: "public", origin: u.origin })) u.hostname = u.hostname.slice(0, -1);
+  if (u.hostname.endsWith(".") && isPeer({ route: "public", origin: u.origin })) u.hostname = u.hostname.replace(/\.+$/, "");
   return u.origin;
 }
 export function deviceInvitationAddresses(view: P.DeviceInterconnectionView) {

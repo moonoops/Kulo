@@ -8,7 +8,7 @@ import { standaloneFunctionSource } from "./worker-supervisor.js";
 const BWRAP_PATHS = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
 const SYS_DIRS = ["/usr", "/bin", "/sbin", "/lib", "/lib64"];
 const ETC_BINDS = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/ssl", "/etc/ca-certificates"];
-const RESTRICTED_IP_RE = /^(?:127\.|0\.0\.0\.0$|::$|::1$|10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|fe[89ab]|f[cd]|ff)/;
+const RESTRICTED_IP_RE = /^(?:127\.|0\.|::1?$|10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|fe[89ab]|f[cd]|ff)/;
 const bubblewrap = () => BWRAP_PATHS.find((c) => fs.existsSync(c));
 const setenvArgs = (env: Record<string, string>) => Object.entries(env).flatMap(([k, v]) => ["--setenv", k, v]);
 let isolationAvailable: boolean | undefined;
@@ -107,9 +107,44 @@ export function buildLinuxSandboxArguments(
   return args;
 }
 
+function normalizeLinuxProxyAddress(value: string): string {
+  let s = value.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+  if (!s.includes(":")) return s;
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon >= 0 && s.includes(".", lastColon)) {
+    const v4 = s.slice(lastColon + 1).split(".");
+    if (v4.length === 4 && v4.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)) {
+      const hi = ((Number(v4[0]) << 8) | Number(v4[1])).toString(16);
+      const lo = ((Number(v4[2]) << 8) | Number(v4[3])).toString(16);
+      s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+    }
+  }
+  const halves = s.split("::");
+  if (halves.length <= 2) {
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+    const missing = halves.length === 2 ? 8 - left.length - right.length : 0;
+    const parts = halves.length === 2 ? [...left, ...Array<string>(Math.max(0, missing)).fill("0"), ...right] : left;
+    if (missing >= 0 && parts.length === 8 && parts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+      const g = parts.map((p) => Number.parseInt(p, 16));
+      const toV4 = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+      const z5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+      if (z5 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return g[7] === 0 ? "::" : "::1";
+      if (z5 && (g[5] === 0xffff || g[5] === 0)) return toV4(g[6]!, g[7]!);
+      if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return toV4(g[6]!, g[7]!);
+      if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return toV4(g[6]!, g[7]!);
+      if (g[0] === 0x2002) return toV4(g[1]!, g[2]!);
+      return g.map((x) => x.toString(16).padStart(4, "0")).join(":");
+    }
+  }
+  return s.replace(/^::ffff:/, "");
+}
+
 export function isRestrictedLinuxProxyAddress(value: string, hostAddresses: ReadonlySet<string> = new Set()): boolean {
-  const address = value.toLowerCase().replace(/^::ffff:/, "").replace(/^\[|\]$/g, "");
-  return hostAddresses.has(address) || RESTRICTED_IP_RE.test(address);
+  const address = normalizeLinuxProxyAddress(value);
+  if (hostAddresses.has(address) || RESTRICTED_IP_RE.test(address)) return true;
+  for (const h of hostAddresses) if (normalizeLinuxProxyAddress(h) === address) return true;
+  return false;
 }
 
 async function linuxInside(): Promise<void> {
@@ -148,9 +183,38 @@ async function linuxOutside(): Promise<void> {
   };
   let proxy: import("node:http").Server | undefined, dev: import("node:net").Server | undefined;
   if (!config.offline) {
-    const norm = (v: string) => v.toLowerCase().replace(/^::ffff:/, "").replace(/^\[|\]$/g, "");
+    const norm = (v: string) => {
+      let s = v.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+      if (!s.includes(":")) return s;
+      const lc = s.lastIndexOf(":");
+      if (lc >= 0 && s.includes(".", lc)) {
+        const v4 = s.slice(lc + 1).split(".");
+        if (v4.length === 4 && v4.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)) {
+          s = `${s.slice(0, lc + 1)}${((Number(v4[0]) << 8) | Number(v4[1])).toString(16)}:${((Number(v4[2]) << 8) | Number(v4[3])).toString(16)}`;
+        }
+      }
+      const halves = s.split("::");
+      if (halves.length <= 2) {
+        const left = halves[0] ? halves[0].split(":") : [];
+        const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+        const missing = halves.length === 2 ? 8 - left.length - right.length : 0;
+        const parts = halves.length === 2 ? [...left, ...Array<string>(Math.max(0, missing)).fill("0"), ...right] : left;
+        if (missing >= 0 && parts.length === 8 && parts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+          const g = parts.map((p) => Number.parseInt(p, 16));
+          const toV4 = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+          const z5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+          if (z5 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return g[7] === 0 ? "::" : "::1";
+          if (z5 && (g[5] === 0xffff || g[5] === 0)) return toV4(g[6]!, g[7]!);
+          if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return toV4(g[6]!, g[7]!);
+          if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return toV4(g[6]!, g[7]!);
+          if (g[0] === 0x2002) return toV4(g[1]!, g[2]!);
+          return g.map((x) => x.toString(16).padStart(4, "0")).join(":");
+        }
+      }
+      return s.replace(/^::ffff:/, "");
+    };
     const hostAddrs = new Set(Object.values(os.networkInterfaces()).flatMap((l) => (l ?? []).map((a) => norm(a.address))));
-    const hostRe = /^(?:127\.|0\.0\.0\.0$|::$|::1$|169\.254\.|fe[89ab])/;
+    const hostRe = /^(?:127\.|0\.|::1?$|169\.254\.|fe[89ab])/;
     const lanRe = /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|f[cd]|ff)/;
     const resolveDest = async (hostname: string, port: number) => {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid proxy destination");

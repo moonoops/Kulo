@@ -237,7 +237,7 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/settings/rollback", (c) => c.hub.rollbackSettings(
     Number(c.body.toRevision), Number(c.body.expectedGlobalRevision), undefined,
     { allowTrustModeChange: c.authority.hasOwnerHubControl && !c.authority.isSshPrincipal },
-  ), { json: "any" }],
+  ), { json: "obj" }],
   ["POST", "/api/settings/:block", (c) => {
     const block = c.params.block! as P.SettingsBlockName;
     if (!VALID_BLOCKS.has(block)) return jsonResponse(404, { error: `Unknown settings block '${block}'` });
@@ -250,7 +250,7 @@ const router = createHubRouter<HubHttpRouteContext>([
       }
     }
     return c.hub.updateSettingsBlock(block, Number(c.body.expectedRevision), c.body.value, undefined, { ownerId: c.authority.principalId });
-  }, { json: "any" }],
+  }, { json: "obj" }],
   ["GET", "/api/personality", (c) => pers(c).snapshot()],
   ["POST", "/api/personality/settings", (c) => pers(c).updateSettings(Number(c.body.expectedRevision), c.body), { json: "obj" }],
   ["GET", "/api/personality/identity", (c) => {
@@ -277,12 +277,12 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/identity/save", (c) => {
     const hooks = buildWebPrefsLockHooks(c, "write");
     return hooks ? idf(c).saveProactivePreferences(c.body, hooks) : idf(c).save(c.body);
-  }, { json: "any" }],
+  }, { json: "obj" }],
   ["POST", "/api/identity/rollback", (c) => {
     const hooks = buildWebPrefsLockHooks(c, "rollback");
     return hooks ? idf(c).rollbackProactivePreferences(c.body, hooks) : idf(c).rollback(c.body);
-  }, { json: "any" }],
-  ["POST", "/api/model/probe", (c) => c.hub.probeModel(c.body as unknown as P.ModelProbeRequest), { json: "any" }],
+  }, { json: "obj" }],
+  ["POST", "/api/model/probe", (c) => c.hub.probeModel(c.body as unknown as P.ModelProbeRequest), { json: "obj" }],
   ["GET", "/api/providers", async (c) => ({
     providers: await c.hub.listProviders(),
     presets: MAINSTREAM_PROVIDER_PRESETS.map(({ id, name, api, baseUrl }) => ({ id, name, api, baseUrl })),
@@ -297,7 +297,7 @@ const router = createHubRouter<HubHttpRouteContext>([
       baseUrl: readNonEmptyString(b.baseUrl), apiKey: readNonEmptyString(b.apiKey),
       refreshMetadata: b.refreshMetadata === true ? true : undefined,
     }));
-  }, { json: "any" }],
+  }, { json: "obj" }],
   ["POST", "/api/providers/resolve-model", (c) => {
     const b = c.body as Partial<P.ResolveModelMetadataRequest>;
     const modelId = readNonEmptyString(b.modelId);
@@ -307,7 +307,7 @@ const router = createHubRouter<HubHttpRouteContext>([
       modelId, api: b.api, providerId: readNonEmptyString(b.providerId), preset: readNonEmptyString(b.preset),
       baseUrl: readNonEmptyString(b.baseUrl), refreshMetadata: b.refreshMetadata === true ? true : undefined,
     }));
-  }, { json: "any" }],
+  }, { json: "obj" }],
   ["GET", "/api/providers/oauth/:sessionId", (c) => {
     const session = c.hub.getProviderOAuth(c.params.sessionId!);
     return session ? { session } : jsonResponse(404, { error: "OAuth session not found" });
@@ -317,14 +317,14 @@ const router = createHubRouter<HubHttpRouteContext>([
       c.params.sessionId!, typeof c.body.promptId === "string" ? c.body.promptId : undefined,
       typeof c.body.value === "string" ? c.body.value : String(c.body.value ?? ""),
     ),
-  }), { json: "any" }],
+  }), { json: "obj" }],
   ["POST", "/api/providers/oauth/:sessionId/cancel", (c) => {
     const session = c.hub.cancelProviderOAuth(c.params.sessionId!);
     return session ? { session } : jsonResponse(404, { error: "OAuth session not found" });
   }],
   ["POST", "/api/providers/:id/api-key", async (c) => ({
     provider: await c.hub.setProviderApiKey(c.params.id!, typeof c.body.apiKey === "string" ? c.body.apiKey : ""),
-  }), { json: "any" }],
+  }), { json: "obj" }],
   ["DELETE", "/api/providers/:id/auth", async (c) => ({ ok: true, provider: await c.hub.logoutProvider(c.params.id!) })],
   ["POST", "/api/providers/:id/refresh", async (c) => ({ provider: await c.hub.refreshProviderModels(c.params.id!) })],
   ["POST", "/api/providers/:id/rename", async (c) => ({

@@ -414,6 +414,20 @@ describe("C5: web_fetch, connections, MCP & redirects", () => {
     is(second.requests.length, 0);
     await rej(mcpFetch(`${first.origin}/meta-302`, { method: "GET" }), /元数据/);
   });
+
+  it("recovers McpOAuthRefreshLockManager queue cleanly after waiter timeout", async () => {
+    const locks = new OAuthLocks(tmpDir());
+    const gate = createGate();
+    const holdA = locks.withLock("conn-timeout", async () => {
+      await gate.promise;
+      return "A";
+    }, 5000);
+    await expect(locks.withLock("conn-timeout", async () => "B", 30)).rejects.toThrow();
+    gate.resolve();
+    is(await holdA, "A");
+    is(await locks.withLock("conn-timeout", async () => "C", 200), "C");
+    is(await locks.withLock("conn-timeout", async () => "D", 200), "D");
+  });
 });
 
 describe("C6: ComputerUse profile lock & recovery", () => {

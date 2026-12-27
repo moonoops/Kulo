@@ -5,7 +5,9 @@ import { KuloApiError } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
 import { useCollaboration } from "../collaboration/context";
+import { ConfirmDialog } from "../../components/confirm-dialog";
 import { unfinishedTicket, type SidebarSharedProps } from "../projects/project-model";
+import { useDesktopUpdater } from "../settings/desktop-updater";
 import type { SettingsModuleId } from "../settings/settings-helpers";
 import { SettingsNavigation } from "../settings/settings-navigation";
 import { modulePage, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
@@ -46,8 +48,15 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
     onSelectSettingsModule: onMod, onEnterSettings: onSet,
   } = p;
   const sbRef = useRef<HTMLDivElement>(null);
+  const updater = useDesktopUpdater();
+  const [confirmUpdateOpen, setConfirmUpdateOpen] = useState(false);
   const curTopic = topics.find((tp) => tp.id === tid);
   const [delTgt, setDelTgt] = useState<{ tp: P.TopicSummary; stop: boolean }>();
+  const hasActiveWork = tickets.some(unfinishedTicket) || Boolean(voice?.call.call);
+  const onRequestUpdateRestart = () => {
+    if (hasActiveWork) setConfirmUpdateOpen(true);
+    else void updater.applyAndRestart();
+  };
 
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const onToggle = useCallback((id: string) => setCollapsed((current) => {
@@ -133,6 +142,21 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
           {!tree.length && <p className="px-2 py-6 text-center text-sm text-muted">{t("暂无话题", "No topics yet")}</p>}
         </nav>
       </div>
+      {updater.supported && updater.status?.state === "ready" && updater.status.availableVersion && (
+        <div className="shrink-0 pt-1">
+          <Button
+            size="sm"
+            variant="secondary"
+            className="w-full justify-between px-3"
+            isPending={updater.busy}
+            isDisabled={updater.busy}
+            onPress={onRequestUpdateRestart}
+          >
+            <span className="truncate">{t(`新版本 v${updater.status.availableVersion} 已就绪`, `v${updater.status.availableVersion} ready`)}</span>
+            <span className="shrink-0 font-medium">{t("重启更新", "Restart")}</span>
+          </Button>
+        </div>
+      )}
       <footer className="kulo-navigation-footer flex shrink-0 items-center justify-between gap-2 pt-2">
         <Button size="sm" variant="ghost" className="kulo-navigation-footer-action min-w-0 justify-start gap-2 px-3" onPress={onSet}>{icon("settings")}{setLbl}</Button>
         <ExternalAgentQuotaPopover key={p.deliveryScope} settings={p.settings} envs={p.envs} />
@@ -172,6 +196,19 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
         body={delTgt ? t(`删除「${delTgt.tp.title || "新对话"}」。`, `Delete “${delTgt.tp.title || "New conversation"}”. `) : ""}
         confirmLabel={t("删除会话", "Delete conversation")} busy={del.busy} error={del.error}
         onCancel={onDelCancel} onConfirm={() => { if (delTgt) void del.run(delTgt.tp, stop); }} onCloseComplete={onDelClose} />
+      <ConfirmDialog
+        open={confirmUpdateOpen}
+        title={t("立即重启并更新？", "Restart and update now?")}
+        description={t("当前有进行中的任务或通话，重启更新将在几秒后重新启动应用。", "An active task or call is running. Restarting will relaunch Kulo in a few seconds.")}
+        confirmLabel={t("立即重启更新", "Restart & update")}
+        cancelLabel={t("稍后", "Later")}
+        status="warning"
+        onCancel={() => setConfirmUpdateOpen(false)}
+        onConfirm={() => {
+          setConfirmUpdateOpen(false);
+          void updater.applyAndRestart();
+        }}
+      />
     </div>
   );
 }

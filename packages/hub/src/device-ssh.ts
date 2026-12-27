@@ -10,6 +10,7 @@ import type { DeviceSshConnectionEvent, ResolvedDeviceSshCredential } from "./co
 import {
   buildLocalSshArgs, classifyLocalSshFailure, localSshProcessEnv, resolveExplicitSshConfigPath, resolveLocalSshHost, type ResolvedLocalSshHost,
 } from "./ssh-config-discovery.js";
+import { UPGRADE_PEER_REMOTE, runLegacySshPeerUpgrade } from "./device-ssh-update.js";
 
 export const MANAGED_NODE_VERSION = "22.24.0";
 export const PREPARE_MARKER = "KULO-PREPARE-JSON:";
@@ -781,6 +782,31 @@ export class DeviceSshConnector {
     t.stopped = true;
     this.#kill(t);
     this.#t.delete(id);
+  }
+
+  async upgradeLegacyPeer(
+    deviceId: string,
+    opts: { clientToken: string; expectedSha256: string; depsSha256?: string; signal?: AbortSignal },
+  ): Promise<void> {
+    if (this.#closed) fail("设备连接服务已关闭。", "device_ssh_closed", 503);
+    const t = this.#t.get(deviceId);
+    if (!t || t.stopped || t.paused || !t.connected) {
+      fail("该 SSH 设备的反向隧道当前未连接，请待设备恢复在线后重试。", "device_offline", 409);
+    }
+    const target: SshTarget = isCredentialDeviceSshRecord(t.record)
+      ? { kind: "credential", cred: await this.o.credentials.resolveForRestore(t.record.connectionId) }
+      : await this.#resolveLocal(t.record.sshConfigHost, opts.signal);
+    const command = buildRemoteNodeBase64Command(t.record.remoteNodePath, UPGRADE_PEER_REMOTE, t.record.remoteShell);
+    await runLegacySshPeerUpgrade({
+      record: t.record,
+      clientToken: opts.clientToken,
+      expectedSha256: opts.expectedSha256,
+      depsSha256: opts.depsSha256,
+      signal: opts.signal,
+      command,
+      redact: (text, secret) => this.#redact(text, secret),
+      runSsh: (cmd, runOpts) => this.#runSsh(target, cmd, runOpts),
+    });
   }
 
   cancelPending() {

@@ -63,13 +63,16 @@ export function classifyIpAddress(ip: string, confirmedTailscaleIps?: ReadonlySe
 /** Canonical unicast addresses that can be shared without an interface zone. */
 export function normalizeDeviceIp(value: string): string | undefined {
   if (IPV4.test(value)) {
-    const octets = value.split(".").map(Number);
-    return octets.some((o) => o > 255) || isNonShareableV4(octets[0]!, octets[1]!) ? undefined : octets.join(".");
+    const parts = value.split(".");
+    if (!parts.every((p) => Number(p) <= 255 && String(Number(p)) === p)) return undefined;
+    const octets = parts.map(Number);
+    return isNonShareableV4(octets[0]!, octets[1]!) ? undefined : octets.join(".");
   }
   if (!value.includes(":") || !/^[\da-f:]+$/i.test(value)) return;
   const address = parseUrl(`http://[${value}]/`)?.hostname.slice(1, -1);
-  const prefix = address ? Number.parseInt(address.split(":")[0] ?? "", 16) : NaN;
-  return address && ((prefix & 0xe000) === 0x2000 || (prefix & 0xfe00) === 0xfc00) ? address : undefined;
+  if (!address || address.startsWith("2001:db8:")) return undefined;
+  const prefix = Number.parseInt(address.split(":")[0] ?? "", 16);
+  return (prefix & 0xe000) === 0x2000 || (prefix & 0xfe00) === 0xfc00 ? address : undefined;
 }
 
 export const filterDeviceIps = (addresses: readonly string[]): string[] =>
@@ -173,6 +176,8 @@ export interface InterconnectedDevice extends DeviceTransport {
   lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; clusterRole?: ClusterRole;
   isPreferredPrimary?: boolean; warmStandbyCapable?: boolean; syncStatus?: ClusterSyncStatus;
   publicAccess?: NodePublicAccessConfig; publicAccessStatus?: PublicAccessRuntimeStatus; publicRelayCapable?: boolean;
+  kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
+  remoteUpdateCapable?: boolean; updateStatus?: import("./release-updates.js").DeviceRemoteUpdateStatus;
 }
 export interface LocalSshConfigHost {
   alias: string; hostname: string; user?: string; port: number; source?: string;
@@ -200,6 +205,7 @@ export interface DeviceInterconnectionView {
   primaryNodeId?: string; preferredPrimaryNodeId?: string; clusterEpoch?: number; hubError?: string;
   hubUrls: string[]; devices: InterconnectedDevice[]; sshOnboarding?: DeviceSshOnboardingStatus[];
   failoverOffer?: ClusterFailoverOffer; failbackOffer?: ClusterFailbackOffer;
+  hubVersion?: string; latestRelease?: import("./release-updates.js").HubLatestReleaseInfo;
 }
 export interface DeviceRoleTransition { id: string; targetRole: "hub" | "joined"; status: "switching" | "ready" | "failed"; error?: string; code?: string }
 export interface ParsedDeviceJoinInput { hubUrl: string; inviteToken: string; spkiSHA256?: string }
@@ -312,8 +318,10 @@ function unquoteShellArg(raw: string): { value: string; innerOffset: number; inn
 
 type InvitationTokenMatch = Omit<DeviceJoinMatch, "hubUrl"> & { hubUrl: string | null };
 const DEVICE_COMMAND_MARKER = /KULO-JOIN\/|\/connect\/install\.|peer\.mjs|KULO_PEER_INVITE\s*=/u;
+const BARE_INVITE_PAIR_RE =
+  /(?:^|(?<!\\)"|\\n)(?:[ \t]|\\t)*https?:\/\/[^/?#\s"'\\]{1,2048}\/?(?:[ \t]|\\t)+(?:\\?['"])?[A-Za-z0-9_-]{24,200}(?:\\?['"])?(?:(?:[ \t]|\\t)+(?:\\?['"])?[a-f0-9]{64}(?:\\?['"])?)?(?:[ \t]|\\t)*(?:(?:\\r)?\\n|"|\r?$)/imu;
 export const mayContainDeviceInvitation = (text: string): boolean =>
-  typeof text === "string" && (DEVICE_COMMAND_MARKER.test(text) || /https?:\/\/\S{1,2048}(?:[ \t]|\\t)+(?:\\?['"])?[A-Za-z0-9_-]{24}/iu.test(text));
+  typeof text === "string" && (DEVICE_COMMAND_MARKER.test(text) || BARE_INVITE_PAIR_RE.test(text));
 
 function scanDeviceInvitationTokens(text: string, includeBarePairs = false): InvitationTokenMatch[] {
   if (typeof text !== "string") return [];

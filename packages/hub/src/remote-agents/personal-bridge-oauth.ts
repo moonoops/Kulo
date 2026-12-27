@@ -185,14 +185,17 @@ function pruneMapByTime<T>(map: Record<string, T>, maxSize: number, getTime: (v:
   for (const [k] of entries.slice(0, entries.length - maxSize)) delete map[k];
 }
 
+const ownValue = <T>(rec: Readonly<Record<string, T>> | undefined, key: string | undefined): T | undefined =>
+  rec && key && Object.hasOwn(rec, key) ? rec[key] : undefined;
+
 function parseFormOrJson(body: Buffer, contentType?: string): Record<string, string> {
   const raw = body.toString("utf8").trim();
-  if (!raw) return {};
+  const out = Object.create(null) as Record<string, string>;
+  if (!raw) return out;
   if (contentType?.toLowerCase().includes("application/json") || raw.startsWith("{")) {
     try {
       const parsed = JSON.parse(raw);
       if (isRecord(parsed)) {
-        const out: Record<string, string> = {};
         for (const [k, v] of Object.entries(parsed)) {
           if (typeof v === "string") out[k] = v;
         }
@@ -201,7 +204,6 @@ function parseFormOrJson(body: Buffer, contentType?: string): Record<string, str
     } catch { /* fall through to form parser */ }
   }
   const params = new URLSearchParams(raw);
-  const out: Record<string, string> = {};
   params.forEach((v, k) => { out[k] = v; });
   return out;
 }
@@ -402,7 +404,9 @@ export class PersonalBridgeOAuthManager {
     const scope = query.get("scope")?.trim() || DEFAULT_SCOPE;
 
     if (responseType !== "code") return htmlRes(400, renderErrorHtml("授权参数无效", "仅支持 response_type=code。"));
-    if (!clientId || clientId.length > 256) return htmlRes(400, renderErrorHtml("授权参数无效", "缺少有效的 client_id。"));
+    if (!clientId || clientId.length > 256 || clientId === "__proto__") {
+      return htmlRes(400, renderErrorHtml("授权参数无效", "缺少有效的 client_id。"));
+    }
     const redirectUrl = isValidRedirectUri(redirectRaw);
     if (!redirectUrl) return htmlRes(400, renderErrorHtml("回调地址无效", "redirect_uri 必须是受信任的 HTTPS 地址。"));
     if (!codeChallenge || codeChallenge.length < 32 || codeChallenge.length > 256 || challengeMethod !== "S256") {
@@ -410,7 +414,7 @@ export class PersonalBridgeOAuthManager {
     }
 
     const doc = await this.#o.harness.snapshot(PersonalBridgeOAuthDoc, ctx);
-    const client = doc?.clients?.[clientId];
+    const client = ownValue(doc?.clients, clientId);
     if (client) {
       if (!client.redirectUris.includes(redirectUrl.href)) {
         return htmlRes(400, renderErrorHtml("回调地址不匹配", "redirect_uri 未在该客户端注册列表中。"));
@@ -467,7 +471,7 @@ export class PersonalBridgeOAuthManager {
     let pending: StoredPendingAuth | undefined;
     await this.#o.harness.commit(async (tx) => {
       const d = await tx.doc(PersonalBridgeOAuthDoc);
-      const hit = d.pendingAuths[nonce];
+      const hit = ownValue(d.pendingAuths, nonce);
       if (hit) delete d.pendingAuths[nonce];
       if (hit && hit.expiresAt > now) pending = { ...hit };
     }, ctx);
@@ -523,13 +527,33 @@ export class PersonalBridgeOAuthManager {
   ): Promise<PersonalBridgeOAuthResponse> {
     const form = parseFormOrJson(body, headers["content-type"]);
     const basic = parseBasicClientAuth(headers.authorization);
+    const formClientId = form.client_id?.trim() || "";
+    const basicClientId = basic.clientId?.trim() || "";
+    if (formClientId && basicClientId && formClientId !== basicClientId) {
+      return jsonRes(401, { error: "invalid_client", error_description: "Client authentication failed." });
+    }
     const grantType = form.grant_type?.trim() ?? "";
-    const clientId = form.client_id?.trim() || basic.clientId || "";
+    const clientId = formClientId || basicClientId;
     const clientSecret = form.client_secret?.trim() || basic.clientSecret;
     const now = this.#now();
 
+    const verifyBoundClientAuth = (
+      clients: Readonly<Record<string, StoredOAuthClient>> | undefined,
+      boundClientId: string,
+    ): "ok" | "invalid_client" | "mismatch" => {
+      const bound = ownValue(clients, boundClientId);
+      if (bound?.clientSecretSha256) {
+        if (!clientId || clientId !== bound.clientId || !clientSecret || !safeEqual(sha256Hex(clientSecret), bound.clientSecretSha256)) {
+          return "invalid_client";
+        }
+        return "ok";
+      }
+      if (clientId && clientId !== boundClientId) return "mismatch";
+      return "ok";
+    };
+
     const snap = await this.#o.harness.snapshot(PersonalBridgeOAuthDoc, ctx);
-    const registeredClient = clientId ? snap?.clients?.[clientId] : undefined;
+    const registeredClient = ownValue(snap?.clients, clientId);
     if (registeredClient?.clientSecretSha256) {
       if (!clientSecret || !safeEqual(sha256Hex(clientSecret), registeredClient.clientSecretSha256)) {
         return jsonRes(401, { error: "invalid_client", error_description: "Client authentication failed." });
@@ -544,16 +568,27 @@ export class PersonalBridgeOAuthManager {
         return jsonRes(400, { error: "invalid_request", error_description: "Missing code or code_verifier." });
       }
       const codeHash = sha256Hex(rawCode);
-      let consumed: StoredAuthCode | undefined;
-      await this.#o.harness.commit(async (tx) => {
+      const { consumed, authOutcome } = await this.#o.harness.commit(async (tx) => {
         const d = await tx.doc(PersonalBridgeOAuthDoc);
-        const rec = d.codes[codeHash];
-        if (rec) delete d.codes[codeHash];
-        if (rec && rec.expiresAt > now) consumed = { ...rec };
+        const rec = ownValue(d.codes, codeHash);
+        if (!rec) return { consumed: undefined, authOutcome: "ok" as const };
+        if (rec.expiresAt <= now) {
+          delete d.codes[codeHash];
+          return { consumed: undefined, authOutcome: "ok" as const };
+        }
+        const outcome = verifyBoundClientAuth(d.clients, rec.clientId);
+        if (outcome === "invalid_client") return { consumed: undefined, authOutcome: outcome };
+        delete d.codes[codeHash];
+        return { consumed: { ...rec }, authOutcome: outcome };
       }, ctx);
 
+      if (authOutcome === "invalid_client") {
+        return jsonRes(401, { error: "invalid_client", error_description: "Client authentication failed." });
+      }
       if (!consumed) return jsonRes(400, { error: "invalid_grant", error_description: "Authorization code invalid or expired." });
-      if (clientId && consumed.clientId !== clientId) return jsonRes(400, { error: "invalid_grant", error_description: "client_id mismatch." });
+      if (authOutcome === "mismatch" || (clientId && consumed.clientId !== clientId)) {
+        return jsonRes(400, { error: "invalid_grant", error_description: "client_id mismatch." });
+      }
       if (redirectUri && consumed.redirectUri !== redirectUri) return jsonRes(400, { error: "invalid_grant", error_description: "redirect_uri mismatch." });
       if (expectedAccountId && consumed.accountId !== expectedAccountId) return jsonRes(400, { error: "invalid_grant", error_description: "account mismatch." });
       if (!safeEqual(sha256B64Url(codeVerifier), consumed.codeChallenge)) {
@@ -575,18 +610,27 @@ export class PersonalBridgeOAuthManager {
       const rawRefresh = form.refresh_token?.trim() ?? "";
       if (!rawRefresh) return jsonRes(400, { error: "invalid_request", error_description: "Missing refresh_token." });
       const refreshHash = sha256Hex(rawRefresh);
-      let prev: StoredOAuthToken | undefined;
-      await this.#o.harness.commit(async (tx) => {
+      const { prev, authOutcome } = await this.#o.harness.commit(async (tx) => {
         const d = await tx.doc(PersonalBridgeOAuthDoc);
         const found = Object.values(d.tokens).find((t) => safeEqual(t.refreshSha256, refreshHash));
-        if (found) {
+        if (!found) return { prev: undefined, authOutcome: "ok" as const };
+        if (found.refreshExpiresAt <= now) {
           delete d.tokens[found.id];
-          if (found.refreshExpiresAt > now) prev = { ...found };
+          return { prev: undefined, authOutcome: "ok" as const };
         }
+        const outcome = verifyBoundClientAuth(d.clients, found.clientId);
+        if (outcome === "invalid_client") return { prev: undefined, authOutcome: outcome };
+        delete d.tokens[found.id];
+        return { prev: { ...found }, authOutcome: outcome };
       }, ctx);
 
+      if (authOutcome === "invalid_client") {
+        return jsonRes(401, { error: "invalid_client", error_description: "Client authentication failed." });
+      }
       if (!prev) return jsonRes(400, { error: "invalid_grant", error_description: "Refresh token invalid or expired." });
-      if (clientId && prev.clientId !== clientId) return jsonRes(400, { error: "invalid_grant", error_description: "client_id mismatch." });
+      if (authOutcome === "mismatch" || (clientId && prev.clientId !== clientId)) {
+        return jsonRes(400, { error: "invalid_grant", error_description: "client_id mismatch." });
+      }
       if (expectedAccountId && prev.accountId !== expectedAccountId) return jsonRes(400, { error: "invalid_grant", error_description: "account mismatch." });
 
       const issued = await this.#issueTokenPair({

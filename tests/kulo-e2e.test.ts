@@ -518,7 +518,7 @@ describe("Gateway Probe, Providers Catalog, OAuth & Custom APIs", () => {
     const mkP = (id: string, apiType: string, models: any[], baseUrl = U, preset?: string) => ({
       id, name: id, api: apiType, baseUrl, models, ...(preset ? { preset } : {}),
     });
-    const customProviders = [
+    const validCustomProviders = [
       mkP("api-deepseek", "openai-completions", [{
         id: "deepseek-reasoner", modalities: ["text", "image", "video"], contextWindow: 256_000, maxTokens: 64_000, reasoning: true,
         thinkingLevelMap: { minimal: null, low: "low", medium: null, high: "high", xhigh: "high", max: null },
@@ -529,7 +529,6 @@ describe("Gateway Probe, Providers Catalog, OAuth & Custom APIs", () => {
       mkP("pi-custom", "pi-messages", [{ id: "pi-default" }]),
       mkP("bedrock-custom", "bedrock-converse-stream", [{ id: "us.anthropic.claude-sonnet-4-5-v1:0" }]),
       mkP("mock-compat", "openai-completions", [{ id: "my-custom-256k" }], `${mockUp.url}/v1`),
-      mkP("openai", "openai-completions", []),
     ];
     const saveB = (k: string, expectedRevision: number, value: unknown) =>
       api.post<any>(`/api/settings/${k}`, { expectedRevision, value });
@@ -537,7 +536,13 @@ describe("Gateway Probe, Providers Catalog, OAuth & Custom APIs", () => {
       ...blocks.model.value, apiMode: "anthropic-messages", baseUrl: `${mockUp.url}/v1`, apiKey: "sk-gw-live",
       contextWindow: 160_000,
       compaction: { enabled: true, reserveTokens: 12_000, keepRecentTokens: 20_000, backgroundTokens: 40_000 },
-      customProviders,
+      customProviders: [...validCustomProviders, mkP("openai", "openai-completions", [])],
+    })).status, 400);
+    eq((await saveB("model", blocks.model.revision, {
+      ...blocks.model.value, apiMode: "anthropic-messages", baseUrl: `${mockUp.url}/v1`, apiKey: "sk-gw-live",
+      contextWindow: 160_000,
+      compaction: { enabled: true, reserveTokens: 12_000, keepRecentTokens: 20_000, backgroundTokens: 40_000 },
+      customProviders: validCustomProviders,
     })).status, 200);
 
     const cat = await getP();

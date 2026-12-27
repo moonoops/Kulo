@@ -945,7 +945,8 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     const mkP = (dataDir: string, extra = {}) => createDesktopPreferencesStore({ dataDir, ...extra });
     const bg = (backgroundRunning: boolean, notifications?: Record<string, unknown>) =>
       ({ backgroundRunning, ...(notifications ? { notifications } : {}) });
-    const pref = (b: boolean, enabled: boolean, sound: boolean, badge: boolean) => bg(b, { enabled, sound, badge });
+    const pref = (b: boolean, enabled: boolean, sound: boolean, badge: boolean, autoUpdate = true) =>
+      ({ backgroundRunning: b, autoUpdate, notifications: { enabled, sound, badge } });
     const [dir, onChange] = [td(), vi.fn()];
     const store = mkP(dir, { onChange });
     eq([store.get(), store.update(bg(false))], [DP, pref(false, true, false, true)]);
@@ -956,7 +957,7 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     eq([perm(file), mkP(dir).update(bg(true, { enabled: false })), readDesktopPreferencesFile(file)], [0o600, p3, p3]);
     const leg = j(td(), PF);
     writeJson(leg, { formatVersion: 1, ...bg(false) }, 0o600);
-    eq(readDesktopPreferencesFile(leg), bg(false, { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES }));
+    eq(readDesktopPreferencesFile(leg), { autoUpdate: true, ...bg(false, { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES }) });
 
     const [badDir, badChange] = [td(), vi.fn()];
     const badStore = mkP(badDir, { onChange: badChange });
@@ -1462,6 +1463,20 @@ describe("desktop runtime config, child-service, and security boundaries", () =>
       is(localHttpOrigin(v), undefined);
     }
     is(externalHttpUrl("https://ex.com/?q=ok&token=sec&x=sec", "sec"), "https://ex.com/?q=ok");
+    const rtok = "a".repeat(64);
+    const enc1 = `%61${rtok.slice(1)}`;
+    const enc2 = `%2561${rtok.slice(1)}`;
+    for (const [raw, want] of [
+      [`https://ex.com/?${rtok}=1&q=ok`, "https://ex.com/?q=ok"],
+      [`https://ex.com/?${enc1}=1`, "https://ex.com/"],
+      [`https://ex.com/?${enc2}=1`, "https://ex.com/"],
+      [`https://ex.com/?x=${enc2}&q=ok`, "https://ex.com/?q=ok"],
+      ["https://ex.com/?%2574oken=abc&q=ok", "https://ex.com/?q=ok"],
+    ] as const) is(externalHttpUrl(raw, rtok), want);
+    for (const v of [
+      `https://ex.com/p/${enc1}`, `https://ex.com/p/${enc2}`, `https://ex.com/p/%ZZ/${enc1}`,
+      `https://ex.com/#${enc1}`, `https://ex.com/#${enc2}`, `https://${rtok}:1@ex.com/`, `https://u:${rtok}@ex.com/`,
+    ]) is(externalHttpUrl(v, rtok), undefined);
     for (const v of ["https://ex.com/sec", "file:///etc/passwd", "javascript:alert(1)", "kulo://a", "https://u:p@ex.com"]) {
       is(externalHttpUrl(v, "sec"), undefined);
     }

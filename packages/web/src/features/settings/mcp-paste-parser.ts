@@ -30,7 +30,7 @@ const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof 
 const isPlaceholder = (v: string) => Boolean(v.trim()) && PLACEHOLDERS.some((re) => re.test(v.trim()));
 const cmdBase = (cmd: string) => cmd.split(/[\\/]/).pop()?.toLowerCase() ?? cmd.toLowerCase();
 const isAbs = (cmd: string) => cmd.startsWith("/") || /^[A-Za-z]:\\/.test(cmd);
-const bareHost = (h: string) => h.trim().toLowerCase().replace(/^\[(.+)\]$/, "$1");
+const bareHost = (h: string) => h.trim().toLowerCase().replace(/^\[(.+)\]$/, "$1").replace(/\.+$/, "");
 
 export const isLoopbackHostname = (host: string): boolean => {
   const b = bareHost(host);
@@ -74,7 +74,13 @@ function tryParseJson(raw: string): Record<string, unknown> | null {
   let out = "", inStr = false, esc = false;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!;
-    if (inStr) { out += ch; esc = !esc && ch === "\\"; if (!esc && ch === "\"") inStr = false; continue; }
+    if (inStr) {
+      out += ch;
+      if (esc) { esc = false; continue; }
+      if (ch === "\\") { esc = true; continue; }
+      if (ch === "\"") inStr = false;
+      continue;
+    }
     if (ch === "\"") { inStr = true; out += ch; continue; }
     if (ch === ",") {
       let j = i + 1;

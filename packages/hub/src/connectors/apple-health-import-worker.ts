@@ -335,10 +335,14 @@ const measurement = (text: string | undefined, target: string, defaultUnit?: str
 function eventTime(text: string | undefined) {
   const m = text && /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d(?:\.\d+)?)\s*(?:Z|([+-])(\d\d):?(\d\d))$/.exec(text);
   if (!m) return;
+  const oh = m[3] ? Number(m[4]) : 0, om = m[3] ? Number(m[5]) : 0;
+  if (oh > 23 || om > 59) return;
   const zone = m[3] ? `${m[3]}${m[4]}:${m[5]}` : "UTC";
   const ms = Date.parse(`${m[1]}T${m[2]}${zone === "UTC" ? "Z" : zone}`);
   if (!Number.isFinite(ms) || ms < 0) return;
-  const offset = m[3] ? (Number(m[4]) * 60 + Number(m[5])) * (m[3] === "-" ? -1 : 1) : 0;
+  const offset = m[3] ? (oh * 60 + om) * (m[3] === "-" ? -1 : 1) : 0;
+  const localIso = new Date(ms + offset * 60_000).toISOString();
+  if (localIso.slice(0, 10) !== m[1] || localIso.slice(11, 19) !== m[2]!.slice(0, 8)) return;
   return { ms, zone, offset };
 }
 

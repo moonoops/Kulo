@@ -355,7 +355,7 @@ export class StandbyReplicator {
   readonly #stg: string;
   readonly #ac = new AbortController();
   readonly #upCache: UpCache = new Map();
-  #running = false; #stopped = false; #pending = false;
+  #running = false; #stopped = false; #pending = false; #handoverWaiting = 0;
   #pt: ReturnType<typeof setInterval> | null = null;
   #sf: Promise<RepState | null> | null = null;
   #uf: Promise<void> | null = null;
@@ -415,15 +415,36 @@ export class StandbyReplicator {
     if (this.#sf) { this.#pending = true; return this.#sf; }
     const run = this.#performSync({ flushUploads: false }).finally(() => {
       if (this.#sf === run) this.#sf = null;
-      if (this.#pending && !this.#stopped) { this.#pending = false; void this.triggerSync(); }
+      if (this.#pending && !this.#stopped && this.#handoverWaiting === 0) {
+        this.#pending = false;
+        void this.triggerSync();
+      }
     });
     return (this.#sf = run);
   }
 
   async syncForHandover(minGen: number): Promise<RepState> {
     if (this.#stopped) fail("备用主机同步器已停止。");
-    await this.#sf?.catch(() => undefined);
-    const s = await this.#performSync({ flushUploads: true, minGen });
+    this.#handoverWaiting += 1;
+    let s: RepState | null;
+    try {
+      while (this.#sf) await this.#sf.catch(() => undefined);
+      if (this.#stopped) fail("备用主机同步器已停止。");
+      this.#pending = false;
+      const run = this.#performSync({ flushUploads: true, minGen });
+      this.#sf = run;
+      try {
+        s = await run;
+      } finally {
+        if (this.#sf === run) this.#sf = null;
+      }
+    } finally {
+      this.#handoverWaiting -= 1;
+      if (this.#pending && !this.#stopped && !this.#sf && this.#handoverWaiting === 0) {
+        this.#pending = false;
+        void this.triggerSync();
+      }
+    }
     if (!s) fail("切回前同步未能完成，请重试。");
     if (s.generation < minGen) fail(`同步代次落后（本地 ${s.generation} < 目标 ${minGen}）。`);
     if (!s.uploadsComplete) fail("附件同步未完成，无法无损切回。");

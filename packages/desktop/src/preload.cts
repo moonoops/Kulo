@@ -5,7 +5,7 @@ import type { DesktopPreferences, DesktopPreferencesPatch } from "./desktop-pref
 import type { DesktopNotificationPayload } from "./notifications.js";
 import type { DesktopMicrophonePermissions, DesktopPermissionSettingsKind } from "./system-permissions.js";
 
-const PREF = "kulo:desktop-preferences-", PERM = "kulo:system-permissions-";
+const PREF = "kulo:desktop-preferences-", PERM = "kulo:system-permissions-", UPD = "kulo:desktop-updater-";
 const APP_COMMANDS = new Set<string>(
   "new-topic open-settings search-conversations find-in-conversation toggle-left-panel toggle-right-panel open-main-chat stop-generation copy-last-reply save-active".split(" "),
 );
@@ -14,8 +14,9 @@ function parsePrefs(v: unknown): DesktopPreferences | null {
   const r = v as Record<string, unknown>, n = r.notifications as Record<string, unknown> | undefined;
   if (typeof r.backgroundRunning !== "boolean" || !n || typeof n !== "object" || Array.isArray(n)) return null;
   if (typeof n.enabled !== "boolean" || typeof n.sound !== "boolean" || typeof n.badge !== "boolean") return null;
+  const autoUpdate = typeof r.autoUpdate === "boolean" ? r.autoUpdate : true;
   const locale = r.locale === "zh-CN" || r.locale === "en" ? r.locale : undefined;
-  return { backgroundRunning: r.backgroundRunning, notifications: { enabled: n.enabled, sound: n.sound, badge: n.badge }, ...(locale ? { locale } : {}) };
+  return { backgroundRunning: r.backgroundRunning, autoUpdate, notifications: { enabled: n.enabled, sound: n.sound, badge: n.badge }, ...(locale ? { locale } : {}) };
 }
 async function invoke<T>(ch: string, label: string, ...args: unknown[]): Promise<T> {
   try { return await ipcRenderer.invoke(ch, ...args) as T; }
@@ -60,6 +61,14 @@ if (process.isMainFrame) {
       status: () => invoke<DesktopMicrophonePermissions>(`${PERM}status`, "系统权限操作"),
       requestMicrophone: () => invoke<DesktopMicrophonePermissions>(`${PERM}request-microphone`, "系统权限操作"),
       openSettings: (kind: DesktopPermissionSettingsKind) => invoke<void>(`${PERM}open-settings`, "系统权限操作", kind),
+    },
+    updater: {
+      getStatus: () => invoke<Record<string, unknown>>(`${UPD}status`, "更新状态查询"),
+      check: () => invoke<Record<string, unknown>>(`${UPD}check`, "检查更新"),
+      download: () => invoke<Record<string, unknown>>(`${UPD}download`, "下载更新"),
+      applyAndRestart: () => invoke<void>(`${UPD}apply`, "应用更新"),
+      onChange: (cb: (status: Record<string, unknown>) => void) =>
+        listen(`${UPD}changed`, (v) => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null), cb),
     },
   });
 }

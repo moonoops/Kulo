@@ -122,10 +122,12 @@ export function TopicContextMenu({
   const hasError = !isAcpNoCtx && Boolean(context?.compactionError);
   const isWarning = !isAcpNoCtx && !hasError && context?.tokens !== undefined && context.warnLimit > 0 && context.tokens >= context.warnLimit;
   const tokensLabel = context?.tokens !== undefined ? t(`约 ${formatContextTokens(context.tokens)}`, `~${formatContextTokens(context.tokens)}`) : t("未知", "Unknown");
-  const softLimitLabel = context ? formatContextTokens(context.softLimit) : "";
+  const hasThreshold = Boolean(context && context.softLimit > 0);
+  const softLimitLabel = hasThreshold && context ? formatContextTokens(context.softLimit) : "";
   const triggerLabel = isAcpNoCtx ? t("归档并开始新对话", "Archive and start new conversation")
     : hasError ? t("上下文整理异常", "Context compaction issue")
-    : context ? t(`上下文 ${tokensLabel} · 整理阈值 ${softLimitLabel}`, `Context ${tokensLabel} · compact threshold ${softLimitLabel}`) : t("上下文", "Context");
+    : context ? (hasThreshold ? t(`上下文 ${tokensLabel} · 整理阈值 ${softLimitLabel}`, `Context ${tokensLabel} · compact threshold ${softLimitLabel}`) : t(`上下文 ${tokensLabel}`, `Context ${tokensLabel}`))
+    : t("上下文", "Context");
 
   const handleCompact = async () => {
     const key = activeKey;
@@ -145,6 +147,8 @@ export function TopicContextMenu({
     }
   };
 
+  const canManualCompact = !isAcpNoCtx && !isMainBrain;
+  const hasActions = canManualCompact || isMasterTopic;
   const canArchiveMain = isMasterTopic && connected && !liveBusy && !isCompacting && hasMessages && !hasPendingOutbox && conversationId !== undefined;
   return (
     <>
@@ -165,9 +169,9 @@ export function TopicContextMenu({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-baseline justify-between gap-2 text-sm">
                     <span className="text-muted">{t("当前占用", "Active")}</span>
-                    <span className="font-medium text-foreground">{context ? t(`${tokensLabel} · 整理阈值 ${softLimitLabel}`, `${tokensLabel} · target ${softLimitLabel}`) : tokensLabel}</span>
+                    <span className="font-medium text-foreground">{hasThreshold ? t(`${tokensLabel} · 整理阈值 ${softLimitLabel}`, `${tokensLabel} · target ${softLimitLabel}`) : tokensLabel}</span>
                   </div>
-                  {context && (
+                  {context && context.window > 0 && (
                     <div className="flex items-baseline justify-between gap-2 text-xs text-muted">
                       <span>{t("模型窗口", "Model window")}</span>
                       <span>{formatContextTokens(context.window)}</span>
@@ -176,21 +180,23 @@ export function TopicContextMenu({
                 </div>
                 {context?.compactionError && <StatusAlert status="warning">{context.compactionError}</StatusAlert>}
                 {st.feedback && (st.feedback.tone === "danger" ? <StatusAlert status="danger">{st.feedback.text}</StatusAlert> : <p className="text-xs text-muted">{st.feedback.text}</p>)}
-                <Separator />
+                {hasActions && <Separator />}
               </>
             )}
-            <div className="flex flex-col gap-2">
-              {!isAcpNoCtx && (
-                <Button size="sm" variant="secondary" className="w-full" isDisabled={!connected || liveBusy || isCompacting || isArchivedTopic} isPending={st.submitting} onPress={() => void handleCompact()}>
-                  {t("整理上下文", "Compact context")}
-                </Button>
-              )}
-              {isMasterTopic && (
-                <Button size="sm" variant="secondary" className="w-full" isDisabled={!canArchiveMain} onPress={() => patch({ frozenConvId: conversationId, open: false, archiveOpen: true })}>
-                  {t("归档并开始新对话", "Archive and start new conversation")}
-                </Button>
-              )}
-            </div>
+            {hasActions && (
+              <div className="flex flex-col gap-2">
+                {canManualCompact && (
+                  <Button size="sm" variant="secondary" className="w-full" isDisabled={!connected || liveBusy || isCompacting || isArchivedTopic} isPending={st.submitting} onPress={() => void handleCompact()}>
+                    {t("整理上下文", "Compact context")}
+                  </Button>
+                )}
+                {isMasterTopic && (
+                  <Button size="sm" variant="secondary" className="w-full" isDisabled={!canArchiveMain} onPress={() => patch({ frozenConvId: conversationId, open: false, archiveOpen: true })}>
+                    {t("归档并开始新对话", "Archive and start new conversation")}
+                  </Button>
+                )}
+              </div>
+            )}
           </Popover.Dialog>
         </Popover.Content>
       </Popover>

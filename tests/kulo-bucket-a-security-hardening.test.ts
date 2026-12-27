@@ -84,16 +84,28 @@ describe("Security Hardening: Provenance, Shell Safety, Outward Accounting & Env
     const floorGroups: Array<[string, string[], boolean?]> = [
       ["block", [
         "rm -rf /", "rm -r -f /", "rm --recursive --force /usr", "rm -rf ~", "rm -rf $HOME",
-        "sudo rm -rf /", "env FOO=1 command rm -rf /etc", 'sh -c "rm -rf /"', "echo $(rm -rf /)",
+        "sudo rm -rf /", "sudo --user root rm -rf /", "sudo -Eu root rm -rf /",
+        "env FOO=1 command rm -rf /etc", "env --unset FOO rm -rf /", 'env -S "rm -rf /"', 'env --split-string="rm -rf /"',
+        "env -S rm -rf /", 'env -S "rm" -rf /', "env --split-string=rm -rf /", 'env -S "-u FOO rm" -rf /', "env - rm -rf /",
+        "xargs rm -rf /", "xargs -0 rm -rf /", "xargs -0 -n 1 rm -rf /",
+        "timeout --signal KILL 10 rm -rf /", "nice --adjustment 10 rm -rf /", "stdbuf --output L rm -rf /",
+        'sh -c "rm -rf /"', 'sh -c -- "rm -rf /"', 'bash -lc -- "rm -rf /"', 'sh -c -e "rm -rf /"',
+        "echo $(rm -rf /)",
         "diskutil eraseDisk JHFS+ Untitled /dev/disk2", "mkfs.ext4 /dev/sda1",
         "dd if=/dev/zero of=/dev/disk1 bs=1m", ":(){ :|:& };:",
       ]],
-      ["block", ["git push --force origin main", "sudo git -C repo push -f origin main"], true],
+      ["block", [
+        "git push --force origin main", "sudo git -C repo push -f origin main",
+        "git push origin main -uf", "git push --force-with-lease origin main",
+        "git push --force-with-lease=main origin main", "git push --force-if-includes origin main",
+        "git push origin +main", "git push origin +HEAD:main", "git push origin -- +main", "git push --mirror origin",
+      ], true],
       ["safe", [
-        "git push origin main", 'git commit -m "fix rm -rf / and git push --force"',
+        "git push origin main", "git push -o foo origin main", "git push -ofoo origin main", "git push -o +tag origin main",
+        'git commit -m "fix rm -rf / and git push --force"',
         "echo 'mkfs /dev/sda'", "# rm -rf /", "dd if=/dev/zero of=/dev/null bs=1M count=1",
         "echo $((1 << 4))", "(( mask = 1 << 3 )) && echo $mask",
-        "cat <<EOF\nrm -rf /\nmkfs.ext4 /dev/sda1\nEOF", "rm -rf ./dist ./coverage",
+        "cat <<EOF\nrm -rf /\nmkfs.ext4 /dev/sda1\nEOF", "rm -rf ./dist ./coverage", "xargs -0 echo ok",
       ], true],
       ["unreadable", ['echo "unterminated', "cat <<EOF\nhello", 'sh -c "sh -c \'sh -c \\"sh -c echo\\"\'"']],
     ];

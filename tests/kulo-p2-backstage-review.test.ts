@@ -22,6 +22,8 @@ import {
   isBackstageInferenceAuthorized, revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx,
   runBackstageReview, setBackstageLocalOnlyInTx, settleBackstageReviewTaskInTx, type BackstageReviewHost,
 } from "../packages/hub/src/backstage-review.js";
+import { parseBackstageVerdict } from "../packages/hub/src/backstage-review-evidence.js";
+import { snapshotObservedConnectorEpochs } from "../packages/hub/src/connector-epochs.js";
 import { installedGrantKey } from "../packages/hub/src/installed-model.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
 import { admitProactiveDeliveryInTx, isRecoverableProactiveDelivery, ProactiveDeliveryDoc, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
@@ -3356,6 +3358,39 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
       expect(midFlightBlocked.draftText).toBeUndefined();
       expect(checkSeq).toBeGreaterThan(0);
+
+      // 5) parseBackstageVerdict enforces forgottenTerms across needs_evidence whyEvidence / whyDelivery / evidenceQuery
+      const fTerms = [{ term: "secret-project", normalized: "secret-project", addedAt: 1 }];
+      for (const payload of [
+        { outcome: "needs_evidence", disposition: "record", whyEvidence: "需要核实 secret-project 进度", whyDelivery: "待查", evidenceQuery: { query: "status update" } },
+        { outcome: "needs_evidence", disposition: "record", whyEvidence: "正常核实", whyDelivery: "包含 secret-project", evidenceQuery: { query: "status update" } },
+        { outcome: "needs_evidence", disposition: "record", whyEvidence: "正常核实", whyDelivery: "正常裁决", evidenceQuery: { query: "secret-project latest update" } },
+        { outcome: "needs_evidence", disposition: "record", whyEvidence: "正常核实", whyDelivery: "正常裁决", evidenceQuery: { query: "latest update", scope: "secret-project" } },
+      ]) {
+        expect(parseBackstageVerdict(JSON.stringify(payload), {
+          allowEvidencePass: true, redact: (s) => s, forgottenTerms: fTerms,
+        })).toEqual({ ok: false, outcome: "failed", reason: "forgotten_term_violation" });
+      }
+      expect(parseBackstageVerdict(JSON.stringify({
+        outcome: "needs_evidence", disposition: "record", whyEvidence: "正常核实", whyDelivery: "正常裁决", evidenceQuery: { query: "clean update" },
+      }), { allowEvidencePass: true, redact: (s) => s, forgottenTerms: fTerms })).toMatchObject({
+        ok: true, outcome: "needs_evidence", query: { query: "clean update" },
+      });
+
+      // 6) snapshotObservedConnectorEpochs advances mixed-case Lark / LARK sources on global Lark disable
+      const epochFx = await createHubFixture({ prefix: "kulo-lark-obs-case-", enableLocalEnv: false });
+      await epochFx.hub.harness.commit(async (tx) => {
+        const ad = await tx.doc(AssistantDoc);
+        ad.lark = { enabled: true, selectedProfiles: ["work"] };
+      }, BG);
+      const snapBefore = snapshotObservedConnectorEpochs(epochFx.hub.harness, await epochFx.hub.harness.snapshot(AssistantDoc, BG));
+      expect([snapBefore("lark:work"), snapBefore("Lark:work"), snapBefore("LARK")]).toEqual(["p0:o1", "p0:o1", "p0:o1"]);
+      await epochFx.hub.harness.commit(async (tx) => {
+        const ad = await tx.doc(AssistantDoc);
+        ad.lark = { enabled: false, selectedProfiles: ["work"] };
+      }, BG);
+      const snapAfter = snapshotObservedConnectorEpochs(epochFx.hub.harness, await epochFx.hub.harness.snapshot(AssistantDoc, BG));
+      expect([snapAfter("lark:work"), snapAfter("Lark:work"), snapAfter("LARK")]).toEqual(["p0:o2", "p0:o2", "p0:o2"]);
     });
   });
 });

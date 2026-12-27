@@ -38,8 +38,21 @@ export function selectContentEncoding(acceptEncoding: string | string[] | undefi
     const [tokenRaw, ...params] = part.trim().toLowerCase().split(";");
     const token = tokenRaw?.trim();
     if (token !== "br" && token !== "gzip") continue;
-    const m = params.map((p) => /^q\s*=\s*(\d(?:\.\d+)?)$/.exec(p.trim())).find(Boolean);
-    const q = m ? Number(m[1]) : 1;
+    let q = 1;
+    let valid = true;
+    let seenQ = false;
+    for (const rawParam of params) {
+      const p = rawParam.trim();
+      if (!p) continue;
+      if (/^q(?:\s*=|$)/.test(p)) {
+        if (seenQ) { valid = false; break; }
+        const m = /^q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(p);
+        if (!m) { valid = false; break; }
+        seenQ = true;
+        q = Number(m[1]);
+      }
+    }
+    if (!valid) continue;
     if (token === "br") brQ = Math.max(brQ, q);
     else gzipQ = Math.max(gzipQ, q);
   }

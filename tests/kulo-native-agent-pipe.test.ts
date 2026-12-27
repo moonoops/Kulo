@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { expect, it, vi } from "vitest";
-import { ExternalAgentRpc, nativeAgentPipe } from "../packages/env/src/external-agent-rpc.js";
+import { ExternalAgentRpc, nativeAgentPipe, runBoundedProcess } from "../packages/env/src/external-agent-rpc.js";
 
 it("drops a late permission reply after stdin ended and settles outstanding calls on exit", async () => {
   const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: "pipe" });
@@ -38,4 +38,28 @@ it("routes broken pipe events to the active connection without crashing the host
     rpc.close();
     if (child.exitCode === null && child.signalCode === null) child.kill();
   }
+});
+
+it("enforces maxBytes in UTF-8 bytes and preserves split multi-byte UTF-8 chunks in runBoundedProcess", async () => {
+  const over = await runBoundedProcess({
+    executable: process.execPath,
+    args: ["-e", 'process.stdout.write("你".repeat(30_000))'],
+    env: process.env,
+    maxBytes: 64_000,
+    timeoutMs: 5_000,
+  });
+  expect(over.overflow).toBe(true);
+  expect(over.code).toBeNull();
+
+  const split = await runBoundedProcess({
+    executable: process.execPath,
+    args: [
+      "-e",
+      'const b = Buffer.from("你好😀"); process.stdout.write(b.subarray(0, 1)); setTimeout(() => { process.stdout.write(b.subarray(1, 5)); setTimeout(() => process.stdout.write(b.subarray(5)), 15); }, 15);',
+    ],
+    env: process.env,
+    maxBytes: 1_024,
+    timeoutMs: 5_000,
+  });
+  expect([split.overflow, split.code, split.stdout, split.stdout.includes("\uFFFD")]).toEqual([false, 0, "你好😀", false]);
 });

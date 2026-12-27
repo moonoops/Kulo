@@ -2,6 +2,7 @@ import { isHtmlArtifact, type ChatAttachment } from "@kulo/protocol";
 import { ensureMediaSession, getAuthTokenFromUrl } from "../../kulo-api";
 import { translate as tr } from "../../kulo-i18n";
 import type { DesktopPreferencesBridge } from "../settings/desktop-preferences";
+import type { DesktopUpdaterBridge } from "../settings/desktop-updater";
 import type { DesktopSystemPermissionBridge } from "../system-permissions/system-permissions";
 import type { AppShortcutCommand } from "../shortcuts/shortcuts";
 
@@ -13,6 +14,7 @@ export interface DesktopFileBridge {
   setBadge?(count: number | boolean): Promise<void>;
   onNotificationOpen?(listener: (target: { topicId: string; eventId?: string }) => void): () => void;
   preferences?: DesktopPreferencesBridge;
+  updater?: DesktopUpdaterBridge;
   systemPermissions?: DesktopSystemPermissionBridge;
   pickDirectory?(options?: { defaultPath?: string }): Promise<string | null>;
   openFile(assetId: string, target: "default" | "browser"): Promise<void>;

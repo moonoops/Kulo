@@ -2,12 +2,12 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import type { AssistantMessage, Message, Models, ToolCall } from "@earendil-works/pi-ai";
 import { calculateContextTokens as calcT, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import * as D from "@earendil-works/pi-durable";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import * as BM from "./builtin-memory-entries.js";
 import { kset, own } from "./capability-helpers.js";
 import * as CF from "./config.js";
-import { estimateBudgetTokens as sM } from "./context-token-estimate.js";
-import { compact } from "./core/validation.js";
+import { calibrateNativeKeepRecentTokens, estimateBudgetTokens as sM } from "./context-token-estimate.js";
+import { asRecord, compact } from "./core/validation.js";
 import type { NativeSearchMessage } from "./model-native-tools.js";
 import type { createOrchestratorToolOverflowExtension } from "./orchestrator-tool-overflow.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
@@ -18,7 +18,8 @@ import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 type Cid = D.ConversationId;
 type Rec = D.EntryRecord;
 type JObj = D.JsonObject;
-type CDoc = { lastPrunedCompactionHead?: number } & JObj;
+type NativeKeepOverride = { aliasKey: string; baseKeep: number; scaledKeep: number; hadModelEntry?: boolean };
+type CDoc = { lastPrunedCompactionHead?: number; nativeKeepOverride?: NativeKeepOverride } & JObj;
 export const ContextCompactionDoc = D.defineDoc<CDoc>({
   kind: "kulo.context-compaction", version: 1, scope: "conversation", history: "latest", fork: "initial", checkpointWhen: () => true,
   initial: () => ({}) as never,
@@ -123,7 +124,12 @@ export function createContextCompactionController(o: ContextCompactionOptions) {
       hooks: [
         D.hook(D.GenerationTask, {
           beforeRequest: async (r, a, x) => {
-            if (o.getContextGuard) estimates.set(+a.conversationId, { task: a.taskId, input: sM(r.messages) });
+            const guard = o.getContextGuard?.();
+            if (guard) {
+              const input = sM(r.messages);
+              estimates.set(+a.conversationId, { task: a.taskId, input });
+              await guard.calibrateBeforeRequest(a.conversationId, r.messages, input, x);
+            }
             await prune(a.conversationId, x, false);
             return undefined;
           },
@@ -227,7 +233,7 @@ export function analyzeCompactablePrefix(v: D.ContextView, keep: number): Compac
 }
 
 type AgentDoc = { model?: { provider?: string; modelId?: string }; compaction?: D.CompactionSettings };
-type ContextRoute = { key: string; model?: ReturnType<Models["getModel"]>; th: CF.ComputedContextThresholds };
+type ContextRoute = { key: string; aliasKey: string; model?: ReturnType<Models["getModel"]>; th: CF.ComputedContextThresholds };
 export interface HubContextGuardDeps {
   harness: D.Harness; models: Models; settingsStore: LiveSettingsStore;
   projectTools?: ReturnType<typeof createOrchestratorToolOverflowExtension>["projectTools"];
@@ -243,6 +249,9 @@ export class HubContextGuard {
   #tl = new Map<number, number>();
   #hd = new Map<number, number>();
   #ratios = new Map<number, { model: string; value: number }>();
+  #keepOverrides = new Map<number, NativeKeepOverride>();
+  #topicMb = new Map<number, boolean>();
+  #topicMbInFlight = new Set<number>();
   #selected = new Map<number, { task: number; first?: D.EntryId; kept: D.EntryId; tokens: number }>();
   #soft = new Map<number, { state: SoftCompactionState; at: number }>();
   constructor(private d: HubContextGuardDeps) {}
@@ -286,7 +295,7 @@ export class HubContextGuard {
       // Durable checks its stored messages before any request-only tool folds.
       // Decline an early summary if the actual projection fits the same limit.
       if (current && this.d.projectTools) {
-        const route = this.#th(current.agent);
+        const route = this.#th(current.agent, cid);
         const after = await this.#afterReclaim(cid, current.view, route, x, api);
         if (after != null && after <= (task?.blocking ? route.th.blocking : route.th.softLimit)) return false;
       }
@@ -325,17 +334,107 @@ export class HubContextGuard {
     p.n++;
     if (k) p.k = k;
   }
-  invalidateAll() { this.#c.clear(); this.#ratios.clear(); }
+  invalidateAll() { this.#c.clear(); this.#ratios.clear(); this.#topicMb.clear(); }
   isCompacting(id: number) { return this.#p.has(id); }
   #ok() {
     if (this.d.runtimeGates.isClosed()) guardErr(503, "hub_closed", "服务正在关闭，暂无法整理上下文。");
     if (this.d.runtimeGates.isHandoverBarrierActive()) guardErr(503, "cluster_handover_in_progress", "正在进行主备交接，请稍后再试。");
   }
+  #unwrapCompaction(cid: number, compaction?: D.CompactionSettings, stored?: NativeKeepOverride): D.CompactionSettings | undefined {
+    const ov = stored ?? this.#keepOverrides.get(cid);
+    if (!ov || !compaction?.modelOverrides?.[ov.aliasKey]) return compaction;
+    const cur = compaction.modelOverrides[ov.aliasKey]!;
+    if (cur.keepRecentTokens !== ov.scaledKeep) return compaction;
+    const nextOverrides = { ...compaction.modelOverrides };
+    if (ov.hadModelEntry) nextOverrides[ov.aliasKey] = { ...cur, keepRecentTokens: ov.baseKeep };
+    else {
+      const { keepRecentTokens: _k, ...rest } = cur;
+      if (Object.keys(rest).length) nextOverrides[ov.aliasKey] = rest;
+      else delete nextOverrides[ov.aliasKey];
+    }
+    const { modelOverrides: _m, ...top } = compaction;
+    return Object.keys(nextOverrides).length ? { ...top, modelOverrides: nextOverrides } : Object.keys(top).length ? top : undefined;
+  }
+  async #syncNativeKeep(cid: Cid, ag: AgentDoc | undefined, messages: readonly Message[], x: Context): Promise<number> {
+    const num = +cid;
+    const ds = typeof this.d.harness.snapshot === "function"
+      ? await this.d.harness.snapshot(ContextCompactionDoc, cid, x).catch(() => undefined)
+      : undefined;
+    if (ds?.nativeKeepOverride) this.#keepOverrides.set(num, ds.nativeKeepOverride);
+    const route = this.#th(ag, num, ds?.nativeKeepOverride);
+    if (!route.aliasKey || route.aliasKey === "/") return route.th.keepRecentTokens;
+    const ratio = this.#ratio(num, route.key);
+    const baseKeep = route.th.keepRecentTokens;
+    const scaledKeep = calibrateNativeKeepRecentTokens(messages, baseKeep, ratio);
+    const prev = ds?.nativeKeepOverride?.aliasKey === route.aliasKey ? ds.nativeKeepOverride : undefined;
+    const durableKeep = prev ? prev.scaledKeep : baseKeep;
+    const needsScale = scaledKeep <= Math.floor(durableKeep * 0.85);
+    const needsRestore = Boolean(prev && scaledKeep >= Math.min(baseKeep, Math.ceil(durableKeep * 1.15)));
+    if (!needsScale && !needsRestore) return durableKeep;
+    const targetKeep = scaledKeep >= Math.floor(baseKeep * 0.92) ? baseKeep : scaledKeep;
+    const baseComp = this.#unwrapCompaction(num, ag?.compaction, ds?.nativeKeepOverride);
+    const hadModelEntry = Boolean(baseComp?.modelOverrides?.[route.aliasKey]?.keepRecentTokens !== undefined);
+    const nextOv: NativeKeepOverride | undefined = targetKeep < baseKeep
+      ? { aliasKey: route.aliasKey, baseKeep, scaledKeep: targetKeep, ...(hadModelEntry ? { hadModelEntry: true } : {}) }
+      : undefined;
+    const nextComp: D.CompactionSettings = nextOv
+      ? { ...(baseComp ?? {}), modelOverrides: { ...(baseComp?.modelOverrides ?? {}), [route.aliasKey]: { ...(baseComp?.modelOverrides?.[route.aliasKey] ?? {}), keepRecentTokens: targetKeep } } }
+      : (baseComp ?? {});
+    if (typeof this.d.harness.commit === "function") {
+      await this.d.harness.commit(async (tx) => {
+        const doc = await tx.doc(ContextCompactionDoc, cid);
+        if (nextOv) doc.nativeKeepOverride = nextOv;
+        else delete doc.nativeKeepOverride;
+        await D.configure(tx, cid, { compaction: Object.keys(nextComp).length ? nextComp : null });
+      }, x);
+    }
+    if (nextOv) this.#keepOverrides.set(num, nextOv);
+    else this.#keepOverrides.delete(num);
+    return targetKeep;
+  }
+  async calibrateBeforeRequest(cid: Cid, messages: readonly Message[], rawBudgetInput: number, x: Context = BG): Promise<void> {
+    if (this.d.runtimeGates.isClosed() || this.d.runtimeGates.isHandoverBarrierActive()) return;
+    const num = +cid;
+    const ag = await this.d.harness.snapshot(D.AgentDoc, cid, x).catch(() => undefined);
+    const route = this.#th(ag, num);
+    if (!route.th.enabled) return;
+    const ratio = this.#ratio(num, route.key);
+    if (calibratedContextTokens(rawBudgetInput, ratio) <= route.th.softLimit && !this.#keepOverrides.has(num)) return;
+    await this.#syncNativeKeep(cid, ag, messages, x).catch(() => {});
+  }
+  #probeTopicMb(cid: number) {
+    if (this.#topicMbInFlight.has(cid) || this.d.runtimeGates.isClosed() || typeof this.d.harness?.snapshot !== "function") return;
+    this.#topicMbInFlight.add(cid);
+    void this.d.harness.snapshot(KuloStateDoc, BG).then((st) => {
+      const tid = st?.conversationToTopic?.[String(cid)];
+      const topic = tid ? own(st?.topics, tid) : undefined;
+      if (!topic) return;
+      const mb = P.isMainBrainProviderId((topic.assistant ?? this.d.settingsStore.peek()?.model)?.mainBrain?.provider);
+      const prev = this.#topicMb.get(cid);
+      this.#topicMb.set(cid, mb);
+      if (prev !== mb && !this.d.runtimeGates.isClosed()) this.d.onContextUpdated?.(cid);
+    }, () => {}).finally(() => this.#topicMbInFlight.delete(cid));
+  }
   projectLiveContext(v: CV, cid: number, cv?: D.Conversation): P.LiveContextState {
     const lv = liveOf(v);
-    const { key: mk, th } = this.#th(v.docs["pi.agent"] as AgentDoc | undefined);
-    const head = v.entries.findLast(e => e.head != null);
+    const headIdx = v.entries.findLastIndex(e => e.head != null);
+    const head = headIdx >= 0 ? v.entries[headIdx] : undefined;
     if (head) this.observeInstalledHead(cid, head);
+    const tailEntries = v.entries.slice(headIdx + 1);
+    const lastAsst = tailEntries.findLast(D.AssistantEntry.is);
+    const asstProvider = (lastAsst?.model?.[0] as { provider?: unknown } | undefined)?.provider;
+    const globalMb = P.isMainBrainProviderId(this.d.settingsStore.peek()?.model?.mainBrain?.provider);
+    this.#probeTopicMb(cid);
+    const isAcpActive = this.#topicMb.get(cid) ?? (lastAsst ? P.isMainBrainProviderId(asstProvider) : globalMb);
+    if (isAcpActive) {
+      const acpAsst = tailEntries.findLast(e => D.AssistantEntry.is(e) && P.isMainBrainProviderId((e.model?.[0] as { provider?: unknown } | undefined)?.provider));
+      const cuRaw = asRecord(asRecord(acpAsst?.data)?.contextUsage);
+      const cu = cuRaw ? P.normalizeExternalContextUsage(cuRaw) : undefined;
+      return cu
+        ? { tokens: cu.usedTokens, source: "usage", window: cu.contextWindow ?? 0, softLimit: 0, warnLimit: 0 }
+        : { window: 0, softLimit: 0, warnLimit: 0 };
+    }
+    const { key: mk, th } = this.#th(v.docs["pi.agent"] as AgentDoc | undefined, cid);
     const hd = +(head?.id ?? 0), ratio = this.#ratio(cid, mk);
     const tl = +(v.entries.at(-1)?.id ?? 0);
     this.#tl.set(cid, tl);
@@ -360,7 +459,7 @@ export class HubContextGuard {
     const lv = liveOf(v);
     const tl = +(v.entries.at(-1)?.id ?? 0);
     if (lv?.run != null || lv?.compactions?.length || this.#p.has(cid) || this.isEarlyCompactionCircuitOpen(cid, tl)) return;
-    const route = this.#th(v.docs["pi.agent"] as AgentDoc | undefined);
+    const route = this.#th(v.docs["pi.agent"] as AgentDoc | undefined, cid);
     const { key, th } = route;
     const ceil = this.d.hardCeilingTokens?.() ?? (th.window > CF.DEFAULT_CONTEXT_WINDOW ? th.warnLimit : HARD_C);
     const hard = lc?.tokens != null && lc.tokens > ceil;
@@ -416,15 +515,16 @@ export class HubContextGuard {
     if (lv?.run != null) guardErr(409, "topic_busy", "当前会话正在生成回复，请等待本轮结束后再整理。");
     if (lv?.compactions?.length) guardErr(409, "compaction_in_progress", "上下文正在整理中，请稍候。");
     const [ag, cx] = await Promise.all([cv.agent(x), cv.context(x)]);
-    const { th } = this.#th(ag);
+    const { th } = this.#th(ag, +cid);
     const nothing = { compacted: false, reason: "nothing_to_compact" } as const;
     if (idle && !th.enabled) return nothing;
-    const { cutIndex } = analyzeCompactablePrefix(cx, th.keepRecentTokens);
+    const effectiveKeep = await this.#syncNativeKeep(cid, ag, cx.messages ?? cx.contributions.flat(), x);
+    const { cutIndex } = analyzeCompactablePrefix(cx, effectiveKeep);
     if (cutIndex == null || (idle && this.#repeats(+cid, cx.entries[0]?.id, cx.entries[cutIndex]?.id))) return nothing;
     const taskId = await cv.compact(undefined, x);
     return { compacted: true, taskId: +taskId };
   }
-  #th(doc?: AgentDoc): ContextRoute {
+  #th(doc?: AgentDoc, cid?: number, storedOv?: NativeKeepOverride): ContextRoute {
     const lm = this.d.settingsStore.getModel();
     const b = this.d.settingsStore.getCompactionConfig();
     const p = doc?.model?.provider || lm.defaultProvider || "";
@@ -432,8 +532,10 @@ export class HubContextGuard {
     const model = p && m ? this.d.models.getModel(p, m) : undefined;
     // Usage is reported for the physical model. Policy overrides use the stored alias.
     const key = `${model?.provider ?? p}/${model?.id ?? m}`;
+    const aliasKey = `${p}/${m}`;
+    const compaction = cid !== undefined ? this.#unwrapCompaction(cid, doc?.compaction, storedOv) : doc?.compaction;
     const limits = { ...model, provider: p, id: m, contextWindow: CF.tokenLimit(model?.contextWindow) ?? (lm.contextWindow || CF.DEFAULT_CONTEXT_WINDOW) };
-    return { key, model, th: CF.computeAgentContextThresholds(b, limits, doc?.compaction, this.d.softTriggerCeiling?.()) };
+    return { key, aliasKey, model, th: CF.computeAgentContextThresholds(b, limits, compaction, this.d.softTriggerCeiling?.()) };
   }
   #sched(cid: number, cv: D.Conversation, k: string, ratio: number, route: string) {
     if (this.#f.get(cid)?.k === k) return;

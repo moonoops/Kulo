@@ -23,7 +23,7 @@ export const renderLinuxCliWrapper = (installDir, appBinaryName) => [
   'KULO_NODE="$KULO_INSTALL_DIR/resources/runtime/node"',
   'KULO_CLI="$KULO_INSTALL_DIR/resources/app/node_modules/@kulo/cli/dist/bin.js"',
   'if [ "$#" -gt 0 ]; then', '  case "$1" in',
-  "    host|hub|dev|open|join|env|chat|version|-v|--version|help|-h|--help)",
+  "    host|hub|dev|open|join|env|chat|update|version|-v|--version|help|-h|--help)",
   '      exec "$KULO_NODE" "$KULO_CLI" "$@"', "      ;;", "  esac", "fi",
   `exec "$KULO_INSTALL_DIR/${appBinaryName}" "$@"`, "",
 ].join("\n");

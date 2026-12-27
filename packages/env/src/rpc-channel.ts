@@ -291,15 +291,15 @@ export class WsStreamMux<M> {
   }
   ackOutgoing(id: number, rx: number, strict = false) {
     const e = this.streams.get(id);
-    if (!e?.buffer || !Number.isSafeInteger(rx) || (strict && (rx <= e.ackTx || rx > e.buffer.txSeq))) return;
+    if (!e?.buffer || !Number.isSafeInteger(rx) || rx < 0 || rx > e.buffer.txSeq || (strict && rx <= e.ackTx)) return;
     e.ackTx = Math.max(e.ackTx, rx);
     this.#free(e.buffer.ackOutgoing(rx));
   }
   replay(id: number, rx: number, ws: WebSocket | null | undefined) {
     const e = this.streams.get(id);
-    if (!e?.buffer) return undefined;
+    if (!e?.buffer || !Number.isSafeInteger(rx) || rx < 0 || rx > e.buffer.txSeq) return undefined;
     const { freedBytes, frames } = e.buffer.replayFrom(rx);
-    e.ackTx = rx;
+    e.ackTx = Math.max(e.ackTx, rx);
     this.#free(freedBytes);
     for (const f of frames) if (isOpenWs(ws)) ws.send(P.encodeSequencedStreamChunk(id, f.seq, f.payload));
     return e;

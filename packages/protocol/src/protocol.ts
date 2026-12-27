@@ -213,6 +213,7 @@ export type ClientTicketBoardResponse = Omit<Extract<HubToClientMessage, { type:
 
 export const STREAM_RESUME_CAPABILITY = "stream-resume-v1" as const;
 export const PUBLIC_RELAY_CAPABILITY = "public-relay-v1" as const;
+export const REMOTE_UPDATE_CAPABILITY = "remote-update-v1" as const;
 export const STREAM_RESUME_GRACE_MS = 20_000;
 export const STREAM_UNACKED_MAX_BYTES = 8 * 1024 * 1024;
 export const DEVICE_UNACKED_MAX_BYTES = 32 * 1024 * 1024;
@@ -248,7 +249,10 @@ export type EnvToHubControlMessage =
       info?: import("./devices.js").DeviceSystemInfo; hubInstanceId?: string; activeStreams?: StreamResumeState[];
       listenPort?: number; publicIps?: string[]; mobileSpkiSHA256?: string; clusterEpoch?: number;
       standbyPublicKey?: string; identityPublicKey?: string;
+      kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
     }
+  | { type: "env.remote_update_result"; requestId: string; result: import("./release-updates.js").RemoteDeviceUpdateResult }
+  | { type: "env.remote_update_status"; status: import("./release-updates.js").RemoteDeviceUpdateStatusReport }
   | { type: "env.sync_status"; status: import("./cluster.js").ClusterSyncStatus }
   | { type: "env.stream_ready"; streamId: number }
   | { type: "env.stream_ack"; streamId: number; rxSeq: number }
@@ -288,6 +292,7 @@ export type HubToEnvControlMessage =
   | { type: "hub.sync_available"; notice: import("./cluster.js").ClusterSyncAvailableNotification }
   | { type: "hub.standby_wipe"; reason: string }
   | { type: "hub.cluster_handover"; directive: import("./cluster.js").ClusterHandoverDirective }
+  | { type: "hub.remote_update_request"; requestId: string; request: import("./release-updates.js").RemoteDeviceUpdateRequest }
   | {
       type: "hub.open_stream"; streamId: number; daemonToken: string; projectId?: string; grantRevision?: number;
       stagedTaskId?: string; readOnly?: boolean; workspaceDir?: string; scratchDir?: string; protectedPaths?: string[];

@@ -98,14 +98,43 @@ export function localHttpOrigin(value: unknown) {
   return undefined;
 }
 
+function decodePercentOnce(value: string): string {
+  return value.replace(/(?:%[0-9A-Fa-f]{2})+/g, (chunk) => {
+    try { return decodeURIComponent(chunk); } catch { return chunk; }
+  });
+}
+
+function decodePercentMulti(value: string, maxPasses = 5): string[] {
+  const seen = [value];
+  let cur = value;
+  for (let i = 0; i < maxPasses; i += 1) {
+    const next = decodePercentOnce(cur);
+    if (next === cur) break;
+    seen.push(next);
+    cur = next;
+  }
+  return seen;
+}
+
+function containsRuntimeToken(value: string, token: string | undefined): boolean {
+  if (!token || !value) return false;
+  return decodePercentMulti(value).some((s) => s.includes(token) || s.replaceAll("+", " ").includes(token));
+}
+
 export function externalHttpUrl(value: string, token?: string) {
   try {
     const u = new URL(value);
     if ((u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) return undefined;
     for (const [k, v] of [...u.searchParams]) {
-      if (k.toLowerCase() === "token" || (token && v.includes(token))) u.searchParams.delete(k);
+      const isTokenKey = decodePercentMulti(k).some((s) => s.toLowerCase() === "token");
+      if (isTokenKey || containsRuntimeToken(k, token) || containsRuntimeToken(v, token)) {
+        u.searchParams.delete(k);
+      }
     }
-    return token && (u.pathname.includes(token) || u.hash.includes(token)) ? undefined : u.toString();
+    if (token && (containsRuntimeToken(u.pathname, token) || containsRuntimeToken(u.hash, token) || containsRuntimeToken(u.search, token))) {
+      return undefined;
+    }
+    return u.toString();
   } catch { return undefined; }
 }
 

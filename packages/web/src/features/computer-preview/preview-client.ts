@@ -30,7 +30,9 @@ const S = JSON.stringify;
 const isObj = (v: unknown): v is Rec<unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isStr = (v: unknown, max: number, min = 1): v is string => typeof v === "string" && v.length >= min && v.length <= max;
 const optStr = (v: unknown, max = 1e9) => v === undefined || isStr(v, max, 0);
-const isId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v) && v !== "constructor" && v !== "prototype";
+const own = <T>(r: Rec<T>, k: string | undefined): T | undefined => (k !== undefined && Object.hasOwn(r, k) ? r[k] : undefined);
+const isId = (v: unknown): v is string =>
+  typeof v === "string" && ID_RE.test(v) && v !== "__proto__" && v !== "prototype" && !(v in Object.prototype);
 const isTool = (v: unknown) => v === "browser" || v === "desktop";
 const validHandoff = (v: unknown) => v === undefined || (
   isObj(v) && isStr(v.requestId, 200) && isStr(v.reason, 1000) && isTool(v.target)
@@ -124,23 +126,24 @@ export class ComputerPreviewClient {
     const has = (fn: (s: Sess) => boolean) => sessions.some(fn);
     for (const { id, ticketId: tid, tool, envId, app } of sessions) {
       const o = oldM.get(id);
-      disp[id] = o?.ticketId === tid && o.tool === tool && o.envId === envId && o.app === app ? (p.displays[id] ?? CONN) : CONN;
-      if (p.stops[tid]) stp[tid] = p.stops[tid]!;
-      const sv = p.selectedByTicket[tid];
-      if (!by[tid]) by[tid] = sv && has((x) => x.ticketId === tid && x.id === sv) ? sv : id;
-      if (oldM.size && !o && !(lock && by[tid] === lock)) by[tid] = id;
+      disp[id] = o?.ticketId === tid && o.tool === tool && o.envId === envId && o.app === app ? (own(p.displays, id) ?? CONN) : CONN;
+      const prevStop = own(p.stops, tid);
+      if (prevStop) stp[tid] = prevStop;
+      const sv = own(p.selectedByTicket, tid);
+      if (!Object.hasOwn(by, tid)) by[tid] = sv && has((x) => x.ticketId === tid && x.id === sv) ? sv : id;
+      if (oldM.size && !o && !(lock && own(by, tid) === lock)) by[tid] = id;
     }
-    for (const [id, d] of Object.entries(p.displays)) if (disp[id] !== d) this.#rv(d.imageUrl);
+    for (const [id, d] of Object.entries(p.displays)) if (own(disp, id) !== d) this.#rv(d.imageUrl);
     const selOk = has((s) => s.id === p.selectedId);
     const activeTicketId = has((s) => s.ticketId === p.activeTicketId) ? p.activeTicketId : sessions[0]!.ticketId;
     const expanded = p.expanded && selOk;
-    this.#p({ sessions, displays: disp, stops: stp, selectedByTicket: by, activeTicketId, selectedId: expanded ? p.selectedId : by[activeTicketId!]!, expanded, error: undefined }, this.#vis(p.collapsed, expanded) !== this.#vis());
+    this.#p({ sessions, displays: disp, stops: stp, selectedByTicket: by, activeTicketId, selectedId: expanded ? p.selectedId : own(by, activeTicketId)!, expanded, error: undefined }, this.#vis(p.collapsed, expanded) !== this.#vis());
   }
   #update(id: string, u: U) {
     const st = this.#s;
     const t = this.#byId(id);
     if (!t) return;
-    const pv = st.displays[id];
+    const pv = own(st.displays, id);
     let d: D = { state: u.state, message: u.message, permissionRequired: u.permissionRequired };
     let fresh = false;
     if (u.state === "live" && u.frame) {
@@ -154,8 +157,8 @@ export class ComputerPreviewClient {
     if (d.imageUrl !== pv?.imageUrl) this.#rv(pv?.imageUrl);
     let { selectedByTicket: by, selectedId } = st;
     const tid = t.ticketId;
-    const cur = by[tid];
-    if (fresh && cur !== t.id && !(st.expanded && cur !== undefined && st.selectedId === cur) && (d.capturedAt ?? 0) >= (st.displays[cur ?? ""]?.capturedAt ?? 0)) {
+    const cur = own(by, tid);
+    if (fresh && cur !== t.id && !(st.expanded && cur !== undefined && st.selectedId === cur) && (d.capturedAt ?? 0) >= (own(st.displays, cur)?.capturedAt ?? 0)) {
       by = { ...by, [tid]: t.id };
       if (!st.expanded && st.activeTicketId === tid) selectedId = t.id;
     }
@@ -185,14 +188,15 @@ export class ComputerPreviewClient {
   setExpanded(expanded: boolean) { this.#p(expanded ? { expanded, collapsed: false } : { expanded }, true); }
   expandTicket(tid: string) {
     const ms = this.#s.sessions.filter((s) => s.ticketId === tid);
-    this.#pick(ms.find((s) => s.id === this.#s.selectedByTicket[tid]) ?? ms[0], { collapsed: false }, true);
+    const sel = own(this.#s.selectedByTicket, tid);
+    this.#pick(ms.find((s) => s.id === sel) ?? ms[0], { collapsed: false }, true);
   }
   collapseTicket(tid: string) { if (this.#s.activeTicketId === tid && !this.#s.collapsed) this.#p({ collapsed: true }, true); }
   openModal(id?: string) { this.#pick(this.#byId(id) ?? this.#byId(this.#s.selectedId) ?? this.#s.sessions[0], { expanded: true }, true); }
   closeModal() { if (this.#s.expanded) this.#p({ expanded: false }, true); }
   select(id: string) { this.#pick(this.#byId(id)); }
   frameFailed(id: string, imageUrl: string) {
-    if (this.#s.displays[id]?.imageUrl !== imageUrl) return;
+    if (own(this.#s.displays, id)?.imageUrl !== imageUrl) return;
     this.#rv(imageUrl);
     this.#p({ displays: { ...this.#s.displays, [id]: BAD } });
   }
@@ -200,12 +204,12 @@ export class ComputerPreviewClient {
     const { stops, selectedId } = this.#s;
     const tid = explicitTid ?? this.#byId(selectedId)?.ticketId;
     const has = () => !!(tid && this.#s.sessions.some((s) => s.ticketId === tid));
-    const cur = tid ? stops[tid] : undefined;
+    const cur = own(stops, tid);
     if (!tid || !has() || cur?.pending || cur?.accepted) return;
     const pend: Stop = { pending: true };
     this.#p({ stops: { ...stops, [tid]: pend } });
     const next = await stop(tid).then((): Stop => ({ pending: false, accepted: true }), (e): Stop => ({ pending: false, error: e instanceof Error ? e.message : "stop_failed" }));
-    if (!this.#f.off && this.#s.stops[tid] === pend && has()) this.#p({ stops: { ...this.#s.stops, [tid]: next } });
+    if (!this.#f.off && own(this.#s.stops, tid) === pend && has()) this.#p({ stops: { ...this.#s.stops, [tid]: next } });
   }
   retry() {
     this.#p({ displays: this.#rel(), connection: "connecting", error: undefined });

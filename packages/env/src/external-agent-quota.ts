@@ -92,14 +92,23 @@ export function normalizeQuotaTimestampMs(v: unknown): number | undefined {
   const s = trim(v);
   const n = pos(v) ? v : s && /^\d+(?:\.\d+)?$/.test(s) ? Number(s) : undefined;
   if (pos(n)) return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
-  if (s) {
-    const p = Date.parse(s);
-    return pos(p) ? p : undefined;
-  }
+  if (!s) return undefined;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(?:[Zz]|([+-])(\d{2}):?(\d{2}))?)?$/.exec(s);
+  if (!iso) return undefined;
+  const [y, mo, dy, hr, mi, sc, oh, om] = [
+    +iso[1]!, +iso[2]!, +iso[3]!, +(iso[4] ?? 0), +(iso[5] ?? 0), +(iso[6] ?? 0), +(iso[8] ?? 0), +(iso[9] ?? 0),
+  ];
+  if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59 || oh > 23 || om > 59) return undefined;
+  const cal = new Date(0);
+  cal.setUTCFullYear(y, mo - 1, dy);
+  if (cal.getUTCFullYear() !== y || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== dy) return undefined;
+  const p = Date.parse(s);
+  return pos(p) ? Math.round(p) : undefined;
 }
 export function normalizeQuotaPlanLabel(kind: Kind, raw: unknown): string | undefined {
   const k = trim(raw)?.toLowerCase().replace(/[\s-]+/g, "_");
-  return k && k !== "unknown" && k !== "none" ? PLAN_LABELS[kind]?.[k] : undefined;
+  const map = Object.hasOwn(PLAN_LABELS, kind) ? PLAN_LABELS[kind] : undefined;
+  return k && k !== "unknown" && k !== "none" && map && Object.hasOwn(map, k) ? map[k] : undefined;
 }
 export function sanitizeQuotaError(raw: unknown, extraRedact?: (v: string) => string): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -261,7 +270,7 @@ export function parseClaudeRateLimitEvent(info: unknown, fetchedAt = Date.now())
   const windows: Win[] = [];
   const add = (rawType: unknown, util: unknown, reset: unknown, status: unknown) => {
     const id = trim(rawType, 80) ?? "";
-    const meta = id && id !== "seven_day_oauth_apps" ? CLAUDE_BUCKETS[id] : undefined;
+    const meta = id && id !== "seven_day_oauth_apps" && Object.hasOwn(CLAUDE_BUCKETS, id) ? CLAUDE_BUCKETS[id] : undefined;
     if (meta && fin(util) && util >= 0) {
       pushWin(windows, id, meta[0], util * 100, reset, meta[1], { exh: status === "rejected", warn: status === "allowed_warning", dedupe: true });
     }

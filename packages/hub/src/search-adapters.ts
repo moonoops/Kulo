@@ -36,8 +36,8 @@ function structured(res: mcp.SearchMcpResult): Obj | undefined {
 function toSources(values: unknown[], input: WebSearchInput): WebSource[] {
   const out = new Map<string, WebSource>();
   const matchesDomain = (url: string, domain: string) => {
-    const host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
-    const target = domain.toLowerCase().replace(/^\*\./, "");
+    const host = new URL(url).hostname.toLowerCase().replace(/\.+$/, "");
+    const target = domain.toLowerCase().replace(/^\*\./, "").replace(/\.+$/, "");
     return host === target || host.endsWith(`.${target}`);
   };
   let valid = 0;

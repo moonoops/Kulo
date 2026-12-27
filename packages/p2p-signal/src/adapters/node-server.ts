@@ -82,8 +82,14 @@ export class NodeSignalRoomBroker implements H.SignalRoomBroker {
   }
   revokeRoom(roomId: string, cmd: R.RoomRevokeCommand, now: number) { return this.#room(`room:${roomId}`).engine.revoke(cmd, now); }
   async attachNodeWebSocket(ws: NodeSignalWebSocket, peer: R.ConnectPeerParams): Promise<void> {
+    if (typeof ws.preflight === "function" ? !ws.preflight() : ws.isClosed) return;
     const shard = `${peer.kind === "pairing" ? "pair" : "room"}:${peer.roomId}`;
     const room = this.#room(shard);
+    if (!(await room.engine.connectWebSocket(ws, peer)).accepted) {
+      room.sockets.delete(ws);
+      this.#evictIfIdle(shard);
+      return;
+    }
     ws.attachCallbacks({
       onMessage: (sock, data) => room.engine.handleMessage(sock, data),
       onClose: sock => {
@@ -92,10 +98,6 @@ export class NodeSignalRoomBroker implements H.SignalRoomBroker {
         this.#evictIfIdle(shard);
       },
     });
-    if (!(await room.engine.connectWebSocket(ws, peer)).accepted) {
-      room.sockets.delete(ws);
-      this.#evictIfIdle(shard);
-    }
   }
   async runDueAlarms(now = this.#now()): Promise<void> {
     const shards = new Set<string>(this.options.sqliteStore?.getDueAlarmShards(now) ?? []);

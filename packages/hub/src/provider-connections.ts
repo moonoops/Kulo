@@ -226,12 +226,14 @@ const CURATED_PRESETS: ReadonlyArray<readonly [string, string, P.CustomProviderA
   ["fish-audio", "Fish Audio", "openai-completions", "https://api.fish.audio/v1", true],
 ];
 
+const BUILTIN_PROVIDERS = new Map(builtinProviders().map((p) => [p.id, p]));
+export const isReservedBuiltinProviderId = (id: string): boolean => BUILTIN_PROVIDERS.has(id);
+
 export const MAINSTREAM_PROVIDER_PRESETS: readonly MainstreamProviderPreset[] = (() => {
   const validApis = new Set<string>(P.CUSTOM_PROVIDER_APIS);
-  const builtins = new Map(builtinProviders().map((p) => [p.id, p]));
   return CURATED_PRESETS.map(([id, name, fbApi, fbUrl, standalone]) => {
     if (standalone) return { id, name, api: fbApi ?? "openai-completions", baseUrl: fbUrl ?? "" };
-    const b = builtins.get(id);
+    const b = BUILTIN_PROVIDERS.get(id);
     if (!b) throw new Error(`Missing @earendil-works/pi-ai builtin provider '${id}'`);
     const apis = [...new Set(b.getModels().map((m) => m.api).filter((a): a is P.CustomProviderApi => validApis.has(a)))];
     return compact({
@@ -273,7 +275,8 @@ export function findProviderConnection(
       models: config.gatewayModels ?? [], settingsKey: "gatewayModels" as const,
     });
   }
-  const cp = config.customProviders?.find((e) => e.id === providerId);
+  const cp = !BUILTIN_PROVIDERS.has(providerId) && !oauthAccountBase(providerId)
+    ? config.customProviders?.find((e) => e.id === providerId) : undefined;
   if (cp) {
     return compact({
       kind: "custom" as const, providerId: cp.id, name: cp.name, api: cp.api, baseUrl: cp.baseUrl,
@@ -295,7 +298,7 @@ export function listConfiguredProviderConnections(
   config: ModelConfigSlice, catalog?: readonly P.ProviderCatalogItem[], opts: { includeEmptyGateway?: boolean } = {},
 ): ProviderConnection[] {
   const ids = [
-    ...(config.customProviders ?? []).map((cp) => cp.id),
+    ...(config.customProviders ?? []).filter((cp) => !BUILTIN_PROVIDERS.has(cp.id) && !oauthAccountBase(cp.id) && cp.id !== KULO_GATEWAY_PROVIDER_ID).map((cp) => cp.id),
     ...(!config.gatewayDisabled && (opts.includeEmptyGateway || (config.gatewayModels?.length ?? 0) > 0) ? [KULO_GATEWAY_PROVIDER_ID] : []),
     ...Object.entries(config.subscriptionModels ?? {}).filter(([, m]) => m.length > 0).map(([pid]) => pid),
   ];

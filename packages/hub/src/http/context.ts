@@ -5,10 +5,10 @@ import { ClusterSyncHttpError } from "../cluster-sync.js";
 import { ConversationQueryError } from "../conversation-history.js";
 import { KuloHttpError, toHttpErrorResponse } from "../core/errors.js";
 import {
-  HttpRouter, assertSameOrigin, jsonResponse, type HttpBaseContext, type HttpMethod,
-  type HttpRouterOptions, type RouteContext, type RoutePathPattern,
+  HttpRouter, assertSameOrigin, jsonResponse, readJsonBody, readJsonObject, type HttpBaseContext,
+  type HttpMethod, type HttpRouterOptions, type RouteContext, type RoutePathPattern,
 } from "../core/http-router.js";
-import { compact, type SafeParseSchema } from "../core/validation.js";
+import { compact, isRecord, type SafeParseSchema } from "../core/validation.js";
 import type { KuloHub } from "../hub.js";
 import { McpAppError } from "../mcp-app-bridge.js";
 import { SearchError } from "../search.js";
@@ -65,9 +65,14 @@ function wrapRow<TBase extends HubRouterBase>(fn: (c: HubRouteCtx<TBase>) => unk
   return async (c: RouteContext<TBase, unknown>) => {
     const err = opts.err ?? defaultErr;
     if (opts.sameOrigin && c.requestOrigin) assertSameOrigin(c.req, c.requestOrigin, opts.sameOrigin);
-    if (opts.json === "any" && c.readJsonBody) c.body = await c.readJsonBody(c.req, opts.maxBytes);
-    else if ((opts.json === "obj" || opts.keys) && c.readJsonObject) {
-      c.body = await c.readJsonObject(c.req, opts.maxBytes);
+    if (opts.json === "any") c.body = await (c.readJsonBody ?? readJsonBody)(c.req, opts.maxBytes);
+    else if (opts.json === "obj" || opts.keys) {
+      if (c.readJsonObject) c.body = await c.readJsonObject(c.req, opts.maxBytes);
+      else if (c.readJsonBody) {
+        const raw = await c.readJsonBody(c.req, opts.maxBytes);
+        if (!isRecord(raw)) throw new KuloHttpError(400, "invalid_request", "请求参数必须是对象。");
+        c.body = raw;
+      } else c.body = await readJsonObject(c.req, opts.maxBytes);
       if (opts.keys) assertAllowedKeys(c.body as Record<string, unknown>, opts.keys, err);
     }
     return fn(Object.assign(c, { err }) as HubRouteCtx<TBase>);

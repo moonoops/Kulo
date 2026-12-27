@@ -96,6 +96,7 @@ export interface EnvNodeDescriptor extends DeviceTransport {
   info?: import("./devices.js").DeviceSystemInfo;
   listenPort?: number; publicIps?: string[]; mobileSpkiSHA256?: string;
   standbyPublicKey?: string; identityPublicKey?: string; clusterEpoch?: number;
+  kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
 }
 
 export interface ChatAttachment {

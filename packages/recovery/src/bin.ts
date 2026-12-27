@@ -89,7 +89,7 @@ export async function runRecoveryCli(args: readonly string[]): Promise<{ exitCod
       gc: () => mgr.gc({ dryRun: !v.apply }),
       export: () => mgr.exportDiagnostics(outputOpt),
     };
-    const handler = cmds[cmd];
+    const handler = Object.hasOwn(cmds, cmd) ? cmds[cmd] : undefined;
     if (!handler) fail("invalid_arguments", "命令无效。");
     const result = await handler();
     return { exitCode, output: JSON.stringify(result, null, v.json ? undefined : 2) + "\n" };

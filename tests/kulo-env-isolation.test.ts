@@ -471,8 +471,13 @@ describe("Linux & Windows isolation", () => {
     [
       "127.0.0.1", "::1", "0.0.0.0", "::", "10.0.0.1", "172.16.0.5", "172.31.255.1", "192.168.1.10",
       "100.64.0.1", "100.100.100.100", "169.254.169.254", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "::ffff:192.168.0.1",
+      "::ffff:a9fe:a9fe", "[::ffff:a9fe:a9fe]", "::ffff:7f00:1", "[::ffff:127.0.0.1]",
+      "::ffff:a00:1", "::ffff:c0a8:101", "::ffff:ac10:1", "::ffff:6440:1", "::ffff:0:0",
+      "0:0:0:0:0:ffff:169.254.169.254", "0:0:0:0:0:ffff:a9fe:a9fe", "0000:0000:0000:0000:0000:0000:0000:0001",
+      "::ffff:0:a9fe:a9fe", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::",
     ].forEach((ip) => is(isPrivProxy(ip), true, ip));
-    ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111"].forEach((ip) => is(isPrivProxy(ip), false, ip));
+    is(isPrivProxy("::ffff:cb00:7105", new Set(["203.0.113.5"])), true);
+    ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "::ffff:5db8:d822", "::ffff:93.184.216.34", "0fe8::1"].forEach((ip) => is(isPrivProxy(ip), false, ip));
     const win: WinSbOpts = {
       workspaceDir: "C:\\Projects\\示例 app", scratchDir: "C:\\Kulo\\s\\T-1",
       temporaryDir: "C:\\Kulo\\t\\r-1", executable: "C:\\Kulo\\pi-env.exe",

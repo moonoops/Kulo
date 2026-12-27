@@ -426,21 +426,36 @@ export function createTurnContext(source: Source) {
     }
     const output = project(messages, positions, system, state, input, transient, reset);
     let compactedEvidenceInjected = false;
-    // Keep these quotes at the summary boundary, before every newer message.
-    // Never freeze them into a later turn or change a signed provider prefix.
-    if (proof && proof.epoch === auth && headIndex !== undefined && personal && !reset && signed < 0 && model
-      && !model.reasoning && !/google|anthropic|bedrock|codex/.test(model.api) && !system.sections?.kulo_private_note && !system.sections?.kulo_staged_decision) {
+    // Stateless unsigned routes keep quotes at the summary boundary. Signed or
+    // reasoning routes place ephemeral quotes immediately before the current
+    // turn's user input so earlier signed prefixes and prompt caches stay intact.
+    if (proof && proof.epoch === auth && headIndex !== undefined && personal && !reset && model
+      && !system.sections?.kulo_private_note && !system.sections?.kulo_staged_decision) {
       const deps = { active: source.memoryActive, shared: source.sharedMemoryActive, redact: source.redact };
-      const marker = messages[headIndex]!, at = output.indexOf(marker);
+      const canSpliceAtSummary = signed < 0 && !model.reasoning && !/google|anthropic|bedrock|codex/.test(model.api);
+      const summaryMarker = messages[headIndex]!;
+      const inputMsgIdx = [...positions].find(([, id]) => id === input)?.[0];
+      const inputMarker = inputMsgIdx !== undefined ? messages[inputMsgIdx] : undefined;
+      let insertAt = -1;
+      if (canSpliceAtSummary) {
+        const at = output.indexOf(summaryMarker);
+        if (at > 0) insertAt = at + 1;
+      } else if (inputMarker) {
+        const at = output.lastIndexOf(inputMarker);
+        if (at > 0) {
+          const hasTurnBlocks = Boolean((state.turns[input]?.blocks.length ?? 0) + transient.length);
+          insertAt = hasTurnBlocks && at > 1 ? at - 1 : at;
+        }
+      }
       const query = extractRawUserQuery(view.entries[index]!);
-      const evidence = at > 0 && shouldRecallCompactedEvidence(query)
+      const evidence = insertAt > 0 && shouldRecallCompactedEvidence(query)
         && await harness.commit(tx => compactedUserEvidence(tx, cid, proof, deps, query), ctx);
       if (evidence) {
         const budget = computeAgentContextThresholds(source.getCompactionConfig(), { ...model, id: permit.modelId }, permit.compaction);
-        const quote: Message = { role: "user", content: evidence, timestamp: marker.timestamp };
+        const quote: Message = { role: "user", content: evidence, timestamp: (canSpliceAtSummary ? summaryMarker : inputMarker!).timestamp };
         const used = output.reduce((n, m) => n + estimateMessageTokens(m), estimateMessageTokens(quote));
-        if (used * source.wireRatio(+cid, model) < budget.softLimit) {
-          output.splice(at + 1, 0, quote);
+        if (used * source.wireRatio(+cid, model) < Math.max(budget.softLimit, budget.warnLimit)) {
+          output.splice(insertAt, 0, quote);
           compactedEvidenceInjected = true;
           const previous = permit.validate;
           permit.validate = async tx => await compactedUserEvidence(tx, cid, proof, deps, query) === evidence && (!previous || await previous(tx));

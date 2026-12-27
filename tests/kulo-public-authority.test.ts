@@ -1018,8 +1018,15 @@ describe("HTTP proxy transport & Hub management auth", () => {
       status = code;
       dest.requests.length = 0;
       const rel = useProxy(withProxy ? "http://127.0.0.1:1" : "", "127.0.0.1");
-      const req = new Request(redir.url, { method: "POST", body: "{}", headers: { "x-goog-api-key": "synthetic-google-key" } });
-      await rej(fetch(req), undefined, `${code}/${withProxy}`);
+      for (const hdr of [
+        { "x-goog-api-key": "synthetic-google-key" },
+        { "X-Api-Key": "synthetic-anthropic-key" },
+        { "api-key": "synthetic-azure-key" },
+      ] as Record<string, string>[]) {
+        const req = new Request(redir.url, { method: "POST", body: "{}", headers: hdr });
+        await rej(fetch(req), undefined, `${code}/${withProxy}/${Object.keys(hdr)[0]}`);
+        await rej(fetch(redir.url, { headers: hdr }), undefined, `${code}/${withProxy}/init/${Object.keys(hdr)[0]}`);
+      }
       eq([dest.requests.length, await (await fetch(redir.url)).text(), dest.requests.length], [0, "ok", 1]);
       await rel();
     }));

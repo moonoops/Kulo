@@ -7,6 +7,7 @@ import { ClusterSyncHttpError, ClusterSyncService, ensureLocalClusterKeys } from
 import { syncTlsIdentityToVault } from "../cluster-tls-identity.js";
 import { compact } from "../core/validation.js";
 import { DeviceConnectionError, type DeviceInterconnectionManager } from "../devices.js";
+import { DeviceUpdateCoordinator } from "../device-updates.js";
 import type { KuloHub } from "../hub.js";
 import { MobileConnector } from "../mobile-connector.js";
 import { clusterEndpointCandidates } from "../public-endpoint-candidates.js";
@@ -201,6 +202,7 @@ export function createClusterServerRuntime(
     },
     onPeerRegistered: (envId, descriptor) => {
       devices.observeRegisteredEnv(descriptor);
+      deviceUpdates.observePeerRegistered(envId, descriptor);
       void publicEndpoints.onPeerRegistered(envId).catch(reportPublicError);
       if (!isClusterActive()) return;
       broadcastClusterTopology();
@@ -209,6 +211,7 @@ export function createClusterServerRuntime(
       }
     },
     onRelayStatus: (id, report) => publicEndpoints.onRelayStatus(id, report),
+    onRemoteUpdateStatus: (envId, status) => deviceUpdates.observeRemoteUpdateStatus(envId, status),
   });
 
   const buildClusterClientSummary = (): P.ClusterClientSummary | undefined => !isClusterActive() ? undefined : {
@@ -296,10 +299,16 @@ export function createClusterServerRuntime(
         delete status.detectedPublicIps;
         if (status.state === "disabled") delete status.effectiveOrigin;
       }
-      return { ...device, publicAccessStatus: status };
+      const isComputer = !device.deviceKind || device.deviceKind === "computer";
+      const updateStatus = isComputer ? deviceUpdates.getDeviceStatus(device.id) : undefined;
+      return { ...device, publicAccessStatus: status, ...(updateStatus ? { updateStatus } : {}) };
     });
+    const latestRelease = deviceUpdates.getLatestRelease();
     return {
-      ...compact({ ...view, devices: cards, discoverableRelays: p.manage ? publicEndpoints.discoverableRelays(view) : undefined }),
+      ...compact({
+        ...view, devices: cards, hubVersion: view.devices.find((d) => d.kind === "local")?.kuloVersion,
+        latestRelease, discoverableRelays: p.manage ? publicEndpoints.discoverableRelays(view) : undefined,
+      }),
       currentDeviceKnown: p.known, canSwitchRole: roleTransitions.canJoin && devices.isLocalPrincipal(id) && p.known,
       canManageHub: p.canManageHub, canManageStandby: p.canManageStandby, canManagePublicAccess: p.manage,
     };
@@ -338,6 +347,20 @@ export function createClusterServerRuntime(
       return `接入后将停止${list.length > 3 ? `${titles}等 ${list.length} 个任务` : titles}。`;
     },
   );
+  const guardLocalUpdate = (force: boolean) => stopTickets(
+    (t) => devices.isLocalPrincipal(t.envId) && REMOTE_ACTIVE.has(t.status),
+    force, "local_tasks_running", "本机正在重启升级", () => "本机仍有任务正在执行，继续升级将中断任务。",
+  );
+  const deviceUpdates = new DeviceUpdateCoordinator({
+    devices, env: hub.envManager, getSshConnector: () => state.sshRuntime?.connector,
+    guardLocalTasks: guardLocalUpdate,
+    guardRemoteTasks: (id, force) => guardRemote([id], force),
+    updateTrustDir: serverOptions.updateTrustDir ?? hub.config.customization?.trustedRoot ?? hub.config.customization?.appRoot,
+    allowLocalUpdateHttp: serverOptions.allowLocalUpdateHttp,
+    updateFetch: serverOptions.updateFetch,
+    localHeadlessInstall: serverOptions.localHeadlessInstall,
+    onLocalDesktopUpdate: serverOptions.onLocalDesktopUpdate,
+  });
   const revokeRelay = (id: string) => {
     if (devices.isLocalPrincipal(id)) return;
     publicEndpoints.disableRelayNode(id);
@@ -427,7 +450,7 @@ export function createClusterServerRuntime(
   });
 
   return {
-    devices, roleTransitions, clusterPaths, peerRootDir: serverOptions.peerRootDir,
+    devices, deviceUpdates, roleTransitions, clusterPaths, peerRootDir: serverOptions.peerRootDir,
     clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints,
     getActualPort: () => state.port, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
     shouldRunMobileConnector, cancelMobileConnectorRestore, restoreMobileConnector, stopInterconnectionTransport,

@@ -3,10 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
-import { isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
+import { KULO_VERSION, isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
 import { getPeerConfigPath, readPeerConfig, startDevicePeer } from "./peer.js";
 import { activateStagedPeer, pairingFingerprint, stageDevicePeer } from "./peer-config.js";
 import { discoverDevicePeer } from "./peer-runtime-owner.js";
+import { applyPeerBundleUpdate } from "./remote-device-update.js";
 
 const flag = (a: string[], k: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : a.find((x) => x.startsWith(`${k}=`))?.slice(k.length + 1); };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -97,7 +98,36 @@ async function main() {
   if (cmd === "start" || cmd === "run") {
     let gone = false, checkCommit: (() => void) | undefined, closing = false;
     if (staged && process.connected) process.once("disconnect", () => { gone = true; checkCommit?.(); });
-    const rt = await startDevicePeer(cfg, { onLog: (m) => console.log(m) });
+    const entryPath = fileURLToPath(import.meta.url);
+    const rt = await startDevicePeer(cfg, {
+      onLog: (m) => console.log(m),
+      updateMode: "peer-bundle",
+      onRemoteUpdate: async (request, ctx) => {
+        if (request.mode !== "peer-bundle") {
+          return { status: "failed", errorCode: "update_unsupported", error: "轻量节点仅支持同步主机运行包。" };
+        }
+        void applyPeerBundleUpdate({
+          request,
+          entryPath,
+          configPath: ctx.configPath,
+          hubOrigin: ctx.hubOrigin,
+          clientToken: ctx.clientToken,
+          spkiSHA256: ctx.spkiSHA256,
+          nodeId: ctx.nodeId,
+          signal: ctx.signal,
+          onStatus: ctx.reportStatus,
+          closeRuntime: async () => {
+            await ctx.closePeer();
+            try { if (fs.readFileSync(pidFile, "utf8") === String(process.pid)) fs.rmSync(pidFile); } catch {}
+          },
+        }).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : "节点远程升级失败。";
+          console.error(`[kulo-peer-update] ${msg}`);
+          ctx.reportStatus({ state: "error", ...(request.expectedVersion ? { targetVersion: request.expectedVersion } : {}), error: msg.slice(0, 2000) });
+        });
+        return { status: "accepted", version: KULO_VERSION, ...(request.expectedVersion ? { targetVersion: request.expectedVersion } : {}) };
+      },
+    });
     fs.writeFileSync(pidFile, String(process.pid), { mode: 0o600 });
     const close = async () => {
       if (closing) return; closing = true;

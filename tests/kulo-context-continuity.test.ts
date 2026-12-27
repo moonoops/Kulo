@@ -390,3 +390,98 @@ it("preserves compaction head on signed-thinking models after ephemeral history 
   expect(req3Json).not.toContain("青瓷绿");
   expect(req3Json).not.toContain("thinkingSignature");
 });
+
+it("injects query-matched <kulo_compacted_evidence> at the tail on signed-thinking models across multiple compactions and angle-bracket text", async () => {
+  const requests: Message[][] = [];
+  let seq = 0, call = 0;
+  const fp = fauxProvider({
+    provider: "google-ai-ultra", api: "google-interactions",
+    models: [{ id: "gemini-carbon", reasoning: true, contextWindow: 64_000, maxTokens: 4_096 }],
+  });
+  fp.setResponses(Array.from({ length: 48 }, () => (req) => {
+    call++;
+    if (JSON.stringify(req.messages[0]).includes(summaryMarker)) {
+      return {
+        role: "assistant", api: "google-interactions", provider: "google-ai-ultra", model: "gemini-carbon",
+        timestamp: Date.now(), stopReason: "stop", responseId: "sum-c-" + call,
+        content: [{ type: "text", text: "## Goal\n展览排期与布展。\n## Constraints & Preferences\n- 按最新排期推进\n## Progress\n### Done\n- [x] 已更新排期\n### In Progress\n- [ ] 现场核对\n### Blocked\n- (none)\n## Key Decisions\n- 新排期定在 11 月 20 日；云屋用月白；铜片箱放东厢\n## Next Steps\n1. 收尾检查\n## Critical Context\n- (none)" }],
+        usage: { input: 18_000, output: 110, cacheRead: 0, cacheWrite: 0, totalTokens: 18_110, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+    }
+    requests.push(structuredClone(req.messages));
+    return {
+      role: "assistant", api: "google-interactions", provider: "google-ai-ultra", model: "gemini-carbon",
+      timestamp: Date.now(), stopReason: "stop", responseId: "ans-c-" + call,
+      content: [
+        { type: "thinking", thinking: "thought " + call, thinkingSignature: "c2ln" + call },
+        { type: "text", text: "ack-" + call },
+      ],
+      usage: { input: 9_000, output: 30, cacheRead: 0, cacheWrite: 0, totalTokens: 9_030, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    };
+  }));
+  const models = createModels();
+  models.setProvider(fp.provider);
+  const { hub } = await createHubFixture({
+    provider: "google-ai-ultra", modelId: "gemini-carbon", models,
+    config: { model: { thinkingLevel: "medium" } },
+  });
+  const cv = hub.rootConversation;
+  await cv.configure({
+    compaction: { modelOverrides: { "google-ai-ultra/gemini-carbon": { keepRecentTokens: 1_200, reserveTokens: 8_192, backgroundTokens: 36_000 } } },
+  }, ctx);
+  const send = async (text: string) => {
+    expect((await sendAndWait(hub, text)).status).toBe("done");
+    await cv.waitForIdle(ctx);
+    await waitFor(async () => !(await hub.harness.snapshot(LiveDoc, cv.id, ctx))?.compactions?.length, 10_000);
+    await cv.waitForIdle(ctx);
+    return cv.context(ctx);
+  };
+  const pad = () => cv.commit(async tx => {
+    for (let i = 0; i < 7; i++) {
+      await tx.appendEntry(UserEntry, cv.id, {
+        model: [{ role: "user", timestamp: ++seq, content: "巡检日志" + seq + " " + "inspection row ".repeat(600) }],
+      });
+    }
+  }, ctx);
+
+  // Early cancellation & two reasons (including `<` and `->` characters), followed by 9 unrelated newer decisions and 2 compactions.
+  await send("11 月 6 日那场彻底取消，原因是户外排水检修。");
+  await send("云屋选月白是为了避免与紫外线警告牌混淆 <UV-tag>。");
+  await send("铜片箱不能放在通风口旁，因为铜片会发绿 -> 改放东厢。");
+  for (let i = 1; i <= 9; i++) {
+    await send(`我决定第 ${i} 号展柜预算定为 ${100 + i} 元，负责人改由组员${i}确认。`);
+  }
+  await pad();
+  const c1 = await send("完成第一轮压缩");
+  expect(c1.head?.kind).toBe(CompactionEntry.kind);
+  await pad();
+  const c2 = await send("完成第二轮压缩");
+  expect(c2.head?.kind).toBe(CompactionEntry.kind);
+  expect(c2.head!.id).toBeGreaterThan(c1.head!.id);
+  const retainedTurn = await send("建立带签名保留轮");
+  const retainedReplyText = contentText(retainedTurn.messages.findLast(m => m.role === "assistant")?.content);
+
+  // Ask compound historical question about the early cancellation and two reasons.
+  const question = "最早那场还要办吗？云屋当时为什么选月白？铜片箱为什么不能放在通风口旁？";
+  const afterAsk = await send(question);
+  expect(afterAsk.head?.id).toBe(c2.head!.id);
+  const askReq = requests.at(-1)!;
+  const evIdx = askReq.findIndex(m => m.role === "user" && contentText(m.content).includes(evidenceTag));
+  expect(evIdx).toBeGreaterThan(0);
+  const retainedIdx = askReq.findIndex(m => m.role === "assistant" && contentText(m.content) === retainedReplyText);
+  // Tail injection: evidence sits AFTER the retained signed assistant reply so its prefix signature remains intact!
+  expect(retainedIdx).toBeGreaterThan(0);
+  expect(evIdx).toBeGreaterThan(retainedIdx);
+  const retainedMsg = askReq[retainedIdx]!;
+  expect(retainedMsg.role === "assistant" && retainedMsg.content.some(b => b.type === "thinking" && !!b.thinkingSignature)).toBe(true);
+
+  const evText = contentText(askReq[evIdx]!.content);
+  expect(evText).toContain("11 月 6 日那场彻底取消");
+  expect(evText).toContain("紫外线警告牌");
+  expect(evText).toContain("‹UV-tag›");
+  expect(evText).toContain("铜片会发绿 -› 改放东厢");
+
+  // Warm follow-up preserves the compaction head and strips only the ephemeral turn's signature.
+  const follow = await send("继续做收尾核对");
+  expect(follow.head?.id).toBe(c2.head!.id);
+});

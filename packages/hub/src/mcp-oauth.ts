@@ -50,31 +50,45 @@ export class McpOAuthRefreshLockManager {
   async withLock<T>(connectionId: string, fn: () => Promise<T>, timeoutMs = OAUTH_TIMEOUT_MS): Promise<T> {
     const prev = this.#inProcess.get(connectionId) ?? Promise.resolve();
     let releaseQueue!: () => void;
-    const tail = prev.then(() => new Promise<void>((r) => {
+    const gate = new Promise<void>((r) => {
       releaseQueue = r;
-    }));
+    });
+    const tail = prev.then(() => gate);
     this.#inProcess.set(connectionId, tail);
+    void tail.then(() => {
+      if (this.#inProcess.get(connectionId) === tail) this.#inProcess.delete(connectionId);
+    });
     const deadline = Date.now() + timeoutMs;
-    await Promise.race([prev, new Promise<never>((_, reject) => setTimeout(() => reject(new McpRefreshLockBusyError()), timeoutMs).unref())]);
-    let lockPath: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ownedLockPath: string | undefined;
     try {
+      await Promise.race([
+        prev,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new McpRefreshLockBusyError()), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      timer = undefined;
       fs.mkdirSync(this.#lockRoot, { recursive: true, mode: 0o700 });
-      lockPath = path.join(this.#lockRoot, `${connectionId.replace(/[^A-Za-z0-9._-]/g, "_")}.lock`);
+      const candidatePath = path.join(this.#lockRoot, `${connectionId.replace(/[^A-Za-z0-9._-]/g, "_")}.lock`);
       for (;;) {
         try {
-          const fd = fs.openSync(lockPath, "wx", 0o600);
+          const fd = fs.openSync(candidatePath, "wx", 0o600);
           try {
             fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`);
           } finally {
             fs.closeSync(fd);
           }
+          ownedLockPath = candidatePath;
           break;
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
           let stale = false;
           try {
-            stale = Date.now() - fs.statSync(lockPath).mtimeMs > STALE_LOCK_MS;
-            if (stale) fs.rmSync(lockPath, { force: true });
+            stale = Date.now() - fs.statSync(candidatePath).mtimeMs > STALE_LOCK_MS;
+            if (stale) fs.rmSync(candidatePath, { force: true });
           } catch {
             stale = true;
           }
@@ -85,9 +99,9 @@ export class McpOAuthRefreshLockManager {
       }
       return await fn();
     } finally {
-      if (lockPath) fs.rmSync(lockPath, { force: true });
+      if (timer !== undefined) clearTimeout(timer);
+      if (ownedLockPath) fs.rmSync(ownedLockPath, { force: true });
       releaseQueue();
-      if (this.#inProcess.get(connectionId) === tail) this.#inProcess.delete(connectionId);
     }
   }
 }

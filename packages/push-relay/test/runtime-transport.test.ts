@@ -459,6 +459,28 @@ describe("Node HTTP/2 APNs transport & Cloudflare fetch transport", () => {
     expect(await fb.send(delivery)).toEqual({ ok: false, status: 410, reason: "Unregistered", apnsId: id, timestamp: ts });
     expect([ports, (peer.sessions[0]!.socket as tls.TLSSocket).alpnProtocol]).toEqual([[refused, peer.port], "h2"]);
 
+    // Mixed-case APNs-* headers are preserved and normalized to lowercase HTTP/2 headers
+    const mixedPeer = await upstream();
+    const mixedClient = sender(mixedPeer.url);
+    expect((await mixedClient.send({
+      ...delivery,
+      headers: {
+        "apns-id": id,
+        "APNS-Topic": "io.kulo.app",
+        "Apns-Push-Type": "alert",
+        "APNS-Expiration": "1700000000",
+        "X-Ignored": "drop-me",
+      },
+    })).ok).toBe(true);
+    expect(mixedPeer.requests[0]!.headers).toMatchObject({
+      "apns-id": id,
+      "apns-topic": "io.kulo.app",
+      "apns-push-type": "alert",
+      "apns-expiration": "1700000000",
+    });
+    expect(mixedPeer.requests[0]!.headers["x-ignored"]).toBeUndefined();
+    mixedClient.close();
+
     // Multiplexing + shutdown
     const pend: ServerHttp2Stream[] = [];
     const mp = await upstream((s, i) => {

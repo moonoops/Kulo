@@ -383,6 +383,7 @@ export class KuloMediaJobs {
       const cur = await this.#stored(id);
       if (cur.status === "stopped") return;
       const changed = await this.#change(id, (job) => {
+        if (job.status === "stopped") return;
         job.error = safeError(error);
         const connUser =
           (error instanceof MediaJobError && (error.code === "media_connection_unavailable" || error.code === "media_connection_changed")) ||
@@ -392,7 +393,9 @@ export class KuloMediaJobs {
           : error instanceof MediaAdapterError && error.uncertain ? "needs_reconciliation"
           : cur.submitted ? "failed" : "needs_user";
       });
-      await this.#notifySettled(changed);
+      if (changed.status !== "stopped" || error instanceof MediaJobError && error.code === "media_source_revoked") {
+        await this.#notifySettled(changed);
+      }
     } finally { this.#controllers.delete(id); }
   }
 
@@ -404,8 +407,9 @@ export class KuloMediaJobs {
       return { name: o.name, mimeType: o.mimeType, file };
     });
     await this.#change(jobId, (v) => {
+      if (v.status === "stopped") return;
       v.outputs = receipts;
-      if (v.status !== "stopped") v.status = "collecting";
+      v.status = "collecting";
     });
   }
 
@@ -413,10 +417,11 @@ export class KuloMediaJobs {
     const res = await customImageRequest({ job, connection, apiKey, fetcher: this.#o.fetcher, ...extra });
     if (res.status === "running") {
       await this.#change(job.id, (v) => {
-        if (!extra.remoteId) v.remoteId = res.remoteId;
+        if (!extra.remoteId && res.remoteId) v.remoteId = res.remoteId;
+        if (v.status === "stopped") return;
         v.nextPollAt = res.nextPollAt;
         if (extra.remoteId) delete v.error;
-        else if (v.status !== "stopped") v.status = "running";
+        else v.status = "running";
       });
     } else await this.#storeOutputs(job.id, res.outputs);
   }
@@ -468,6 +473,7 @@ export class KuloMediaJobs {
       catch (cause) {
         if (cause instanceof MediaAdapterError && cause.code === "custom_poll_failed") {
           await this.#change(job.id, (v) => {
+            if (v.status === "stopped") return;
             v.error = cause.message;
             v.nextPollAt = Date.now() + (connection.customAdapter?.poll?.intervalMs ?? 5000);
           });

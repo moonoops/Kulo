@@ -158,7 +158,18 @@ export function runBoundedProcess(o: {
     });
     const max = o.maxBytes ?? 64_000;
     const out = { stdout: "", stderr: "", output: "" };
+    const bytes = { stdout: 0, stderr: 0, total: 0 };
+    const dec = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
     let done = false;
+    const flush = () => {
+      for (const k of ["stdout", "stderr"] as const) {
+        const tail = dec[k].end();
+        if (tail) {
+          out[k] += tail;
+          out.output += tail;
+        }
+      }
+    };
     const fin = (v: BoundedProcessResult | Error, kill = false) => {
       if (done) return;
       done = true;
@@ -171,16 +182,27 @@ export function runBoundedProcess(o: {
     const onAbort = () => fin(new Error(abortMsg), true);
     o.signal?.addEventListener("abort", onAbort, { once: true });
     const add = (k: "stdout" | "stderr") => (d: Buffer) => {
-      const s = d.toString("utf8");
-      out[k] += s;
-      out.output += s;
-      if (out.output.length > max || out[k].length > max) fin({ code: null, ...out, overflow: true }, true);
+      if (done) return;
+      bytes[k] += d.byteLength;
+      bytes.total += d.byteLength;
+      const s = dec[k].write(d);
+      if (s) {
+        out[k] += s;
+        out.output += s;
+      }
+      if (bytes.total > max || bytes[k] > max) {
+        flush();
+        fin({ code: null, ...out, overflow: true }, true);
+      }
     };
     child.stdout?.on("data", add("stdout"));
     child.stderr?.on("data", add("stderr"));
     const t = setTimeout(() => fin(new Error(o.timeoutMessage ?? "Command timed out"), true), o.timeoutMs ?? 10_000).unref();
     child.once("error", (e) => fin(e));
-    child.once("exit", (code) => fin({ code, ...out, overflow: false }));
+    child.once("close", (code) => {
+      flush();
+      fin({ code, ...out, overflow: false });
+    });
   });
 }
 export class PendingCalls<T = RpcValue> {

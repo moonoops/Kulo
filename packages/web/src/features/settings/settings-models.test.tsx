@@ -14,6 +14,7 @@ import {
 import { canUseModelCredential, modelCredentialScope } from "./model-configuration-card";
 import { ModelSelectionFields } from "./model-selection-fields";
 import { ModelsModule, ProviderConnectionTable, reconcileDefault, type ProviderConnectionItem } from "./models-module";
+import { externalServiceTierLabel } from "./external-agents-list";
 import { ProviderCatalogCache, providerCatalogSettingsKey } from "./provider-catalog";
 import * as sh from "./settings-helpers";
 
@@ -425,16 +426,23 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     mo(errCache.getSnapshot(), { providers: [], loaded: true, error: null });
 
     const scopeStale = deferred<{ providers: P.ProviderCatalogItem[] }>();
-    const scoped = new ProviderCatalogCache(vi.fn().mockResolvedValueOnce(res(provider)).mockReturnValueOnce(scopeStale.promise).mockResolvedValueOnce(res()));
+    const presetA = [{ id: "preset-from-hub-A", name: "Preset A", api: "openai-completions" as const, baseUrl: "https://api.a.example/v1" }];
+    const scoped = new ProviderCatalogCache(
+      vi.fn()
+        .mockResolvedValueOnce({ ...res(provider), presets: presetA })
+        .mockReturnValueOnce(scopeStale.promise)
+        .mockResolvedValueOnce(res()),
+    );
     scoped.setScope("first-hub");
     await scoped.ensure();
+    eq(scoped.getSnapshot().presets, presetA);
     const r = scoped.refresh();
     await Promise.resolve();
     scoped.setScope("second-hub");
-    mo(scoped.getSnapshot(), { providers: [], loaded: false });
+    mo(scoped.getSnapshot(), { providers: [], presets: undefined, loaded: false });
     scopeStale.resolve(res(provider));
     await r;
-    mo(scoped.getSnapshot(), { providers: [], loaded: true });
+    mo(scoped.getSnapshot(), { providers: [], presets: undefined, loaded: true });
   });
 
   it("normalizes modalities without aliasing and resolves custom/legacy thinking", () => {
@@ -463,6 +471,11 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     eq(sh.modelEffortOptions(m).at(-2), { value: "custom-deep", label: "深入推理" });
     expect(sh.clampModelEffort("custom-deep", m)).toBe("custom-deep");
     expect(sh.clampModelEffort("medium", { ...m, thinkingLevels: [{ id: "off", label: "关闭", value: "off" }] })).toBe("off");
+    for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+      expect(sh.shortApiLabel(protoKey)).toBe(protoKey);
+      expect(sh.settingsBuiltinLabel(protoKey)).toBe(protoKey);
+      expect(externalServiceTierLabel(protoKey, (zh) => zh)).toBe(protoKey);
+    }
     eq(sh.modelEffortOptions(sh.toProviderModelItem({ id: "r", reasoning: true })),
       [{ value: "off", label: "关闭" }, { value: "low", label: "低" }, { value: "medium", label: "中" }, { value: "high", label: "高" }]);
     eq(sh.modelEffortOptions(sh.toProviderModelItem({ id: "n", reasoning: false })), [{ value: "off", label: "关闭" }]);

@@ -382,6 +382,30 @@ describe("Round 2 (R2.3) Implicit Preference Auto-Recall & L2 Rerank Precision G
       { minScore: 0.15 },
     );
     expect(mixed.map((h) => h.id)).toEqual(["noise2"]);
+
+    // Raw negative cross-encoder logits map through sigmoid instead of clamping to 0
+    const negRanked = rankMemoryRerankHits(
+      [{ id: "best", exactHit: false }, { id: "worse", exactHit: false }, { id: "nan", exactHit: false }],
+      [{ index: 0, score: -0.5 }, { index: 1, score: -5.0 }, { index: 2, score: Number.NaN }],
+      3,
+      { minScore: 0.15 },
+    );
+    expect(negRanked.map((h) => h.id)).toEqual(["best"]);
+
+    const mixedLogits = rankMemoryRerankHits(
+      [{ id: "pos", exactHit: false }, { id: "mid", exactHit: false }, { id: "low", exactHit: false }],
+      [{ index: 0, score: 2.0 }, { index: 1, score: -0.5 }, { index: 2, score: -5.0 }],
+      3,
+      { minScore: 0.15 },
+    );
+    expect(mixedLogits.map((h) => h.id)).toEqual(["pos", "mid"]);
+
+    const negFused = fuseRerankAndRrf(
+      [{ item: "best-by-rerank", rrf: 0.2, hasFts: true }, { item: "worse-by-rerank", rrf: 0.8, hasFts: true }],
+      [{ index: 0, score: -0.5 }, { index: 1, score: -5.0 }],
+      { mode: "search", limit: 2 },
+    );
+    expect(negFused).toEqual(["best-by-rerank", "worse-by-rerank"]);
   });
 
   it("precision-gates L2 auto-recall via rerankHits on non-history prompts while surfacing preferences on advice prompts", async () => {

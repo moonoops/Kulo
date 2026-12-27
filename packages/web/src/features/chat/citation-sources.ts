@@ -14,7 +14,9 @@ export function safeSourceUrl(value: unknown): string | undefined {
   let url: URL;
   try { url = new URL(value); } catch { return undefined; }
   if (!/^https?:$/.test(url.protocol) || url.username || url.password) return undefined;
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const rawHost = url.hostname.toLowerCase();
+  if (!rawHost.startsWith("[") && (rawHost.startsWith(".") || rawHost.includes(".."))) return undefined;
+  const host = rawHost.replace(/\.+$/, "");
   if (!host || host === "localhost" || /\.(?:localhost|local|internal|home|lan)$/.test(host)) return undefined;
   if (host.startsWith("[")) {
     if (/^\[(?:::|::1|::ffff:|f[cd]|fe[89ab]|ff)/.test(host)) return undefined;
@@ -27,7 +29,7 @@ export function safeSourceUrl(value: unknown): string | undefined {
 }
 
 export function extractSourceDomain(url: string): string {
-  try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ""); } catch { return url; }
+  try { return new URL(url).hostname.toLowerCase().replace(/\.+$/, "").replace(/^www\./, ""); } catch { return url; }
 }
 
 export function formatSourceSiteLabel(domain: string): string {

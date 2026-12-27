@@ -55,7 +55,7 @@ jobs:
             os: macos-15
             platform: darwin
             arch: arm64
-            extra_flags: "--dmg"
+            extra_flags: "--dmg --zip"
           - label: Linux x64
             os: ubuntu-24.04
             platform: linux
@@ -128,18 +128,27 @@ jobs:
         shell: bash
         env:
           KULO_UPDATE_TRUST_JSON: ${{ secrets.KULO_UPDATE_TRUST_JSON }}
+          KULO_RELEASE_PUBLIC_KEY: ${{ secrets.KULO_RELEASE_PUBLIC_KEY }}
+          KULO_RELEASE_KEY_ID: ${{ secrets.KULO_RELEASE_KEY_ID }}
+          KULO_R2_PUBLIC_URL: ${{ vars.KULO_R2_PUBLIC_URL }}
         run: |
-          if [ -z "${KULO_UPDATE_TRUST_JSON:-}" ]; then
-            echo "Skipping update trust file preparation (KULO_UPDATE_TRUST_JSON not configured)."
-            exit 0
-          fi
           TRUST_PATH="$RUNNER_TEMP/kulo-update-trust.json"
-          printf '%s\n' "$KULO_UPDATE_TRUST_JSON" > "$TRUST_PATH"
-          echo "KULO_UPDATE_TRUST_FILE=$TRUST_PATH" >> "$GITHUB_ENV"
+          if [ -n "${KULO_UPDATE_TRUST_JSON:-}" ]; then
+            printf '%s\n' "$KULO_UPDATE_TRUST_JSON" > "$TRUST_PATH"
+            echo "KULO_UPDATE_TRUST_FILE=$TRUST_PATH" >> "$GITHUB_ENV"
+          elif [ -n "${KULO_RELEASE_PUBLIC_KEY:-}" ]; then
+            node packages/desktop/scripts/release-feed.mjs trust --out "$TRUST_PATH"
+            echo "KULO_UPDATE_TRUST_FILE=$TRUST_PATH" >> "$GITHUB_ENV"
+          else
+            echo "Skipping update trust file preparation (no KULO_UPDATE_TRUST_JSON or KULO_RELEASE_PUBLIC_KEY configured)."
+          fi
 
       - name: Package release artifacts
         env:
           KULO_MAC_SIGN_IDENTITY: ${{ secrets.KULO_MAC_SIGN_IDENTITY }}
+          KULO_APPLE_API_KEY_ID: ${{ secrets.KULO_APPLE_API_KEY_ID }}
+          KULO_APPLE_API_ISSUER_ID: ${{ secrets.KULO_APPLE_API_ISSUER_ID }}
+          KULO_APPLE_API_KEY_P8: ${{ secrets.KULO_APPLE_API_KEY_P8 }}
           KULO_UPDATE_TRUST_FILE: ${{ env.KULO_UPDATE_TRUST_FILE }}
         run: node packages/desktop/scripts/package.mjs ${{ matrix.extra_flags }}
 
@@ -157,12 +166,15 @@ jobs:
         run: |
           mkdir -p dist/release-upload dist/unsigned-preview
           shopt -s nullglob
-          for f in dist/desktop/*.dmg; do
+          for f in dist/desktop/*.dmg dist/desktop/*.zip; do
             if /usr/bin/codesign -dvv "$f" 2>&1 | grep -q "Authority=Developer ID Application:"; then
               cp -f "$f" dist/release-upload/
               [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/release-upload/
+            elif [[ "$f" == *.zip ]] && /usr/bin/codesign -dvv "dist/desktop/Kulo-darwin-arm64/Kulo.app" 2>&1 | grep -q "Authority=Developer ID Application:"; then
+              cp -f "$f" dist/release-upload/
+              [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/release-upload/
             else
-              echo "::warning::Skipping ad-hoc macOS DMG from GitHub Release upload (configure KULO_MAC_CERT_P12 for CI Developer ID signing): $f"
+              echo "::warning::Skipping ad-hoc macOS artifact from GitHub Release upload (configure KULO_MAC_CERT_P12 for CI Developer ID signing): $f"
               cp -f "$f" dist/unsigned-preview/
               [ -f "${f}.sha256" ] && cp -f "${f}.sha256" dist/unsigned-preview/
             fi
@@ -214,41 +226,63 @@ jobs:
           merge-multiple: true
           path: dist/release-final
 
-      - name: Generate runtime-catalog.json and optional signature
+      - name: Generate signed latest.json & runtime-catalog.json
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           KULO_RELEASE_SIGNING_KEY: ${{ secrets.KULO_RELEASE_SIGNING_KEY }}
+          KULO_RELEASE_KEY_ID: ${{ secrets.KULO_RELEASE_KEY_ID }}
+          KULO_R2_PUBLIC_URL: ${{ vars.KULO_R2_PUBLIC_URL || 'https://releases.kulo.dev' }}
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const crypto = require("node:crypto");
-            const dir = path.resolve("dist/release-final");
-            fs.mkdirSync(dir, { recursive: true });
-            const files = fs.readdirSync(dir).filter((f) => !f.endsWith(".sha256") && f !== "runtime-catalog.json" && f !== "runtime-catalog.json.sig").sort();
-            const entries = files.map((name) => {
-              const full = path.join(dir, name);
-              const bytes = fs.readFileSync(full);
-              return {
-                name,
-                size: bytes.byteLength,
-                sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
-              };
-            });
-            const catalog = {
-              formatVersion: 1,
-              tag: process.env.RELEASE_TAG,
-              generatedAt: new Date().toISOString(),
-              artifacts: entries,
-            };
-            const payload = JSON.stringify(catalog, null, 2) + "\n";
-            fs.writeFileSync(path.join(dir, "runtime-catalog.json"), payload);
-            if (process.env.KULO_RELEASE_SIGNING_KEY && process.env.KULO_RELEASE_SIGNING_KEY.trim()) {
-              const sig = crypto.sign(null, Buffer.from(payload, "utf8"), process.env.KULO_RELEASE_SIGNING_KEY);
-              fs.writeFileSync(path.join(dir, "runtime-catalog.json.sig"), sig.toString("base64") + "\n");
-            }
-            console.log("Generated runtime-catalog.json with " + entries.length + " artifacts.");
-          '
+          node packages/desktop/scripts/release-feed.mjs generate \
+            --dir dist/release-final \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --r2-url "$KULO_R2_PUBLIC_URL"
+
+      - name: Sync to Cloudflare R2 & prune old releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          KULO_R2_ACCOUNT_ID: ${{ secrets.KULO_R2_ACCOUNT_ID }}
+          KULO_R2_ACCESS_KEY_ID: ${{ secrets.KULO_R2_ACCESS_KEY_ID }}
+          KULO_R2_SECRET_ACCESS_KEY: ${{ secrets.KULO_R2_SECRET_ACCESS_KEY }}
+          KULO_R2_BUCKET: ${{ secrets.KULO_R2_BUCKET }}
+        run: |
+          if [ -z "${KULO_R2_ACCOUNT_ID:-}" ] || [ -z "${KULO_R2_ACCESS_KEY_ID:-}" ] || [ -z "${KULO_R2_SECRET_ACCESS_KEY:-}" ] || [ -z "${KULO_R2_BUCKET:-}" ]; then
+            echo "Skipping Cloudflare R2 sync (KULO_R2_* secrets not configured)."
+            exit 0
+          fi
+          export AWS_ACCESS_KEY_ID="$KULO_R2_ACCESS_KEY_ID"
+          export AWS_SECRET_ACCESS_KEY="$KULO_R2_SECRET_ACCESS_KEY"
+          export AWS_DEFAULT_REGION="auto"
+          ENDPOINT="https://${KULO_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          # Upload immutable versioned artifacts first so clients never see a manifest pointing to missing files.
+          aws s3 cp dist/release-final/ "s3://${KULO_R2_BUCKET}/releases/${RELEASE_TAG}/" \
+            --recursive --exclude "latest.json" --exclude "latest.json.sig" \
+            --endpoint-url "$ENDPOINT"
+
+          # Publish latest.json + signature last with short cache TTL.
+          aws s3 cp dist/release-final/latest.json "s3://${KULO_R2_BUCKET}/latest.json" \
+            --content-type "application/json" --cache-control "public, max-age=60" \
+            --endpoint-url "$ENDPOINT"
+          if [ -f dist/release-final/latest.json.sig ]; then
+            aws s3 cp dist/release-final/latest.json.sig "s3://${KULO_R2_BUCKET}/latest.json.sig" \
+              --content-type "application/json" --cache-control "public, max-age=60" \
+              --endpoint-url "$ENDPOINT"
+          fi
+
+          # Rolling retention for 10 GB free tier: keep latest 2 versions' updaters + latest 1 .dmg.
+          EXISTING_TAGS="$(aws s3 ls "s3://${KULO_R2_BUCKET}/releases/" --endpoint-url "$ENDPOINT" 2>/dev/null | awk '{print $2}' | tr -d '/' | paste -sd, - || true)"
+          PLAN="$(node packages/desktop/scripts/release-feed.mjs prune-plan --current "$RELEASE_TAG" --tags "$EXISTING_TAGS" --keep 2)"
+          for prefix in $(printf '%s' "$PLAN" | node -e "const p=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(p.deletePrefixes.join(' '));"); do
+            echo "Pruning old R2 prefix: $prefix"
+            aws s3 rm "s3://${KULO_R2_BUCKET}/${prefix}" --recursive --endpoint-url "$ENDPOINT"
+          done
+          for old_tag in $(printf '%s' "$PLAN" | node -e "const p=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(p.pruneDmgFromTags.join(' '));"); do
+            echo "Pruning superseded DMG from R2: releases/${old_tag}/"
+            aws s3 rm "s3://${KULO_R2_BUCKET}/releases/${old_tag}/" --recursive --exclude "*" --include "*.dmg" --include "*.dmg.sha256" --endpoint-url "$ENDPOINT"
+          done
 
       - name: Upload assembled release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -220,6 +220,30 @@ export function privateRecallMask(personality: Readonly<PersonalityState> | unde
       && matchesForgottenTerm(content, t.term));
 }
 
+function resolveConversationProjectScope(
+  state: Readonly<KuloDurableState> | undefined,
+  cid: number,
+): { known: boolean; projectId: string | null } {
+  const key = String(cid);
+  const topicId = state?.conversationToTopic && Object.hasOwn(state.conversationToTopic, key)
+    ? state.conversationToTopic[key]
+    : undefined;
+  const topic = (topicId && state?.topics && Object.hasOwn(state.topics, topicId) ? state.topics[topicId] : undefined)
+    ?? Object.values(state?.topics ?? {}).find((t) => t.conversationId === cid);
+  if (topic) return { known: true, projectId: topic.projectId ?? null };
+  const ticketId = state?.conversationToTicket && Object.hasOwn(state.conversationToTicket, key)
+    ? state.conversationToTicket[key]
+    : undefined;
+  const ticket = (ticketId && state?.tickets && Object.hasOwn(state.tickets, ticketId) ? state.tickets[ticketId] : undefined)
+    ?? Object.values(state?.tickets ?? {}).find((k) => k.workerConversationId === cid);
+  if (ticket) return { known: true, projectId: ticket.projectId ?? null };
+  if (cid === resolveActiveRootConversationId(state)) {
+    const rootTopic = state?.topics && Object.hasOwn(state.topics, "root") ? state.topics.root : undefined;
+    return { known: true, projectId: rootTopic?.projectId ?? null };
+  }
+  return { known: false, projectId: null };
+}
+
 export async function revokeBuiltinRecalls(
   h: Harness, filter: { clearEpochBelow?: number; memoryIds?: ReadonlySet<string>; preference?: { term: string; projectId: string | null } },
   reason: string, context: Context = BG,
@@ -227,8 +251,8 @@ export async function revokeBuiltinRecalls(
   let revoked = 0;
   const state = await h.snapshot(KuloStateDoc, context);
   for (const cid of collectAllConversationIds(state)) {
-    const topicId = state?.conversationToTopic?.[String(cid)];
-    const blocked = filter.preference && topicId && (state?.topics?.[topicId]?.projectId ?? null) === filter.preference.projectId
+    const scope = resolveConversationProjectScope(state, cid);
+    const blocked = filter.preference && scope.known && scope.projectId === filter.preference.projectId
       ? filter.preference.term : undefined;
     if (filter.preference && !blocked && !filter.memoryIds?.size) continue;
     const view = await (await h.conversation(cid as ConversationId, context).catch(() => undefined))?.context(context).catch(() => undefined);

@@ -16,6 +16,8 @@ let MemorySettingsPanel: typeof import("./builtin-memory-section").MemorySetting
 let MobilePairingPanel: typeof import("./mobile-pairing-panel").MobilePairingPanel;
 let PublicAccessModal: typeof import("./public-access-modal").PublicAccessModal;
 let PushChannelsSection: typeof import("./push-channels-section").PushChannelsSection;
+let DataTable: typeof import("../genui/data-views").DataTable;
+let deviceApi: typeof import("./device-api").deviceApi;
 
 beforeAll(async () => {
   await dom.setup();
@@ -27,6 +29,8 @@ beforeAll(async () => {
   ({ MobilePairingPanel } = await import("./mobile-pairing-panel"));
   ({ PublicAccessModal } = await import("./public-access-modal"));
   ({ PushChannelsSection } = await import("./push-channels-section"));
+  ({ DataTable } = await import("../genui/data-views"));
+  ({ deviceApi } = await import("./device-api"));
 });
 afterEach(async () => {
   setLanguage("zh-CN");
@@ -628,6 +632,64 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("guards JoinDeviceModal Cmd+Enter and DataTable SearchField Enter against IME keyCode 229", async () => {
+    const view = devices([primary], { role: "hub", canSwitchRole: true, currentDeviceId: primary.id });
+    mockHttp({
+      "GET /api/devices": view,
+      "GET /api/mobile/push/config": offlinePush,
+      "GET /api/mobile/cloud/p2p/config": p2pOff,
+      "GET /api/push/channels": { canManagePushCredentials: true, vaultAvailable: true, channels: [] },
+    });
+    const joinSpy = vi.spyOn(deviceApi, "join").mockResolvedValue(undefined as never);
+    try {
+      await mount(<MachinesModule envs={[]} entryIntent={{ id: "j1", module: "machines", intent: "join-device" }} />);
+      const cmdField = q<HTMLTextAreaElement>("textarea", named("接入现有主机", '[role="dialog"]'));
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+          cmdField, "curl -fsSL 'http://192.168.1.10:7788/connect/install.sh' | sh",
+        );
+        cmdField.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => {
+        cmdField.dispatchEvent(Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+          key: "Enter", metaKey: true, keyCode: 229, isComposing: false,
+        }));
+      });
+      expect(joinSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        cmdField.dispatchEvent(Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+          key: "Enter", metaKey: true, keyCode: 13, isComposing: false,
+        }));
+      });
+      expect(joinSpy).toHaveBeenCalledTimes(1);
+      await unmount();
+    } finally {
+      joinSpy.mockRestore();
+    }
+
+    const rows = Array.from({ length: 9 }, (_, i) => ({ id: `r${i}`, name: `Row ${i}` }));
+    await mount(<DataTable columns={[{ key: "name", label: "名称" }]} rows={rows} />);
+    const filterInput = q('input[placeholder="筛选"]');
+    let imeEv!: Event;
+    await act(async () => {
+      imeEv = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+        key: "Enter", keyCode: 229, isComposing: false,
+      });
+      filterInput.dispatchEvent(imeEv);
+    });
+    expect(imeEv.defaultPrevented).toBe(false);
+
+    let plainEv!: Event;
+    await act(async () => {
+      plainEv = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+        key: "Enter", keyCode: 13, isComposing: false,
+      });
+      filterInput.dispatchEvent(plainEv);
+    });
+    expect(plainEv.defaultPrevented).toBe(true);
   });
 
 });

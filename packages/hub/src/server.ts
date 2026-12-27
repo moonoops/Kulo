@@ -53,6 +53,10 @@ export interface KuloHubServerOptions {
   clusterPaths?: ClusterPaths; clusterKeyStore?: ConnectionVaultKeyStore;
   clusterSyncDebounceMs?: number; clusterSyncMaxDelayMs?: number; clusterFenceIntervalMs?: number;
   enableMcpAppSandboxProxy?: boolean; mcpAppSandboxAllowedHostOrigins?: readonly string[];
+  updateTrustDir?: string; allowLocalUpdateHttp?: boolean; localUpdateMode?: import("@kulo/protocol").DeviceUpdateMode;
+  updateFetch?: typeof fetch;
+  localHeadlessInstall?: import("./device-updates.js").LocalHeadlessInstallConfig;
+  onLocalDesktopUpdate?: (onStatus: (st: import("@kulo/protocol").RemoteDeviceUpdateStatusReport) => void) => Promise<import("@kulo/protocol").RemoteDeviceUpdateResult>;
 }
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -73,6 +77,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   if (devices.legacyLocalNodeId) hub.uploads.setLegacyLocalPrincipal(devices.legacyLocalNodeId);
   hub.setClusterHostContext({ localNodeId: devices.localNodeId, legacyLocalNodeId: devices.legacyLocalNodeId });
   hub.setAndroidHubIdentity(devices.hubId);
+  if (options.localUpdateMode) hub.envManager.setLocalUpdateMode(options.localUpdateMode);
   hub.envManager.protectPaths([webDistDir]);
 
   const requestedPort = options.port ?? hub.config.port;

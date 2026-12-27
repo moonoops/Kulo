@@ -80,18 +80,18 @@ export class BridgeTunnelEngine {
 
   connectHubSocket(ws: BridgeTunnelWebSocket, meta: { routeId: string; hubId: string }): void {
     const existing = this.#resolveActiveSocket();
+    // Fail any in-flight requests bound to the replaced socket before installing `ws`.
+    this.#rejectAllPending(new BridgeRelayError(502, "hub_offline"));
+    this.#activeSocket = ws;
     if (existing && existing !== ws) {
       try { existing.close(WS_CLOSE_REPLACED, "replaced"); } catch { /* ignore */ }
     }
-    // Fail any in-flight requests bound to the replaced socket.
-    this.#rejectAllPending(new BridgeRelayError(502, "hub_offline"));
     ws.serializeAttachment?.({ routeId: meta.routeId, hubId: meta.hubId, connectedAt: this.#now() });
     if (this.opts.acceptWebSocket) {
       this.opts.acceptWebSocket(ws, ["hub", meta.routeId]);
     } else {
       ws.accept?.();
     }
-    this.#activeSocket = ws;
   }
 
   handleClose(ws: BridgeTunnelWebSocket): void {

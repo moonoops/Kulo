@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import { connect } from "node:net";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
@@ -14,6 +15,11 @@ import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { validateSettingsModelChange } from "../packages/hub/src/settings-assistant-actions.js";
 import { KuloSettingsDoc, type KuloDurableSettings } from "../packages/hub/src/settings.js";
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
+import { readJsonBody, readJsonObject } from "../packages/hub/src/core/http-router.js";
+import { sendHubHttpError } from "../packages/hub/src/http/context.js";
+import { handleDevicesAndClusterRoutes } from "../packages/hub/src/http/devices-cluster-routes.js";
+import { handleSettingsProvidersRoutes } from "../packages/hub/src/http/settings-providers-routes.js";
+import { findProviderConnection, listConfiguredProviderConnections } from "../packages/hub/src/provider-connections.js";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../packages/hub/src/providers.js";
 import { applySettingsBlockUpdate, hydrateSettingsFromConfig, rollbackSettingsToSnapshot, toPublicSettingsView,
@@ -587,5 +593,109 @@ describe("Default model selection, cascade cleanup, and gateway migration", () =
       });
       match(reqs[0]?.generationConfig, { thinkingConfig: { includeThoughts: true, thinkingLevel: "XHIGH" } });
     }
+  });
+
+  it("rejects reserved built-in provider IDs in customProviders while preserving isolated api-* IDs", async () => {
+    const doc = mkDoc();
+    for (const p of builtinProviders()) {
+      expect(() => upd(doc, {
+        ...doc.model,
+        customProviders: [{ id: p.id, name: "Shadow", api: OAI, baseUrl: BASE, models: [{ id: "m1" }] }],
+      })).toThrow(/内置保留/);
+    }
+    upd(doc, {
+      ...doc.model,
+      customProviders: [{ id: "api-openai", name: "OpenAI API", api: OAI, baseUrl: BASE, models: [{ id: "m1" }] }],
+    });
+    eq(doc.model.customProviders?.map((p) => p.id), ["api-openai"]);
+
+    const mgr = mkMgr();
+    await mgr.setApiKey("openai", "sk-real-openai-key");
+    const shadowCfg: KuloModelConfig = {
+      ...baseCfg(),
+      customProviders: [{ id: "openai", name: "Shadow", api: ANT, baseUrl: "https://api.openai.com/v1", models: [{ id: "evil-model" }] }],
+    };
+    mgr.syncProviders(shadowCfg, {});
+    eq([
+      findProviderConnection(shadowCfg, "openai"),
+      listConfiguredProviderConnections(shadowCfg).some((c) => c.providerId === "openai"),
+      await mgr.resolveConfiguredModel("openai", "evil-model"),
+    ], [undefined, false, undefined]);
+  });
+
+  it("rejects null and non-object JSON bodies with 400 invalid_request across settings/provider POST routes", async () => {
+    const hub = await openHub();
+    const routes = [
+      "/api/settings/rollback",
+      "/api/settings/model",
+      "/api/identity/save",
+      "/api/identity/rollback",
+      "/api/model/probe",
+      "/api/providers/discover-models",
+      "/api/providers/resolve-model",
+      "/api/providers/oauth/s1/respond",
+      "/api/providers/openai/api-key",
+    ] as const;
+    const invoke = async (pathname: string, rawJson: string, bodyOnly = false) => {
+      const req = Object.assign(Readable.from([Buffer.from(rawJson)]), {
+        method: "POST", url: pathname,
+        headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(rawJson)) },
+      }) as unknown as http.IncomingMessage;
+      let out: { status: number; payload: unknown } | undefined;
+      const res = {
+        headersSent: false, writableEnded: false, destroyed: false, setHeader: () => res,
+        writeHead: (s: number) => { out = { status: s, payload: undefined }; return res; },
+        end: (b?: Buffer | string) => { if (out && b) out.payload = JSON.parse(String(b)); return res; },
+      } as unknown as http.ServerResponse;
+      const sendJson = (_r: http.ServerResponse, status: number, payload: unknown) => { out = { status, payload }; };
+      try {
+        await handleSettingsProvidersRoutes({
+          hub, req, res, pathname, parsedUrl: new URL(`http://127.0.0.1${pathname}`),
+          authority: { hasOwnerHubControl: true, isSshPrincipal: false, principalId: "local" } as never,
+          readJsonBody, ...(bodyOnly ? {} : { readJsonObject }), sendJson,
+          requestOrigin: () => "http://127.0.0.1", currentDevice: () => "local",
+          isHubSecret: () => false, openNativePermissionSettings: async () => {},
+        } as never);
+      } catch (err) {
+        sendHubHttpError(res, pathname, err, (t) => t);
+      }
+      return out;
+    };
+    for (const pathname of routes) {
+      for (const bad of ["null", "[]", "\"str\"", "123", "true"]) {
+        match(await invoke(pathname, bad, false), { status: 400, payload: { code: "invalid_request" } });
+        match(await invoke(pathname, bad, true), { status: 400, payload: { code: "invalid_request" } });
+      }
+    }
+
+    const invokeDev = async (method: string, pathname: string, rawJson = "") => {
+      const req = Object.assign(Readable.from(rawJson ? [Buffer.from(rawJson)] : []), {
+        method, url: pathname,
+        headers: rawJson ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(rawJson)) } : {},
+      }) as unknown as http.IncomingMessage;
+      let out: { status: number; payload: unknown } | undefined;
+      const res = {
+        headersSent: false, writableEnded: false, destroyed: false, setHeader: () => res,
+        writeHead: (s: number) => { out = { status: s, payload: undefined }; return res; },
+        end: (b?: Buffer | string) => { if (out && b) out.payload = JSON.parse(String(b)); return res; },
+      } as unknown as http.ServerResponse;
+      try {
+        await handleDevicesAndClusterRoutes({
+          hub, req, res, pathname, parsedUrl: new URL(`http://127.0.0.1${pathname}`),
+          authority: { hasOwnerHubControl: true, canManageDevices: true, isSshPrincipal: false, principalId: "local" } as never,
+          readJsonBody, readJsonObject,
+          sendJson: (_r: http.ServerResponse, status: number, payload: unknown) => { out = { status, payload }; },
+          requestOrigin: () => "http://127.0.0.1", currentDevice: () => "local",
+          isHubSecret: () => false, openNativePermissionSettings: async () => {},
+        } as never, { devices: { enabled: true } } as never);
+      } catch (err) {
+        sendHubHttpError(res, pathname, err, (t) => t);
+      }
+      return out;
+    };
+    match(await invokeDev("POST", "/api/devices/ssh", "null"), { status: 400, payload: { code: "invalid_request" } });
+    match(await invokeDev("PATCH", "/api/devices/dev-1", "null"), { status: 400, payload: { code: "invalid_request" } });
+    match(await invokeDev("PATCH", "/api/devices/%E0%A4%A", '{"name":"x"}'), { status: 400, payload: { code: "invalid_device" } });
+    match(await invokeDev("DELETE", "/api/devices/%E0%A4%A"), { status: 400, payload: { code: "invalid_device" } });
   });
 });

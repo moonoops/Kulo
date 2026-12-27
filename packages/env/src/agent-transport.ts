@@ -178,6 +178,7 @@ export interface AgentRegistrationOptions {
   getListenPort?: () => number | undefined; mobileSpkiSHA256?: string; getMobileSpkiSHA256?: () => string | undefined;
   warmStandbyCapable?: boolean; getClusterEpoch?: () => number | undefined;
   getStandbyPublicKey?: () => string | undefined; getIdentityPublicKey?: () => string | undefined;
+  updateMode?: P.DeviceUpdateMode; remoteUpdateCapable?: boolean;
 }
 
 export function buildPiEnvRegistration(
@@ -189,6 +190,7 @@ export function buildPiEnvRegistration(
     extra: [
       P.STREAM_RESUME_CAPABILITY, P.CLUSTER_FAILOVER_CAPABILITY, P.PUBLIC_RELAY_CAPABILITY,
       ...(opts.warmStandbyCapable ? [P.WARM_STANDBY_CAPABILITY, P.BUILTIN_MEMORY_SYNC_CAPABILITY, PUSH_V2_SYNC_CAPABILITY] : []),
+      ...(opts.remoteUpdateCapable ? [P.REMOTE_UPDATE_CAPABILITY] : []),
       ...(opts.capabilities ?? []).filter((t) => !DETECTED_CAPS.has(t)),
     ],
   });
@@ -200,6 +202,7 @@ export function buildPiEnvRegistration(
     mobileSpkiSHA256: opts.getMobileSpkiSHA256 ? opts.getMobileSpkiSHA256() : opts.mobileSpkiSHA256,
     clusterEpoch: opts.getClusterEpoch?.(), standbyPublicKey: opts.getStandbyPublicKey?.() || undefined,
     identityPublicKey: opts.getIdentityPublicKey?.() || undefined,
+    kuloVersion: P.KULO_VERSION, updateMode: opts.updateMode,
   });
 }
 

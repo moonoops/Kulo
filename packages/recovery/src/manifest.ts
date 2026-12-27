@@ -218,7 +218,7 @@ export function relativePath(v: unknown): string {
       v.split("/").some((p) => !p || p === "." || p === "..")) fail("invalid_release_path", "相对路径无效。");
   return v;
 }
-const isForbidden = (rel: string) => { const t = rel.split("/")[0]!; return FORBIDDEN.has(t) || t.startsWith(".env."); };
+const isForbidden = (rel: string) => rel.split("/").some((s) => { const t = s.toLowerCase(); return FORBIDDEN.has(t) || t.startsWith(".env."); });
 const mNum = (v: unknown, min = 0) => safeInt(v, min, M_ERR, "清单数值无效。");
 const hashStr = (v: unknown) => (isStr(v, HASH_RE) ? v : badManifest("摘要无效。"));
 const safeName = (v: unknown) => (isStr(v, NAME_RE) && redact(v) === v ? v : badManifest("身份字段无效。"));
@@ -266,7 +266,9 @@ export function validateReleaseManifest(input: unknown): Manifest {
     if ((total += size) > MAX_BYTES) fail("release_too_large", "版本超过大小限制。");
     if (v.kind === "symlink") {
       if (v.executable !== undefined) badManifest("链接不能声明可执行。");
-      assertSafeLink("/release", v.target, isStr(v.target) ? resolve("/release", posix.dirname(p), v.target) : "");
+      const resolved = isStr(v.target) ? resolve("/release", posix.dirname(p), v.target) : "";
+      assertSafeLink("/release", v.target, resolved);
+      if (isForbidden(relative("/release", resolved).split(sep).join("/"))) badManifest("含重复文件或私有配置。");
       return { path: p, kind: "symlink", size, sha256: h, target: v.target };
     }
     if (v.target !== undefined) badManifest("普通文件不能声明链接。");
@@ -315,8 +317,9 @@ async function tree(root: string): Promise<Entry[]> {
       if (isForbidden(rel)) fail("private_release_content", "制品不能含私有配置。");
       const st = await fsp.lstat(file);
       if (st.isSymbolicLink()) {
-        const target = await fsp.readlink(file);
-        assertSafeLink(canon, target, await fsp.realpath(file));
+        const target = await fsp.readlink(file), real = await fsp.realpath(file);
+        assertSafeLink(canon, target, real);
+        if (isForbidden(relative(canon, real).split(sep).join("/"))) fail("private_release_content", "制品不能含私有配置。");
         files.push({ path: rel, kind: "symlink", size: Buffer.byteLength(target), sha256: sha256(target), target });
       } else if (st.isDirectory()) await walk(file);
       else if (st.isFile()) {

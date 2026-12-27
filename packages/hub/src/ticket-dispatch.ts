@@ -50,7 +50,7 @@ const PROTECTED_WS_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure|\.ssh|\
 const SENSITIVE_READ_SEG = /(?:^|[\\/])(?:\.env(?:\.|$)|credentials\.json$)/i;
 const SENSITIVE_WRITE_SEG = /(?:^|[\\/])(?:\.git(?:[\\/]|$)|\.env(?:\.|$)|credentials\.json$|\.bashrc$|\.zshrc$|\.profile$|\.bash_profile$|\.zprofile$|\.github[\\/]workflows(?:[\\/]|$))/i;
 const EPHEMERAL_TABLE_RE = /(?:^|\/)table\/[A-Za-z0-9_-]+(?:-[a-z0-9-]{1,28})?$/i;
-const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export const isWinPath = (p: string) => /^[A-Za-z]:[\\/]|^\\\\/.test(p);
@@ -172,7 +172,7 @@ export function isTicketOriginTopicAlive(
 ) {
   const sc = parseSettingsTopicConversationId(tid);
   if (sc !== null) return isActiveSettingsConversation(sc, sets);
-  const origin = st.topics?.[tid ?? "root"];
+  const origin = S.ownRecordValue(st.topics, tid ?? "root");
   return Boolean(origin && origin.deletedAt === undefined && (!requireUnarchived || !origin.archived));
 }
 
@@ -198,7 +198,7 @@ export function collectSupersededAncestors(st: Readonly<S.KuloDurableState>, ori
     const id = pending.pop()!;
     if (seen.has(id)) continue;
     seen.add(id);
-    const anc = st.tickets[id];
+    const anc = S.ownRecordValue(st.tickets, id);
     if (!anc || !sameRecoveryScope(origin, anc)) continue;
     out.push(anc);
     if (anc.supersedes?.length) pending.push(...anc.supersedes);
@@ -215,7 +215,7 @@ export async function submitOriginEventInTx(
 ): Promise<{ submissionId?: import("@earendil-works/pi-durable").SubmissionId; acpRelay?: AcpMainBrainRelayDispatch }> {
   const settings = await tx.doc(KuloSettingsDoc), st = await tx.doc(S.KuloStateDoc);
   const isAcp = shouldSubmitAsContextOnlyWrite(P.isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), st,
-    typeof opts.entryData.ticketId === "string" ? st.tickets[opts.entryData.ticketId]?.relayAssistant : undefined);
+    typeof opts.entryData.ticketId === "string" ? S.ownRecordValue(st.tickets, opts.entryData.ticketId)?.relayAssistant : undefined);
   if (!isAcp && opts.eventTools?.length) await injectEventToolsInTx(tx, origin.id, opts.eventTools);
   const content = typeof opts.content === "function" ? opts.content({ isAcp }) : opts.content;
   return submitAutomaticChatInputWithMeta(tx, origin, {
@@ -267,8 +267,8 @@ export async function requeueTicketRunInTx(
   const prev = t.runEpoch, next = prev + 1;
   if (t.projectId) {
     const projects = await tx.doc(KuloProjectsDoc);
-    if (projects.checkpointRestores?.[t.projectId]) failProject(409, "checkpoint_busy", "请等待工作目录恢复完成。");
-    t.workspaceEpoch = projects.projects[t.projectId]?.workspaceEpoch ?? 0;
+    if (S.ownRecordValue(projects.checkpointRestores, t.projectId)) failProject(409, "checkpoint_busy", "请等待工作目录恢复完成。");
+    t.workspaceEpoch = S.ownRecordValue(projects.projects, t.projectId)?.workspaceEpoch ?? 0;
   }
   delete t.checkpointParentRequestId;
   if (t.delegation) { delete t.delegation.admission; delete t.delegation.review; }
@@ -283,7 +283,7 @@ export async function requeueTicketRunInTx(
   const taskId = await spawnWorkerTaskInTx(tx, o.workerTask, t, { runEpoch: next, promptOverride: o.prompt, attachmentIds: o.attachmentIds });
   t.runEpoch = next;
   if (o.preserveEscalation !== false) bumpModelEscalationEpoch(t, prev, next);
-  const mode = o.execMode ?? st.ticketExecutionModes?.[t.id]?.mode;
+  const mode = o.execMode ?? S.ownRecordValue(st.ticketExecutionModes, t.id)?.mode;
   if (mode) setTicketExecModeInTx(st, t.id, next, mode);
   S.transitionTicketStatus(t, "queued", o.now);
   t.activeTaskId = taskId;
@@ -339,7 +339,7 @@ export function validateReviewTargetTicket(
   st: Readonly<S.KuloDurableState> | undefined, projs: Readonly<KuloProjectsState> | undefined,
   sets: Readonly<SettingsAssistantState> | undefined, callerConvId: number, targetId: string,
 ) {
-  const target = st?.tickets?.[targetId.trim()];
+  const target = S.ownRecordValue(st?.tickets, targetId.trim());
   if (!target) failProject(404, "review_ticket_not_found", `待评审任务 '${targetId}' 不存在。`);
   if (!REVIEWABLE.has(target.status)) {
     failProject(409, "review_ticket_not_ready", `任务 '${target.id}' 当前状态为 ${target.status}；只能评审已落定的非运行任务（ready / failed / waiting）。`);
@@ -601,8 +601,8 @@ export function checkDispatchAdmission(i: {
   mainBrain?: AR.SelfDispatchMainBrainInput; onlineEnvIds?: ReadonlySet<string>;
 }) {
   const p = i.params;
-  const exId = i.state && Object.hasOwn(i.state.commandIndex, p.commandId) ? i.state.commandIndex[p.commandId] : undefined;
-  const prior = exId ? i.state?.tickets[exId] : undefined;
+  const exId = S.ownRecordValue(i.state?.commandIndex, p.commandId);
+  const prior = S.ownRecordValue(i.state?.tickets, exId);
   if (!prior) {
     if (i.paused) throw new Error("新任务派发当前已暂停，请前往「设置 → 通用」恢复接收新任务。");
     if (!nonEmpty(p.commandId) || BAD_KEYS.has(p.commandId)) failProject(400, "invalid_command_id", "派单标识无效。");
@@ -623,9 +623,23 @@ export function checkDispatchAdmission(i: {
   return prior;
 }
 
+export function parseStrictIsoScheduleMs(raw: string): number | undefined {
+  const m = ISO_RE.exec(raw);
+  if (!m) return undefined;
+  const yr = Number(m[1]), mo = Number(m[2]), dy = Number(m[3]), hr = Number(m[4]), mi = Number(m[5]);
+  const sc = m[6] === undefined ? 0 : Number(m[6]);
+  const oh = m[9] === undefined ? 0 : Number(m[9]), om = m[10] === undefined ? 0 : Number(m[10]);
+  if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59 || oh > 23 || om > 59) return undefined;
+  const cal = new Date(0);
+  cal.setUTCFullYear(yr, mo - 1, dy);
+  if (cal.getUTCFullYear() !== yr || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== dy) return undefined;
+  const ms = Date.parse(raw);
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
+}
+
 export function parseDispatchSchedule(raw: string | undefined, repeatSec: number | undefined, hasRec: boolean) {
-  const executeAt = raw === undefined ? undefined : Date.parse(raw);
-  if (raw !== undefined && (typeof raw !== "string" || !ISO_RE.test(raw) || !Number.isSafeInteger(executeAt) || executeAt! < 0)) {
+  const executeAt = raw === undefined ? undefined : (typeof raw === "string" ? parseStrictIsoScheduleMs(raw) : undefined);
+  if (raw !== undefined && executeAt === undefined) {
     failProject(400, "invalid_schedule", "执行时间必须是带时区的有效 ISO 8601 时间。");
   }
   if (repeatSec !== undefined && (executeAt === undefined || !Number.isSafeInteger(repeatSec) || repeatSec <= 0 || repeatSec * 1000 > 8_640_000_000_000_000 - executeAt)) {
@@ -660,8 +674,8 @@ export function resolveDispatchDomain(i: {
   const domainEnv = fixedTargetId ?? rec?.envId ?? namedEnv ?? (!i.sender.source || i.sender.source.deviceId === proposedEnv ? proposedEnv : undefined);
   const reqProj = nonEmpty(p.projectId) || i.reviewTarget?.projectId || (rec ? rec.projectId : i.originTopic?.projectId) || undefined;
   const namedAgent = Boolean(src.intent || src.inheritedAssignment?.source === "explicit" || src.inheritedAssignment?.source === "manual");
-  const namedCompAgent = src.intent?.targets.some(({ kind, agentId }) => kind || (agentId && i.activeRoles[agentId]?.external))
-    || (src.inheritedAssignment && i.activeRoles[src.inheritedAssignment.agentId]?.external);
+  const namedCompAgent = src.intent?.targets.some(({ kind, agentId }) => kind || Boolean(S.ownRecordValue(i.activeRoles, agentId)?.external))
+    || Boolean(src.inheritedAssignment && S.ownRecordValue(i.activeRoles, src.inheritedAssignment.agentId)?.external);
   const inferPhone = !domainEnv && !reqProj && !namedCompAgent && p.targetScope !== "hub_local"
     && !(p.inheritBrowserSession && i.activeBrowserEnvId) && !i.inputAttachmentIds.length
     && i.sender.source?.kind === "android" && P.hasAndroidNativeCapability(i.sender.source.deviceId ? getEnv(i.sender.source.deviceId) : undefined);

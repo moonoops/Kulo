@@ -72,9 +72,12 @@ const UNF = kset("queued running pausing waiting blocked");
 const INT_K = new Set([WorkerRelayEntry.kind, WorkerRecoveryEntry.kind, WorkerWatchdogEntry.kind, MediaRelayEntry.kind, CoordinatorEventEntry.kind]);
 const REC_K = new Set([...INT_K, D.UserEntry.kind, "kulo.user", "kulo.voice.delegation"]);
 
+export const ownRecordValue = <T>(rec: Readonly<Record<string, T>> | undefined, key: string | undefined): T | undefined =>
+  rec && key && Object.hasOwn(rec, key) ? rec[key] : undefined;
+
 export function recordProcessedCommand(s: S, cmdId: string | undefined, ticketId: string, action: string) {
   const c = cmdId?.trim();
-  if (!c) return;
+  if (!c || c === "__proto__") return;
   s.processedCommands ??= {};
   const pc = s.processedCommands;
   pc[c] = { ticketId, action, at: Date.now() };
@@ -135,16 +138,16 @@ export function ensureDefaultRootTopic(s: S, agentName = "Kulo") {
 }
 export function isOrchestratorConversation(cid: unknown, s?: RS) {
   const k = `${cid}`;
-  if (s?.conversationToTicket[k] || s?.conversationToSubagent?.[k]) return false;
-  return s?.conversationToTopic?.[k] ? true : cid === D.ROOT_CONVERSATION_ID && !s?.topics?.root;
+  if (ownRecordValue(s?.conversationToTicket, k) || ownRecordValue(s?.conversationToSubagent, k)) return false;
+  return ownRecordValue(s?.conversationToTopic, k) ? true : cid === D.ROOT_CONVERSATION_ID && !ownRecordValue(s?.topics, "root");
 }
 export function resolveTicketExecutionScope(s: RS | undefined, cid: unknown): TicketExecutionScope | undefined {
   if (!s) return;
   const k = `${cid}`;
-  const dr = s.conversationToTicket[k] ? s.tickets[s.conversationToTicket[k]!] : undefined;
+  const dr = ownRecordValue(s.tickets, ownRecordValue(s.conversationToTicket, k));
   if (dr) return { ticket: dr, isSubagent: false, role: dr.role, readOnly: !!dr.readOnly };
-  const sub = s.conversationToSubagent?.[k] ? s.subagents?.[s.conversationToSubagent[k]!] : undefined;
-  const t = sub ? s.tickets[sub.ticketId] : undefined;
+  const sub = ownRecordValue(s.subagents, ownRecordValue(s.conversationToSubagent, k));
+  const t = sub ? ownRecordValue(s.tickets, sub.ticketId) : undefined;
   return sub && t ? { ticket: t, subagent: sub, isSubagent: true, role: sub.role, readOnly: !!(t.readOnly || sub.readOnly) } : undefined;
 }
 export const isInternalCoordinatorInputEntry = (e: E) => INT_K.has(e.kind);
@@ -256,13 +259,19 @@ function dropH(list: string[], id: string) {
 }
 function eW(s: S) {
   const h = eH(s);
-  const set = new Set((s.slots.writeHolders ?? []).filter((id) => !!s.tickets[id]));
-  for (const id of h) if (s.tickets[id] && !wEx(s.tickets[id]!)) set.add(id);
+  const set = new Set((s.slots.writeHolders ?? []).filter((id) => !!ownRecordValue(s.tickets, id)));
+  for (const id of h) {
+    const tk = ownRecordValue(s.tickets, id);
+    if (tk && !wEx(tk)) set.add(id);
+  }
   for (const t of vals(s.tickets)) if (nLk(t) && !wEx(t)) set.add(t.id);
   s.slots.writeHolders = [...set];
   return s.slots.writeHolders;
 }
-const canW = (s: S, t: RT, wh: readonly string[]) => wEx(t) || !wh.some((id) => id !== t.id && shW(t, s.tickets[id]!));
+const canW = (s: S, t: RT, wh: readonly string[]) => wEx(t) || !wh.some((id) => {
+  const holder = ownRecordValue(s.tickets, id);
+  return id !== t.id && Boolean(holder && shW(t, holder));
+});
 const qCand = (t: RT) => t.status === "queued" && !t.cleanupPending && (!t.waiting || t.waiting.reason === "project");
 const qOrd = (a: RT, b: RT) => (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt) || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
 export function tryClaimSlot(s: S, id: string, max: number, o: { isRunnable?: (t: RT) => boolean } = {}) {
@@ -270,7 +279,7 @@ export function tryClaimSlot(s: S, id: string, max: number, o: { isRunnable?: (t
   const wh = eW(s);
   const hs = new Set(h);
   if (hs.has(id) || h.length >= max) return hs.has(id);
-  const me = s.tickets[id];
+  const me = ownRecordValue(s.tickets, id);
   if (me) {
     if (!qCand(me) || o.isRunnable?.(me) === false || !canW(s, me, wh)) return false;
     let older = 0;
@@ -286,7 +295,7 @@ export function tryClaimSlot(s: S, id: string, max: number, o: { isRunnable?: (t
   return true;
 }
 function rWr(s: S, id: string, o: { force?: boolean } = {}) {
-  const t = s.tickets[id];
+  const t = ownRecordValue(s.tickets, id);
   if (!o.force && (t?.cleanupPending || (t && hasApply(t)))) return false;
   s.slots.writeHolders = dropH(eW(s), id);
   return true;

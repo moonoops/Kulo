@@ -746,6 +746,20 @@ describe("Multi-Device Env Routing Policy", () => {
       { proposedEnvId: "laptop-a", userMessage: "browser use" },
     ]) eq(bind(over), sLoc);
     ok(bind({ proposedEnvId: "edge-c" }).conflictWithSource, bind({ proposedEnvId: "laptop-a", targetScope: "hub_local" }).conflictWithSource);
+    eq(
+      bind({ sourceEnvId: "local", proposedEnvId: "local", targetScope: "hub_local", executionTrustMode: "sandboxed" }),
+      { envId: "local", envBinding: "hub_local", waitForSource: false },
+    );
+    const customLocal = { ...local, id: "hub-macmini" };
+    eq(
+      bind({ sourceEnvId: "hub-macmini", proposedEnvId: "hub-macmini", targetScope: "hub_local", localEnv: customLocal, executionTrustMode: "sandboxed" }),
+      { envId: "hub-macmini", envBinding: "hub_local", waitForSource: false },
+    );
+    eq(
+      bind({ sourceEnvId: "local", proposedEnvId: "local", targetScope: "hub_local", localEnv: { ...local, online: false } }),
+      { envId: "local", envBinding: "sender_local", waitForSource: true },
+    );
+    ok(bind({ sourceEnvId: "local", proposedEnvId: "edge-c", targetScope: "hub_local" }).conflictWithSource);
 
     const baseT: TicketRecord = {
       id: "T-1", commandId: "c1", title: "R", goal: "R", scope: "w", role: "scout", status: "failed",

@@ -6,7 +6,7 @@ export interface ShellSafetyOptions { blockForcePush?: boolean }
 
 const MAX_COMMAND_BYTES = 32 * 1024;
 const MAX_NESTING_DEPTH = 3;
-const SHELL_WRAPPERS = new Set("sudo doas env command nohup time nice exec builtin timeout stdbuf".split(" "));
+const SHELL_WRAPPERS = new Set("sudo doas env command nohup time nice exec builtin timeout stdbuf xargs".split(" "));
 const INLINE_SHELLS = new Set("sh bash zsh dash ksh ash".split(" "));
 const PROTECTED_TOP_DIRS = new Set(
   "/bin /sbin /usr /etc /var /lib /lib64 /opt /system /library /users /applications /volumes /boot /dev /proc /sys /root /home /private".split(" "),
@@ -16,8 +16,18 @@ const RAW_DISK_TOOLS = new Set("shred wipefs blkdiscard fdisk parted sgdisk".spl
 const SAFE_DEV_OUTPUTS = /^\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)$/i;
 const FORK_BOMB_RE = /(?:^|[;&|\s\n])([A-Za-z_:]\w*)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&\s*;?\s*\}\s*;\s*\1(?:\s|$|[;&|])/;
 const WRAPPER_VALUE_FLAGS: Record<string, RegExp> = {
-  sudo: /^-[ugpChrt]$/, doas: /^-[uC]$/, env: /^-[uCS]$/, nice: /^-n$/, timeout: /^-[ks]$/,
+  sudo: /^-(?:[EHPSnkKAbis]*[ugpChrtDRTUac]|-(?:user|group|prompt|close-from|host|role|type|chdir|chroot|command-timeout|other-user|auth-type|class))$/,
+  doas: /^-[nsL]*[uC]$/,
+  env: /^-(?:[i0v]*[uCSa]|-(?:unset|chdir|split-string|argv0))$/,
+  nice: /^-(?:n|-adjustment)$/,
+  timeout: /^-(?:[vfp]*[ks]|-(?:kill-after|signal))$/,
+  stdbuf: /^-(?:[ioe]|-(?:input|output|error))$/,
+  time: /^-(?:[fo]|-(?:format|output))$/,
+  exec: /^-[cl]*a$/,
+  xargs: /^-(?:[0prt]*[ILnPsadEJRS]|-(?:arg-file|delimiter|eof|replace|max-lines|max-args|max-procs|max-chars|process-slot-var))$/,
 };
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const GIT_PUSH_VALUE_FLAGS = new Set(["--push-option", "--repo", "--receive-pack", "--exec"]);
 const ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 interface TokenizeResult { ok: boolean; reason?: string; commands: string[][]; substitutions: string[] }
@@ -227,8 +237,13 @@ function tokenizePosix(input: string): TokenizeResult {
 }
 
 const commandBasename = (word: string) => word.slice(word.lastIndexOf("/") + 1).toLowerCase();
+const shellQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+const buildEnvSplitCommand = (rawSplit: string, rest: readonly string[]) => {
+  const cleaned = rawSplit.replace(/(?:^|[ \t])#[^\r\n]*/g, "").replace(/[\r\n\v\f]+/g, " ");
+  return ["env", cleaned, ...rest.map(shellQuote)].join(" ");
+};
 
-function stripLeadingAssignmentsAndWrappers(words: readonly string[]): string[] {
+function extractEnvSplitStrings(words: readonly string[], wrappers: ReadonlySet<string>): string[] {
   let idx = 0;
   while (idx < words.length) {
     const w = words[idx]!;
@@ -237,7 +252,7 @@ function stripLeadingAssignmentsAndWrappers(words: readonly string[]): string[] 
       continue;
     }
     const base = commandBasename(w);
-    if (!SHELL_WRAPPERS.has(base)) break;
+    if (!wrappers.has(base)) break;
     idx++;
     const valFlagRe = WRAPPER_VALUE_FLAGS[base];
     while (idx < words.length) {
@@ -246,7 +261,39 @@ function stripLeadingAssignmentsAndWrappers(words: readonly string[]): string[] 
         idx++;
         break;
       }
-      if ((base === "env" && ASSIGN_RE.test(arg)) || (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(arg))) idx++;
+      if (base === "env" && (arg === "-S" || arg === "--split-string" || /^-[i0v]+S$/.test(arg)) && idx + 1 < words.length) {
+        return [buildEnvSplitCommand(words[idx + 1]!, words.slice(idx + 2))];
+      }
+      if (base === "env" && arg.startsWith("--split-string=")) {
+        return [buildEnvSplitCommand(arg.slice("--split-string=".length), words.slice(idx + 1))];
+      }
+      if ((base === "env" && (arg === "-" || ASSIGN_RE.test(arg))) || (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(arg))) idx++;
+      else if (arg.startsWith("-") && arg.length > 1) idx += valFlagRe?.test(arg) ? 2 : 1;
+      else break;
+    }
+  }
+  return [];
+}
+
+function stripLeadingAssignmentsAndWrappers(words: readonly string[], wrappers: ReadonlySet<string> = SHELL_WRAPPERS): string[] {
+  let idx = 0;
+  while (idx < words.length) {
+    const w = words[idx]!;
+    if (ASSIGN_RE.test(w)) {
+      idx++;
+      continue;
+    }
+    const base = commandBasename(w);
+    if (!wrappers.has(base)) break;
+    idx++;
+    const valFlagRe = WRAPPER_VALUE_FLAGS[base];
+    while (idx < words.length) {
+      const arg = words[idx]!;
+      if (arg === "--") {
+        idx++;
+        break;
+      }
+      if ((base === "env" && (arg === "-" || ASSIGN_RE.test(arg))) || (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(arg))) idx++;
       else if (arg.startsWith("-") && arg.length > 1) idx += valFlagRe?.test(arg) ? 2 : 1;
       else break;
     }
@@ -258,14 +305,57 @@ function skipGitGlobalFlags(words: readonly string[]): number {
   let i = 1;
   while (i < words.length) {
     const arg = words[i]!;
-    if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree") i += 2;
+    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) i += 2;
     else if (arg.startsWith("-")) i++;
     else break;
   }
   return i;
 }
 
-function isCatastrophicRmTarget(rawOperand: string): string | undefined {
+export function isGitForcePushCommand(stripped: readonly string[]): boolean {
+  if (commandBasename(stripped[0] ?? "") !== "git") return false;
+  const subIdx = skipGitGlobalFlags(stripped);
+  if ((stripped[subIdx] ?? "").toLowerCase() !== "push") return false;
+  let afterDoubleDash = false;
+  for (let i = subIdx + 1; i < stripped.length; i++) {
+    const a = stripped[i]!;
+    if (!afterDoubleDash) {
+      if (a === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (
+        a === "--force" ||
+        a === "--force-with-lease" ||
+        a.startsWith("--force-with-lease=") ||
+        a === "--force-if-includes" ||
+        a === "--mirror"
+      ) {
+        return true;
+      }
+      if (GIT_PUSH_VALUE_FLAGS.has(a)) {
+        i++;
+        continue;
+      }
+      if (a.startsWith("--")) continue;
+      if (a.startsWith("-") && a.length > 1) {
+        for (let k = 1; k < a.length; k++) {
+          const ch = a[k]!;
+          if (ch === "f") return true;
+          if (ch === "o") {
+            if (k === a.length - 1) i++;
+            break;
+          }
+        }
+        continue;
+      }
+    }
+    if (a.startsWith("+") && a.length > 1) return true;
+  }
+  return false;
+}
+
+export function isCatastrophicRmTarget(rawOperand: string): string | undefined {
   const trimmed = rawOperand.trim();
   if (!trimmed) return undefined;
   if (/^(?:~|\$HOME|\$\{HOME\})(?:\/\*?)?$/i.test(trimmed)) return "recursive_delete_home";
@@ -287,44 +377,74 @@ function extractInlineShellScript(words: readonly string[]): string | undefined 
   for (let i = 1; i < words.length; i++) {
     const arg = words[i]!;
     if (arg === "--") break;
-    if (arg === "-c" || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("c"))) return words[i + 1];
+    if (arg === "-c" || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("c"))) {
+      let j = i + 1;
+      while (j < words.length && /^-[a-zA-Z]+$/.test(words[j]!)) j++;
+      if (words[j] === "--") j++;
+      return words[j];
+    }
   }
   return undefined;
+}
+
+export interface VisitShellCommandsOptions {
+  strict?: boolean;
+  wrappers?: ReadonlySet<string>;
+  onScript?: (script: string) => ShellSafetyResult | undefined;
 }
 
 function walkShellTree(
   command: string,
   depth: number,
-  strict: boolean,
+  opts: VisitShellCommandsOptions,
   onCommand: (base: string, stripped: readonly string[]) => ShellSafetyResult | undefined,
 ): ShellSafetyResult {
+  const strict = opts.strict !== false;
+  const wrappers = opts.wrappers ?? SHELL_WRAPPERS;
   if (!command || !command.trim() || (!strict && depth > MAX_NESTING_DEPTH)) return { verdict: "safe" };
   if (strict && FORK_BOMB_RE.test(command)) return { verdict: "block", reason: "fork_bomb" };
   const parsed = tokenizePosix(command);
   if (!parsed.ok) return strict ? { verdict: "unreadable", reason: parsed.reason } : { verdict: "safe" };
   for (const sub of parsed.substitutions) {
     if (strict && depth >= MAX_NESTING_DEPTH) return { verdict: "unreadable", reason: "shell_nesting_limit" };
-    const res = walkShellTree(sub, depth + 1, strict, onCommand);
+    const res = walkShellTree(sub, depth + 1, opts, onCommand);
     if (strict && res.verdict !== "safe") return res;
   }
   for (const words of parsed.commands) {
-    const stripped = stripLeadingAssignmentsAndWrappers(words);
+    for (const splitCmd of extractEnvSplitStrings(words, wrappers)) {
+      if (strict && depth >= MAX_NESTING_DEPTH) return { verdict: "unreadable", reason: "shell_nesting_limit" };
+      const res = walkShellTree(splitCmd, depth + 1, opts, onCommand);
+      if (strict && res.verdict !== "safe") return res;
+    }
+    const stripped = stripLeadingAssignmentsAndWrappers(words, wrappers);
     if (!stripped.length) continue;
     const nested = extractInlineShellScript(stripped);
     if (nested !== undefined) {
       if (strict && depth >= MAX_NESTING_DEPTH) return { verdict: "unreadable", reason: "shell_nesting_limit" };
-      const res = walkShellTree(nested, depth + 1, strict, onCommand);
+      const res = walkShellTree(nested, depth + 1, opts, onCommand);
       if (strict && res.verdict !== "safe") return res;
     }
     const hit = onCommand(commandBasename(stripped[0]!), stripped);
     if (strict && hit && hit.verdict !== "safe") return hit;
   }
+  if (opts.onScript) {
+    const scriptHit = opts.onScript(command);
+    if (strict && scriptHit && scriptHit.verdict !== "safe") return scriptHit;
+  }
   return { verdict: "safe" };
+}
+
+export function visitShellCommands(
+  command: string,
+  onCommand: (base: string, stripped: readonly string[]) => ShellSafetyResult | undefined,
+  opts: VisitShellCommandsOptions = {},
+): ShellSafetyResult {
+  return walkShellTree(command, 0, opts, onCommand);
 }
 
 /** Classifies a POSIX shell command string against Kulo's deterministic safety floor. */
 export function classifyShellSafetyFloor(command: string, options: ShellSafetyOptions = {}): ShellSafetyResult {
-  return walkShellTree(command, 0, true, (base, stripped) => {
+  return walkShellTree(command, 0, { strict: true }, (base, stripped) => {
     if (base === "rm") {
       const dd = stripped.indexOf("--", 1);
       const before = dd < 0 ? stripped.slice(1) : stripped.slice(1, dd);
@@ -350,13 +470,8 @@ export function classifyShellSafetyFloor(command: string, options: ShellSafetyOp
     if (RAW_DISK_TOOLS.has(base) && stripped.slice(1).some((a) => /^\/dev\//i.test(a) && !SAFE_DEV_OUTPUTS.test(a))) {
       return { verdict: "block", reason: `raw_disk_tool:${base}` };
     }
-    if (options.blockForcePush && base === "git") {
-      const subIdx = skipGitGlobalFlags(stripped);
-      const isPush = (stripped[subIdx] ?? "").toLowerCase() === "push";
-      const isForce = isPush && stripped.slice(subIdx + 1).some(
-        (a) => a === "--force" || a === "-f" || (a.startsWith("-") && !a.startsWith("--") && a.includes("f")),
-      );
-      if (isForce) return { verdict: "block", reason: "git_force_push" };
+    if (options.blockForcePush && base === "git" && isGitForcePushCommand(stripped)) {
+      return { verdict: "block", reason: "git_force_push" };
     }
     return undefined;
   });
@@ -373,7 +488,7 @@ const GH_OUTWARD: Record<string, Set<string>> = {
 /** Extracts normalized labels for outward side-effect commands (`git push`, `npm publish`, `gh pr create`, etc.). */
 export function detectOutwardShellCommands(command: string): string[] {
   const out = new Set<string>();
-  walkShellTree(command, 0, false, (base, stripped) => {
+  walkShellTree(command, 0, { strict: false }, (base, stripped) => {
     const hasDryRun = stripped.some((arg) => arg === "--dry-run" || arg === "-n");
     if (base === "git") {
       if ((stripped[skipGitGlobalFlags(stripped)] ?? "").toLowerCase() === "push" && !hasDryRun) out.add("shell:git push");

@@ -243,10 +243,11 @@ const router = createHubRouter<Ctx>([
     if (!c.res.destroyed) return { snapshot: await srch(c).snapshot(), result };
   }, { keys: ["expectedRevision"], err: () => projErr("invalid_search_test", "搜索测试参数无效。") }],
   ["POST", /^\/api\/capabilities\/inputs\/([^/]+)$/, async (c) => {
+    const id = decodeUriParam(c.match![1]!, () => projErr("invalid_capability_input", "配置输入标识无效。"));
     const clientId = reqStr(c.body.clientId, c.err, 120);
     const secret = optStr(c.body.secret, c.err);
     const cancel = optBool(c.body.cancel, c.err);
-    await caps(c).submitInput(decodeURIComponent(c.match![1]!), clientId, compact({ secret, cancel }));
+    await caps(c).submitInput(id, clientId, compact({ secret, cancel }));
     return c.hub.getCapabilitiesSnapshot(clientId);
   }, { keys: ["clientId", "secret", "cancel"], err: () => projErr("invalid_capability_input", "配置输入无效。") }],
   ["GET", /^\/api\/envs\/([^/]+)\/system-permissions$/, (c) => handleSystemPermissions(c, false)],

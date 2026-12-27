@@ -312,9 +312,10 @@ export class HomeAssistantService {
   }): Promise<{ ok: boolean; states?: unknown }> {
     const generation = this.#generation;
     const cleanData = sanitizeServiceData(input.serviceData);
+    const normEntityId = input.entityId?.trim() ? input.entityId.trim().toLowerCase() : undefined;
     await assertSafeHaServiceCallDeep({
-      domain: input.domain, service: input.service, entityId: input.entityId,
-      deviceClass: input.entityId ? this.#entities.get(input.entityId)?.deviceClass : undefined,
+      domain: input.domain, service: input.service, entityId: normEntityId,
+      deviceClass: normEntityId ? (this.#entities.get(normEntityId) ?? this.#entities.get(input.entityId!.trim()))?.deviceClass : undefined,
       serviceData: cleanData, triggerSource: input.triggerSource,
       context: { entities: this.#entities, stale: this.#entities.size > 0 ? this.isStale() : false, fetchScriptConfig: (s) => this.#fetchScriptConfig(s) },
     });
@@ -323,7 +324,7 @@ export class HomeAssistantService {
     const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
     if (!/^[a-z0-9_]{1,40}$/.test(domain) || !/^[a-z0-9_]{1,64}$/.test(service)) throw preDispatchError("Home Assistant 服务名格式无效。");
     const res = await this.#lanReq(baseUrl, `/api/services/${domain}/${service}`, {
-      method: "POST", token, body: compact({ ...(cleanData ?? {}), entity_id: input.entityId }), timeoutMs: 10_000,
+      method: "POST", token, body: compact({ ...(cleanData ?? {}), entity_id: normEntityId }), timeoutMs: 10_000,
     });
     if (!isOk(res.status)) throw new KuloHttpError(res.status, "ha_service_failed", `Home Assistant 执行失败 (HTTP ${res.status})`);
     let states: unknown;
@@ -335,9 +336,9 @@ export class HomeAssistantService {
   }
 
   async fetchCameraSnapshot(cameraEntityId: string, signal?: AbortSignal): Promise<{ bytes: Buffer; mimeType: HaImageMime }> {
-    const norm = cameraEntityId.trim();
-    if (!/^camera\.[a-z0-9_]{1,120}$/i.test(norm)) throw new Error("无效的摄像头实体 ID。");
-    if (!normalizeHaSentinelConfig((await this.#host.persistedConfig()).sentinel).visionCameraAllowlist.includes(norm)) {
+    const norm = cameraEntityId.trim().toLowerCase();
+    if (!/^camera\.[a-z0-9_]{1,120}$/.test(norm)) throw new Error("无效的摄像头实体 ID。");
+    if (!normalizeHaSentinelConfig((await this.#host.persistedConfig()).sentinel).visionCameraAllowlist.some((x) => x.trim().toLowerCase() === norm)) {
       throw new KuloHttpError(403, "ha_camera_not_authorized", `隐私保护：摄像头「${norm}」未获查看授权。`);
     }
     const { baseUrl, token } = await this.#requireConnection();
@@ -364,18 +365,26 @@ export class HomeAssistantService {
 
   async #mutateAutomation(
     cleanId: string, method: "POST" | "DELETE", errCode: string, errLabel: string,
-    opts: { body?: unknown; alias?: string; recordBackup?: boolean; snapshotFirst?: boolean },
+    opts: {
+      body?: unknown; alias?: string; recordBackup?: boolean; snapshotFirst?: boolean;
+      beforeMutate?: (prev: string | undefined, prevStatus: number | undefined) => string | undefined;
+    },
   ): Promise<string | undefined> {
     const { baseUrl, token } = await this.#requireConnection();
     const ep = `/api/config/automation/config/${encodeURIComponent(cleanId)}`;
-    const prev = opts.snapshotFirst
-      ? await this.#lanReq(baseUrl, ep, { token, timeoutMs: 5_000 }).then((r) => (isOk(r.status) ? r.body : undefined), () => undefined)
-      : undefined;
+    const prevRes = opts.snapshotFirst
+      ? await this.#lanReq(baseUrl, ep, { token, timeoutMs: 5_000 }).then(
+          (r) => ({ status: r.status, body: isOk(r.status) ? r.body : undefined }),
+          () => ({ status: undefined, body: undefined }),
+        )
+      : { status: undefined, body: undefined };
+    const prev = prevRes.body;
+    const resolvedAlias = opts.beforeMutate ? (opts.beforeMutate(prev, prevRes.status) ?? opts.alias) : opts.alias;
     const res = await this.#lanReq(baseUrl, ep, { method, token, body: opts.body, timeoutMs: 10_000 });
     if (!isOk(res.status)) throw new KuloHttpError(res.status, errCode, `${errLabel} (HTTP ${res.status})`);
     const backup = opts.recordBackup && (method === "POST" || prev)
       ? await this.#host.ledger?.recordHaAutomationBackup(compact({
-          automationId: cleanId, alias: opts.alias ?? cleanId, previousConfigJson: prev,
+          automationId: cleanId, alias: resolvedAlias ?? cleanId, previousConfigJson: prev,
           appliedConfigJson: JSON.stringify(method === "DELETE" ? { deleted: true } : opts.body),
         }))
       : undefined;
@@ -396,14 +405,35 @@ export class HomeAssistantService {
   }
 
   async deleteAutomation(configId: string) {
+    const securityRe = /(?:alarm|security|smoke|gas|leak|门锁|安防|烟雾|燃气|漏水)/i;
     const cleanId = assertConfigId(configId, true);
     const matched = this.listAutomations().find((a) => a.configId === cleanId);
     if (matched && !matched.editable) throw preDispatchError(`自动化「${matched.name}」为只读 YAML 配置，无法删除。`);
-    if (matched && /(?:alarm|security|smoke|gas|leak|门锁|安防|烟雾|燃气|漏水)/i.test(`${matched.name} ${matched.entityId}`)) {
-      throw preDispatchError(`物理安防红线：禁止删除安防类自动化「${matched.name}」。`, { code: "ha_physical_security_blocked", status: 403 });
+    if (securityRe.test(`${cleanId} ${matched?.name ?? ""} ${matched?.entityId ?? ""}`)) {
+      throw preDispatchError(`物理安防红线：禁止删除安防类自动化「${matched?.name ?? cleanId}」。`, { code: "ha_physical_security_blocked", status: 403 });
     }
     const backupId = await this.#mutateAutomation(cleanId, "DELETE", "ha_automation_delete_failed", "删除 Home Assistant 自动化失败", {
       alias: matched?.name ?? cleanId, recordBackup: true, snapshotFirst: true,
+      beforeMutate: (prev, prevStatus) => {
+        if (!prev) {
+          if (prevStatus === 404 && !matched) {
+            throw preDispatchError(`自动化「${cleanId}」不存在或为只读 YAML 配置，无法删除。`, { status: 404 });
+          }
+          throw preDispatchError(`无法读取自动化「${matched?.name ?? cleanId}」的实时配置，已取消删除以防误删只读或安防自动化。`);
+        }
+        let parsed: Record<string, unknown>;
+        try { parsed = JSON.parse(prev) as Record<string, unknown>; }
+        catch { throw preDispatchError(`自动化「${matched?.name ?? cleanId}」配置格式异常，无法核验安防红线。`); }
+        if (!asRecord(parsed)) throw preDispatchError(`自动化「${matched?.name ?? cleanId}」配置格式异常，无法核验安防红线。`);
+        const liveAlias = typeof parsed.alias === "string" ? parsed.alias.trim() : "";
+        if (parsed.editable === false) {
+          throw preDispatchError(`自动化「${liveAlias || matched?.name || cleanId}」为只读 YAML 配置，无法删除。`);
+        }
+        if (securityRe.test(`${cleanId} ${liveAlias} ${matched?.name ?? ""} ${matched?.entityId ?? ""}`)) {
+          throw preDispatchError(`物理安防红线：禁止删除安防类自动化「${liveAlias || matched?.name || cleanId}」。`, { code: "ha_physical_security_blocked", status: 403 });
+        }
+        return liveAlias || undefined;
+      },
     });
     return compact({ ok: true, configId: cleanId, backupId });
   }

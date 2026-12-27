@@ -40,7 +40,7 @@ export class ProviderCatalogCache {
     if (this.#scope !== undefined && this.#scope !== scope) {
       this.invalidate();
       this.#settingsKey = undefined;
-      this.#publish({ providers: [], loaded: false, error: null });
+      this.#publish({ providers: [], presets: undefined, loaded: false, error: null });
     }
     this.#scope = scope;
   }
@@ -77,7 +77,7 @@ export class ProviderCatalogCache {
           const { providers, presets } = await this.load();
           if (gen !== this.#generation) continue;
           this.#stale = false;
-          this.#publish({ providers, ...(presets ? { presets } : {}), loaded: true, error: null });
+          this.#publish({ providers, presets, loaded: true, error: null });
         } catch (err) {
           if (gen !== this.#generation) continue;
           this.#publish({ error: err instanceof Error ? err : new Error(String(err)) });

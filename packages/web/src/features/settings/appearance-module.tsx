@@ -12,6 +12,7 @@ import { useChatDisplayPreferences, type ChatDisplayStyle } from "../chat/chat-d
 import { useNotificationPreferences } from "../notifications/notification-preferences";
 import { AssistantBubbleColorRow, ChatDisplayPreview, UserBubbleColorRow } from "./chat-bubble-settings";
 import { useDesktopPreferences } from "./desktop-preferences";
+import { formatDesktopUpdateSummary, useDesktopUpdater } from "./desktop-updater";
 import { syncDesktopLocale, syncPresentationLanguage } from "./language-sync";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { biOpts } from "./settings-shared-utils";
@@ -54,6 +55,7 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
   const { language, setLanguage } = useI18n();
   const cat = useCatPreferences();
   const desktop = useDesktopPreferences();
+  const updater = useDesktopUpdater();
   const pres = useSettingsBlockDraft({
     block: "presentation",
     serverRevision: settings?.blocks.presentation.revision ?? 0,
@@ -66,7 +68,10 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
     preferences: np, loading: nl, saving: ns, ready: nr, isDesktop, browserPermission,
     error: ne, setEnabled, setSound, setBadge,
   } = useNotificationPreferences({ desktop });
-  const { supported, preferences: dp, loading: dl, saving: ds, error: de, setBackgroundRunning, retry } = desktop;
+  const { supported, preferences: dp, loading: dl, saving: ds, error: de, setBackgroundRunning, setAutoUpdate, retry } = desktop;
+  const updStatus = updater.status;
+  const updBusy = updater.busy || updStatus?.state === "checking" || updStatus?.state === "downloading" || updStatus?.state === "verifying" || updStatus?.state === "applying";
+  const updError = updater.actionError ?? (updStatus?.state === "error" ? updStatus.error : undefined);
 
   const onLang = (next: KuloLanguage) => {
     setLanguage(next);
@@ -147,18 +152,52 @@ export function AppearanceModule({ settings, connected = true, onSettingsUpdated
         </>,
       )}
       {supported && group("桌面客户端", "Desktop app",
-        sw(t("后台运行", "Run in background"), {
-          isSelected: dp?.backgroundRunning ?? false, isDisabled: dl || dp === null,
-          isReadOnly: ds, isPending: dl || ds, onChange: (on) => void setBackgroundRunning(on),
-        }),
-        de && (
-          <StatusAlert
-            status="danger"
-            action={<Button size="sm" variant="tertiary" onPress={() => void retry()}>{t("重试", "Retry")}</Button>}
-          >
-            {de}
-          </StatusAlert>
-        ),
+        <>
+          {sw(t("后台运行", "Run in background"), {
+            isSelected: dp?.backgroundRunning ?? false, isDisabled: dl || dp === null,
+            isReadOnly: ds, isPending: dl || ds, onChange: (on) => void setBackgroundRunning(on),
+          })}
+          {sw(t("自动下载更新", "Automatically download updates"), {
+            isSelected: dp?.autoUpdate ?? true, isDisabled: dl || dp === null,
+            isReadOnly: ds, isPending: dl || ds, onChange: (on) => void setAutoUpdate(on),
+          })}
+          {updater.supported && updStatus && updStatus.state !== "unconfigured" && (
+            <div className="kulo-settings-row">
+              <div className="min-w-0">
+                <p className="kulo-item-title">{t("软件版本", "Version")}</p>
+                <p className="kulo-item-description">{formatDesktopUpdateSummary(updStatus)}</p>
+              </div>
+              <div className="flex shrink-0 items-center justify-end">
+                {updStatus.state === "ready" ? (
+                  <Button size="sm" variant="primary" isPending={updBusy} isDisabled={updBusy} onPress={() => void updater.applyAndRestart()}>
+                    {t("重启并更新", "Restart & update")}
+                  </Button>
+                ) : updStatus.state === "available" && updStatus.availableVersion ? (
+                  <Button size="sm" variant="secondary" isPending={updBusy} isDisabled={updBusy} onPress={() => void updater.download()}>
+                    {t(`下载 v${updStatus.availableVersion}`, `Download v${updStatus.availableVersion}`)}
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="secondary" isPending={updBusy} isDisabled={updBusy} onPress={() => void updater.check()}>
+                    {t("检查更新", "Check for updates")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+        </>,
+        <>
+          {de && (
+            <StatusAlert
+              status="danger"
+              action={<Button size="sm" variant="tertiary" onPress={() => void retry()}>{t("重试", "Retry")}</Button>}
+            >
+              {de}
+            </StatusAlert>
+          )}
+          {updError && (
+            <StatusAlert status="danger">{updError}</StatusAlert>
+          )}
+        </>,
       )}
       {cust && (
         <SettingsSection

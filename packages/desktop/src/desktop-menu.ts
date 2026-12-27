@@ -36,6 +36,7 @@ const SHELL_TEXT = {
   useInstalled: ["使用已安装版本", "Use Installed Version"], window: ["窗口", "Window"],
   minimize: ["最小化", "Minimize"], zoom: ["缩放", "Zoom"], front: ["前置全部窗口", "Bring All to Front"],
   help: ["帮助", "Help"], copyRepair: ["复制修复信息", "Copy Repair Info"], copyLink: ["复制链接", "Copy Link"],
+  checkForUpdates: ["检查更新…", "Check for Updates…"],
   cancel: ["取消", "Cancel"],
   reloadWarnTitle: ["重新加载将丢失未保存的修改", "Reloading will discard unsaved changes"],
   reloadWarnDetail: ["当前设置存在尚未保存的草稿。是否放弃修改并重新加载界面？", "You have unsaved draft settings. Discard changes and reload?"],
@@ -60,7 +61,7 @@ const SEP: Item = { type: "separator" };
 export function createDesktopMenuTemplate(o: {
   appName: string; platform: NodeJS.Platform; showUseInstalled: boolean; locale?: DesktopLocale;
   onFocusWindow(): void; onOpenDataDir(): void; onOpenLog(): void; onRestartServices(): void;
-  onUseInstalled(): void; onCopyRepair(): void; onReload(w?: ReloadTarget): void; onCommand(c: DesktopAppCommand): void;
+  onUseInstalled(): void; onCopyRepair(): void; onCheckForUpdates?(): void; onReload(w?: ReloadTarget): void; onCommand(c: DesktopAppCommand): void;
 }): Item[] {
   const isMac = o.platform === "darwin";
   const t = (k: Key, app = false) => desktopShellText(k, o.locale, app ? o.appName : undefined);
@@ -69,11 +70,12 @@ export function createDesktopMenuTemplate(o: {
   const roles = (...xs: Array<RoleKey | "-">): Item[] => xs.map((x) => (x === "-" ? SEP : role(x)));
   const act = (k: Key, click: () => void, app = false): Item => ({ label: t(k, app), click });
   const common = [cmd("settings", ",", "open-settings"), act("openDataDir", o.onOpenDataDir), act("openLog", o.onOpenLog)];
+  const updateItem = o.onCheckForUpdates ? [act("checkForUpdates", o.onCheckForUpdates)] : [];
   return [
     ...(isMac ? [{
       label: o.appName,
       submenu: [
-        role("about", true), SEP, common[0]!, SEP, act("show", o.onFocusWindow, true), common[1]!, common[2]!,
+        role("about", true), ...updateItem, SEP, common[0]!, SEP, act("show", o.onFocusWindow, true), common[1]!, common[2]!,
         SEP, role("hide", true), ...roles("hideOthers", "unhide", "-"), role("quit", true),
       ],
     }] : []),
@@ -99,7 +101,7 @@ export function createDesktopMenuTemplate(o: {
       ...(o.showUseInstalled ? [act("useInstalled", o.onUseInstalled)] : []),
     ] },
     { role: "windowMenu", label: t("window"), submenu: roles("minimize", "zoom", "-", "front") },
-    { role: "help", label: t("help"), submenu: [act("copyRepair", o.onCopyRepair)] },
+    { role: "help", label: t("help"), submenu: [...(!isMac ? updateItem : []), act("copyRepair", o.onCopyRepair)] },
   ];
 }
 

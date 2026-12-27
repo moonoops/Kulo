@@ -11,44 +11,30 @@ import { validateTargetUrl } from "../net-policy.js";
 import { cloneDurable } from "../ticket-card-view.js";
 import type { KuloUploadStore } from "../uploads.js";
 import {
-  buildAccountWebhookRequest,
-  buildMcpDiscoverResult,
-  buildMcpInitializeResult,
-  deliverWebhookWithRetry,
-  deriveDeterministicSubscriptionId,
-  findMatchingSubscriptionIdsForUnsubscribe,
-  McpJsonRpcError,
-  parseAndVerifyProviderWebhook,
-  parseEventSubscribeInput,
-  parseEventUnsubscribeInput,
-  PERSONAL_BRIDGE_MCP_EVENTS_CATALOG,
-  PersonalBridgeEventStateCache,
-  PersonalBridgeInboxWaiter,
-  verifySep3415CallbackEndpoint,
-  type BridgeEventDeliveryPayloadInput,
+  buildAccountWebhookRequest, buildMcpDiscoverResult, buildMcpInitializeResult, deliverWebhookWithRetry,
+  deriveDeterministicSubscriptionId, findMatchingSubscriptionIdsForUnsubscribe, McpJsonRpcError,
+  parseAndVerifyProviderWebhook, parseEventSubscribeInput, parseEventUnsubscribeInput,
+  PERSONAL_BRIDGE_MCP_EVENTS_CATALOG, PersonalBridgeEventStateCache, PersonalBridgeInboxWaiter,
+  verifySep3415CallbackEndpoint, type BridgeEventDeliveryPayloadInput,
 } from "./personal-bridge-events.js";
 import {
-  decodeSignedArtifactToken,
-  encodeSignedArtifactToken,
-  PERSONAL_BRIDGE_CORE_MCP_TOOLS as MCP_TOOLS,
-  safeEqualHex,
-  sha256Hex,
-  signStandardWebhook,
-  verifyHmacSha256Signature,
+  decodeSignedArtifactToken, encodeSignedArtifactToken, PERSONAL_BRIDGE_CORE_MCP_TOOLS as MCP_TOOLS,
+  safeEqualHex, sha256Hex, signStandardWebhook, verifyHmacSha256Signature,
 } from "./personal-bridge-protocol.js";
 
 export { signStandardWebhook, verifyHmacSha256Signature };
 import {
-  assertRemotePrivacyGuard,
-  REMOTE_BRIDGE_VAULT_PREFIX,
-  remoteUrlPolicy,
-  type RemoteAgentArtifactInput,
-  type RemoteAgentAttention,
+  assertRemotePrivacyGuard, REMOTE_BRIDGE_VAULT_PREFIX, remoteUrlPolicy,
+  type RemoteAgentArtifactInput, type RemoteAgentAttention,
 } from "./types.js";
 
 const ARTIFACT_HMAC_VAULT_REF = `${REMOTE_BRIDGE_VAULT_PREFIX}artifact-hmac`;
 const DEFAULT_ARTIFACT_TTL_MS = 15 * 60_000;
 const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9:._-]{0,127}$/i;
+const ownValue = <T>(rec: Readonly<Record<string, T>> | undefined, key: string | undefined): T | undefined =>
+  rec && key && Object.hasOwn(rec, key) ? rec[key] : undefined;
+const isValidBridgeAccountId = (id: string): boolean =>
+  ACCOUNT_ID_RE.test(id) && id !== "prototype" && !(id in Object.prototype);
 
 export interface StoredBridgeAccount {
   accountId: string;
@@ -239,13 +225,13 @@ export class PersonalBridgeManager {
     rotateToken?: boolean;
   }, ctx: Context = BG): Promise<{ account: P.PersonalBridgeAccountView; bearerToken?: string }> {
     const accountId = input.accountId.trim();
-    if (!ACCOUNT_ID_RE.test(accountId)) {
+    if (!isValidBridgeAccountId(accountId)) {
       throw new KuloHttpError(400, "invalid_bridge_account_id", "Personal Bridge 账号标识格式无效。");
     }
     if (!P.isPersonalExternalAgentKind(input.agentKind)) {
       throw new KuloHttpError(400, "invalid_bridge_agent_kind", "仅支持为 Dots / Grok Bot / Muse / Gemini Agent 创建个人助理连接。");
     }
-    const existing = (await this.#o.harness.snapshot(PersonalBridgeDoc, ctx))?.accounts?.[accountId];
+    const existing = ownValue((await this.#o.harness.snapshot(PersonalBridgeDoc, ctx))?.accounts, accountId);
     const tokenVaultRef = `${REMOTE_BRIDGE_VAULT_PREFIX}account:${accountId}`;
     let bearerToken: string | undefined;
     let tokenSha256 = existing?.tokenSha256 ?? "";
@@ -310,7 +296,7 @@ export class PersonalBridgeManager {
 
   async deleteAccount(accountId: string, ctx: Context = BG): Promise<void> {
     const clean = accountId.trim();
-    const existing = (await this.#o.harness.snapshot(PersonalBridgeDoc, ctx))?.accounts?.[clean];
+    const existing = ownValue((await this.#o.harness.snapshot(PersonalBridgeDoc, ctx))?.accounts, clean);
     if (!existing) throw new KuloHttpError(404, "bridge_account_not_found", "未找到对应的 Personal Bridge 账号。");
     await this.#o.harness.commit(async (tx) => {
       const doc = await tx.doc(PersonalBridgeDoc);
@@ -326,7 +312,7 @@ export class PersonalBridgeManager {
   }
 
   async getStoredAccount(accountId: string, ctx: Context = BG): Promise<StoredBridgeAccount | undefined> {
-    const acc = (await this.#o.harness.snapshot(PersonalBridgeDoc, ctx))?.accounts?.[accountId];
+    const acc = ownValue((await this.#o.harness.snapshot(PersonalBridgeDoc, ctx))?.accounts, accountId);
     return acc?.enabled ? acc : undefined;
   }
 
@@ -369,7 +355,7 @@ export class PersonalBridgeManager {
   async resolveSignedArtifact(token: string, ctx: Context = BG): Promise<{ bytes: Buffer; mimeType: string; name: string }> {
     const parsed = decodeSignedArtifactToken(await this.#artifactSigningKey(), token, this.#now());
     const doc = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
-    const task = doc?.tasks?.[parsed.r];
+    const task = ownValue(doc?.tasks, parsed.r);
     if (!task || task.accountId !== parsed.acc || task.status === "cancelled") {
       throw new KuloHttpError(404, "bridge_artifact_unavailable", "任务已取消或附件不可用。");
     }
@@ -467,7 +453,7 @@ export class PersonalBridgeManager {
     let envelope: P.PersonalBridgeTaskEnvelope | undefined;
     await this.#o.harness.commit(async (tx) => {
       const doc = await tx.doc(PersonalBridgeDoc);
-      const task = doc.tasks[runId];
+      const task = ownValue(doc.tasks, runId);
       if (!task) return;
       task.followUp = [task.followUp, followUp].filter(Boolean).join("\n\n");
       if (task.status === "waiting_attention") task.status = "queued";
@@ -481,7 +467,7 @@ export class PersonalBridgeManager {
     let envelope: P.PersonalBridgeTaskEnvelope | undefined;
     await this.#o.harness.commit(async (tx) => {
       const doc = await tx.doc(PersonalBridgeDoc);
-      const task = doc.tasks[runId];
+      const task = ownValue(doc.tasks, runId);
       if (!task) return;
       task.status = "cancelled";
       task.updatedAt = this.#now();
@@ -498,7 +484,7 @@ export class PersonalBridgeManager {
     opts?: { extraEventTypes?: readonly P.McpBridgeEventType[]; messageId?: string },
   ): Promise<void> {
     const doc = await this.#o.harness.snapshot(PersonalBridgeDoc, ctx);
-    const account = doc?.accounts?.[envelope.accountId];
+    const account = ownValue(doc?.accounts, envelope.accountId);
     const now = this.#now();
     const mcpBase = this.#o.getIngressStatus?.()?.publicMcpUrl?.replace(/\/mcp\/?$/, "");
     const mcpUrl = mcpBase ? `${mcpBase}/a/${encodeURIComponent(envelope.accountId)}/mcp` : undefined;
@@ -655,7 +641,7 @@ export class PersonalBridgeManager {
       ? deriveDeterministicSubscriptionId(account.accountId, parsed.callbackUrl, parsed.eventName, parsed.arguments)
       : undefined;
     const lookupId = parsed.subscriptionId ?? deterministicId;
-    const existingSub = lookupId ? snap?.subscriptions?.[lookupId] : undefined;
+    const existingSub = ownValue(snap?.subscriptions, lookupId);
     const renewing = existingSub && existingSub.accountId === account.accountId ? existingSub : undefined;
     const subId = renewing?.id ?? deterministicId ?? `sub_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
@@ -721,7 +707,7 @@ export class PersonalBridgeManager {
     await this.#o.harness.commit(async (tx) => {
       const doc = await tx.doc(PersonalBridgeDoc);
       for (const id of subIds) {
-        const cur = doc.subscriptions[id];
+        const cur = ownValue(doc.subscriptions, id);
         if (!cur || cur.accountId !== accountId) continue;
         if (cur.signingSecretRef) removedSecretRefs.push(cur.signingSecretRef);
         delete doc.subscriptions[id];

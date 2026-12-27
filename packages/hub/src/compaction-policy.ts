@@ -45,6 +45,29 @@ const cleanLine = (s: string) => s.replace(url, value => {
   catch { return "[URL omitted]"; }
 }).replace(/\b(?=[A-Za-z0-9_+-]{32,}\b)(?=[A-Za-z0-9_+-]*[A-Z])(?=[A-Za-z0-9_+-]*\d)[A-Za-z0-9_+-]+/g, "[omitted]");
 
+function utf8Tail(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
+
+const PROSE_SLASH_PAIRS = /^(?:and\/or|yes\/no|true\/false|on\/off|in\/out|up\/down|left\/right|high\/low|old\/new|hot\/cold|open\/close|start\/stop|pass\/fail|read\/write|input\/output|before\/after|client\/server|light\/dark|day\/night|ios\/android|macos\/windows|macos\/linux|tcp\/ip|udp\/ip|ssl\/tls|http\/https|html\/css|json\/xml|cpu\/gpu|ram\/rom|api\/sdk|cli\/gui|(?:[kmgtp]?b|[muµn]?s|km|cm|mm|px|rem|em|req|ops|rps|qps|fps|tok(?:en)?s?|chars?)\/(?:s|sec|m|min|h|hr|d|day|tok(?:en)?s?|chars?|req|rem|px))$/i;
+
+function isNoiseSlashIdentifier(raw: string): boolean {
+  const id = raw.replace(/\.+$/, "");
+  if (!id.includes("/") || /^https?:\/\//i.test(id) || id.startsWith("/") || id.startsWith("./") || id.startsWith("../")) return false;
+  if (/^\d[\d./:-]*$/.test(id)) return true;
+  const parts = id.split("/");
+  if (parts.length !== 2) return false;
+  const [a, b] = parts as [string, string];
+  if (!a || !b) return true;
+  if (/^(?:v?\d[\d.]*[A-Za-z%]{0,12}|Q[1-4])$/i.test(a) && /^(?:v?\d[\d.A-Za-z%]*|Q[1-4]|[A-Za-z]{1,12})$/i.test(b)) return true;
+  if ((/^[A-Za-z]{1,2}$/.test(a) && /^[A-Za-z]{1,2}$/.test(b)) || (/^[A-Z]{2,6}$/.test(a) && /^[A-Z]{2,6}$/.test(b))) return true;
+  return PROSE_SLASH_PAIRS.test(id);
+}
+
 const maxIds = 200;
 // A receipt by itself contains no reusable context. Keep terse choices,
 // refusals and corrections, even if they consist of only a single word.
@@ -100,9 +123,10 @@ export function checkpointFacts(messages: Messages, sources?: readonly EntryReco
       .filter(s => !sensitive.test(s) && !checkpointMarkup.test(s));
     for (const line of safe) {
       if (ids.size >= maxIds) break;
-      for (const [id] of line.matchAll(identifier)) {
-        // Dates, ratios and progress counters look like relative paths.
-        if (id.length > 180 || (id.includes("/") && /^\d[\d./:-]*$/.test(id)) || sensitive.test(id)) continue;
+      for (const [rawId] of line.matchAll(identifier)) {
+        const id = rawId.replace(/\.+$/, "");
+        // Dates, ratios, prose slash pairs and progress counters look like relative paths.
+        if (!id || id.length > 180 || isNoiseSlashIdentifier(id) || sensitive.test(id)) continue;
         ids.add(id);
         if (ids.size >= maxIds) break;
       }
@@ -114,7 +138,7 @@ export function checkpointFacts(messages: Messages, sources?: readonly EntryReco
     const text = notes.join("\n").trim();
     if (!text || receipt.test(text)) continue;
     if (answer) {
-      carry = Buffer.from(text).subarray(-1024).toString().replace(/^\uFFFD/, "");
+      carry = utf8Tail(text, 1024);
       assistantEntry = source?.id;
     }
     if (boundary) {
@@ -424,7 +448,7 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
       const cut = view.entries.findIndex(e => e.id === input.firstKept);
       if (cut !== input.entries.length || input.entries.some((e, i) => view.entries[i]?.id !== e.id)) return decline;
       if (!await o.admit(input, api, ctx, { view, agent })) return decline;
-      const requestBudget = summaryRequestBudget(o, cid, model, agent), { limit } = requestBudget;
+      const requestBudget = summaryRequestBudget(o, cid, model, agent), { limit, postLimit } = requestBudget;
       const proof = digest([
         epoch, ref, model.api, model.baseUrl, agent.thinkingLevel, input.firstKept, limit,
         input.entries.map(e => e.id), input.messages, input.instructions,
@@ -453,7 +477,7 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
       const messages = projected.value;
       if (messages.some(m => blockedSummaryText(visible(m))) || (instructions && blockedSummaryText(instructions))) return unavailable();
       const suffix = tokens(view.contributions.slice(cut).flat());
-      if (suffix + 64 >= limit) {
+      if (suffix + 64 >= postLimit) {
         console.warn("[KuloCompaction] retained suffix exceeds context window", +cid);
         return unavailable();
       }
@@ -534,10 +558,10 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
         await validate();
         return o.audit!(args);
       } : undefined;
-      const completed = o.redact(await completeCheckpoint(base, facts, validate, audit, ctx.abortSignal, limit - suffix - 64));
+      const completed = o.redact(await completeCheckpoint(base, facts, validate, audit, ctx.abortSignal, postLimit - suffix - 64));
       const wrapped = wrapSummary(completed);
       if (!completed || blockedSummaryText(completed) || o.isKnownSecret(completed) ||
-        estimateMessageTokens({ role: "user", content: wrapped, timestamp: 0 }) + suffix > limit) return unavailable();
+        estimateMessageTokens({ role: "user", content: wrapped, timestamp: 0 }) + suffix > postLimit) return unavailable();
       await validate();
       const stored = await harness.commit(async tx => {
         const head = await tx.latestHeadMarker(cid);

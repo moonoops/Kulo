@@ -14,6 +14,7 @@ import {
 } from "@kulo/protocol";
 import { KuloEnvAgent, type KuloEnvAgentOptions } from "../packages/env/src/agent.js";
 import { AgentTransportDialer, type AgentTransportTarget } from "../packages/env/src/agent-transport.js";
+import { WsStreamMux } from "../packages/env/src/rpc-channel.js";
 import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
 import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
@@ -22,8 +23,8 @@ import {
   extractCurrentTurnAssistantText, pruneClosedSubagentsInTx, settlePendingSubagentsInTx,
 } from "../packages/hub/src/ticket-subagent-compat.js";
 import {
-  buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, workerBoardContext, readTaskBoard,
-  resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx,
+  attachDispatchedTicketToBoardInTx, buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext,
+  workerBoardContext, readTaskBoard, resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx,
 } from "../packages/hub/src/task-boards.js";
 import { collectReviewPackAssets, validateReviewTargetTicket } from "../packages/hub/src/ticket-inspection.js";
 import { createMemoryLifecycleExtension, MemoryContextEntry, MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
@@ -358,6 +359,15 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     ]) chk(p, ["Verified Task Board Context (B-0001", revH]);
 
     const bId = w("ba", 11, { boardTitle: "HA 门磁", note: "调研", now: 100 }).board.id;
+    for (const protoKey of ["toString", "valueOf", "constructor", "__proto__"]) {
+      expect(() => readTaskBoard(st, pr, undefined, rc, protoKey, (t) => t)).toThrow(/不存在或当前会话无权访问/);
+      expect(() => w(`p-b-${protoKey}`, rc, { boardId: protoKey, note: "x", now: 101 })).toThrow(/不存在或当前会话无权访问/);
+      expect(() => w(`p-t-${protoKey}`, rc, { ticketId: protoKey, note: "x", now: 101 })).toThrow(/不存在或无权引用/);
+      expect(() => attachDispatchedTicketToBoardInTx(st, pr, undefined, {
+        ticketId: "T-0001", ticketTitle: "t", ticketGoal: "g", originConversationId: rc,
+        originTopicId: "root", requestedBoardId: protoKey, now: 101,
+      }, (t) => t)).toThrow(/不存在或当前会话无权访问/);
+    }
     eq([sb(12, "门磁").length, sb(rc, "门磁").length], [0, 1]);
     expect(() => readTaskBoard(st, pr, undefined, 12, bId, (t) => t)).toThrow(/无权访问/);
     st.topics!["topic-a"]!.projectId = "p1";
@@ -397,6 +407,9 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     });
     const valRev = (id: string) => validateReviewTargetTicket(st, pr, undefined, rc, id);
     for (const id of ["T-RUN", "T-STOP"]) expect(() => valRev(id)).toThrow(/只能评审已落定/);
+    for (const protoId of ["toString", "constructor", "valueOf", "__proto__"]) {
+      expect(() => valRev(protoId)).toThrow(/不存在/);
+    }
     const pack = await collectReviewPackAssets({
       target: valRev("T-RDY"),
       inspectStagedDiff: async (_i, fp) => ({ ...mkDiff([], ["src/app.ts"]), diff: `--- a/${fp}\n+new SECRET_VAL` }),
@@ -720,5 +733,17 @@ describe("env agent route transport & stream resume", () => {
     p1.ack();
     await r5;
     eq(fin, true);
+
+    const mux = new WsStreamMux<null>();
+    const entry = mux.register(1, true, null);
+    const replaySent: Buffer[] = [];
+    const mockWs = { readyState: 1, OPEN: 1, send: (buf: Buffer) => replaySent.push(Buffer.from(buf)) } as unknown as WebSocket;
+    mux.sendChunk(1, Buffer.from("a"), true, mockWs, { onLimit: () => {} });
+    mux.sendChunk(1, Buffer.from("b"), true, mockWs, { onLimit: () => {} });
+    replaySent.length = 0;
+    eq([mux.replay(1, -5, mockWs), mux.replay(1, 999, mockWs), entry.ackTx, entry.buffer?.unackedBytes, replaySent.length], [undefined, undefined, 0, 2, 0]);
+    mux.sendChunk(1, Buffer.from("c"), true, mockWs, { onLimit: () => {} });
+    mux.ackOutgoing(1, 3, true);
+    eq([entry.ackTx, entry.buffer?.unackedBytes], [3, 0]);
   });
 });

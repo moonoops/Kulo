@@ -119,7 +119,9 @@ export function resolveComputerEnvBinding(i: {
   }
   if (i.sourceEnvId) {
     if (i.targetScope === "sender_device" || localSig) return sender(Boolean(i.proposedEnvId && i.proposedEnvId !== i.sourceEnvId));
-    if (i.proposedEnvId === i.sourceEnvId) return sender(i.targetScope === "hub_local");
+    if (i.proposedEnvId === i.sourceEnvId && !(i.targetScope === "hub_local" && isLocalId(i.sourceEnvId, localId))) {
+      return sender(i.targetScope === "hub_local");
+    }
     if (i.proposedEnvId && !isLocalId(i.proposedEnvId, localId)) return sender(true);
     return localReady ? bound(localId, "hub_local") : sender(false);
   }
@@ -251,7 +253,7 @@ export function resolveHostActionTargetEnv(i: {
 }): { ok: true; envId: string; descriptor: P.EnvNodeDescriptor; routedToHubFallback?: boolean } | { ok: false; message: string } {
   const namedAll = i.currentText ? namedDispatchDevices(i.currentText, i.envs) : [];
   const namedIds = [...new Set(namedAll.filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
-  const single = namedAll.length === 1 && namedIds.length === 1 ? namedIds[0] : undefined;
+  const single = namedAll.length > 0 && namedAll.every((ids) => ids.length === 1) && namedIds.length === 1 ? namedIds[0] : undefined;
   let envId: string | undefined;
   let routed = false;
   if (i.requestedEnvId?.trim()) envId = i.requestedEnvId.trim();

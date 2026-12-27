@@ -263,11 +263,58 @@ export function buildSparkCliArgs(request: SparkCallRequest): string[] {
   }
 }
 
+const SPARK_ACCESS_FIELDS = [
+  "accessTier", "access_tier", "access", "tier", "permission", "permissions", "scope", "scopes", "capability", "capabilities",
+] as const;
+const SPARK_TIER_ORDER = ["unknown", "off", "read", "triage", "send"] as const;
+
+function rankSparkAccessToken(raw: string): number {
+  const tok = raw.trim().toLowerCase();
+  if (!tok) return 0;
+  if (tok === "send" || tok === "send_access" || tok === "send_mail" || tok === "can_send" || tok === "cansend" || tok.endsWith(":send")) return 4;
+  if (tok === "triage" || tok === "triage_access" || tok === "draft" || tok === "drafts" || tok === "draft_access"
+    || tok === "create_draft" || tok === "can_draft" || tok === "candraft" || tok.endsWith(":triage") || tok.endsWith(":draft")) return 3;
+  if (tok === "read" || tok === "read_only" || tok === "readonly" || tok === "read_access" || tok === "can_read" || tok === "canread" || tok.endsWith(":read")) return 2;
+  if (tok === "off" || tok === "none" || tok === "disabled" || tok === "denied" || tok === "revoked" || tok === "no_access") return 1;
+  return 0;
+}
+
+function rankSparkAccessValue(val: unknown): number {
+  if (typeof val === "string") {
+    let best = rankSparkAccessToken(val);
+    for (const part of val.split(/[\s,|;]+/)) best = Math.max(best, rankSparkAccessToken(part));
+    return best;
+  }
+  if (Array.isArray(val)) {
+    let best = 0;
+    for (const item of val) if (typeof item === "string") best = Math.max(best, rankSparkAccessValue(item));
+    return best;
+  }
+  if (val && typeof val === "object") {
+    let best = 0;
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v === true) best = Math.max(best, rankSparkAccessToken(k));
+    }
+    return best;
+  }
+  return 0;
+}
+
 export function inferSparkAccessTier(parsed: unknown): "off" | "read" | "triage" | "send" | "unknown" {
-  const text = JSON.stringify(parsed ?? "").toLowerCase();
-  if (text.includes('"send"') || text.includes("send_access")) return "send";
-  if (text.includes('"triage"') || text.includes("draft")) return "triage";
-  return text.includes('"read"') || text.includes("accounts") ? "read" : "unknown";
+  if (!parsed || typeof parsed !== "object") return "unknown";
+  const obj = !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  const nested = obj?.data && typeof obj.data === "object" && !Array.isArray(obj.data) ? (obj.data as Record<string, unknown>) : undefined;
+  const accounts = Array.isArray(parsed) ? parsed : Array.isArray(obj?.accounts) ? obj.accounts : Array.isArray(nested?.accounts) ? nested.accounts : [];
+  let best = 0;
+  for (const rec of [obj, nested, ...accounts]) {
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+    const r = rec as Record<string, unknown>;
+    for (const field of SPARK_ACCESS_FIELDS) {
+      if (Object.hasOwn(r, field)) best = Math.max(best, rankSparkAccessValue(r[field]));
+    }
+  }
+  if (best > 0) return SPARK_TIER_ORDER[best]!;
+  return extractSparkAccountIds(parsed).length > 0 || (nested ? extractSparkAccountIds(nested).length > 0 : false) ? "read" : "unknown";
 }
 
 export class SparkMailConnector {

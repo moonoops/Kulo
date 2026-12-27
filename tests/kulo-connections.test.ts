@@ -18,7 +18,10 @@ import type { ConnectionExecutionBackend } from "../packages/hub/src/connection-
 import type { ConnectionApplicationBackend } from "../packages/hub/src/connection-applications.js";
 import { COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession,
   disconnectComposioAccount, generateComposioUserId, listComposioAccounts, } from "../packages/hub/src/composio-bridge.js";
-import { handleComposioRoutes } from "../packages/hub/src/http/voice-assistant-connections-routes.js";
+import { handleComposioRoutes, handleVoiceAssistantConnectionsRoutes } from "../packages/hub/src/http/voice-assistant-connections-routes.js";
+import { sendHubHttpError } from "../packages/hub/src/http/context.js";
+import { readJsonBody, readJsonObject } from "../packages/hub/src/core/http-router.js";
+import { Readable } from "node:stream";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { configureFauxBackground, createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn,
 } from "./helpers/hub-harness.js";
@@ -1013,5 +1016,53 @@ describe("Composio v3.1 bridge, security, ak_ redaction & 404 refresh", () => {
     const r3 = await invokeRoute(conn, "POST", `/api/connections/${encodeURIComponent(c1.id)}/composio/link`, { toolkit: "gmail" });
     mo(r3, { status: 200, payload: { redirectUrl: "https://connect.composio.dev/link/lt_recovered" } });
     mo(conn.getConnectionRecord(c1.id), { revision: c2.revision, mcpComposioSessionId: "trs_route_03" });
+
+    // All 4 Composio routes must enforce connection_owner_required against SSH and mobile principals
+    for (const badAuth of [
+      { hasOwnerHubControl: false, isSshPrincipal: true },
+      { hasOwnerHubControl: true, isSshPrincipal: true },
+      { hasOwnerHubControl: false, isSshPrincipal: false, isMobilePrincipal: true },
+      { hasOwnerHubControl: true, isSshPrincipal: false, isMobilePrincipal: true },
+    ]) {
+      for (const [m, p, b] of [
+        ["POST", "/api/connections/composio/connect-session", { apiKey: KEY }],
+        ["GET", `/api/connections/${encodeURIComponent(c1.id)}/composio/accounts`, {}],
+        ["DELETE", `/api/connections/${encodeURIComponent(c1.id)}/composio/accounts/ca_owned`, {}],
+        ["POST", `/api/connections/${encodeURIComponent(c1.id)}/composio/link`, { toolkit: "gmail" }],
+      ] as Array<[string, string, Rec]>) {
+        await rej(invokeRoute(conn, m, p, b, undefined, badAuth as never), { status: 403, code: "connection_owner_required" });
+      }
+    }
+
+    // Malformed percent-encoding on /api/connections/:id{,/test,/trust} returns 400 invalid_connection instead of 500 URIError
+    for (const [method, pathname, body] of [
+      ["DELETE", "/api/connections/%E0%A4%A", ""],
+      ["POST", "/api/connections/%E0%A4%A/test", "{}"],
+      ["POST", "/api/connections/%E0%A4%A/trust", '{"fingerprint":"sha256:aa"}'],
+    ] as const) {
+      const req = Object.assign(Readable.from(body ? [Buffer.from(body)] : []), {
+        method, url: pathname,
+        headers: body ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) } : {},
+      }) as unknown as http.IncomingMessage;
+      let out: { status: number; payload: unknown } | undefined;
+      const res = {
+        headersSent: false, writableEnded: false, destroyed: false, setHeader: () => res,
+        writeHead: (s: number) => { out = { status: s, payload: undefined }; return res; },
+        end: (buf?: Buffer | string) => { if (out && buf) out.payload = JSON.parse(String(buf)); return res; },
+      } as unknown as http.ServerResponse;
+      try {
+        await handleVoiceAssistantConnectionsRoutes({
+          hub: { connectionManager: conn } as never, req, res, pathname, parsedUrl: new URL(`http://127.0.0.1${pathname}`),
+          authority: { hasOwnerHubControl: true, isSshPrincipal: false, isMobilePrincipal: false, principalId: "local" } as never,
+          readJsonBody, readJsonObject,
+          sendJson: (_r: http.ServerResponse, status: number, payload: unknown) => { out = { status, payload }; },
+          requestOrigin: () => "http://127.0.0.1", currentDevice: () => "local",
+          isHubSecret: () => false, openNativePermissionSettings: async () => {},
+        } as never);
+      } catch (err) {
+        sendHubHttpError(res, pathname, err, (t) => t);
+      }
+      mo(out ?? {}, { status: 400, payload: { code: "invalid_connection" } });
+    }
   });
 });

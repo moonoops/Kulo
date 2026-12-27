@@ -6,7 +6,7 @@ import { KuloProjectsDoc, ProjectError, type KuloProjectsState } from "./project
 import { computeWorkTargetAuthEpoch } from "./schedule-authority.js";
 import { matchesWorkerRelayRun, workerRelayKey } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
-import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
+import { isActiveRootConversation, KuloStateDoc, ownRecordValue, type KuloDurableState } from "./state.js";
 import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
 import { directMemberOfTopic, resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
@@ -25,9 +25,9 @@ export async function ticketReviewScope(tx: Pick<Tx, "doc">): Promise<TicketRevi
 
 function originStatus({ state: st, settings }: TicketReviewScope, t: Ticket): "active" | "archived" | "missing" {
   const cid = t.originConversationId;
-  const mapped = cid === undefined ? undefined : st.conversationToTopic?.[String(cid)];
+  const mapped = cid === undefined ? undefined : ownRecordValue(st.conversationToTopic, String(cid));
   const topicId = t.originTopicId ?? mapped;
-  if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1 || st.conversationToTicket[String(cid)] || st.conversationToSubagent?.[String(cid)])) return "missing";
+  if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1 || ownRecordValue(st.conversationToTicket, String(cid)) || ownRecordValue(st.conversationToSubagent, String(cid)))) return "missing";
   const sid = parseSettingsTopicConversationId(topicId);
   if (sid !== null) {
     if (mapped || (cid !== undefined && sid !== cid) || !isActiveSettingsConversation(sid, settings)) return "missing";
@@ -35,7 +35,7 @@ function originStatus({ state: st, settings }: TicketReviewScope, t: Ticket): "a
   }
   // No receipt and no recorded source is possible on historical, manually-created tasks.
   if (!topicId && cid === undefined) return t.finalRelay ? "missing" : "active";
-  const topic = topicId && st.topics?.[topicId];
+  const topic = ownRecordValue(st.topics, topicId);
   if (!topic) return !mapped && (!topicId || topicId === "root") && !Object.keys(st.topics ?? {}).length
     && isActiveRootConversation(cid, st) ? "active" : "missing";
   if (topic.deletedAt !== undefined || topic.id !== topicId || (cid !== undefined && (mapped !== topic.id || topic.conversationId !== cid))
@@ -61,9 +61,9 @@ export function ticketResultReview(scope: TicketReviewScope, t: Ticket): P.Ticke
     && t.schedule.nextRunAt != null && t.schedule.nextRunAt === t.waiting.until;
   if (receipt.runEpoch !== t.runEpoch || !t.latestReport || !t.originConversationId
     || (t.activeTaskId !== undefined && t.activeTaskId !== receipt.taskId && !repeatTimer)) return deny;
-  const worker = scope.state.conversationToTicket[String(t.workerConversationId)];
+  const worker = ownRecordValue(scope.state.conversationToTicket, String(t.workerConversationId));
   if (worker && worker !== t.id) return deny;
-  const topic = t.originTopicId && scope.state.topics?.[t.originTopicId];
+  const topic = ownRecordValue(scope.state.topics, t.originTopicId);
   // Archiving the root re-labels its tickets while retaining the original conversation id.
   // Only that explicit archive can prove the old receipt against the previous topic id.
   const fingerprint = receipt.viewKey ?? receipt.key;
@@ -94,7 +94,7 @@ export async function captureTicketControlSnapshotInTx(
   const ctrl = await resolveTicketControlConversationInTx(tx, state, ticket);
   const grant = ctrl.grant;
   const origTid = ticket.originTopicId
-    ?? (ticket.originConversationId !== undefined ? state.conversationToTopic?.[String(ticket.originConversationId)] : undefined)
+    ?? (ticket.originConversationId !== undefined ? ownRecordValue(state.conversationToTopic, String(ticket.originConversationId)) : undefined)
     ?? "root";
   const nativeOwner = origTid === "root"
     ? "kulo"
@@ -146,7 +146,7 @@ export async function assertTicketStopAuthorityInTx(
 ): Promise<void> {
   if (callerConversationId === undefined && !expectedControl) return;
   const scope = await ticketReviewScope(tx);
-  const t = typeof expected === "string" ? scope.state.tickets[expected] : (scope.state.tickets[expected.id] ?? expected);
+  const t = typeof expected === "string" ? ownRecordValue(scope.state.tickets, expected) : (ownRecordValue(scope.state.tickets, expected.id) ?? expected);
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (callerConversationId !== undefined) {
     const ctrl = await resolveTicketControlConversationInTx(tx, scope.state, t);
@@ -167,7 +167,7 @@ export async function assertTicketOperationInTx(
   opts?: { ignoreRunEpoch?: boolean },
 ) {
   const scope = await ticketReviewScope(tx);
-  const t = scope.state.tickets[typeof expected === "string" ? expected : expected.id];
+  const t = ownRecordValue(scope.state.tickets, typeof expected === "string" ? expected : expected.id);
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (t.status === "stopped" || t.schedule?.deletedAt !== undefined) throw new ProjectError(409, "ticket_stopped", "任务已停止。");
   const ctrl = originConversationId !== undefined
@@ -196,7 +196,7 @@ export function canReadTicketUpload(
   let allowed: boolean | undefined;
   for (const ref of record.referenceScopes ?? []) {
     if (!ref.startsWith("ticket:")) continue;
-    const t = scope.state.tickets[ref.slice(7)];
+    const t = ownRecordValue(scope.state.tickets, ref.slice(7));
     if (t?.inputAttachmentIds?.includes(record.id)) continue;
     const result = t?.latestReport;
     const attached = result?.overflowAsset?.id === record.id || result?.attachments?.some((a) => a.id === record.id);
@@ -205,7 +205,7 @@ export function canReadTicketUpload(
     // This narrow exception is only for restoring that worker's live input queue.
     if (!attached && t && t.id === materializingTicketId && !record.internalOnly && !personal
       && t.status === "running" && !t.finalRelay && record.ownerId === `agent:${t.workerConversationId}`
-      && scope.state.workerArtifacts?.[t.id]?.some((a) => a.id === record.id)
+      && ownRecordValue(scope.state.workerArtifacts, t.id)?.some((a) => a.id === record.id)
       && originStatus(scope, t) === "active" && !ticketResultReview(scope, t) && !pendingTicketResult(t)) continue;
     if (!t || !attached || pendingTicketResult(t)) return false;
     const review = ticketResultReview(scope, t);

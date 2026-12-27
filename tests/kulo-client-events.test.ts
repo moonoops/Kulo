@@ -339,6 +339,29 @@ describe("client SSE journal & command auth", () => {
       expect(dispatchCmd(hub, devices, session, msg)).rejects.toMatchObject({ status: 403 }),
     );
     eq([session.syncState.mock.calls.length, hub.deliverClientMessage.mock.calls.length], [0, 0]);
+
+    let committed = false;
+    const raceHub = {
+      isHandoverBarrierActive: false,
+      hasSubmittedRequest: vi.fn(async () => {
+        await Promise.resolve();
+        return committed;
+      }),
+      deliverClientMessage: vi.fn(async () => {
+        const replayed = committed;
+        committed = true;
+        return {
+          topicId: "root", conversationId: 1, submissionId: 42, delivery: "accepted" as const,
+          ...(replayed ? { deduplicated: true } : {}),
+        };
+      }),
+    };
+    const localDevs = { isLocalPrincipal: () => true, isActivePairedPrincipal: () => false, chatMessageSource: () => undefined };
+    const localSess = { ...session, principalId: "local" };
+    const sendMsg = { type: "chat.send" as const, topicId: "root", content: "hi", requestId: "req-brand-new-1" };
+    const firstReceipt = await dispatchCmd(raceHub, localDevs, localSess, sendMsg);
+    const replayReceipt = await dispatchCmd(raceHub, localDevs, localSess, sendMsg);
+    eq([firstReceipt?.deduplicated, replayReceipt?.deduplicated, raceHub.hasSubmittedRequest.mock.calls.length], [undefined, true, 0]);
   });
 });
 

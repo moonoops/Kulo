@@ -2,8 +2,13 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { OngoingTask, OngoingTaskActionInput, OngoingTaskListResponse, RawConnectorEvent } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import {
+  buildAssistantMatterIdentity, canCoordinatorOperateOnItem, doesOutgoingMatchMatter, isCompatibleAssistantAccount,
+} from "../packages/hub/src/assistant-matter.js";
+import { parseLarkTimestampMs } from "../packages/hub/src/connectors/lark-cli-parsers.js";
 import { assertOngoingWakeCurrent, KuloMainCheckinsDoc } from "../packages/hub/src/main-checkin-scheduler.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { revocationReason } from "../packages/hub/src/ongoing-plan.js";
+import { KuloStateDoc, releaseProjectWrite, releaseSlot, tryClaimSlot } from "../packages/hub/src/state.js";
 import { allToolResults, allToolResultsText, createHubFixture, seedKuloTicket, sendAndWait, textTurn, toolResultText, toolTurn, type ScriptedFn } from "./helpers/hub-harness.js";
 
 const endpoint = "/api/ongoing-tasks";
@@ -482,5 +487,54 @@ describe("background dispatch and commitments", () => {
     expect((await inbox()).situations[situationId]?.completedAt).toBe(Date.now());
     expect(ambient).not.toHaveBeenCalled();
     expect(push).not.toHaveBeenCalled();
+  });
+
+  it("matches Lark profile and app revocations case- and whitespace-insensitively", () => {
+    expect(revocationReason({ source: "lark", profiles: ["work"] }, "root", ["lark"], undefined, ["lark:work"])).toBe("source_revoked");
+    expect(revocationReason({ source: "lark", profiles: ["work"] }, "root", ["lark"], undefined, ["Lark:Work"])).toBe("source_revoked");
+    expect(revocationReason({ source: "lark", profiles: ["work"] }, "root", ["lark"], undefined, [], "Work")).toBe("source_revoked");
+    expect(revocationReason({ source: "lark", profiles: [" work "] }, "root", ["lark"], undefined, ["lark:work"])).toBe("source_revoked");
+    expect(revocationReason({ source: "lark", profiles: ["personal"] }, "root", ["lark"], undefined, ["Lark:Work"], "Work")).toBeUndefined();
+  });
+
+  it("normalizes mixed-case Lark/Home-Assistant app IDs, strict Lark timestamps, and prototype-safe slot claims", () => {
+    const mkEv = (appId: string, direction: "incoming" | "outgoing" = "incoming") => ({
+      id: "e1", appId, appLabel: appId, driverId: "lark", streamId: "s1", sourceEpoch: "1",
+      nativeEventId: "m1", eventVersion: "1", title: "front door", body: "hi", fidelity: "structured" as const,
+      direction, occurredAt: 10, receivedAt: 10, messageMeta: { chatId: "c1", threadId: "t1", chatType: "p2p" as const, messageId: "m1" },
+    });
+    const mLower = buildAssistantMatterIdentity([mkEv("lark:work")]);
+    const mUpper = buildAssistantMatterIdentity([mkEv("Lark:work")]);
+    expect(mUpper?.accountKey).toBe("lark:work");
+    expect(isCompatibleAssistantAccount("lark:work", "Lark:work", mLower, mUpper)).toBe(true);
+    expect(doesOutgoingMatchMatter(
+      { sourceApp: "Home-Assistant", matter: { chatId: "c1", threadId: "t1" }, title: "front door" },
+      mkEv("Home-Assistant", "outgoing"),
+    )).toBe(false);
+    expect(canCoordinatorOperateOnItem({
+      mode: "merge",
+      item: { kind: "fyi", sourceApp: "Home-Assistant" },
+      incomingApp: "Home-Assistant",
+    })).toBe(false);
+
+    expect(parseLarkTimestampMs("2026-02-28T10:00:00Z")).toBe(1772272800000);
+    expect(parseLarkTimestampMs("2026-02-28 10:00:00 +0800")).toBe(1772244000000);
+    for (const bad of [
+      "2026-02-31T10:00:00Z", "2026-02-29 10:00:00 +0800", "2026/02/31 10:00Z",
+      "2026/02/29 10:00:00Z", "Feb 31, 2026 10:00:00Z",
+    ]) {
+      expect(parseLarkTimestampMs(bad)).toBeUndefined();
+    }
+
+    for (const protoKey of ["T-missing", "toString", "constructor", "valueOf", "__proto__"]) {
+      const st = {
+        nextTicketNumber: 1, tickets: {}, commandIndex: {}, conversationToTicket: {}, slots: { holders: [] },
+      } as unknown as import("../packages/hub/src/state.js").KuloDurableState;
+      expect(tryClaimSlot(st, protoKey, 2)).toBe(true);
+      expect(st.slots.holders).toEqual([protoKey]);
+      expect(releaseProjectWrite(st, protoKey)).toBe(true);
+      expect(releaseSlot(st, protoKey)).toBe(true);
+      expect(st.slots.holders).toEqual([]);
+    }
   });
 });

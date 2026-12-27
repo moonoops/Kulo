@@ -76,7 +76,7 @@ export {
   activateStagedPeer, localPeerProxyToken, stageDevicePeer,
 } from "./peer-config.js";
 export {
-  INSTALL_STAGE_MARKER, renderPeerInstaller,
+  buildPeerDepsScript, INSTALL_STAGE_MARKER, renderPeerInstaller,
 } from "./peer-installer.js";
 export {
   DevicePeerInUseError, discoverDevicePeer,
@@ -93,6 +93,24 @@ export {
   preserveWindowsCoreEnv, resolveSystemTarExecutable,
   resolveWindowsNpmCmdTarget,
 } from "./platform-process.js";
+export {
+  checkForReleaseUpdate, DEFAULT_MAC_TEAM_ID, DEFAULT_RELEASE_FEED_URLS,
+  downloadAndVerifyReleaseArtifact, fetchUpdateResource, fetchVerifiedReleaseFeed,
+  loadReleaseUpdateTrust, resolveHostUpdateTarget, verifyReleaseFeedSignature,
+  type DownloadedReleaseArtifact, type DownloadProgress,
+  type ReleaseUpdateCheckResult, type ReleaseUpdateTrustConfig,
+} from "./release-updater.js";
+export {
+  applyHeadlessRuntimeRemoteUpdate, applyPeerBundleUpdate,
+  detectRuntimeInstallMode, restartHeadlessProcess, spawnDetachedPeerRestarter,
+  type ApplyHeadlessRuntimeRemoteUpdateOptions, type ApplyPeerBundleUpdateOptions,
+  type DetectedRuntimeInstall,
+} from "./remote-device-update.js";
+export {
+  installHeadlessRuntimeRelease, parseCodesignInfo,
+  prepareAndVerifyDownloadedArtifact, spawnDetachedDesktopUpdater,
+  type DetachedDesktopUpdateJob, type PreparedUpdateArtifact,
+} from "./release-apply.js";
 export { PublicIngressManager } from "./public-ingress.js";
 export { RelayMux, type RelayUpstream } from "./relay-mux.js";
 export { applyStagedChanges } from "./staged-workspace.js";

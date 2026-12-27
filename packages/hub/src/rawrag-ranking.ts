@@ -132,6 +132,9 @@ export function diversifyByGroup<T>(
 }
 
 const EVIDENCE_SEMANTIC_FLOOR = 0.06;
+const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
+const hasNegativeRerankLogit = (reranked: readonly RerankScoreItem[]) =>
+  reranked.some((r) => Number.isFinite(r.score) && r.score < 0);
 
 /**
  * Fuses cross-encoder rerank scores with normalized RRF scores (`0.78 * rerank + 0.22 * rrfNorm`).
@@ -157,8 +160,11 @@ export function fuseRerankAndRrf<T>(
   for (const m of merged) if (m.rrf > maxRrf) maxRrf = m.rrf;
   const rrfDenom = maxRrf > 1e-12 ? maxRrf : 1;
 
+  const useSigmoid = hasNegativeRerankLogit(reranked);
   let maxRerank = 0;
-  for (const r of reranked) if (Number.isFinite(r.score) && r.score > maxRerank) maxRerank = r.score;
+  if (!useSigmoid) {
+    for (const r of reranked) if (Number.isFinite(r.score) && r.score > maxRerank) maxRerank = r.score;
+  }
   const rerankDenom = maxRerank > 1 ? maxRerank : 1;
 
   const seen = new Set<number>();
@@ -168,8 +174,12 @@ export function fuseRerankAndRrf<T>(
     const entry = merged[r.index];
     if (!entry) continue;
     seen.add(r.index);
-    const rawScore = Number.isFinite(r.score) ? Math.max(0, r.score) : 0;
-    const normScore = rawScore / rerankDenom;
+    const rawScore = useSigmoid
+      ? (Number.isFinite(r.score) ? r.score : r.score === Infinity ? Infinity : -Infinity)
+      : (Number.isFinite(r.score) ? Math.max(0, r.score) : 0);
+    const normScore = useSigmoid
+      ? (Number.isFinite(r.score) ? sigmoid(r.score) : r.score === Infinity ? 1 : 0)
+      : rawScore / rerankDenom;
     if (opts.mode === "evidence" && !entry.hasFts && normScore < EVIDENCE_SEMANTIC_FLOOR) continue;
     const rrfNorm = entry.rrf / rrfDenom;
     const combined = 0.78 * normScore + 0.22 * rrfNorm;
@@ -178,7 +188,7 @@ export function fuseRerankAndRrf<T>(
 
   scored.sort((a, b) =>
     (Math.abs(b.combined - a.combined) > 1e-6 ? b.combined - a.combined : 0)
-    || (Math.abs(b.rawScore - a.rawScore) > 1e-6 ? b.rawScore - a.rawScore : 0)
+    || (Math.abs(b.rawScore - a.rawScore) > 1e-6 ? (b.rawScore > a.rawScore ? 1 : -1) : 0)
     || Number(b.entry.role === "user") - Number(a.entry.role === "user")
     || b.entry.rrf - a.entry.rrf
     || a.idx - b.idx,
@@ -223,22 +233,32 @@ export function rankMemoryRerankHits<T extends { id: string; exactHit?: boolean;
   opts?: { minScore?: number },
 ): T[] {
   if (!pool.length || limit <= 0) return [];
+  const useSigmoid = hasNegativeRerankLogit(reranked);
   let maxRerank = 0;
-  for (const r of reranked) if (Number.isFinite(r.score) && r.score > maxRerank) maxRerank = r.score;
+  if (!useSigmoid) {
+    for (const r of reranked) if (Number.isFinite(r.score) && r.score > maxRerank) maxRerank = r.score;
+  }
   const rerankDenom = maxRerank > 1 ? maxRerank : 1;
 
   const seen = new Set<number>();
-  const scored: Array<{ hit: T; score: number; normScore: number; ts: number; idx: number }> = [];
+  const scored: Array<{ hit: T; score: number; raw: number; normScore: number; ts: number; idx: number }> = [];
   for (const r of reranked) {
     if (seen.has(r.index)) continue;
     const hit = pool[r.index];
     if (!hit) continue;
     seen.add(r.index);
-    const rawScore = Number.isFinite(r.score) ? r.score : 0;
+    const raw = useSigmoid
+      ? (Number.isFinite(r.score) ? r.score : r.score === Infinity ? Infinity : -Infinity)
+      : (Number.isFinite(r.score) ? r.score : 0);
+    const normScore = useSigmoid
+      ? (Number.isFinite(r.score) ? sigmoid(r.score) : r.score === Infinity ? 1 : 0)
+      : Math.max(0, raw) / rerankDenom;
+    const score = useSigmoid ? normScore : raw;
     scored.push({
       hit,
-      score: rawScore,
-      normScore: Math.max(0, rawScore) / rerankDenom,
+      score,
+      raw,
+      normScore,
       ts: hit.updatedAt || hit.createdAt || 0,
       idx: r.index,
     });
@@ -254,7 +274,8 @@ export function rankMemoryRerankHits<T extends { id: string; exactHit?: boolean;
   }
   // Strict weak ordering first, then group contiguous near-ties (< 0.04 from cluster anchor)
   // and order each cluster by recency so output is 100% deterministic & permutation-invariant.
-  gated.sort((a, b) => b.score - a.score || b.ts - a.ts || a.idx - b.idx);
+  const cmpRaw = (a: { raw: number }, b: { raw: number }) => (b.raw === a.raw ? 0 : b.raw > a.raw ? 1 : -1);
+  gated.sort((a, b) => b.score - a.score || cmpRaw(a, b) || b.ts - a.ts || a.idx - b.idx);
   const ordered: typeof gated = [];
   for (let i = 0; i < gated.length;) {
     const anchor = gated[i]!.score;
@@ -262,7 +283,7 @@ export function rankMemoryRerankHits<T extends { id: string; exactHit?: boolean;
     while (j < gated.length && anchor - gated[j]!.score < 0.04) j += 1;
     const cluster = gated.slice(i, j);
     if (cluster.length > 1) {
-      cluster.sort((a, b) => b.ts - a.ts || b.score - a.score || a.idx - b.idx);
+      cluster.sort((a, b) => b.ts - a.ts || b.score - a.score || cmpRaw(a, b) || a.idx - b.idx);
     }
     ordered.push(...cluster);
     i = j;

@@ -1013,6 +1013,15 @@ describe("Apple Health streaming XML & ZIP import", () => {
     mo(s.service.query("summary"), {
       dailyMetrics: arrC([oc({ metric: "heart_rate_bpm", avg: 90 }), oc({ metric: "active_energy_kcal", sum: 7 })]),
     });
+    const invalidDateWkXml =
+      `<HealthData>` +
+      `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" startDate="2026-02-28 10:00:00 +0800" endDate="2026-02-28 10:30:00 +0800"/>` +
+      `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" startDate="2026-02-31 10:00:00 +0800" endDate="2026-02-31 10:30:00 +0800"/>` +
+      `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" startDate="2026-02-29 10:00:00 +0800" endDate="2026-02-29 10:30:00 +0800"/>` +
+      `</HealthData>`;
+    mo(await s.upload(invalidDateWkXml), { status: "succeeded", importedWorkouts: 1 });
+    expect(s.qRows("SELECT start_ms FROM health_workouts WHERE start_ms BETWEEN 1772000000000 AND 1773000000000").map((r) => r.start_ms))
+      .toEqual([1772244000000]);
 
     const tzS = await impSvc();
     const tzRecs = ["America/Los_Angeles", "Invalid/Timezone"].map((z, i) =>
@@ -1379,6 +1388,13 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     const maxHr = BL.computeEstimatedMaxHrBpm;
     eq([maxHr(Array<number>(199).fill(175).concat(245), 1990, 2026), maxHr([60], undefined, 2026), maxHr([260], 1966, 2026)],
       [175, 100, 181]);
+    is(BL.computeQuantile([], 0.995), null);
+    closeTo(BL.computeQuantile([100, 190], 0.995)!, 189.55, 4);
+    eq([
+      maxHr([185], undefined, 2026),
+      maxHr([100, 190], undefined, 2026),
+      maxHr([100, 110, 120, 130, 140, 150, 160, 170, 180, 190], undefined, 2026),
+    ], [185, 190, 190]);
     eq(BL.computeCircularSleepStats([0, 720]), { meanMin: null, circularSdMin: null, count: 2 });
     is(BL.formatMinutesAsLocalTime(BL.computeCircularSleepStats([1410, 30]).meanMin!), "00:00");
     eq([BL.signedCircularDiffMinutes(30, 1410), BL.signedCircularDiffMinutes(1410, 30)], [60, -60]);

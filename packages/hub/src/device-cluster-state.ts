@@ -17,6 +17,7 @@ export interface StoredDevice extends StoredMobileTransport {
   pairingRecovery?: { proofHash: string; hubUrl: string; expiresAt: number };
   standby?: boolean; standbyPriority?: number; syncToken?: string; standbyPublicKey?: string;
   identityPublicKey?: string; publicAccess?: P.NodePublicAccessConfig; listenPort?: number; urls?: string[];
+  kuloVersion?: string; updateMode?: P.DeviceUpdateMode;
 }
 export interface DeviceState extends StoredMobileTransport {
   version: 1; hubId: string; enabled: boolean; localName?: string; localNodeId?: string; legacyLocalNodeId?: string;
@@ -48,6 +49,8 @@ function isValidDevice(d: StoredDevice) {
     (d.syncToken === undefined || (isStr(d.syncToken) && !/\s/.test(d.syncToken))) &&
     isOptKey(d.standbyPublicKey) && isOptKey(d.identityPublicKey) && validMobileTransport(d) &&
     (d.listenPort === undefined || H.isPort(d.listenPort)) && (d.ssh === undefined || H.isValidStoredDeviceSshRecord(d.ssh)) &&
+    (d.kuloVersion === undefined || (typeof d.kuloVersion === "string" && d.kuloVersion.length <= 64 && P.parseReleaseSemver(d.kuloVersion) !== null)) &&
+    (d.updateMode === undefined || P.isDeviceUpdateMode(d.updateMode)) &&
     (rec === undefined || (!!rec && /^[a-f0-9]{64}$/.test(rec.proofHash) && typeof rec.hubUrl === "string" && Number.isSafeInteger(rec.expiresAt)));
 }
 
@@ -150,7 +153,8 @@ function latestObservation(...values: (number | undefined)[]) {
 }
 
 export function buildClusterDeviceViews(
-  state: DeviceState, envs: readonly P.EnvNodeDescriptor[], local: Pick<P.InterconnectedDevice, "id" | "name" | "rootDir" | "info">,
+  state: DeviceState, envs: readonly P.EnvNodeDescriptor[],
+  local: Pick<P.InterconnectedDevice, "id" | "name" | "rootDir" | "info" | "kuloVersion" | "updateMode" | "remoteUpdateCapable">,
   preferredId: string, syncs: ReadonlyMap<string, P.ClusterSyncStatus>, presenceReg?: Pick<MobilePresenceRegistry, "view">,
 ): P.InterconnectedDevice[] {
   const remote = envs.filter((e) => e.kind !== "local"), envMap = new Map(remote.map((e) => [e.id, e]));
@@ -180,6 +184,14 @@ export function buildClusterDeviceViews(
         warmStandbyCapable: Boolean(!d.mobile && d.kind !== "ssh" && (env?.capabilities.includes(P.WARM_STANDBY_CAPABILITY) || d.standbyPublicKey)),
         publicRelayCapable: !d.mobile && relayCap(env), publicAccess: d.publicAccess && { ...d.publicAccess },
         syncStatus: sb ? (syncs.get(d.id) ?? { state: "pending" }) : undefined,
+        ...(!d.mobile ? {
+          kuloVersion: env?.online ? env.kuloVersion ?? d.kuloVersion : d.kuloVersion,
+          updateMode: env?.online ? env.updateMode ?? d.updateMode : d.updateMode,
+          remoteUpdateCapable: Boolean(
+            (env?.online && env.capabilities.includes(P.REMOTE_UPDATE_CAPABILITY)) ||
+            (d.kind === "ssh" && d.ssh && (isCredentialDeviceSshRecord(d.ssh) || isLocalConfigDeviceSshRecord(d.ssh))),
+          ),
+        } : {}),
       });
     }),
     ...remote.filter((e) => !ids.has(e.id) && e.id !== state.localNodeId).map((e) => devView({
@@ -188,6 +200,10 @@ export function buildClusterDeviceViews(
       deviceKind: e.executionKind === "native-device" ? P.resolveMobileDeviceKind(e.platform) : "computer",
       rootDir: e.rootDir, info: e.info && H.parseDeviceInfo(e.info), lastSeenAt: e.lastSeenAt,
       clusterRole: "peer", warmStandbyCapable: e.capabilities.includes(P.WARM_STANDBY_CAPABILITY), publicRelayCapable: relayCap(e),
+      ...(e.executionKind !== "native-device" ? {
+        kuloVersion: e.kuloVersion, updateMode: e.updateMode,
+        remoteUpdateCapable: e.capabilities.includes(P.REMOTE_UPDATE_CAPABILITY),
+      } : {}),
     })),
   ];
 }
@@ -200,6 +216,10 @@ export function observeDeviceHeartbeats(state: DeviceState, envs: readonly P.Env
     const env = d.id === state.localNodeId ? undefined : envMap.get(d.id);
     if (!env) continue;
     if (env.online && env.info) { const info = H.parseDeviceInfo(env.info); if (JSON.stringify(d.info) !== JSON.stringify(info)) { d.info = info; changed = true; } }
+    if (env.online && !d.mobile && env.executionKind !== "native-device") {
+      if (env.kuloVersion !== undefined) set(d, "kuloVersion", env.kuloVersion);
+      if (env.updateMode !== undefined) set(d, "updateMode", env.updateMode);
+    }
     if (env.listenPort !== undefined) set(d, "listenPort", env.listenPort);
     if (!d.standby && env.standbyPublicKey) set(d, "standbyPublicKey", env.standbyPublicKey);
     if (!d.standby && env.identityPublicKey) set(d, "identityPublicKey", env.identityPublicKey);

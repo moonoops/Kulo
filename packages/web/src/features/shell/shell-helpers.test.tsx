@@ -39,6 +39,8 @@ it("TopicContextMenu ACP & rail resize", () => {
   };
   ok(txt("zh-CN", { window: 0, softLimit: 0, warnLimit: 0 }), ["归档并开始新对话"], ["当前占用", "未知", "模型窗口", "整理上下文"]);
   ok(txt("en"), ["Archive and start new conversation"], ["Active", "Unknown", "Model window", "Compact context"]);
+  ok(txt("zh-CN", { tokens: 42_000, source: "usage", window: 200_000, softLimit: 0, warnLimit: 0 } as never),
+    ["当前占用", "约 42k", "模型窗口", "200k", "归档并开始新对话"], ["整理阈值", "整理上下文"]);
   ([[1060, true, 412], [1060, false, 670], [1440, true, 792], [1440, false, MAX], [1920, true, MAX], [600, true, 320]] as const)
     .forEach(([w, l, max]) => eq(bounds({ workbenchWidth: w, leftVisible: l }), { min: 320, max }));
   ([[1060, 412, 340], [1280, 632, 358], [1600, 912, 400], [1600, 350, 350]] as const)

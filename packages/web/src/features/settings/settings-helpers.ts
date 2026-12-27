@@ -43,7 +43,7 @@ const BUILTIN_LABEL_EN: Record<string, string> = {
 };
 /** Only use for labels from the built-in option lists, never user-authored labels. */
 export function settingsBuiltinLabel(label: string): string {
-  return translate(label, BUILTIN_LABEL_EN[label] ?? label);
+  return translate(label, Object.hasOwn(BUILTIN_LABEL_EN, label) ? BUILTIN_LABEL_EN[label]! : label);
 }
 const DEFAULT_THINKING_IDS = ["off", "low", "medium", "high", "xhigh"] as const;
 const LEGACY_THINKING_IDS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -157,7 +157,7 @@ export function getModelModalities(
   return catalog?.vision ? ["text", "image"] : ["text"];
 }
 export function shortApiLabel(api: CustomProviderApi | string, preset?: string): string {
-  return preset === "fish-audio" ? "Fish Audio TTS" : (SHORT_API_LABELS[api] ?? api);
+  return preset === "fish-audio" ? "Fish Audio TTS" : (Object.hasOwn(SHORT_API_LABELS, api) ? SHORT_API_LABELS[api]! : api);
 }
 export function allowedWireEfforts(api: CustomProviderApi) {
   const list = isGoogleApi(api) ? WIRE_EFFORTS.filter((v) => GOOGLE_WIRE_EFFORTS.has(v)) : WIRE_EFFORTS;

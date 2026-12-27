@@ -206,12 +206,19 @@ async function embedBatch(
   const json = asRecord(await postJson(endpoint, headers, { model: conn.modelId, input: formattedInput }, opts, DEFAULT_EMBED_TIMEOUT_MS));
   const data = Array.isArray(json?.data) ? json.data : undefined;
   if (!data || data.length !== texts.length) fail("rawrag_invalid_response", 502, false, "Embedding 接口返回数量不匹配。");
-  const indexed = data.map((raw, pos) => {
-    const rec = asRecord(raw);
-    const idx = typeof rec?.index === "number" && Number.isInteger(rec.index) ? rec.index : pos;
-    return { idx, vec: parseVector(rec?.embedding) };
-  }).sort((a, b) => a.idx - b.idx);
-  return assertUniformDim(indexed.map((item) => item.vec));
+  const seen = new Set<number>();
+  const ordered = new Array<Float32Array>(texts.length);
+  for (let pos = 0; pos < data.length; pos += 1) {
+    const rec = asRecord(data[pos]);
+    const rawIdx = rec?.index;
+    const idx = rawIdx === undefined ? pos : rawIdx;
+    if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= texts.length || seen.has(idx)) {
+      fail("rawrag_invalid_response", 502, false, "Embedding 接口返回索引无效或重复。");
+    }
+    seen.add(idx);
+    ordered[idx] = parseVector(rec?.embedding);
+  }
+  return assertUniformDim(ordered);
 }
 
 export async function embedWithProvider(

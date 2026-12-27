@@ -56,7 +56,7 @@ import { CLUSTER_BUILTIN_MEMORY_CAPABILITY } from "../packages/hub/src/cluster-s
 import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2 } from "../packages/hub/src/connectors/apple-health-schema.js";
 import { TRAINING_IMPORT_MAX_BYTES } from "../packages/hub/src/connectors/health-csv-import.js";
 import {
-  HealthWatchBridge, createSqliteHealthEventLogPort, type CommittedHealthWatchEvent,
+  HealthWatchBridge, createSqliteHealthEventLogPort, type CommittedHealthWatchEvent, type HealthWatchBridgeHost,
 } from "../packages/hub/src/connectors/health-watch-bridge.js";
 import {
   XUNJI_API_PATH, XUNJI_DEFAULT_BASE_URL, XUNJI_DEFAULT_ENDPOINT, XUNJI_SCHEMA_VERSION,
@@ -1328,6 +1328,25 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     expect(execW).toHaveBeenCalledTimes(6);
     eq([await br.handleCommittedEvent({ ...evs[0]!, isBackfill: true }), await br.handleCommittedEvent({ ...evs[1]!,
       tzGraceActive: true })], [{ status: "ignored_backfill" }, { status: "ignored_tz_grace" }]);
+
+    // Retry on transient health_rules_changed when fresh rules remain valid, and report no_match when 0 topics confirm
+    const memDelivered = new Set<string>();
+    const memLog = {
+      hasDelivered: (k: string) => memDelivered.has(k),
+      recordDelivered: (e: { eventKey: string }) => { memDelivered.add(e.eventKey); },
+    };
+    const retryExec = vi.fn<HealthWatchBridgeHost["executeWake"]>()
+      .mockResolvedValueOnce({ status: "health_rules_changed" })
+      .mockResolvedValueOnce({ status: "woken", topicId: "root", wakeId: "w-retry" });
+    const retryBr = new HealthWatchBridge({ harness, eventLog: memLog, executeWake: retryExec, now: () => EPOCH });
+    eq(await retryBr.handleCommittedEvent({ type: "sleep_synced", localDate: "2026-05-01", clearEpoch: 1 }), { status: "dispatched", wokenCount: 1 });
+    expect(retryExec).toHaveBeenCalledTimes(2);
+
+    const dropExec = vi.fn<HealthWatchBridgeHost["executeWake"]>()
+      .mockResolvedValue({ status: "health_rules_changed" });
+    const dropBr = new HealthWatchBridge({ harness, eventLog: { hasDelivered: () => false, recordDelivered: () => {} }, executeWake: dropExec, now: () => EPOCH });
+    eq(await dropBr.handleCommittedEvent({ type: "sleep_synced", localDate: "2026-05-02", clearEpoch: 1 }), { status: "no_match", wokenCount: 0 });
+    expect(dropExec).toHaveBeenCalledTimes(2);
 
     db.exec("DELETE FROM health_event_log");
     await harness.commit(async (tx) => { (await tx.doc(AssistantDoc)).watchRules = [wpRule("rec"), wpRule("once",

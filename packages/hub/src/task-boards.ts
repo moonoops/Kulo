@@ -78,11 +78,11 @@ function currentProjectKey(projectId: string, projs: Projs) {
 
 export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId: number): BoardCallerScope {
   const isActiveSettings = isActiveSettingsConversation(convId, sets);
-  const tid = st?.conversationToTopic?.[String(convId)];
-  const topic = tid ? st?.topics?.[tid] : undefined;
+  const tid = S.ownRecordValue(st?.conversationToTopic, String(convId));
+  const topic = S.ownRecordValue(st?.topics, tid);
   const currentTopic = topic?.deletedAt === undefined ? topic : undefined;
   const pid = currentTopic?.projectId;
-  const currentProject = pid && currentProjectKey(pid, projs) ? projs?.projects[pid] : undefined;
+  const currentProject = pid && currentProjectKey(pid, projs) ? S.ownRecordValue(projs?.projects, pid) : undefined;
   return compact({
     conversationId: convId, topicId: currentTopic?.id, currentTopic, currentProject,
     missingProject: Boolean(currentTopic?.projectId && !currentProject), isActiveSettings,
@@ -92,7 +92,7 @@ export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId
 
 const unavailable = (b: Readonly<P.TaskBoardRecord>, st: St, projs: Projs) =>
   b.projectId !== undefined ? (!b.projectScope || b.projectScope !== currentProjectKey(b.projectId, projs))
-    : Boolean(b.projectScope) || st?.topics?.[b.originTopicId]?.deletedAt !== undefined;
+    : Boolean(b.projectScope) || S.ownRecordValue(st?.topics, b.originTopicId)?.deletedAt !== undefined;
 
 type Origin = { originTopicId?: string; originConversationId?: number };
 const sameOrigin = (a: Origin, b: Origin) => a.originTopicId === b.originTopicId && a.originConversationId === b.originConversationId;
@@ -101,7 +101,7 @@ const scoped = (topic?: P.TopicSummary) => !!topic?.collaboration && topic.id !=
 // A project directory authorizes file access. It does not merge separate
 // discussions. Historical project topics still share their own project boards.
 function discussionAllows(sc: Readonly<BoardCallerScope>, st: St, ref: Origin, member: boolean) {
-  const origin = ref.originTopicId ? st?.topics?.[ref.originTopicId] : undefined;
+  const origin = S.ownRecordValue(st?.topics, ref.originTopicId);
   if (!member && !scoped(sc.currentTopic) && !scoped(origin)) return true;
   return !!origin && origin.deletedAt === undefined && !origin.archived && !origin.archivedFromRoot
     && origin.conversationId === ref.originConversationId && ref.originConversationId === sc.conversationId
@@ -118,7 +118,7 @@ function boardDiscussionAllows(b: Readonly<P.TaskBoardRecord>, sc: Readonly<Boar
   // An old mixed-scope board cannot safely be returned by filtering only its list.
   const ids = new Set([...b.ticketIds, ...b.entries.flatMap(e => e.ticketId ? [e.ticketId] : [])]);
   for (const id of ids) {
-    const t = st?.tickets[id];
+    const t = S.ownRecordValue(st?.tickets, id);
     if (!t || !ticketDiscussionAllows(t, sc, st) || (t.memberExecution && !sameOrigin(t, b))) return false;
   }
   return true;
@@ -126,7 +126,7 @@ function boardDiscussionAllows(b: Readonly<P.TaskBoardRecord>, sc: Readonly<Boar
 
 export function canAccessTaskBoard(b: Readonly<P.TaskBoardRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
   if (sc.isActiveSettings || sc.missingProject || unavailable(b, st, projs) || !boardDiscussionAllows(b, sc, st)) return false;
-  if (b.projectId && scoped(sc.currentTopic)) return workspaceProjectAllowed(sc.currentTopic, projs?.projects[b.projectId]);
+  if (b.projectId && scoped(sc.currentTopic)) return workspaceProjectAllowed(sc.currentTopic, S.ownRecordValue(projs?.projects, b.projectId));
   if (sc.currentProject) return b.projectId === sc.currentProject.id || (!b.projectId && b.originTopicId === sc.currentTopic?.id);
   return sc.isGlobalChatScope || (!b.projectId && sameConvOrTopic(b.originConversationId, b.originTopicId, sc.conversationId, sc.currentTopic?.id));
 }
@@ -134,8 +134,8 @@ export function canAccessTaskBoard(b: Readonly<P.TaskBoardRecord>, sc: Readonly<
 export function canAccessTicketInScope(t: Readonly<P.TicketRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
   if (sc.isActiveSettings || sc.missingProject || !ticketDiscussionAllows(t, sc, st)) return false;
   if (st && (pendingTicketResult(t) || ticketResultReview({ state: st, projects: projs }, t))) return false;
-  if (t.projectId && projs?.projects?.[t.projectId]?.deletedAt !== undefined) return false;
-  if (t.originTopicId && st?.topics?.[t.originTopicId]?.deletedAt !== undefined) return false;
+  if (t.projectId && S.ownRecordValue(projs?.projects, t.projectId)?.deletedAt !== undefined) return false;
+  if (t.originTopicId && S.ownRecordValue(st?.topics, t.originTopicId)?.deletedAt !== undefined) return false;
   if (sc.currentProject) return t.projectId === sc.currentProject.id || sameConvOrTopic(t.originConversationId, t.originTopicId, sc.conversationId, sc.currentTopic?.id);
   return sc.isGlobalChatScope || sameConvOrTopic(t.originConversationId ?? Number(ROOT_CONVERSATION_ID), t.originTopicId, sc.conversationId, sc.currentTopic?.id);
 }
@@ -147,7 +147,7 @@ function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, orig
   }
   if (!projId) return;
   for (const tid of b.ticketIds) {
-    const pr = st.tickets[tid];
+    const pr = S.ownRecordValue(st.tickets, tid);
     if (!pr) continue;
     if (pr.projectId && pr.projectId !== projId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已关联其他目录的工单，不能跨目录绑定。`);
     if (!pr.projectId && (pr.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== originConvId) {
@@ -175,7 +175,7 @@ function extractKeywords(texts: readonly (string | undefined)[]) {
 
 const mergeKw = (cur: readonly string[], extra: readonly (string | undefined)[]) => [...new Set([...cur, ...extractKeywords(extra)])].slice(0, 24);
 const hasActiveTicket = (st: St, b: Readonly<P.TaskBoardRecord>) =>
-  b.ticketIds.some((id) => Boolean(st?.tickets?.[id] && ACTIVE.has(st.tickets[id]!.status)));
+  b.ticketIds.some((id) => { const tk = S.ownRecordValue(st?.tickets, id); return Boolean(tk && ACTIVE.has(tk.status)); });
 const linkTicket = (b: P.TaskBoardRecord, tid: string, kw: readonly (string | undefined)[], t?: P.TicketRecord) => {
   b.ticketIds = [...b.ticketIds.filter((i) => i !== tid), tid].slice(-32);
   if (t && t.boardId !== b.id) {
@@ -235,7 +235,7 @@ export function attachDispatchedTicketToBoardInTx(
   const bid = p.requestedBoardId?.trim() || p.reviewTicket?.boardId?.trim();
   const btitle = p.requestedBoardTitle?.trim();
   if (bid) {
-    const b = requireBoard(st.boards?.[bid], bid, sc, st, projs);
+    const b = requireBoard(S.ownRecordValue(st.boards, bid), bid, sc, st, projs);
     if (!sameOrigin(p, b)) throw new ProjectError(403, "board_forbidden", "成员任务只能关联原会话的交接板。");
     lockBoardProject(b, p.ticketProjectId, p.originConversationId, st, projs);
     if (setBoardStatus(b, "active", p.now)) b.lastEntryAt = p.now;
@@ -283,19 +283,19 @@ export function writeTaskBoardInTx(
   if (sc.missingProject) throw new ProjectError(403, "board_forbidden", "当前目录不可用。");
   if (sc.isActiveSettings) throw new ProjectError(403, "board_forbidden", "设置助手会话不能操作任务交接板。");
 
-  const prior = st.processedCommands?.[cmd];
+  const prior = S.ownRecordValue(st.processedCommands, cmd);
   if (prior?.action === "board.write") {
-    const ex = st.boards?.[prior.ticketId];
+    const ex = S.ownRecordValue(st.boards, prior.ticketId);
     if (ex && canAccessTaskBoard(ex, sc, st, projs)) return { board: cloneDurable(ex), deduplicated: true };
   }
   let linked: P.TicketRecord | undefined;
   if (p.ticketId?.trim()) {
-    linked = st.tickets[p.ticketId.trim()];
+    linked = S.ownRecordValue(st.tickets, p.ticketId.trim());
     if (!linked || !canAccessTicketInScope(linked, sc, st, projs)) throw new ProjectError(404, "ticket_not_found", `任务 '${p.ticketId}' 不存在或无权引用。`);
   }
   const targetId = p.boardId?.trim() || linked?.boardId?.trim();
   const b = targetId
-    ? requireBoard(st.boards?.[targetId], targetId, sc, st, projs)
+    ? requireBoard(S.ownRecordValue(st.boards, targetId), targetId, sc, st, projs)
     : (() => {
         const title = p.boardTitle?.trim() || linked?.title;
         if (!title) throw new ProjectError(400, "board_title_required", "新建交接板须提供 board_title 或 ticket_id。");
@@ -351,7 +351,7 @@ export function searchTaskBoards(
         score += (tl.includes(t) ? 12 : 0) + (gl.includes(t) ? 8 : 0) + (b.keywords.some((k) => k.includes(t) || t.includes(k)) ? 6 : 0);
       }
       for (const tid of b.ticketIds) {
-        const tk = st?.tickets?.[tid];
+        const tk = S.ownRecordValue(st?.tickets, tid);
         if (tk) score += (tid.toLowerCase() === q ? 50 : 0) + hitPts(tk.title.toLowerCase(), 18, 5);
       }
       for (const e of b.entries) if (e.supersededBySeq === undefined) score += hitPts(e.note.toLowerCase(), 15, 4);
@@ -367,8 +367,8 @@ export function searchTaskBoards(
 
 export function readTaskBoard(st: St, projs: Projs, sets: Sets, convId: number, boardId: string, redact: Redact): Record<string, unknown> {
   const sc = resolveBoardCallerScope(st, projs, sets, convId);
-  const b = requireBoard(st?.boards?.[boardId.trim()], boardId, sc, st, projs);
-  const tickets = b.ticketIds.map((id) => st?.tickets?.[id]).filter((t): t is P.TicketRecord => Boolean(t)).slice(-12).map((t) => compact({
+  const b = requireBoard(S.ownRecordValue(st?.boards, boardId.trim()), boardId, sc, st, projs);
+  const tickets = b.ticketIds.map((id) => S.ownRecordValue(st?.tickets, id)).filter((t): t is P.TicketRecord => Boolean(t)).slice(-12).map((t) => compact({
     id: t.id, title: t.title, role: t.role, status: t.status,
     pendingWorkspaceApply: S.hasPendingWorkspaceApply(t) && !isStagedDraft(t) ? true : undefined,
     stagedDraft: isStagedDraft(t) || undefined, reviewTicketId: t.reviewTicketId,
@@ -389,12 +389,12 @@ function entryLine(e: Readonly<P.TaskBoardEntry>, redact: Redact) {
 }
 
 export function workerBoardContext(st: St, projs: Projs, ticket: Readonly<P.TicketRecord>, redact: Redact) {
-  const board = ticket.boardId ? st?.boards?.[ticket.boardId] : undefined;
+  const board = S.ownRecordValue(st?.boards, ticket.boardId);
   if (!board || board.projectId !== ticket.projectId || !board.ticketIds.includes(ticket.id)
     || unavailable(board, st, projs) || !matchesWorkerProjectGrant(projs, ticket)) return;
   const sc = resolveBoardCallerScope(st, projs, undefined, ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID));
   if (!ticketDiscussionAllows(ticket, sc, st) || !boardDiscussionAllows(board, sc, st)
-    || (board.projectId && scoped(sc.currentTopic) && !workspaceProjectAllowed(sc.currentTopic, projs?.projects[board.projectId]))) return;
+    || (board.projectId && scoped(sc.currentTopic) && !workspaceProjectAllowed(sc.currentTopic, S.ownRecordValue(projs?.projects, board.projectId)))) return;
   return formatTaskBoardWorkerContext(board, redact);
 }
 
@@ -428,7 +428,7 @@ export function formatRecentWorkTaskBoardsSection(st: St, projs: Projs, sets: Se
   if (sc.isActiveSettings || sc.missingProject) return undefined;
   const eligible = Object.values(st?.boards ?? {}).filter((b) => {
     if (b.status !== "active" || !canAccessTaskBoard(b, sc, st, projs)) return false;
-    const origin = st?.topics?.[b.originTopicId];
+    const origin = S.ownRecordValue(st?.topics, b.originTopicId);
     return !(origin?.archived && origin.id !== sc.currentTopic?.id && !hasActiveTicket(st, b));
   });
   if (!eligible.length) return undefined;
@@ -466,11 +466,11 @@ export function resolveReplyTaskAnchor(entries: readonly EntryRecord[], replyId:
       }
     } catch { /* ignore */ }
   }
-  const t = tid ? st?.tickets?.[tid] : undefined;
+  const t = S.ownRecordValue(st?.tickets, tid);
   if (!t) return undefined;
   const sc = resolveBoardCallerScope(st, projs, sets, convId);
   if (!canAccessTicketInScope(t, sc, st, projs)) return undefined;
-  const b = t.boardId ? st?.boards?.[t.boardId] : undefined;
+  const b = S.ownRecordValue(st?.boards, t.boardId);
   return b && canAccessTaskBoard(b, sc, st, projs) ? `[Linked Task: ${t.id} | Board: ${b.id} "${b.title}"]` : `[Linked Task: ${t.id}]`;
 }
 
@@ -492,7 +492,7 @@ export function buildRecentWorkSnapshot(input: {
 }): P.RecentWorkSnapshot {
   const { state: st, projects: projs, settings: sets, conversationId: cid } = input;
   const caller = resolveBoardCallerScope(st, projs, sets, cid);
-  const rawTopic = st?.conversationToTopic?.[String(cid)] ? st?.topics?.[st.conversationToTopic[String(cid)]!] : undefined;
+  const rawTopic = S.ownRecordValue(st?.topics, S.ownRecordValue(st?.conversationToTopic, String(cid)));
   const scope = compact({ topicId: caller.topicId, projectId: caller.currentProject?.id });
   if (input.enabled === false || (!S.isOrchestratorConversation(cid, st) && !caller.isActiveSettings) || rawTopic?.deletedAt !== undefined) {
     return { enabled: false, content: "", revision: "disabled", ...scope };
@@ -503,9 +503,9 @@ export function buildRecentWorkSnapshot(input: {
     if (t.status === "closed" || caller.missingProject || isSettingsTopicDeleted(t.originTopicId, sets)) return false;
     if (!ticketDiscussionAllows(t, caller, st)) return false;
     if (st && (pendingTicketResult(t) || (t.status !== "stopped" && ticketResultReview({ state: st, projects: projs, settings: sets }, t)))) return false;
-    const origin = t.originTopicId ? st?.topics?.[t.originTopicId] : undefined;
+    const origin = S.ownRecordValue(st?.topics, t.originTopicId);
     if (origin?.deletedAt !== undefined || (origin?.archived && !ACTIVE.has(t.status) && origin.id !== curTid)) return false;
-    if (t.projectId && projs?.projects[t.projectId]?.deletedAt !== undefined) return false;
+    if (t.projectId && S.ownRecordValue(projs?.projects, t.projectId)?.deletedAt !== undefined) return false;
     if (curPid) return t.projectId ? t.projectId === curPid : (sameConvOrTopic(t.originConversationId, t.originTopicId, cid, curTid) || origin?.projectId === curPid);
     return isGlobal || sameConvOrTopic(t.originConversationId, t.originTopicId, cid, curTid);
   });

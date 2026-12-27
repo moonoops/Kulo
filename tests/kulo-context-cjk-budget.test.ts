@@ -114,3 +114,52 @@ it("preserves the transcript and never sends an over-window single turn with no 
   expect(after.head).toBeUndefined();
   expect(JSON.stringify(after.messages).includes(original)).toBe(true);
 });
+
+it("fits maxTokens on a 512K window when CJK input crosses blocking before Durable has a native cut, and compacts dense CJK cleanly even at wireRatio=1.35", async () => {
+  const { model, budget } = route(512_000);
+  // 340,000 CJK chars = 340,000 weighted tokens (* 1.35 = 459,000 > blocking 443,904, < window 512,000),
+  // while Durable's unweighted counter sees only ~97,143 < keepRecentTokens (102,400).
+  const denseNoNativeCut = Array.from({ length: 10 }, (_, i) => user(`批次${i}` + "展览排期核对记录".repeat(4_250)));
+  const fitted = fitGenerationRequest(denseNoNativeCut, model, budget, 1.35);
+  expect(fitted.input).toBeGreaterThan(budget.blocking);
+  expect(fitted.input).toBeLessThan(budget.window);
+  expect(fitted.maxTokens).toBeGreaterThan(10_000);
+
+  // Manual & automatic compaction on 512K with 240K CJK chars (~68K native tokens < 102,400) + wireRatio=1.35:
+  // previously manual compact returned nothing_to_compact, and 400K+ CJK chars deadlocked at suffix >= limit.
+  const { hub } = await createHubFixture({
+    hubInit: { storage: new MemoryStorage() },
+    scripted: { models: [{ id: "carbon-512k", contextWindow: 512_000, maxTokens: 64_000 }] },
+    respond(req) {
+      if (JSON.stringify(req.messages[0]).includes("You are a context summarization assistant.")) return "已完成前期场地与排期归档。";
+      return "确认完成";
+    },
+  });
+  const cv = hub.rootConversation;
+  await cv.commit(async tx => {
+    for (let i = 0; i < 24; ++i) {
+      await tx.appendEntry(UserEntry, cv.id, { model: [{ role: "user", content: `阶段${i}：` + "中文长篇巡检材料与场地说明".repeat(800), timestamp: i + 1 }] });
+    }
+  }, ctx);
+  // Simulate observed CJK wire ratio = 1.35
+  const activeModel = hub._rt.models.getModels()[0]!;
+  hub._rt.contextGuard.recordUsage(+cv.id, 100_000, {
+    role: "assistant", api: activeModel.api, provider: activeModel.provider, model: activeModel.id,
+    stopReason: "stop", timestamp: 99, content: [{ type: "text", text: "ok" }],
+    usage: { input: 135_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 135_050, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  });
+  expect(hub._rt.contextGuard.wireRatio(+cv.id, activeModel)).toBeCloseTo(1.35, 2);
+
+  const manual = await hub.compactTopic("root", ctx);
+  expect(manual.compacted).toBe(true);
+  if (manual.compacted) await hub.harness.waitForTask(manual.taskId as never, ctx);
+  await cv.waitForIdle(ctx);
+  const viewAfter = await cv.context(ctx);
+  expect(viewAfter.head?.kind).toBe(CompactionEntry.kind);
+  const retainedTokens = estimateBudgetTokens(viewAfter.messages);
+  expect(retainedTokens).toBeLessThan(120_000);
+  // Logical thresholds projected to UI must stay uncorrupted at 512K defaults.
+  expect((await hub.getTopicView("root", ctx)).live.context).toMatchObject({
+    window: 512_000, softLimit: 358_400, warnLimit: 409_600,
+  });
+});

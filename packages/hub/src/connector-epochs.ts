@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
-import { AssistantDoc, isAssistantAppActive, plainJson, type AssistantDurableState } from "./assistant-state.js";
+import { AssistantDoc, hasMutedAssistantApp, isAssistantAppActive, plainJson, type AssistantDurableState } from "./assistant-state.js";
 
 const LARK_ALL_OBS_KEY = "__lark_all__";
 type AssistantWithObservedEpochs = AssistantDurableState & { connectorObservedEpochs?: Record<string, number> };
@@ -24,10 +24,7 @@ export function isSourceActiveAndUnmuted(
   if (!isExternalSourceApp(eff)) return true;
   if (!asstDoc) return false;
   const base = eff.includes(":") ? eff.split(":")[0]! : eff;
-  return isAssistantAppActive(asstDoc, eff)
-    && !asstDoc.mutedApps?.includes(eff)
-    && !asstDoc.mutedApps?.includes(base)
-    && (!rawSrc?.trim() || !asstDoc.mutedApps?.includes(rawSrc.trim()));
+  return isAssistantAppActive(asstDoc, eff) && !hasMutedAssistantApp(asstDoc.mutedApps, eff, base, rawSrc);
 }
 
 export interface ConnectorEpochTracker {
@@ -42,20 +39,34 @@ export interface ConnectorEpochTracker {
 const CONNECTOR_EPOCH_TRACKERS = new WeakMap<Harness, ConnectorEpochTracker>();
 
 const larkProfileSetSig = (d: Readonly<AssistantDurableState> | undefined): string =>
-  `${Boolean(d?.lark?.enabled)}:${(d?.lark?.selectedProfiles ?? []).slice().sort().join(",")}:${Boolean(d?.mutedApps?.includes("lark"))}`;
+  `${Boolean(d?.lark?.enabled)}:${(d?.lark?.selectedProfiles ?? []).slice().sort().join(",")}:${hasMutedAssistantApp(d?.mutedApps, "lark")}`;
 
 function readDurableProviderEpoch(asstDoc: Readonly<AssistantDurableState> | undefined, eff: string): number {
   const pe = asstDoc?.providerEpochs;
   if (!pe) return 0;
-  if (eff === "spark" || eff === "spark-mail") return Math.max(pe.spark ?? 0, pe["spark-mail"] ?? 0);
-  if (eff === "lark") return pe.lark ?? 0;
-  if (eff.startsWith("lark:")) return (pe[eff] ?? 0) + (pe.lark ?? 0);
-  if (eff === "home-assistant") return pe["home-assistant"] ?? 0;
-  return (pe[eff] ?? 0) + (pe["macos-notifications"] ?? 0);
+  const low = eff.toLowerCase();
+  const get = (k: string) => {
+    if (Object.hasOwn(pe, k)) return pe[k] ?? 0;
+    let max = 0;
+    for (const [ek, ev] of Object.entries(pe)) if (ek.trim().toLowerCase() === k && (ev ?? 0) > max) max = ev ?? 0;
+    return max;
+  };
+  if (low === "spark" || low === "spark-mail") return Math.max(get("spark"), get("spark-mail"));
+  if (low === "lark") return get("lark");
+  if (low.startsWith("lark:")) return get(low) + get("lark");
+  if (low === "home-assistant") return get("home-assistant");
+  return (pe[eff] ?? get(low)) + get("macos-notifications");
 }
 
-const readDurableObs = (asstDoc: Readonly<AssistantDurableState> | undefined, key: string): number =>
-  (asstDoc as Readonly<AssistantWithObservedEpochs> | undefined)?.connectorObservedEpochs?.[key] ?? 0;
+function readDurableObs(asstDoc: Readonly<AssistantDurableState> | undefined, key: string): number {
+  const obs = (asstDoc as Readonly<AssistantWithObservedEpochs> | undefined)?.connectorObservedEpochs;
+  if (!obs) return 0;
+  if (Object.hasOwn(obs, key)) return obs[key] ?? 0;
+  const low = key.toLowerCase();
+  let max = 0;
+  for (const [k, v] of Object.entries(obs)) if (k.trim().toLowerCase() === low && (v ?? 0) > max) max = v ?? 0;
+  return max;
+}
 
 function harvestKnownConnectorApps(d: Readonly<AssistantDurableState> | undefined, set: Set<string>): void {
   for (const k of ["lark", "spark", "spark-mail", "home-assistant"]) set.add(k);
@@ -138,7 +149,7 @@ function applyObservedAssistantSnapshot(
     dirty = true;
   };
   const larkGlobalChanged = Boolean(prev.lark?.enabled) !== Boolean(nextAsst.lark?.enabled)
-    || Boolean(prev.mutedApps?.includes("lark")) !== Boolean(nextAsst.mutedApps?.includes("lark"));
+    || hasMutedAssistantApp(prev.mutedApps, "lark") !== hasMutedAssistantApp(nextAsst.mutedApps, "lark");
   const larkPEpochChanged = readDurableProviderEpoch(prev, "lark") !== readDurableProviderEpoch(nextAsst, "lark");
   if (larkGlobalChanged && !larkPEpochChanged && readDurableObs(prev, LARK_ALL_OBS_KEY) === readDurableObs(nextAsst, LARK_ALL_OBS_KEY)) {
     bumpObs(LARK_ALL_OBS_KEY);
@@ -147,8 +158,9 @@ function applyObservedAssistantSnapshot(
     bumpObs("lark");
   }
   for (const app of tracker.knownApps) {
-    if (app === "lark" || !isExternalSourceApp(app)) continue;
-    if (app.startsWith("lark:") && larkGlobalChanged) continue;
+    const lowApp = app.toLowerCase();
+    if (lowApp === "lark" || !isExternalSourceApp(app)) continue;
+    if (lowApp.startsWith("lark:") && larkGlobalChanged) continue;
     const pChanged = readDurableProviderEpoch(prev, app) !== readDurableProviderEpoch(nextAsst, app);
     const oChanged = readDurableObs(prev, app) !== readDurableObs(nextAsst, app);
     if (!pChanged && !oChanged && isSourceActiveAndUnmuted(prev, app) !== isSourceActiveAndUnmuted(nextAsst, app)) {
@@ -196,22 +208,29 @@ export function snapshotObservedConnectorEpochs(
   asstDoc: Readonly<AssistantDurableState> | undefined,
 ): (rawSrc: string | undefined, accountId?: string) => string {
   const tracker = observeAssistantConnectorEpochs(harness, asstDoc);
-  const frozenTargets = new Map<string, number>(tracker?.targetObs ?? []);
+  const frozenTargets = new Map<string, number>();
+  for (const [k, v] of tracker?.targetObs ?? []) {
+    const low = k.toLowerCase();
+    frozenTargets.set(k, v);
+    if (v > (frozenTargets.get(low) ?? 0)) frozenTargets.set(low, v);
+  }
   const frozenLast = tracker?.initialized && tracker.lastAsst ? plainJson(tracker.lastAsst) : undefined;
-  const effObs = (key: string): number => Math.max(readDurableObs(asstDoc, key), frozenTargets.get(key) ?? 0);
+  const effObs = (key: string): number =>
+    Math.max(readDurableObs(asstDoc, key), frozenTargets.get(key) ?? 0, frozenTargets.get(key.toLowerCase()) ?? 0);
   return (rawSrc: string | undefined, accountId?: string): string => {
     const eff = resolveQualifiedSourceApp(rawSrc, accountId);
     if (!isExternalSourceApp(eff)) return "internal:0";
     tracker?.knownApps.add(eff);
+    const low = eff.toLowerCase();
     const p = readDurableProviderEpoch(asstDoc, eff);
-    let o = eff === "lark" ? effObs("lark") : eff.startsWith("lark:") ? effObs(eff) + effObs(LARK_ALL_OBS_KEY) : effObs(eff);
+    let o = low === "lark" ? effObs("lark") : low.startsWith("lark:") ? effObs(low) + effObs(LARK_ALL_OBS_KEY) : effObs(low);
     if (frozenLast && asstDoc && readDurableProviderEpoch(frozenLast, eff) === p) {
-      const sameDurableObs = eff === "lark"
+      const sameDurableObs = low === "lark"
         ? readDurableObs(frozenLast, "lark") === readDurableObs(asstDoc, "lark")
-        : eff.startsWith("lark:")
-          ? readDurableObs(frozenLast, eff) === readDurableObs(asstDoc, eff) && readDurableObs(frozenLast, LARK_ALL_OBS_KEY) === readDurableObs(asstDoc, LARK_ALL_OBS_KEY)
-          : readDurableObs(frozenLast, eff) === readDurableObs(asstDoc, eff);
-      const stateDiff = eff === "lark"
+        : low.startsWith("lark:")
+          ? readDurableObs(frozenLast, low) === readDurableObs(asstDoc, low) && readDurableObs(frozenLast, LARK_ALL_OBS_KEY) === readDurableObs(asstDoc, LARK_ALL_OBS_KEY)
+          : readDurableObs(frozenLast, low) === readDurableObs(asstDoc, low);
+      const stateDiff = low === "lark"
         ? larkProfileSetSig(frozenLast) !== larkProfileSetSig(asstDoc)
         : isSourceActiveAndUnmuted(frozenLast, eff) !== isSourceActiveAndUnmuted(asstDoc, eff);
       if (sameDurableObs && stateDiff) o += 1;

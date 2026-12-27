@@ -308,9 +308,9 @@ export class AuthorizedHistory {
     visibleEntryIds?: ReadonlySet<number>) {
     if (expired() || !this.#d.active() || this.#d.paused?.() || raw.length > 4096 || declinesHistory(raw)) return;
     const requested = requestedQuoteSubject(raw);
+    const questions = !requested && !this.#error ? historyQuestions(raw) : undefined;
     const precheck = !requested && !asksAboutHistory(raw, false);
-    if (precheck && (!visibleEntryIds || this.#error)) return;
-    const questions = !requested && visibleEntryIds && !this.#error ? historyQuestions(raw) : undefined;
+    if (precheck && !questions && (!visibleEntryIds || this.#error)) return;
     const terms = precheck ? rareHistoryTerms(raw) : undefined;
     if (terms && ((!terms.length && !questions) || expired())) return;
     const query = precheck ? undefined : historyQuery(normalizeHistory(requested ?? raw));
@@ -325,7 +325,7 @@ export class AuthorizedHistory {
       if ((precheck || questions) && extractRawUserQuery(input) !== raw) return;
       const scope: P.MemoryHistoryScope = questions ? "conversation" : here.scope === null ? "personal" : "project";
       const excluded = new Set<number>([target]);
-      if (precheck || questions) for (const id of visibleEntryIds!) excluded.add(id);
+      if ((precheck || questions) && visibleEntryIds) for (const id of visibleEntryIds) excluded.add(id);
       const prefs = access.memory.preferences;
       if (prefs && !/原话|之前|上次|当时|曾经|以前|历史|最初|previous|used to|original/i.test(raw)) {
         // The current Markdown already carries confirmed defaults. Replaying

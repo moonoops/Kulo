@@ -152,6 +152,11 @@ describe("quota pause & run-health stuck UI", () => {
   it("classifies quota pause and filters same-engine/external options", () => {
     eq([tm.ticketWaitLabel({ reason: "quota", since: 1 }), tm.taskStatusLabel(baseCard), tm.isTicketQuotaPaused(baseCard),
       tm.taskNeedsAttention(baseCard), tm.taskRank(baseCard)], ["额度暂停", "额度暂停", true, true, 0]);
+    for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+      is(tm.ticketWaitLabel({ reason: protoKey as never, since: 0 }), "等待中");
+      is(tm.ticketStatusLabel(protoKey as never), protoKey);
+      is(tm.restoreComposerDraft({}, protoKey, "draft")[protoKey], "draft");
+    }
     has(ssr(<TaskStatus status="waiting" waiting={{ reason: "quota", since: 1 }} />), ["额度暂停"]);
 
     const opts = buildSameEngineResumeOptions({

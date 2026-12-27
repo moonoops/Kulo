@@ -84,7 +84,7 @@ generic_action|执行操作|Running action
 const parsePairs = (s: string): Record<string, string> => Object.fromEntries(s.split(" ").map((p) => p.split(":")));
 const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access kulo_memory_recall:memory_recall kulo_memory_retain:memory_retain");
 const IRREG = parsePairs("Reading:Read Running:Ran Showing:Shown Using:Used Updating:Updated Saving:Saved Removing:Removed Preparing:Prepared Generating:Generated Synthesizing:Synthesized Configuring:Configured Proposing:Proposed Deciding:Decided Creating:Created Handling:Handled Applying:Applied Controlling:Controlled");
-const toPast = (en: string) => en.replace(/^(\w+)/, (w) => IRREG[w] ?? (w.endsWith("ing") ? `${w.slice(0, -3)}ed` : w));
+const toPast = (en: string) => en.replace(/^(\w+)/, (w) => (Object.hasOwn(IRREG, w) ? IRREG[w]! : w.endsWith("ing") ? `${w.slice(0, -3)}ed` : w));
 
 const baseLabels: Record<string, BilingualActionPhrase> = Object.fromEntries(RAW_LINES.map((line) => {
   const [k, a, b, c, d] = line.split("|") as [string, string, string, string?, string?];
@@ -96,11 +96,12 @@ export const TOOL_ACTION_LABELS: Readonly<Record<string, BilingualActionPhrase>>
 };
 
 const pick = (zh: string, en: string, lang?: KuloLanguage) => (lang ? (lang === "en" ? en : zh) : translate(zh, en));
+const ownLabel = (key: string | undefined) => (key && Object.hasOwn(TOOL_ACTION_LABELS, key) ? TOOL_ACTION_LABELS[key] : undefined);
 
 export function resolveToolActionLabel({ name, actionMeta, running, language }: {
   name: string; actionMeta?: Pick<ToolActionMeta, "labelKey" | "status">; running?: boolean; language?: KuloLanguage;
 }): string {
-  const entry = (actionMeta?.labelKey ? TOOL_ACTION_LABELS[actionMeta.labelKey] : undefined) ?? TOOL_ACTION_LABELS[name] ?? TOOL_ACTION_LABELS.generic_action!;
+  const entry = ownLabel(actionMeta?.labelKey) ?? ownLabel(name) ?? TOOL_ACTION_LABELS.generic_action!;
   const [zh, en] = (running ?? actionMeta?.status === "running") ? entry.running : entry.done;
   return pick(zh, en, language);
 }
@@ -112,7 +113,7 @@ const STATUS_LABELS: Partial<Record<ToolActionStatus, readonly [string, string]>
   running: ["执行中", "Running"], error: ["失败", "Failed"], awaiting_confirm: ["待确认", "Awaiting confirmation"],
 };
 export const resolveToolActionStatusLabel = (status: ToolActionStatus, language?: KuloLanguage): string | null =>
-  STATUS_LABELS[status] ? pick(STATUS_LABELS[status][0], STATUS_LABELS[status][1], language) : null;
+  Object.hasOwn(STATUS_LABELS, status) && STATUS_LABELS[status] ? pick(STATUS_LABELS[status][0], STATUS_LABELS[status][1], language) : null;
 
 export function resolveLiveWaitStatus(live: LiveStreamState, opts: { elapsedSeconds?: number; showProcess?: boolean; language?: KuloLanguage } = {}): LiveWaitStatus {
   const tr = (zh: string, en: string) => pick(zh, en, opts.language);

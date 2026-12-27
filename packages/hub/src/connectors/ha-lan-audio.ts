@@ -45,7 +45,9 @@ export const isRfc1918Ipv4 = (ip: string): boolean =>
 export function isDirectLanRemoteAddress(remoteAddress: string | undefined): boolean {
   if (!remoteAddress) return false;
   const clean = unwrapIpv4MappedIpv6(remoteAddress), ver = net.isIP(clean);
-  return clean === "127.0.0.1" || clean === "::1" || (ver === 4 ? isRfc1918Ipv4(clean) : ver === 6 && isPrivateIpv6(clean));
+  return ver === 4
+    ? isPrivateIpv4(clean, { includeLoopback: true, includeCgnat: false, includeLinkLocal: false })
+    : ver === 6 && isPrivateIpv6(clean);
 }
 export const isDirectLanHttpRequest = (req: http.IncomingMessage): boolean =>
   !req.headers.forwarded && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"] && isDirectLanRemoteAddress(req.socket.remoteAddress);

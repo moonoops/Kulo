@@ -74,4 +74,59 @@ describe("backup permissions granted by the Hub", () => {
     await dom.mount(<DataProtectionSection connected />);
     expect(dom.qa("button")).toHaveLength(3);
   });
+
+  it("polls past pre-restart draining status during restoreData and still fails closed on rollback or chunked truncation", async () => {
+    vi.useFakeTimers();
+    try {
+      let poll = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/restore/commit")) return Response.json({ ticket: "ticket-abc" }, { status: 202 });
+        poll++;
+        if (poll === 1) return Response.json({ saved: true, version: "1", canRestore: true });
+        return Response.json({ saved: true, version: "2", canRestore: true, restored: "ticket-abc" });
+      });
+      const pending = transfer.restoreData("ticket-abc");
+      await vi.advanceTimersByTimeAsync(1_300);
+      await expect(pending).resolves.toBeUndefined();
+      expect(poll).toBe(2);
+
+      let rbPoll = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/restore/commit")) return Response.json({ ticket: "ticket-rb" }, { status: 202 });
+        rbPoll++;
+        if (rbPoll === 1) return Response.json({ error: "restarting" }, { status: 503 });
+        return Response.json({ saved: true, version: "1", canRestore: true });
+      });
+      const rollback = expect(transfer.restoreData("ticket-rb")).rejects.toMatchObject({ status: 409 });
+      await vi.advanceTimersByTimeAsync(1_300);
+      await rollback;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    let written = 0;
+    (window as Window & { showSaveFilePicker?: unknown }).showSaveFilePicker = vi.fn(async () => ({
+      getFile: async () => new File([bytes.subarray(0, written)], "Kulo.kulobackup"),
+      createWritable: async () => new WritableStream<Uint8Array>({
+        write(chunk) { written += chunk.byteLength; },
+      }),
+    }));
+    try {
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(bytes, {
+        headers: { "content-type": "application/octet-stream" },
+      }));
+      await expect(transfer.saveProtectedData("backup", { saved: true, version: "1", canRestore: true })).resolves.toBe("saved");
+
+      written = 0;
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(bytes, {
+        headers: { "content-type": "application/octet-stream", "content-length": "10" },
+      }));
+      await expect(transfer.saveProtectedData("backup", { saved: true, version: "1", canRestore: true })).rejects.toThrow("Incomplete transfer");
+    } finally {
+      delete (window as Window & { showSaveFilePicker?: unknown }).showSaveFilePicker;
+    }
+  });
 });

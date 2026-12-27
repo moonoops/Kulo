@@ -22,6 +22,7 @@ export * from "./genui.js";
 export * from "./capabilities.js";
 export * from "./image-payload.js";
 export * from "./memory-and-recovery.js";
+export * from "./release-updates.js";
 export * from "./memory-history.js";
 export * from "./memory-preferences.js";
 export * from "./rawrag.js";

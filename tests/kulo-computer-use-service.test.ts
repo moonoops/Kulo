@@ -445,12 +445,17 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     eq(c1.args, expect.arrayContaining(["doctor", "--quick", "--offline", "--json"]));
     const priv = svcFx();
     await runSeq(
-      ["Messages", "messages", "信息", "消息", "com.apple.MobileSMS", "com.apple.iChat", "Mail", "邮件", "com.apple.mail"],
+      [
+        "Messages", "messages", "Messages.app", "信息", "信息.app", "消息", "com.apple.MobileSMS", "com.apple.iChat",
+        "Mail", "Mail.app", "/System/Applications/Mail.app", "/System/Applications/Mail.app/",
+        "/System/Applications/Messages.app/Contents/MacOS/Messages", "邮件", "邮件.app", "com.apple.mail",
+      ],
       (app) => priv.failD("snapshot", "APPLICATION_CONNECTION_REQUIRED", { app }, "p"),
     );
     await priv.failD("snapshot", "INVALID_INPUT", { app: "Me\u200Essages" }, "b");
     called(priv.runner, 0);
     await priv.okD("snapshot", { app: TE }, "o");
+    await priv.okD("snapshot", { app: "/Users/mail/Applications/TextEdit.app" }, "o2");
     await svcFx({ platform: "win32" }).okD("snapshot", { app: "Mail" }, "w");
     ([
       [undefined, true, true], ["", false, false], ["browser", true, false], ["desktop", false, true], [" browser, desktop ", true, true],

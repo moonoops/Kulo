@@ -22,6 +22,7 @@ import { authorityEpoch, contextAuthorityStamp } from "./native-memory-scope.js"
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
+import { safeSliceEnd, safeSliceStart } from "./rawrag-chunker.js";
 import { isContextSyncEntry } from "./task-boards.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
 import {
@@ -119,7 +120,8 @@ export function buildContinuousFlushBatch(
     const entryId = Number(entry.id);
     if (entryId < startEntryId) continue;
     const ext = privateIds.has(entryId) ? undefined : extractEntryTextAndRole(entry, redact);
-    const offset = entryId === startEntryId ? Math.max(0, startCharOffset) : 0;
+    const rawOffset = entryId === startEntryId ? Math.max(0, startCharOffset) : 0;
+    const offset = ext && rawOffset > 0 ? safeSliceStart(ext.text, rawOffset) : 0;
     const rem = ext ? (offset > 0 ? ext.text.slice(offset) : ext.text) : "";
     if (!ext || !rem) {
       nextEntryId = entryId;
@@ -141,7 +143,8 @@ export function buildContinuousFlushBatch(
         hasMoreInSlice = true;
         break;
       }
-      const chunk = rem.slice(0, Math.max(256, budgetChars - 40));
+      const cut = safeSliceEnd(rem, Math.max(256, budgetChars - 40));
+      const chunk = rem.slice(0, cut || Math.min(rem.length, 2));
       items.push({ entryId, role: ext.role, text: chunk, timestamp: ext.timestamp, charOffset: offset, isPartial: true });
       nextEntryId = entryId;
       nextCharOffset = offset + chunk.length;

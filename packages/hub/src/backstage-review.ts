@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { AssistantDoc, isAssistantAppActive, plainJson } from "./assistant-state.js";
+import { AssistantDoc, hasMutedAssistantApp, isAssistantAppActive, plainJson } from "./assistant-state.js";
 import {
   buildBackstageSystemPrompt, classifyInferenceError, collectScopedForgottenTerms, collectUsedEvidenceEventIds, collectUsedEvidenceSources,
   evaluateBackstageAuthFromDocs, formatBackstageDayKey, hasForgottenHitInEvidence, isEvidenceItemSourceLive, isExternalEvidenceSource,
@@ -279,7 +279,7 @@ async function captureAuthoritySnapshot(
       return { ok: false, reason: "connector_disabled", authEpoch, observedEpoch, conversationId, topicId: input.topicId };
     }
     const base = input.sourceApp.includes(":") ? input.sourceApp.split(":")[0]! : input.sourceApp;
-    if (pinned && (asstDoc?.mutedApps?.includes(input.sourceApp) || asstDoc?.mutedApps?.includes(base))) return { ok: false, reason: "connector_muted", authEpoch, observedEpoch, conversationId, topicId: input.topicId };
+    if (pinned && hasMutedAssistantApp(asstDoc?.mutedApps, input.sourceApp, base)) return { ok: false, reason: "connector_muted", authEpoch, observedEpoch, conversationId, topicId: input.topicId };
   }
   let goalGeneration: number | undefined, goalAuthEpoch: string | undefined;
   if (input.goalId) {

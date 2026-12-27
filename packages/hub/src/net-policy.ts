@@ -3,7 +3,7 @@ import { KuloHttpError } from "./core/errors.js";
 
 const CLOUD_META_HOSTS = new Set(["metadata.google.internal", "metadata.goog", "metadata.azure.internal", "instance-data", "instance-data.ec2.internal"]);
 const LOCAL_NET_SUFFIX_RE = /\.(?:local|lan|home\.arpa|internal|localdomain)$/;
-const NON_PUBLIC_HOST_RE = /\.(?:local|internal|lan)$/;
+const NON_PUBLIC_HOST_RE = /\.(?:local|internal|lan|home|home\.arpa|localdomain)$/;
 const CROSS_ORIGIN_STRIPPED = new Set(["authorization", "proxy-authorization", "cookie", "set-cookie"]);
 export const SAFE_HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 export const MAX_SAFE_HTTP_REDIRECTS = 3;
@@ -20,7 +20,7 @@ function parseUrl(raw: string | URL, base?: URL): URL | undefined {
     return undefined;
   }
 }
-export const stripBrackets = (v: string): string => v.trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+export const stripBrackets = (v: string): string => v.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
 export function parseIpv4Octets(ip: string): [number, number, number, number] | undefined {
   if (isIP(ip) !== 4) return undefined;
   const p = ip.split(".").map(Number);
@@ -144,7 +144,7 @@ export function isLocalNetworkHost(host: string): boolean {
   return isIP(t) ? isPrivateIpAddress(t, { includeLoopback: false, includeCgnat: false }) : !t.includes(".") && /^[a-z0-9][a-z0-9_-]*$/.test(t);
 }
 const isNonPublicHost = (host: string) =>
-  !host || isLoopbackHost(host) || (isIP(host) ? isPrivateOrReservedIp(host) : NON_PUBLIC_HOST_RE.test(host) || !host.includes("."));
+  !host || host.startsWith(".") || host.includes("..") || isLoopbackHost(host) || (isIP(host) ? isPrivateOrReservedIp(host) : NON_PUBLIC_HOST_RE.test(host) || !host.includes("."));
 export const isNonPublicUrl = (rawUrl: string): boolean => {
   const u = parseUrl(rawUrl);
   return !u || isNonPublicHost(stripBrackets(u.hostname));
@@ -170,6 +170,9 @@ export function validateTargetUrl(rawUrl: string | URL, policy: HttpUrlPolicy = 
     if (!(isIP(host) ? isPrivateIpAddress(host) : isPrivateOrLoopbackHost(host))) httpErr(403, `${px}_ssrf_blocked`, "仅允许访问本机或私有局域网地址。");
   } else if (policy.allowPrivateNetwork === false && isNonPublicHost(host)) {
     httpErr(403, `${px}_ssrf_blocked`, "禁止访问本机或内网地址。");
+  }
+  if (!url.hostname.startsWith("[") && (url.hostname.startsWith(".") || url.hostname.includes(".."))) {
+    httpErr(400, `${px}_invalid_url`, "目标主机名无效。");
   }
   return url;
 }

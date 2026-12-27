@@ -25,7 +25,9 @@ if (isDirectRun(import.meta.url)) {
     packageDesktopApp({
       platform: flag(argv, "--platform"),
       updateTrustFile: flag(argv, "--update-trust-file") ?? (process.env.KULO_UPDATE_TRUST_FILE?.trim() || undefined),
-      createDmg: argv.includes("--dmg"), runtimeOnly: argv.includes("--runtime-only"),
+      createDmg: argv.includes("--dmg"),
+      createZip: argv.includes("--zip") || argv.includes("--dmg"),
+      runtimeOnly: argv.includes("--runtime-only"),
       requireInstaller: argv.includes("--require-installer"), requireDeb: argv.includes("--require-deb"),
     }).catch((e) => { console.error(e instanceof Error ? e.message : "Kulo 桌面打包失败。"); process.exitCode = 1; });
   }

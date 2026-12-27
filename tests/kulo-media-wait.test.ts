@@ -5,6 +5,7 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { TicketRecord } from "@kulo/protocol";
 import { HubRuntime } from "../packages/hub/src/core/hub-runtime.js";
+import { matchesMediaDelivery } from "../packages/hub/src/ticket-media-wait.js";
 import { KuloMediaJobsDoc } from "../packages/hub/src/media-jobs.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
@@ -230,4 +231,18 @@ it("defers a recovered media wake until startup finishes recovery, including pri
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).toContain(job.assets[0]!.id);
   expect(prompts[0]).toContain(f.ids[1]);
+});
+
+it("matchesMediaDelivery enforces non-empty exact identifier boundaries on pending resumePrompt wakes", () => {
+  const ticket = {
+    waiting: { reason: "external" as const, detail: "wait", since: 1, externalJobIds: [] },
+    wakePending: true,
+    resumePrompt: "Media job mj-10 completed with asset(s): a1.",
+  } as unknown as TicketRecord;
+  expect(matchesMediaDelivery(ticket, "mj-10")).toBe(true);
+  expect(matchesMediaDelivery(ticket, "mj-2")).toBe(false);
+  expect(matchesMediaDelivery(ticket, "mj-1")).toBe(false);
+  expect(matchesMediaDelivery(ticket, "10")).toBe(false);
+  expect(matchesMediaDelivery(ticket, "")).toBe(false);
+  expect(matchesMediaDelivery(ticket, "   ")).toBe(false);
 });

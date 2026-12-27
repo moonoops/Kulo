@@ -52,8 +52,9 @@ function connectorHttpsOrigin(value: string | string[] | undefined): string | un
   const url = host ? URL.parse(`https://${value}`) : null;
   if (!host || !url || url.port === "0") return;
   if (!host.startsWith("[")) {
-    const name = url.hostname.replace(/\.$/u, "");
-    if (name.length > 253 || !name.split(".").every((l) => DNS_LABEL_RE.test(l)) || (isIPv4(name) && host !== name)) return;
+    if (url.hostname.includes("..")) return;
+    const name = url.hostname.replace(/\.+$/u, "");
+    if (!name || name.length > 253 || !name.split(".").every((l) => DNS_LABEL_RE.test(l)) || (isIPv4(name) && host !== name)) return;
   }
   return url.origin;
 }

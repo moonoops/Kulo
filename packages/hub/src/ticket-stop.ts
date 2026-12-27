@@ -62,7 +62,7 @@ export async function admitTicketStopInTx(
   },
 ): Promise<AdmittedTicketStop> {
   const st = await tx.doc(S.KuloStateDoc);
-  const t = st.tickets[p.ticketId];
+  const t = S.ownRecordValue(st.tickets, p.ticketId);
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (p.authorizeInTx) await p.authorizeInTx(tx, t);
   const previousEpoch = t.runEpoch;
@@ -129,17 +129,19 @@ export async function finalizeTicketStop(
   for (const r of childStops) if (r.status === "rejected") console.error(`[KuloChildCleanup:${id}]`, r.reason);
   await d.stopMediaJobs(id);
   await abortTicketConversations(d.harness, ticket, snapshot, activeTaskId, ctx);
-  const cleanup = await d.releaseTicketExecution((await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[id] ?? ticket);
+  const cleanup = await d.releaseTicketExecution(S.ownRecordValue((await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets, id) ?? ticket);
   const card = await d.harness.commit(async (tx) => {
     const st = await tx.doc(S.KuloStateDoc);
-    const t = st.tickets[id]!;
+    const t = S.ownRecordValue(st.tickets, id);
+    if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
     if (t.runEpoch === epoch) {
       for (const sub of Object.values(st.subagents ?? {})) if (sub.ticketId === id) sub.state = "stopped";
       t.waiting = undefined;
       t.cleanupPending = cleanup.cleanupPending || childCleanup;
       if (!t.cleanupPending) discardStagedMetadataInTx(t, Date.now());
       S.releaseSlot(st, id);
-      delete (await tx.doc(KuloProjectsDoc)).cancellations?.[id];
+      const cancellations = (await tx.doc(KuloProjectsDoc)).cancellations;
+      if (cancellations && Object.hasOwn(cancellations, id)) delete cancellations[id];
     }
     await writeDeliveryReceipt(tx, intent, { ticketId: id }, "complete", priorWaitingCardId ? { priorWaitingCardId } : {});
     return S.toTicketCardView(t, d.getRoles());

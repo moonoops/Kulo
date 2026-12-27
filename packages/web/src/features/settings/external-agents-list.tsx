@@ -22,13 +22,13 @@ const TIER_LABELS: Record<string, string> = {
   fast: "Fast", ultrafast: "Ultra Fast", ultra_fast: "Ultra Fast", "ultra-fast": "Ultra Fast", flex: "Flex", priority: "Priority",
 };
 
-function externalServiceTierLabel(tier: string | ExternalAgentServiceTierInfo, t: Translate) {
+export function externalServiceTierLabel(tier: string | ExternalAgentServiceTierInfo, t: Translate) {
   const id = typeof tier === "string" ? tier : tier?.id;
   if (!id || id === "auto" || id === "__client_default__") return t("客户端默认", "Client default");
   const name = typeof tier === "string" ? undefined : tier.name?.trim();
   if (name) return name;
   const lower = id.toLowerCase();
-  return lower === "default" || lower === "standard" ? t("标准", "Standard") : (TIER_LABELS[lower] ?? id);
+  return lower === "default" || lower === "standard" ? t("标准", "Standard") : (Object.hasOwn(TIER_LABELS, lower) ? TIER_LABELS[lower]! : id);
 }
 
 function externalClientTargets(clients: readonly ExternalClientConnection[], envs: readonly EnvNodeDescriptor[]) {

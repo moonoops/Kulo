@@ -157,7 +157,8 @@ export function buildMainBrainAttachmentPromptContext(opts: {
       const baseLabel = rec.presentation === "voice" ? "语音消息" : "音频";
       lines.push(line(nativeAudio ? `${baseLabel} · 已附带原生音频输入` : baseLabel));
       const tr = rec.transcript ?? fb?.transcript;
-      const text = (tr?.status !== "failed" ? tr?.text?.trim() : "") || fbSnip.audios[audioIdx++] || "";
+      const fbAudio = fbSnip.audios[audioIdx++] ?? "";
+      const text = (tr?.status !== "failed" ? tr?.text?.trim() : "") || fbAudio;
       if (!nativeAudio && text) {
         if (budget > 0) emitBlock("audio_transcript", `id="${escAttr(rec.id)}"`, text, budget, "…");
         else lines.push(`  (语音转写预算已满，id=${rec.id})`);

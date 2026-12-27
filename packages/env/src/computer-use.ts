@@ -36,6 +36,14 @@ type DesktopSession = { app: string; windowId?: string; refs: Set<string> };
 
 const PERM_STATES = new Set(["granted", "not-determined", "denied", "restricted", "unsupported"]);
 const BLOCKED_APPS = new Set(["messages", "信息", "消息", "com.apple.mobilesms", "com.apple.ichat", "mail", "邮件", "com.apple.mail"]);
+function isBlockedMacosDesktopApp(rawApp: string): boolean {
+  const trimmed = rawApp.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  const base = lower.split(/[\\/]/).pop() ?? "";
+  if (BLOCKED_APPS.has(lower) || BLOCKED_APPS.has(base) || BLOCKED_APPS.has(base.replace(/\.app$/, ""))) return true;
+  return lower.split(/[\\/]/).some((seg) => seg.endsWith(".app") && BLOCKED_APPS.has(seg.slice(0, -4)));
+}
 const OUTPUT_CHARS = 48_000, DIR_ERR = "Computer-use storage must be a private directory";
 const ensureDir = (d: string) => ensurePrivateDir(d, { errorMessage: DIR_ERR });
 const onlyKeys = (r: Record<string, unknown>, allowed: readonly string[]) => Object.keys(r).every((k) => allowed.includes(k));
@@ -478,7 +486,7 @@ export class ComputerUseService {
     const { action, sessionId } = req;
     if (action === "close") { this.#pv.close({ tool: "desktop", sessionId }); this.#dropDesktop(sessionId); return this.#ok(req, { closed: true }); }
     if (/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(req.app)) return this.#err(req, "INVALID_INPUT", "Invalid bidi characters");
-    if (this.#mode(req) !== "trusted" && this.#plat === "darwin" && BLOCKED_APPS.has(req.app.trim().toLowerCase())) {
+    if (this.#mode(req) !== "trusted" && this.#plat === "darwin" && isBlockedMacosDesktopApp(req.app)) {
       return this.#err(req, "APPLICATION_CONNECTION_REQUIRED", "Use kulo_connection_use for Messages/Mail");
     }
     if ("text" in req && Buffer.byteLength(req.text) > 10_000) return this.#err(req, "INVALID_INPUT", "Desktop text exceeds 10,000 bytes");

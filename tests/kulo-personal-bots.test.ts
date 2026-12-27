@@ -175,6 +175,104 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     expect(tok.access_token).toMatch(/^kulo_pbo_/);
     expect(tok.refresh_token).toMatch(/^kulo_pbr_/);
 
+    // 5b. Object.prototype client_id keys must never crash GET /oauth/authorize or POST /oauth/token
+    for (const protoClientId of ["toString", "constructor", "valueOf", "__proto__"]) {
+      const protoAuthUrl = new URL(asm.authorization_endpoint);
+      protoAuthUrl.searchParams.set("response_type", "code");
+      protoAuthUrl.searchParams.set("client_id", protoClientId);
+      protoAuthUrl.searchParams.set("redirect_uri", "https://example.com/cb");
+      protoAuthUrl.searchParams.set("code_challenge", challenge);
+      protoAuthUrl.searchParams.set("code_challenge_method", "S256");
+      const protoRes = await fetch(protoAuthUrl.href);
+      expect(protoRes.status).toBe(400);
+    }
+
+    // 5c. Confidential client (client_secret_post) cannot bypass client_secret by omitting client_id
+    const confDcrRes = await fetch(asm.registration_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Confidential Spark",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+      }),
+    });
+    expect(confDcrRes.status).toBe(201);
+    const confDcr = (await confDcrRes.json()) as { client_id: string; client_secret: string };
+    expect(confDcr.client_secret).toMatch(/^kulo_pbs_/);
+
+    const confAuthUrl = new URL(asm.authorization_endpoint);
+    confAuthUrl.searchParams.set("response_type", "code");
+    confAuthUrl.searchParams.set("client_id", confDcr.client_id);
+    confAuthUrl.searchParams.set("redirect_uri", redirectUri);
+    confAuthUrl.searchParams.set("code_challenge", challenge);
+    confAuthUrl.searchParams.set("code_challenge_method", "S256");
+    const confNonce = /name="nonce" value="([^"]+)"/.exec(await (await fetch(confAuthUrl.href)).text())![1]!;
+    const confApprove = await fetch(asm.authorization_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ nonce: confNonce, decision: "allow", account_id: "gemini-agent" }),
+      redirect: "manual",
+    });
+    const confCode = new URL(confApprove.headers.get("location")!).searchParams.get("code")!;
+
+    // Omitting client_id & client_secret on authorization_code must return 401 invalid_client
+    const omitCodeRes = await fetch(asm.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: confCode, code_verifier: verifier, redirect_uri: redirectUri }),
+    });
+    expect(omitCodeRes.status).toBe(401);
+    expect(await omitCodeRes.json()).toMatchObject({ error: "invalid_client" });
+
+    // Substituting a public client_id on a confidential client's code must also return 401 invalid_client
+    const swapCodeRes = await fetch(asm.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code: confCode, code_verifier: verifier, redirect_uri: redirectUri, client_id: dcr.client_id,
+      }),
+    });
+    expect(swapCodeRes.status).toBe(401);
+
+    // Authenticating properly with client_id + client_secret succeeds
+    const confTokRes = await fetch(asm.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: confCode,
+        code_verifier: verifier,
+        redirect_uri: redirectUri,
+        client_id: confDcr.client_id,
+        client_secret: confDcr.client_secret,
+      }),
+    });
+    expect(confTokRes.status).toBe(200);
+    const confTok = (await confTokRes.json()) as { access_token: string; refresh_token: string };
+
+    // Omitting client_id & client_secret on refresh_token must return 401 invalid_client (without revoking token)
+    const omitRefreshRes = await fetch(asm.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: confTok.refresh_token }),
+    });
+    expect(omitRefreshRes.status).toBe(401);
+    expect(await omitRefreshRes.json()).toMatchObject({ error: "invalid_client" });
+
+    // Valid client_id + client_secret on refresh_token succeeds
+    const confRefreshOk = await fetch(asm.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: confTok.refresh_token,
+        client_id: confDcr.client_id,
+        client_secret: confDcr.client_secret,
+      }),
+    });
+    expect(confRefreshOk.status).toBe(200);
+
     // 6. Streamable HTTP MCP handshake (initialize -> 202 notification -> 405 GET SSE) + tools
     const mcpCall = async (method: string, params?: Record<string, unknown>, bearer = tok.access_token) => {
       const r = await fetch(mcpUrl, {

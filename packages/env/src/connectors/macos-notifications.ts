@@ -72,14 +72,14 @@ export class MacOsNotificationSensor {
   readonly #explicitPollMs?: number;
   readonly #pollIntervalMs: number;
   #s: {
-    sourceId?: string; hubId: string; enabled: boolean; mutedApps: Set<string>; permission: ConnectorPermissionState;
+    sourceId?: string; hubId: string; enabled: boolean; mutedApps: Map<string, string>; permission: ConnectorPermissionState;
     lastEventAt?: number; lastError?: string; cursors: Record<string, StoredCursor>;
     inFlight: { batchId: string; streamId: string; sourceEpoch: string; cursorAfter: number } | null;
     watcher: fs.FSWatcher | null; pollTimer: NodeJS.Timeout | null; debounceTimer: NodeJS.Timeout | null;
     lastCleanStamp: string | null; schemaCache: { dev: bigint; ino: bigint; hasDeliveredDate: boolean } | null;
     backoffUntil: number; scanning: boolean; closed: boolean;
   } = {
-    hubId: "default", enabled: false, mutedApps: new Set(), permission: "unavailable", cursors: {},
+    hubId: "default", enabled: false, mutedApps: new Map(), permission: "unavailable", cursors: {},
     inFlight: null, watcher: null, pollTimer: null, debounceTimer: null, lastCleanStamp: null,
     schemaCache: null, backoffUntil: 0, scanning: false, closed: false,
   };
@@ -98,7 +98,7 @@ export class MacOsNotificationSensor {
   get status(): ConnectorSourceStatus {
     return {
       driverId: "macos-notifications", envId: this.#options.envId, envName: this.#options.envName,
-      platform: this.#platform, enabled: this.#s.enabled, permission: this.#s.permission, mutedApps: [...this.#s.mutedApps].sort(),
+      platform: this.#platform, enabled: this.#s.enabled, permission: this.#s.permission, mutedApps: [...this.#s.mutedApps.values()].sort(),
       ...(this.#s.lastEventAt !== undefined && { lastEventAt: this.#s.lastEventAt }),
       ...(this.#s.lastError && { error: this.#s.lastError }),
     };
@@ -122,7 +122,11 @@ export class MacOsNotificationSensor {
     const s = this.#s;
     const wasEnabled = s.enabled && s.sourceId === config.sourceId;
     s.sourceId = config.sourceId;
-    s.mutedApps = new Set(config.mutedApps.map((x) => x.trim()).filter(Boolean));
+    s.mutedApps = new Map();
+    for (const raw of config.mutedApps) {
+      const trimmed = raw.trim();
+      if (trimmed && !s.mutedApps.has(trimmed.toLowerCase())) s.mutedApps.set(trimmed.toLowerCase(), trimmed);
+    }
     s.enabled = config.enabled && this.#platform === "darwin";
     s.backoffUntil = 0;
     s.lastCleanStamp = null;
@@ -299,7 +303,7 @@ export class MacOsNotificationSensor {
       const title = parsed?.title ?? "";
       const subtitle = parsed?.subtitle ?? "";
       const body = parsed?.body ?? "";
-      if (!parsed || (!title && !subtitle && !body) || s.mutedApps.has(appId) || isSensitiveNotificationPayload({ appId, title, subtitle, body })) {
+      if (!parsed || (!title && !subtitle && !body) || s.mutedApps.has(appId.trim().toLowerCase()) || isSensitiveNotificationPayload({ appId, title, subtitle, body })) {
         cursorAfter = row.recId;
         continue;
       }

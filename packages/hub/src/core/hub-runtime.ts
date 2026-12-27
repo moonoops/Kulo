@@ -8,7 +8,7 @@ import * as P from "@kulo/protocol";
 import { workspaceToolConfig } from "../workspace-context.js";
 import { workspaceSpeakerEnabled } from "../workspace-system-agents.js";
 import { evaluateTicketAgentBlock } from "../agent-routing.js";
-import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc } from "../assistant-state.js";
+import { AssistantDoc, ensureAssistantState, hasMutedAssistantApp, muteAssistantAppInDoc, unmuteAssistantAppInDoc } from "../assistant-state.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
@@ -241,10 +241,13 @@ export class HubRuntime {
           && (prior?.providerEpochs?.lark ?? 0) === (fresh.providerEpochs?.lark ?? 0)) {
         missingEpochs.push("lark", ...[...new Set([...priorProfiles, ...freshProfiles])].map((p) => `lark:${p}`));
       }
-      for (const app of new Set([...(prior?.mutedApps ?? []), ...(fresh.mutedApps ?? [])])) {
-        if (Boolean(prior?.mutedApps?.includes(app)) !== Boolean(fresh.mutedApps?.includes(app)) && (prior?.providerEpochs?.[app] ?? 0) === (fresh.providerEpochs?.[app] ?? 0)) {
-          missingEpochs.push(app);
-          if (app === "spark" || app === "spark-mail") missingEpochs.push(app === "spark" ? "spark-mail" : "spark");
+      for (const norm of new Set([...(prior?.mutedApps ?? []), ...(fresh.mutedApps ?? [])].map((a) => a.trim().toLowerCase()).filter(Boolean))) {
+        const raw = (fresh.mutedApps ?? prior?.mutedApps ?? []).find((a) => a.trim().toLowerCase() === norm)?.trim() ?? norm;
+        if (hasMutedAssistantApp(prior?.mutedApps, norm) !== hasMutedAssistantApp(fresh.mutedApps, norm)
+            && (prior?.providerEpochs?.[raw] ?? 0) === (fresh.providerEpochs?.[raw] ?? 0)
+            && (prior?.providerEpochs?.[norm] ?? 0) === (fresh.providerEpochs?.[norm] ?? 0)) {
+          missingEpochs.push(raw, norm);
+          if (norm === "spark" || norm === "spark-mail") missingEpochs.push(norm === "spark" ? "spark-mail" : "spark");
         }
       }
       if (missingEpochs.length) {
@@ -264,7 +267,7 @@ export class HubRuntime {
       else if (removed.length) await this.ongoingTasks.revoke({ source: "lark", profiles: removed });
     }
     for (const mutedApp of fresh?.mutedApps ?? []) {
-      if (!prior?.mutedApps?.includes(mutedApp)) await this.ongoingTasks.revoke({ mutedApp });
+      if (!hasMutedAssistantApp(prior?.mutedApps, mutedApp)) await this.ongoingTasks.revoke({ mutedApp });
     }
     await this._rt.specialists.bindingChanged();
     await this._refreshAssistantActiveFlag(c);
@@ -301,9 +304,10 @@ export class HubRuntime {
         ensureAssistantState(doc);
         const bump = (app: string) => {
           doc.providerEpochs ??= {};
-          doc.providerEpochs[app] = (doc.providerEpochs[app] ?? 0) + 1;
-          if (app === "spark" || app === "spark-mail") {
-            const twin = app === "spark" ? "spark-mail" : "spark";
+          const low = app.trim().toLowerCase();
+          for (const k of new Set([app, low])) doc.providerEpochs[k] = (doc.providerEpochs[k] ?? 0) + 1;
+          if (low === "spark" || low === "spark-mail") {
+            const twin = low === "spark" ? "spark-mail" : "spark";
             doc.providerEpochs[twin] = (doc.providerEpochs[twin] ?? 0) + 1;
           }
         };
@@ -314,10 +318,7 @@ export class HubRuntime {
         }
         const mute = inp.muteApp?.trim(), unmute = inp.unmuteApp?.trim();
         if (mute && mute.length <= 255 && muteAssistantAppInDoc(doc, mute, Date.now()).mutedAdded) bump(mute);
-        if (unmute && doc.mutedApps.includes(unmute)) {
-          doc.mutedApps = doc.mutedApps.filter((a) => a !== unmute);
-          bump(unmute);
-        }
+        if (unmute && unmuteAssistantAppInDoc(doc, unmute)) bump(unmute);
         doc.revision += 1;
         return { enabled: doc.enabled, mutedApps: [...doc.mutedApps], rev: doc.assistantRevision, items: cloneDurable(doc.items) };
       }, c);
@@ -640,8 +641,7 @@ export class HubRuntime {
     }
     const snap = await this.harness.snapshot(AssistantDoc, BG);
     if (!snap?.enabled || !this.deviceConnections.acceptsNotification(envId, batch)) return { ...base, status: "rejected", code: "source_disabled" };
-    const muted = new Set(snap.mutedApps ?? []);
-    const { inserted } = await this.#recordEvents(envId, { ...batch, events: batch.events.filter((ev) => !muted.has(ev.appId)) });
+    const { inserted } = await this.#recordEvents(envId, { ...batch, events: batch.events.filter((ev) => !hasMutedAssistantApp(snap.mutedApps, ev.appId)) });
     if (inserted.length) {
       if (!this._rt.assistantActive) {
         this._rt.assistantActive = true;

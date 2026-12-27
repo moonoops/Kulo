@@ -31,7 +31,7 @@ type CommandRef = Pick<AckFrame, "action" | "requestId" | "commandId" | "topicId
 export type ClientCommandReceipt = DeliveryAck & { deduplicated?: boolean };
 type CommandDevices = Pick<DeviceInterconnectionManager, "isLocalPrincipal" | "isActivePairedPrincipal" | "chatMessageSource"> &
   Partial<Pick<DeviceInterconnectionManager, "mobileIdentity">>;
-type CommandHub = Pick<KuloHub, "isHandoverBarrierActive" | "hasSubmittedRequest" | "deliverClientMessage">;
+type CommandHub = Pick<KuloHub, "isHandoverBarrierActive" | "deliverClientMessage"> & Partial<Pick<KuloHub, "hasSubmittedRequest">>;
 
 function resolveCommandSource(devices: CommandDevices, principalId: string, known: boolean, origin: unknown): ChatMessageSource | undefined {
   if (origin === undefined) return known ? devices.chatMessageSource(principalId) : undefined;
@@ -120,12 +120,8 @@ export async function dispatchClientCommand(
   }
   session.noteTopicClient?.(topicId);
   if (!isLocal && !source) throw new DeviceConnectionError("设备互联已关闭或配对已失效。", 403);
-  const requestId = readNonEmptyString(msg.requestId);
-  const [submitted, receipt] = await Promise.all([
-    requestId ? hub.hasSubmittedRequest(topicId, requestId) : false,
-    hub.deliverClientMessage({ ...msg, topicId }, principalId, BACKGROUND_CONTEXT, source),
-  ]);
-  return { ...receipt, deduplicated: receipt.deduplicated || submitted };
+  const receipt = await hub.deliverClientMessage({ ...msg, topicId }, principalId, BACKGROUND_CONTEXT, source);
+  return receipt.deduplicated ? { ...receipt, deduplicated: true } : receipt;
 }
 
 export async function handleWatchClientRoutes(

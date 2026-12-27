@@ -175,7 +175,9 @@ export function extractMcpToolUiMeta(meta: unknown): McpAppToolUiMeta | undefine
   const resourceUri = isValidMcpAppResourceUri(rawUri) ? rawUri.trim() : undefined;
   const visibility = Array.isArray(uiObj?.visibility)
     ? [...new Set(uiObj.visibility.filter((v): v is McpAppToolVisibility => typeof v === "string" && VALID_VISIBILITIES.has(v)))]
-    : undefined;
+    : uiObj && uiObj.visibility !== undefined
+      ? []
+      : undefined;
   if (!resourceUri && visibility === undefined) return undefined;
   return { ...(resourceUri ? { resourceUri } : {}), ...(visibility !== undefined ? { visibility } : {}) };
 }

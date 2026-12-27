@@ -14,7 +14,7 @@ export interface TaskChatReturn { topicId: string; top: number; requested: boole
 
 export const composerDraftKey = (topicId: string, ticketId?: string) => (ticketId ? `ticket:${ticketId}` : `topic:${topicId}`);
 export const restoreComposerDraft = (drafts: Record<string, string>, key: string, text: string) => ({
-  ...drafts, [key]: drafts[key] ? `${text}\n${drafts[key]}`.trim() : text,
+  ...drafts, [key]: Object.hasOwn(drafts, key) && drafts[key] ? `${text}\n${drafts[key]}`.trim() : text,
 });
 export const resolveTaskChatReturn = (captured: TaskChatReturn | null, topicId: string, projectionOpen: boolean, settingsOpen: boolean) =>
   !captured || settingsOpen || captured.topicId !== topicId ? { captured: null, restore: null }
@@ -131,8 +131,10 @@ export const ticketHasPendingWorkspaceApply = ({ status, workspaceStaging: w, ex
     (w?.mode === "staged" && !w.appliedAt && !w.discardedAt && w.stagedDiff?.hasChanges)
     || (e?.workspaceMode === "staged" && !e.stagedAppliedAt && e.stagedDiff?.hasChanges),
   );
-export const ticketWaitLabel = (w: Tk["waiting"]) => t(...(w?.reason && WAIT[w.reason] ? WAIT[w.reason]! : STATUS.waiting));
-export const ticketStatusLabel = (s: P.TicketStatus) => t(...STATUS[s]);
+export const ticketWaitLabel = (w: Tk["waiting"]) =>
+  t(...(w?.reason && Object.hasOwn(WAIT, w.reason) ? WAIT[w.reason]! : STATUS.waiting));
+export const ticketStatusLabel = (s: P.TicketStatus) =>
+  Object.hasOwn(STATUS, s) ? t(...STATUS[s]) : String(s ?? "");
 const draftLabel = () => t("已拒绝，草稿已保留", "Declined, draft saved");
 export function handoffLabel(h: P.TicketHandoffView) {
   const executor = h.confirmedModelId || h.executor;

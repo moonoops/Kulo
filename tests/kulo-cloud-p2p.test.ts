@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { PassThrough, Duplex } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import * as P from "@kulo/protocol";
 import * as S from "@kulo/p2p-signal";
 import { NodeSignalRoomBroker } from "../packages/p2p-signal/src/adapters/node-server.js";
+import { NodeSignalWebSocket } from "../packages/p2p-signal/src/adapters/node-ws.js";
 import {
   CLUSTER_KULO_CLOUD_P2P_CAPABILITY as P2P_CAP, CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS,
   SUPPORTED_STANDBY_SYNC_CAPABILITIES as CAPS, TIER3_FIXED_FILES,
@@ -389,5 +391,89 @@ describe("@kulo/protocol + Hub <-> @kulo/p2p-signal contract", () => {
     is(env.cfgs.at(-1)?.pairingSession, undefined);
     const afterCancel = await tryJoin(12, expanded.joinSecret);
     eq([afterCancel.status, afterCancel.body.code], [404, "pairing_session_not_found"]);
+  });
+
+  it("caps trickle_candidate per attempt on Object.prototype keys and rejects __proto__/constructor/prototype", async () => {
+    for (const forbidden of ["__proto__", "constructor", "prototype"]) {
+      eq(S.parseIncomingSignalMessage(JSON.stringify({
+        type: "trickle_candidate", attemptId: forbidden, candidate: "candidate:1 1 UDP 1 127.0.0.1 9 typ host",
+      })), { ok: false, reason: "invalid_frame" });
+    }
+    let now = Date.UTC(2026, 3, 1, 0, 0, 0);
+    const broker = new NodeSignalRoomBroker({ now: () => now });
+    const mkSock = () => {
+      let att: unknown;
+      let cbs: { onMessage: (sock: never, data: string) => Promise<void> } | undefined;
+      const sent: Array<Record<string, unknown>> = [];
+      const sock = {
+        sent,
+        send: (d: string) => { if (d !== "pong") sent.push(JSON.parse(d) as Record<string, unknown>); },
+        close: () => {},
+        serializeAttachment: (v: unknown) => { att = structuredClone(v); },
+        deserializeAttachment: () => (att === undefined ? undefined : structuredClone(att)),
+        attachCallbacks: (c: typeof cbs) => { cbs = c; },
+        push: (frame: Record<string, unknown>) => cbs!.onMessage(sock as never, JSON.stringify(frame)),
+      };
+      return sock;
+    };
+    const hubSock = mkSock();
+    const cliSock = mkSock();
+    const basePeer = {
+      kind: "room" as const, roomId: "room-proto-cap", hubId: "hub-1", spkiSHA256: SPKI,
+      grantGeneration: 1, roomEpoch: 1, clusterEpoch: 1, exp: now + 3_600_000,
+    };
+    await broker.attachNodeWebSocket(hubSock as never, { ...basePeer, role: "hub", deviceHash: HASH_A });
+    await broker.attachNodeWebSocket(cliSock as never, { ...basePeer, role: "client", deviceId: "phone-1", deviceHash: HASH_B });
+
+    for (const key of ["toString", "valueOf"]) {
+      for (let i = 0; i < 25; i += 1) {
+        if (i === 20) now += 61_000;
+        await cliSock.push({
+          type: "trickle_candidate", attemptId: key, candidate: `candidate:${i} 1 UDP 1 127.0.0.1 ${5000 + i} typ host`,
+        });
+      }
+      now += 61_000;
+    }
+    const forwardedToString = hubSock.sent.filter((m) => m.type === "trickle_candidate" && m.attemptId === "toString");
+    const forwardedValueOf = hubSock.sent.filter((m) => m.type === "trickle_candidate" && m.attemptId === "valueOf");
+    eq([forwardedToString.length, forwardedValueOf.length], [S.SIGNAL_MAX_CANDIDATES_PER_ATTEMPT, S.SIGNAL_MAX_CANDIDATES_PER_ATTEMPT]);
+    const saved = cliSock.deserializeAttachment() as S.SignalSocketAttachment;
+    eq([saved.attempts.toString, saved.attempts.valueOf], [S.SIGNAL_MAX_CANDIDATES_PER_ATTEMPT, S.SIGNAL_MAX_CANDIDATES_PER_ATTEMPT]);
+    broker.stop();
+  });
+
+  it("rejects malformed or already-closed initialHead sockets without kicking live peers or leaking room.sockets", async () => {
+    const now = Date.UTC(2026, 3, 2, 0, 0, 0);
+    const broker = new NodeSignalRoomBroker({ now: () => now });
+    await broker.initPairingSession("pair-live-1", {
+      sessionId: "pair-live-1", hubId: "hub-1", spkiSHA256: SPKI,
+      joinSecretHash: "ab".repeat(32), ipHash: "cd".repeat(32), createdAt: now, expiresAt: now + 600_000,
+    });
+    const peer1 = {
+      kind: "pairing" as const, role: "hub" as const, roomId: "pair-live-1", hubId: "hub-1",
+      spkiSHA256: SPKI, deviceHash: HASH_A, grantGeneration: 1, roomEpoch: 1, clusterEpoch: 1, exp: now + 600_000,
+    };
+    const mkDuplex = () => new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+    const pws1 = new NodeSignalWebSocket(mkDuplex());
+    await broker.attachNodeWebSocket(pws1, peer1);
+    is(pws1.isClosed, false);
+
+    // Masked close frame in initialHead must NOT kick healthy pws1
+    const pws2 = new NodeSignalWebSocket(mkDuplex(), Buffer.from([0x88, 0x80, 0, 0, 0, 0]));
+    await broker.attachNodeWebSocket(pws2, peer1);
+    eq([pws2.isClosed, pws1.isClosed], [true, false]);
+
+    // Malformed unmasked frame on fresh session must NOT leak dead socket in room.sockets
+    await broker.initPairingSession("pair-dead-2", {
+      sessionId: "pair-dead-2", hubId: "hub-2", spkiSHA256: SPKI,
+      joinSecretHash: "ef".repeat(32), ipHash: "cd".repeat(32), createdAt: now, expiresAt: now + 600_000,
+    });
+    const qws1 = new NodeSignalWebSocket(mkDuplex(), Buffer.from([0x81, 0x00]));
+    await broker.attachNodeWebSocket(qws1, { ...peer1, roomId: "pair-dead-2", hubId: "hub-2" });
+    is(qws1.isClosed, true);
+    const closeSpy = vi.spyOn(qws1, "close");
+    broker.stop();
+    is(closeSpy.mock.calls.length, 0);
+    is(pws1.isClosed, true);
   });
 });

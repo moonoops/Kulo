@@ -409,4 +409,48 @@ describe("model connection accounts", () => {
     expect(first).toMatch(/^api-[a-z0-9-]{1,44}$/);
     expect(second).not.toBe(first);
   });
+
+  it("guards OAuth prompt form against IME composition Enter and blank/whitespace submit", async () => {
+    const start = `POST /api/providers/${a.id}/oauth/start`;
+    const respond = "POST /api/providers/oauth/s-prompt/respond";
+    const promptSession = {
+      session: {
+        sessionId: "s-prompt", providerId: b.id, status: "pending" as const, infoMessages: [],
+        prompt: { id: "p1", type: "manual_code" as const, message: "授权码", placeholder: "粘贴授权码" },
+      },
+    };
+    const { writes } = await show({
+      "GET /api/providers": { providers: [a] },
+      [start]: promptSession,
+      "GET /api/providers/oauth/s-prompt": promptSession,
+      [respond]: session,
+    }, "add-oauth", { ...model, defaultProvider: "", defaultModel: "", subscriptionModels: {} });
+    await fill("名称", b.name);
+    await click("开始授权");
+
+    const form = dom.q<HTMLFormElement>('[role="dialog"] form')!;
+    const input = dom.q<HTMLInputElement>('[role="dialog"] form input')!;
+    expect(form).not.toBeNull();
+    const setPrompt = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    // Blank and whitespace-only form submits must not post to /respond
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await setPrompt("   ");
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(writes().filter(([k]) => k === respond)).toEqual([]);
+
+    // Enter during IME composition (isComposing or keyCode 229) must preventDefault, non-composing Enter is not prevented
+    await setPrompt("code-123");
+    dom.expectImeEnterGuard(input);
+    expect(writes().filter(([k]) => k === respond)).toEqual([]);
+
+    // Normal submit with non-blank value succeeds
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(writes().filter(([k]) => k === respond)).toEqual([[respond, { promptId: "p1", value: "code-123" }]]);
+  });
 });

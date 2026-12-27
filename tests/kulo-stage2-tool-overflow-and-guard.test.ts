@@ -650,5 +650,35 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     const measured = view([{ id: 8, kind: "pi.assistant", model: [usage] }, { id: 9, kind: "pi.assistant", model: [aggregate] },
       { id: 10, kind: UserEntry.kind, model: [user(350)] }]);
     mo(guard.projectLiveContext(measured, 1), { tokens: 16_300, source: "usage" });
+
+    // External ACP Main Brain replies never fall back to summing uncompacted durable transcript against the API fallback window.
+    const acpNoUsage = view([
+      { id: 11, kind: UserEntry.kind, model: [user(50_000)] },
+      { id: 12, kind: "pi.assistant", data: {}, model: [{ ...usage, provider: "acp:codex", model: "gpt-5.4" }] },
+    ]);
+    eq(guard.projectLiveContext(acpNoUsage, 1), { window: 0, softLimit: 0, warnLimit: 0 });
+    const acpWithUsage = view([
+      { id: 11, kind: UserEntry.kind, model: [user(50_000)] },
+      { id: 12, kind: "pi.assistant", data: { contextUsage: { usedTokens: 48_200, contextWindow: 272_000, updatedAt: 9 } },
+        model: [{ ...usage, provider: "acp:codex", model: "gpt-5.4" }] },
+    ]);
+    eq(guard.projectLiveContext(acpWithUsage, 1), { tokens: 48_200, source: "usage", window: 272_000, softLimit: 0, warnLimit: 0 });
+
+    // Per-topic ACP Main Brain override suppresses stale Built-in thresholds even when global settings uses Built-in.
+    const perTopicGuard = new HubContextGuard({
+      settingsStore: new LiveSettingsStore(cfg, path.join(dir, "identity-per-topic")),
+      runtimeGates: { isClosed: () => false, isHandoverBarrierActive: () => false },
+      models: { getModel: () => ({ contextWindow: 256_000 }) } as never,
+      harness: {
+        conversation: async () => conversation,
+        snapshot: async () => ({
+          conversationToTopic: { "2": "topic-acp" },
+          topics: { "topic-acp": { id: "topic-acp", conversationId: 2, assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: { provider: "acp:antigravity", modelId: "gemini-3.1-pro" } } } },
+        }),
+      } as never,
+    });
+    perTopicGuard.projectLiveContext(measured, 2);
+    await new Promise(r => setTimeout(r, 10));
+    eq(perTopicGuard.projectLiveContext(measured, 2), { window: 0, softLimit: 0, warnLimit: 0 });
   });
 });

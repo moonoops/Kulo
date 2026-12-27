@@ -10,13 +10,30 @@ const processFetch = globalThis.fetch;
 const proxies = new Map<string, ProxyAgent>();
 let installation: { owners: number; previous: Dispatcher; agent: Dispatcher; transport?: EnvHttpProxyAgent } | undefined;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const REDIRECT_GUARDED_KEY_HEADERS = new Set(["x-goog-api-key", "x-api-key", "api-key"]);
 
 export const getDirectDispatcher = (): Dispatcher => new Dispatcher1Wrapper((direct ??= new Agent()));
 
-const preventGoogleKeyRedirects: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (options, handler) => {
-  const h = options.headers;
-  const names = Array.isArray(h) ? h.filter((_, i) => i % 2 === 0) : [...new Headers((h ?? undefined) as ConstructorParameters<typeof Headers>[0]).keys()];
-  if (!names.some((name) => name.toLowerCase() === "x-goog-api-key")) return dispatch(options, handler);
+function hasGuardedKeyHeader(h: Dispatcher.DispatchOptions["headers"]): boolean {
+  if (!h) return false;
+  if (Array.isArray(h)) {
+    for (let i = 0; i < h.length; i += 2) {
+      if (typeof h[i] === "string" && REDIRECT_GUARDED_KEY_HEADERS.has(h[i]!.toLowerCase())) return true;
+    }
+    return false;
+  }
+  if (Symbol.iterator in Object(h)) {
+    for (const entry of h as Iterable<unknown>) {
+      const k = Array.isArray(entry) ? entry[0] : undefined;
+      if (typeof k === "string" && REDIRECT_GUARDED_KEY_HEADERS.has(k.toLowerCase())) return true;
+    }
+    return false;
+  }
+  return Object.entries(h as Record<string, unknown>).some(([k, v]) => v !== undefined && REDIRECT_GUARDED_KEY_HEADERS.has(k.toLowerCase()));
+}
+
+const preventApiKeyRedirects: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (options, handler) => {
+  if (!hasGuardedKeyHeader(options.headers)) return dispatch(options, handler);
   return dispatch(options, new Proxy(handler, {
     get(target, prop) {
       if (prop === "onResponseStart") {
@@ -67,7 +84,7 @@ export function retainEnvironmentProxy(): () => Promise<void> {
     } catch {
       throw new Error("HTTP 代理配置无效，请检查代理地址。");
     }
-    const agent = (transport ?? previous).compose(preventGoogleKeyRedirects);
+    const agent = (transport ?? previous).compose(preventApiKeyRedirects);
     installation = { owners: 0, previous, agent, transport };
     setGlobalDispatcher(agent);
   }

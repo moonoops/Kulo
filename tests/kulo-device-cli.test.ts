@@ -500,7 +500,9 @@ describe("chat invitations & credential privacy", () => {
     const rem2 = vi.fn();
     const blk = `接入信息\n  ${U} '${T}' \r\n结束`;
     expect([redactInvite(blk, rem2), extractJoins(blk), nCalls(rem2)]).toEqual([blk.replace(T, REDACT), [], 1]);
-    for (const prose of [`查阅 ${U} ${T}`, `${U} ${T} 在文档中`, `${U}/path ${T}`, T, "普通消息"]) expect(redactInvite(prose, rem2)).toBe(prose);
+    for (const prose of [`查阅 ${U} ${T}`, `${U} ${T} 在文档中`, `${U}/path ${T}`, T, "普通消息"]) {
+      expect([redactInvite(prose, rem2), mayInvite(prose), mayInvite(JSON.stringify({ text: prose }))]).toEqual([prose, false, false]);
+    }
     const large = `${"a".repeat(1_000_001)}\n> ${nat}`;
     expect([nCalls(rem2), redactInvite(large)]).toEqual([1, large.replace(T, REDACT)]);
   });
@@ -580,7 +582,7 @@ describe("one-time device pairing recovery", () => {
 });
 
 describe("shareable device IP addresses & network collection", () => {
-  const [V, TS, ACT] = ["2001:db8:", "fd7a:115c:a1e0:", "status: active"];
+  const [V, TS, ACT] = ["2001:db9:", "fd7a:115c:a1e0:", "status: active"];
   const P2P = "8051<UP,POINTOPOINT,RUNNING,MULTICAST>";
   const i4 = (ip: string, m = "0xffffff00") => `inet ${ip} netmask ${m}`;
   const i6 = (ip: string, f = "autoconf secured", p = 64) => `inet6 ${ip} prefixlen ${p}${f ? ` ${f}` : ""}`;
@@ -630,8 +632,8 @@ describe("shareable device IP addresses & network collection", () => {
     expect(filterDeviceIps(["FD7A:115C:A1E0:0000:0000:0000:0000:0010", `${TS}:10`, "10.0.0.10", "10.0.0.10", "fe80::1"]))
       .toEqual([`${TS}:10`, "10.0.0.10"]);
     for (const ip of [
-      "127.0.0.1", "0.0.0.0", "169.254.1.2", "198.18.0.1", "198.19.255.1", "224.0.0.1",
-      "255.255.255.255", "256.1.1.1", "::", "::1", "fe80::1", "fe90::1", "febf::1",
+      "127.0.0.1", "0.0.0.0", "010.0.0.1", "10.00.0.1", "169.254.1.2", "198.18.0.1", "198.19.255.1", "224.0.0.1",
+      "255.255.255.255", "256.1.1.1", "::", "::1", "2001:db8::1", "2001:0db8::1", "2001:db8::", "fe80::1", "fe90::1", "febf::1",
       "ff02::1", "fec0::1", "fe80::1%en0", "::ffff:127.0.0.1", "not-an-ip", "fd00:::1", "fd00::1/path",
     ]) expect(normalizeDeviceIp(ip), ip).toBeUndefined();
   });
@@ -727,7 +729,7 @@ describe("shareable device IP addresses & network collection", () => {
     const vw = (o = L) => mgr.view(7788, o);
     expect([vw().devices[0]?.info?.ips.length, vw().hubUrls]).toEqual([5, [
       "http://10.0.0.10:7788", "http://100.100.1.10:7788",
-      "http://[fd00:db8:1::1]:7788", `http://[${V}10::1]:7788`, `http://[${TS}:1]:7788`,
+      "http://[fd00:db8:1::1]:7788", `http://[${TS}:1]:7788`,
     ]]);
     collect.mockReturnValue(devInfo(["192.168.2.20", "fd22::20"]));
     expect([vw().devices[0]?.info?.ips, vw().hubUrls]).toEqual([["192.168.2.20", "fd22::20"], ["http://192.168.2.20:7788", "http://[fd22::20]:7788"]]);

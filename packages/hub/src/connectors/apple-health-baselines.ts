@@ -59,7 +59,10 @@ export function computeMedian(values: readonly number[]): number | null {
 }
 export function computeQuantile(values: readonly number[], q: number): number | null {
   if (!Number.isFinite(q) || q < 0 || q > 1) throw new RangeError("Invalid quantile");
-  return [...values].sort((a, b) => a - b)[Math.floor(q * (values.length - 1))] ?? null;
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const pos = q * (s.length - 1), lo = Math.floor(pos), hi = Math.ceil(pos);
+  return s[lo]! + (s[hi]! - s[lo]!) * (pos - lo);
 }
 export function computeEstimatedMaxHrBpm(hrSamples: readonly number[], birthYear: number | undefined, refYear: number): number | undefined {
   const peak = computeQuantile(hrSamples.filter((hr) => hr > 30 && hr <= 260), 0.995);

@@ -25,6 +25,7 @@ export interface EnvClusterHandlers {
   onSyncStatus?: (envId: string, st: P.ClusterSyncStatus) => void;
   onPeerRegistered?: (envId: string, desc: P.EnvNodeDescriptor) => void;
   onRelayStatus?: (envId: string, st: P.EnvRelayStatusReport) => void;
+  onRemoteUpdateStatus?: (envId: string, st: P.RemoteDeviceUpdateStatusReport) => void;
 }
 export interface BridgeRpcChannels {
   [k: string]: PendingRpcChannel<any, any>;
@@ -35,6 +36,7 @@ export interface BridgeRpcChannels {
   computer: PendingRpcChannel<P.ComputerUseResult, P.ComputerUseRequest>;
   hostAction: PendingRpcChannel<P.HostActionResult, P.HostActionRequest>;
   connector: PendingRpcChannel<P.ConnectorCallResult>;
+  remoteUpdate: PendingRpcChannel<P.RemoteDeviceUpdateResult, P.RemoteDeviceUpdateRequest>;
 }
 export interface PreviewSub { envId: string; ws?: WebSocket; lease?: string; listener: (u: P.ComputerPreviewUpdate) => void; stop?: () => void; }
 export interface StreamMeta {
@@ -92,6 +94,7 @@ function validRegMeta(m: EnvMsg<"env.register">) {
     opt(m.hubInstanceId, (s) => isStr(s, 128)) && opt(m.listenPort, isPort) && opt(m.publicIps, validRegistrationPublicIps) &&
     opt(m.mobileSpkiSHA256, P.isValidSpkiSha256) && opt(m.clusterEpoch, (e) => Number.isSafeInteger(e) && e >= 1) &&
     opt(m.standbyPublicKey, isKeyStr) && opt(m.identityPublicKey, isKeyStr) && opt(m.info, P.isDeviceSystemInfo) &&
+    opt(m.kuloVersion, (v) => isStr(v, 64) && P.parseReleaseSemver(v) !== null) && opt(m.updateMode, P.isDeviceUpdateMode) &&
     opt(m.activeStreams, (arr) => Array.isArray(arr) && arr.length <= 256 && arr.every((s) => s && typeof s === "object" && Number.isSafeInteger(s.streamId) && s.streamId >= 1 && isCount(s.rxSeq)));
 }
 
@@ -377,6 +380,7 @@ export function failEnvChannels(s: BridgeState, id: string, kind: "reconnected" 
     android: msg("Android device"), androidControl: msg("Android device"),
     ...(kind === "reconnected" || kind === "disconnected" ? { project: msg("Device") } : {}),
     externalAgent: extMsg, connector: () => codedErr(extMsg, "env_disconnected"),
+    remoteUpdate: msg("Device"),
   }, id);
 }
 
@@ -432,7 +436,9 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
   ) {
     return closeWs(ws, 4002, "Unsupported native device capability");
   }
-  const capabilities = kind === "native-device" || msg.capabilities.length ? msg.capabilities : ["fs", "bash"];
+  const capabilities = kind === "native-device"
+    ? msg.capabilities.filter((c) => c !== P.REMOTE_UPDATE_CAPABILITY)
+    : (msg.capabilities.length ? msg.capabilities : ["fs", "bash"]);
   const resumable = kind === "pi-env" && capabilities.includes(P.STREAM_RESUME_CAPABILITY);
   const reported = msg.activeStreams ?? [];
   const now = Date.now();
@@ -464,6 +470,7 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
     rootDir: msg.rootDir, executionKind: kind, capabilities, connectedAt: peer && resumed ? peer.descriptor.connectedAt : now,
     lastSeenAt: now, info: msg.info, listenPort: msg.listenPort, publicIps: msg.publicIps ? [...new Set(msg.publicIps)] : undefined,
     mobileSpkiSHA256: msg.mobileSpkiSHA256, standbyPublicKey: msg.standbyPublicKey, identityPublicKey: msg.identityPublicKey, clusterEpoch: msg.clusterEpoch,
+    ...(kind === "pi-env" ? { kuloVersion: msg.kuloVersion, updateMode: msg.updateMode } : {}),
   });
   const ack = () => sendRegAck(s, ws, descriptor, resumable, closeStreams, resumed);
   const handoff = regLease === "staged" || Boolean(resumed && prevWs);
@@ -583,6 +590,14 @@ function dispatchEnvMsg(
     case "env.sync_status":
       if (peer.descriptor.executionKind !== "pi-env" || !P.isClusterSyncStatus(msg.status)) return void closeWs(ws, 4002, "Invalid cluster sync status");
       return void s.cluster?.onSyncStatus?.(envId, msg.status);
+    case "env.remote_update_result":
+      return ch.remoteUpdate.resolveReply(msg.requestId, envId, ws, {
+        parse: () => (P.isRemoteDeviceUpdateResult(msg.result) ? msg.result : undefined),
+        invalidError: "Invalid remote update response",
+      });
+    case "env.remote_update_status":
+      if (peer.descriptor.executionKind !== "pi-env" || !P.isRemoteDeviceUpdateStatusReport(msg.status)) return;
+      return void s.cluster?.onRemoteUpdateStatus?.(envId, msg.status);
     case "env.android_status":
       if (!isAndroid(peer) || !P.isAndroidEnvStatus(msg.status)) return void closeWs(ws, 4002, "Invalid Android capability status");
       peer.descriptor.android = JSON.parse(JSON.stringify(msg.status));

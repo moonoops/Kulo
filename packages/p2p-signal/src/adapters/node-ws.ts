@@ -42,15 +42,31 @@ export class NodeSignalWebSocket implements SignalWebSocket {
   #fragChunks: Buffer[] = [];
   #fragBytes = 0;
   #callbacks?: NodeWebSocketCallbacks;
+  #earlyMessages: Array<string | ArrayBuffer> = [];
   #queue: Promise<void> = Promise.resolve();
   constructor(private readonly socket: Duplex, initialHead?: Buffer) {
     if (initialHead?.length) this.#buf = Buffer.from(initialHead);
     const drop = () => this.#end(1006, "", false);
     this.socket.on("data", (c: Buffer) => this.#onData(c)).on("close", drop).on("error", drop);
   }
+  get isClosed(): boolean { return this.#closed || this.socket.destroyed; }
+  preflight(): boolean {
+    if (this.socket.destroyed) this.#end(1006, "", false);
+    if (!this.#closed && this.#buf.length) this.#drain();
+    return !this.isClosed;
+  }
   attachCallbacks(cb: NodeWebSocketCallbacks) {
     this.#callbacks = cb;
+    if (this.isClosed) {
+      this.#closed = true;
+      this.#earlyMessages.length = 0;
+      cb.onClose(this, 1006, "");
+      return;
+    }
     if (this.#buf.length) this.#drain();
+    if (!this.#closed && this.#earlyMessages.length) {
+      for (const msg of this.#earlyMessages.splice(0)) this.#enqueue(cb, msg);
+    }
   }
   accept() {}
   serializeAttachment(v: unknown) { this.#attachment = structuredClone(v); }
@@ -60,6 +76,7 @@ export class NodeSignalWebSocket implements SignalWebSocket {
   #end(code: number, reason: string, sendFrame: boolean) {
     if (this.#closed) return;
     this.#closed = true;
+    this.#earlyMessages.length = 0;
     if (sendFrame) try { if (!this.socket.destroyed) this.socket.end(encodeFrame(0x8, encodeClosePayload(code, reason))); } catch { /* closing */ }
     this.#callbacks?.onClose(this, code, reason);
   }
@@ -114,12 +131,18 @@ export class NodeSignalWebSocket implements SignalWebSocket {
       } else if (op !== 0xa) return this.close(1002, "protocol_error");
     }
   }
+  #enqueue(cb: NodeWebSocketCallbacks, msg: string | ArrayBuffer) {
+    this.#queue = this.#queue
+      .then(() => { if (!this.#closed) return cb.onMessage(this, msg); })
+      .catch(() => this.close(1011, "internal_error"));
+  }
   #dispatch(op: number, payload: Buffer) {
     let msg: string | ArrayBuffer;
     if (op === 0x2) msg = Uint8Array.from(payload).buffer;
     else { try { msg = utf8Decoder.decode(payload); } catch { return this.close(1007, "invalid_utf8"); } }
     const cb = this.#callbacks;
-    if (cb) this.#queue = this.#queue.then(() => cb.onMessage(this, msg)).catch(() => this.close(1011, "internal_error"));
+    if (cb) this.#enqueue(cb, msg);
+    else if (!this.#closed) this.#earlyMessages.push(msg);
   }
 }
 export function upgradeNodeWebSocket(req: IncomingMessage, socket: Duplex, head: Buffer): NodeSignalWebSocket | undefined {

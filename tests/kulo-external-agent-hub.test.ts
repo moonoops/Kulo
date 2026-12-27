@@ -22,7 +22,8 @@ import {
   parseLoginShellPathOutput, probeCodexQuota, resolveExternalExecutable, type ExternalDriverContext,
 } from "../packages/env/src/external-agent-drivers.js";
 import {
-  formatQuotaCurrencyAmount, normalizeQuotaPlanLabel, parseClaudeControlUsageResponse, parseClaudeRateLimitEvent,
+  formatQuotaCurrencyAmount, normalizeQuotaPlanLabel, normalizeQuotaTimestampMs,
+  parseClaudeControlUsageResponse, parseClaudeRateLimitEvent,
 } from "../packages/env/src/external-agent-quota.js";
 import { resolveSafeExternalImages } from "../packages/env/src/external-agent-validation.js";
 import {
@@ -1502,8 +1503,15 @@ describe("External agent quota validation, probes & passive hooks", () => {
     const clean = sanitizeQuotaError("Auth error for alice@corp.com at /Users/alice/.claude/settings.json (123e4567-e89b-12d3-a456-426614174000) key sk-1234567890abcdef1234567890\nnext")!;
     hasAll(clean, "[email]", "[path]", "[id]");
     noRe(clean, /alice@corp|\/Users\/alice|sk-1234567890|[\r\n]/);
-    ([["codex", "plus", "Plus"], ["codex", "unknown", undefined], [CC, "max", "Max"], [CC, "custom_org", undefined]] as const)
+    ([
+      ["codex", "plus", "Plus"], ["codex", "unknown", undefined], [CC, "max", "Max"], [CC, "custom_org", undefined],
+      [CC, "constructor", undefined], ["codex", "toString", undefined], ["constructor" as never, "pro", undefined],
+    ] as const)
       .forEach(([k, raw, exp]) => is(normalizeQuotaPlanLabel(k, raw), exp));
+    is(normalizeQuotaTimestampMs("2026-02-28T10:00:00Z"), 1772272800000);
+    for (const badTs of ["2026-02-31T10:00:00Z", "2026-02-29T10:00:00Z", "2026-04-31T08:00:00+08:00"]) {
+      is(normalizeQuotaTimestampMs(badTs), undefined);
+    }
     eq([formatQuotaCurrencyAmount(1250, "USD"), formatQuotaCurrencyAmount(500, "JPY")], ["$12.50", "¥500"]);
 
     const active = parseClaudeControlUsageResponse({

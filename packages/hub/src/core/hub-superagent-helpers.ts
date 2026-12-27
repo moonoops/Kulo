@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import type { ConversationId, EntryId, Harness, JsonObject, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "../ambient-model-service.js";
-import { AssistantDoc, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, plainJson, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
+import { AssistantDoc, hasMutedAssistantApp, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, plainJson, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
 import {
   BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BackstageBudgetDoc, claimExpiredBackstageDraftForRecoveryInTx,
   ensureBackstageBudgetState, grantBackstageDirectApiInTx, grantBackstageSubscriptionInTx,
@@ -294,7 +294,7 @@ export const areUsedSourcesValidInDocs = (
   stateDoc: Readonly<Parameters<typeof computeProactiveAuthEpoch>[1]>, topicId: string,
 ): boolean => sources.every((src) =>
   !isHealthAppId(src.sourceApp) && isAssistantAppActive(asstDoc, src.sourceApp)
-  && !asstDoc.mutedApps?.includes(src.sourceApp) && !asstDoc.mutedApps?.includes(src.sourceApp.split(":")[0]!)
+  && !hasMutedAssistantApp(asstDoc.mutedApps, src.sourceApp, src.sourceApp.split(":")[0])
   && computeProactiveAuthEpoch(asstDoc, stateDoc, topicId, src.sourceApp) === src.authEpoch
   && String(getObservedConnectorEpoch(harness, asstDoc, src.sourceApp)) === src.observedEpoch);
 

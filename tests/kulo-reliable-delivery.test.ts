@@ -37,8 +37,9 @@ import {
 import {
   CoordinatorEventEntry, KuloStateDoc,
   WorkerRecoveryEntry, WorkerRelayEntry,
-  recordProcessedCommand as recCmd,
+  ownRecordValue, recordProcessedCommand as recCmd,
 } from "../packages/hub/src/state.js";
+import { HubDeliveryCoordinator } from "../packages/hub/src/hub-delivery-coordinator.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { withHubTestAuth } from "./helpers/hub-auth.js";
 import {
@@ -1047,7 +1048,14 @@ describe("Durable Chat Interjections & Response Ownership", () => {
       return origProc(t, o);
     });
     const cs = await openCli(fx2);
-    vi.spyOn(fx2.hub, "hasSubmittedRequest").mockImplementationOnce(async () => (chk.resolve(), await ded.promise, false));
+    const origDeliv = fx2.hub.deliverClientMessage.bind(fx2.hub);
+    vi.spyOn(fx2.hub, "deliverClientMessage").mockImplementation(async (m, ...rest) => {
+      if (m.type !== "chat.send" || m.requestId !== "kept") return origDeliv(m, ...rest);
+      chk.resolve();
+      const r = await origDeliv(m, ...rest);
+      await ded.promise;
+      return r;
+    });
     cs.send({ type: "chat.send", topicId: "root", content: "keep-this", requestId: "kept" });
     await Promise.all([prep.promise, chk.promise]);
     cs.send({ type: "chat.abort", topicId: "root", requestId: "stop-kept" });
@@ -1055,6 +1063,7 @@ describe("Durable Chat Interjections & Response Ownership", () => {
     await cs.ack("stop-kept");
     ded.resolve();
     const keptAck = await cs.ack("kept");
+    expect(keptAck.deduplicated).toBeUndefined();
     await waitFor(async () => (await findReq(fx2.hub, "kept"))?.delivery === "paused");
     eq(stopCalls, 1);
 
@@ -1195,5 +1204,43 @@ describe("Durable Chat Interjections & Response Ownership", () => {
     const restH = new SearchEvidenceHistory();
     restH.remember(pref);
     eq([rc(restH.projectionEntries([pub(13, legP("p")), asst(14)])).responseIds.get(14), entFn.mock.calls.length], [10, 1]);
+  });
+
+  it("does not raise false 409 or true hasProcessedCommand for Object.prototype keys", async () => {
+    const fx = await openHub({ enableLocalEnv: false });
+    const coord = new HubDeliveryCoordinator(fx.hub.harness);
+    try {
+      for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+        eq(ownRecordValue({}, protoKey), undefined);
+        eq(await fx.hub.hasProcessedCommand(protoKey), false);
+        const ran = await coord.withDelivery(
+          delIntent({ type: "ticket.stop", ticketId: "T-NONE", commandId: protoKey }),
+          ctx,
+          async () => "admitted",
+          async () => "replayed",
+        );
+        eq(ran, "admitted");
+        const msg = chat(protoKey, `msg-${protoKey}`);
+        const res = await deliv(fx.hub, msg);
+        eq(Boolean(res.deduplicated), false);
+        await expDedup(fx.hub, msg);
+      }
+      eq(await fx.hub.hasProcessedCommand("hasOwnProperty"), false);
+      await commit(fx.hub, async (tx) => {
+        const st = await tx.doc(KuloStateDoc);
+        recCmd(st, "hasOwnProperty", "T-PROTO", "stop");
+      });
+      eq(await fx.hub.hasProcessedCommand("hasOwnProperty"), true);
+      await expect(
+        coord.withDelivery(
+          delIntent({ type: "ticket.stop", ticketId: "T-PROTO", commandId: "hasOwnProperty" }),
+          ctx,
+          async () => "admitted",
+          async () => "replayed",
+        ),
+      ).rejects.toMatchObject({ code: "request_intent_conflict", status: 409 });
+    } finally {
+      await coord.close();
+    }
   });
 });

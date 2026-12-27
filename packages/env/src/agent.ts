@@ -37,6 +37,10 @@ export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubR
   onSyncAvailable?: (notice: P.ClusterSyncAvailableNotification) => void;
   onStandbyWipe?: (reason: string) => void;
   onClusterHandover?: (directive: P.ClusterHandoverDirective) => void;
+  onRemoteUpdate?: (
+    request: P.RemoteDeviceUpdateRequest,
+    ctx: { signal: AbortSignal; reportStatus: (status: P.RemoteDeviceUpdateStatusReport) => void },
+  ) => Promise<P.RemoteDeviceUpdateResult>;
   onConnectionStateChange?: (registered: boolean, closeCode?: number) => void;
   onTransportFailure?: (wsUrl: string) => void;
   onLog?: (msg: string) => void;
@@ -60,6 +64,7 @@ export class KuloEnvAgent {
     trustMode: LEGACY_MODE as P.ExecutionTrustMode, connOn: false, resumeOn: false,
     graceT: undefined as NodeJS.Timeout | undefined, reg: false, ctrlQ: Promise.resolve(),
     stopped: false, retryN: 0, retryT: undefined as NodeJS.Timeout | undefined, connAt: 0,
+    remoteUpdateBusy: false,
   };
 
   get registered(): boolean { return this.#s.reg && isOpenWs(this.#s.ws); }
@@ -144,6 +149,10 @@ export class KuloEnvAgent {
   reconnectTransport(wsUrl: string, spkiSHA256?: string): void { this.#replaceTransport({ wsUrl, spkiSHA256 }, false); }
   sendSyncStatus(status: P.ClusterSyncStatus): void { if (this.registered) this.#send(this.#s.ws!, { type: "env.sync_status", status }); }
   sendRelayStatus(report: P.EnvRelayStatusReport): void { if (this.#s.ws && this.#isAct(this.#s.ws)) this.#send(this.#s.ws, { ...report, type: "env.relay_status" }); }
+  sendRemoteUpdateStatus(status: P.RemoteDeviceUpdateStatusReport): void {
+    if (status.state === "up-to-date" || status.state === "error") this.#s.remoteUpdateBusy = false;
+    if (this.registered) this.#send(this.#s.ws!, { type: "env.remote_update_status", status });
+  }
 
   #isCur(ws: WebSocket) { return ws === this.#s.ws && !this.#s.stopped; }
   #isAct(ws: WebSocket) { return this.#isCur(ws) && this.#s.reg; }
@@ -212,7 +221,7 @@ export class KuloEnvAgent {
       this.#s.retryN = 0;
       this.#lv.startWatch(ws);
       this.#lv.armProbeTimeout(ws, "Hub registration timed out");
-      this.#send(ws, buildPiEnvRegistration(this.#o, {
+      this.#send(ws, buildPiEnvRegistration({ ...this.#o, remoteUpdateCapable: Boolean(this.#o.onRemoteUpdate) }, {
         rootDir: this.#root, hubInstanceId: this.#s.hubId, activeStreams: this.#m.activeStates(),
         computerCapabilities: this.#v.computer.capabilities(),
       }));
@@ -335,6 +344,40 @@ export class KuloEnvAgent {
       case "hub.sync_available": return void this.#o.onSyncAvailable?.(msg.notice);
       case "hub.standby_wipe": return void this.#o.onStandbyWipe?.(msg.reason);
       case "hub.cluster_handover": return void this.#o.onClusterHandover?.(msg.directive);
+      case "hub.remote_update_request": return void this.#handleRemoteUpdate(ws, msg, sig);
+    }
+  }
+
+  async #handleRemoteUpdate(ws: WebSocket, msg: HubMsg<"hub.remote_update_request">, sig: AbortSignal) {
+    if (!this.#isLive(ws)) return;
+    const { requestId, request } = msg;
+    if (typeof requestId !== "string" || !requestId || requestId.length > 160) return;
+    const reply = (result: P.RemoteDeviceUpdateResult) => {
+      if (this.#isLive(ws)) this.#send(ws, { type: "env.remote_update_result", requestId, result });
+    };
+    if (!P.isRemoteDeviceUpdateRequest(request)) {
+      return reply({ status: "failed", errorCode: "update_unsupported", error: "远程升级请求参数无效。" });
+    }
+    if (!this.#o.onRemoteUpdate) {
+      return reply({ status: "failed", errorCode: "update_unsupported", error: "当前节点不支持远程升级。" });
+    }
+    if (!request.force && this.hasActiveExecution) {
+      return reply({ status: "failed", errorCode: "remote_tasks_running", error: "该设备上仍有任务正在执行，继续升级将中断任务。" });
+    }
+    if (this.#s.remoteUpdateBusy) {
+      return reply({ status: "failed", errorCode: "update_in_progress", error: "该设备正在执行升级，请稍候。" });
+    }
+    this.#s.remoteUpdateBusy = true;
+    try {
+      const result = await this.#o.onRemoteUpdate(request, {
+        signal: sig,
+        reportStatus: (st) => this.sendRemoteUpdateStatus(st),
+      });
+      if (result.status !== "accepted") this.#s.remoteUpdateBusy = false;
+      reply(result);
+    } catch (err) {
+      this.#s.remoteUpdateBusy = false;
+      reply({ status: "failed", errorCode: "update_failed", error: errMsg(err, "远程升级失败。").slice(0, 2000) });
     }
   }
 
