@@ -1,25 +1,29 @@
 import { act, StrictMode } from "react";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { deferred } from "../../../test/helpers/react-harness";
+import { resetMediaSession } from "../../kulo-api-rest";
 import { AssetImage, AssetImageGallery } from "./asset-preview";
 import { InlineDiagram } from "./inline-diagram";
 
-describe("chat image preview", () => {
+describe("chat image and diagram previews", () => {
   const dom = createDomHarness();
   beforeAll(() => dom.setup());
-  beforeEach(async () => {
-    dom.mockHttp({ "POST /api/media/session": { expiresAt: Date.now() + 600_000 } });
-    await dom.mount(<StrictMode><AssetImage image={{ src: "/api/uploads/photo", name: "photo.png" }} /></StrictMode>);
+  afterEach(async () => {
+    await dom.cleanup();
+    resetMediaSession();
   });
-  afterEach(() => dom.cleanup());
   afterAll(() => dom.teardown());
 
+  const mountImage = (src = "/api/uploads/photo") =>
+    dom.mount(<StrictMode><AssetImage image={{ src, name: "photo.png" }} /></StrictMode>);
+  const session = () => Response.json({ expiresAt: Date.now() + 600_000 });
   const thumbnail = () => dom.q<HTMLImageElement>(".kulo-chat-image-trigger img");
   const preview = () => dom.q<HTMLImageElement>(".kulo-chat-preview-image");
   const fail = (image: HTMLImageElement) => act(async () => { image.dispatchEvent(new Event("error")); });
 
   it("uses the original image dimensions when the load update runs after event dispatch", async () => {
+    await mountImage();
     await dom.click("预览图片：photo.png");
     const image = preview();
     expect(image.getAttribute("src")).toBe("/api/uploads/photo");
@@ -31,6 +35,8 @@ describe("chat image preview", () => {
   });
 
   it("keeps the thumbnail available while retrying a failed original in the preview", async () => {
+    dom.mockHttp({ "POST /api/media/session": session });
+    await mountImage();
     await dom.click("预览图片：photo.png");
     const original = preview();
     await fail(original);
@@ -42,6 +48,8 @@ describe("chat image preview", () => {
   });
 
   it("falls back to the original and lets the user retry in place if both requests fail", async () => {
+    dom.mockHttp({ "POST /api/media/session": session });
+    await mountImage();
     await fail(thumbnail());
     expect(thumbnail().getAttribute("src")).toBe("/api/uploads/photo");
     await fail(thumbnail());
@@ -55,12 +63,32 @@ describe("chat image preview", () => {
   it("waits for a fresh media session before falling back and ignores a superseded thumbnail", async () => {
     const refresh = deferred<Response>();
     dom.mockHttp({ "POST /api/media/session": () => refresh.promise });
+    await mountImage();
     await fail(thumbnail());
-    const pendingSrc = thumbnail().getAttribute("src");
-    await dom.mount(<StrictMode><AssetImage image={{ src: "/api/uploads/next", name: "next.png" }} /></StrictMode>);
-    await act(async () => refresh.resolve(Response.json({ expiresAt: Date.now() + 600_000 })));
-    expect(pendingSrc).toBe("/api/uploads/photo?variant=thumb");
-    expect(thumbnail().getAttribute("src")).toBe("/api/uploads/next?variant=thumb");
+    expect(thumbnail().getAttribute("src")).toBe("/api/uploads/photo?variant=thumb");
+    await mountImage("/api/uploads/next");
+    await mountImage();
+    await act(async () => refresh.resolve(session()));
+    expect(thumbnail().getAttribute("src")).toBe("/api/uploads/photo?variant=thumb");
+  });
+
+  it("keeps the retry action available if media renewal fails, without looping", async () => {
+    const calls = dom.mockHttp({ "POST /api/media/session": () => new Response(null, { status: 403 }) });
+    await mountImage();
+    await fail(thumbnail());
+    await fail(thumbnail());
+    expect(dom.named("重试")).toBeDefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does not refresh the Hub session for an external image", async () => {
+    const calls = dom.mockHttp({});
+    const url = "https://example.test/photo.png";
+    await mountImage(url);
+    await fail(thumbnail());
+    await dom.click("重试");
+    expect(thumbnail().getAttribute("src")).toBe(url);
+    expect(calls).toHaveLength(0);
   });
 
   it("does not replace the next image when an earlier retry completes", async () => {
@@ -76,7 +104,7 @@ describe("chat image preview", () => {
     await dom.click("下一张图片");
     const second = preview();
     expect(second.getAttribute("src")).toBe("/api/uploads/second");
-    await act(async () => refresh.resolve(Response.json({ expiresAt: Date.now() + 600_000 })));
+    await act(async () => refresh.resolve(session()));
     expect(preview() === second).toBe(true);
   });
 
@@ -84,7 +112,7 @@ describe("chat image preview", () => {
     const response = deferred<Response>();
     let attempts = 0;
     dom.mockHttp({
-      "POST /api/media/session": { expiresAt: Date.now() + 600_000 },
+      "POST /api/media/session": session,
       "HEAD /api/uploads/diagram/preview": () => ++attempts === 1 ? response.promise : new Response(null),
     });
     await dom.mount(<InlineDiagram asset={{
