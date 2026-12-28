@@ -1,7 +1,7 @@
 /* Plan C adaptive chat bubble layout, avatar rail, and breakout alignment. */
 :root {
   --kulo-chat-avatar-size: 40px;
-  --kulo-chat-avatar-gap: 9px;
+  --kulo-chat-avatar-gap: 6px;
 }
 
 .kulo-chat-row {
@@ -113,19 +113,24 @@
   }
 }
 
+.kulo-assistant-bubble,
+.kulo-chat-row .kulo-chat-user-text {
+  position: relative;
+  padding: 8px 13px;
+  border-radius: 16px;
+}
+
 /* Assistant adaptive bubble surface (text/markdown only; heavy cards break out cleanly). */
 .kulo-assistant-bubble {
+  --bubble-edge: var(--kulo-assistant-bubble-border, color-mix(in oklab, var(--foreground) 8%, transparent));
   width: fit-content;
   max-width: min(100%, 660px);
   min-width: 0;
-  position: relative;
-  padding: 8px 13px;
-  border-radius: 15px 15px 15px 5px;
   font-size: var(--kulo-text-body);
   line-height: var(--kulo-leading-body);
   background: var(--kulo-assistant-bubble-bg, var(--surface-secondary));
   color: var(--kulo-assistant-bubble-fg, var(--foreground));
-  border: 1px solid var(--kulo-assistant-bubble-border, color-mix(in oklab, var(--foreground) 8%, transparent));
+  border: 1px solid var(--bubble-edge);
   overflow-wrap: anywhere;
 }
 
@@ -171,12 +176,6 @@
   margin-block: 0;
 }
 
-.kulo-chat-row .kulo-chat-user-text {
-  position: relative;
-  padding: 8px 13px;
-  border-radius: 15px 15px 5px 15px;
-}
-
 /* Reserve only the end of the last line. Metadata stays out of copy, quotes and speech. */
 .kulo-bubble-time {
   display: inline-block;
@@ -213,43 +212,51 @@
 .kulo-chat-row[data-has-next-same] .kulo-assistant-bubble { border-bottom-left-radius: 7px; }
 
 @media (max-width: 650px) {
-  :root { --kulo-chat-avatar-size: 36px; --kulo-chat-avatar-gap: 7px; }
+  :root { --kulo-chat-avatar-size: 36px; }
   .kulo-chat-row :is(.kulo-chat-user-text, .kulo-assistant-bubble) { padding-inline: 10px; }
   .kulo-bubble-time { padding-inline-start: 7px; }
   .kulo-bubble-time::after { inset-inline-end: 10px; }
 }
 
-/* Only the last bubble points to its portrait, even in a run of short messages. */
-.kulo-chat-row .kulo-chat-user-text:has(> .kulo-bubble-time) { border-bottom-right-radius: 3px; }
-.kulo-chat-row :is(.kulo-assistant-bubble:has(> .kulo-bubble-time), .kulo-live-wait-pill) { border-bottom-left-radius: 3px; }
-.kulo-chat-row :is(.kulo-chat-user-text, .kulo-assistant-bubble):is(:has(> .kulo-bubble-time), .kulo-live-wait-pill)::before {
+/* The last bubble extends 5px toward the portrait, then rejoins the 16px corner. */
+.kulo-chat-row :is(.kulo-chat-user-text, .kulo-assistant-bubble):where(:has(> .kulo-bubble-time), .kulo-live-wait-pill)::before,
+.kulo-chat-row .kulo-assistant-bubble:where(:has(> .kulo-bubble-time), .kulo-live-wait-pill)::after {
   content: "";
   position: absolute;
   bottom: -1px;
-  width: 10px;
-  height: 12px;
+  width: 12px;
+  height: 16px;
   background: inherit;
-  clip-path: path("M 10 0 C 9 6 6 10 0 11.5 Q 4 12 10 12 Z");
+  clip-path: path("M5 0 V7 C5 10.85 3.3 13.65 0 16 C4.5 16 8.7 15.5 12 13.23 V0 Z");
   pointer-events: none;
 }
-.kulo-chat-row .kulo-assistant-bubble::before { left: -7px; }
-.kulo-chat-row .kulo-chat-user-text::before { right: -7px; transform: scaleX(-1); }
+/* Inset the fill so the assistant's 1px outline follows the entire curve. */
+.kulo-chat-row .kulo-assistant-bubble::before { left: -6px; background: var(--bubble-edge); }
+.kulo-chat-row .kulo-assistant-bubble::after {
+  left: -6px;
+  clip-path: path("M6 0 V7 C6 10.15 4.9 12.72 2.8 14.94 C6.5 14.72 9.45 13.9 12 12 V0 Z");
+}
+.kulo-chat-row .kulo-chat-user-text::before { right: -6px; transform: scaleX(-1); }
 
 .kulo-live-wait-pill { align-self: flex-start; }
 .kulo-live-wait-status {
   min-height: calc(var(--kulo-chat-font-size) * var(--kulo-chat-line-height));
   display: flex;
   align-items: center;
+  gap: var(--kulo-space-2);
   min-width: 0;
   color: color-mix(in srgb, currentColor 84%, transparent);
 }
 .kulo-live-wait-status .kulo-thinking-indicator {
   width: auto;
   height: 1em;
-  margin-inline-start: 8px;
   gap: 3px;
   color: inherit;
   perspective: none;
+}
+.kulo-live-wait-status > .kulo-thinking-indicator:only-child {
+  margin-inline: auto;
+  padding-inline: var(--kulo-space-2);
 }
 .kulo-live-wait-status .kulo-thinking-plane {
   width: 4px;

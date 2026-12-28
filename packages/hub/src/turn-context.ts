@@ -159,14 +159,21 @@ function locate(view: ContextView, messages: readonly Message[]) {
   return positions;
 }
 
+// A reset starts at the actual user message, not at the beginning of its
+// entry. Durable edits can prepend memory to that same entry. Keep the cut
+// across tool calls, later user turns and cache reuse until the head changes.
+function resetStart(head: ContextView["head"]) {
+  if (head && Handover.is(head) && head.data.revoked === true && head.head !== head.id) return head.head;
+}
+
 function project(messages: readonly Message[], positions: Map<number, number>, system: SystemMessage,
-  state: State, input: number, transient: string[], reset: boolean) {
+  state: State, input: number, transient: string[], start: number | undefined) {
   const output: Message[] = [system];
-  let visible = !reset;
+  let visible = start === undefined;
   for (const [index, message] of messages.entries()) {
     if (message.role === "system") continue;
     const id = positions.get(index);
-    if (id === input) visible = true;
+    if (id === start) visible = true;
     if (!visible) continue;
     if (id !== undefined) {
       const blocks = state.turns[id]?.blocks.map(b => b.text) ?? [];
@@ -230,7 +237,7 @@ export function leasedProjection(state: Readonly<State>, view: ContextView, cut:
   const system: SystemMessage = JSON.parse(state.baseline);
   if (system.sections?.kulo_private_note || system.sections?.kulo_staged_decision) return;
   const positions = locate({ ...view, entries: view.entries.slice(0, cut), contributions: view.contributions.slice(0, cut) }, messages);
-  const projected = project(messages, positions, system, state, -1, [], false);
+  const projected = project(messages, positions, system, state, -1, [], resetStart(view.head));
   const proof = fingerprint({ messages: projected });
   if (!proof.messageDigests.length || proof.systemHash !== lease.projection.systemHash || proof.toolsHash !== lease.projection.toolsHash
     || proof.messageDigests.some((d, i) => lease.projection!.messageDigests[i] !== d)) return;
@@ -348,10 +355,12 @@ export function createTurnContext(source: Source) {
     const signed = signedEnd(messages);
     const proofForReply = state.ephemeralTool ?? state.signed;
     const bound = boundReply(view, proofForReply, original, messages[signed]);
-    let broken = !bound && (!!state.ephemeralTool || signedPrefixChanged(original, messages));
+    const start = resetStart(view.head);
+    let broken = (start !== undefined && !activeIds.has(start))
+      || (!bound && (!!state.ephemeralTool || signedPrefixChanged(original, messages)));
     if (signed < 0) delete state.signed;
     if (state.signed && !live?.run?.turns) {
-      const prior = project(messages, positions, current, state, input, [], false);
+      const prior = project(messages, positions, current, state, input, [], start);
       hints.restore(state.signed.digest, prior);
       const projected = prior.slice(1);
       broken ||= signedEnd(projected) < state.signed.count || !matchesPrefix(projected, state.signed, bound && !state.ephemeralTool);
@@ -361,6 +370,7 @@ export function createTurnContext(source: Source) {
     if (reset && (!live?.run?.first || live.run.turns || messages.findLast(m => m.role !== "system")?.role === "toolResult")) {
       return invalidate(cid, ctx);
     }
+    const projectFrom = reset ? input : start;
     const fresh = !state.turns[input];
     const idle = natural && fresh && live?.run?.first === input && !live.run.turns && live.generation?.attempt === 1
       && !live.tools?.length && !live.compactions?.length && !inbox?.items.length;
@@ -387,7 +397,7 @@ export function createTurnContext(source: Source) {
       const pubs = await publicationContext(api, ctx, source.redact);
       if (pubs) pairs.push(["publications", pubs]);
       if (personal && liveNotes.size && model) {
-        const used = project(messages, positions, system, state, input, [], reset).reduce((n, m) => n + estimateMessageTokens(m), 0);
+        const used = project(messages, positions, system, state, input, [], projectFrom).reduce((n, m) => n + estimateMessageTokens(m), 0);
         const extra = [...pairs, ...liveNotes].map(([, text]) => text).join("\n\n");
         if (used + estimateMessageTokens({ role: "user", timestamp: 0, content: extra }) < model.contextWindow * 0.60) {
           pairs.push(...liveNotes);
@@ -455,7 +465,7 @@ export function createTurnContext(source: Source) {
         return closedKeys.every(k => active.has(k)) && (!previous || await previous(tx));
       };
     }
-    const output = project(messages, positions, system, state, input, transient, reset);
+    const output = project(messages, positions, system, state, input, transient, projectFrom);
     let compactedEvidenceInjected = false;
     // Stateless unsigned routes keep quotes at the summary boundary. Signed or
     // reasoning routes place ephemeral quotes immediately before the current

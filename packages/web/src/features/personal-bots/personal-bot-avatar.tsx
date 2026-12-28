@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type * as P from "@kulo/protocol";
 import { WorkspaceAvatar } from "../settings/workspace-avatar";
-import { ensureMediaSession, resolveAssetUrl } from "../../kulo-api";
+import { resolveAssetUrl } from "../../kulo-api";
+import { useImageRefresh } from "../../lib/use-image-refresh";
 import { KuloIcon } from "../../kulo-icon";
 import type { KuloIconName } from "../../kulo-icons";
 import { resolveImageThumbUrl } from "../chat/asset-preview";
@@ -130,6 +131,7 @@ export function PersonalBotAvatar({
   const catalogAvatar = !avatarUrl ? defaultAvatars[kind] : avatarUrl.startsWith(catalogPrefix) ? personalAvatarValue(avatarUrl) : undefined;
   const resolvedSrc = !preset && !catalogAvatar && avatarUrl ? resolveAssetUrl(avatarUrl) : "";
   const thumbSrc = resolvedSrc ? resolveImageThumbUrl(resolvedSrc) : "";
+  const refresh = useImageRefresh(resolvedSrc);
   const [imgState, setImgState] = useState<{ forUrl: string; useOriginal: boolean; failed: boolean }>({
     forUrl: resolvedSrc,
     useOriginal: false,
@@ -159,10 +161,7 @@ export function PersonalBotAvatar({
           className="h-full w-full object-cover"
           onError={() => {
             if (!cur.useOriginal && thumbSrc !== resolvedSrc) {
-              if (resolvedSrc.startsWith("/api/uploads/")) {
-                void ensureMediaSession(true).catch(() => undefined);
-              }
-              setImgState({ forUrl: resolvedSrc, useOriginal: true, failed: false });
+              refresh(() => setImgState({ forUrl: resolvedSrc, useOriginal: true, failed: false }));
             } else {
               setImgState({ forUrl: resolvedSrc, useOriginal: true, failed: true });
             }

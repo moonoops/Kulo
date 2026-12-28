@@ -58,10 +58,24 @@ describe("bubble groups and response handoff", () => {
     expect(document.querySelectorAll(".kulo-bubble-time")).toHaveLength(2);
   });
 
+  it("keeps a single untimed indicator when a bubble alternates between waiting and thinking", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    await mount([], waiting);
+    const dots = one(".kulo-live-wait-pill .kulo-thinking-indicator");
+    expect(dots?.children).toHaveLength(3);
+    expect(dots?.getAttribute("aria-label")).toBe("思考中");
+    for (const streamingThinking of [undefined, "检查中", ""]) {
+      await mount([], { ...waiting, streamingThinking });
+      expect(one(".kulo-live-wait-status")?.textContent).toBe("");
+      expect(one(".kulo-live-wait-pill [role=status]")).toBe(dots);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
   it.each([false, true])("hands a wait directly to a complete reply, including reduced motion (%s)", async reduced => {
     if (reduced) document.documentElement.dataset.reduceMotion = "true";
     await mount([], waiting);
-    expect(one(".kulo-live-wait-pill [role=status]")?.textContent).toBe("思考中");
+    expect(one(".kulo-live-wait-pill [role=status]")).not.toBeNull();
     expect(animations.some(a => a.frames[0]?.transform)).toBe(!reduced);
     animations.length = 0;
     await mount([reply], { ...waiting });
@@ -88,7 +102,7 @@ describe("bubble groups and response handoff", () => {
     expect(document.querySelectorAll(".kulo-assistant-bubble")).toHaveLength(1);
     expect(animations.some(a => a.frames[0]?.transform)).toBe(false);
     await mount([reply], { ...waiting, activeTools: [{ name: "read", callId: "1" }] });
-    expect(one(".kulo-live-wait-pill")).not.toBeNull();
+    expect(one(".kulo-live-wait-pill [role=status]")?.textContent).toBe("正在读取文件");
   });
 
   it("protects independent members, retries and separate responses when a snapshot arrives", async () => {

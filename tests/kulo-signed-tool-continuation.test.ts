@@ -94,6 +94,52 @@ it.each([false, true])("checks the cited source again in a batched turn (revoked
   expect(captures.at(-1)!.requestJson).not.toMatch(/浅蓝信封|OpaqueThought1/);
 });
 
+it.each([false, true])("keeps a reset at the same user message across tools and later turns (history quote: %s)", async quote => {
+  const { hub, captures } = await transportFixture(i => {
+    if (i === 1) return respond(i, "kulo_history_read", reasoning(i), { recent: 3 });
+    if (i === 3) return respond(i, "tool_search", reasoning(i), { query: "kulo_status" });
+    // A default status can include private member work that is removed on the next turn.
+    // Use the agenda variant to exercise an unchanged signed follow-up as well.
+    if (i === 4) return respond(i, "kulo_status", reasoning(i), quote ? {} : { action: "agenda" });
+    return respond(i, undefined, reasoning(i));
+  });
+  const memory = hub.memoryRuntime.builtinMemory;
+  if (!memory.isEffectiveActive()) await memory.setEnabled(true, (await memory.getStateView()).revision);
+  vi.spyOn(memory.history, "evidence").mockImplementation(async (_cid, _target, query) =>
+    quote && query.includes("北岸展厅") ? frame("TemporaryExcerpt") : undefined);
+  const cv = hub.rootConversation;
+  const send = async (text: string) => {
+    const result = await sendAndWait(hub, text);
+    await cv.waitForIdle(BG);
+    return result.status;
+  };
+  expect(await send("查看最近三条历史消息")).toBe("done");
+  expect(captures).toHaveLength(2);
+  await memory.store.retain({
+    callerRole: "router", bank: "private", scopeKind: "global", source: "tool", sourceId: "north-hall",
+    evidenceLevel: "user_decision", category: "fact", content: "北岸展厅的展览安排编号是 NorthHall-574。",
+  });
+  const status = await send("请检查北岸展厅的展览安排和工具状态");
+  const view = await cv.context(BG);
+  const user = view.entries.find(KuloUserEntry.is)!;
+  expect(view.head).toMatchObject({ kind: "kulo.topic.handover", head: user.id, data: { revoked: true } });
+  expect(JSON.stringify(view.contributions)).toContain("NorthHall-574");
+  expect(captures[2]!.requestJson).toContain("请检查北岸展厅");
+  expect(captures[2]!.requestJson).not.toMatch(/TemporaryExcerpt|NorthHall-574|OpaqueThought[12]/);
+  expect((await hub.getTopicView("root")).live.runFailure?.detail).toBeUndefined();
+  expect(status).toBe("done");
+  expect(captures).toHaveLength(5);
+  expect(await send("继续核对下一项")).toBe("done");
+  expect((await cv.context(BG)).head?.id).toBe(view.head!.id);
+  const inputs = captures.slice(2).map(c => JSON.parse(c.requestJson!).input);
+  for (const input of inputs) {
+    expect(JSON.stringify(input)).toContain("请检查北岸展厅");
+    expect(JSON.stringify(input)).not.toMatch(/TemporaryExcerpt|NorthHall-574|OpaqueThought[12]|查看最近三条/);
+  }
+  for (const i of [1, 2]) expect(inputs[i].slice(0, inputs[i - 1].length)).toEqual(inputs[i - 1]);
+  expect(JSON.stringify(inputs.at(-1))).toContain("Done 5");
+});
+
 it("rejects an edit to the projected prefix during a signed tool round even with unchanged permissions", async () => {
   const { hub, captures } = await transportFixture(i => i === 1
     ? respond(i, "kulo_memory_retain", reasoning(i), { content: "会议在周二。" })

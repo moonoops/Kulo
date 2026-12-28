@@ -4,6 +4,7 @@ import { type KuloSettingsView } from "@kulo/protocol";
 import { errMsg, kuloRest, ensureMediaSession, resolveAssetUrl } from "../kulo-api";
 import { useI18n } from "../kulo-i18n";
 import { KuloIcon } from "../kulo-icon";
+import { useImageRefresh } from "../lib/use-image-refresh";
 import { syncPresentationAvatar } from "./avatar-sync";
 import { CatAvatar } from "./cat-avatar";
 import {
@@ -47,6 +48,7 @@ export function UserAvatar({
     failed: false,
   });
   const cur = loadState.src === src ? loadState : { src, activeSrc: src, retried: false, retryKey: 0, failed: false };
+  const refresh = useImageRefresh(src);
 
   useEffect(() => {
     if (custom && effective.startsWith("/api/uploads/")) {
@@ -74,9 +76,9 @@ export function UserAvatar({
       return;
     }
     if (custom && effective.startsWith("/api/uploads/") && !cur.retried) {
-      void ensureMediaSession(true)
-        .then(() => setLoadState({ src, activeSrc: src, retried: true, retryKey: cur.retryKey + 1, failed: false }))
-        .catch(() => setLoadState({ src, activeSrc: src, retried: true, retryKey: cur.retryKey, failed: true }));
+      refresh((renewed) => setLoadState({
+        src, activeSrc: src, retried: true, retryKey: cur.retryKey + (renewed ? 1 : 0), failed: !renewed,
+      }));
       return;
     }
     if (!cur.failed) setLoadState({ src, activeSrc: cur.activeSrc, retried: true, retryKey: cur.retryKey, failed: true });

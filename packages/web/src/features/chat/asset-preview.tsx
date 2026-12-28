@@ -6,11 +6,12 @@ import {
   type ComponentType, type KeyboardEvent, type PointerEvent,
 } from "react";
 import { AppModal } from "../../components/ui-primitives";
-import { ensureMediaSession, resolveAssetUrl } from "../../kulo-api";
+import { resolveAssetUrl } from "../../kulo-api";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { KuloMarkdown } from "../../kulo-markdown";
 import { useAbortableResource } from "../../lib/async-hooks";
+import { useImageRefresh } from "../../lib/use-image-refresh";
 import { CodeBlock } from "./code-block";
 import {
   desktopFileBridge, downloadFileAsset, filePreviewKind, isOversizedOfficeFile, movePreview,
@@ -61,21 +62,17 @@ export const safeContentUrl = (v: string, allowBlob = false) =>
     : (v.startsWith("/") && !v.startsWith("//")) || /^https?:\/\//i.test(v) || (allowBlob && /^blob:https?:\/\//i.test(v)) ? v : undefined;
 export const resolveImageThumbUrl = (url: string) => (/^\/api\/uploads\/[^/?#]+$/.test(url) ? `${url}?variant=thumb` : url);
 
-const refreshUpload = (src: string | undefined, onDone?: () => void) =>
-  src?.startsWith("/api/uploads/") ? void ensureMediaSession(true).catch(() => undefined).finally(onDone) : onDone?.();
-
 export function AssetImage({ image, onPreviewImage, count }: { image: PreviewableImage; onPreviewImage?: (i: PreviewableImage) => void; count?: number }) {
   useI18n();
   const src = safeContentUrl(image.src, true);
   const thumb = src ? resolveImageThumbUrl(src) : undefined;
   const [load, setLoad] = useState(() => initialAssetImageLoadState(src));
   const [preview, setPreview] = useState<PreviewableImage | null>(null);
-  const activeSrc = useRef(src);
-  activeSrc.current = src;
+  const refresh = useImageRefresh(src);
   useLayoutEffect(() => setLoad((c) => normLoad(c, src)), [src]);
   const eff = normLoad(load, src);
   const displaySrc = resolveAssetImageDisplaySrc(src, thumb, eff);
-  const retry = () => refreshUpload(src, () => void (activeSrc.current === src && setLoad((c) => transitionAssetImageRetry(c, src))));
+  const retry = () => refresh(() => setLoad((c) => transitionAssetImageRetry(c, src)));
   return (
     <span className="kulo-chat-image">
       {displaySrc && !eff.failed ? (
@@ -84,8 +81,8 @@ export function AssetImage({ image, onPreviewImage, count }: { image: Previewabl
             key={`${displaySrc}:${eff.attempt}`} src={displaySrc} alt={image.name} width={image.width} height={image.height} loading="lazy" decoding="async"
             onError={() => {
               const out = transitionAssetImageError(eff, src, thumb);
-              setLoad(out.next);
-              if (!out.fellBackToOriginal) refreshUpload(src);
+              if (out.fellBackToOriginal && eff.attempt === 0) refresh(() => setLoad(out.next));
+              else setLoad(out.next);
             }}
           />
           {count !== undefined && count > 0 && <span className="kulo-chat-image-count">+{count}</span>}
@@ -135,6 +132,7 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
   const gallery = shown?.gallery?.length ? shown.gallery : shown ? [shown] : [];
   const current = gallery[index] ?? shown;
   const src = current ? safeContentUrl(current.src, true) : undefined;
+  const refresh = useImageRefresh(image ? src : undefined);
   const fit = view.natural ? fitPreviewScale(view.natural, vp) : 1;
   const scale = view.scale ?? fit;
   const lim = view.natural ? previewPanLimits(view.natural, vp, scale) : { x: 0, y: 0 };
@@ -179,8 +177,8 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
   const updatePan = (e: PointerEvent<HTMLDivElement>) => {
     const d = refs.current.drag;
     if (!d || d.id !== e.pointerId || !view.natural) return;
-    const nat = view.natural;
-    setView((v) => ({ ...v, pan: constrainPreviewPan({ x: d.pan.x + e.clientX - d.x, y: d.pan.y + e.clientY - d.y }, nat, vp, scale) }));
+    const pan = constrainPreviewPan({ x: d.pan.x + e.clientX - d.x, y: d.pan.y + e.clientY - d.y }, view.natural, vp, scale);
+    setView((v) => ({ ...v, pan }));
   };
   const onStageKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!ready) return;
@@ -226,11 +224,11 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
                     <img
                       key={`${src}:${view.attempt}`} className="kulo-chat-preview-image" src={src} alt={current?.name ?? tr("图片", "Image")} draggable={false} data-ready={ready || undefined}
                       style={{ width: view.natural?.width, height: view.natural?.height, transform: `translate(calc(-50% + ${view.pan.x}px), calc(-50% + ${view.pan.y}px)) scale(${scale})` }}
-                      onLoad={(e) => setView((v) => ({ ...v, natural: { width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight }, loaded: true }))}
-                      onError={() => {
-                        setView((v) => ({ ...v, failed: true, loaded: false }));
-                        refreshUpload(src);
+                      onLoad={(e) => {
+                        const { naturalWidth: width, naturalHeight: height } = e.currentTarget;
+                        setView((v) => ({ ...v, natural: { width, height }, loaded: true }));
                       }}
+                      onError={() => setView((v) => ({ ...v, failed: true, loaded: false }))}
                     />
                     {!ready && <span role="status">{tr("加载中…", "Loading…")}</span>}
                   </>
@@ -246,7 +244,7 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
               )}
               <div className="kulo-chat-preview-tools" role="group" aria-label={tr("图片缩放", "Image zoom")}>
                 {src && view.failed && (
-                  <Button size="sm" variant="secondary" onPress={() => refreshUpload(src, () => setView((v) => ({ ...v, failed: false, attempt: v.attempt + 1 })))}>
+                  <Button size="sm" variant="secondary" onPress={() => refresh(() => setView((v) => ({ ...v, failed: false, attempt: v.attempt + 1 })))}>
                     {tr("重试", "Retry")}
                   </Button>
                 )}

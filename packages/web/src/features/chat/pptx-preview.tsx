@@ -191,7 +191,8 @@ export default function PptxPreview({ asset, onPreviewImage }: { asset: ChatAtta
     if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if ((e.key === "ArrowLeft" && page > 1) || (e.key === "ArrowRight" && page < total)) {
       e.preventDefault();
-      setPage((cur) => cur + (e.key === "ArrowLeft" ? -1 : 1));
+      const step = e.key === "ArrowLeft" ? -1 : 1;
+      setPage((cur) => Math.max(1, Math.min(total, cur + step)));
     }
   };
 

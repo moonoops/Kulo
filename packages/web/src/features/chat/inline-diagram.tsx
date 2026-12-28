@@ -222,15 +222,15 @@ export function InlineDiagram({ asset, fallbackText }: { asset: ChatAttachment; 
         <div className="kulo-inline-diagram-expand">
           <Button ref={expandBtnRef} size="sm" variant="ghost" isIconOnly aria-label={tr(`放大查看：${title}`, `Expand diagram: ${title}`)} onPress={() => patch({ near: true, large: true })}><KuloIcon name="maximize" size={16} /></Button>
         </div>
-        {st.previewError ? (
+        <div className={st.previewError ? undefined : "kulo-inline-diagram-stage"} ref={setInlineStage} style={st.previewError ? undefined : stageStyle} hidden={st.large} />
+      </figure>
+      {mount && createPortal(
+        st.previewError ? (
           <div className="kulo-inline-diagram-fallback" role="alert">
             <p className="kulo-inline-diagram-fallback-text">{fallbackText || title}</p>
             <Button size="sm" variant="secondary" onPress={() => setSt((c) => ({ ...c, attempt: c.attempt + 1 }))}>{tr("重试", "Retry")}</Button>
           </div>
-        ) : <div className="kulo-inline-diagram-stage" ref={setInlineStage} style={stageStyle} hidden={st.large} />}
-      </figure>
-      {mount && !st.previewError && createPortal(
-        <>
+        ) : <>
           {!st.ready && <div className="kulo-inline-diagram-placeholder" aria-hidden="true" />}
           {st.previewUrl && (
             <iframe key={st.attempt} ref={iframeRef} className="kulo-inline-diagram-frame" data-ready={st.ready ? "true" : "false"} title={title} sandbox="allow-scripts" referrerPolicy="no-referrer" src={st.previewUrl} onLoad={() => {

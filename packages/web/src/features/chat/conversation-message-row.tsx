@@ -195,30 +195,29 @@ export function KuloLiveWaitRow({ live, topicKey, showProcess, bubbleMode = fals
   waitRef?: RefObject<HTMLDivElement | null>; bubbleSender?: ReactNode;
   live: LiveStreamState; topicKey: string; showProcess: boolean; bubbleMode?: boolean;
 }) {
-  const { t } = useI18n();
-  const waiting = Boolean(live.busy && !live.streamingText && !live.retrying && !live.activeTools.length && !live.streamingThinking?.trim());
+  const { language } = useI18n();
+  const hasAction = Boolean(live.retrying || live.activeTools.length);
+  const showTimer = !bubbleMode && live.busy && !live.streamingText && !hasAction && !live.streamingThinking?.trim();
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
-    if (!waiting) return setElapsed(0);
+    if (!showTimer) return setElapsed(0);
     const t0 = Date.now();
     const id = setInterval(() => setElapsed(Math.floor((Date.now() - t0) / 1000)), 1000);
     return () => clearInterval(id);
-  }, [waiting, topicKey]);
-  const st = resolveLiveWaitStatus(live, { elapsedSeconds: elapsed, showProcess });
+  }, [showTimer, topicKey]);
   if (bubbleMode) {
-    const label = live.retrying || live.activeTools.length || st.elapsedSuffix
-      ? st.label?.replace(/…$/, "") : t("思考中", "Thinking");
+    const label = hasAction ? resolveLiveWaitStatus(live, { showProcess, language }).label?.replace(/…$/, "") : null;
     return (
       <div ref={waitRef} className="kulo-assistant-bubble kulo-live-wait-pill">
         {bubbleSender}
         <div className="kulo-live-wait-status">
-          <span role="status" aria-live="polite" className="truncate">{label}</span>
-          {st.elapsedSuffix && <span aria-hidden="true" className="shrink-0 tabular-nums">{st.elapsedSuffix}</span>}
-          <KuloThinkingIndicator decorative />
+          {label && <span role="status" aria-live="polite" className="truncate">{label}</span>}
+          <KuloThinkingIndicator decorative={Boolean(label)} />
         </div>
       </div>
     );
   }
+  const st = resolveLiveWaitStatus(live, { elapsedSeconds: elapsed, showProcess, language });
   return (
     <div ref={waitRef} className="flex items-center gap-2.5 py-2 text-xs text-muted">
       <KuloThinkingIndicator decorative={Boolean(st.label)} />

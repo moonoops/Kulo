@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { getReducedContentMotion, listenAll, useReducedContentMotion } from "../features/chat/message-motion";
 import { ensureMediaSession, resolveAssetUrl } from "../kulo-api";
+import { useImageRefresh } from "../lib/use-image-refresh";
 import {
   CAT_NATIVE_FRAME_SIZE, CAT_SHEET_GRID, CAT_SHEET_URLS,
   getAnimalAvatar, getCatAppearance, getCatAppearanceCrop, isCustomAvatarUrl,
@@ -62,6 +63,7 @@ function ImageMascotAvatar({
   });
   const [reacting, setReacting] = useState(false);
   const cur = loadState.src === src ? loadState : { src, activeSrc: src, retried: false, retryKey: 0 };
+  const refresh = useImageRefresh(src);
   const still = !animated || reduced || getReducedContentMotion();
 
   useEffect(() => {
@@ -117,9 +119,9 @@ function ImageMascotAvatar({
       return;
     }
     if (kind === "custom" && src.startsWith("/api/uploads/") && !cur.retried) {
-      void ensureMediaSession(true)
-        .then(() => setLoadState({ src, activeSrc: src, retried: true, retryKey: cur.retryKey + 1 }))
-        .catch(() => setLoadState({ src, activeSrc: src, status: "error", retried: true, retryKey: cur.retryKey }));
+      refresh((renewed) => setLoadState({
+        src, activeSrc: src, retried: true, retryKey: cur.retryKey + (renewed ? 1 : 0), status: renewed ? undefined : "error",
+      }));
       return;
     }
     setLoadState({ src, activeSrc: cur.activeSrc, status: "error", retried: true, retryKey: cur.retryKey });
