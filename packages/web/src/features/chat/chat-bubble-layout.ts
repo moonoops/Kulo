@@ -1,5 +1,5 @@
 /** Pure helpers for Plan C adaptive bubble layout: Markdown breakout splitting & consecutive message grouping. */
-import type { WorkspaceAuthor } from "@kulo/protocol";
+import type { ChatDisplayItem, WorkspaceAuthor } from "@kulo/protocol";
 
 export const sameResponseAuthor = (a?: WorkspaceAuthor, b?: WorkspaceAuthor) =>
   a?.id === b?.id && a?.thinkingLevelOverride === b?.thinkingLevelOverride &&
@@ -106,20 +106,25 @@ export function splitBubbleMarkdownSegments(text: string): BubbleMarkdownSegment
   return segments;
 }
 
-/**
- * Computes consecutive same-speaker grouping flags so adjacent bubbles from the
- * same participant share a compact spacing rhythm and omit duplicate avatars.
- */
-export function resolveChatGroupFlags(
-  speakers: ReadonlyArray<"user" | "assistant" | "system">,
-): ChatGroupFlags[] {
-  return speakers.map((speaker, idx) => {
-    if (speaker === "system") return { continued: false, hasNextSame: false };
-    const prev = idx > 0 ? speakers[idx - 1] : undefined;
-    const next = idx + 1 < speakers.length ? speakers[idx + 1] : undefined;
-    return {
-      continued: prev === speaker,
-      hasNextSame: next === speaker,
-    };
+export type BubbleSpeaker = Pick<ChatDisplayItem, "role" | "author" | "createdAt">;
+const CONTINUATION_MS = 5 * 60_000;
+
+function sameGroup(a: BubbleSpeaker, b: BubbleSpeaker): boolean {
+  if (a.role !== b.role || (a.role !== "user" && a.role !== "assistant")) return false;
+  if (!sameResponseAuthor(a.author, b.author) || a.author?.name !== b.author?.name || a.author?.avatar !== b.author?.avatar) return false;
+  const start = a.createdAt, end = b.createdAt;
+  return start !== undefined && end !== undefined && end >= start && end - start <= CONTINUATION_MS &&
+    new Date(start).getDate() === new Date(end).getDate();
+}
+
+/** Group only adjacent visible messages. A null entry is an intervening card or event. */
+export function resolveChatGroupFlags(rows: readonly (BubbleSpeaker | null)[]): ChatGroupFlags[] {
+  let continued = false;
+  return rows.map((row, i) => {
+    const next = rows[i + 1];
+    const hasNextSame = Boolean(row && next && sameGroup(row, next));
+    const flags = { continued, hasNextSame };
+    continued = hasNextSame;
+    return flags;
   });
 }

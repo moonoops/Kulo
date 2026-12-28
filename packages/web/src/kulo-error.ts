@@ -48,6 +48,8 @@ const EN_STATIC: Partial<Record<FriendlyErrorKind, readonly [string, string]>> =
   multimodal_unsupported: ["This model does not support images", "The selected model cannot process image input. Choose a model with image support in Models, then retry."],
   context_overflow: ["Conversation exceeds the model's context limit",
     "This topic's messages or attachments exceed the model's context window. Start a new topic or choose a model with a larger context window."],
+  context_invalidated: ["Kulo could not verify the conversation context",
+    "Kulo stopped this reply to avoid using unverified content. Send your original message again."],
   rate_limit: ["Too many model requests", "The model channel reached its rate or concurrency limit. Wait a moment, then retry."],
   gateway_unavailable: ["Model gateway unavailable or timed out",
     "The model gateway could not be reached reliably, or the upstream response timed out. Retry shortly. If this continues, check the gateway URL and network in Models."],

@@ -131,7 +131,7 @@ function AssistantMessage({ item, agentName, connected, onAssistantItemAction, b
     <>
       {bubble ? (
         <div className="kulo-chat-row" data-role="assistant" data-bubble="true">
-          <SenderAvatar name={agentName} continued={continued}>
+          <SenderAvatar name={agentName} spacer={continued}>
             <CatAvatar appearance={cat.appearance} animated={false} state="idle" className="kulo-chat-cat-avatar" />
           </SenderAvatar>
           <div className="kulo-chat-row-body">

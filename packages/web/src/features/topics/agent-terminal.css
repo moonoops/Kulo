@@ -3,7 +3,8 @@
 .kulo-agent-profile[data-calling="true"] { border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); background: var(--kulo-list-background); }
 .kulo-agent-profile-header {
   --profile-trigger: 48px;
-  --profile-inset: var(--kulo-space-1);
+  /* Center the 48px picker on the same axis as the 32px navigation portraits. */
+  --profile-inset: calc(var(--kulo-nav-leading) - (var(--profile-trigger) - 32px) / 2);
   display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; min-width: 0; border-radius: var(--kulo-list-radius);
   background: color-mix(in srgb, var(--foreground) 4%, transparent); transition: background-color 100ms var(--ease-out);
 }
@@ -24,12 +25,15 @@
 .kulo-agent-profile-overview {
   grid-area: 1 / 1; display: flex; width: 100%; min-width: 0; height: auto; min-height: calc(var(--profile-trigger) + var(--kulo-space-2) * 2);
   justify-content: flex-start; align-items: center; gap: var(--kulo-control-gap);
-  padding: var(--kulo-space-3); padding-inline-start: calc(var(--profile-inset) * 2 + var(--profile-trigger)); text-align: left;
+  padding: var(--kulo-space-3); padding-inline-start: calc(var(--kulo-nav-leading) + 32px + var(--kulo-nav-avatar-gap)); text-align: left;
 }
-.kulo-agent-profile-avatar { width: 40px; height: 40px; flex: none; }
+.kulo-agent-profile-avatar { width: 44px; height: 44px; flex: none; }
 .kulo-agent-profile-header[data-call-view] { --profile-trigger: 48px; --profile-inset: var(--kulo-space-3); }
 .kulo-agent-profile-header[data-call-view] .kulo-agent-profile-avatar { width: var(--profile-trigger); height: var(--profile-trigger); }
-.kulo-agent-profile-header[data-call-view] .kulo-agent-profile-overview { min-height: calc(var(--profile-trigger) + var(--profile-inset) * 2); }
+.kulo-agent-profile-header[data-call-view] .kulo-agent-profile-overview {
+  min-height: calc(var(--profile-trigger) + var(--profile-inset) * 2);
+  padding-inline-start: calc(var(--profile-inset) * 2 + var(--profile-trigger));
+}
 @media (min-height: 640px) {
   .kulo-agent-profile-header[data-call-view="audio"] { --profile-trigger: 88px; }
 }

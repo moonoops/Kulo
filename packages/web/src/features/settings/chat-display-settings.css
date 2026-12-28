@@ -69,6 +69,8 @@
   min-width: 0;
 }
 
+.kulo-chat-preview-card[data-chat-style="bubble"] { gap: var(--kulo-space-4); }
+
 .kulo-chat-preview-user {
   display: flex;
   justify-content: flex-end;

@@ -3,7 +3,9 @@ import { threadSendKey, type ChatDisplayItem, type LiveStreamState } from "@kulo
 import { translate as tr } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "./asset-preview";
+import { BubbleTime } from "./bubble-meta";
 import { sameResponseAuthor, splitBubbleMarkdownSegments } from "./chat-bubble-layout";
+import { revealReply, type ReplyReveal } from "./reply-motion";
 import type { ChatViewItem } from "./reliable-outbox";
 import "./chat-bubbles.css";
 import "./chat-ui.css";
@@ -190,27 +192,28 @@ export function useMessageEntryMotion(conversationKey: string, messages: readonl
   return (item: ChatViewItem): boolean => tracked.current.fresh.has(messageMotionKey(item)) || newMessageIds.has(item.id);
 }
 
-export function MessageMotion({ animateEntry = false, scopeKey, className = "", as = "div", children }: {
-  animateEntry?: boolean; scopeKey?: string | number; className?: string; as?: "div" | "article"; children: ReactNode;
+export function MessageMotion({ animateEntry = false, scopeKey, reveal, className = "", as = "div", children }: {
+  animateEntry?: boolean; scopeKey?: string | number; reveal?: ReplyReveal; className?: string; as?: "div" | "article"; children: ReactNode;
 }) {
   const ref = useRef<HTMLElement>(null);
-  const reduced = useReducedContentMotion();
-  const entered = useRef<{ key: string | number | undefined; done: boolean }>({ key: scopeKey, done: false });
   useLayoutEffect(() => {
-    if (entered.current.key !== scopeKey) entered.current = { key: scopeKey, done: false };
-    if (entered.current.done) return;
-    entered.current.done = true;
     const node = ref.current;
-    if (!animateEntry || !node || reduced || getReducedContentMotion() || typeof node.animate !== "function") return;
-    const anim = node.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "translateY(0)" }], { duration: 180, easing: "ease-out" });
+    if (!node || typeof node.animate !== "function") return;
+    const reduced = getReducedContentMotion();
+    if (reveal) return revealReply(node, reveal, reduced);
+    if (!animateEntry) return;
+    const frames = reduced ? [{ opacity: .25 }, { opacity: 1 }]
+      : [{ opacity: .15, transform: "translateY(5px)" }, { opacity: 1, transform: "translateY(0)" }];
+    const anim = node.animate(frames, { duration: reduced ? 140 : 200, easing: "ease-out" });
     return () => anim.cancel();
-  }, [scopeKey, animateEntry, reduced]);
+    // Entry belongs to this message/phase, never to a changed token or unread flag.
+  }, [scopeKey]);
   return createElement(as, { ref, className: `kulo-message-motion${className ? ` ${className}` : ""}` }, children);
 }
 
 const STREAM_CONTAINERS = new Set(["UL", "OL", "BLOCKQUOTE"]);
 
-export function StreamingMessage({ text, onPreviewImage, bubbleMode = false }: { text: string; onPreviewImage?: (image: PreviewableImage) => void; bubbleMode?: boolean }) {
+export function StreamingMessage({ text, onPreviewImage, bubbleMode = false, bubbleSender }: { bubbleSender?: ReactNode; text: string; onPreviewImage?: (image: PreviewableImage) => void; bubbleMode?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const rt = useRef({ seen: new WeakSet<Element>(), running: new Set<Animation>(), count: 0, last: null as Element | null });
   const reduced = useReducedContentMotion();
@@ -222,13 +225,15 @@ export function StreamingMessage({ text, onPreviewImage, bubbleMode = false }: {
     const md = markdowns && markdowns.length ? markdowns[markdowns.length - 1]! : null;
     if (!md) return;
     const r = rt.current;
+    // The wrapping message handles the first paragraph, including reduced motion.
+    const initial = !r.last;
     const last = md.lastElementChild;
     if (md.childElementCount === r.count && last === r.last && !STREAM_CONTAINERS.has(last?.tagName ?? "")) return;
     Object.assign(r, { count: md.childElementCount, last });
     const animate = (node: Element) => {
       if (r.seen.has(node)) return;
       r.seen.add(node);
-      if (typeof node.animate !== "function") return;
+      if (initial || typeof node.animate !== "function") return;
       const anim = node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: "ease-out" });
       r.running.add(anim);
       void anim.finished.then(() => r.running.delete(anim), () => r.running.delete(anim));
@@ -250,7 +255,9 @@ export function StreamingMessage({ text, onPreviewImage, bubbleMode = false }: {
       <div ref={ref} className="kulo-streaming-message kulo-chat-bubble-stack">
         {segments.map((seg, idx) => (
           <div key={idx} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+            {idx === 0 && bubbleSender}
             <KuloMarkdown text={seg.text} streaming onPreviewImage={onPreviewImage} />
+            {idx === segments.length - 1 && seg.kind === "prose" && <BubbleTime />}
           </div>
         ))}
       </div>

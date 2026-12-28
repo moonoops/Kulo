@@ -12,7 +12,7 @@ import { ErrAlert, icon, TopicRow, type TopicRowProps } from "./topic-row";
 import { mergeSavedTopic } from "./topic-tree";
 import "./topic-navigation.css";
 
-const sidebarAvatarSize = 26;
+const sidebarAvatarSize = 32;
 
 export function AgentNavigation({ agents, activeId, activity, notices }: {
   notices?: ReadonlyMap<string, { attentionCount: number; failureCount: number }>;

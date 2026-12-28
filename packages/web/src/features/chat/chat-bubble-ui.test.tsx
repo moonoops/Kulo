@@ -73,8 +73,23 @@ describe("Plan C adaptive bubble markdown splitting & grouping", () => {
     expect(segments).toEqual([{ kind: "prose", text: refMd }]);
   });
 
+  it("groups for at most five minutes, without crossing cards, local midnight or a change of member", () => {
+    const start = new Date(2026, 11, 28, 23, 54).getTime();
+    const row = { role: "assistant" as const, author: { id: "a", name: "A" }, createdAt: start };
+    const end = { ...row, createdAt: start + 300_000 };
+    const next = { ...row, createdAt: start + 360_000 };
+    const joins = (...rows: Parameters<typeof resolveChatGroupFlags>[0]) => resolveChatGroupFlags(rows).map(f => f.continued);
+    expect(joins(row, end, next)).toEqual([false, true, false]);
+    expect(joins(row, null, end)).toEqual([false, false, false]);
+    for (const override of [{ createdAt: start + 300_001 }, { createdAt: undefined }, { createdAt: start - 1 },
+      { author: { id: "b", name: "A" } }, { author: { ...row.author, thinkingLevelOverride: "high" } }]) {
+      expect(joins(row, { ...end, ...override })).toEqual([false, false]);
+    }
+  });
+
   it("groups consecutive same-speaker rows and resets on system notes", () => {
-    expect(resolveChatGroupFlags(["user", "user", "assistant", "assistant", "system", "assistant"])).toEqual([
+    const roles = ["user", "user", "assistant", "assistant", "system_note", "assistant"] as const;
+    expect(resolveChatGroupFlags(roles.map((role, createdAt) => ({ role, createdAt })))).toEqual([
       { continued: false, hasNextSame: true },
       { continued: true, hasNextSame: false },
       { continued: false, hasNextSame: true },
@@ -312,6 +327,7 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
       "kulo-chat-cat-avatar",
     ]);
 
+    expect(defaultHtml.match(/class="kulo-bubble-time"/g)).toHaveLength(2);
     saveChatDisplayPreferences({ chatStyle: "document", userBubbleColor: "indigo", assistantBubbleColor: "sage" });
     const docHtml = ssr(<AppearanceModule settings={makeSettings()} />);
     has(docHtml, ["我的气泡颜色", "对话样式预览", "好的，阿卡！"], ["Agent 气泡颜色", "kulo-assistant-bubble"]);

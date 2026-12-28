@@ -127,14 +127,21 @@ describe("Antigravity 1.6 structured MCP permission", () => {
     }
   });
 
-  it("requires a plain read query to return a local missing-action hint", () => {
-    const check = (args: Record<string, unknown>) => decideMainBrainPermission({
+  it("allows local missing-action hints for empty memory arguments or a plain read query only", () => {
+    const check = (args: unknown, overrides: Partial<MainBrainPermissionRequest> = {}) => decideMainBrainPermission({
       ...request, enabledMcpTools: ["kulo_memory"], title: "MCP Tool kulo_memory",
       rawInput: { ...rawInput, ToolName: "kulo_memory", Arguments: args },
+      ...overrides,
     });
+    expect(check({})).toMatchObject({ allow: true, choiceId: once.id });
+    for (const overrides of [{ enabledMcpTools: [] }, { choices: [always, reject] },
+      { rawInput: { ServerName: "other", ToolName: "kulo_memory", Arguments: {} } }]) {
+      expect(check({}, overrides)).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
+    }
     expect(check({ query: "trip" })).toMatchObject({ allow: true, choiceId: once.id });
     expect(check({ query: "trip", after: "2025-01-01", before: "2025-06-01" })).toMatchObject({ allow: true, choiceId: once.id });
-    for (const args of [{}, { query: "" }, { query: "trip", after: "today" }, { query: "trip", content: "store" }, { query: "trip", limit: 21 }]) {
+    for (const args of [null, undefined, [], "", { action: "" }, { content: "store" }, { query: "" },
+      { query: "trip", after: "today" }, { query: "trip", content: "store" }, { query: "trip", limit: 21 }]) {
       expect(check(args)).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
     }
   });

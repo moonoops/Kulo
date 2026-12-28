@@ -15,7 +15,7 @@ import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { PersonalityDoc, type PersonalityState } from "./personality-doc.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState } from "./summary-source-doc.js";
 
-export const CONTEXT_AUTHORITY_CHANGED = "本轮上下文授权已变更，已停止请求。请重新发送。";
+export { CONTEXT_AUTHORITY_CHANGED } from "@kulo/protocol";
 const digest = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex");
 
 function memoryAuthority(memory?: Readonly<BuiltinMemoryDocState>, personality?: Readonly<PersonalityState>) {

@@ -515,7 +515,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "history_recent(limit?) once/chat,history_search(query,cursor?),history_read(ref),recall(query|YYYY-MM-DD range),retain(content,no secrets/health). Max 3-4 calls.", O({
+  kulo_memory: T("kulo_memory", "Always set action. history_recent(limit?) once/chat,history_search(query,cursor?),history_read(ref),recall(query|YYYY-MM-DD range),retain(content,no secrets/health). Max 3-4 calls.", O({
     action: E(["recall", "retain", "history_recent", "history_search", "history_read"]),
     query: { ...S(3000, 0), description: "Nonblank for history_search. Omit for history_recent." },
     content: S(16_000), budget: E(["low", "mid", "high"]),
@@ -665,6 +665,9 @@ const readRefMistake = O({
 }, ["action"]);
 export function memoryReadInputHint(name: string, args: unknown): string | undefined {
   if (name !== "kulo_memory" || !isObj(args)) return;
+  if (Object.keys(args).length === 0) {
+    return 'No memory was read or written. Set action explicitly. If history is enabled, use {"action":"history_recent"} for a recap of this chat or action=history_search with query for a topic. Otherwise answer from context. Do not repeat earlier work.';
+  }
   if (args.action === undefined && nonBlank(args.query)
     && Object.keys(args).every(k => ["query", "limit", "sort", "after", "before"].includes(k))
     && [args.after, args.before].every(x => x === undefined || (typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)))

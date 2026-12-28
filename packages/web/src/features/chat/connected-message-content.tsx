@@ -13,11 +13,12 @@ import { useAbortableResource } from "../../lib/async-hooks";
 import { McpAppFrame } from "../genui/mcp-app-frame";
 import { deviceApi } from "../settings/device-api";
 import { AssetImageGallery, type PreviewableImage } from "./asset-preview";
+import { BubbleTime } from "./bubble-meta";
 import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import { CodeBlock } from "./code-block";
 import { canEditMemberEffort, MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import { MediaMessage } from "./media-message";
-import { MessageActions, MessageReply } from "./message-actions";
+import { formatMessageTime, MessageActions, MessageReply } from "./message-actions";
 import { MessageSources } from "./message-sources";
 import { deviceInvitationCopies, type IssuedInvitation } from "./use-chat-submission";
 import { ContentPresence } from "./message-motion";
@@ -155,7 +156,8 @@ function MentionedText({ text, mentions }: { text: string; mentions: NonNullable
   return nodes;
 }
 
-export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false }: {
+export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, bubbleSender, bubbleTime }: {
+  bubbleSender?: ReactNode; bubbleTime?: ReactNode;
   item: ChatDisplayItem; readOnly?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
   renderUiPart?: (part: Extract<MessagePart, { type: "ui" }>) => ReactNode;
   renderMcpAppPart?: (part: Extract<MessagePart, { type: "mcp-app" }>) => ReactNode;
@@ -174,11 +176,12 @@ export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, r
 
   const renderGroup = (group: ContentGroup) => {
     const part = group.parts[0]!;
+    const last = group === groups.at(-1) && !sources && item.sourceDeviceKind !== "watchos";
     if (part.type === "markdown") {
       if (item.role === "user") return (
         <div className="mc-user-message kulo-chat-user-text">
           {!readOnly && item.workspaceMentions?.length && part.text === item.text
-            ? <MentionedText text={part.text} mentions={item.workspaceMentions} /> : part.text}
+            ? <MentionedText text={part.text} mentions={item.workspaceMentions} /> : part.text}{last && bubbleTime}
         </div>
       );
       if (bubbleMode && item.role === "assistant") {
@@ -188,7 +191,9 @@ export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, r
           <div className="kulo-chat-bubble-stack">
             {segments.map((seg, idx) => (
               <div key={`${part.partId}:seg:${idx}`} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+                {group === groups[0] && idx === 0 && !item.replyTo && bubbleSender}
                 <KuloMarkdown text={seg.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />
+                {last && idx === segments.length - 1 && seg.kind === "prose" && bubbleTime}
               </div>
             ))}
           </div>
@@ -205,6 +210,7 @@ export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, r
 
   return (
     <div className="kulo-chat-content" data-role={item.role}>
+      {(item.replyTo || groups[0]?.parts[0]?.type !== "markdown") && bubbleSender}
       {item.replyTo && <MessageReply reply={item.replyTo} onNavigateReply={onNavigateReply} />}
       {rows.map((row) => (
         <ContentPresence key={row.group.id} present={row.present} animateEntry={row.animateEntry} onExited={() => setSnap((prev) => ({ ...prev, rows: prev.rows.filter((c) => c.group.id !== row.group.id || c.present) }))}>
@@ -299,19 +305,27 @@ function ConnectedCard({ part, connected, readOnly, conversationKey, onAdjust, o
   );
 }
 
-export function ConnectedMessageContent({ connected = true, readOnly, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, ...rest }: {
+export function ConnectedMessageContent({ connected = true, readOnly, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, bubbleName, hasNextSame, ...rest }: {
+  bubbleName?: string; bubbleSender?: ReactNode; hasNextSame?: boolean;
   item: ChatDisplayItem; connected?: boolean; readOnly?: boolean; conversationKey?: string; deliveryScope?: string;
   onPreviewImage?: (image: PreviewableImage) => void; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void;
   animateEntry?: boolean; contentOnly?: boolean; trailingContent?: ReactNode; bubbleMode?: boolean;
   onReply?: (reply: ChatReplyReference) => void; onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply?: (messageId: number) => void;
 }) {
+  const stamp = bubbleMode && !contentOnly && !trailingContent && !hasNextSame && formatMessageTime(rest.item.createdAt);
   const content = (
     <MessageContent
       {...rest} readOnly={readOnly} conversationKey={conversationKey} bubbleMode={bubbleMode}
+      bubbleTime={stamp && <BubbleTime label={stamp.label} />}
       renderDeviceInvitation={readOnly ? undefined : (p) => <DeviceInvitationCopy key={`${deliveryScope ?? ""}:${conversationKey}:${p.hubId}`} hubId={p.hubId} hubName={p.hubName} partId={p.partId} connected={connected} deliveryScope={deliveryScope} />}
       renderUiPart={(p) => <ConnectedCard part={p} readOnly={readOnly} connected={connected} conversationKey={conversationKey} onPreviewImage={rest.onPreviewImage} onAdjust={onAdjust} />}
       renderMcpAppPart={readOnly ? undefined : (p) => <McpAppFrame key={p.partId} partId={p.partId} mcpApp={p.mcpApp} fallbackText={p.fallbackText} connected={connected} conversationKey={conversationKey} />}
     />
   );
-  return contentOnly ? <>{content}{trailingContent}</> : <MessageActions item={rest.item} onReply={readOnly ? undefined : onReply} onSideQuestion={readOnly ? undefined : onSideQuestion} showFooter={!trailingContent}>{content}{trailingContent}</MessageActions>;
+  return contentOnly ? <>{content}{trailingContent}</> : (
+    <MessageActions item={rest.item} bubbleName={bubbleMode ? bubbleName : undefined}
+      onReply={readOnly ? undefined : onReply} onSideQuestion={readOnly ? undefined : onSideQuestion} showFooter={!trailingContent}>
+      {content}{trailingContent}
+    </MessageActions>
+  );
 }

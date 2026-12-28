@@ -467,11 +467,11 @@ export type ScriptedModelsHandle = ReturnType<typeof createScriptedModels>;
 export type HubApiClient = ReturnType<typeof createHubApiClient>;
 export type HubFixture = Awaited<ReturnType<typeof createHubFixture>>;
 
-export function respond(id: number, tool?: string, reasoning?: object) {
+export function respond(id: number, tool?: string, reasoning?: object, args?: Record<string, unknown>) {
   const text = "Done " + id;
   const item = tool
     ? { type: "function_call", id: "fc_" + id, call_id: "call_" + id, name: tool,
-        arguments: JSON.stringify(tool === "web_search" ? { query: "fixture" } : {}) }
+        arguments: JSON.stringify(args ?? (tool === "web_search" ? { query: "fixture" } : {})) }
     : { type: "message", id: "msg_" + id, role: "assistant", content: [{ type: "output_text", text }] };
   const response = { id: "resp_" + id, status: "completed", output: reasoning ? [reasoning, item] : [item],
     usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } };

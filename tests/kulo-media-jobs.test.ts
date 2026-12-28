@@ -1771,7 +1771,7 @@ describe("media thumbnails, execution publication, inspection, and cat artwork",
         "kulo-agent-profile-avatar"),
       cssSz("../packages/web/src/components/cat-picker.css", "kulo-cat-picker-thumbnail"),
         Math.min(...CAT_APPEARANCES.map(({ id }) => getCatAppearanceCrop(id)[2])),
-    ], [24, 24, 24, 6, 64, 40, 64, 276]);
+    ], [24, 24, 24, 6, 64, 44, 64, 276]);
     CAT_APPEARANCES.forEach((a, i) => {
       const crop = getCatAppearanceCrop(a.id);
       eq(man.appearanceCrops[i], { id: a.id, crop, pixelRatio: crop[2] / 64 });

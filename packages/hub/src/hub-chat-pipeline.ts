@@ -20,7 +20,7 @@ import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { createTopicTitleJob, assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManager, type WatchedTopicCache } from "./hub-topic-manager.js";
 import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
-import { apiAdmissionScope, CONTEXT_AUTHORITY_CHANGED } from "./native-memory-scope.js";
+import { apiAdmissionScope } from "./native-memory-scope.js";
 import { assertAssistantAllowed, assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, withEffort, type CheckAssistantModel } from "./topic-assistant.js";
 import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, recordOrdinaryRelay, relayAssistantForRequest } from "./scheduler-relay.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
@@ -645,7 +645,7 @@ export class HubChatPipeline {
       if (Number(c.conversation.id) !== cid) return;
       if (this.#brain()?.getLiveOverlay?.(cid)?.runFailure) return this.#cancelWaiting(tid, cid, batch, ctx);
       if (c.live.runFailure) {
-        if (c.live.runFailure.detail === CONTEXT_AUTHORITY_CHANGED) return this.#cancelWaiting(tid, cid, batch, ctx);
+        if (P.isContextCheckFailure(c.live.runFailure.detail)) return this.#cancelWaiting(tid, cid, batch, ctx);
         return;
       }
       const conv = c.conversation;

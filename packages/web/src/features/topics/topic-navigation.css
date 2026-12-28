@@ -24,7 +24,7 @@
   padding: 0;
 }
 .kulo-topic-tree .kulo-topic-row[data-tree="topic"] .kulo-topic-select { padding-inline-start: 0; }
-.kulo-topic-tree .kulo-topic-label { gap: var(--kulo-control-gap); }
+.kulo-topic-tree .kulo-topic-label { gap: var(--kulo-nav-avatar-gap); }
 .kulo-topic-tree .kulo-topic-state { width: auto; grid-template-columns: auto auto; }
 .kulo-topic-tree .kulo-topic-state-slot:empty { display: none; }
 

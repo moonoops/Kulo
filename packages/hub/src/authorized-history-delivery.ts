@@ -1,5 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
-import { GenerationTask, hook, type HookApi, type TaskId } from "@earendil-works/pi-durable";
+import { GenerationTask, hook, type ConversationId, type HookApi } from "@earendil-works/pi-durable";
 import type { AuthorizedHistory } from "./authorized-history.js";
 import { extractContentText, messageUsesTool } from "./builtin-memory-entries.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -10,7 +10,9 @@ const revoked = "本次查询的历史权限已变更，原话已不可用，请
 /** A search may finish before another tool, or the user may revoke a grant
  * during generation. Retain only opaque handles for the lifetime of this run. */
 export function historyDeliveryGuard(get: () => AuthorizedHistory) {
-  const pending = new Map<TaskId, Set<string>>();
+  // Generation tasks change at every tool boundary. A conversation has one
+  // live run, and onRunEnd also covers failure and cancellation.
+  const pending = new Map<ConversationId, Set<string>>();
   const valid = async (api: HookApi, ctx: Context, refs: Set<string>) => {
     try {
       await get().validateReferences(+api.conversationId, refs, ctx);
@@ -24,7 +26,7 @@ export function historyDeliveryGuard(get: () => AuthorizedHistory) {
   };
   return hook(GenerationTask, {
     beforeRequest: async ({ messages }, api, ctx) => {
-      const refs = pending.get(api.taskId) ?? new Set<string>();
+      const refs = pending.get(api.conversationId) ?? new Set<string>();
       const current = messages.findLastIndex(m => m.role === "user");
       for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i]!;
@@ -37,11 +39,11 @@ export function historyDeliveryGuard(get: () => AuthorizedHistory) {
         }
       }
       if (!refs.size) return;
-      pending.set(api.taskId, refs);
+      pending.set(api.conversationId, refs);
       if (!await valid(api, ctx, refs)) return { messages: [{ role: "user" as const, content: revoked, timestamp: api.now() }] };
     },
     afterResponse: async (answer, api, ctx) => {
-      const refs = pending.get(api.taskId);
+      const refs = pending.get(api.conversationId);
       if (!refs || await valid(api, ctx, refs)) return;
       // Suppress both the answer and any follow-on tool calls derived from it.
       answer.content = [{ type: "text", text: revoked }];
@@ -50,6 +52,6 @@ export function historyDeliveryGuard(get: () => AuthorizedHistory) {
       delete answer.errorMessage;
       delete answer.responseId;
     },
-    afterRun: (_result, api) => { pending.delete(api.taskId); return undefined; },
+    onRunEnd: (_end, api) => { pending.delete(api.conversationId); },
   });
 }

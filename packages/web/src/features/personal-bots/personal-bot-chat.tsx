@@ -9,6 +9,7 @@ import { KuloComposer, type DraftAttachment, type PreviewableImage } from "../..
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
+import { BubbleTime, bubbleActionEvents } from "../chat/bubble-meta";
 import { resolveChatGroupFlags, splitBubbleMarkdownSegments } from "../chat/chat-bubble-layout";
 import { useChatDisplayPreferences } from "../chat/chat-display-preferences";
 import { ConversationScene } from "../chat/conversation-scene";
@@ -69,6 +70,8 @@ function PersonalBotMessageRow({
   const { t } = useI18n();
   const { copied, copy } = useClipboardCopy((message) => toast.danger(message));
   const ts = formatMessageTime(msg.createdAt);
+  const clock = bubbleMode && !hasNextSame && ts && <BubbleTime label={ts.label} />;
+  const events = bubbleMode ? bubbleActionEvents : undefined;
 
   if (msg.direction === "system") {
     return (
@@ -82,10 +85,10 @@ function PersonalBotMessageRow({
     const name = userName || t("我", "Me");
     const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
     const userContent = (
-      <div className="kulo-message-with-actions" data-role="user">
+      <div {...events} className="kulo-message-with-actions" data-role="user">
         <div className="kulo-chat-content" data-role="user">
           <div className="flex w-full max-w-full flex-col items-end gap-1">
-            <div className="mc-user-message kulo-chat-user-text">{msg.text}</div>
+            <div className="mc-user-message kulo-chat-user-text">{msg.text}{clock}</div>
             {statusNote && (
               <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
                 <span
@@ -100,6 +103,7 @@ function PersonalBotMessageRow({
         </div>
         {(ts || msg.text) && (
           <div className="kulo-message-footer">
+            {bubbleMode && <span className="kulo-bubble-by">{name}</span>}
             {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
             {msg.text && (
               <div className="kulo-message-actions">
@@ -128,10 +132,9 @@ function PersonalBotMessageRow({
         {bubbleMode ? (
           <div className="kulo-chat-row" data-role="user" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
             <div className="kulo-chat-row-body">
-              <span className="kulo-chat-sender" aria-hidden={!continued}>{name}</span>
               {userContent}
             </div>
-            <SenderAvatar name={name} continued={continued}><UserAvatar avatar={userAvatar} name={name} size={32} /></SenderAvatar>
+            <SenderAvatar name={name} spacer={hasNextSame}><UserAvatar avatar={userAvatar} name={name} size={40} /></SenderAvatar>
           </div>
         ) : userContent}
       </div>
@@ -144,7 +147,7 @@ function PersonalBotMessageRow({
 
   const botArticle = (
     <article className="flex w-full min-w-0 flex-col gap-2.5">
-      <div className="kulo-message-with-actions" data-role="assistant">
+      <div {...events} className="kulo-message-with-actions" data-role="assistant">
         <div className="kulo-chat-content" data-role="assistant">
           {bubbleSegments ? (
             <div className="kulo-chat-bubble-stack">
@@ -159,6 +162,7 @@ function PersonalBotMessageRow({
                     <h3 className="kulo-section-title kulo-assistant-bubble-title">{msg.title}</h3>
                   )}
                   <KuloMarkdown text={seg.text} onPreviewImage={onPreviewImage} />
+                  {idx === bubbleSegments.length - 1 && seg.kind === "prose" && !msg.artifacts?.length && !msg.actionUrl && clock}
                 </div>
               ))}
             </div>
@@ -201,6 +205,7 @@ function PersonalBotMessageRow({
         </div>
         {(ts || copyPayload) && (
           <div className="kulo-message-footer">
+            {bubbleMode && <span className="kulo-bubble-by">{botName}</span>}
             {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
             {copyPayload && (
               <div className="kulo-message-actions">
@@ -244,11 +249,10 @@ function PersonalBotMessageRow({
     >
       {bubbleMode ? (
         <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
-          <SenderAvatar name={botName} continued={continued}>
-            <PersonalBotAvatar kind={bot.agentKind} name={botName} avatarUrl={bot.avatarUrl} size={32} />
+          <SenderAvatar name={botName} spacer={hasNextSame}>
+            <PersonalBotAvatar kind={bot.agentKind} name={botName} avatarUrl={bot.avatarUrl} size={40} />
           </SenderAvatar>
           <div className="kulo-chat-row-body">
-            <span className="kulo-chat-sender" aria-hidden={!continued}>{botName}</span>
             {botArticle}
           </div>
         </div>
@@ -362,7 +366,9 @@ export function PersonalBotChatView({
     ? [...messages, ...pendingMessages]
     : messages;
   const groupFlags = useMemo(
-    () => resolveChatGroupFlags(displayMessages.map((m) => (m.direction === "user" ? "user" : m.direction === "system" ? "system" : "assistant"))),
+    () => resolveChatGroupFlags(displayMessages.map((m) => ({
+      role: m.direction === "user" ? "user" : m.direction === "system" ? "system_note" : "assistant", createdAt: m.createdAt,
+    }))),
     [displayMessages],
   );
 

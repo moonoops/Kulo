@@ -2,7 +2,7 @@ import { isValidElement, type ComponentProps, type ReactNode } from "react";
 import { renderToStaticMarkup as ssr } from "react-dom/server";
 import { Button, Disclosure, ListBox, SearchField, TextArea, TextField, toast } from "@heroui/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientToHubMessage, ConversationSearchPage } from "@kulo/protocol";
+import { CONTEXT_AUTHORITY_CHANGED, type ClientToHubMessage, type ConversationSearchPage } from "@kulo/protocol";
 import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import * as rh from "../../../test/helpers/react-harness";
 import { kuloRest } from "../../kulo-api";
@@ -278,6 +278,29 @@ describe("ChatToolStepList disclosure toggle", () => {
 
 describe("KuloTurnErrorCard recovery and clipboard", () => {
   const base = () => ({ modelId: "gemini-4-neon", retrying: false, onRetry: vi.fn(), onOpenModelSettings: vi.fn(), onDismiss: vi.fn()});
+  const legacyContextError = "本轮上下文授权已变更，已停止请求。请重新发送。";
+
+  it.each([
+    ["zh-CN", "上下文校验未通过", "重新发送原消息", "关闭"],
+    ["en", "verify the conversation context", "Send your original message again", "Close"],
+  ] as const)("asks for a fresh message after a context check fails (%s)", (lang, title, action, dismiss) => {
+    setLanguage(lang);
+    for (const detail of [CONTEXT_AUTHORITY_CHANGED, legacyContextError]) {
+      const descriptor = describeLocalizedKuloError({ reason: "model_error", detail });
+      mo(descriptor, { kind: "context_invalidated", retryable: false, suggestModelSettings: false, isUserAbort: false });
+      const html = ssr(<KuloTurnErrorCard {...base()} descriptor={descriptor} />);
+      for (const text of [title, action, dismiss]) expect(html).toContain(text);
+      expect(html).not.toMatch(/>重试<|>Retry<|模型设置|Open model settings|网关|gateway|授权已变更/i);
+    }
+  });
+
+  it("does not confuse gateway errors quoting the context error with a local stop", () => {
+    mo(describeLocalizedKuloError({ rawMessage: CONTEXT_AUTHORITY_CHANGED }), { kind: "context_invalidated" });
+    for (const detail of [`502 ${legacyContextError}`, `502 ${JSON.stringify({ error: { message: CONTEXT_AUTHORITY_CHANGED } })}`]) {
+      const descriptor = describeLocalizedKuloError({ reason: "model_error", detail });
+      mo(descriptor, { kind: "gateway_unavailable", statusCode: 502, retryable: true, suggestModelSettings: true });
+    }
+  });
 
   it.each([["zh-CN" as const, "复制", "复制失败，请选择文字复制", { reason: "model_error", detail: "502" },
       { clipboard: { writeText: vi.fn(() => Promise.reject(new Error("denied"))) } },], [

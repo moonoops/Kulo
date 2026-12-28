@@ -192,8 +192,9 @@
 
 .kulo-sidebar {
   --kulo-navigation-row-height: var(--kulo-control-height-compact); --kulo-topic-row-height: var(--kulo-control-height-compact);
-  --kulo-nav-entry-height: max(40px, var(--kulo-navigation-row-height));
-  --kulo-nav-leading: 22px;
+  --kulo-nav-entry-height: 46px;
+  --kulo-nav-leading: 18px;
+  --kulo-nav-avatar-gap: 10px;
   --kulo-nav-selection: var(--surface-tertiary);
 }
 .kulo-navigation-footer-action { height: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); min-height: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); font-weight: 500; }

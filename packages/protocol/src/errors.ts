@@ -1,10 +1,15 @@
 import { EXTERNAL_CLIENT_KIND_LABELS, parseMainBrainProviderId } from "./external-agents.js";
 import { isRecord } from "./zod-common.js";
 
+export const CONTEXT_AUTHORITY_CHANGED = "本轮上下文校验未通过，已停止请求。请重新发送。";
+const LEGACY_CONTEXT_AUTHORITY_CHANGED = "本轮上下文授权已变更，已停止请求。请重新发送。";
+export const isContextCheckFailure = (detail?: string) =>
+  detail === CONTEXT_AUTHORITY_CHANGED || detail === LEGACY_CONTEXT_AUTHORITY_CHANGED;
+
 export type FriendlyErrorKind =
   | "user_abort" | "upstream_disabled" | "auth" | "quota" | "forbidden"
   | "model_not_found" | "image_payload_invalid" | "multimodal_unsupported"
-  | "context_overflow" | "rate_limit" | "gateway_unavailable" | "turn_limit"
+  | "context_overflow" | "context_invalidated" | "rate_limit" | "gateway_unavailable" | "turn_limit"
   | "interrupted" | "unknown";
 export interface FriendlyErrorInput { reason?: string; detail?: string; rawMessage?: string; modelId?: string; provider?: string }
 export interface FriendlyErrorDescriptor {
@@ -192,6 +197,11 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
     ...(info.statusCode !== undefined ? { statusCode: info.statusCode } : {}), ...(customRaw ? { rawDetail: customRaw } : {}),
   });
 
+  // Durable reports local context checks as model errors too. Only match the
+  // exact Hub detail, never a quoted message in an upstream error payload.
+  if ((!reason || reason === "model_error") && isContextCheckFailure(sourceText)) {
+    return make("context_invalidated", "本轮上下文校验未通过", "为避免使用未经确认的对话内容，Kulo 已停止本轮回复。请重新发送原消息。", false, false, null);
+  }
   if (reason === "turn_limit") {
     const steps = parseTurnLimitStepCount(input);
     return make("turn_limit", "已达到单轮执行步数上限", steps !== undefined ? `本轮已执行 ${steps} 步，为避免长时间空转已自动暂停。点击「继续生成」即可接着往下执行。` : "为避免循环调用，本轮已自动暂停。点击「继续生成」即可接着往下执行。", true, false);

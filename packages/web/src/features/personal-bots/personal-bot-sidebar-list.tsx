@@ -51,7 +51,7 @@ function PersonalBotSidebarRow({
         className="kulo-personal-bot-select"
         onPress={onSelect}
       >
-        <PersonalBotAvatar kind={bot.agentKind} name={name} avatarUrl={bot.avatarUrl} size={26} />
+        <PersonalBotAvatar kind={bot.agentKind} name={name} avatarUrl={bot.avatarUrl} size={32} />
         <span className="min-w-0 flex-1 truncate text-left">{name}</span>
         {unread > 0 && <span className="kulo-personal-bot-unread">{unread > 99 ? "99+" : unread}</span>}
         <span className="kulo-personal-bot-nav-status" title={brand} aria-hidden="true">

@@ -368,6 +368,10 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
           name: "kulo_dispatch",
         args: { goal: "check repo", target_device: "macbook" } }],]);
 
+    expect(validateMainBrainToolArguments("kulo_memory", {})).toBe(false);
+    const empty = await rpc(11, "tools/call", { name: "kulo_memory", arguments: {} });
+    expect(empty.body.result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("action") }] });
+    expect(mcpCalls).toHaveLength(1);
     await rpc(5, "tools/call", {
       name: "kulo_memory", arguments: { action: "history_search", query: "notes", limit: 30, role: "user" },
     });
@@ -1529,6 +1533,42 @@ async function createMbFx(opts: {
       vw: (tid = "root") => viewOf(hub, tid),};}
 
 describe("ACP Main Brain Hub end-to-end integration", () => {
+  it("keeps the same Antigravity turn open to correct empty memory arguments without replaying the chat", async () => {
+    const pending = def<FakeAcpTurnContext>();
+    const f = await createMbFx({ onAcpTurn: turn => pending.resolve(turn) });
+    const recent = vi.spyOn(f.hub.memoryRuntime.builtinMemory.history, "recent");
+    await f.send("回顾一下这段对话");
+    const turn = await pending.promise;
+    const invoke = async (id: number, args: Record<string, unknown>) => {
+      const toolCallId = `memory-${id}`;
+      f.acp.emit({
+        jsonrpc: "2.0", id: toolCallId, method: "session/request_permission",
+        params: {
+          sessionId: turn.sessionId,
+          toolCall: { toolCallId, kind: "execute", name: "call_mcp_tool", title: "MCP Tool kulo_memory",
+            rawInput: { ServerName: "kulo-brain", ToolName: "kulo_memory", Arguments: args } },
+          options: [{ optionId: "once", kind: "allow_once", name: "Allow once" },
+            { optionId: "deny", kind: "reject_once", name: "Deny" }],
+        },
+      });
+      const permission = await wf(() => f.acp.sent.find(m => m.id === toolCallId));
+      expect(permission.result).toMatchObject({ outcome: { outcome: "selected", optionId: "once" } });
+      return (await turnMcp(turn, id, "kulo_memory", args)).body.result;
+    };
+    expect(await invoke(1, {})).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/action.*history_recent/) }] });
+    expect(recent).not.toHaveBeenCalled();
+    const corrected = await invoke(2, { action: "history_recent", limit: 8 });
+    expect(corrected).toMatchObject({ content: [{ type: "text", text: expect.stringContaining('"matches"') }] });
+    expect(corrected).not.toHaveProperty("isError", true);
+    expect(recent).toHaveBeenCalledTimes(1);
+    done(turn, "目前还没有更早的消息。");
+    const view = await f.waitR("目前还没有更早的消息");
+    expect(view.live.runFailure).toBeUndefined();
+    expect(view.messages.map(m => [m.role, m.text])).toEqual([["user", "回顾一下这段对话"], ["assistant", "目前还没有更早的消息。"]]);
+    expect(f.acp.seenPrompts).toHaveLength(1);
+    expect(f.api()).toBe(0);
+  });
+
   it("streams ACP turns (W1.1), retries idempotently (B2), MCP tools (W1.3), UI cards, API reset",
     async () => {
     const liveLog: LiveStreamState[] = [];

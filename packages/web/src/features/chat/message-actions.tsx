@@ -9,6 +9,7 @@ import { useUserProfilePreferences } from "../../components/user-profile-prefere
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useVoiceWorkspace } from "../voice/voice-context";
+import { bubbleActionEvents } from "./bubble-meta";
 import { listenAll, useClipboardCopy } from "./message-motion";
 import "./chat-ui.css";
 
@@ -70,7 +71,7 @@ export function MessageReply({ reply, onNavigateReply }: { reply: ChatReplyRefer
 const MessageReplyContext = createContext<((excerpt: string) => void) | undefined>(undefined);
 export const useMessageReply = () => useContext(MessageReplyContext);
 
-const NON_QUOTE = "chat-code-toolbar chat-code-footer artifact-header artifact-compact-row artifact-collapsed artifact-feedback artifact-error artifact-unsupported pdf-toolbar pptx-toolbar xlsx-bar message-reply message-sources message-device-source message-footer selection-quote-bar"
+const NON_QUOTE = "chat-code-toolbar chat-code-footer artifact-header artifact-compact-row artifact-collapsed artifact-feedback artifact-error artifact-unsupported pdf-toolbar pptx-toolbar xlsx-bar message-reply message-sources message-device-source message-footer selection-quote-bar bubble-sender bubble-time"
   .split(" ").map((s) => `.kulo-${s}`).join(", ");
 const EXCLUDED = `${NON_QUOTE}, button, input, textarea, [role="dialog"], iframe`;
 const STRIP = `[aria-hidden="true"], ${NON_QUOTE}`;
@@ -188,9 +189,9 @@ function subscribeSelection(entry: SelectionEntry): () => void {
   };
 }
 
-export function MessageActions({ item, children, onReply, onSideQuestion, showFooter = true }: {
+export function MessageActions({ item, children, onReply, onSideQuestion, showFooter = true, bubbleName }: {
   item: ChatDisplayItem; children: ReactNode; onReply?: (reply: ChatReplyReference) => void;
-  onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; showFooter?: boolean;
+  onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; showFooter?: boolean; bubbleName?: string;
 }) {
   useI18n();
   const voice = useVoiceWorkspace();
@@ -229,7 +230,7 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
 
   return (
     <MessageReplyContext.Provider value={onQuote}>
-      <div ref={root} className="kulo-message-with-actions" data-role={item.role}>
+      <div ref={root} className="kulo-message-with-actions" data-role={item.role} {...(bubbleName ? bubbleActionEvents : undefined)}>
         {children}
         {bar && (onQuote || canSide) && typeof document !== "undefined" && createPortal(
           <div className="kulo-selection-quote-bar" data-placement={bar.placement} role="toolbar" aria-label={tr("引用选中内容", "Quote selection")} style={{ top: bar.top, left: bar.left }} onPointerDown={(e) => e.preventDefault()}>
@@ -243,7 +244,8 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
           document.body,
         )}
         {showFooter && (ts || quote.text) && (
-          <div className="kulo-message-footer">
+          <div className="kulo-message-footer" data-persistent={error || speech ? true : undefined}>
+            {bubbleName && <span className="kulo-bubble-by">{bubbleName}</span>}
             {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
             {quote.text && (
               <div className="kulo-message-actions" onPointerDownCapture={remember} onFocusCapture={remember}>

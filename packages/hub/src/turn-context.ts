@@ -56,9 +56,11 @@ export type PrefixLease = {
 type Block = { key: string; digest: string; text: string };
 type FrozenTurn = { inputEntryId: number; blocks: Block[] };
 type Receipt = { answered?: boolean; task: number; input: number; attach: PrivateAttachConsumeToken[]; mailbox: DeferredMailboxConsumeToken[] };
+type SignedPrefix = { count: number; digest: string; task?: number };
 type State = {
   epoch?: string; route?: string; baseline?: string; head?: number; ttl?: number;
-  signed?: { count: number; digest: string };
+  signed?: SignedPrefix;
+  ephemeralTool?: SignedPrefix & { input: number };
   ephemeralTurns?: Record<string, boolean>;
   summaries?: SummaryProof[];
   turns: Record<string, FrozenTurn>; lease?: PrefixLease; receipt?: Receipt;
@@ -194,10 +196,26 @@ type Source = {
 function retire(doc: State) {
   doc.turns = {};
   delete doc.signed;
+  delete doc.ephemeralTool;
   delete doc.ephemeralTurns;
   delete doc.baseline;
   delete doc.lease;
   delete doc.receipt;
+}
+
+// Native tools may finalize the assistant after streaming. Use the committed
+// reply from the generation that signed the request, before transcript edits.
+function boundReply(view: ContextView, proof: SignedPrefix | undefined, original: readonly Message[], latest?: Message) {
+  if (!proof?.task || latest?.role !== "assistant") return false;
+  const entry = view.entries.findLast(e => e.byTaskId === proof.task && AssistantEntry.is(e));
+  const reply = entry?.model?.[0];
+  if (reply?.role !== "assistant") return false;
+  const expected = digest(reply);
+  return digest(original[signedEnd(original)]) === expected && digest(latest) === expected;
+}
+
+function matchesPrefix(history: readonly Message[], proof: SignedPrefix, bound: boolean) {
+  return (!bound || signedEnd(history) === proof.count) && digest(history.slice(0, proof.count)) === proof.digest;
 }
 
 export function leasedProjection(state: Readonly<State>, view: ContextView, cut: number, messages: readonly Message[],
@@ -321,16 +339,22 @@ export function createTurnContext(source: Source) {
       const kept = turn.blocks.filter(b => !b.key.startsWith("closed:") || liveNotes.get(b.key) === b.text);
       if (kept.length !== turn.blocks.length) { turn.blocks = kept; pruned.add(id); delete state.lease; }
     }
-    // A transient quote or an earlier attachment may have disappeared even
-    // when the current hooks made no edits. Compare the exact projected prefix.
+    // The durable log may still contain a private tool pair that *already*
+    // disappeared before this reply was signed. For a known reply compare
+    // against the actual prior projection, including the reply at its boundary.
+    // Unbound or legacy signatures still need the conservative raw check.
+    if (state.ephemeralTool?.input !== input) delete state.ephemeralTool;
+    const original = replay || ephReplay ? applyReplay(attempt.original) : attempt.original;
     const signed = signedEnd(messages);
-    let broken = signedPrefixChanged(replay || ephReplay ? applyReplay(attempt.original) : attempt.original, messages);
+    const proofForReply = state.ephemeralTool ?? state.signed;
+    const bound = boundReply(view, proofForReply, original, messages[signed]);
+    let broken = !bound && (!!state.ephemeralTool || signedPrefixChanged(original, messages));
     if (signed < 0) delete state.signed;
     if (state.signed && !live?.run?.turns) {
       const prior = project(messages, positions, current, state, input, [], false);
       hints.restore(state.signed.digest, prior);
       const projected = prior.slice(1);
-      broken ||= signedEnd(projected) < state.signed.count || digest(projected.slice(0, state.signed.count)) !== state.signed.digest;
+      broken ||= signedEnd(projected) < state.signed.count || !matchesPrefix(projected, state.signed, bound && !state.ephemeralTool);
     }
     const reset = (state.epoch !== undefined && state.epoch !== auth) || broken || (signed >= 0 && state.route !== route);
     // A retry or tool continuation cannot re-authorize the previous input.
@@ -414,6 +438,7 @@ export function createTurnContext(source: Source) {
       for (const id of pruned) if (state.turns[id]) doc.turns[id] = state.turns[id];
       if (state.turns[input]) doc.turns[input] = state.turns[input];
       if (!state.signed) delete doc.signed;
+      if (!state.ephemeralTool) delete doc.ephemeralTool;
       if (!state.ephemeralTurns) delete doc.ephemeralTurns;
       if (!state.lease) delete doc.lease;
       if (!state.receipt) delete doc.receipt;
@@ -474,10 +499,11 @@ export function createTurnContext(source: Source) {
     if (transient.length > 0 || hasEphemeralRecall || compactedEvidenceInjected || state.ephemeralTurns?.[String(input)] !== undefined) {
       permit.ephemeralInput = input;
     }
-    if (state.signed) hints.restore(state.signed.digest, output);
+    const activeProof = state.ephemeralTool ?? state.signed;
+    if (activeProof) hints.restore(activeProof.digest, output);
     const history = output.slice(1);
-    if (state.signed && digest(history.slice(0, state.signed.count)) !== state.signed.digest) return invalidate(cid, ctx);
-    permit.prefix = { count: history.length, digest: digest(history) };
+    if (activeProof && !matchesPrefix(history, activeProof, bound)) return invalidate(cid, ctx);
+    permit.prefix = { count: history.length, digest: digest(history), task: +api.taskId };
     hints.remember(permit.prefix.digest, history);
     attempt.permit = permit;
     return { messages: output };
@@ -592,16 +618,19 @@ export function createTurnContext(source: Source) {
                 // Native continuations would include text the user has not received.
                 delete doc.lease;
                 delete doc.signed;
+                delete doc.ephemeralTool;
                 return;
               }
               if (p.prefix && signedEnd([event.message]) >= 0) {
                 if (p.ephemeralInput !== undefined) {
                   const k = String(p.ephemeralInput);
                   doc.ephemeralTurns = { ...doc.ephemeralTurns, [k]: doc.ephemeralTurns?.[k] ?? false };
+                  if (event.reason === "toolUse") doc.ephemeralTool = { ...p.prefix, input: p.ephemeralInput };
                 } else {
                   doc.signed = p.prefix;
                 }
               }
+              if (event.reason !== "toolUse") delete doc.ephemeralTool;
               const retention = options?.cacheRetention
                 ?? ((options?.env?.PI_CACHE_RETENTION || process.env.PI_CACHE_RETENTION) === "long" ? "long" : "short");
               doc.ttl = prefixTtlMs(model, retention);

@@ -3,6 +3,7 @@ import { useCatPreferences } from "../../components/cat-preferences";
 import { UserAvatar } from "../../components/user-avatar";
 import { useUserProfilePreferences } from "../../components/user-profile-preferences";
 import { useI18n } from "../../kulo-i18n";
+import { BubbleTime } from "../chat/bubble-meta";
 import { AppearanceColorRow } from "./appearance-color-row";
 import {
   ASSISTANT_BUBBLE_PRESETS,
@@ -103,10 +104,10 @@ export function ChatDisplayPreview({
         {bubbleMode ? (
           <div className="kulo-chat-row" data-role="user" data-bubble="true">
             <div className="kulo-chat-row-body">
-              <div className="mc-user-message kulo-chat-user-text">{userSample}</div>
+              <div className="mc-user-message kulo-chat-user-text">{userSample}<BubbleTime label="09:30" /></div>
             </div>
             <div className="kulo-chat-row-avatar" aria-hidden="true">
-              <UserAvatar avatar={profile.userAvatar} name={greetingName || t("我", "Me")} size={32} />
+              <UserAvatar avatar={profile.userAvatar} name={greetingName || t("我", "Me")} size={40} />
             </div>
           </div>
         ) : (
@@ -122,6 +123,7 @@ export function ChatDisplayPreview({
             <div className="kulo-chat-row-body">
               <div className="kulo-assistant-bubble">
                 <div className="kulo-chat-markdown"><p>{assistantSample}</p></div>
+                <BubbleTime label="09:31" />
               </div>
             </div>
           </div>

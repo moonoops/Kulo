@@ -5,7 +5,7 @@
  */
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
-import { GenerationTask, defineExtension, hook, type ConversationId, type Harness } from "@earendil-works/pi-durable";
+import { GenerationTask, LiveDoc, defineExtension, hook, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { redactSecrets, redactSensitiveText, type BuiltinMemoryScopeKind, type MemoryBank } from "@kulo/protocol";
 import { AUTO_RECALL_MS, RAW_RAG_AUTO_RECALL_MS, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
 import {
@@ -58,11 +58,26 @@ function dedupeHitsAgainstEvidence(hits: readonly BuiltinMemoryRecallHit[], evid
 }
 
 export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost) {
+  // A tool round gets a new generation task, but still belongs to the same
+  // user request. Keep only its generated quote in memory. The history guard
+  // revalidates its references on every dispatch before the prefix check.
+  const quotes = new Map<ConversationId, { first: number; timestamp: number; offset: number; quote: Message }>();
   return defineExtension({
     name: "kulo-builtin-memory-recall",
     hooks: [hook(GenerationTask, {
       beforeRequest: async (request, api, ctx) => {
-        if (!host.isEffectiveActive() || request.messages.at(-1)?.role !== "user") return undefined;
+        if (!host.isEffectiveActive()) return;
+        const cid = api.conversationId;
+        if (request.messages.at(-1)?.role !== "user") {
+          const held = quotes.get(cid);
+          if (!held) return;
+          const run = (await api.snapshot(LiveDoc, cid, ctx))?.run;
+          const last = request.messages.findLastIndex(m => m.role === "user");
+          const start = last - held.offset;
+          if (!run?.turns || run.first !== held.first || start < 0 || request.messages[last]?.timestamp !== held.timestamp) return;
+          return { messages: [...request.messages.slice(0, start), held.quote, ...request.messages.slice(start)] };
+        }
+        quotes.delete(cid);
         const h = host.getHarness();
         const [state, settingsDoc] = await Promise.all([api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx)]);
         if (isScopedWorkspace(state, Number(api.conversationId)) || !isMainOrchestratorConversation(api.conversationId, state, settingsDoc) || isActiveSettingsConversation(api.conversationId, settingsDoc)) {
@@ -186,18 +201,20 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
 
         if ((quote || committedAppend) && (!host.isEffectiveActive() || initialScope !== await nativeMemoryScope(h, ctx)
           || isScopedWorkspace(await h.snapshot(KuloStateDoc, ctx), convNum))) return;
-        if (quote && committedAppend) {
-          // Ephemeral history quote stays outside durable edits so source revocation erases it immediately.
-          return { messages: [...request.messages.slice(0, tailStart), quote, ...committedAppend.messages!] };
-        }
         if (quote) {
-          return { messages: [...request.messages.slice(0, tailStart), quote, ...request.messages.slice(tailStart)] };
+          const tailMessages = committedAppend?.messages ?? request.messages.slice(tailStart);
+          // Several rapidly submitted messages can share a run. The quote is
+          // anchored to the last input, not necessarily LiveRun.first.
+          const first = (await api.snapshot(LiveDoc, cid, ctx))?.run?.first;
+          if (first) quotes.set(cid, { first, timestamp: tailMessages.at(-1)!.timestamp, offset: tailMessages.length - 1, quote });
+          return { messages: [...request.messages.slice(0, tailStart), quote, ...tailMessages] };
         }
         if (committedAppend) {
           return { messages: [...request.messages.slice(0, tailStart), ...committedAppend.messages!] };
         }
         return undefined;
       },
+      onRunEnd: (_end, api) => { quotes.delete(api.conversationId); },
     })],
   });
 }
