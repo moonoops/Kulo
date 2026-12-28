@@ -196,6 +196,7 @@ export function isExternalAgentResponse(v: unknown): v is P.ExternalAgentRespons
   if (!isObj(v)) return false;
   if (v.type === "model_completion") return H({
     type: S(16), modelId: P.isExactModelId, text: noNull(256_000), tokens: O(I(0)), costUSD: O(F(0)),
+    firstResponseMs: O(I(0, P.MODEL_TIMEOUTS.totalMs)),
   }, true)(v) && !!R.trim(v.text);
   if (v.type === "detection") return okDetection(v.detection) &&
     (R.asObj(v.detection).accountRef === undefined || R.asObj(v.detection).kind === "codex");

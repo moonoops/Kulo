@@ -709,7 +709,7 @@ describe("Stage 3 & 4: Working Memory Ledger, Flush & Revocation", () => {
     const cloud = createScriptedModels({ provider: "cloud-t", models: [{ id: "m1", contextWindow: 128_000,
       maxTokens: 4_096 }] });
     (cloud.models.getModel("cloud-t", "m1") as any).baseUrl = "https://api.example.test/v1";
-    const cloudSpy = vi.spyOn(cloud.models, "completeSimple");
+    const cloudSpy = vi.spyOn(cloud.models, "streamSimple");
     const ambient = new AmbientModelService({
       stateDir: useTempDir("kulo-s3-cap-"), models: cloud.models, defaultModel: () => ({ provider: "cloud-t",
         modelId: "m1" }),

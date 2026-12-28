@@ -409,7 +409,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getMainBrainLiveOverlay: (cid) => mainBrain?.runner.getLiveOverlay(cid), getSettingsSurfaceState: saSurface,
   });
   const settingsAssistant: SettingsAssistant = new SettingsAssistant({
-    completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson(input),
+    completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson({ ...input, diagnosticPurpose: "settings_title" }),
     harness, cwd: mainWorkspaceDir, ...ext.settingsParts, connections: cm, settings: settingsView, providers, envs, agent: orchAgent,
     registerLocalModel: (inp, sig) => modelConfiguration.registerLocalProvider(inp, sig),
     processText: async (text, reqId) => cm.processText(ext.deviceJoinStaging.sealText(text, (v) => cm.rememberSecrets(v)).text, { requestId: reqId }),
@@ -481,7 +481,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       superagent.noteForegroundActivity();
       superagent.maybeScheduleQuietTending(tid);
       bm.history.schedule(Number(cid));
+      if (lv.author) chat.members.idle(tid, cid);
       if (lv.author || lv.runFailure) void chat.resumeWorkspaceReplies(tid, cid);
+      else chat.inbox.kick(tid, cid);
       void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(logErr("[KuloCompaction:idle]"));
       mediaDelivery?.onConversationIdle(cid);
     },
@@ -497,18 +499,21 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       resolveAgent: (assistant) => rt._resolveOrchestratorAgent(assistant), extensions: (r) => rt._orchestratorExtensions(r),
       tools: (r) => rt._orchestratorTools(r), mainWorkspaceDir,
     },
-    completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson(input),
+    completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson({ ...input, diagnosticPurpose: "topic_title" }),
     projection: {
       hydrateMessages: (es, cid, ctx) => projection.hydrateMessages(es, cid, undefined, ctx),
       externalRun: cid => mainBrain?.runner.getProjectionRun(cid),
       voiceReplies: (val, cid) => projection.voiceReplies(val, cid),
       projectTopicMessages: (val, cid) => projection.projectTopicMessages(val, cid),
-      projectTopicLiveState: (val, cid, conv) => projection.projectTopicLiveState(val, cid, conv),
+      projectTopicLiveState: (val, cid, conv) => chat.inbox.overlay(cid, chat.members.overlay(cid, projection.projectTopicLiveState(val, cid, conv))),
     },
     cleanup: {
       closeOrchestratorBrowserSession: (tid) => computer.closeOrchestratorBrowserSession(tid),
       discardTicketStagedWorkspace: (tk) => stagedApply.discardTicketStagedWorkspace(tk),
+      onParticipantsChanged: ctx => chat.members.reconcile(ctx),
       onTopicDeleted: async (tid, cid, ctx) => {
+        await chat.members.reconcile(ctx);
+        chat.inbox.cancel(cid);
         await mr.onTopicDeleted(tid, cid, ctx);
         await mediaDelivery?.onConversationDeleted(cid);
       },
@@ -516,6 +521,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   uploads.setOnChatScopeRevoked(() => topics.refreshAll());
   const chat: HubChatPipeline = new HubChatPipeline({
+    memberLive: (v, cid, conv) => projection.projectTopicLiveState(v, cid, conv),
     steerWorkspaceReply: (p, ctx) => ticketControl.steerTicket(p, ctx),
     resolveWorkspaceAgent: assistant => rt._resolveOrchestratorAgent(assistant),
     completeBackgroundJson: input => ambientModel.completeDedicatedBackgroundJson(input),
@@ -618,11 +624,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       broadcastProjects: () => rt._broadcastProjects(), steerTicket: steer, onAcpMainBrainRelay: acpRelay,
     },
   });
+  topics.collaboration.onAgentDisabled = id => ticketReconciler.parkDisabledMember(id);
   const ticketControl = new TicketControlService({
     ...core,
     ports: {
       ...sharedTicketPorts, turnContext, reconciler: ticketReconciler, ticketDispatch,
-      onWorkspaceTaskEnded: (tid, cid) => { void chat.resumeWorkspaceReplies(tid, cid); },
+      onWorkspaceTaskEnded: (tid, cid) => { chat.members.idle(tid, cid); void chat.resumeWorkspaceReplies(tid, cid); },
       transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
       onAcpMainBrainRelay: acpRelay,
     },
@@ -670,7 +677,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
     evolve: (cid, source, input) => _rt.specialists.evolver.propose(cid, source, input),
     ...core, uiCards, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
-    onConversationIdle: (tid, cid) => { void chat.resumeWorkspaceReplies(tid, cid); },
+    onConversationIdle: (tid, cid) => { chat.members.idle(tid, cid); void chat.resumeWorkspaceReplies(tid, cid); },
     memory: { builtinMemory: bm, getForgottenTerms: (pid, source) => personality.getForgottenTerms(pid, source) },
     history,
     capabilities: capAssembly.mainBrainCapabilities,
@@ -760,7 +767,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       },
       redact: redactAsst,
     },
-    onLiveChange: (tid) => topics.refreshTopicLive(tid), redact,
+    onLiveChange: (tid, cid) => { chat.members.refresh(cid); topics.refreshTopicLive(tid); }, redact,
   });
   const ticketInspection = new TicketInspectionService({
     ...core, watchdog, stateDir: config.stateDir, defaultIdentityDir,

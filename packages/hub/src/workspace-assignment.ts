@@ -5,7 +5,7 @@ import { asRecord, compact } from "./core/validation.js";
 import type { KuloDurableState } from "./state.js";
 import { changedSelection, greetingOnly, memberName, readWorkspaceRequest, type WorkspaceDirective, type WorkspaceMention, type WorkspaceRequest } from "./workspace-assignment-intent.js";
 import { workspaceTopic } from "./workspace-context.js";
-import { assertWorkspaceAgentEnabled, isSystemSpecialist } from "./workspace-system-agents.js";
+import { assertWorkspaceAgentEnabled, isSystemSpecialist, isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
 import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 
 type State = Readonly<KuloDurableState>;
@@ -94,7 +94,7 @@ function visibleRule(scope: P.TopicSummary["collaboration"], r: Rule) {
 export function workspaceAssignmentRules(st: State, cid: number) {
   const scope = workspaceTopic(st, cid)?.collaboration;
   return rulesAt(st, cid)
-    .filter(r => visibleRule(scope, r))
+    .filter(r => visibleRule(scope, r) && isWorkspaceAgentEnabled(st, r.memberId))
     .map(({ category, action, memberId, version, topicId }) => ({
       category, action, memberId, version, scope: topicId ? "topic" as const : "personal" as const,
     }));
@@ -122,6 +122,7 @@ function applies(category: string, kinds: Set<string>, text: string) {
 // cancels constraints already established by the verified user message.
 export function workspaceDispatchPolicy(st: State, cid: number, source: Source): Policy {
   const topic = workspaceTopic(st, cid), scope = topic?.collaboration;
+  if (st.workspaceLanes?.[cid] && !topic) return policyFor(st, cid, source);
   const actor = !scope || topic?.id === "root" ? "kulo" : scope.kind === "direct" ? scope.members[0] : st.workspaceReplies?.[String(cid)]?.author.id;
   return policyFor(st, cid, source, actor);
 }
@@ -182,6 +183,9 @@ function policyFor(st: State, cid: number, source: Source, actor?: string): Poli
   }
   if (policy.requiredMemberIds.some(id => !st.workspaceAgents?.[id] || (scope && scope.kind !== "direct" && !scope.members.includes(id)))) {
     return blocked("原指定成员已删除或不在当前会话。请恢复该成员或重新指定，不能换成同名成员。");
+  }
+  if (policy.requiredMemberIds.some(id => !isWorkspaceAgentEnabled(st, id))) {
+    return blocked("原指定成员已关闭。请重新启用或明确指定其他成员，不要自动改派。");
   }
   return policy;
 }
@@ -255,7 +259,7 @@ export function prepareWorkspaceAssignment(st: State, cid: number, req: Workspac
   });
   const note = !greetingOnly(req.text) && Object.keys(constraints).length ? `[KULO_MEMBER_ASSIGNMENT]\n${JSON.stringify(constraints)}` : undefined;
   const principals = unique([...recipients, ...names.map(m => m.id), ...req.mentions.map(m => m.id)]);
-  const bindings = principals.filter(isSystemSpecialist).map(id => ({
+  const bindings = principals.filter(id => id !== "kulo" && st.workspaceAgents?.[id]?.id === id).map(id => ({
     id, revision: st.workspaceAgents?.[id]?.bindingRevision ?? 0,
   }));
   return compact({ snapshot, names, changes, intent, note, specialistBindings: bindings.length ? bindings : undefined });

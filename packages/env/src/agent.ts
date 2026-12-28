@@ -16,6 +16,7 @@ import {
 } from "./agent-transport.js";
 import { invokeDeviceConnector } from "./connectors/device-connectors.js";
 import type { ComputerUseService } from "./computer-use.js";
+import { ModelCompletionTimeout } from "./model-completion-timeout.js";
 import { type ExternalAgentService, isExternalAgentRequest, type ExternalAgentToolPayload } from "./external-agents.js";
 import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
 import {
@@ -506,7 +507,11 @@ export class KuloEnvAgent {
       if (c.validateResult && !c.validateResult(result, request)) throw new Error("Invalid RPC result");
       reply({ result });
     } catch (err) {
-      if (c.replyOnError ? c.replyOnError(ws) : active()) reply({ error: c.formatError(err) });
+      if (c.replyOnError ? c.replyOnError(ws) : active()) {
+        if (err instanceof ModelCompletionTimeout && c.resultType === "env.external_agent_result") {
+          reply({ error: err.message, modelTimeout: err.code, firstResponseMs: err.firstResponseMs });
+        } else reply({ error: c.formatError(err) });
+      }
     } finally {
       if (ctrl) c.tasks!.release(requestId, ctrl);
     }
@@ -549,7 +554,14 @@ export class KuloEnvAgent {
     return cleanup;
   }
   async #killAll(notifyClosed = false) { await Promise.all([...this.#m.streams.keys()].map((id) => this.#stopStream(id, notifyClosed))); }
-  #send(ws: WebSocket, msg: P.EnvToHubControlMessage) { if (this.#isCur(ws)) sendWsJson(ws, msg); }
+  #send(ws: WebSocket, msg: P.EnvToHubControlMessage) {
+    if (!this.#isCur(ws)) return;
+    if (msg.type === "env.external_agent_result" && msg.result?.type === "model_completion") {
+      // Older Hubs strictly validate the nested result and ignore new envelope fields.
+      const { firstResponseMs, ...result } = msg.result;
+      sendWsJson(ws, { ...msg, result, firstResponseMs });
+    } else sendWsJson(ws, msg);
+  }
   #log(msg: string) { this.#o.onLog?.(msg); }
   readonly #logClean = (e: unknown) => this.#log(errMsg(e, "Worker cleanup failed"));
 }

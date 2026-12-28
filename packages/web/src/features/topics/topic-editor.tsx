@@ -65,6 +65,7 @@ function MemberPicker({ members, agents, available, disabled, onToggle }: {
         return <span key={id} className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-default pl-1.5">
           <WorkspaceAvatar agentId={agent?.id} avatar={agent?.avatar} name={name} size={22} />
           <span className="min-w-0 truncate text-sm" title={name}>{name}</span>
+          {agent?.enabled === false && <span className="shrink-0 text-xs text-muted">{t("已停用", "Disabled")}</span>}
           <Button variant="ghost" size="sm" isIconOnly isDisabled={disabled} aria-label={t(`移除 ${name}`, `Remove ${name}`)}
             onPress={() => onToggle(id)}>{icon("close", 14, true)}</Button>
         </span>;
@@ -113,12 +114,20 @@ export function TopicEditor(p: TopicEditorProps) {
   const retainedAdmin = agents.find(a => a.id === draft.adminId && !isChatParticipant(a));
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
   const label = draft.title.trim();
-  const duplicate = label && label !== initial.title && topics.some((topic) => topic.id !== id && !topic.master && !topic.archived &&
+  const save = useAsyncAction(saveTopic, {
+    fallbackError: t("保存失败，修改已保留。", "Could not save. Your edits are preserved."),
+    onError: (_, cause) => {
+      if (cause instanceof KuloApiError && cause.code === "collaboration_changed") setConflict(true);
+    },
+  });
+  // The Hub broadcasts our own write before the POST resolves. Recheck conflicts
+  // against the live list when the form is editable again, including after failure.
+  const duplicate = !save.busy && label && label !== initial.title && topics.some((topic) => topic.id !== id && !topic.master && !topic.archived &&
     !topic.deletedAt && topic.collaboration?.kind !== "direct" &&
     topic.collaboration?.parentId === parentId && topic.title === label);
   const missing = (id && (!base || !live || live.archived || live.deletedAt || live.master || live.collaboration?.kind === "direct")) ||
     (item && (!parent || parent.deletedAt || parent.archived || parent.draft));
-  const stale = conflict || (!!base && (base.collaboration?.revision !== live?.collaboration?.revision || base.title !== live?.title));
+  const stale = conflict || (!save.busy && !!base && (base.collaboration?.revision !== live?.collaboration?.revision || base.title !== live?.title));
   const missingAgent = (retainedAdmin && retainedAdmin.id !== base?.collaboration?.adminId)
     || draft.members.some(key => !byId.has(key) || (parentMembers && !parentMembers.includes(key)) ||
       (!base?.collaboration?.members.includes(key) && !candidates.some(a => a.id === key)));
@@ -143,7 +152,7 @@ export function TopicEditor(p: TopicEditorProps) {
       row === entry ? linkedDirectory(grant, [project]) : entry) }));
   }
 
-  const save = useAsyncAction(async () => {
+  async function saveTopic() {
     if (!canSave) return;
     const input: P.CollaborationTopicInput = {
       title: label, members: draft.members,
@@ -158,14 +167,9 @@ export function TopicEditor(p: TopicEditorProps) {
     }
     const saved = await collaborationApi.saveTopic(input);
     p.onTopicsChange((old) => mergeSavedTopic(old, saved, !id));
+    if (!id) await openTopic(saved.id, "created");
     onClose();
-    if (!id) openTopic(saved.id);
-  }, {
-    fallbackError: t("保存失败，修改已保留。", "Could not save. Your edits are preserved."),
-    onError: (_, cause) => {
-      if (cause instanceof KuloApiError && cause.code === "collaboration_changed") setConflict(true);
-    },
-  });
+  }
   const update = (change: Partial<TopicDraft>) => {
     save.clearError();
     setDraft((old) => ({ ...old, ...change }));
@@ -190,7 +194,7 @@ export function TopicEditor(p: TopicEditorProps) {
       onToggle={(member) => update(changeMembership(draft, member))} />
     {!item && <>
       <SelectField label={t("管理员", "Admin")} value={retainedAdmin ? null : draft.adminId ?? "none"} isDisabled={save.busy}
-        placeholder={retainedAdmin?.enabled === false ? t(`${retainedAdmin.name}（已关闭）`, `${retainedAdmin.name} (disabled)`) : retainedAdmin?.name}
+        placeholder={retainedAdmin?.enabled === false ? t(`${retainedAdmin.name}（已停用）`, `${retainedAdmin.name} (disabled)`) : retainedAdmin?.name}
         onChange={(value) => update({ adminId: value === "none" ? undefined : value })}
         options={[{ value: "none", label: t("无", "None") }, ...draft.members.filter(id =>
           candidates.some(a => a.id === id)).map((value) => ({

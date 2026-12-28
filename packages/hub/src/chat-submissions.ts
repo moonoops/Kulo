@@ -7,14 +7,35 @@ export const KuloUserEntry = defineEntry<{
   kuloContentVersion: 1; text: string; attachments: ChatAttachment[]; replyTo?: ChatReplyReference; agentDispatchIntent?: AgentDispatchIntent;
 } & JsonObject>("kulo.user");
 
+// Accepted for display only. A later kulo.user turn owns execution and model context.
+export const WorkspaceReceived = defineEntry<{
+  kuloContentVersion: 1; text: string; attachments: ChatAttachment[]; replyTo?: ChatReplyReference;
+} & JsonObject>("kulo.workspace.received");
+
 export interface ChatMessageSource { deviceId: string; name: string; kind: DeviceClientKind }
+export interface ChatDeliveryMetadata {
+  clientInput?: true;
+  seenSpeechIds?: number[];
+  assistantRevision?: number;
+  topicId: string; conversationId: number; targetDeviceId: string; attachmentIds: string[];
+  projectScope?: string | null; sourceProjectScopes?: Record<string, string>;
+  sourceScopes?: Record<string, string[]>; principalId: string; source?: ChatMessageSource; requestId?: string;
+  receivedAt: number; whenBusy: "steer" | "followUp";
+}
+// The display entry owns the text and attachment descriptors. Only the
+// authority and selection metadata needed for resumption enter the queue.
+export type GroupInput = ChatDeliveryMetadata & {
+  efforts?: import("./state.js").WorkspaceReplyEffort[];
+  parallel?: true; entryId: number; binding: string; requestKey: string; selected: string[];
+};
+
 export interface ChatReceiptData { requestId?: string; createdAt?: number }
 const KINDS = kset("computer android ios watchos");
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 
 export function chatRoutingData(e: EntryRecord | undefined) {
   const k = e?.kind;
-  const d = asRecord(k === "kulo.user" || k === "kulo.voice.delegation" ? e?.data : undefined);
+  const d = asRecord(k === "kulo.user" || k === WorkspaceReceived.kind || k === "kulo.voice.delegation" ? e?.data : undefined);
   const s = asRecord(d?.source);
   const ok = s && str(s.deviceId) != null && str(s.name) != null && typeof s.kind === "string" && KINDS.has(s.kind);
   return {

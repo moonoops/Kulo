@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { MODEL_TIMEOUTS } from "@kulo/protocol";
 import { externalRuntimePaths } from "./external-agent-drivers.js";
 import { parsePiModelRef } from "./external-agent-pi.js";
 import { asObj, asStr, cleanupPipe, parseJson, type ExternalAgentPipe } from "./external-agent-rpc.js";
@@ -35,13 +36,21 @@ export default function (pi) {
       ...q.images.map(img => ({ type: "image", data: img.data, mimeType: img.mimeType })),
     ] : q.userContent;
     const maxTokens = model.maxTokens > 0 ? Math.min(q.maxTokens, model.maxTokens) : q.maxTokens;
-    const response = await ctx.modelRegistry.streamSimple(model, {
+    const stream = ctx.modelRegistry.streamSimple(model, {
       systemPrompt: q.systemPrompt,
       messages: [{ role: "user", content, timestamp: Date.now() }],
     }, {
       disableNativeTools: true, cacheRetention: "none", maxRetries: 0, maxTokens,
+      timeoutMs: ${MODEL_TIMEOUTS.totalMs}, websocketConnectTimeoutMs: ${MODEL_TIMEOUTS.connectMs},
       ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
-    }).result();
+    });
+    for await (const event of stream) {
+      if ((event.type === "text_delta" || event.type === "thinking_delta") && event.delta) {
+        // Emit no text or reasoning. A transport heartbeat is not generation progress.
+        ctx.ui.notify("kulo_completion_progress", "info");
+      }
+    }
+    const response = await stream.result();
     if (response.role !== "assistant" || response.stopReason !== "stop" ||
         response.provider !== model.provider || response.model !== model.id ||
         response.content.some(part => part.type !== "text" && part.type !== "thinking") ||
@@ -65,7 +74,6 @@ export async function completePi(req: CompletionRequest, host: CompletionHost): 
   const run = preparePiRunDir({ stateDir: host.stateDir, mode: "probe" });
   const file = path.join(run.agentDir, "kulo-completion.mjs");
   let pipe: ExternalAgentPipe | undefined;
-  let timer: NodeJS.Timeout | undefined;
   let abort: (() => void) | undefined;
   try {
     fs.writeFileSync(file, adapter, { flag: "wx", mode: 0o600 });
@@ -87,15 +95,17 @@ export async function completePi(req: CompletionRequest, host: CompletionHost): 
           return fail("Pi could not confirm the selected model and thinking level");
         }
         if (host.signal.aborted) return fail();
-        clearTimeout(timer);
+        host.submitted?.();
         sent = true;
         const value = JSON.stringify({ modelId, thinkingLevel, systemPrompt, userContent, maxTokens, images, purpose });
         pipe.write(JSON.stringify({ type: "extension_ui_response", id, value }) + "\n");
         return;
       }
       if (!sent || event.method !== "notify" || event.notifyType !== "info") return fail();
+      if (event.message === "kulo_completion_progress") return host.progress?.();
       const answer = parseJson(asStr(event.message));
-      if (!isExternalAgentResponse(answer) || answer.type !== "model_completion" || answer.modelId !== modelId) return fail();
+      if (!isExternalAgentResponse(answer) || answer.type !== "model_completion" || answer.modelId !== modelId || answer.firstResponseMs !== undefined) return fail();
+      host.progress?.();
       done = true;
       resolve(answer);
     };
@@ -125,10 +135,8 @@ export async function completePi(req: CompletionRequest, host: CompletionHost): 
     abort = () => fail("Pi request aborted");
     if (host.signal.aborted) abort();
     else host.signal.addEventListener("abort", abort, { once: true });
-    if (!sent) timer = setTimeout(() => fail("Pi inference adapter did not start"), 15_000).unref();
     return await result;
   } finally {
-    clearTimeout(timer);
     if (abort) host.signal.removeEventListener("abort", abort);
     try {
       if (pipe) {

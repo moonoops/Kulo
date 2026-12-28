@@ -42,15 +42,15 @@ describe("chat records the effort and addressees selected for this turn", () => 
     expect(chatWorkspaceMentions({ workspaceGroup: true, workspaceAssignment: parsed }, text)).toEqual(workspaceMentions);
   });
 
-  it("pins live and queued speakers to the original group effort and replays only verified UTF-16 mention ranges", async () => {
+  it.each([false, true])("pins each speaker's effort and replays verified UTF-16 mentions (independent = %s)", async independent => {
     const gate = createGate(), calls: (string | undefined)[] = [];
     const { hub } = await createHubFixture({
       scripted: { models },
       respond: async (_, { role, options }) => {
         if (role === "ambient") return "ok";
-        calls.push(options?.reasoning);
-        if (calls.length === 1) await gate.promise;
-        return "意见 " + calls.length;
+        const index = calls.push(options?.reasoning);
+        if (index === 1) await gate.promise;
+        return "意见 " + index;
       },
     });
     const ws = hub.collaboration;
@@ -59,7 +59,8 @@ describe("chat records the effort and addressees selected for this turn", () => 
     const item = await ws.saveTopic({ title: "事项", parentId: group.id });
     await setLevel(hub, group.id, a.id, "high");
     await setLevel(hub, group.id, b.id, "low");
-    const text = "📦㍿ ＠CODER 和 @Designer 请各自说说意见。\n> @Kulo\n\n“@Kulo” \u0060@Kulo\u0060 me@Kulo.example [@Kulo](https://example.com)";
+    const text = "📦㍿ ＠CODER 和 @Designer " + (independent ? "请各自说说意见。" : "请共同讨论方案。")
+      + "\n> @Kulo\n\n“@Kulo” \u0060@Kulo\u0060 me@Kulo.example [@Kulo](https://example.com)";
     const mention = ({ id, name }: typeof a, token: string) => ({
       id, name, start: text.indexOf(token), end: text.indexOf(token) + token.length,
     });
@@ -67,21 +68,27 @@ describe("chat records the effort and addressees selected for this turn", () => 
     const opts = { topicId: item.id, requestId: "group-opinions", workspaceMentions: [mentions[1]!] };
     try {
       await hub.sendUserMessage(text, opts);
-      await waitFor(() => calls.length === 1);
+      await waitFor(() => calls.length >= 1);
       await setLevel(hub, group.id, a.id, null);
       await setLevel(hub, group.id, b.id, "medium");
       const view = await hub.getTopicView(item.id);
       expect(view.live.author).toMatchObject({ id: a.id, thinkingLevelOverride: "high" });
       expect(view.messages.find(m => m.role === "user")).toMatchObject({ text, workspaceMentions: mentions });
-      const st = await hub.harness.snapshot(KuloStateDoc, BG);
-      expect(st?.workspaceReplies?.[item.conversationId]?.remainingEfforts).toEqual([
-        { id: b.id, thinkingLevel: "low", thinkingLevelOverride: "low" },
-      ]);
+      if (independent) {
+        await waitFor(async () => replies((await hub.getTopicView(item.id)).messages)[0]?.id === b.id);
+        expect(calls).toEqual(["high", "low"]);
+      } else {
+        const st = await hub.harness.snapshot(KuloStateDoc, BG);
+        expect(st?.workspaceReplies?.[item.conversationId]?.remainingEfforts).toEqual([
+          { id: b.id, thinkingLevel: "low", thinkingLevelOverride: "low" },
+        ]);
+      }
     } finally { gate.resolve(); }
     const initial = await waitForTopicSettled(hub, item.id, v => replies(v.messages).length === 2);
-    expect(replies(initial.messages)).toMatchObject([
+    const expected = [
       { id: a.id, thinkingLevelOverride: "high" }, { id: b.id, thinkingLevelOverride: "low" },
-    ]);
+    ];
+    expect(replies(initial.messages)).toMatchObject(independent ? expected.reverse() : expected);
     await sendAndWait(hub, "@所有人 各自说说意见", { topicId: item.id });
     const next = await waitForTopicSettled(hub, item.id, v => replies(v.messages).length === 5);
     expect(calls).toEqual(["high", "low", undefined, "medium", undefined]);

@@ -18,7 +18,8 @@ import { spillOversizedReport } from "./report-overflow.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
+import { type KuloDurableState, KuloStateDoc, WorkerRelayEntry } from "./state.js";
+import { memberTicketInScope } from "./workspace-binding.js";
 import { appendTicketOutwardAction } from "./task-recovery.js";
 import { applyQuotaPauseInTx, isTicketClosed } from "./ticket-card-view.js";
 import { assertExternalRunMatch, evaluateInScopeWorkerPermission, isLegacyCodexQuestion } from "./ticket-dispatch.js";
@@ -68,8 +69,13 @@ const sameRun = (live: Ticket | undefined, t: Ticket): live is Ticket =>
     && (live.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && eqJ(live.externalExecution?.modelRequirement, t.externalExecution?.modelRequirement)
     && live.externalExecution?.clientId === t.externalExecution?.clientId);
-const grantValid = async (rt: WorkerRuntime, ctx: Context, t: Ticket) =>
-  t.externalExecution?.binding.envId === t.envId && (t.projectId === undefined || matchesWorkerProjectGrant(await rt.snapshot(KuloProjectsDoc, ctx), t));
+async function grantValid(rt: WorkerRuntime, ctx: Context, t: Ticket, state?: Readonly<KuloDurableState>) {
+  if (t.memberExecution) {
+    const current = state ?? await rt.snapshot(KuloStateDoc, ctx);
+    if (!current || !memberTicketInScope(current, t)) return false;
+  }
+  return t.externalExecution?.binding.envId === t.envId && (t.projectId === undefined || matchesWorkerProjectGrant(await rt.snapshot(KuloProjectsDoc, ctx), t));
+}
 function sameWorkerResponse(t: Ticket, res: P.ExternalAgentResponse): res is Extract<P.ExternalAgentResponse, { type: "run" }> {
   const ext = t.externalExecution;
   return res.type === "run" && !!ext && res.run.id === ext.runId && res.run.taskId === t.id
@@ -80,21 +86,31 @@ async function checkExecutionModel(rt: WorkerRuntime, ctx: Context, deps: Worker
   assertExactWorkerAccess(t, await rt.snapshot(KuloSettingsDoc, ctx), deps.envManager.getEnvDescriptor(t.envId));
 }
 async function readActiveRun(rt: WorkerRuntime, ctx: Context, deps: WorkerTicketTaskDependencies, t: Ticket) {
-  const live = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[t.id];
-  if (!sameRun(live, t) || !await grantValid(rt, ctx, live) || await hasExpiredContext(rt, ctx, live)) throw new Error("外部任务的执行资格已改变。");
+  const state = await rt.snapshot(KuloStateDoc, ctx), live = state?.tickets[t.id];
+  if (!sameRun(live, t) || !await grantValid(rt, ctx, live, state) || await hasExpiredContext(rt, ctx, live)) throw new Error("外部任务的执行资格已改变。");
   await checkExecutionModel(rt, ctx, deps, live);
   return live;
 }
-const commitLive = (rt: WorkerRuntime, ctx: Context, t: Ticket, fn: (live: P.TicketRecord, tx: TxArg) => PhaseRet, starting = false) =>
+const commitLive = (rt: WorkerRuntime, ctx: Context, t: Ticket, fn: (live: P.TicketRecord, tx: TxArg) => PhaseRet,
+  phase: "starting" | "unsent" | "active" = "active") =>
   rt.commit(async (tx) => {
-    const live = (await tx.doc(KuloStateDoc)).tickets[t.id];
+    const state = await tx.doc(KuloStateDoc), live = state.tickets[t.id];
     if (!sameRun(live, t)) return ABORTED;
+    // Only a launch known not to have left the Hub can release this reservation.
+    // Otherwise settlement must still cancel the exact run on its device.
+    if (phase === "unsent") {
+      delete live.externalExecution?.runId;
+      delete live.delegation?.admission;
+    }
+    if (live.memberExecution && state.workspaceAgents?.[live.memberExecution.memberId]?.enabled === false) {
+      return blockedWorker(live, rt.now(), "执行成员已停用，请启用后重试。");
+    }
     if (live.externalExecution?.binding.envId !== live.envId || !await isWorkerProjectGrantCurrent(tx, live)) {
       const project = live.projectId ? (await tx.doc(KuloProjectsDoc)).projects[live.projectId] : undefined;
       if (project && (project.workspaceEpoch ?? 0) !== (live.workspaceEpoch ?? 0)) return ABORTED;
       return blockedWorker(live, rt.now());
     }
-    if (!starting && live.externalExecution.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx)) {
+    if (phase !== "starting" && live.externalExecution.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx)) {
       return blockedWorker(live, rt.now(), memoryChanged);
     }
     return fn(live, tx);
@@ -510,20 +526,26 @@ export async function startExternalWorkerRun(
     delete ce.readOnlyViolation;
     ce.lastActivityAt = rt.now();
     return runPhase({ phase: "external_wait" });
-  }, true);
+  }, "starting");
   if (!granted) return;
   const launched = { ...t, externalExecution: { ...ext, runId, workspaceEpoch: runReq.workspaceEpoch } };
+  let sent = false;
   try {
-    if ((await readActiveRun(rt, ctx, deps, launched)).status !== "running") return;
     if (!recalled && enabledMcpTools?.includes("kulo_tool_output_read")) await deps.outputBoundary?.(launched, "begin");
+    // Preparing the output scope can yield while the owner disables this member.
+    if ((await readActiveRun(rt, ctx, deps, launched)).status !== "running") {
+      await deps.outputBoundary?.(launched, "discard");
+      return;
+    }
     if (isResuming && deps.connectionScopeCurrent?.(launched) === false) {
       await deps.outputBoundary?.(launched, "discard");
       return commitLive(rt, ctx, launched, async cur => {
         delete cur.externalExecution!.sessionId;
         cur.latestReport = { state: "failed", summary: "连接授权已更改，未恢复原执行会话。", at: rt.now() };
         return runPhase({ phase: "deliver_report" });
-      });
+      }, "unsent");
     }
+    sent = true;
     const res = await reqExt(deps, launched, runReq, ctx);
     if (res.type === "run" && !matchesWorkerReceiptEpoch(launched, res.run)) return;
     const run = assertExternalRunMatch(res, runId, launched, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);
@@ -547,6 +569,8 @@ export async function startExternalWorkerRun(
     });
   } catch (err) {
     await deps.outputBoundary?.(launched, "discard");
+    if (!sent) return commitLive(rt, ctx, launched, async live => blockedWorker(live, rt.now(),
+      err instanceof WorkerModelError ? err.message : "外部任务未发送，请核对执行成员和授权后重试。"), "unsent");
     if (err instanceof WorkerModelError) return stopForModel(rt, ctx, deps, launched, err);
     const rawMsg = err instanceof Error ? err.message : String(err);
     const msg = deps.redact?.(rawMsg) ?? "客户端接收状态待核对。";
@@ -579,14 +603,14 @@ export async function pollExternalWorkerRun(
     return;
   }
   const redact = (v: string) => deps.redact?.(v) ?? v;
-  const t = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[input.ticketId];
+  const state = await rt.snapshot(KuloStateDoc, ctx), t = state?.tickets[input.ticketId];
   if (!t || t.runEpoch !== input.runEpoch || isTicketClosed(t)) {
     await rt.commit(async () => ABORTED, ctx);
     return;
   }
   const ext = t.externalExecution;
   if (!ext?.runId) throw new Error("外部任务缺少已持久化的执行标识。");
-  if (!await grantValid(rt, ctx, t)) return commitLive(rt, ctx, t, async (cur) => blockedWorker(cur, rt.now()));
+  if (!await grantValid(rt, ctx, t, state)) return commitLive(rt, ctx, t, async (cur) => blockedWorker(cur, rt.now()));
   if (await hasExpiredContext(rt, ctx, t)) return commitLive(rt, ctx, t, async (cur) => blockedWorker(cur, rt.now(), memoryChanged));
   if (!isRemoteT(deps, t) && (!deps.envManager.getEnvDescriptor(t.envId)?.online || deps.envManager.getConnectionState?.(t.envId) === "reconnecting")) {
     await rt.commit(async () => sleepPhase(rt.now() + 750, { phase: "external_wait" }), ctx);

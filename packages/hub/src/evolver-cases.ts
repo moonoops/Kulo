@@ -1,4 +1,4 @@
-import { isSensitiveNotificationPayload, type AssistantWatchRule } from "@kulo/protocol";
+import { isSensitiveNotificationPayload, MODEL_TIMEOUTS, type AssistantWatchRule } from "@kulo/protocol";
 import { ruleVersion } from "./assistant-delivery.js";
 import type { SorterHistoryEntry } from "./assistant-ledger.js";
 import { matchesWatchRuleApp } from "./assistant-proactive.js";
@@ -43,7 +43,7 @@ export function scopeFor(input: EvolverInput, appId: string): EvolverScope {
   return {
     appId, days: intIn(input.days, 30, 1, 3650),
     maxCalls: intIn(input.maxCalls, 14, 4, 2 * MAX_CASES + 2),
-    timeoutSeconds: intIn(input.timeoutSeconds, 180, 5, 600),
+    timeoutSeconds: intIn(input.timeoutSeconds, MODEL_TIMEOUTS.totalMs / 1_000, 5, 600),
   };
 }
 export function rulesFor(row: SorterHistoryEntry): AssistantWatchRule[] {

@@ -2,6 +2,7 @@ import { createModels, fauxAssistantMessage, type Api, type Model } from "@earen
 import { describe, expect, it, vi } from "vitest";
 import { AmbientModelService } from "../packages/hub/src/ambient-model-service.js";
 import { ensureAssistantState, type AssistantBackgroundModelPersisted, type AssistantDurableState } from "../packages/hub/src/assistant-state.js";
+import { spyAmbientCompletion } from "./helpers/ambient-stream.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
@@ -23,7 +24,7 @@ function fixture(cfg: AssistantBackgroundModelPersisted = { mode: "off", revisio
   const lookup = vi.spyOn(models, "getModel").mockImplementation((p, id) =>
     [main, secondary].find((model) => model.provider === p && model.id === id));
   const auth = vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "api_key" });
-  const send = vi.spyOn(models, "completeSimple").mockImplementation(async (m, _c, opts) => {
+  const send = spyAmbientCompletion(models).mockImplementation(async (m, _c, opts) => {
     await opts?.onPayload?.({}, m);
     return fauxAssistantMessage("ok");
   });

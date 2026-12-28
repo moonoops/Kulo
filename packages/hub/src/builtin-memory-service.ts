@@ -32,7 +32,7 @@ import { isSafeMemoryText, plainJson, type MemoryCallerContext } from "./memory-
 import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { BuiltinMemoryDoc, markMemoryDeletion, type BuiltinMemoryDocState, type BuiltinMemoryFloorCursor, type BuiltinMemoryDeliveryItem, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
-import { RAW_RAG_EMBED_RECALL_MS } from "./auto-recall-budget.js";
+import { RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
 import { AuthorizedHistory } from "./authorized-history.js";
 import { updateHistoryBoundary } from "./authorized-history-access.js";
 import { authorityEpoch, contextAuthorityStampInTx, clearNativeBindings } from "./native-memory-scope.js";
@@ -441,11 +441,11 @@ export class BuiltinMemoryService {
     let meta: { totalMatched: number; truncated: boolean } | undefined;
     const mask = async () => o.bank === "private" ? privateRecallMask(await this.#h().snapshot(PersonalityDoc, ctx), o.projectId) : undefined;
     const rawRagOn = !o.localReadOnly && this.rawRag.isEnabled();
-    const emb = rawRagOn && query.trim()
-      ? await this.rawRag.embedQueryForRecall(query, {
-        timeoutMs: o.embedTimeoutMs ?? (o.deep ? 4_000 : RAW_RAG_EMBED_RECALL_MS),
-        softDeadline: true,
-      })
+    const embed = () => this.rawRag.embedQueryForRecall(query, {
+      timeoutMs: o.embedTimeoutMs ?? (o.deep ? 4_000 : RAW_RAG_EMBED_RECALL_MS), softDeadline: true,
+    });
+    const emb = rawRagOn && query.trim() && o.embedTimeoutMs !== 0
+      ? await (o.embedTimeoutMs === undefined ? embed() : withinRecallBudget(embed, o.embedTimeoutMs))
       : undefined;
     const useRerank = Boolean(o.deep && rawRagOn && this.rawRag.hasRerank() && o.rerankTimeoutMs !== 0);
     const vecFilter = emb ? this.rawRag.getVectorFilter(useRerank) : undefined;

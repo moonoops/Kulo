@@ -450,10 +450,10 @@ export class ExternalClientAdminService {
       operation: "run" as const, binding: draft.binding, modelRequirement: exact, taskId: id, runEpoch: draft.revision, requestId,
       prompt: `Authorized external client connectivity check. Reply with the exact verification token below only—do not call tools or read/modify any files:\n${nonce}`,
       cwd: (env.platform === "win32" ? path.win32 : path.posix).join(env.rootDir, "table", id),
-      modelId: verifyModelId, thinkingLevel: draft.thinkingLevel, readOnly: !!exact, allowSubagents: false, timeoutMs: 60_000,
+      modelId: verifyModelId, thinkingLevel: draft.thinkingLevel, readOnly: !!exact, allowSubagents: false, timeoutMs: P.MODEL_TIMEOUTS.totalMs,
     }));
     if (res.type !== "run") throw roundtripErr("未返回测试执行标识。");
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + P.MODEL_TIMEOUTS.totalMs;
     const match = (raw: string) => {
       const c = raw.trim().replace(/^```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)\n?```$/, "$1").trim();
       return c.replace(/^(?:\*\*|__|`|["'「『“‘])+/, "").replace(/(?:\*\*|__|`|["'」』”’.,!。！])+$/, "").trim() === nonce;

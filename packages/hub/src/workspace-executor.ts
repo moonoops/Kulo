@@ -11,7 +11,7 @@ import { workspaceMember, workspaceTopic } from "./workspace-context.js";
 import { workspaceMemoryForExecution } from "./workspace-memory-grant.js";
 import { workspaceProjectAllowed } from "./workspace-context.js";
 import { requireWorkerModelDevice } from "./worker-model.js";
-import { assertWorkspaceAgentEnabled, isSystemSpecialist } from "./workspace-system-agents.js";
+import { assertWorkspaceAgentEnabled, isSystemSpecialist, isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
 
 type State = Readonly<KuloDurableState>;
 type Settings = {
@@ -30,13 +30,14 @@ function fail(code: string, msg: string): never {
 
 export function workspaceActor(st: State, cid: number) {
   const t = workspaceTopic(st, cid);
+  if (st.workspaceLanes?.[cid] && !t) return;
   const c = t?.collaboration;
   return t?.id === "root" || !c ? "kulo" : c.kind === "direct" ? c.members[0] : st.workspaceReplies?.[String(cid)]?.author.id;
 }
 
 export function workspaceSelection(st: State, cfg: Settings, id: string, scope?: P.TopicCollaboration) {
   // The Agent's own selection is also used for scheduled reruns.
-  if (isSystemSpecialist(id)) return;
+  if (isSystemSpecialist(id) || !isWorkspaceAgentEnabled(st, id)) return;
   const stored = retainedAssistant(scope, id) ?? st.workspaceAgents?.[id]?.assistant;
   const choice = id === "kulo" ? stored ?? st.topics?.root?.assistant ?? { ...cfg.model, thinkingLevel: cfg.model.thinkingLevel ?? "off" } : stored;
   if (id === "kulo" && choice?.mainBrain && !P.isKuloMainBrainProvider(choice.mainBrain.provider)) return;

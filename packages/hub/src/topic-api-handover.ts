@@ -169,7 +169,8 @@ export function createTopicHandoverExtension(redact: (t: string) => string, getH
         }
         if (!Handover.is(marker) || marker.data.revoked || !marker.head) return;
         const modelSwitch = marker.head === marker.id;
-        if (!modelSwitch && messages.length > 12) return;
+        // Tool pairs do not supersede a speaker's handover. Its lifetime is
+        // the authorized head, bounded by the same input budget as other history.
         const current = t.projectId ? projectScope(t, await api.snapshot(KuloProjectsDoc, ctx)) : null;
         if (marker.data.project !== current) return;
         const scope = await nativeMemoryScope(api, ctx);

@@ -152,7 +152,7 @@ export class TurnContextReader {
   async recentPriorUserTurns(cid: number | undefined, x: Ctx, tid: number | undefined, excl: ReadonlySet<D.EntryId>, lim = 12) {
     const out: PriorUserDeviceTurn[] = [];
     for (const e of [...(await this.#entries(cid, x, tid, false))].reverse()) {
-      if (excl.has(e.id) || !KuloUserEntry.is(e)) continue;
+      if (excl.has(e.id) || !KuloUserEntry.is(e) || e.data.workspaceParallel) continue;
       const r = chatRoutingData(e);
       out.push({ text: r.text, targetDeviceId: r.targetDeviceId || undefined, sourceDeviceId: r.source?.deviceId });
       if (out.length >= lim) break;

@@ -5,7 +5,7 @@ import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { KuloComposer } from "../../kulo-composer";
 import { CollaborationContext } from "../collaboration/context";
 import {
-  insertMention, mentionChoices, mentionView, readMentionEdit, readMentionHistory, rememberMentionLabels,
+  insertMention, mentionChoices, mentionPreedit, mentionView, readMentionEdit, readMentionHistory, rememberMentionLabels,
 } from "./composer-mentions-text";
 import { workspaceDraft } from "./workspace-draft";
 
@@ -59,6 +59,16 @@ describe("group composer mention ranges", () => {
     expect(readMentionEdit(v, "@Coder (XHigh) 回答", 14, 14)).toEqual({ text: "@Coder 回答", caret: 6 });
     const pasted = "@Coder (XHigh) 是原文";
     expect(readMentionEdit(v, pasted, pasted.length, 0)).toEqual({ text: pasted, caret: pasted.length });
+  });
+
+  it("retains untouched names around pinyin but never highlights a replaced name", () => {
+    const v = mentionView("@Kulo @Coder", members);
+    const names = (text: string, caret: number) =>
+      mentionPreedit(v, text, caret).marks.map(({ from, to }) => text.slice(from, to));
+    expect(names("@Kulo he@Coder (XHigh)", 8)).toEqual(["@Kulo", "@Coder (XHigh)"]);
+    expect(names("@Kulozai @Coder (XHigh)", 8)).toEqual(["@Kulo", "@Coder (XHigh)"]);
+    expect(names("@xin @Coder (XHigh)", 4)).toEqual(["@Coder (XHigh)"]);
+    expect(names("@Kulo @王工", 9)).toEqual(["@Kulo"]);
   });
 
   it("restores only previously rendered labels when undoing a cut after a menu change", () => {
@@ -122,6 +132,31 @@ describe("KuloComposer member suggestions", () => {
     expect(dom.qa(".kulo-mention-target").map(n => n.textContent)).toEqual(["@Coder (XHigh)", "@王工 (Low)"]);
     await press("Enter");
     expect(send).toHaveBeenCalledWith("问 @Coder @王工 ");
+  });
+
+  it("keeps mentions highlighted through IME preedit without sending or changing the native text", async () => {
+    const { Host, fill, input, press, send } = harness();
+    await dom.mount(<Host />);
+    await fill("@Kulo @Coder 123");
+    const prefix = "@Kulo @Coder (XHigh) 123";
+    expect(input().value).toBe(prefix);
+    // The DOM harness uses React's keyboard fallback for composition events.
+    const key = (type: string, keyCode: number) => act(async () => {
+      input().dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { keyCode, isComposing: true }));
+    });
+    await key("keydown", 229);
+    for (const suffix of ["z", "zai", "在"]) {
+      await fill(prefix + suffix);
+      expect(input().hasAttribute("data-mentions")).toBe(true);
+      expect(dom.qa(".kulo-mention-target").map(n => n.textContent)).toEqual(["@Kulo", "@Coder (XHigh)"]);
+      expect(dom.q(".kulo-mention-layer").textContent).toBe(input().value + "\u200b");
+      expect(dom.q('[role="listbox"]')).toBeNull();
+    }
+    await press("Enter", true);
+    await key("keyup", 13);
+    expect(send).not.toHaveBeenCalled();
+    await press("Enter");
+    expect(send).toHaveBeenCalledWith("@Kulo @Coder 123在");
   });
 
   it("holds sending during effort saves and keeps stop available", async () => {

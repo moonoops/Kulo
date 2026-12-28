@@ -7,6 +7,7 @@ import type { AndroidCalls } from "./capability-kernel.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import * as DS from "./main-brain-delta-sync.js";
 import { isSilentAckPrefix } from "./main-brain-live.js";
+import { visibleWorkspaceText } from "./workspace-memory-replay.js";
 import { pickRunnerFallbackPermissionChoice, verifyCodexRun } from "./main-brain-routing.js";
 import { MainBrainScopeError } from "./main-brain-scope.js";
 import { syncNativeInputs } from "./native-input-cards.js";
@@ -517,8 +518,10 @@ export function createExternalRunStreamController(params: {
       if ((!sawTool && snap.text.length > lastLen) || term) activeTool = undefined;
       lastLen = snap.text.length;
       const rawStream = joinCarried(redact(snap.text));
+      const silent = a.isWake && isSilentAckPrefix(rawStream);
+      const visible = a.scopedTools?.includes("kulo_watch") ? visibleWorkspaceText(rawStream, true) : rawStream;
       publishOverlay({
-        busy: !termFail, responseId: turnId, streamingText: a.isWake && isSilentAckPrefix(rawStream) ? "" : rawStream,
+        busy: !termFail, responseId: turnId, streamingText: silent ? "" : visible,
         streamingThinking: redact(snap.streamingThinking ?? ""), activeTools: activeTool ? [activeTool] : [],
         contextUsage: snap.contextUsage,
       }, termFail || sawFirstToken);

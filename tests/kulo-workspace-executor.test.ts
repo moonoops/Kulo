@@ -39,6 +39,28 @@ async function setup(withLegacy = false) {
 }
 
 describe("member dispatch from an actual chat turn", () => {
+  it("removes a disabled custom member from discovery and refuses stale dispatches until re-enabled", async () => {
+    const { fx, coder, designer, choose } = await setup();
+    const { hub } = fx;
+    const candidates = () => hub.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      return workspaceCandidates(st, st.topics!.root!.conversationId, await tx.doc(KuloSettingsDoc)).map(m => m.id);
+    }, BG);
+    choose(coder.id);
+    const { id, name, revision } = coder;
+    const disabled = await hub.collaboration.saveAgent({ id, name, revision, enabled: false });
+    expect(await candidates()).toEqual([designer.id]);
+    const request = { commandId: "manual", title: "对比", goal: "比较两版设置流程", scope: "报告", memberId: id };
+    await expect(hub.dispatchTicket(request)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+    await (await hub.sendUserMessage("比较两版设置流程，写一份报告", { topicId: "root", requestId: "stale" }, BG)).wait(BG);
+    expect(await jobs(fx)).toHaveLength(0);
+    expect(fx.scripted!.calls.filter(c => c.role === "worker")).toHaveLength(0);
+    await hub.collaboration.saveAgent({ id, name, revision: disabled.revision, enabled: true });
+    expect(await candidates()).toContain(id);
+    await hub.dispatchTicket({ ...request, commandId: "reenabled" });
+    await waitFor(() => fx.scripted!.calls.some(c => c.role === "worker" && c.modelId === "coder-api"));
+  });
+
   it.each(["direct", "root", "group", "delegate", "autonomous"])("runs the same member and returns once via %s", async route => {
     const { fx, coder, topic, choose } = await setup();
     const delegated = ["root", "delegate", "autonomous"].includes(route);

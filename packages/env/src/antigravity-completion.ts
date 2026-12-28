@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { MODEL_TIMEOUTS } from "@kulo/protocol";
 import { connectAcp, modelsFromConfig, type ExternalDriver } from "./external-agent-drivers.js";
 import { arr, asObj, cleanupPipe, type ExternalAgentPipe, type RpcValue } from "./external-agent-rpc.js";
 import type { CompletionHost, CompletionRequest, CompletionResponse } from "./external-model-completion.js";
@@ -58,7 +59,7 @@ export async function completeAntigravity(req: CompletionRequest, host: Completi
     ({ driver } = await connectAcp({
       binding: req.binding, executable: host.executable, cwd: prep.cwd, extraArgs: prep.extraArgs,
       noLocalClient: true, readOnly: true, servers: [], modelId: req.modelId, thinkingLevel: req.thinkingLevel,
-      prompt: req.userContent, systemPromptMetaAppend: req.systemPrompt, timeoutMs: 90_000,
+      prompt: req.userContent, systemPromptMetaAppend: req.systemPrompt, timeoutMs: MODEL_TIMEOUTS.totalMs,
       pipe: async spec => {
         check();
         pipe = await host.pipe(spec);
@@ -75,7 +76,7 @@ export async function completeAntigravity(req: CompletionRequest, host: Completi
         catch { stop(); }
       },
       observe: evidence => { if (evidence.modelId !== req.modelId) stop(); },
-      assertWorkspace: check, session: check, submitted: check,
+      assertWorkspace: check, session: check, submitted: () => { check(); host.submitted?.(); },
       permission: async () => { stop(); return ""; },
       tokenUsage: usage => {
         tokens += usage.totalTokens;
@@ -85,6 +86,7 @@ export async function completeAntigravity(req: CompletionRequest, host: Completi
       event: (type, chunk) => {
         if (failed || settled) return;
         if (type === "tool" || type === "permission") return stop();
+        if ((type === "message" || type === "thought") && chunk) host.progress?.();
         if (type !== "message") return;
         if (text.length + chunk.length > Math.min(256_000, req.maxTokens * 16)) return stop();
         text += chunk;

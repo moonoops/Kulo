@@ -5,7 +5,7 @@ import { MainBrainScopeError } from "./main-brain-scope.js";
 import { isWorkerDecisionRequest, isWorkerRelayWakeCurrent } from "./scheduler-relay.js";
 import { CoordinatorEventEntry, WorkerRelayEntry } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
-import { withoutRevokedEntries } from "./workspace-memory-replay.js";
+import { isParallelWorkspaceEntry, withoutRevokedEntries } from "./workspace-memory-replay.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 export const isTicketWake = (id?: string) => Boolean(isWorkerDecisionRequest(id) || id?.startsWith("kulo:relay:") || id?.startsWith("kulo:external-permission:"));
@@ -54,6 +54,7 @@ export async function visibleTurnEntries(
   harness: Harness, cid: number, entries: readonly EntryRecord[], projectScope: string | undefined, authorityEpoch?: string,
 ) {
   const boundary = entries.findLastIndex((e) => {
+    if (isParallelWorkspaceEntry(e)) return false;
     const epoch = AssistantEntry.is(e) ? asRecord(e.data)?.authorityEpoch : undefined;
     if (authorityEpoch && epoch !== undefined && epoch !== authorityEpoch) return true;
     const key = entryProjectScope(e);

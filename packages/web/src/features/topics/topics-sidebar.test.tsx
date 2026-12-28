@@ -162,6 +162,21 @@ describe("TopicsSidebar navigation", () => {
     expect(html).not.toContain("line-through");
   });
 
+  it("hides a disabled custom Agent's direct chat and keeps its topic and item across re-enabling", () => {
+    const agent = { id: "neon", name: "Neon", topicId: "private", instructions: "", memory: "", revision: 1 };
+    const render = (enabled: boolean) => renderSidebar([
+      topic("private", { title: agent.name, collaboration: { kind: "direct", members: [agent.id], revision: 1, enabled } }),
+      topic("team", { collaboration: { kind: "topic", members: [agent.id], revision: 1 } }),
+      topic("task", { collaboration: { kind: "item", members: [agent.id], parentId: "team", revision: 1 } }),
+    ], {}, { agents: [{ ...agent, enabled }] });
+    const offline = render(false);
+    expect(ids(offline)).toEqual(["team", "task"]);
+    expect(offline).not.toContain('aria-label="Neon 设置"');
+    const online = render(true);
+    expect(ids(online)).toEqual(["team", "task"]);
+    expect(online).toContain('aria-label="Neon 设置"');
+  });
+
   it("always offers topic search and creation, including when a legacy conversation is active", () => {
     const html = renderSidebar([], { connected: true });
     const footer = html.match(/<footer\b[^>]*>([\s\S]*?)<\/footer>/)?.[1]!;

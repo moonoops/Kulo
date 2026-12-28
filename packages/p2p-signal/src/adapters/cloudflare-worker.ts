@@ -3,6 +3,7 @@ import * as E from "@kulo/edge-core";
 import * as H from "../core/handler.js";
 import * as R from "../core/room-engine.js";
 import * as S from "../core/schema.js";
+import * as T from "../core/turn.js";
 
 export type { CfDurableObjectNamespace, CfDurableObjectStub, CfExecutionContext } from "@kulo/edge-core";
 export interface CfWebSocket extends R.SignalWebSocket { accept(): void }
@@ -15,7 +16,7 @@ export interface CfDurableObjectState extends E.CfDurableObjectState {
 }
 export interface CloudflareSignalWorkerEnv extends H.SignalEnvironment {
   SIGNAL_AUTH: E.CfDurableObjectNamespace; SIGNAL_ROOM: E.CfDurableObjectNamespace;
-  RL_SIGNAL_AUTH_IP?: E.CfRateLimiter;
+  RL_SIGNAL_AUTH_IP?: E.CfRateLimiter; RL_SIGNAL_TURN_DEV?: E.CfRateLimiter;
 }
 declare const WebSocketPair: (new () => CfWebSocketPair) | undefined;
 declare const WebSocketRequestResponsePair: (new (request: string, response: string) => CfWebSocketRequestResponsePair) | undefined;
@@ -25,7 +26,9 @@ type AuthCommand =
   | { op: "consumeOneTimeNonce"; now: number; expiresAt: number }
   | { op: "nextDeviceGrantGeneration"; keyId: string; env: S.SignalEnv; platform: S.SignalPlatform; bundleId: S.SignalBundleId; now: number }
   | { op: "acquirePairingSlot"; sessionId: string; maxConcurrent: number; expiresAt: number; now: number }
-  | { op: "releasePairingSlot"; sessionId: string; now: number };
+  | { op: "releasePairingSlot"; sessionId: string; now: number }
+  | { op: "getTurnGuardState" }
+  | { op: "setTurnGuardState"; state: S.TurnGuardState };
 type RoomCommand =
   | { op: "initPairingSession"; session: Omit<R.PersistedPairingSession, "clientJoined"> }
   | { op: "joinPairingSession"; inviteProof: string; deviceHash: string; now: number }
@@ -36,9 +39,14 @@ const AUTH_RPC_URL = "https://signal-auth.invalid/operation";
 const ROOM_RPC_URL = "https://signal-room.invalid/operation";
 const ROOM_WS_URL = "https://signal-room.invalid/ws";
 const INTERNAL_PEER_HEADER = "x-kulo-signal-peer";
+const TURN_GUARD_SHARD = "turn-guard:global";
+const TURN_GUARD_CACHE_TTL_MS = 60_000;
 const RPC_LIMIT = 16_384;
 const UNAVAILABLE = "signal_state_unavailable";
-type AuthRpcResult = void | boolean | number | H.SignalAttestKeyRecord | E.SaveAttestResult | E.AdvanceAssertionResult | E.RateLimitResult;
+type AuthRpcResult = void | boolean | number | H.SignalAttestKeyRecord | E.SaveAttestResult | E.AdvanceAssertionResult | E.RateLimitResult | S.TurnGuardState;
+
+interface TurnGuardCacheEntry { readonly objects: E.CfDurableObjectNamespace; readonly state: S.TurnGuardState | undefined; readonly cachedAt: number }
+let isolateTurnGuardCache: TurnGuardCacheEntry | undefined;
 
 export class CloudflareSignalAuthStore
   extends E.BaseCloudflareAttestStore<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>
@@ -56,6 +64,19 @@ export class CloudflareSignalAuthStore
     return this.callRpc<E.RateLimitResult>(`pairing-slots:${ipHash}`, { op: "acquirePairingSlot", sessionId, maxConcurrent, expiresAt, now });
   }
   releasePairingSlot(ipHash: string, sessionId: string, now: number) { return this.callRpc<void>(`pairing-slots:${ipHash}`, { op: "releasePairingSlot", sessionId, now }); }
+  async getTurnGuardState(now: number): Promise<S.TurnGuardState | undefined> {
+    if (isolateTurnGuardCache && isolateTurnGuardCache.objects === this.objects
+      && now >= isolateTurnGuardCache.cachedAt && now - isolateTurnGuardCache.cachedAt < TURN_GUARD_CACHE_TTL_MS) {
+      return isolateTurnGuardCache.state ? { ...isolateTurnGuardCache.state } : undefined;
+    }
+    const fetched = await this.callRpc<S.TurnGuardState | undefined>(TURN_GUARD_SHARD, { op: "getTurnGuardState" });
+    isolateTurnGuardCache = { objects: this.objects, state: fetched ? { ...fetched } : undefined, cachedAt: now };
+    return fetched ? { ...fetched } : undefined;
+  }
+  async setTurnGuardState(state: S.TurnGuardState): Promise<void> {
+    await this.callRpc<void>(TURN_GUARD_SHARD, { op: "setTurnGuardState", state });
+    isolateTurnGuardCache = { objects: this.objects, state: { ...state }, cachedAt: state.updatedAt };
+  }
 }
 
 export class CloudflareSignalRoomBroker implements H.SignalRoomBroker {
@@ -104,6 +125,15 @@ export class SignalAuthDurableObject {
       if (next) await E.putDoTemp(tx, { expiresAt: maxExp!, entries: next });
       return result;
     }
+    if (cmd.op === "getTurnGuardState") {
+      const cur = await tx.get<S.TurnGuardState>("turn_guard");
+      return cur && T.isValidTurnGuardState(cur) ? cur : undefined;
+    }
+    if (cmd.op === "setTurnGuardState") {
+      if (!T.isValidTurnGuardState(cmd.state)) throw new Error("invalid_turn_guard_state");
+      await tx.put("turn_guard", cmd.state);
+      return;
+    }
     return E.executeBaseAuthDoCommand(tx, cmd);
   }
   alarm() { return E.runTemporaryExpiryAlarm(this.ctx); }
@@ -127,6 +157,11 @@ export class HubSignalRoomDurableObject {
       return new WebSocketPair();
     });
     this.#createUpgrade = opts.createUpgradeResponse ?? (c => new Response(null, { status: 101, webSocket: c } as ResponseInit));
+    let sealRingPromise: Promise<E.SealKeyRing> | undefined;
+    const getSealRing = () => {
+      if (!this.env?.SIGNAL_SEAL_KEYS) return Promise.reject(new S.SignalError(503, "turn_unavailable"));
+      return (sealRingPromise ??= E.parseSealKeyRing(this.env.SIGNAL_SEAL_KEYS, this.env.SIGNAL_ACTIVE_SEAL_KID));
+    };
     this.#engine = new R.SignalRoomEngine({
       storage: this.ctx.storage, now: opts.now ?? Date.now,
       acceptWebSocket: (ws, tags) => {
@@ -136,6 +171,7 @@ export class HubSignalRoomDurableObject {
       getWebSockets: tag => this.ctx.getWebSockets?.(tag) ?? [],
       blockConcurrencyWhile: op => this.ctx.blockConcurrencyWhile(op),
       getIceConfig: t => S.resolveIceConfig(iceServers, t),
+      unsealTurnTicket: async (ticket, now) => S.unsealTurnTicket(await getSealRing(), ticket, now),
       onPairingClosed: async (ip, sid, t) => {
         if (!this.env?.SIGNAL_AUTH) return;
         try { await new CloudflareSignalAuthStore(this.env.SIGNAL_AUTH).releasePairingSlot(ip, sid, t); } catch { /* best-effort */ }
@@ -175,49 +211,87 @@ export class HubSignalRoomDurableObject {
 }
 
 const resolveIsolateConfig = E.createIsolateCache(H.parseSignalSettings, async settings => ({
-  settings, sealKeys: await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid),
+  settings,
+  sealKeys: await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid),
+  turnProvider: settings.turnKeyId && settings.turnApiToken
+    ? T.createCloudflareTurnProvider({ keyId: settings.turnKeyId, apiToken: settings.turnApiToken, endpointBase: settings.turnEndpointBase })
+    : undefined,
 }));
 export interface CloudflareSignalWorkerOptions {
   now?: () => number; trustedRoots?: readonly Uint8Array[];
   rateLimits?: H.SignalHandlerDeps["rateLimits"]; decodePlayIntegrityToken?: H.SignalHandlerDeps["decodePlayIntegrityToken"];
+  turnProvider?: T.TurnCredentialsProvider;
 }
 function buildSignalEdgeRateLimiters(
-  env: Pick<CloudflareSignalWorkerEnv, "RL_SIGNAL_AUTH_IP">,
+  env: Pick<CloudflareSignalWorkerEnv, "RL_SIGNAL_AUTH_IP" | "RL_SIGNAL_TURN_DEV">,
 ): Map<string, E.EdgeRateLimitRule> | undefined {
-  if (!env.RL_SIGNAL_AUTH_IP) return undefined;
-  const rule: E.EdgeRateLimitRule = { limiter: env.RL_SIGNAL_AUTH_IP, retryAfterMs: 60_000 };
-  return new Map([
-    ["challenge", rule],
-    ["grant", rule],
-    ["revoke", rule],
-    ["pairing_join", rule],
-  ]);
+  const map = new Map<string, E.EdgeRateLimitRule>();
+  if (env.RL_SIGNAL_AUTH_IP) {
+    const rule: E.EdgeRateLimitRule = { limiter: env.RL_SIGNAL_AUTH_IP, retryAfterMs: 60_000 };
+    map.set("challenge", rule);
+    map.set("grant", rule);
+    map.set("revoke", rule);
+    map.set("pairing_join", rule);
+  }
+  if (env.RL_SIGNAL_TURN_DEV) {
+    map.set("turn_dev", { limiter: env.RL_SIGNAL_TURN_DEV, retryAfterMs: 60_000 });
+  }
+  return map.size ? map : undefined;
 }
 function requireBindings(env: CloudflareSignalWorkerEnv) {
-  const { SIGNAL_AUTH, SIGNAL_ROOM, RL_SIGNAL_AUTH_IP, ...settingsEnv } = env;
+  const { SIGNAL_AUTH, SIGNAL_ROOM, RL_SIGNAL_AUTH_IP, RL_SIGNAL_TURN_DEV, ...settingsEnv } = env;
   if (!SIGNAL_AUTH || !SIGNAL_ROOM) throw new Error("missing_signal_do_bindings");
-  return { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters: buildSignalEdgeRateLimiters({ RL_SIGNAL_AUTH_IP }), settingsEnv };
+  return { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters: buildSignalEdgeRateLimiters({ RL_SIGNAL_AUTH_IP, RL_SIGNAL_TURN_DEV }), settingsEnv };
 }
 const buildBundle = (
   auth: E.CfDurableObjectNamespace, room: E.CfDurableObjectNamespace,
   settings: H.ParsedSignalSettings, sealKeys: E.SealKeyRing,
+  turnProvider: T.TurnCredentialsProvider | undefined,
   edgeRateLimiters?: ReadonlyMap<string, E.EdgeRateLimitRule>,
   opts: CloudflareSignalWorkerOptions = {},
 ) => H.createSignalHandler({
-  ...settings, sealKeys, deferHubWsNonceToRoom: true,
+  ...settings, sealKeys, deferHubWsNonceToRoom: true, turnProvider: opts.turnProvider ?? turnProvider,
   authStore: new CloudflareSignalAuthStore(auth, edgeRateLimiters),
   roomBroker: new CloudflareSignalRoomBroker(room), ...opts,
 });
+export async function syncTurnBudgetGuard(
+  env: Partial<CloudflareSignalWorkerEnv>,
+  opts: { now?: () => number; fetchFn?: typeof fetch; graphqlEndpoint?: string } = {},
+): Promise<S.TurnGuardState | undefined> {
+  if (!env.SIGNAL_AUTH || !env.CF_ACCOUNT_ID?.trim() || !env.CF_ANALYTICS_API_TOKEN?.trim()) return undefined;
+  const now = (opts.now ?? Date.now)();
+  const degradeGb = env.TURN_BUDGET_DEGRADE_GB?.trim() ? Number(env.TURN_BUDGET_DEGRADE_GB.trim()) : S.TURN_DEGRADE_DEFAULT_GB;
+  const hardStopGb = env.TURN_BUDGET_HARD_STOP_GB?.trim() ? Number(env.TURN_BUDGET_HARD_STOP_GB.trim()) : S.TURN_HARD_STOP_DEFAULT_GB;
+  const usedGb = await T.fetchCloudflareTurnMonthlyGb({
+    accountId: env.CF_ACCOUNT_ID, apiToken: env.CF_ANALYTICS_API_TOKEN,
+    turnKeyId: env.CF_TURN_KEY_ID, now, fetchFn: opts.fetchFn, graphqlEndpoint: opts.graphqlEndpoint,
+  });
+  const state: S.TurnGuardState = {
+    mode: T.evaluateTurnGuardMode(usedGb, { degradeGb, hardStopGb }),
+    usedGb, month: T.utcMonthKey(now), updatedAt: now,
+  };
+  await new CloudflareSignalAuthStore(env.SIGNAL_AUTH).setTurnGuardState(state);
+  return state;
+}
 export async function createCloudflareSignalWorkerHandler(
   env: CloudflareSignalWorkerEnv, options: CloudflareSignalWorkerOptions = {},
 ): Promise<(request: Request) => Promise<Response>> {
   const { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters, settingsEnv } = requireBindings(env);
   const settings = await H.parseSignalSettings(settingsEnv);
-  const bundle = buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid), edgeRateLimiters, options);
+  const turnProvider = options.turnProvider ?? (settings.turnKeyId && settings.turnApiToken
+    ? T.createCloudflareTurnProvider({ keyId: settings.turnKeyId, apiToken: settings.turnApiToken, endpointBase: settings.turnEndpointBase })
+    : undefined);
+  const bundle = buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid), turnProvider, edgeRateLimiters, options);
   return req => bundle.fetch(req, { clientKey: E.cfClientKey(req) });
 }
-export default E.createCfWorkerEntry<CloudflareSignalWorkerEnv>("signal_unavailable", async (req, env, clientKey) => {
+const workerFetch = E.createCfWorkerEntry<CloudflareSignalWorkerEnv>("signal_unavailable", async (req, env, clientKey) => {
   const { SIGNAL_AUTH, SIGNAL_ROOM, edgeRateLimiters, settingsEnv } = requireBindings(env);
-  const { settings, sealKeys } = await resolveIsolateConfig(settingsEnv);
-  return buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys, edgeRateLimiters).fetch(req, { clientKey });
+  const { settings, sealKeys, turnProvider } = await resolveIsolateConfig(settingsEnv);
+  return buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys, turnProvider, edgeRateLimiters).fetch(req, { clientKey });
 });
+export default {
+  fetch: workerFetch.fetch,
+  async scheduled(_controller: { scheduledTime?: number; cron?: string }, env: CloudflareSignalWorkerEnv, _ctx?: E.CfExecutionContext): Promise<void> {
+    try { await syncTurnBudgetGuard(env); } catch { /* retain previous guard state on transient analytics failure */ }
+  },
+};

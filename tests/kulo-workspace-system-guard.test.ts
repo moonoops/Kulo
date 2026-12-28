@@ -111,7 +111,7 @@ describe("specialist authority derives from the stored direct identity", () => {
     await expect(choose("你说呢", e)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     expect(router).not.toHaveBeenCalled();
     expect((await choose("@全员 各自回答")).recipients.map(m => m.id)).toEqual(["custom", "orchestrator"]);
-    await expect(choose("评价一下")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    await expect(choose("评价一下")).rejects.toMatchObject({ code: "assistant_model_invalid_response" });
     expect(JSON.stringify(router.mock.calls)).not.toContain("复盘员");
     expect((await choose("@Orchestrator 回复")).recipients[0]?.id).toBe("custom");
     expect(group.collaboration.members).toEqual(["custom", "orchestrator", "evolver"]);

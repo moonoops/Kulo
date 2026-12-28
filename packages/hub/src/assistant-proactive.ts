@@ -20,6 +20,7 @@ import { ProjectError } from "./projects.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
+import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 import { createQuietResumeScheduler, evaluateEffectiveQuietWindow, type QuietResumeScheduler } from "./quiet-window.js";
 import { computeQuietHoursEndAfter, deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx, evaluateAssistantProactiveAdmission, hasDeferredQuietObligations, inspectDeferredQuietWakeScheduleInTx, isWithinQuietHours, WorkContinuityDoc } from "./work-continuity.js";
 
@@ -31,6 +32,8 @@ export async function submitWakeOrContextOnly(
   tx: Tx, conv: ConversationHandle, state: Readonly<KuloDurableState>,
   opts: { requestId: string; content: string; entryData: JsonObject; preloadTools?: readonly string[]; now?: number; independentPlan?: boolean },
 ): Promise<{ submissionId: SubmissionId | undefined; contextOnly: boolean; acpRelay?: AcpMainBrainRelayDispatch }> {
+  const topicId = state.conversationToTopic?.[String(conv.id)];
+  if (topicId && !workspaceSpeakerEnabled(state, state.topics?.[topicId])) return { submissionId: undefined, contextOnly: false };
   const provider = (await resolveConversationAssistant(tx, Number(conv.id))).mainBrain?.provider;
   const contextOnly = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(provider), Number(conv.id), state);
   if (contextOnly) {

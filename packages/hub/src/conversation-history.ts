@@ -107,6 +107,12 @@ export function historyEntryText(e: Rec): SrcText | undefined {
     const md = e.data.parts.flatMap((p) => (p.type === "markdown" ? [p.text] : []));
     return mk("assistant", md.length ? md.join("\n\n") : e.data.fallbackText);
   }
+  // A parallel reply is a display copy, deliberately without a model
+  // contribution. Only the text explicitly published to the group is public.
+  if (D.AssistantEntry.is(e) && asRecord(e.data)?.workspaceParallel === true) {
+    const text = asRecord(e.data)?.workspaceText;
+    return isStr(text) && !P.isSilentCoordinatorReplyText(text) ? mk("assistant", text) : undefined;
+  }
   const t = modelText(e);
   if (D.UserEntry.is(e)) return P.isInternalCoordinatorPromptText(t) ? undefined : mk("user", t);
   if (D.AssistantEntry.is(e)) return e.model?.some((m) => m.role === "assistant" && STOPS.has(m.stopReason)) || P.isSilentCoordinatorReplyText(t) ? undefined : mk("assistant", t);

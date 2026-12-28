@@ -1,3 +1,4 @@
+import { visibleWorkspaceText } from "./workspace-memory-replay.js";
 import { holdsSpeechPrefix, readSpeech } from "./speech-format.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -33,7 +34,8 @@ import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 import {
   VoiceCallSummaryEntry, consolidateVoiceCallSummaries, formatVoiceCallSummaryText,
 } from "./voice-call-projection.js";
-import { readWorkspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnAnchor, workspaceTurnId } from "./workspace-context.js";
+import { WorkspaceReceived } from "./chat-submissions.js";
+import { readWorkspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceControlAnchor, workspaceTurnId } from "./workspace-context.js";
 import { voiceBriefFields } from "./voice-brief.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
@@ -168,7 +170,7 @@ type ToolMsg = {
   details?: { sources?: unknown; searchSuggestions?: unknown; mcpApp?: unknown }; content?: Array<{ type?: string; text?: string }>;
 };
 const DISPATCH: Readonly<Record<string, string>> = { kulo_dispatch: "派发任务", kulo_steer: "推进任务", kulo_stop: "停止任务", kulo_close: "收口任务" };
-const SILENT = kset("kulo_dispatch kulo_steer kulo_stop kulo_close kulo_task_board kulo_status kulo_inspect kulo_expression");
+const SILENT = kset("kulo_watch kulo_dispatch kulo_steer kulo_stop kulo_close kulo_task_board kulo_status kulo_inspect kulo_expression");
 const SUM_KEYS = "command path file_path target_path query url action summary title".split(" ");
 const CONF_TOOLS: Readonly<Record<string, string>> = { host_action: "kulo_host_action_decide", external_permission: "kulo_external_permission", ticket_decision: "kulo_ticket_ask_user" };
 const isApprovalTool = (name: string) => Object.values(CONF_TOOLS).includes(name);
@@ -252,7 +254,7 @@ function formatUiAction(raw: string, cmds: ReadonlyMap<string, P.UiActionReceipt
 }
 export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): Msg[] {
   const items: Msg[] = [];
-  let author: P.WorkspaceAuthor | undefined;
+  let author: P.WorkspaceAuthor | undefined, sourceId: number | undefined;
   const pend = new Map<string, NonNullable<Msg["toolCalls"]>[number]>();
   const red = opts.redactToolText ?? P.redactSensitiveText;
   let budget = 32_768;
@@ -270,8 +272,9 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   for (const e of es) {
     const voice = routes.advance(e);
     if (voice && S.isRecoveryInputBoundary(e)) srcs.length = sugs.length = mcps.length = 0;
-    if (KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY) {
+    if (!asRecord(e.data)?.workspaceParallel && (KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY)) {
       author = readWorkspaceAuthor(e.data);
+      sourceId = author ? Number(asRecord(e.data)?.workspaceReceivedId ?? asRecord(e.data)?.sourceEntryId ?? e.id) : undefined;
       if (e.kind === WORKSPACE_REPLY) {
         srcs.length = sugs.length = mcps.length = 0;
         continue;
@@ -279,6 +282,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
     }
     if (e.kind === S.WorkerRelayEntry.kind || (e.kind === S.CoordinatorEventEntry.kind && asRecord(e.data)?.sourceEntryKind === S.WorkerRelayEntry.kind)) {
       author = readWorkspaceAuthor(e.data) ?? author;
+      sourceId = Number(asRecord(e.data)?.workspaceSourceEntryId) || sourceId;
     }
     if (S.isRecoveryInputBoundary(e)) automatic = isAutomaticInput(e);
     if (S.WorkerRecoveryEntry.is(e) || (S.CoordinatorEventEntry.is(e) && e.data?.sourceEntryKind === S.WorkerRecoveryEntry.kind)) {
@@ -298,11 +302,18 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
     }
     const at = entryTimestamp(e);
     const id = Number(e.id);
+    const metadata = asRecord(e.data);
     const push = (role: Msg["role"], data: Record<string, unknown>) => items.push(compact({
-      id, role, createdAt: at, author: role === "assistant" ? readWorkspaceAuthor(e.data) ?? author : undefined, ...data,
+      id, role, createdAt: at, author: role === "assistant" ? readWorkspaceAuthor(e.data) ?? author : undefined,
+      workspaceSourceMessageId: role === "assistant" ? metadata?.workspaceSourceEntryId ?? sourceId : undefined,
+      workspaceTurnId: metadata?.workspaceTurnId, ...data,
     }) as Msg);
     const note = (text: string, extra?: Record<string, unknown>) => { if (text) push("system_note", { text, ...extra }); };
 
+    if (D.AssistantEntry.is(e) && metadata?.workspaceParallel && typeof metadata.workspaceText === "string") {
+      push("assistant", { text: P.sanitizeMarkdownTrackingLinks(red(metadata.workspaceText)), createdAt: metadata.createdAt });
+      continue;
+    }
     if (e.kind === WORKSPACE_INTERRUPTED && isRecord(e.data)) {
       note(red(String(e.data.text ?? "")), { createdAt: e.data.createdAt });
       continue;
@@ -382,8 +393,12 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
           } catch { /* ignore */ }
         }
       }
-    } else if (D.UserEntry.is(e) || KuloUserEntry.is(e)) {
-      const isKu = KuloUserEntry.is(e);
+    } else if (D.UserEntry.is(e) || KuloUserEntry.is(e) || WorkspaceReceived.is(e)) {
+      if (KuloUserEntry.is(e) && typeof e.data?.workspaceReceivedId === "number") {
+        srcs.length = sugs.length = mcps.length = 0;
+        continue;
+      }
+      const isKu = KuloUserEntry.is(e) || WorkspaceReceived.is(e);
       const m = e.model?.[0];
       const d = (e.data ?? {}) as unknown as { kuloContentVersion?: unknown; text?: unknown; attachments?: unknown; replyTo?: P.ChatReplyReference };
       const v1 = d.kuloContentVersion === 1 && isStr(d.text) && Array.isArray(d.attachments);
@@ -391,7 +406,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       const p = v1 ? { text: d.text as string, attachments: d.attachments as P.ChatAttachment[] } : parseUserEntryContent(m?.role === "user" ? m.content : "");
       const rc = chatReceiptData(e.data);
       if ((!isKu && P.isInternalCoordinatorPromptText(p.text)) || (isKu && !rc.requestId && p.text.trimStart().startsWith("[KULO_WORKER_WATCHDOG]"))) continue;
-      srcs.length = sugs.length = mcps.length = 0;
+      if (!WorkspaceReceived.is(e)) srcs.length = sugs.length = mcps.length = 0;
       const text = formatUiAction(p.text, cmds);
       push("user", {
         text, workspaceMentions: isKu && v1 && text === p.text ? chatWorkspaceMentions(e.data, text) : undefined,
@@ -430,8 +445,9 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
         }
       }
       const silent = (automatic ?? calls.some((c) => isApprovalTool(c.name))) && P.isSilentCoordinatorReplyText(txts.join("\n"));
-      if (silent && !calls.length) continue;
-      const text = silent ? "" : P.sanitizeMarkdownTrackingLinks(txts.join("\n"));
+      const visible = visibleWorkspaceText(txts.join("\n"));
+      if ((silent || (txts.length && !visible.trim())) && !calls.length) continue;
+      const text = silent ? "" : P.sanitizeMarkdownTrackingLinks(visible);
       const hasText = text.trim().length > 0;
       const cited = hasText ? cleanSrcs([...nat.sources, ...selectCitedSources(text, srcs)]) : [];
       const att = hasText && mcps.length ? mcps.splice(0) : [];
@@ -481,7 +497,7 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
     if (isRecord(b) && b.type === "text" && isStr(b.text)) tx.push(b.text);
     else if (isRecord(b) && b.type === "thinking" && isStr(b.thinking)) th.push(b.thinking);
   }
-  const raw = tx.length ? tx.join("") : undefined;
+  const raw = tx.length ? visibleWorkspaceText(tx.join(""), true) : undefined;
   const trim = raw?.trim() ?? "";
   const automatic = lastIdx >= 0 ? isAutomaticInput(respEs[lastIdx]!) : live?.tools?.some((t) => isApprovalTool(t.name));
   const isAck = automatic && trim.length >= 2 && P.SILENT_COORDINATOR_REPLY_TOKENS.some((a) => a.startsWith(trim));
@@ -569,14 +585,16 @@ export class HubMessageProjection {
   projectTopicLiveState(v: View, cid: number, conv?: D.Conversation): Live {
     const entries = this.#proj(cid, v.entries);
     const live = extractLiveState(v, entries);
-    const anchor = entries.findLast(workspaceTurnAnchor);
+    const anchor = entries.findLast(workspaceControlAnchor);
     const author = readWorkspaceAuthor(anchor?.data);
     const overlay = this.#d.getMainBrainLiveOverlay?.(cid);
     if (anchor && author) {
       live.author = author;
       live.workspaceTurnId = workspaceTurnId(cid, Number(anchor.id), v.docs["pi.live"] as D.LiveState, overlay?.responseId);
     }
-    return mergeMainBrainLiveOverlay({ ...live, context: this.#d.getContextGuard().projectLiveContext(v, cid, conv) }, overlay);
+    const result = mergeMainBrainLiveOverlay({ ...live, context: this.#d.getContextGuard().projectLiveContext(v, cid, conv) }, overlay);
+    if (anchor?.kind === WORKSPACE_INTERRUPTED && !result.busy) delete result.runFailure;
+    return result;
   }
   async pruneCompactedConversationTools(cid: D.ConversationId, minId: number, ctx: Ctx) {
     const d = this.#d;

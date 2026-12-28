@@ -78,12 +78,30 @@ export function readMentionHistory(value: string, caret: number, labels: Readonl
 
 // A native textarea edit replaces one interval around the new caret. Constrain
 // the common prefix by the caret so repeated identical text stays independent.
-export function readMentionEdit(view: MentionView, value: string, caret: number, selectionStart = caret) {
-  if (view.value === view.raw) return { text: value, caret };
-  const old = view.value;
+function editRange(old: string, value: string, caret: number, selectionStart = caret) {
   let first = 0, last = old.length, tail = value.length;
   while (tail > caret && last && old[last - 1] === value[tail - 1]) { --tail; --last; }
   while (first < last && first < Math.min(caret, selectionStart) && old[first] === value[first]) ++first;
+  return { first, last, tail };
+}
+
+// Pinyin next to a name is provisional. Keep untouched mentions on either side
+// of the edit and let the IME own the exact text until compositionend.
+export function mentionPreedit(view: MentionView, value: string, caret: number) {
+  if (!view.marks.length || value === view.value) return { value, marks: view.marks };
+  const { first, last } = editRange(view.value, value, caret);
+  const shift = value.length - view.value.length;
+  const marks = view.marks.flatMap(({ id, from, to }) => {
+    if (to <= first) return [{ id, from, to }];
+    if (from >= last) return [{ id, from: from + shift, to: to + shift }];
+    return [];
+  });
+  return { value, marks };
+}
+
+export function readMentionEdit(view: MentionView, value: string, caret: number, selectionStart = caret) {
+  if (view.value === view.raw) return { text: value, caret };
+  const { first, last, tail } = editRange(view.value, value, caret, selectionStart);
   const start = view.rawIndex(first);
   return {
     text: view.raw.slice(0, start) + value.slice(first, tail) + view.raw.slice(view.rawIndex(last)),

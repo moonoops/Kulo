@@ -435,7 +435,7 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
         const cid = Number(api.conversationId);
         const state = await api.snapshot(S.KuloStateDoc, ctx);
         const topic = workspaceTopic(state, cid);
-        if (!workspaceSpeakerEnabled(state, topic)) {
+        if ((!topic && state?.workspaceLanes?.[String(cid)]) || !workspaceSpeakerEnabled(state, topic)) {
           // Pi logs thrown hook errors and continues. Cancel the actual task
           // before a retry or a restored generation can contact the model.
           try { await d.getHarness().abortTask(api.taskId, ctx); }
@@ -477,7 +477,7 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
         const state = await api.snapshot(S.KuloStateDoc, ctx);
         const cid = Number(api.conversationId);
         const topic = workspaceTopic(state, cid);
-        if (!workspaceSpeakerEnabled(state, topic)) return { block: "该成员已关闭，无法继续使用工具。" };
+        if ((!topic && state?.workspaceLanes?.[String(cid)]) || !workspaceSpeakerEnabled(state, topic)) return { block: "该成员已关闭，无法继续使用工具。" };
         if (previewBlockedTools.has(call.name)
           && S.isOrchestratorConversation(api.conversationId, state) && await isPreviewRun(api, ctx, state)) {
           return { block: "本轮仅允许读取和文本预览，不能写文件、执行命令、应用改动或发送附件。" };

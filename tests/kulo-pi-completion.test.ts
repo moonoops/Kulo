@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as P from "@kulo/protocol";
-import { resolveExternalExecutable } from "../packages/env/src/external-agent-drivers.js";
+import { createExternalPipeFactory, resolveExternalExecutable } from "../packages/env/src/external-agent-drivers.js";
 import type { ExternalAgentPipeFactory, ExternalAgentPipeOptions } from "../packages/env/src/external-agent-rpc.js";
 import { ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse } from "../packages/env/src/external-agents.js";
 import type { CompletionRequest } from "../packages/env/src/external-model-completion.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { ExternalModelCompletions } from "../packages/env/src/external-model-completion.js";
+import { ModelCompletionTimeout } from "../packages/env/src/model-completion-timeout.js";
 import { createEnvWsHost, createMockHttpServer, startEnvAgent } from "./helpers/net-ws-harness.js";
 import { registerCleanup, stubEnv, TINY_PNG_B64, useTempDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
@@ -53,7 +55,77 @@ function simulated() {
   return { svc, fixture, specs, inputs };
 }
 
+// Exercise the real Pi adapter boundaries without waiting for minutes or starting a paid request.
+async function controlledCompletion() {
+  const root = useTempDir("kulo-pi-deadline");
+  stubEnv({ PI_CODING_AGENT_DIR: join(root, "pi") });
+  const calls = new ExternalModelCompletions();
+  registerCleanup(() => calls.close());
+  const close = vi.fn();
+  let emit!: (event: object) => void;
+  const pipe: ExternalAgentPipeFactory = async spec => {
+    emit = event => spec.onStdout(Buffer.from(JSON.stringify({ type: "extension_ui_request", ...event }) + "\n"));
+    const exited = new Promise<number>(resolve => close.mockImplementation(() => resolve(0)));
+    return { close, exited, write: vi.fn() };
+  };
+  const result = calls.run(req, root, pipe, s => s).catch(e => e);
+  await vi.advanceTimersByTimeAsync(0);
+  const notify = (message: string) => emit({ method: "notify", notifyType: "info", message });
+  return {
+    result, close,
+    ready: () => emit({ method: "input", id: "start", title: JSON.stringify({ modelId, thinkingLevel: "low" }) }),
+    progress: () => notify("kulo_completion_progress"),
+    complete: () => notify(JSON.stringify(ok)),
+  };
+}
+
 describe("tool-free installed model requests", () => {
+  it("permits slow Pi startup, renews only on model output, and reports a content-free first response time", async () => {
+    vi.useFakeTimers();
+    try {
+      const turn = await controlledCompletion();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(turn.close).not.toHaveBeenCalled();
+      turn.ready();
+      await vi.advanceTimersByTimeAsync(110_000);
+      turn.progress();
+      await vi.advanceTimersByTimeAsync(110_000);
+      turn.progress();
+      await vi.advanceTimersByTimeAsync(110_000);
+      turn.complete();
+      expect(await turn.result).toEqual({ ...ok, firstResponseMs: 130_000 });
+      expect(turn.close).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("reports distinct handshake, silence and total timeouts and cleans up every Pi process", async () => {
+    vi.useFakeTimers();
+    try {
+      const handshake = await controlledCompletion();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await handshake.result).toMatchObject({ code: "connect_timeout" });
+      const first = await controlledCompletion();
+      first.ready();
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(await first.result).toMatchObject({ code: "first_response_timeout" });
+      const idle = await controlledCompletion();
+      idle.ready();
+      await vi.advanceTimersByTimeAsync(44_000);
+      idle.progress();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await idle.result).toMatchObject({ code: "idle_timeout", firstResponseMs: 44_000 });
+      const total = await controlledCompletion();
+      total.ready();
+      for (let i = 1; i < 6; i++) {
+        await vi.advanceTimersByTimeAsync(100_000);
+        total.progress();
+      }
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect(await total.result).toMatchObject({ code: "total_timeout", firstResponseMs: 100_000 });
+      for (const turn of [handshake, first, idle, total]) expect(turn.close).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("validates the narrow request and result independently of general agent runs", () => {
     expect(isExternalAgentRequest(req)).toBe(true);
     expect(isExternalAgentRequest({ ...req, modelId: "provider/next/model" })).toBe(true);
@@ -72,7 +144,9 @@ describe("tool-free installed model requests", () => {
       { sessionId: "resume" }, { images: Array(6).fill(image) },
     ]) expect(isExternalAgentRequest({ ...req, ...patch })).toBe(false);
     expect(isExternalAgentResponse(ok)).toBe(true);
-    for (const patch of [{ text: " " }, { tokens: -1 }, { costUSD: Infinity }, { sessionId: "no" }]) {
+    expect(isExternalAgentResponse({ ...ok, firstResponseMs: 0 })).toBe(true);
+    for (const patch of [{ text: " " }, { tokens: -1 }, { costUSD: Infinity }, { sessionId: "no" },
+      { firstResponseMs: -1 }, { firstResponseMs: 0.1 }, { firstResponseMs: 600_001 }]) {
       expect(isExternalAgentResponse({ ...ok, ...patch })).toBe(false);
     }
   });
@@ -96,7 +170,7 @@ describe("tool-free installed model requests", () => {
 
   it("keeps input in RPC, isolates each call, strips user extensions and reaps the child on abort or close", async () => {
     const { svc, fixture, specs, inputs } = simulated();
-    expect(await svc.request(req)).toEqual(ok);
+    expect(await svc.request(req)).toEqual({ ...ok, firstResponseMs: expect.any(Number) });
     expect(specs[0]?.args).toEqual(expect.arrayContaining([
       "--no-session", "--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files", "--no-approve",
     ]));
@@ -129,7 +203,10 @@ describe("tool-free installed model requests", () => {
     await startEnvAgent({ hubUrl: url, authToken: "desk-fixture", envId: id, name: "Desk", rootDir: useTempDir(),
       externalAgentService: svc, reconnect: false });
     await waitFor(() => manager.getEnvDescriptor(id)?.capabilities.includes(P.EXTERNAL_AGENT_COMPLETION_CAPABILITY));
-    expect(await manager.requestExternalAgent(id, req)).toEqual(ok);
+    expect(await manager.requestExternalAgent(id, req)).toEqual({ ...ok, firstResponseMs: expect.any(Number) });
+    const timeout = vi.spyOn(svc, "request").mockRejectedValueOnce(new ModelCompletionTimeout("idle_timeout", 500));
+    await expect(manager.requestExternalAgent(id, req)).rejects.toMatchObject({ code: "idle_timeout", firstResponseMs: 500 });
+    timeout.mockRestore();
     await expect(manager.requestExternalAgent(id, { ...req, binding: { ...req.binding, envId: "other" } })).rejects.toThrow(/device/);
     await expect(manager.requestExternalAgent(id, { ...req, images: [{ ...image, data: "A".repeat(300_000) }] })).rejects.toThrow(/transfer limit/);
     expect(inputs.length).toBe(1);
@@ -159,11 +236,20 @@ describe("tool-free installed model requests", () => {
       m => m.type === "hub.external_agent_request");
     remote.send({ type: "env.external_agent_result", requestId: msg.requestId, result: { ...ok, modelId: "other/model" } });
     await expect(pending).rejects.toThrow(/Invalid external agent response/);
+    const old = manager.requestExternalAgent("desk", req);
+    const legacy = await remote.waitForJson<Extract<P.HubToEnvControlMessage, { type: "hub.external_agent_request" }>>(
+      m => m.type === "hub.external_agent_request" && m.requestId !== msg.requestId);
+    remote.send({ type: "env.external_agent_result", requestId: legacy.requestId, result: ok });
+    expect(await old).toEqual(ok);
   });
 
   const executable = resolveExternalExecutable("pi");
   it.skipIf(!executable)("runs the installed Pi against a loopback provider with exact effort, output budget, images and no tools", async () => {
-    const { svc, source } = service();
+    const pipe = createExternalPipeFactory({ controlRoot: useTempDir(), kind: "pi", trustMode: "sandboxed" });
+    const chunks: Buffer[] = [];
+    const { svc, source } = service(spec => pipe({
+      ...spec, onStdout: chunk => { chunks.push(chunk); spec.onStdout(chunk); },
+    }));
     const provider = await createMockHttpServer(() => {
       const chunk = (delta: object, stop = false) => "data: " + JSON.stringify({
         id: "fixture-response", object: "chat.completion.chunk", created: 10, model: "synthetic",
@@ -171,15 +257,20 @@ describe("tool-free installed model requests", () => {
         ...(stop && { usage: { prompt_tokens: 9, completion_tokens: 3, total_tokens: 12 } }),
       }) + "\n\n";
       return { headers: { "content-type": "text/event-stream" }, body:
-        chunk({ role: "assistant", content: ok.text }) + chunk({}, true) + "data: [DONE]\n\n" };
+        chunk({ role: "assistant", reasoning_content: "private-fixture-reasoning" }) +
+        chunk({ content: ok.text }) + chunk({}, true) + "data: [DONE]\n\n" };
     });
     writeJson(join(source, "models.json"), { providers: { "kulo-fixture": {
       api: "openai-completions", apiKey: "local-test", baseUrl: provider.origin + "/v1",
       models: [{ id: "synthetic", input: ["text", "image"], reasoning: true }],
     } } });
     const binding = { ...req.binding, executable };
-    expect(await svc.request({ ...req, binding })).toEqual(ok);
-    expect(await svc.request({ ...req, binding, userContent: "next", images: [image], thinkingLevel: "off" })).toEqual(ok);
+    expect(await svc.request({ ...req, binding })).toEqual({ ...ok, firstResponseMs: expect.any(Number) });
+    const notices = Buffer.concat(chunks).toString("utf8");
+    expect(notices).toContain("kulo_completion_progress");
+    expect(notices).not.toContain("private-fixture-reasoning");
+    expect(await svc.request({ ...req, binding, userContent: "next", images: [image], thinkingLevel: "off" }))
+      .toEqual({ ...ok, firstResponseMs: expect.any(Number) });
     expect(provider.requests).toHaveLength(2);
     const [first, next] = provider.requests.map(x => JSON.parse(x.text));
     expect(first).toMatchObject({ model: "synthetic", reasoning_effort: "low", max_completion_tokens: req.maxTokens,

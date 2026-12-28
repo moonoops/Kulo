@@ -339,7 +339,8 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
     const workPack = await assembleBoundedWorkPackInTx(tx, { ...input, now: startNow }, harness), preExistedGate = Boolean(tendingDoc.gates[workPack.gateKey]);
     const authOk = checkAuthLive(workPack.authSnapshot, stateDoc, asstDoc, continuityDoc, harness);
     if (!authOk.ok) return { kind: "revoked" as const, reason: authOk.reason };
-    const staged = await stageL0GateInputsInTx(tx, { gateKey: workPack.gateKey, sources: input.sources, watermarks: { ...workPack.candidateWatermarks, ...input.watermarks }, evidenceDigests: input.evidenceDigests ?? [...workPack.incrementalEvidence.map((e) => `${e.id}:${e.summary}`), ...workPack.userFollowUpActions.map((a) => `${a.id}:${a.summary}`)], goalRevision: input.goalRevision ?? workPack.goal?.revision, commitmentDigest: input.commitmentDigest, leaseTtlMs: input.leaseTtlMs, now: startNow });
+    const leaseTtlMs = input.leaseTtlMs ?? (P.MODEL_TIMEOUTS.totalMs + L0_STAGE_LEASE_MS);
+    const staged = await stageL0GateInputsInTx(tx, { gateKey: workPack.gateKey, sources: input.sources, watermarks: { ...workPack.candidateWatermarks, ...input.watermarks }, evidenceDigests: input.evidenceDigests ?? [...workPack.incrementalEvidence.map((e) => `${e.id}:${e.summary}`), ...workPack.userFollowUpActions.map((a) => `${a.id}:${a.summary}`)], goalRevision: input.goalRevision ?? workPack.goal?.revision, commitmentDigest: input.commitmentDigest, leaseTtlMs, now: startNow });
     return { kind: "ready" as const, workPack, staged, preExistedGate };
   }, ctx);
   if (pre.kind === "revoked") return empty("aborted_revoked", { reason: pre.reason });
@@ -398,6 +399,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   };
   try {
     rawText = await input.ambientModel.completeZeroToolJson({
+      diagnosticPurpose: "subconscious_tending",
       systemPrompt: L1_PROMPT, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend: verifyBeforeWireInTx, onWireSend: verifyBeforeWireInTx, userContent: serializedPayload,
       onModelResolved: (v) => { modelId = v; }, onUsage: (tok, cost) => { totalTokens = tok; costUSD = cost; },
     });

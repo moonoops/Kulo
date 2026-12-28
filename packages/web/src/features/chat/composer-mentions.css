@@ -1,8 +1,8 @@
 @layer components {
   .kulo-mention-field .textarea[data-mentions] { -webkit-text-fill-color: transparent; caret-color: var(--foreground); }
   .kulo-mention-layer { white-space: pre-wrap; overflow-wrap: break-word; }
+  .kulo-mention-label { color: color-mix(in oklab, var(--accent) 65%, var(--foreground)); }
   .kulo-mention-target { pointer-events: auto; cursor: pointer; }
-  .kulo-mention-target:is(:hover, :focus-visible, [aria-expanded="true"]) { text-decoration: underline; }
   .kulo-mention-choices {
     bottom: calc(100% + var(--kulo-space-3)); width: min(16rem, 100%); max-height: min(15rem, 30dvh);
     overscroll-behavior: contain;

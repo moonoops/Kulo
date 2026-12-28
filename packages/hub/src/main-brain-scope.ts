@@ -3,16 +3,28 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Harness, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { KuloStateDoc } from "./state.js";
+import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { workspaceTopic } from "./workspace-topic.js";
 import { isSystemSpecialist, workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 
 export class MainBrainScopeError extends Error {}
 export type MainBrainTopicMeta = Partial<Pick<P.TopicSummary, "id" | "collaboration" | "projectId" | "targetDeviceId" | "archived" | "deletedAt" | "conversationId">>;
 interface ScopeReader {
-  getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
+  getTopicMeta?: (topicId: string, conversationId: number) => Promise<MainBrainTopicMeta | undefined>;
   listProjects?: () => Promise<P.ProjectView[]>;
 }
 const changed = "话题或目录的访问权限已变更，请重新打开话题后再试。";
+
+// Only a validated group lane can use a topic with a different public conversation.
+// A missing projection must never fall through to the owner's default model.
+export function mainBrainTopic(state: Readonly<KuloDurableState> | undefined, tid: string, cid: number) {
+  const lane = state?.workspaceLanes?.[cid];
+  const topic = lane ? workspaceTopic(state, cid) : state?.topics?.[tid];
+  if ((lane && (!topic?.assistant || topic.id !== tid)) || (topic && topic.conversationId !== cid)) {
+    throw new MainBrainScopeError(changed);
+  }
+  return topic;
+}
 
 export interface SpecialistTurnScope {
   conversationId: number; topicId: string; workspaceAuthor?: P.WorkspaceAuthor;
@@ -25,7 +37,7 @@ export async function assertSpecialistTurn(reader: Pick<Harness, "snapshot"> | P
   const id = turn.workspaceAuthor?.id;
   if (!isSystemSpecialist(id)) return;
   const state = "snapshot" in reader ? await reader.snapshot(KuloStateDoc, BG) : await reader.doc(KuloStateDoc);
-  const topic = state?.topics?.[turn.topicId], cid = String(turn.conversationId);
+  const topic = mainBrainTopic(state, turn.topicId, turn.conversationId), cid = String(turn.conversationId);
   const speaker = topic?.collaboration?.kind === "direct" ? topic.collaboration.members[0] : state?.workspaceReplies?.[cid]?.author.id;
   const selected = state?.workspaceAgents?.[id]?.assistant?.mainBrain;
   const target = turn.assistant?.mainBrain;
@@ -100,7 +112,7 @@ export function resolveMainBrainScope(meta: MainBrainTopicMeta | undefined, cid:
 
 export async function readMainBrainScope(d: ScopeReader, tid: string, cid: number) {
   try {
-    const meta = d.getTopicMeta ? await d.getTopicMeta(tid) : {};
+    const meta = d.getTopicMeta ? await d.getTopicMeta(tid, cid) : {};
     const projects = await d.listProjects?.() ?? [];
     return resolveMainBrainScope(meta, cid, projects);
   } catch (err) {

@@ -25,6 +25,11 @@ This service exchanges short-lived ICE connection setup frames only. It never re
 | `PLAY_INTEGRITY_CERT_DIGESTS` | Comma-separated SHA-256 signing certificate digests (hex or Base64URL) accepted for Android `io.kulo.app`. |
 | `PLAY_INTEGRITY_PUBLIC_KEYS` | Optional JSON JWK set (`ES256`/`RS256`) for verifying signed Play Integrity JWS tokens. |
 | `SIGNAL_ICE_SERVERS_JSON` | Optional JSON array of standard `RTCIceServer` objects (`urls`, `username?`, `credential?`, `expiresAt?`). Defaults to Cloudflare public STUN (`stun:stun.cloudflare.com:3478`, `stun:stun.cloudflare.com:53`). |
+| `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN` | Optional Cloudflare Realtime TURN credentials for lowest-priority on-demand TURN fallback (`POST /v1/signal/turn-credentials`). |
+| `CF_TURN_TTL_SECONDS` | Short-lived TURN credential TTL in seconds (`60..3600`, default `900`). |
+| `CF_ACCOUNT_ID` / `CF_ANALYTICS_API_TOKEN` | Optional Cloudflare GraphQL Analytics credentials queried by the hourly Cron trigger (`0 * * * *`) to enforce monthly TURN egress guardrails. |
+| `TURN_BUDGET_DEGRADE_GB` / `TURN_BUDGET_HARD_STOP_GB` | Monthly TURN egress guard thresholds in decimal GB (defaults: `850` -> `text_only`, `1800` -> `off` / `503 turn_budget_exhausted`). |
+| `TURN_GUARD_OVERRIDE_MODE` | Optional manual kill-switch override (`normal`, `text_only`, or `off`). |
 
 ## HTTP & WebSocket Endpoints
 
@@ -34,6 +39,7 @@ This service exchanges short-lived ICE connection setup frames only. It never re
 | `GET /v1/challenge` | Single-use 5-minute attestation challenge. |
 | `POST /v1/signal/grant` | Dual-factor mobile hardware proof + Hub Ed25519 `hubGrantVoucher` -> `clientSignalToken` (+ optional `hubSignalToken`). |
 | `POST /v1/signal/revoke` | Client self-revocation (`clientSignalToken`) or Hub-signed single-device / `minRoomEpoch` revocation (immediately closes matching WS with `4003`). |
+| `POST /v1/signal/turn-credentials` | Authenticated mobile client (`Authorization: Bearer <clientSignalToken>`) requests short-lived Cloudflare Realtime TURN credentials + anti-SSRF sealed `turnTicket` (`kpt1`) + active media policy (`normal`/`text_only`, or `503 turn_budget_exhausted`). |
 | `POST /v1/pairing/session` | Hub creates a 10-minute pairing room (`hubId`, `spkiSHA256`, `joinSecretHash`). |
 | `DELETE /v1/pairing/session` | Hub cancels an active pairing room (`Authorization: Bearer <hubPairingToken>`). |
 | `POST /v1/pairing/join` | Mobile app joins a pairing room with hardware proof + `inviteProof` -> one-time `clientPairingToken`. |

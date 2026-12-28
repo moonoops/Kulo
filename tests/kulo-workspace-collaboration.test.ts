@@ -19,6 +19,43 @@ const code = (promise: Promise<unknown>, code: string) => expect(promise).reject
 const update = (t: P.TopicSummary) => ({ id: t.id, revision: t.collaboration?.revision ?? 0 });
 
 describe("workspace collaboration", () => {
+  it("keeps a custom Agent's documents, identity and memberships across toggles, edits and restart", async () => {
+    const fx = await createHubFixture();
+    const { hub, stateDir, identityDir, localEnvRoot } = fx;
+    const { api } = await fx.startHttpServer();
+    const ws = hub.collaboration;
+    const a = await ws.saveAgent(coder);
+    const members = [a.id, "kulo"];
+    const group = await ws.saveTopic({ title: "Team", members, adminId: a.id });
+    const item = await ws.saveTopic({ title: "Work", parentId: group.id });
+    const toggle = { id: a.id, name: a.name, revision: a.revision, enabled: false };
+    const off = await api.post<P.WorkspaceAgent>(agents, toggle);
+    expect(off.status).toBe(200);
+    expect(off.data).toEqual({ ...a, revision: a.revision + 1, enabled: false });
+    expect((await api.post(agents, toggle)).data).toMatchObject({ code: "collaboration_changed" });
+    await code(ws.saveAgent({ ...toggle, revision: off.data.revision, enabled: "false" }), "invalid_collaboration");
+    await code(ws.saveAgent({ id: "kulo", name: "Kulo", enabled: false }), "invalid_collaboration");
+    await code(ws.saveTopic({ title: "New", members }), "workspace_agent_disabled");
+    expect((await ws.getEfforts(group.id)).members.map(m => m.id)).toEqual(["kulo"]);
+    const edited = await ws.saveAgent({ ...coder, id: a.id, revision: off.data.revision, name: "Dev" });
+    expect(edited.enabled).toBe(false);
+    await fx.close();
+    const next = await createHubFixture({ config: { stateDir, identityDir, localEnvRoot } });
+    const restored = next.hub.collaboration;
+    expect(await restored.listAgents()).toContainEqual(edited);
+    const list = await next.hub.listTopics();
+    expect(list.find(t => t.id === a.topicId)?.collaboration?.enabled).toBe(false);
+    for (const topic of [group, item]) {
+      const current = list.find(t => t.id === topic.id)!;
+      expect(current.collaboration).toMatchObject({ members, adminId: a.id });
+      const renamed = await restored.saveTopic({ ...update(current), title: current.title + " 2" });
+      expect(renamed.collaboration).toMatchObject({ members, adminId: a.id });
+    }
+    const on = await restored.saveAgent({ id: a.id, name: edited.name, revision: edited.revision, enabled: true });
+    expect(on).toMatchObject({ ...edited, enabled: true, revision: edited.revision + 1 });
+    expect((await restored.getEfforts(item.id)).members.map(m => m.id)).toEqual(members);
+  });
+
   it("round-trips a specialist effort without pinning its followed model through the HTTP editor", async () => {
     const fx = await createHubFixture({ scripted: { models: [{ id: "test-model", reasoning: true }] } });
     const { api } = await fx.startHttpServer();

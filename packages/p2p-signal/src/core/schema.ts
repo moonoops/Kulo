@@ -9,7 +9,8 @@ export type SignalErrorCode =
   | "key_scope_mismatch" | "stale_assertion_counter" | "rate_limited"
   | "invalid_signal_token" | "invalid_pairing_token" | "token_expired" | "grant_revoked"
   | "pairing_session_not_found" | "pairing_session_expired" | "pairing_slot_taken"
-  | "invalid_invite_proof" | "signal_unavailable" | "internal_error";
+  | "invalid_invite_proof" | "turn_unavailable" | "turn_budget_exhausted" | "invalid_turn_ticket"
+  | "signal_unavailable" | "internal_error";
 export class SignalError extends E.EdgeHttpError<SignalErrorCode> {}
 
 export const SIGNAL_BODY_LIMIT = 8192;
@@ -53,6 +54,26 @@ export type SignalRevokeRequest = ClientSignalRevokeRequest | HubSignalRevokeReq
 export interface PairingSessionRequest { hubId: string; spkiSHA256: string; joinSecretHash: string }
 interface PairingJoinBase { sessionId: string; inviteProof: string; challenge: string; env: SignalEnv }
 export type PairingJoinRequest = PairingJoinBase & HardwareAttestationProof;
+export type TurnGuardMode = "normal" | "text_only" | "off";
+export type ActiveTurnPolicyMode = "normal" | "text_only";
+export type TurnDialReason = "symmetric_nat" | "udp_blocked";
+export interface TurnMediaPolicy {
+  mode: TurnGuardMode; allowVoice: boolean; allowVideo: boolean; allowScreenStream: boolean; maxAttachmentBytes: number;
+}
+export interface TurnGuardState { mode: TurnGuardMode; usedGb: number; month: string; updatedAt: number }
+export interface TurnCredentialsRequest { reason: TurnDialReason; attemptId?: string }
+export const TURN_NORMAL_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const TURN_DEGRADE_DEFAULT_GB = 850;
+export const TURN_HARD_STOP_DEFAULT_GB = 1800;
+export const DEFAULT_TURN_TTL_SECONDS = 900;
+export const MIN_TURN_TTL_SECONDS = 60;
+export const MAX_TURN_TTL_SECONDS = 3600;
+export function turnMediaPolicyForMode(mode: TurnGuardMode): TurnMediaPolicy {
+  if (mode === "normal") {
+    return { mode, allowVoice: true, allowVideo: false, allowScreenStream: false, maxAttachmentBytes: TURN_NORMAL_MAX_ATTACHMENT_BYTES };
+  }
+  return { mode, allowVoice: false, allowVideo: false, allowScreenStream: false, maxAttachmentBytes: 0 };
+}
 
 const kps1 = E.sealedTokenReader("kps1");
 const b16 = E.base64Url(16, 16);
@@ -110,6 +131,10 @@ export function validateSignalRevokeRequest(input: unknown): SignalValidation<Si
 }
 export const validatePairingSessionRequest = E.validator(E.strictObject<PairingSessionRequest>({
   hubId: E.identifierReader, spkiSHA256: E.sha256HexReader, joinSecretHash: E.sha256HexReader,
+}));
+export const validateTurnCredentialsRequest = E.validator(E.strictObject<TurnCredentialsRequest>({
+  reason: E.oneOf<TurnDialReason>("symmetric_nat", "udp_blocked"),
+  attemptId: E.optional(E.textMatching(/^[A-Za-z0-9._-]{1,64}$/)),
 }));
 
 // --- Sealed AES-256-GCM Token Codecs (kps1 / kpp1) ---
@@ -194,3 +219,46 @@ export function resolveIceConfig(servers: readonly SignalIceServer[], now: numbe
   const minExp = active.reduce((m, s) => s.expiresAt !== undefined ? Math.min(m, s.expiresAt) : m, Infinity);
   return Number.isFinite(minExp) ? { iceServers: active, expiresAt: minExp } : { iceServers: active };
 }
+export const isTurnIceUrl = (raw: string): boolean => /^turns?:/i.test(raw) && ICE_URL_RE.test(raw);
+export function normalizeTurnIceServers(rawServers: readonly unknown[], expiresAt?: number): SignalIceServer[] {
+  const out: SignalIceServer[] = [];
+  for (const entry of rawServers) {
+    const parsed = iceServerReader(entry, []);
+    if (!parsed.ok) continue;
+    const turnUrls = parsed.value.urls.filter(isTurnIceUrl);
+    if (!turnUrls.length) continue;
+    out.push({
+      urls: turnUrls,
+      ...(parsed.value.username !== undefined ? { username: parsed.value.username } : {}),
+      ...(parsed.value.credential !== undefined ? { credential: parsed.value.credential } : {}),
+      ...(expiresAt !== undefined ? { expiresAt } : parsed.value.expiresAt !== undefined ? { expiresAt: parsed.value.expiresAt } : {}),
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+// --- Sealed On-Demand TURN Ticket Codec (kpt1) ---
+export interface SealedTurnTicketPayload {
+  v: 1; roomId: string; deviceId: string; deviceHash: string;
+  iceServers: SignalIceServer[]; policyMode: ActiveTurnPolicyMode; iat: number; exp: number;
+}
+const turnServersReader: E.Reader<SignalIceServer[]> = (input, path) => {
+  if (!Array.isArray(input) || !input.length || input.length > 8) return E.rejected("invalid_value", path);
+  const out: SignalIceServer[] = [];
+  for (let i = 0; i < input.length; i++) {
+    const res = iceServerReader(input[i], [...path, String(i)]);
+    if (!res.ok || !res.value.urls.every(isTurnIceUrl)) return E.rejected("invalid_value", [...path, String(i)]);
+    out.push(res.value);
+  }
+  return { ok: true, value: out };
+};
+const turnTicketPayload = E.strictObject<SealedTurnTicketPayload>({
+  v: E.oneOf<1>(1), roomId: b32, deviceId: E.identifierReader, deviceHash: E.sha256HexReader,
+  iceServers: turnServersReader, policyMode: E.oneOf<ActiveTurnPolicyMode>("normal", "text_only"),
+  iat: E.nonNegativeInt, exp: E.nonNegativeInt,
+});
+export const { seal: sealTurnTicket, unseal: unsealTurnTicket } = makeSealer(
+  "kpt1", "kulo.p2p-signal.turn-ticket.v1", turnTicketPayload, "invalid_turn_ticket",
+  p => p.exp - p.iat <= MAX_TURN_TTL_SECONDS * 1000,
+);

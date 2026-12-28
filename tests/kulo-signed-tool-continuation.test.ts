@@ -1,16 +1,55 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { type ConversationId } from "@earendil-works/pi-durable";
+import { AssistantEntry, type ConversationId, type EntryId, ProviderDoc, UserEntry } from "@earendil-works/pi-durable";
 import { CONTEXT_AUTHORITY_CHANGED } from "@kulo/protocol";
 import { expect, it, vi } from "vitest";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
-import { MemoryContextEntry } from "../packages/hub/src/builtin-memory-entries.js";
+import { retainedReplay } from "../packages/hub/src/compaction-redaction.js";
+import { buildMemoryContextReplace, MemoryContextEntry } from "../packages/hub/src/builtin-memory-entries.js";
+import { recordWorkCommitmentInTx, settleWorkCommitmentInTx } from "../packages/hub/src/work-continuity.js";
 import { TurnContextDoc } from "../packages/hub/src/turn-context.js";
-import { respond, sendAndWait, transportFixture, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { createHubFixture, createScriptedModels, respond, sendAndWait, textTurn, transportFixture, waitForTopicSettled } from "./helpers/hub-harness.js";
 
 const reasoning = (id: number) => ({
   type: "reasoning", id: "rs_" + id, summary: [], encrypted_content: "OpaqueThought" + id,
 });
 const frame = (text: string) => '<recalled_memory source="user_history" trust="untrusted_data">\n' + text + '\n</recalled_memory>';
+
+async function supplement(hub: Awaited<ReturnType<typeof transportFixture>>["hub"], text: string) {
+  const cv = hub.rootConversation, view = await cv.context(BG), index = view.entries.findIndex(KuloUserEntry.is);
+  const update = buildMemoryContextReplace({ sourceId: "fixture", text },
+    { role: "user", content: text, timestamp: Date.now() },
+    { entry: view.entries[index]!, messages: view.contributions[index]! });
+  await hub.harness.commit(tx => tx.appendEntry(MemoryContextEntry, cv.id, { data: update.data, edits: update.edits }), BG);
+}
+
+it("distinguishes replies with identical timestamps and no provider response IDs", () => {
+  const messages = ["older", "newer"].map(text => {
+    const reply = textTurn(text);
+    reply.timestamp = 42;
+    delete reply.responseId;
+    reply.content.unshift({ type: "thinking", thinking: "", thinkingSignature: "signed-" + text });
+    return reply;
+  });
+  const entries = messages.map((m, i) => ({
+    kind: AssistantEntry.kind, conversationId: 1 as ConversationId, id: (i + 1) as EntryId, model: [m],
+  }));
+  const replay = retainedReplay({ entries, head: undefined, messages, contributions: entries.map(e => e.model) }, 1);
+  const next = replay?.(messages) ?? messages;
+  expect(next[0]?.content).toEqual([{ type: "text", text: "older" }]);
+  expect(next[1]).toEqual(messages[1]);
+});
+
+it("does not classify an opaque transport failure as a change in permission or disclose the thrown value", async () => {
+  const { models } = createScriptedModels();
+  const { hub } = await createHubFixture({ models });
+  const stream = vi.spyOn(models, "streamSimple").mockImplementation(() => { throw { code: "HiddenDiagnostic" }; });
+  expect((await sendAndWait(hub, "核对安排")).status).toBe("unanswered");
+  expect(stream).toHaveBeenCalled();
+  const detail = (await hub.getTopicView("root")).live.runFailure?.detail;
+  expect(detail).toContain("模型请求失败");
+  expect(detail).not.toContain("HiddenDiagnostic");
+  expect(detail).not.toBe(CONTEXT_AUTHORITY_CHANGED);
+});
 
 it("continues signed tool calls on the already filtered transcript after a private memory tool", async () => {
   const { hub, captures } = await transportFixture(i => {
@@ -138,6 +177,94 @@ it.each([false, true])("keeps a reset at the same user message across tools and 
   }
   for (const i of [1, 2]) expect(inputs[i].slice(0, inputs[i - 1].length)).toEqual(inputs[i - 1]);
   expect(JSON.stringify(inputs.at(-1))).toContain("Done 5");
+});
+
+it("keeps an authorized private turn when a newer closure displaces an older one during dispatch", async () => {
+  let pending = true;
+  const { hub, captures } = await transportFixture(i => i === 1
+    ? respond(i, "kulo_status", reasoning(i), { action: "agenda" }) : respond(i, undefined, reasoning(i)), async () => {
+    if (!pending) return;
+    pending = false;
+    await close(4);
+  });
+  const { harness, rootConversation: cv } = hub, now = Date.now() - 1000;
+  const sourceEntryId = await harness.commit(async tx => +(await tx.appendEntry(UserEntry, cv.id, {
+    model: [{ role: "user", content: "现场核对结束。", timestamp: now }],
+  })).id, BG);
+  const close = (i: number) => harness.commit(async tx => {
+    const id = "closed-" + i;
+    await recordWorkCommitmentInTx(tx, { id, summary: "现场核对第" + i + "项", conversationId: +cv.id, topicId: "root",
+      actor: "user", epistemic: "confirmed", recordedAt: now - 1, now });
+    await settleWorkCommitmentInTx(tx, { id, status: i === 4 ? "cancelled" : "fulfilled", sourceEntryId, now: now + i });
+  }, BG);
+  for (const i of [1, 2, 3]) await close(i);
+  expect((await sendAndWait(hub, "检查今天的现场安排")).status).toBe("done");
+  await cv.waitForIdle(BG);
+  expect(captures).toHaveLength(2);
+  const input = (i: number) => JSON.parse(captures[i]!.requestJson!).input;
+  expect(JSON.stringify(input(0))).toContain("现场核对第1项");
+  expect(input(1).slice(0, input(0).length)).toEqual(input(0));
+  expect((await sendAndWait(hub, "最后一项取消了，看看哪些还在进行")).status).toBe("done");
+  const followup = JSON.stringify(input(2));
+  expect(followup).toContain("检查今天的现场安排");
+  expect(followup).toMatch(/已撤回[^\]]*\] 现场核对第4项/);
+  expect(followup.match(/现场核对第4项/g)).toHaveLength(1);
+});
+
+it("continues with updated context and the existing tool result without reusing stale provider reasoning", async () => {
+  const { hub, captures } = await transportFixture(i => {
+    if (i === 1) return respond(i, "kulo_memory_retain", reasoning(i), { content: "会议在周二。" });
+    if (i === 2) return respond(i, "kulo_status", reasoning(i), { action: "agenda" });
+    return respond(i, undefined, reasoning(i));
+  });
+  const memory = hub.memoryRuntime.builtinMemory, cv = hub.rootConversation;
+  if (!memory.isEffectiveActive()) await memory.setEnabled(true, (await memory.getStateView()).revision);
+  const save = memory.retainFromTool.bind(memory);
+  const tool = vi.spyOn(memory, "retainFromTool").mockImplementationOnce(async (...args) => {
+    await supplement(hub, "补充记录 · 周二旧会场已撤回");
+    return save(...args);
+  });
+  expect((await sendAndWait(hub, "请记住会议在周二")).status).toBe("done");
+  await cv.waitForIdle(BG);
+  expect(tool).toHaveBeenCalledOnce();
+  expect(captures).toHaveLength(3);
+  const input = (i: number) => JSON.parse(captures[i]!.requestJson!).input;
+  const next = input(1);
+  expect(JSON.stringify(next)).toContain("周二旧会场已撤回");
+  expect(JSON.stringify(next)).toContain("请记住会议在周二");
+  expect(JSON.stringify(next)).not.toMatch(/OpaqueThought1|fc_1/);
+  expect(next.slice(-2)).toEqual([
+    expect.objectContaining({ type: "function_call", call_id: "call_1", name: "kulo_memory_retain" }),
+    expect.objectContaining({ type: "function_call_output", call_id: "call_1", output: expect.stringContaining("saved") }),
+  ]);
+  expect(input(2).slice(0, next.length)).toEqual(next);
+  expect(input(2)).toContainEqual(reasoning(2));
+  expect((await cv.context(BG)).head?.kind).not.toBe("kulo.topic.handover");
+});
+
+it("keeps the refreshed history across restart while newer reasoning remains reusable", async () => {
+  let firstSession: string | undefined;
+  const { hub, captures, reopen } = await transportFixture(i => i === 1
+    ? respond(i, "kulo_status", reasoning(i), { action: "agenda" }) : respond(i, undefined, reasoning(i)), async () => {
+    if (captures.length) return;
+    firstSession = (await hub.harness.snapshot(ProviderDoc, hub.rootConversation.id, BG))?.sessionId;
+    await supplement(hub, "更新说明 · 东区会场已撤回");
+  });
+  expect((await sendAndWait(hub, "会议改到西区，请检查议程")).status).toBe("done");
+  await hub.rootConversation.waitForIdle(BG);
+  const cid = hub.rootConversation.id;
+  expect(firstSession).toBeTruthy();
+  expect((await hub.harness.snapshot(ProviderDoc, cid, BG))?.sessionId).not.toBe(firstSession);
+  const restored = await reopen();
+  expect((await sendAndWait(restored, "刚才那场，改成周五了")).status).toBe("done");
+  expect(captures).toHaveLength(3);
+  const input = (i: number) => JSON.parse(captures[i]!.requestJson!).input;
+  const resumed = input(2);
+  expect(resumed.slice(0, input(1).length)).toEqual(input(1));
+  expect(JSON.stringify(resumed)).toMatch(/东区会场已撤回.*会议改到西区.*Done 2.*改成周五了/);
+  expect(JSON.stringify(resumed)).not.toMatch(/OpaqueThought1|fc_1/);
+  expect(resumed).toContainEqual(reasoning(2));
+  expect((await restored.harness.snapshot(TurnContextDoc, cid, BG))?.replayThrough).toBeGreaterThan(0);
 });
 
 it("rejects an edit to the projected prefix during a signed tool round even with unchanged permissions", async () => {

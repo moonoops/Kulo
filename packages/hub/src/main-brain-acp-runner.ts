@@ -20,6 +20,7 @@ import {
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
 import { voiceRouteForEntry, voiceReplyInstructions, voiceSummaryAnswer } from "./voice-delivery.js";
+import { visibleWorkspaceText } from "./workspace-memory-replay.js";
 import * as DS from "./main-brain-delta-sync.js";
 import {
   consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc,
@@ -37,6 +38,7 @@ import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 export { pickRunnerFallbackPermissionChoice } from "./main-brain-routing.js";
 export type { MainBrainAuthorizedTurn, MainBrainEnqueueInput, MainBrainSettingsSlice, MainBrainToolScope } from "./main-brain-acp-helpers.js";
 import { externalChatTools } from "./workspace-context.js";
+import { isParallelWorkspaceEntry } from "./workspace-memory-replay.js";
 import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
 import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
@@ -68,7 +70,7 @@ export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLi
     & Partial<Pick<EnvManager, "onExternalAgentStreamDelta">>;
   getSettings: () => MainBrainSettingsSlice; ambientModel?: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   listProjects?: () => Promise<P.ProjectView[]>; getIdentityDocuments?: (projectId?: string) => IdentityDocuments | Promise<IdentityDocuments>;
-  getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
+  getTopicMeta?: (topicId: string, conversationId: number) => Promise<MainBrainTopicMeta | undefined>;
   getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
   updateLivingSummary?: (input: LivingSummaryTurnInput) => Promise<void>;
   uploads?: DS.MainBrainUploadReader; onLiveChange: (topicId: string, convId: number) => void;
@@ -209,6 +211,7 @@ export class MainBrainAcpRunner {
     if (!conv) return false;
     let sawAssistant = false;
     for (const entry of (await conv.entries({ order: "descending" }, 20, undefined, ctx)).items) {
+      if (isParallelWorkspaceEntry(entry)) continue;
       if (D.AssistantEntry.is(entry)) { sawAssistant = true; continue; }
       if (!sawAssistant && CoordinatorEventEntry.is(entry) && (entry.data?.sourceEntryKind === WorkerRelayEntry.kind || Boolean(entry.data?.eventKind))) {
         if (unverifiedLegacyRelay(entry) || !await relayIsCurrent(this.#d.harness, cid, entry.data.requestId)) return false;
@@ -359,7 +362,7 @@ export class MainBrainAcpRunner {
     consumeAttachTokens?: readonly PrivateAttachConsumeToken[],
     consumeMailboxTokens?: readonly DeferredMailboxConsumeToken[], draft?: SpeechAnswer["draft"],
   ) {
-    const trimmed = text.trim(), cid = a.conversationId;
+    const trimmed = (a.scopedTools?.includes("kulo_watch") ? visibleWorkspaceText(text) : text).trim(), cid = a.conversationId;
     const conv = trimmed ? await this.#conv(cid) : undefined;
     if (!conv) return;
     const data = compact({
@@ -660,7 +663,7 @@ export class MainBrainAcpRunner {
         runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, restore.prompt, feedback, ...promptParts].filter(Boolean).join("\n\n"),
         ...workspace, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
         modelRequirement: client.kind === "codex" ? { modelId: mb.modelId, version: client.version!, accountRef: client.accountRef! } : undefined,
-        sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: 600_000,
+        sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: P.MODEL_TIMEOUTS.totalMs,
         ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
         ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),
         mainBrain: compact({

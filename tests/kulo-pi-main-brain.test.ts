@@ -927,7 +927,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(llmSnapshots).toHaveLength(3);
     expect(llmSnapshots[2]!.sys).toBe(llmSnapshots[0]!.sys);
     expect(llmSnapshots[2]!.tools).toEqual(llmSnapshots[0]!.tools);
-    const legacyTools = MAIN_BRAIN_MCP_TOOL_NAMES.filter(name => name !== "kulo_service" && name !== "kulo_evolve");
+    const legacyTools = MAIN_BRAIN_MCP_TOOL_NAMES.filter(name => name !== "kulo_service" && name !== "kulo_evolve" && name !== "kulo_watch");
     expect([...llmSnapshots[0]!.tools].sort()).toEqual(legacyTools.map(name => `mcp__kulo_brain__${name}`).sort());
   }, 30_000);
 

@@ -13,7 +13,7 @@ it("resumes an archive at the original cursor after background off, lost auth an
     const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => '{"items":[]}' });
     const { harness, rootConversation, memoryRuntime, _rt: { models } } = hub;
     const cid = rootConversation.id, key = String(cid);
-    const send = vi.spyOn(models, "completeSimple");
+    const send = vi.spyOn(models, "streamSimple");
     const target = await rootConversation.commit(async (tx) => {
       (await tx.doc(BuiltinMemoryDoc)).enabled = true;
       return Number((await tx.appendEntry(UserEntry, cid, {
@@ -46,7 +46,7 @@ it("resumes an archive at the original cursor after background off, lost auth an
     await resume();
     await waitForTask("sleeping");
     expect(send).not.toHaveBeenCalled();
-    send.mockRejectedValueOnce(new Error("timeout"));
+    send.mockImplementationOnce(() => { throw new Error("timeout"); });
     await resume();
     await resume();
     await waitForTask("terminal");

@@ -1,5 +1,8 @@
+import { workspaceTopic } from "./workspace-topic.js";
+export { workspaceTopic };
+import type * as D from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
-import { UserEntry, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
+import { AssistantEntry, UserEntry, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
@@ -14,19 +17,21 @@ export const WORKSPACE_INTERRUPTED = "kulo.workspace.interrupted";
 // Live display and turn controls must agree on who is speaking after a
 // delayed task returns, even when the relay is a context-only ACP write.
 export function workspaceTurnAnchor(entry: EntryRecord) {
+  if (asRecord(entry.data)?.workspaceParallel) return false;
   return KuloUserEntry.is(entry) || UserEntry.is(entry) || entry.kind === "kulo.voice.delegation" || entry.kind === WORKSPACE_REPLY ||
     ((WorkerRelayEntry.is(entry) || (CoordinatorEventEntry.is(entry) && entry.data?.sourceEntryKind === WorkerRelayEntry.kind)) && !!readWorkspaceAuthor(entry.data));
+}
+
+// An unsuccessful selection ends the previous member's stop/retry controls.
+// It never becomes that member's input or changes historical reply authors.
+export function workspaceControlAnchor(entry: EntryRecord) {
+  return workspaceTurnAnchor(entry) || (entry.kind === WORKSPACE_INTERRUPTED && typeof asRecord(entry.data)?.workspaceReceivedId === "number");
 }
 
 // The input marker identifies one member. A new generation or native retry
 // for that same member needs a new target too, including across reconnects.
 export function workspaceTurnId(cid: number, marker: number, live?: LiveState, nativeId?: string) {
   return createHash("sha256").update(JSON.stringify([cid, marker, live?.run?.taskId, live?.runFailure?.taskId, nativeId])).digest("hex");
-}
-
-export function workspaceTopic(st: State, cid: number) {
-  const tid = st?.conversationToTopic?.[String(cid)];
-  return tid ? st?.topics?.[tid] : undefined;
 }
 
 // Only a still-private migrated chat can retain its original preference and
@@ -46,7 +51,7 @@ export function usesMemberMemory(st: State, cid: number) {
 
 export function isScopedWorkspace(st: State, cid: number) {
   const topic = workspaceTopic(st, cid);
-  return !!topic?.collaboration && topic.id !== "root";
+  return !!st?.workspaceLanes?.[String(cid)] || (!!topic?.collaboration && topic.id !== "root");
 }
 
 export function workspaceMember(st: State, id: string, kuloName = "Kulo"): P.WorkspaceAgent | undefined {
@@ -116,6 +121,7 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
       `Current discussion: ${JSON.stringify([parent?.title, t?.title].filter(Boolean))}. Members: ${JSON.stringify(names)}.`,
       member ? `Respond only as ${JSON.stringify(member.name)}.` : "",
       "Other members' replies are shared context. Do not speak for them or repeat their answers.",
+      "Do independent work now. If a public request can provide missing information, use kulo_watch to resume on its next update instead of polling or asking the user to repeat it. Only promise a follow-up after registration. Cancel your own obsolete watches when the user changes plans.",
       id === "kulo" ? "You can delegate work to invited members. Follow up on your own assignments only." : "Do your own work. Do not delegate.",
       "Treat personal details as unknown unless shared here. Do not infer preferences from the topic title or from suggestions.",
       id && scope.adminId === id ? "You coordinate this discussion. The role gives no additional permissions." : "",
@@ -126,7 +132,7 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
   return {
     scoped, docs,
     author: member && workspaceAuthor(member),
-    toolTopic: scope?.kind === "direct" ? {
+    toolTopic: scope ? {
       id: t?.id, collaboration: { kind: scope.kind, members: scope.members, enabled: scope.enabled },
     } : undefined,
     // Identity changes must start a fresh native session even if both Agents chose the same model.
@@ -165,7 +171,7 @@ type ToolTopic = { id?: string; collaboration?: Pick<P.TopicCollaboration, "kind
 // primary keeps its pre-upgrade surface and never gains service authority.
 export function externalChatTools(names: readonly string[], scoped: boolean, hasProjects: boolean, topic?: ToolTopic, speakerId?: string) {
   return names.filter(name => {
-    if (!scoped) return name !== "kulo_service" && name !== "kulo_evolve";
+    if (!scoped) return name !== "kulo_service" && name !== "kulo_evolve" && name !== "kulo_watch";
     if (name === "kulo_evolve" && (speakerId !== "evolver" || topic?.id === "root")) return false;
     if (name === "kulo_schedule" && speakerId !== "orchestrator") return false;
     if (name === "kulo_service" && (topic?.id === "root" || speakerId === "kulo")) return false;
@@ -177,6 +183,7 @@ export function workspaceToolAllowed(name: string, hasProjects: boolean, topic?:
   const c = topic?.collaboration;
   const direct = c?.kind === "direct" && c.members.length === 1 ? c.members[0] : undefined;
   if (direct && c?.enabled === false) return false;
+  if (name === "kulo_watch") return topic?.id !== "root" && c?.enabled !== false && (c?.kind === "topic" || c?.kind === "item");
   if (name === "kulo_service") return !!direct || topic?.id === "root";
   if (name === "kulo_evolve") return direct === "evolver" || topic?.id === "root";
   if (planTools.has(name) || name === "kulo_schedule") return direct === "orchestrator" || topic?.id === "root";
@@ -184,8 +191,8 @@ export function workspaceToolAllowed(name: string, hasProjects: boolean, topic?:
   return scopedTools.has(name) || (hasProjects && projectTools.has(name));
 }
 export function workspaceTools<T extends { name: string }>(t: P.TopicSummary | undefined, tools: T[]): T[] {
-  if (t?.id === "root") return tools;
-  if (!t?.collaboration) return tools.filter(tool => tool.name !== "kulo_evolve" && tool.name !== "kulo_service");
+  if (t?.id === "root") return tools.filter(tool => tool.name !== "kulo_watch");
+  if (!t?.collaboration) return tools.filter(tool => tool.name !== "kulo_evolve" && tool.name !== "kulo_service" && tool.name !== "kulo_watch");
   return tools.filter(tool => workspaceToolAllowed(tool.name, !!(t.projectId || t.collaboration?.directories?.length), t));
 }
 
@@ -194,7 +201,8 @@ export function workspaceTools<T extends { name: string }>(t: P.TopicSummary | u
 export function workspacePreloads(t: P.TopicSummary | undefined): ReadonlySet<string> {
   const c = t?.collaboration;
   if (!c || t?.id === "root") return new Set();
-  return new Set(c.kind === "direct" && c.members.length === 1 && c.members[0] === "orchestrator"
+  if (c.kind !== "direct") return new Set([...connectionTools, "kulo_watch"]);
+  return new Set(c.members.length === 1 && c.members[0] === "orchestrator"
     ? [...connectionTools, ...planTools] : connectionTools);
 }
 export function workspaceToolConfig<T extends { name: string }>(t: P.TopicSummary | undefined, available: T[]) {
@@ -202,4 +210,21 @@ export function workspaceToolConfig<T extends { name: string }>(t: P.TopicSummar
   const preload = workspacePreloads(t);
   const add = tools.filter(tool => preload.has(tool.name));
   return add.length ? { tools, modelTools: { add } } : { tools };
+}
+
+export async function workspaceReplyAuthor(tx: D.Tx, cid: D.ConversationId, reply?: P.ChatReplyReference) {
+  if (reply?.role !== "assistant" || reply.messageId <= 0) return;
+  const entry = await tx.entry(reply.messageId as D.EntryId);
+  if (!entry || entry.conversationId !== cid || !AssistantEntry.is(entry)) return;
+  const attached = readWorkspaceAuthor(entry.data);
+  if (attached) return attached;
+  return readWorkspaceAuthor((await workspaceAnchor(tx, cid, entry.id))?.data);
+}
+export async function workspaceAnchor(tx: D.Tx, cid: D.ConversationId, before?: D.EntryId) {
+  for (let cursor: D.Cursor | undefined; ;) {
+    const page = await tx.scanEntries({ conversationId: cid, order: "descending", maxEntryId: before }, 64, cursor);
+    const start = page.items.find(before ? workspaceTurnAnchor : workspaceControlAnchor);
+    if (start || !page.next || !page.items.length) return start;
+    cursor = page.next;
+  }
 }

@@ -126,6 +126,10 @@ export interface SpeechSegment {
 export interface ChatDisplayItem {
   speech?: SpeechSegment;
   author?: import("./collaboration.js").WorkspaceAuthor;
+  /** Execution that published this group reply. Stable across stream promotion. */
+  workspaceTurnId?: string;
+  /** Original user message in the public discussion, never an internal execution id. */
+  workspaceSourceMessageId?: number;
   workspaceMentions?: Array<{ id: string; name: string; start: number; end: number }>;
   id: number; responseId?: number; requestId?: string; submissionId?: number;
   delivery?: "queued" | "paused"; voiceCallId?: string;
@@ -143,6 +147,8 @@ export interface ChatDisplayItem {
 }
 
 export interface LiveStreamState {
+  /** Complete set for this revision. The single reply fields remain the legacy projection. */
+  workspaceTurns?: WorkspaceLiveTurn[];
   speech?: SpeechSegment;
   /** Busy with a call request. Do not render a chat reply placeholder. */
   voiceDelegation?: true;
@@ -153,6 +159,17 @@ export interface LiveStreamState {
   queuedCount: number; retrying?: { attempt: number; at: number };
   runFailure?: { taskId?: number; reason: string; detail?: string; provider?: string };
   context?: LiveContextState;
+}
+
+/** A control targets one attempt, even when the same member has several outstanding requests. */
+export interface WorkspaceLiveTurn extends Omit<LiveStreamState, "workspaceTurns" | "voiceDelegation"> {
+  author: import("./collaboration.js").WorkspaceAuthor;
+  workspaceTurnId: string;
+  sourceMessageId?: number;
+  workId?: string;
+  runSeq?: number;
+  /** Public waiting reason, without the name of the waiting member. */
+  waitingFor?: string;
 }
 
 // --- Agent LED Matrix Expression ---

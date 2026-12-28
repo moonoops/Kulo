@@ -1,3 +1,5 @@
+import type { LiveStreamState } from "./domain.js";
+
 /** Ordered within one Hub incarnation. Neither entry ids nor wall time order projections. */
 export interface ThreadScope {
   hubId: string;
@@ -43,6 +45,31 @@ export interface SendIdentity {
 
 const natural = (value: number | undefined): value is number =>
   value !== undefined && Number.isSafeInteger(value) && value >= 0;
+
+/** Never let a missing or ambiguous control target fall through to the compatibility reply. */
+export function validWorkspaceTurns(live: LiveStreamState): boolean {
+  const turns = live.workspaceTurns;
+  if (turns === undefined) return true;
+  if (!Array.isArray(turns)) return false;
+  const seen = new Set<string>();
+  const text = (x: unknown) => typeof x === "string" && x.trim().length > 0;
+  const optional = (x: unknown) => x === undefined || typeof x === "string";
+  return turns.every(turn => {
+    if (!turn || !text(turn.workspaceTurnId) || turn.workspaceTurnId.length > 256 || /[\u0000-\u001f]/.test(turn.workspaceTurnId)
+      || seen.has(turn.workspaceTurnId) || !text(turn.author?.id) || !text(turn.author.name)
+      || !optional(turn.author.avatar) || !optional(turn.author.thinkingLevelLabel) || !optional(turn.author.thinkingLevelOverride)
+      || typeof turn.busy !== "boolean" || !natural(turn.queuedCount) || !Array.isArray(turn.activeTools)
+      || !turn.activeTools.every(tool => tool && text(tool.callId) && text(tool.name) && optional(tool.outputTail))
+      || (turn.runSeq !== undefined && !natural(turn.runSeq))
+      || (turn.responseId !== undefined && !natural(turn.responseId))
+      || (turn.sourceMessageId !== undefined && (!natural(turn.sourceMessageId) || !turn.sourceMessageId))
+      || !optional(turn.streamingText) || !optional(turn.streamingThinking) || !optional(turn.workId)
+      || (turn.waitingFor !== undefined && !text(turn.waitingFor))
+      || (turn.runFailure && (!text(turn.runFailure.reason) || !optional(turn.runFailure.detail) || !optional(turn.runFailure.provider)))) return false;
+    seen.add(turn.workspaceTurnId);
+    return true;
+  });
+}
 
 export function threadSendKey({ requestId, submissionId, entryId }: SendIdentity): SendKey | undefined {
   if (requestId?.trim()) return `req:${requestId}`;

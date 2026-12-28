@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Harness, Tx } from "@earendil-works/pi-durable";
+import { MODEL_TIMEOUTS } from "@kulo/protocol";
 import type { AmbientModelService } from "../ambient-model-service.js";
 import { AssistantDoc, plainJson } from "../assistant-state.js";
 import { signature } from "../authorized-history-access.js";
@@ -51,7 +52,7 @@ interface Claim {
 }
 type Policy = Awaited<ReturnType<typeof followupPolicy>>;
 type Outcome = "idle" | "scheduled" | "retry" | "record" | "attached" | "published";
-const LEASE_MS = 3 * 60_000;
+const LEASE_MS = MODEL_TIMEOUTS.totalMs + BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS;
 const MAX_FAILURES = 2;
 const followupReason = {
   continuation: "你之前提过的一件事到了适合再聊的时间",
@@ -305,6 +306,7 @@ export function createPersonalFollowupRuntime(host: PersonalFollowupHost) {
       const budget = await harness.snapshot(BackstageBudgetDoc, BG);
       await beforeSend();
       const text = await host.ambientModel.completeZeroToolJson({
+        diagnosticPurpose: "personal_followup",
         systemPrompt: PERSONAL_PROMPT, userContent: JSON.stringify({ now: now(), timezone: claim.timezone, words: claim.words, ...claim.context }),
         maxTokens: 180, signal, preferMainModel: false, localOnly: budget?.localOnly,
         allowCloudFallback: budget?.localOnly ? false : undefined,
@@ -342,7 +344,11 @@ export function createPersonalFollowupRuntime(host: PersonalFollowupHost) {
         else result = await Promise.race([
           infer(claim, own.signal),
           new Promise<{ retry: true }>(resolve => {
-            timer = setTimeout(() => { own.abort(); resolve({ retry: true }); }, BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS);
+            const remaining = Math.min(MODEL_TIMEOUTS.totalMs, (claim.candidate?.expiresAt ?? Infinity) - now());
+            timer = setTimeout(() => {
+              own.abort(new DOMException("Follow-up review timed out", "TimeoutError"));
+              resolve({ retry: true });
+            }, Math.max(0, remaining));
             timer.unref?.();
           }),
         ]);

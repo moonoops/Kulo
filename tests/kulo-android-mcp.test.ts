@@ -59,8 +59,14 @@ async function open(kind: "main" | "task") {
     if (drop) { drop = false; throw new Error("lost reply"); }
     return receipt(req);
   });
+  const member = { id: "agent", topicId: "direct", enabled: true };
   const deps = {
-    stateDir: cwd, harness: { snapshot: async () => ({ tickets: { [ticket.id]: structuredClone(ticket) } }) },
+    stateDir: cwd, harness: { snapshot: async () => ({
+      tickets: { [ticket.id]: structuredClone(ticket) },
+      workspaceAgents: { agent: { ...member } },
+      conversationToTopic: { "1": "root", "3": "direct" },
+      topics: { root: { id: "root", conversationId: 1 }, direct: { id: "direct", conversationId: 3 } },
+    }) },
     envManager: { localEnvId: "local", listEnvs: () => phones, requestAndroid: send },
     computer: { settings: { browserEnabled: false, desktopEnabled: false } },
     settingsStore: { getExecutionTrustMode: () => "sandboxed", getRoles: () => ({}), getExternalClients: () => ({}) },
@@ -81,8 +87,18 @@ async function open(kind: "main" | "task") {
     handler: inv => dispatch({ ...inv, envId: "local" }),
   });
   registerCleanup(() => mcp.close());
-  return { mcp, send, phone, phones, ticket, effects, loseNext: () => { drop = true; }, last: () => send.mock.calls.at(-1)?.[1] };
+  return { mcp, send, phone, phones, ticket, member, effects, loseNext: () => { drop = true; }, last: () => send.mock.calls.at(-1)?.[1] };
 }
+
+it("revokes device calls from an existing worker session when its member is disabled", async () => {
+  const f = await open("task"), c = client(f.mcp);
+  await c.init();
+  expect((await c.call(1, screen)).ok).toBe(true);
+  f.member.enabled = false;
+  expect((await c.call(2, tap)).ok).toBe(false);
+  expect(f.send).toHaveBeenCalledTimes(1);
+  expect(f.effects.size).toBe(0);
+});
 
 for (const kind of ["main", "task"] as const) describe("kulo_android " + kind, () => {
   it("isolates interleaved MCP sessions and never resends a write after a lost reply", async () => {

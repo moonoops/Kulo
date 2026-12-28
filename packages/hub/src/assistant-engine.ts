@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { ConversationId, Harness, JsonObject, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { withAssistantTimeout, type EscalationPayload } from "./assistant-sorter.js";
+import type { EscalationPayload } from "./assistant-sorter.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import type { AssistantLedger, SorterRecipient, StoredAssistantDigest, StoredAssistantEvent } from "./assistant-ledger.js";
 import {
@@ -64,7 +64,7 @@ export class AssistantCoordinator {
   readonly #inFlight = new Set<string>();
   readonly #promises = new Set<Promise<void>>();
   readonly #pending = new Map<string, EscalationPayload[]>();
-  readonly #ctrls = new Set<AbortController>();
+  readonly #lifetime = new AbortController();
   readonly #timers = new Map<string, NodeJS.Timeout>();
   readonly #quietTimer: ReturnType<typeof Pr.createCoordinatorQuietTimer>;
   #expiryTimer?: NodeJS.Timeout;
@@ -132,9 +132,8 @@ export class AssistantCoordinator {
     this.#expiryTimer = undefined;
     this.#pending.clear();
     this.#timers.forEach(clearTimeout);
-    this.#ctrls.forEach((c) => c.abort());
+    this.#lifetime.abort();
     this.#timers.clear();
-    this.#ctrls.clear();
     const wait = [...this.#promises, ...(this.#pruneInFlight ? [this.#pruneInFlight] : [])];
     if (!wait.length) return;
     let timer: NodeJS.Timeout | undefined;
@@ -390,9 +389,10 @@ export class AssistantCoordinator {
         watchRulesPrompt: Pr.formatWatchRulesForPrompt(candidateRulesForCoord) || undefined,
         matchedRuleIds: effectivePreIds.length ? effectivePreIds : undefined,
       }));
-      dec = await withAssistantTimeout(this.#ctrls, 25_000, (signal) => h.ambientModel.completeZeroToolJson({
-        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal,
-      })).then((raw) => S.parseCoordinatorDecision(raw, allowedCoordRuleIds))
+      dec = await h.ambientModel.completeZeroToolJson({
+        diagnosticPurpose: "assistant_coordinator", signal: this.#lifetime.signal,
+        systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900,
+      }).then((raw) => S.parseCoordinatorDecision(raw, allowedCoordRuleIds))
         .catch(() => {
           if (input.decision && (d.urgency === "high" || d.appId === "home-assistant" || d.category === "security")) {
             return {

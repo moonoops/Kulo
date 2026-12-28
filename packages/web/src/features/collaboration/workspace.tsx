@@ -20,7 +20,7 @@ type Props = Pick<SidebarSharedProps, "topics" | "activeTopicId" | "connected" |
   settingsMode?: boolean;
   settings: KuloSettingsView | null;
   onSettingsUpdated: (settings: KuloSettingsView) => void;
-  openTopic: (id: string) => void;
+  openTopic: CollaborationContextValue["openTopic"];
 };
 
 export function workspaceComposerSetup(
@@ -79,9 +79,11 @@ export function useWorkspaceCollaboration(p: Props) {
   const directs = p.topics.filter(x => x.id === "root" || x.collaboration?.kind === "direct");
   const roster = directs.map(x => [x.id, x.title, x.collaboration?.revision, x.collaboration?.enabled,
     x.collaboration?.avatar, x.assistantRevision, x.effortRevision].join(":")).sort().join("|");
-  const disabledId = directs.find(x => x.collaboration?.enabled === false)?.id;
-  const agents = useMemo(() => disabledId ? profiles.map(a => a.topicId === disabledId && a.enabled !== false
-    ? { ...a, enabled: false } : a) : profiles, [profiles, disabledId]);
+  const agents = useMemo(() => {
+    const disabled = new Set(directs.filter(x => x.collaboration?.enabled === false).map(x => x.id));
+    return disabled.size ? profiles.map(a => disabled.has(a.topicId) && a.enabled !== false
+      ? { ...a, enabled: false } : a) : profiles;
+  }, [profiles, roster]);
   useEffect(() => {
     void reload();
     window.addEventListener("kulo:workspace-agents-changed", reload);
@@ -91,13 +93,22 @@ export function useWorkspaceCollaboration(p: Props) {
     };
   }, [reload, roster, p.settings?.blocks.presentation.revision, p.settings?.blocks.model.revision, p.settings?.blocks.roles.revision]);
   const active = p.topics.find(topic => topic.id === p.activeTopicId);
-  const readonly = disabledDirect(active, agents);
-  const efforts = useWorkspaceEfforts(p.scope, p.connected && !p.settingsMode && !readonly ? active : undefined, p.settings, roster);
+  const disabled = useMemo(() => new Set(agents.filter(a => a.enabled === false).map(a => a.id)), [agents]);
+  const allMembersDisabled = active?.collaboration && active.collaboration.kind !== "direct" &&
+    active.collaboration.members.length > 0 && active.collaboration.members.every(id => disabled.has(id));
+  const readonly = allMembersDisabled || disabledDirect(active, agents);
+  const current = useWorkspaceEfforts(p.scope, p.connected && !p.settingsMode && !readonly ? active : undefined, p.settings, roster);
+  // Mentions and effort menus share a cached view that can lag behind a toggle.
+  const efforts = useMemo(() => {
+    const { view } = current;
+    if (!view || !disabled.size) return current;
+    return { ...current, view: { ...view, members: view.members.filter(m => !disabled.has(m.id)) } };
+  }, [current, disabled]);
   const openTopic = useRef(p.openTopic);
   openTopic.current = p.openTopic;
   const value = useMemo<CollaborationContextValue>(() => ({
     agents, efforts, error, loading: p.connected && loading, available: agents.length > 0,
-    reload, openTopic: id => openTopic.current(id), editAgent: (id, tab) => setEditor({ kind: "agent", id, tab }),
+    reload, openTopic: (id, source) => openTopic.current(id, source), editAgent: (id, tab) => setEditor({ kind: "agent", id, tab }),
     editTopic: (id, parentId) => setEditor({ kind: "topic", id, parentId }),
     editLegacyModel: topic => setEditor({ kind: "model", topic }),
   }), [agents, efforts, error, p.connected, loading, reload]);
@@ -114,7 +125,8 @@ export function useWorkspaceCollaboration(p: Props) {
   </Suspense>;
   const historyOnly = active && readonly ? (
     <p role="status" className="break-words py-3 text-center text-sm text-muted">
-      {t(`${active.title} 已关闭，当前会话只读。`, `${active.title} is disabled. This conversation is read-only.`)}
+      {allMembersDisabled ? t("所有成员均已停用，当前会话只读。", "All members are disabled. This conversation is read-only.")
+        : t(`${active.title} 已停用，当前会话只读。`, `${active.title} is disabled. This conversation is read-only.`)}
     </p>
   ) : undefined;
   return { value, dialogs, historyOnly };

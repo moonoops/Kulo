@@ -307,7 +307,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onPreferencesRevoked: target => h().ongoingTasks.revoke(target),
     purgeLegacyHistory: ids => h().history.purge(ids),
     isClusterStandbyActive: () => Boolean(gh()?._rt.hasRemoteStandbys?.()), redact,
-    completeZeroToolJson: (inp) => h().ambientModel.completeZeroToolJson(inp),
+    completeZeroToolJson: (inp) => h().ambientModel.completeZeroToolJson({ ...inp, diagnosticPurpose: "memory_flush" }),
     resolveProviderModel: async (pid, mid) => {
       const pm = gh()?._rt.providerManager;
       if (pm) return pm.resolveConfiguredModel(pid, mid);
@@ -454,6 +454,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     "readIdentityFiles", "proposeSoul", "setAgentExpression",
   ]);
   const controllerProxy = lazyProxy<OrchestratorController>(() => h() as unknown as OrchestratorController, {
+    redact,
     getMemberSettings: () => ss.get(),
     getMemberWork: async (cid, tid, ctx) => {
       if (cid !== Number(h().rootConversation.id)) return;

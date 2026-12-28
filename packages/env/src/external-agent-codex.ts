@@ -43,6 +43,7 @@ function accountReference(ctx: ExternalDriverContext, snapshot: R.RpcValue): str
 }
 
 class ModelVerificationError extends Error {}
+class MissingCodexThread extends Error {}
 
 async function askCodexQuestions(ctx: ExternalDriverContext, params: R.RpcValue, requestId: string | number) {
   const raw = arr(params.questions);
@@ -85,13 +86,15 @@ function requestsWritePerms(perms: unknown): boolean {
   return (Array.isArray(fsP.write) && fsP.write.length > 0) || (Array.isArray(root.writableRoots) && root.writableRoots.length > 0) ||
     root.write === true || fsP.write === true || Object.keys(fsP).some((k) => /write|modify|delete|create/i.test(k));
 }
-type DispatchServer = MainBrainMcpServer["server"];
-const buildThreadConfig = (servers: ExternalDriverContext["servers"], withGrace: boolean, dispatch?: DispatchServer): Record<string, unknown> | undefined =>
+type LoopbackTools = { server: MainBrainMcpServer["server"]; enabled: readonly string[] };
+const buildThreadConfig = (servers: ExternalDriverContext["servers"], withGrace: boolean, loopback?: LoopbackTools): Record<string, unknown> | undefined =>
   servers.length ? {
     ...Object.fromEntries(servers.map((s) => [`mcp_servers.${s.name.replace(/[^A-Za-z0-9_-]/g, "_") || "kulo-task"}`, {
       enabled: true, url: s.url, http_headers: headersMap(s),
-      // Only the loopback server issued for this turn. Kulo still validates every dispatch at the Hub.
-      ...(s === dispatch ? { tools: { kulo_dispatch: { approval_mode: "approve" } } } : {}),
+      // The Hub validates the actual actor and request again at tool execution.
+      ...(s === loopback?.server ? { tools: Object.fromEntries(
+        ["kulo_dispatch", "kulo_watch"].filter(name => loopback.enabled.includes(name)).map(name => [name, { approval_mode: "approve" }]),
+      ) } : {}),
     }])),
     ...(withGrace ? { mcp_optional_startup_grace_ms: 10_000 } : {}),
   } : undefined;
@@ -115,7 +118,7 @@ function assertServiceTier(model: R.RpcValue | undefined, tier?: string): void {
 }
 
 export async function connectCodex(
-  ctx: ExternalDriverContext & { dispatchServer?: DispatchServer }, probe = false,
+  ctx: ExternalDriverContext & { loopback?: LoopbackTools }, probe = false,
 ): Promise<{ driver: ExternalDriver; models: P.ExternalAgentModelInfo[]; authenticated: boolean | null; accountRef?: string }> {
   const { cwd, modelId, modelRequirement: required, thinkingLevel, serviceTier, servers, event, activity, complete } = ctx;
   if (required && (probe || required.modelId !== modelId || !P.isExactModelId(modelId) || !P.isExternalAccountRef(required.accountRef))) {
@@ -123,16 +126,21 @@ export async function connectCodex(
   }
   const isResuming = Boolean(ctx.sessionId);
   const ro = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
-  const dispatch = required && ro && ctx.noLocalClient && ctx.warmPosture === "isolated_brain" &&
-    servers.length === 1 && ctx.dispatchServer?.name === MAIN_BRAIN_MCP_SERVER_NAME &&
-    ctx.dispatchServer === servers[0] && /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(ctx.dispatchServer.url)
-      ? ctx.dispatchServer : undefined;
+  const loopback = required && ro && ctx.noLocalClient && ctx.warmPosture === "isolated_brain" &&
+    servers.length === 1 && ctx.loopback?.server.name === MAIN_BRAIN_MCP_SERVER_NAME &&
+    ctx.loopback.server === servers[0] && /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(ctx.loopback.server.url)
+      ? ctx.loopback : undefined;
+  const dispatch = loopback?.enabled.includes("kulo_dispatch") && loopback.server;
   if (ctx.connectionCheck && isResuming) throw new Error("连接测试不能续接已有会话。");
   const usage = new CodexTurnUsage();
+  // One Codex turn can include a progress message before each tool call.
+  // Only a delta for the same item supersedes its completed text.
+  const commentary = new Set<string>(), streamed = new Set<string>();
+  let currentMessage = "";
   const st = {
     sid: ctx.sessionId, turnId: undefined as string | undefined,
     dispatchDenied: false, dispatchSucceeded: false,
-    submitted: false, closed: false, sawDelta: false, cancelReq: false, pendingInt: false, permCancel: false, sawOut: false,
+    submitted: false, closed: false, cancelReq: false, pendingInt: false, permCancel: false, sawOut: false,
   };
   const flushInt = () => {
     if (!st.pendingInt || !st.sid || !st.turnId || st.closed) return;
@@ -187,9 +195,12 @@ export async function connectCodex(
           usage.observe(asStr(p.turnId), p.tokenUsage);
         }
       } else if (method === "item/agentMessage/delta") {
-        st.sawDelta = true;
+        const id = asStr(p.itemId) || currentMessage;
         const d = asStr(p.delta);
-        if (d) st.sawOut = true;
+        if (!d) return;
+        st.sawOut = true;
+        streamed.add(id);
+        if (commentary.has(id)) { activity?.("Working..."); return; }
         event("message", d);
       } else if (REASONING_EV.has(method)) activity?.("Reasoning...");
       else if (EXEC_EV.has(method)) activity?.("Executing...");
@@ -205,7 +216,14 @@ export async function connectCodex(
         if (item.type !== "agentMessage") {
           st.sawOut = true;
           event("tool", asStr(item.type) || "Tool update");
-        } else if (method === "item/completed" && !st.sawDelta) {
+        } else if (method === "item/started") {
+          currentMessage = asStr(item.id);
+          if (item.phase === "commentary") commentary.add(currentMessage);
+        } else {
+          const id = asStr(item.id) || currentMessage;
+          if (id === currentMessage) currentMessage = "";
+          const progress = commentary.delete(id);
+          if (streamed.delete(id) || progress || item.phase === "commentary") return;
           const fb = asStr(item.text) || arr(item.content).map((x) => {
             const r = asObj(x);
             return r.type === "text" || r.type === "output_text" ? asStr(r.text) : "";
@@ -216,7 +234,9 @@ export async function connectCodex(
           }
         }
       } else if (method === "turn/started") {
-        st.sawDelta = false;
+        commentary.clear();
+        streamed.clear();
+        currentMessage = "";
         st.turnId = asStr(asObj(p.turn).id) || st.turnId;
         flushInt();
       } else if (method === "turn/completed") {
@@ -295,12 +315,19 @@ export async function connectCodex(
     if (!probe) {
       const findModel = (id?: unknown) => catalog.find((v) => (v.model ?? v.id) === id) ?? (!modelId ? catalog.find((v) => v.isDefault) : undefined);
       assertServiceTier(findModel(modelId), serviceTier);
-      const openThread = (grace: boolean) => {
+      const openThread = async (grace: boolean) => {
         ctx.assertWorkspace?.();
         return rpc.call(st.sid ? "thread/resume" : "thread/start", defined({
           threadId: st.sid || undefined, cwd, model: modelId || undefined, serviceTier: serviceTier || undefined,
-          ephemeral: ctx.connectionCheck || undefined, config: buildThreadConfig(servers, grace, dispatch),
-        }));
+          ephemeral: ctx.connectionCheck || undefined, config: buildThreadConfig(servers, grace, loopback),
+        })).catch((err: unknown) => {
+          // Only an explicit missing thread on resume can use the Hub's
+          // pre-submission recovery. Never relay the provider's raw error.
+          if (isResuming && /\b(?:no rollout found for thread|thread not found|thread [\w-]+ (?:not found|does not exist))\b/i.test(R.errMsg(err, ""))) {
+            throw new MissingCodexThread("session_not_found");
+          }
+          throw err;
+        });
       };
       let thread: R.RpcValue;
       try {
@@ -347,7 +374,7 @@ export async function connectCodex(
     return defined({ driver, models, authenticated, accountRef: probe ? accountRef : undefined });
   } catch (err) {
     driver.close();
-    if (required && !st.submitted && !(err instanceof ModelVerificationError)) throw new ModelVerificationError("Codex exact model verification failed before submission");
+    if (required && !st.submitted && !(err instanceof ModelVerificationError || err instanceof MissingCodexThread)) throw new ModelVerificationError("Codex exact model verification failed before submission");
     throw err;
   }
 }

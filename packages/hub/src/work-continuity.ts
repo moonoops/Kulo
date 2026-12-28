@@ -30,7 +30,7 @@ import {
 } from "./schedule-authority.js";
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
-import { projectClosedContextInTx } from "./working-memory.js";
+import { projectClosedContextInTx, type ClosedContext } from "./working-memory.js";
 import {
   appendGoalCheckpointInDoc, applyCommitmentStatus, applyGoalAuthorityGrantInDoc, authorizeControlCheckBackInDocs,
   authorizeCreateGoalInDocs, authorizeScheduleCheckBackInDocs, buildAuthorizedAgendaFromDocs,
@@ -157,7 +157,7 @@ export async function settleWorkCommitmentInTx(
   doc.revision++; return clone(rec);
 }
 
-export async function readClosedContextInTx(tx: Tx, cid: number, now: number) {
+export async function readClosedContextInTx(tx: Tx, cid: number, now: number, retained?: (row: ClosedContext) => boolean) {
   const [doc, delivery, state, assistantDoc] = await Promise.all([
     tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc),
   ]);
@@ -172,7 +172,7 @@ export async function readClosedContextInTx(tx: Tx, cid: number, now: number) {
       id: c.id, topicId: c.topicId, conversationId: cid, summary: c.summary, createdAt: c.recordedAt, deliveryRecordKey: d.key,
     }, delivery, state, { assistantDoc });
   });
-  return projectClosedContextInTx(tx, cid, now, commitments);
+  return projectClosedContextInTx(tx, cid, now, commitments, retained);
 }
 
 export interface SettleFiniteWatchHitInput {

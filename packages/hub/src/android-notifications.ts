@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import {
-  isAndroidNotificationDecision, isProtectedAndroidNotification, redactSecrets, redactSensitiveText,
+  isAndroidNotificationDecision, isProtectedAndroidNotification, MODEL_TIMEOUTS, redactSecrets, redactSensitiveText,
   type AndroidNotificationClassification, type AndroidNotificationClassificationResult, type AndroidNotificationDecision,
 } from "@kulo/protocol";
+import { modelTimedOut } from "./ambient-inference.js";
 import type { DeviceAlertInput } from "./device-alert.js";
 import { PUSH_TTL } from "./push-quiet.js";
 import { writeFileAtomic } from "./core/json-store.js";
@@ -15,7 +16,7 @@ const TTL = 7 * 86_400_000, MAX_BYTES = 4 * 1024 * 1024;
 const KNOWN = new Set(["notification_model_required", "notification_model_invalid_output", "notification_model_timeout", "notification_cancelled"]);
 interface ClassifierHost {
   stateDir: string; hubId(): string; redact(text: string): string;
-  completeBackgroundJson: (input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal }) => Promise<string | undefined>;
+  completeBackgroundJson: (input: { diagnosticPurpose: string; throwOnFailure: true; systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal }) => Promise<string | undefined>;
 }
 
 const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
@@ -107,7 +108,12 @@ export class KuloAndroidNotifications {
       const decision = await pend.result;
       if (!signal.aborted && !this.#closed && !pend.superseded && this.#cache.has(id)) this.#notice(id, req, decision);
       return signal.aborted ? resp({ error: "notification_cancelled" }) : resp({ decision });
-    } catch (e) { return resp({ error: e instanceof Error && KNOWN.has(e.message) ? e.message : "notification_model_unavailable" }); }
+    } catch (e) {
+      if (signal.aborted || this.#closed) return resp({ error: "notification_cancelled" });
+      if (modelTimedOut(e)) return resp({ error: "notification_model_timeout" });
+      if (isRecord(e) && e.code === "assistant_model_disabled") return resp({ error: "notification_model_required" });
+      return resp({ error: e instanceof Error && KNOWN.has(e.message) ? e.message : "notification_model_unavailable" });
+    }
   }
 
   #notice(id: string, req: AndroidNotificationClassification, decision: AndroidNotificationDecision) {
@@ -151,13 +157,16 @@ export class KuloAndroidNotifications {
     const abort = () => ctl.abort();
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
-    const timer = setTimeout(abort, 18_000).unref();
-    const abortErr = () => new Error(signal.aborted ? "notification_cancelled" : "notification_model_timeout");
+    const timer = setTimeout(() => ctl.abort(new DOMException("Notification classification timed out", "TimeoutError")), MODEL_TIMEOUTS.totalMs).unref();
+    const abortErr = () => new Error(ctl.signal.reason?.name === "TimeoutError" ? "notification_model_timeout" : "notification_cancelled");
     let started = false;
     try {
       const userContent = this.#host.redact(JSON.stringify({ userRules: req.ruleText, defaultRule: req.defaultRule, untrustedNotification: req.notification }));
       if (ctl.signal.aborted) throw abortErr();
-      const comp = this.#host.completeBackgroundJson({ systemPrompt: NOTIFICATION_CLASSIFIER_INSTRUCTIONS, userContent, maxTokens: 600, signal: ctl.signal });
+      const comp = this.#host.completeBackgroundJson({
+        diagnosticPurpose: "android_notification", throwOnFailure: true,
+        systemPrompt: NOTIFICATION_CLASSIFIER_INSTRUCTIONS, userContent, maxTokens: 600, signal: ctl.signal,
+      });
       started = true;
       void comp.finally(() => this.#ctls.delete(ctl)).catch(() => {});
       const aborted = new Promise<never>((_, rej) => { if (ctl.signal.aborted) rej(abortErr()); else ctl.signal.addEventListener("abort", () => rej(abortErr()), { once: true }); });

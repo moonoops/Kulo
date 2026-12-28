@@ -391,7 +391,7 @@ export async function connectPi(
     pipe.write(`${JSON.stringify(payload)}\n`);
   };
 
-  const sendCommand = (cmd: Record<string, unknown>, timeoutMs = 15_000, accepted?: () => void): Promise<R.RpcValue> => {
+  const sendCommand = (cmd: Record<string, unknown>, timeoutMs: number = P.MODEL_TIMEOUTS.connectMs, accepted?: () => void): Promise<R.RpcValue> => {
     const id = `kulo-pi-${++seq}`;
     const commandName = asStr(cmd.type) || "unknown";
     return new Promise<R.RpcValue>((resolve, reject) => {
@@ -689,7 +689,7 @@ export async function connectPi(
       if (!probe && !st.settled) finish("failed", msg);
     });
 
-    const getState = async () => asObj((await sendCommand({ type: "get_state" }, 15_000)).data);
+    const getState = async () => asObj((await sendCommand({ type: "get_state" })).data);
     const state = await getState();
     if (mediaPatch && hasPiNativeRpcMediaSupport(state)) mediaPatch.disable();
     const activeModel = asObj(state.model);
@@ -698,7 +698,7 @@ export async function connectPi(
     }
 
     if (probe) {
-      const modelsRes = await sendCommand({ type: "get_available_models" }, 15_000);
+      const modelsRes = await sendCommand({ type: "get_available_models" });
       const models = mapPiAvailableModels(asObj(modelsRes.data).models, activeModel);
       return {
         driver,
@@ -722,10 +722,7 @@ export async function connectPi(
     const expectedRef = requestedModel && formatPiModelRef(requestedModel.provider, requestedModel.modelId);
     const switchModel = requestedModel && confirmedModelId !== expectedRef;
     if (switchModel) {
-      const setRes = await sendCommand(
-        { type: "set_model", provider: requestedModel.provider, modelId: requestedModel.modelId },
-        15_000,
-      );
+      const setRes = await sendCommand({ type: "set_model", provider: requestedModel.provider, modelId: requestedModel.modelId });
       const m = asObj(setRes.data);
       if (typeof m.contextWindow === "number" && m.contextWindow > 0) st.contextWindow = m.contextWindow;
       confirmedModelId = formatPiModelRef(asStr(m.provider) || requestedModel.provider, asStr(m.id) || requestedModel.modelId);
@@ -736,7 +733,7 @@ export async function connectPi(
     const switchEffort = requestedThinking && (trim(state.thinkingLevel)?.toLowerCase() !== requestedThinking || (mode === "main" && switchModel));
     if (switchEffort) {
       try {
-        await sendCommand({ type: "set_thinking_level", level: requestedThinking }, 10_000);
+        await sendCommand({ type: "set_thinking_level", level: requestedThinking });
       } catch (error) {
         if (mode === "main") throw error;
         // Worker effort has always been advisory.
@@ -774,7 +771,7 @@ export async function connectPi(
         message: effectivePrompt,
         ...(images.length ? { images } : {}),
       },
-      30_000,
+      P.MODEL_TIMEOUTS.connectMs,
       () => ctx.submitted(confirmedModelId),
     );
 

@@ -1,5 +1,5 @@
 import {
-  EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY,
+  EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, MODEL_TIMEOUTS,
   isEffectiveExternalReadOnly, isHubRemoteAgentBinding, isPersonalExternalAgentKind,
   type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentRequest,
   type ExternalMemoryMode, type ExternalWorkspaceMode, type KuloLanguage, type TicketRecord,
@@ -453,7 +453,7 @@ export function buildExternalAgentRunRequest(params: {
     hasConnections: flags.effectiveHasConnections ? true : undefined,
     memoryEnabled: flags.effectiveMemoryEnabled ? true : undefined,
     memoryMode: wireMemoryMode, projectId: params.ticket.projectId, directoryId: params.ticket.directoryId,
-    grantRevision: params.ticket.grantRevision, timeoutMs: params.timeoutMs ?? 30 * 60_000,
+    grantRevision: params.ticket.grantRevision, timeoutMs: params.timeoutMs ?? MODEL_TIMEOUTS.workerMs,
     skillBundlePaths: params.skillBundlePaths?.length ? [...params.skillBundlePaths] : undefined,
     enabledMcpTools: enabledMcpTools ? [...enabledMcpTools] : undefined,
     browserPoolEnabled: params.browserPoolEnabled,

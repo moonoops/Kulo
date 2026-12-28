@@ -253,7 +253,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     onSituationResolved: (key) => void assistantCoordinator.resolveSituationByKey(key).catch(() => {}),
     synthesizeTts: (text) => lazy.voice().synthesize(text).then((o) => ({ bytes: o.bytes, mimeType: o.mimeType }), () => undefined),
     lanHttpEndpoint: () => _rt.lanHttpEndpointProvider?.(),
-    completeVisionJson: (inp) => ambientModel.completeZeroToolVisionJson(inp),
+    completeVisionJson: (inp) => ambientModel.completeZeroToolVisionJson({ ...inp, diagnosticPurpose: "ha_snapshot" }),
   });
   if (homeAssistant.sentinel) em.protectPaths([homeAssistant.sentinel.snapshotDir]);
 

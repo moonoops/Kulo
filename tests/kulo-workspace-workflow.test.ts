@@ -92,11 +92,17 @@ describe("delegated work shared by one user message", () => {
     const topic = await fx.hub.collaboration.saveTopic({ title: "工作", members: [coder.id, designer.id] });
     const send = (text: string, requestId: string) => fx.hub.sendUserMessage(text, { topicId: topic.id, requestId }, BG);
     await (await send("@Coder 核对设置页", "one")).wait(BG);
-    await (await send("@Designer 说说布局", "two")).wait(BG);
-    gate.resolve();
+    try {
+      await send("@Designer 说说布局", "two");
+      // A group delivery receipt can precede model completion. Release the
+      // original worker only after the intervening public reply is visible.
+      await until(fx, async () => (await messages(fx, topic.id)).some(m => m.author?.id === designer.id && m.text === "我建议保留布局"));
+    } finally { gate.resolve(); }
     await until(fx, async () => (await messages(fx, topic.id)).some(m => m.text.includes("核对结束")));
     const msgs = (await messages(fx, topic.id)).filter(m => m.role === "assistant" && m.text.trim());
     expect(msgs.map(m => m.author?.id)).toEqual([coder.id, designer.id, coder.id]);
+    const input = (await messages(fx, topic.id)).find(m => m.requestId === "one")!;
+    expect(msgs.at(-1)?.workspaceSourceMessageId).toBe(input.id);
     const final = fx.scripted!.calls.filter(c => c.role === "orchestrator").at(-1)!;
     expect(final.modelId).toBe("coder-api");
     expect(extractSystemText(final.ctx)).toContain("duty-Coder");

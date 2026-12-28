@@ -68,6 +68,12 @@ export const asksAboutHistory = (text: string, includeNamedSubject = true) =>
     || personalizedAdviceZh.test(text))
   && !/^(?:请|帮我)?(?:记住|记下|记得提醒|不要记|以后|今后|from now on|remember (?:that|to) )/i.test(text);
 
+// A first-person question can be a plain request for help. Keep text search
+// available, but only spend time on a vector model with a stronger cue.
+const recallCue = /记得|记不记得|回忆|原话|记录|历史|之前|以前|过去|上[次回周个月]|当时|曾经|后来|说过|提[过到]|放[在哪到]|我的|平时|习惯|偏好|喜欢|\b(?:my|our|did|was|were|previous|last|recall|remember|told|earlier|usually|prefer)\b/iu;
+export const hasSemanticRecallCue = (text: string) => recallCue.test(text) || pastReply.test(text)
+  || implicitRecall.test(text) || personalizedAdviceEn.test(text) || personalizedAdviceZh.test(text);
+
 export interface HistoryQuery {
   groups: string[][];
   expressions: string[];

@@ -30,6 +30,7 @@ if (isDirectRun(import.meta.url)) {
       runtimeOnly: argv.includes("--runtime-only"),
       requireInstaller: argv.includes("--require-installer"), requireDeb: argv.includes("--require-deb"),
       requireNotarize: argv.includes("--require-notarize") || process.env.KULO_REQUIRE_NOTARIZE === "1",
+      skipNotarize: argv.includes("--skip-notarize") || process.env.KULO_SKIP_NOTARIZE === "1",
     }).catch((e) => { console.error(e instanceof Error ? e.message : "Kulo 桌面打包失败。"); process.exitCode = 1; });
   }
 }

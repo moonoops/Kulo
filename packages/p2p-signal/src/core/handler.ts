@@ -3,6 +3,7 @@ import * as E from "@kulo/edge-core";
 import * as K from "./crypto.js";
 import type * as R from "./room-engine.js";
 import * as S from "./schema.js";
+import * as T from "./turn.js";
 
 // --- Auth State Store & Pairing Concurrency Slots ---
 export type SignalAttestKeyRecord = E.BaseAttestKeyRecord<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>;
@@ -12,6 +13,8 @@ export interface SignalAuthStateStore extends E.BaseAttestStateStore<S.SignalEnv
   nextDeviceGrantGeneration(keyId: string, env: S.SignalEnv, platform: S.SignalPlatform, bundleId: S.SignalBundleId, now: number): Promise<number>;
   acquirePairingSlot(ipHash: string, sessionId: string, maxConcurrent: number, expiresAt: number, now: number): Promise<E.RateLimitResult>;
   releasePairingSlot(ipHash: string, sessionId: string, now: number): Promise<void>;
+  getTurnGuardState?(now: number): Promise<S.TurnGuardState | undefined>;
+  setTurnGuardState?(state: S.TurnGuardState): Promise<void>;
 }
 export function prunePairingSlots(entries: readonly PairingSlotEntry[] | undefined, sessionId: string, now: number) {
   const rem = (entries ?? []).filter(e => e.expiresAt > now && e.sessionId !== sessionId);
@@ -35,6 +38,9 @@ export class InMemorySignalAuthStateStore
   implements SignalAuthStateStore {
   readonly #nonces = new E.ExpiringEntries<{ expiresAt: number }>(this.maxEntries);
   readonly #slots = new E.ExpiringEntries<{ expiresAt: number; entries: PairingSlotEntry[] }>(this.maxEntries);
+  #turnGuard?: S.TurnGuardState;
+  async getTurnGuardState() { return this.#turnGuard ? { ...this.#turnGuard } : undefined; }
+  async setTurnGuardState(state: S.TurnGuardState) { this.#turnGuard = { ...state }; }
   async consumeOneTimeNonce(ns: string, nonce: string, expiresAt: number, now: number) {
     E.checkStateTime(now, expiresAt);
     const key = `${ns}:${nonce}`;
@@ -72,14 +78,19 @@ export class InMemorySignalAuthStateStore
 }
 
 // --- Signal HTTP & Edge Pre-Auth Handler ---
-type Route = "health" | "challenge" | "signal_grant" | "signal_revoke" | "pairing_session" | "pairing_join" | "room_ws" | "pairing_ws" | "unknown";
+type Route =
+  | "health" | "challenge" | "signal_grant" | "signal_revoke" | "signal_turn_credentials"
+  | "pairing_session" | "pairing_join" | "room_ws" | "pairing_ws" | "unknown";
 const ROUTES: ReadonlyMap<string, Route> = new Map([
   ["/healthz", "health"], ["/v1/challenge", "challenge"], ["/v1/signal/grant", "signal_grant"],
-  ["/v1/signal/revoke", "signal_revoke"], ["/v1/pairing/session", "pairing_session"],
-  ["/v1/pairing/join", "pairing_join"], ["/v1/room/ws", "room_ws"], ["/v1/pairing/ws", "pairing_ws"],
+  ["/v1/signal/revoke", "signal_revoke"], ["/v1/signal/turn-credentials", "signal_turn_credentials"],
+  ["/v1/pairing/session", "pairing_session"], ["/v1/pairing/join", "pairing_join"],
+  ["/v1/room/ws", "room_ws"], ["/v1/pairing/ws", "pairing_ws"],
 ]);
-export type SignalRateBucket = "challenge" | "grant" | "revoke" | "pairing_session_hour" | "pairing_join";
-const DEFAULT_LIMITS: Record<SignalRateBucket, number> = { challenge: 60, grant: 60, revoke: 60, pairing_session_hour: 10, pairing_join: 30 };
+export type SignalRateBucket = "challenge" | "grant" | "revoke" | "pairing_session_hour" | "pairing_join" | "turn_dev" | "turn_dev_hour";
+const DEFAULT_LIMITS: Record<SignalRateBucket, number> = {
+  challenge: 60, grant: 60, revoke: 60, pairing_session_hour: 10, pairing_join: 30, turn_dev: 4, turn_dev_hour: 6,
+};
 const PAIRING_STATUS: Record<string, number> = { pairing_session_not_found: 404, pairing_session_expired: 410, pairing_slot_taken: 409 };
 
 export interface SignalRoomBroker {
@@ -100,6 +111,8 @@ export interface SignalHandlerDeps {
   decodePlayIntegrityToken?: (token: string) => Promise<K.PlayIntegrityPayload>;
   iceServers?: readonly S.SignalIceServer[]; now?: () => number; challengeTtlMs?: number;
   maxVoucherTtlMs?: number; maxConcurrentPairingPerIp?: number;
+  turnProvider?: T.TurnCredentialsProvider; turnTtlSeconds?: number;
+  turnBudgetDegradeGb?: number; turnBudgetHardStopGb?: number; turnGuardOverrideMode?: S.TurnGuardMode;
   rateLimits?: Partial<Record<SignalRateBucket, number>>; log?: (event: SignalLogEvent) => void;
 }
 export interface SignalHandlerBundle {
@@ -112,6 +125,7 @@ const fail = (status: number, code: S.SignalErrorCode, retryAfterMs?: number) =>
 export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundle {
   const { authStore: store, roomBroker: broker, teamId, sealKeys: ring } = deps;
   const maxPairing = deps.maxConcurrentPairingPerIp ?? 2;
+  const turnTtlSeconds = deps.turnTtlSeconds ?? S.DEFAULT_TURN_TTL_SECONDS;
   const iceServers = deps.iceServers ?? S.DEFAULT_ICE_SERVERS;
   const kit = E.createEdgeHandlerKit<SignalRateBucket, S.SignalErrorCode>({
     store, attestMode: deps.attestMode, registerSecret: deps.registerSecret,
@@ -194,6 +208,38 @@ export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundl
       bumpRoomEpoch: r.bumpRoomEpoch, minRoomEpoch: r.minRoomEpoch, hubRoomEpoch: s.roomEpoch,
     }, t);
     return E.jsonResponse({ ok: true, minRoomEpoch: res.minRoomEpoch, kickedCount: res.kickedCount });
+  }
+  async function handleTurnCredentials(http: Request) {
+    await readJson(http, S.SIGNAL_BODY_LIMIT, S.validateTurnCredentialsRequest);
+    const token = bearerOf(http);
+    const t = now();
+    if (!token) throw fail(401, "invalid_signal_token");
+    const s = await S.unsealSignalToken(ring, token, t);
+    if (s.scope !== "client" || !s.deviceId) throw fail(401, "invalid_signal_token");
+    if (s.env === "sandbox" && !deps.allowSandbox) throw fail(403, "sandbox_disabled");
+    await checkLimit("turn_dev", s.deviceHash, 60_000);
+    await checkLimit("turn_dev_hour", s.deviceHash, 3_600_000);
+    const storedGuard = await store.getTurnGuardState?.(t);
+    const guard = T.resolveEffectiveTurnGuardState(storedGuard, t, {
+      overrideMode: deps.turnGuardOverrideMode,
+      degradeGb: deps.turnBudgetDegradeGb,
+      hardStopGb: deps.turnBudgetHardStopGb,
+    });
+    if (guard.mode === "off") throw fail(503, "turn_budget_exhausted");
+    if (!deps.turnProvider) throw fail(503, "turn_unavailable");
+    const generated = await deps.turnProvider.generate({ deviceHash: s.deviceHash, ttlSeconds: turnTtlSeconds, now: t });
+    const normalized = S.normalizeTurnIceServers(generated);
+    if (!normalized.length) throw fail(503, "turn_unavailable");
+    const iat = now();
+    const minServerExp = normalized.reduce((m, srv) => srv.expiresAt !== undefined ? Math.min(m, srv.expiresAt) : m, Infinity);
+    const maxAllowedExp = iat + S.MAX_TURN_TTL_SECONDS * 1000;
+    const expiresAt = Math.min(maxAllowedExp, Number.isFinite(minServerExp) && minServerExp > iat ? minServerExp : iat + turnTtlSeconds * 1000);
+    const stamped = normalized.map(srv => ({ ...srv, expiresAt }));
+    const turnTicket = await S.sealTurnTicket(ring, {
+      v: 1, roomId: s.roomId, deviceId: s.deviceId, deviceHash: s.deviceHash,
+      iceServers: stamped, policyMode: guard.mode, iat, exp: expiresAt,
+    }, iat);
+    return E.jsonResponse({ iceServers: stamped, expiresAt, turnTicket, policy: S.turnMediaPolicyForMode(guard.mode) });
   }
   async function handlePairingCreate(http: Request, ctx: SignalRequestContext) {
     const r = await readJson(http, S.SIGNAL_BODY_LIMIT, S.validatePairingSessionRequest);
@@ -299,6 +345,7 @@ export function createSignalHandler(deps: SignalHandlerDeps): SignalHandlerBundl
     if (route === "challenge") return kit.handleChallenge("challenge", ctx.clientKey);
     if (route === "signal_grant") return handleGrant(http, ctx);
     if (route === "signal_revoke") return handleRevoke(http, ctx);
+    if (route === "signal_turn_credentials") return handleTurnCredentials(http);
     return route === "pairing_session" ? handlePairingCreate(http, ctx) : handlePairingJoin(http, ctx);
   }
   return {
@@ -316,6 +363,21 @@ export interface SignalEnvironment {
   ATTEST_MODE?: string; SIGNAL_REGISTER_SECRET?: string; ALLOW_SANDBOX_ATTEST?: string;
   REQUIRE_HUB_WS_PROOF?: string; PLAY_INTEGRITY_CERT_DIGESTS?: string;
   PLAY_INTEGRITY_PUBLIC_KEYS?: string; SIGNAL_ICE_SERVERS_JSON?: string;
+  CF_TURN_KEY_ID?: string; CF_TURN_API_TOKEN?: string; CF_TURN_TTL_SECONDS?: string; CF_TURN_ENDPOINT_BASE?: string;
+  CF_ACCOUNT_ID?: string; CF_ANALYTICS_API_TOKEN?: string;
+  TURN_BUDGET_DEGRADE_GB?: string; TURN_BUDGET_HARD_STOP_GB?: string; TURN_GUARD_OVERRIDE_MODE?: string;
+}
+function parseBoundedNumber(raw: string | undefined, fallback: number, min: number, max: number, error: string): number {
+  if (!raw?.trim()) return fallback;
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < min || n > max) throw new TypeError(error);
+  return n;
+}
+function parseGuardOverrideMode(raw: string | undefined): S.TurnGuardMode | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "normal" || trimmed === "text_only" || trimmed === "off") return trimmed;
+  throw new TypeError("invalid_turn_guard_override_mode");
 }
 export async function parseSignalSettings(env: SignalEnvironment) {
   const base = await E.parseEdgeBaseAuth({
@@ -327,19 +389,35 @@ export async function parseSignalSettings(env: SignalEnvironment) {
   const playIntegrityCertDigests = K.parsePlayIntegrityCertDigests(env.PLAY_INTEGRITY_CERT_DIGESTS);
   const playIntegrityPublicKeys = K.parsePlayIntegrityPublicKeysJson(env.PLAY_INTEGRITY_PUBLIC_KEYS);
   const iceServers = S.parseIceServersJson(env.SIGNAL_ICE_SERVERS_JSON);
+  const turnKeyId = env.CF_TURN_KEY_ID?.trim() || undefined;
+  const turnApiToken = env.CF_TURN_API_TOKEN?.trim() || undefined;
+  const turnEndpointBase = env.CF_TURN_ENDPOINT_BASE?.trim() || undefined;
+  const turnTtlSeconds = Math.trunc(parseBoundedNumber(env.CF_TURN_TTL_SECONDS, S.DEFAULT_TURN_TTL_SECONDS, S.MIN_TURN_TTL_SECONDS, S.MAX_TURN_TTL_SECONDS, "invalid_turn_ttl_seconds"));
+  const turnBudgetDegradeGb = parseBoundedNumber(env.TURN_BUDGET_DEGRADE_GB, S.TURN_DEGRADE_DEFAULT_GB, 1, 1_000_000, "invalid_turn_budget_thresholds");
+  const turnBudgetHardStopGb = parseBoundedNumber(env.TURN_BUDGET_HARD_STOP_GB, S.TURN_HARD_STOP_DEFAULT_GB, turnBudgetDegradeGb, 1_000_000, "invalid_turn_budget_thresholds");
+  const turnGuardOverrideMode = parseGuardOverrideMode(env.TURN_GUARD_OVERRIDE_MODE);
   const playDigest = env.PLAY_INTEGRITY_PUBLIC_KEYS ? E.hexEncode(await E.sha256(E.utf8Encode(env.PLAY_INTEGRITY_PUBLIC_KEYS))) : "";
+  const turnTokenDigest = turnApiToken ? E.hexEncode(await E.sha256(E.utf8Encode(turnApiToken))) : "";
   const fingerprint = [
     base.teamId, base.attestMode, base.allowSandbox ? "1" : "0", requireHubWsProof ? "1" : "0",
-    base.activeSealKid ?? "", base.sealDigest, base.secretDigest, playIntegrityCertDigests.join(","), playDigest, env.SIGNAL_ICE_SERVERS_JSON ?? "",
+    base.activeSealKid ?? "", base.sealDigest, base.secretDigest, playIntegrityCertDigests.join(","), playDigest,
+    env.SIGNAL_ICE_SERVERS_JSON ?? "", turnKeyId ?? "", turnTokenDigest, turnEndpointBase ?? "",
+    String(turnTtlSeconds), String(turnBudgetDegradeGb), String(turnBudgetHardStopGb), turnGuardOverrideMode ?? "",
   ].join("\0");
-  return { ...base, fingerprint, requireHubWsProof, playIntegrityCertDigests, playIntegrityPublicKeys, iceServers } as const;
+  return {
+    ...base, fingerprint, requireHubWsProof, playIntegrityCertDigests, playIntegrityPublicKeys, iceServers,
+    turnKeyId, turnApiToken, turnEndpointBase, turnTtlSeconds, turnBudgetDegradeGb, turnBudgetHardStopGb, turnGuardOverrideMode,
+  } as const;
 }
 export type ParsedSignalSettings = Awaited<ReturnType<typeof parseSignalSettings>>;
 export async function createConfiguredSignalHandler(
   env: SignalEnvironment, authStore: SignalAuthStateStore, roomBroker: SignalRoomBroker,
-  overrides: Partial<Pick<SignalHandlerDeps, "now" | "trustedRoots" | "rateLimits" | "decodePlayIntegrityToken" | "log">> = {},
+  overrides: Partial<Pick<SignalHandlerDeps, "now" | "trustedRoots" | "rateLimits" | "decodePlayIntegrityToken" | "log" | "turnProvider">> = {},
 ) {
   const settings = await parseSignalSettings(env);
   const sealKeys = await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid);
-  return { handler: createSignalHandler({ ...settings, sealKeys, authStore, roomBroker, ...overrides }), sealKeys, settings };
+  const turnProvider = overrides.turnProvider ?? (settings.turnKeyId && settings.turnApiToken
+    ? T.createCloudflareTurnProvider({ keyId: settings.turnKeyId, apiToken: settings.turnApiToken, endpointBase: settings.turnEndpointBase })
+    : undefined);
+  return { handler: createSignalHandler({ ...settings, sealKeys, authStore, roomBroker, turnProvider, ...overrides }), sealKeys, settings };
 }

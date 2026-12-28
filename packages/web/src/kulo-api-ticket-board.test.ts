@@ -787,6 +787,30 @@ const clock = (messagesRevision: number, liveRevision: number, streamEpoch = "al
   ({ messagesRevision, liveRevision, streamEpoch, privacyRevision, maxCommittedEntryId: messagesRevision });
 const runCursor = (runSeq: number, phase = "running") => ({ runId: "run", runSeq, phase });
 
+it("keeps complete member snapshots, ignores individual regressions and forgets revoked or finished replies", async () => {
+  const ws = await mount();
+  vi.stubGlobal("requestAnimationFrame", (fn: () => void) => setTimeout(fn, 16));
+  vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+  const turn = (id: string, seq: number, sourceMessageId: number) => ({ ...live(true), author: { id, name: id },
+    workspaceTurnId: id, sourceMessageId, runSeq: seq, streamingText: id + seq });
+  const a = (n: number) => turn("a", n, 1), b = (n: number) => turn("b", n, 2);
+  const frame = (i: number, ...workspaceTurns: ReturnType<typeof turn>[]) =>
+    F("live", { ...clock(2, i), runCursor: runCursor(i), live: { ...workspaceTurns[0], workspaceTurns } });
+  ws.rx(vs(0, "root", { ...clock(2, 1), messages: [msg(1), msg(2)], live: { ...a(1), workspaceTurns: [a(1), b(1)] } }),
+    frame(2, a(2), b(1)), frame(3, a(1), b(2)));
+  await adv(17);
+  expect(ren().live.workspaceTurns).toEqual([a(2), b(2)]);
+  ws.rx(frame(4, a(3), b(3)), F("messages", { ...clock(3, 4, "alpha", 1), messages: [msg(2)],
+    tombstones: [{ entryId: 1, revision: 1, reason: "revoked" }] }));
+  await adv(17);
+  expect(ren().live.workspaceTurns).toEqual([b(3)]);
+  expect(ren().live.streamingText).toEqual("b3");
+  ws.rx(vs(0, "root", { ...clock(4, 5, "alpha", 1), messages: [msg(2), reply(3)], live: { ...live(), workspaceTurns: [] } }),
+    frame(3, a(1), b(1)));
+  expect(ren().live.workspaceTurns).toEqual([]);
+  eq(ren().messages, [msg(2), reply(3)]);
+});
+
 it("keeps queued animation frames across stale selections and independently stale snapshot lanes", async () => {
   const ws = await mount();
   vi.stubGlobal("requestAnimationFrame", (fn: () => void) => setTimeout(fn, 16));

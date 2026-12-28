@@ -163,9 +163,12 @@ export const hasAndroidNativeCapability = (d: { executionKind?: string; platform
 export const canTargetEnvForExecution = (d: { executionKind?: string; platform?: string; capabilities?: readonly string[] } | undefined): boolean =>
   Boolean(d && !isWatchOsPlatform(d.platform) && (d.executionKind !== "native-device" || hasAndroidNativeCapability(d)));
 
+export type TurnPolicyMode = "normal" | "text_only";
+export const OFFICIAL_TURN_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
 /** Observed on the live transport. Never populated from the list of advertised endpoints. */
 export interface DeviceTransport {
-  transportRoute?: ConnectionRoute; relayNodeId?: string; p2pPath?: "direct" | "turn";
+  transportRoute?: ConnectionRoute; relayNodeId?: string; p2pPath?: "direct" | "turn"; turnPolicyMode?: TurnPolicyMode;
 }
 export interface InterconnectedDevice extends DeviceTransport {
   id: string; name: string; kind: "local" | "reverse-ws" | "ssh"; deviceKind?: DeviceClientKind;

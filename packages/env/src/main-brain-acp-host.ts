@@ -559,7 +559,8 @@ export async function launchMainBrainAcpTurn(
     const { driver } = kind === "claude-code"
       ? await connectClaude(ctx, false, claudeQueryFn)
       : kind === "codex" ? await connectCodex({
-          ...ctx, dispatchServer: enabledTools?.includes("kulo_dispatch") ? mcp.server : undefined,
+          ...ctx, loopback: enabledTools?.some(name => name === "kulo_dispatch" || name === "kulo_watch")
+            ? { server: mcp.server, enabled: enabledTools } : undefined,
         })
         : kind === "pi" ? await connectPi(ctx, false, { stateDir, homeDir })
           : await connectAcp(ctx);

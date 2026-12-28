@@ -57,6 +57,27 @@ const entries = () => qa('[role="menuitemradio"]');
 const directLabel = () => q(".kulo-chat-effort")?.textContent;
 
 describe("conversation thinking effort", () => {
+  it("honors every disabled direct broadcast even while profiles and mention options are stale", async () => {
+    const offline = (id: string) => makeTopic({ id, collaboration: { kind: "direct", members: [id], revision: 2, enabled: false } });
+    const alice = offline("alice"), bob = offline("bob");
+    mockHttp({ [agents]: [member, fixed].map(m => ({ ...m, topicId: m.id, enabled: true })), [get(group.id)]: snapshot(group) });
+    function Team({ chats }: { chats: TopicSummary[] }) {
+      const { value, historyOnly } = workspace.useWorkspaceCollaboration({ topics: [group, ...chats], activeTopicId: group.id,
+        changeAssistant: vi.fn(), connected: true, projects: [], envs: [], settings: null,
+        onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop });
+      return <>{historyOnly}<output>{value.agents.filter(a => a.enabled !== false).map(a => a.id).join(",")}/
+        {value.efforts?.view?.members.map(m => m.id).join(",")}</output></>;
+    }
+    await mount(<Team chats={[alice, bob]} />);
+    expect(q("output").textContent).toBe("/");
+    expect(q('[role="status"]').textContent).toContain("所有成员均已停用");
+    await mount(<Team chats={[alice]} />);
+    expect(q("output").textContent).toBe("bob/bob");
+    expect(q('[role="status"]')).toBeNull();
+    await mount(<Team chats={[]} />);
+    expect(q("output").textContent).toBe("alice,bob/alice,bob");
+  });
+
   it.each([root, direct])("saves the persistent default and reloads the roster for $id", async topic => {
     let view = snapshot(topic);
     const calls = mockHttp({ [agents]: [], [get(topic.id)]: () => view,

@@ -9,6 +9,7 @@ import { assertExactWorkerAccess } from "./agent-routing.js";
 import type { AndroidCalls } from "./capability-kernel.js";
 import { externalPermissionFingerprint } from "./action-confirmations.js";
 import { checkWorkerModelInTx, ensureConfirmedWorker } from "./worker-model-runtime.js";
+import { WorkerModelError } from "./worker-model.js";
 import { skipScheduledAlarmInTx } from "./workspace-schedule.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
@@ -32,6 +33,7 @@ import { hasMediaWait, matchesMediaDelivery, reconcileMediaWait } from "./ticket
 import { authorityEpoch, contextAuthorityStampInTx, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, workerSessionScope } from "./worker-project-scope.js";
+import { memberTicketInScope } from "./workspace-binding.js";
 import { reconcileWorkspaceRestores, sealMemberCheckpoint } from "./workspace-checkpoints.js";
 import { memberRequestId } from "./member-execution-tools.js";
 import { canAnswerWorkerPermission, isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
@@ -41,14 +43,14 @@ import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prom
 import { formatWorkerInitialPrompt } from "./prompts/external-agent.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
-import type { createWorkerTicketTask, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
+import type { createWorkerTicketTask } from "./scheduler.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
 import { bumpModelEscalationEpoch, cloneDurable, discardStagedMetadataInTx, isTicketClosed, sha256Hex, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import type { TicketStagedApplyService } from "./ticket-quota-pause.js";
-import { abortTicketConversations } from "./ticket-stop.js";
+import { abortTicketConversations, canParkTicket, isDeliveringTicketReport, type DisabledMemberRun } from "./ticket-stop.js";
 import type { SteerTicketParams } from "./tools-router.js";
 import { sanitizeDiskFilename } from "./uploads.js";
 import { canUseUploadSource } from "./upload-access.js";
@@ -56,8 +58,6 @@ import { canUseUploadSource } from "./upload-access.js";
 const BG = BACKGROUND_CONTEXT;
 const DONE_SUB = new Set(["ready", "failed", "stopped"]);
 const usesEnv = (t: Readonly<P.TicketRecord>, envId: string) => t.envId === envId || TD.androidTargetsOf(t).includes(envId);
-const canPark = (t: Readonly<P.TicketRecord> | undefined): t is Readonly<P.TicketRecord> =>
-  Boolean(t && S.isTicketUnfinished(t) && t.status !== "waiting" && t.status !== "blocked");
 
 type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "runtimeGates"> & {
   config?: { stateDir: string };
@@ -281,10 +281,18 @@ export class TicketReconciler {
     }
   }
 
-  parkTicket(ticketId: string, waiting: NonNullable<P.TicketRecord["waiting"]>) {
+  async parkDisabledMember(memberId: string) {
+    const state = await this.d.harness.snapshot(S.KuloStateDoc, BG);
+    const active = Object.values(state?.tickets ?? {}).filter(t => canParkTicket(t, state, { memberId, runEpoch: t.runEpoch }));
+    await Promise.all(active.map(({ id, runEpoch }) => this.parkTicket(id, {
+      reason: "user", since: Date.now(), detail: "执行成员已停用，请启用后重试。",
+    }, { memberId, runEpoch })));
+  }
+
+  parkTicket(ticketId: string, waiting: P.TicketWait, disabled?: DisabledMemberRun) {
     const existing = this.#parking.get(ticketId);
     if (existing) return existing;
-    const p = this.#parkNow(ticketId, waiting);
+    const p = this.#parkNow(ticketId, waiting, disabled);
     this.#parking.set(ticketId, p);
     void p
       .finally(() => { if (this.#parking.get(ticketId) === p) this.#parking.delete(ticketId); })
@@ -292,30 +300,24 @@ export class TicketReconciler {
     return p;
   }
 
-  async #parkNow(ticketId: string, waiting: NonNullable<P.TicketRecord["waiting"]>) {
+  async #parkNow(ticketId: string, waiting: P.TicketWait, disabled?: DisabledMemberRun) {
     const { harness, runtimeGates, ports } = this.d;
     const snap = await harness.snapshot(S.KuloStateDoc, BG);
     const t = snap?.tickets[ticketId];
-    if (!canPark(t)) return;
+    if (!canParkTicket(t, snap, disabled)) return;
     const epoch = t.runEpoch + 1;
     const keepWait = (cur: Readonly<P.TicketRecord>, fb: NonNullable<P.TicketRecord["waiting"]>) =>
       cur.waiting && cur.waiting.reason !== "project" ? cur.waiting : fb;
     const preserved = keepWait(t, waiting);
     const started = await harness.commit(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc), live = st.tickets[ticketId];
-      if (!canPark(live) || live.runEpoch !== t.runEpoch) return false;
-      // The terminal report and its delivery checkpoint commit together.
-      // Parking here would abort the delivery, bump the epoch and lose the
-      // question before the owner gets it. Check the task in this transaction.
+      if (!canParkTicket(live, st, disabled) || live.runEpoch !== t.runEpoch) return false;
       if (live.activeTaskId !== undefined && live.latestReport?.state === "blocked"
         && (preserved.reason === "user" || preserved.reason === "coordinator")) {
         const task = await tx.task(live.activeTaskId as TaskId);
-        if (task?.kind === ports.workerTicketTask.definition.name && (task.state.status === "running" || task.state.status === "pending")) {
-          const input = task.input as WorkerTicketTaskInput;
-          if (input.ticketId === ticketId && input.runEpoch === live.runEpoch
-            && (task.state.checkpoint as WorkerTicketTaskState).phase === "deliver_report") return false;
-        }
+        if (isDeliveringTicketReport(task, ports.workerTicketTask.definition.name, live)) return false;
       }
+      if (disabled) delete live.wakePending;
       live.runEpoch = epoch;
       bumpModelEscalationEpoch(live, t.runEpoch, epoch);
       if (st.ticketExecutionModes?.[ticketId]) {
@@ -365,7 +367,7 @@ export class TicketReconciler {
     const isHostReq = Boolean(preserved.waitToken?.startsWith("host-action-req:"));
     const isBlockedCoord = preserved.reason === "coordinator" && !isHostReq;
     const suppressUser = preserved.waitToken?.startsWith("host-action:") || preserved.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX);
-    if (!groupQuestion && ((preserved.reason === "user" && !suppressUser) || isBlockedCoord)) {
+    if (!disabled && !groupQuestion && ((preserved.reason === "user" && !suppressUser) || isBlockedCoord)) {
       const latest = await harness.snapshot(S.KuloStateDoc, BG);
       const cur = latest?.tickets[ticketId];
       if (cur?.runEpoch === epoch && !cur.wakePending && latest && TD.isTicketOriginTopicAlive(latest, await harness.snapshot(SettingsAssistantDoc, BG), t.originTopicId)) {
@@ -557,8 +559,8 @@ export class TicketExternalRuntime {
   }
 
   async #authorizedTicket(t: Readonly<P.TicketRecord>, ctx: Context) {
-    const live = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[t.id];
-    if (!live?.externalExecution || isTicketClosed(live) || live.externalExecution.binding.envId !== live.envId
+    const state = await this.d.harness.snapshot(S.KuloStateDoc, ctx), live = state?.tickets[t.id];
+    if (!state || !live?.externalExecution || !memberTicketInScope(state, live) || isTicketClosed(live) || live.externalExecution.binding.envId !== live.envId
       || (live.externalExecution.sessionScope && await nativeMemoryScope(this.d.harness, ctx) !== live.externalExecution.memoryScope)
       || !matchesWorkerRelayRun(live, t) || (live.projectId !== undefined
         && !matchesWorkerProjectGrant(await this.d.harness.snapshot(KuloProjectsDoc, ctx), live))) return;
@@ -759,10 +761,11 @@ export class TicketExternalRuntime {
         harness.snapshot(S.KuloStateDoc, ctx), harness.snapshot(KuloProjectsDoc, ctx), harness.snapshot(SettingsAssistantDoc, ctx),
       ]);
       const cur = state?.tickets[t.id];
-      if (!cur || isTicketClosed(cur) || !matchesWorkerRelayRun(cur, t) || cur.scratchDir !== t.scratchDir
+      if (!state || !cur || isTicketClosed(cur) || !matchesWorkerRelayRun(cur, t) || cur.scratchDir !== t.scratchDir
         || workerSessionScope(cur) !== scope || !matchesWorkerProjectGrant(projects, cur)) {
         throw new Error("任务已结束或目录授权已变更，停止转存附件。");
       }
+      if (!memberTicketInScope(state, cur)) throw new WorkerModelError(409, "member_scope_changed", "执行成员已不可用，停止转存附件。");
       if (cur.externalExecution?.modelRequirement || cur.delegation) {
         assertExactWorkerAccess(cur, await harness.snapshot(KuloSettingsDoc, ctx), envManager.getEnvDescriptor(cur.envId));
       }

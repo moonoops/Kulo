@@ -6,6 +6,7 @@ import * as P from "@kulo/protocol";
 import { connectorConfigForDevice } from "./connectors/device-connectors.js";
 import type { BridgeExecutionContext } from "./bridge-execution-env.js";
 import { isValidExternalStreamDelta, isValidExternalToolRequestMessage } from "./external-agent-validation.js";
+import { ModelCompletionTimeout, remoteModelTimeout } from "./model-completion-timeout.js";
 import { isExternalAgentResponse, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
 import {
   after, clearTimer, closeWs, codedErr, errMsg, failRpcMap, isConnectionLease, isCount, isOpenWs, isPort, isRecord, isStr,
@@ -133,9 +134,9 @@ export function sendExternalAgentRequest(
   const detection = request.operation === "probe" || request.operation === "detect" || request.operation === "prewarm";
   return channel.send(p.ws, "hub.external_agent_request", { request }, {
     envId: id, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",
-    timeoutMs: completion ? 95_000 : detection ? 60_000 : 15_000,
+    timeoutMs: completion ? P.MODEL_TIMEOUTS.totalMs + P.MODEL_TIMEOUTS.rpcGraceMs : detection ? 60_000 : 15_000,
     abortError: completion ? "Inference aborted" : "External agent control request aborted; inspect the existing run before retrying",
-    timeoutError: completion ? "Inference timed out" : "External agent control acknowledgement timed out; inspect the existing run before retrying",
+    timeoutError: completion ? () => new ModelCompletionTimeout("total_timeout") : "External agent control acknowledgement timed out; inspect the existing run before retrying",
     onCancel: completion ? e => tryCall(() => sendWsJson(e.ws, { type: "hub.model_completion_cancel", requestId: e.id })) : undefined,
   });
 }
@@ -634,8 +635,19 @@ function dispatchEnvMsg(
     }
     case "env.external_agent_result":
       return ch.externalAgent.resolveReply(msg.requestId, envId, ws, {
-        error: msg.error, mapError: (e) => new Error(redactErr(e)),
-        parse: (q) => (matchExtResp(msg.result, q, rawLen) ? msg.result : undefined), invalidError: "Invalid external agent response",
+        error: msg.error,
+        mapError: (e) => {
+          if (ch.externalAgent.match(msg.requestId, envId, ws)?.meta.operation === "model_complete") {
+            const timeout = remoteModelTimeout(msg.modelTimeout, msg.firstResponseMs);
+            if (timeout) return timeout;
+          }
+          return new Error(redactErr(e));
+        },
+        parse: (q) => {
+          const result = msg.result?.type === "model_completion" && msg.firstResponseMs !== undefined
+            ? { ...msg.result, firstResponseMs: msg.firstResponseMs } : msg.result;
+          return matchExtResp(result, q, rawLen) ? result : undefined;
+        }, invalidError: "Invalid external agent response",
       });
     case "env.external_agent_stream_delta":
       if (rawLen > 130_000 || !isValidExternalStreamDelta(msg.delta) || msg.delta.envId !== envId) return;

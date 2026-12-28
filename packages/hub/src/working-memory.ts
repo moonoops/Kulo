@@ -209,6 +209,7 @@ const recent = (closedAt: number, now: number) => closedAt > 0 && now >= closedA
 // flush item and a worker reporting "ready" are neither accepted nor promoted.
 export async function projectClosedContextInTx(
   tx: Tx, cid: number, now: number, commitments: readonly WorkCommitmentRecord[],
+  retained?: (row: ClosedContext) => boolean,
 ): Promise<ClosedContext[]> {
   const live = await currentReaderInTx(tx, cid);
   if (!live || !live.personality.settings.recentWorkEnabled) return [];
@@ -236,10 +237,15 @@ export async function projectClosedContextInTx(
     else if (t.status === "ready" || t.status === "closed") add(t.id, appliedAt, "completed", t.title, source);
   }
   const result: ClosedContext[] = [];
-  for (const r of rows.sort((a, b) => b.closedAt - a.closedAt).slice(0, 8)) {
+  // The ranking limit only selects new notes. A previously included note can
+  // drop out of the top three without losing permission or expiring.
+  for (const [index, r] of rows.sort((a, b) => b.closedAt - a.closedAt).entries()) {
+    if (index >= 8 || result.length >= 3) {
+      if (!retained) break;
+      if (!retained(r)) continue;
+    }
     if (!await live.readableSource(r.sourceEntryId)) continue;
     result.push(r);
-    if (result.length === 3) break;
   }
   return result;
 }

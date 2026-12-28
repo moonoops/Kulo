@@ -475,7 +475,7 @@ export function useWorkbenchShortcuts(params: {
   responseMessages: readonly ChatViewItem[]; runGuarded: (action: () => void, onCancelled?: () => void) => void;
   onCreateTopic: () => void | Promise<void>; onEnterSettings: () => void; onExitSettings: () => void;
   onTogglePanel: (side: "left" | "right") => void; onOpenChatTopic: (topicId: string) => void;
-  onCloseProjection: () => void; onAbortGeneration: () => void; onSaveActive: () => void;
+  onCloseProjection: () => void; onAbortGeneration?: () => void; onSaveActive: () => void;
 }): void {
   const ref = useRef(params);
   ref.current = params;
@@ -511,7 +511,7 @@ export function useWorkbenchShortcuts(params: {
         return true;
       }
       if (cmd === "stop-generation") {
-        if (!inChat || !p.live.busy) return false;
+        if (!inChat || !p.live.busy || !p.onAbortGeneration) return false;
         p.onAbortGeneration();
         return true;
       }

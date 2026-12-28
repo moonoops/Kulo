@@ -23,7 +23,7 @@ import type { HubServices } from "./core/hub-kernel.js";
 import { asRecord, compact, readNonEmptyString as nonEmpty } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { reconcileTopicRoutingTarget } from "./env-routing-policy.js";
-import { WORKSPACE_REPLY } from "./workspace-context.js";
+import { WORKSPACE_REPLY, workspaceTopic } from "./workspace-context.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { assignmentInputs, registerPostTurnSettlementHost } from "./workspace-workflow.js";
 import { assertWorkspaceDispatchOrder } from "./workspace-assignment.js";
@@ -254,7 +254,8 @@ export class TicketDispatchService {
     }
     const originIsSettings = !S.isOrchestratorConversation(originConvId, st0) && isActiveSettingsConversation(originConvId, setsSnap);
     const originTopicId = originIsSettings ? settingsTopicId(originConvId) : st0?.conversationToTopic?.[String(originConvId)] ?? "root";
-    const originTopic = originIsSettings ? undefined : st0?.topics?.[originTopicId];
+    const originTopic = originIsSettings ? undefined : st0?.workspaceLanes?.[originConvId]
+      ? workspaceTopic(st0, originConvId) : st0?.topics?.[originTopicId];
     if ((!originIsSettings && originTopic?.conversationId !== originConvId) || originTopic?.deletedAt) fail(404, "topic_deleted", "会话已删除。");
     const sender = originTopic ? { ...rawSender, targetDeviceId: reconcileTopicRoutingTarget(rawSender.targetDeviceId, originTopic.targetDeviceId, true) } : rawSender;
     if (sender.source && dispatchSource.continuing && Object.values(st0?.tickets ?? {}).some((t) => t.originTopicId === originTopicId && !t.parentTicketId && !["stopped", "closed"].includes(t.status))) {
@@ -428,7 +429,7 @@ export class TicketDispatchService {
       }
       const isSetOrigin = !S.isOrchestratorConversation(originConvId, st) && isActiveSettingsConversation(originConvId, curSet);
       const mappedTopicId = st.conversationToTopic?.[String(originConvId)];
-      const liveTopic = mappedTopicId ? st.topics?.[mappedTopicId] : undefined;
+      const liveTopic = workspaceTopic(st, originConvId);
       if (preferences && !await validPreferenceIds(tx, preferences, liveTopic?.projectId ?? undefined)) {
         fail(409, "invalid_plan_preferences", "无法使用指定的偏好。");
       }
@@ -811,7 +812,7 @@ export class TicketDispatchService {
             fail(409, "agent_assignment_source_missing", "成员回复缺少原始消息。");
           }
           const original = (await conv.entries({ minEntryId: ref as EntryId, maxEntryId: ref as EntryId }, 1, undefined, ctx)).items[0];
-          if (!original || original.id !== ref || original.conversationId !== conv.id || !KuloUserEntry.is(original)) {
+          if (!original || original.id !== ref || original.conversationId !== conv.id || !KuloUserEntry.is(original) || original.data.workspaceParallel) {
             fail(409, "agent_assignment_source_missing", "无法核对成员回复对应的原始消息。");
           }
           return compact({ entryId: ref, input: original, continuing, intent: this.#extractEntryTextAndIntent(original).intent,

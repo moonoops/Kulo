@@ -3,7 +3,8 @@ import { checkStateTime, createSerialQueue, type RateLimitResult } from "@kulo/e
 import { BaseSqliteAttestStore, decodeAttestRow } from "@kulo/edge-core/node";
 import { evaluatePairingSlots, prunePairingSlots, type PairingSlotEntry, type SignalAuthStateStore } from "../core/handler.js";
 import type { SignalRoomStorage, SignalRoomStorageTx } from "../core/room-engine.js";
-import type { SignalBundleId, SignalEnv, SignalPlatform } from "../core/schema.js";
+import type { SignalBundleId, SignalEnv, SignalPlatform, TurnGuardState } from "../core/schema.js";
+import { isValidTurnGuardState } from "../core/turn.js";
 
 const EXTRA_SCHEMA = `
   CREATE TABLE IF NOT EXISTS nonces (nonce_key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) STRICT;
@@ -12,6 +13,7 @@ const EXTRA_SCHEMA = `
   CREATE INDEX IF NOT EXISTS pairing_slot_expiry ON pairing_slots(expires_at);
   CREATE TABLE IF NOT EXISTS room_kv (shard TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, PRIMARY KEY (shard, key)) STRICT;
   CREATE TABLE IF NOT EXISTS room_alarms (shard TEXT PRIMARY KEY, alarm_at INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS turn_guard (id INTEGER PRIMARY KEY CHECK (id = 1), state_json TEXT NOT NULL) STRICT;
 `;
 export class NodeSqliteSignalStore
   extends BaseSqliteAttestStore<SignalEnv, SignalPlatform, SignalBundleId>
@@ -32,6 +34,8 @@ export class NodeSqliteSignalStore
       setAlarm: p("INSERT INTO room_alarms(shard,alarm_at) VALUES (?,?) ON CONFLICT(shard) DO UPDATE SET alarm_at=excluded.alarm_at"),
       delAlarm: p("DELETE FROM room_alarms WHERE shard=?"),
       dueAlarms: p("SELECT shard FROM room_alarms WHERE alarm_at<=?"),
+      readTurnGuard: p("SELECT state_json FROM turn_guard WHERE id=1"),
+      writeTurnGuard: p("INSERT INTO turn_guard(id,state_json) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET state_json=excluded.state_json"),
     };
   }
   async consumeOneTimeNonce(namespace: string, nonce: string, expiresAt: number, now: number): Promise<boolean> {
@@ -97,6 +101,16 @@ export class NodeSqliteSignalStore
       deleteAll: async () => clear(true), setAlarm: async t => this.transaction(() => setAlarm(t)),
       deleteAlarm: async () => clear(false), transaction: op => enqueue(() => op(txObj)),
     };
+  }
+  async getTurnGuardState(): Promise<TurnGuardState | undefined> {
+    const row = this.#ext.readTurnGuard.get();
+    if (!row) return undefined;
+    const parsed: unknown = JSON.parse(row.state_json as string);
+    return isValidTurnGuardState(parsed) ? parsed : undefined;
+  }
+  async setTurnGuardState(state: TurnGuardState): Promise<void> {
+    if (!isValidTurnGuardState(state)) throw new Error("invalid_turn_guard_state");
+    this.#ext.writeTurnGuard.run(JSON.stringify(state));
   }
   getDueAlarmShards(now: number): string[] { return this.#ext.dueAlarms.all(now).map(r => r.shard as string); }
 }

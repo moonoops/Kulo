@@ -1,21 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as yieldToChat } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
-import { LiveDoc, type ConversationId, type EntryId, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type ConversationId, type EntryId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
-import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import { currentText, readPage } from "./authorized-history-turns.js";
 import {
   authorizedTurn, choices, conflict, denied, historyAccess, historyView, invalid, signature, sourceBinding, updateHistoryBoundary,
   type AuthorizedText, type HistoryAccess, type HistoryAccessDeps, type HistorySourceAccess,
 } from "./authorized-history-access.js";
 import { AuthorizedHistoryIndex, type HistoryCandidate, type PendingHistoryChunk } from "./authorized-history-index.js";
-import { extractRawUserQuery, MemoryContextEntry, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import { extractRawUserQuery, MemoryContextEntry } from "./builtin-memory-entries.js";
 import { noRequestedQuote, quoteContext, requestedQuoteNote, requestedQuoteSources, requestedQuoteSubject } from "./authorized-history-request.js";
 import { SerialQueue } from "./core/json-store.js";
-import { asRecord, compact } from "./core/validation.js";
-import { KuloUserEntry } from "./chat-submissions.js";
-import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
-import { asksAboutHistory, historyQuery, isOnlyQuestion, naturalHistorySearch } from "./history-relevance.js";
+import { compact } from "./core/validation.js";
+import { asksAboutHistory, hasSemanticRecallCue, historyQuery, isOnlyQuestion, naturalHistorySearch } from "./history-relevance.js";
 import { declinesHistory, historyQuestions, questionMatch } from "./history-questions.js";
 import { HistorySearchCoverage, promoteUnseen, restoreSearchOrder } from "./history-search-coverage.js";
 import { firstMatchOffset, historyExcerptLength, normalizeHistory, pickBestWindowTurn, queryTokensForWindow, rareHistoryTerms, sliceSpeakerSafeExcerpt } from "./history-ranking.js";
@@ -35,7 +33,7 @@ export interface HistoryRawRagHook {
   scheduleIndexing(): void;
   enhanceHistoryHits(input: RawRagHistoryCandidateInput): Promise<Array<HistoryCandidate & { position: number; semantic: boolean; windowEids?: number[] }> | undefined>;
 }
-const PAGE = 128, MAX_TURN = 1024, EVIDENCE_EXCERPT_WIN = 160, SEARCH_EXCERPT_WIN = 1200;
+const EVIDENCE_EXCERPT_WIN = 160, SEARCH_EXCERPT_WIN = 1200;
 const uint = (value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 function policy(access: HistoryAccess, caller: HistorySourceAccess, source: HistorySourceAccess, scope: P.MemoryHistoryScope, reader: string) {
@@ -55,67 +53,11 @@ function provenance(access: HistoryAccess, source: HistorySourceAccess, item: Au
 const quoteOnlyPolicy = (base: string) => signature([base, "quote-only"]);
 const citation = (ref: string) => "[查看原话](#kulo-source-" + ref + ")";
 const date = (at: number) => at > 0 && at < 8.64e15 ? new Date(at).toISOString().slice(0, 10) : "";
-const changed = () => { throw new Error("History changed during indexing"); };
-
-// A group follow-up is a signed reply marker, never a second user message.
-// Recheck the original request and intervening privacy flags on every read.
-async function visibleTurn(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
-  const marker = turn[0];
-  if (marker?.kind !== WORKSPACE_REPLY) return authorizedTurn(ctx, source, turn);
-  const data = asRecord(marker.data), author = readWorkspaceAuthor(data);
-  if (!author || !uint(data?.sourceEntryId, 1, +marker.id - 1) || data?.projectScope !== source.scope) return [];
-  const page = await tx.scanEntries({
-    conversationId: source.cid as ConversationId, minEntryId: data.sourceEntryId as EntryId,
-    maxEntryId: (+marker.id - 1) as EntryId, order: "ascending",
-  }, MAX_TURN);
-  const user = page.items[0];
-  if (page.next || !user || user.id !== data.sourceEntryId || !KuloUserEntry.is(user)
-    || page.items.slice(1).some(e => KuloUserEntry.is(e))) return [];
-  return authorizedTurn(ctx, source, [...page.items, ...turn]).filter(t => t.id > +marker.id && t.role === "assistant")
-    .map(t => ({ ...t, start: +marker.id, author: author.name }));
+function defaultScope(access: HistoryAccess, caller: number): P.MemoryHistoryScope {
+  if (access.state.workspaceLanes?.[caller]) return "conversation";
+  return access.allowed.get(caller)?.scope != null ? "project" : "personal";
 }
-
-async function currentText(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, hit: HistoryCandidate) {
-  if (source.version !== hit.version || hit.cid !== source.cid) return;
-  const page = await tx.scanEntries({
-    conversationId: hit.cid as ConversationId, minEntryId: hit.first_id as EntryId, maxEntryId: hit.last_id as EntryId, order: "ascending",
-  }, MAX_TURN);
-  if (page.next || page.items[0]?.id !== hit.first_id || page.items.at(-1)?.id !== hit.last_id) return;
-  const item = (await visibleTurn(tx, ctx, source, page.items)).find(t => t.id === hit.eid);
-  if (!item || signature(item) === hit.digest) return item;
-  // Older caches did not include display names in the digest. Resolve the
-  // author from the immutable entry after validating every other field.
-  const { author, ...prior } = item;
-  return author && signature(prior) === hit.digest ? item : undefined;
-}
-
-/** Each pass commits at most one bounded page and yields before reading the next.
- * If a turn crosses the page boundary, restart at its first entry to retain privacy context. */
-async function readPage(tx: Tx, ctx: HistoryAccess, s: HistorySourceAccess, last: number, head: number) {
-  const query = { conversationId: s.cid as ConversationId, minEntryId: (last + 1) as EntryId, maxEntryId: head as EntryId, order: "ascending" as const };
-  let page = await tx.scanEntries(query, PAGE);
-  let turns = transcriptPrivacyTurns(page.items);
-  if (page.next && turns.length === 1) {
-    page = await tx.scanEntries(query, MAX_TURN);
-    turns = transcriptPrivacyTurns(page.items);
-  }
-  if (!page.items.length) return changed();
-  const items: AuthorizedText[] = [];
-  const breaks = new Set<number>();
-  let interrupted = false;
-  const tail = turns.at(-1)!;
-  const unfinished = !isNonToolCallAssistantEntry(page.items.at(-1)!);
-  // Drop a malformed, overlong turn as a whole, never continue indexing its unanchored tail.
-  if (page.next && unfinished) turns.pop();
-  for (const turn of turns) {
-    const visible = turn.private ? [] : await visibleTurn(tx, ctx, s, page.items.slice(turn.from, turn.to));
-    if (interrupted && visible.length) breaks.add(visible[0]!.id);
-    interrupted = !visible.length;
-    items.push(...visible);
-  }
-  const end = page.next && unfinished && tail.from ? page.items[tail.from - 1] : page.items.at(-1);
-  return { items, next: Number(end!.id), breaks };
-}
+const groupSource = (s: HistorySourceAccess) => !!s.topic.collaboration && s.topic.collaboration.kind !== "direct";
 
 export class AuthorizedHistory {
   readonly #d: HistoryDeps;
@@ -314,7 +256,7 @@ export class AuthorizedHistory {
     const terms = precheck ? rareHistoryTerms(raw) : undefined;
     if (terms && ((!terms.length && !questions) || expired())) return;
     const query = precheck ? undefined : historyQuery(normalizeHistory(requested ?? raw));
-    const useRawRag = !precheck && Boolean(this.#rawRag?.isEnabled());
+    const useRawRag = !precheck && Boolean(requested || questions || hasSemanticRecallCue(raw)) && Boolean(this.#rawRag?.isEnabled());
     if (!precheck && !query && !useRawRag) return;
     const prep = await this.#tx(async (tx, access) => {
       const here = access.allowed.get(caller);
@@ -464,14 +406,17 @@ export class AuthorizedHistory {
     if (!uint(caller, 1) || !uint(beforeEntryId, 1) || !uint(limit, 1, 20)) invalid();
     return this.#tx(async (tx, access) => {
       const scope = "conversation" as const;
-      const { here, readers } = historyView(access, caller, scope, "search");
+      const { here, readers, run } = historyView(access, caller, scope, "search");
+      // The lane input was written later than the public message. The caller
+      // must not see the current request or later group turns in this recap.
+      if (run) beforeEntryId = Math.min(beforeEntryId, run.sourceEntryId);
       const { hits, last } = this.#index.recent(here, beforeEntryId, limit);
       // Indexing pauses during a live response. Only pre-request backlog counts as missing.
       const from = Math.max(last ?? 0, here.floor) + 1;
       const pending = from < beforeEntryId && !!(await tx.scanEntries({
-        conversationId: caller as ConversationId, minEntryId: from as EntryId, maxEntryId: (beforeEntryId - 1) as EntryId,
+        conversationId: here.cid as ConversationId, minEntryId: from as EntryId, maxEntryId: (beforeEntryId - 1) as EntryId,
       }, 1)).items.length;
-      if (pending) this.schedule(caller);
+      if (pending) this.schedule(here.cid);
       const excluded = Number((!here.selected && here.grant.through > here.grant.floor) || !!here.grant.gaps?.length);
       const matches: P.MemoryHistoryMatch[] = [];
       const binding = quoteOnlyPolicy(policy(access, here, here, scope, readers[0]!));
@@ -480,7 +425,7 @@ export class AuthorizedHistory {
         const item = await currentText(tx, access, here, hit);
         if (!item || item.end >= beforeEntryId) continue;
         const { excerpt, offset } = sliceSpeakerSafeExcerpt(item.text, 0, 600, false, true);
-        const ref = this.#index.link(hit, caller, scope, binding, offset);
+        const ref = this.#index.link(hit, here.cid, scope, binding, offset);
         matches.push(compact({ ref, citation: citation(ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
           offset, excerpt, totalLength: item.text.length, source: provenance(access, here, item) }));
       }
@@ -499,7 +444,7 @@ export class AuthorizedHistory {
     const terms = input.mode === "phrase" ? [normalized] : [...new Set(normalized.split(/\s+/))];
     if (!normalized || terms.length > 32 || normalized.length > 1024 || !uint(limit, 1, 20)) invalid();
     return this.#tx(async (tx, access) => {
-      const scope = input.scope ?? (access.allowed.get(caller)?.scope != null ? "project" : "personal");
+      const scope = input.scope ?? defaultScope(access, caller);
       const { sources } = historyView(access, caller, scope, "search");
       const positions = this.#index.isOpen ? this.#index.positions() : undefined;
       const indexed = sources.filter(s => positions?.get(s.cid)?.version === s.version
@@ -517,7 +462,8 @@ export class AuthorizedHistory {
         if (!terms.every(term => text.includes(term))) continue;
         const anchor = Math.min(...terms.map(term => text.indexOf(term)));
         const { excerpt, offset } = sliceSpeakerSafeExcerpt(item.text, Math.max(0, anchor - 120), SEARCH_EXCERPT_WIN, false, true, anchor + 120);
-        matches.push({ role: item.role, createdAt: item.createdAt, excerpt, offset, totalLength: item.text.length });
+        matches.push(compact({ role: item.role, createdAt: item.createdAt, excerpt, offset, totalLength: item.text.length,
+          source: source && groupSource(source) ? provenance(access, source, item) : undefined }));
       }
       if (input.sort === "chronological") matches.sort((a, b) => a.createdAt - b.createdAt);
       return { matches, truncated: hits.length > limit, coverage: { scope, indexed, eligible: sources.length, excluded, pending: indexed < sources.length } };
@@ -541,8 +487,7 @@ export class AuthorizedHistory {
     // match can satisfy neither contract on its own.
     const allowRawRag = !input.mode && Boolean(this.#rawRag?.isEnabled());
     const prep = await this.#tx((_tx, access) => {
-      const here = access.allowed.get(caller);
-      const scope: P.MemoryHistoryScope = input.scope ?? (here?.scope != null ? "project" : "personal");
+      const scope = input.scope ?? defaultScope(access, caller);
       const { sources, key } = historyView(access, caller, scope, "search");
       const positions = this.#index.positions();
       let indexed = 0;
@@ -662,10 +607,10 @@ export class AuthorizedHistory {
         const rawOffset = Math.max(0, Math.min(Math.max(0, item.text.length - SEARCH_EXCERPT_WIN), Math.max(0, anchor - 120)));
         const { offset, excerpt } = sliceSpeakerSafeExcerpt(item.text, rawOffset, SEARCH_EXCERPT_WIN, false, true, anchor + 120);
         const base = policy(access, here, source, scope, readers[0]!);
-        const ref = this.#index.link(cand, caller, scope, filtered ? quoteOnlyPolicy(base) : base, offset);
+        const ref = this.#index.link(cand, here.cid, scope, filtered ? quoteOnlyPolicy(base) : base, offset);
         if (prep.turn && !offset && excerpt === item.text) complete.push(cand.eid);
-        const { prevContext, nextContext } = input.role ? {} : covered
-          ? await this.#neighborSnippets(tx, access, source, item, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS, covered)
+        const { prevContext, nextContext } = input.role ? {} : covered || groupSource(source)
+          ? await this.#neighborSnippets(tx, access, source, item, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS, covered, inDateBounds)
           : await this.#windowOrNeighborSnippets(tx, access, source, item, verified, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS, inDateBounds);
         matches.push(compact({
           ref, citation: citation(ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
@@ -787,11 +732,18 @@ export class AuthorizedHistory {
     tx: Tx, access: HistoryAccess, source: HistorySourceAccess, item: AuthorizedText, maxChars: number, covered?: Set<number>,
     inDateBounds?: (turn: AuthorizedText) => boolean,
   ): Promise<{ prevContext?: P.MemoryHistoryNeighborSnippet; nextContext?: P.MemoryHistoryNeighborSnippet }> {
-    const adj = this.#index.neighbors(source.cid, item.id);
+    // Arrival order is not reply order in groups. Attach only the verified
+    // question or answer from this exact turn, never another member's text.
+    const group = groupSource(source);
+    const related = item.role === "assistant" ? item.sourceEntryId ?? item.start : item.end;
+    const pair = group && related !== item.id ? this.#index.candidatesByEids(source.cid, [related]).get(related) : undefined;
+    const adj = group ? { prev: pair && related < item.id ? [pair] : [], next: pair && related > item.id ? [pair] : [] }
+      : this.#index.neighbors(source.cid, item.id);
     const toSnippet = async ([cand, second]: HistoryCandidate[], before: boolean): Promise<P.MemoryHistoryNeighborSnippet | undefined> => {
       if (!cand) return undefined;
       const neighbor = await currentText(tx, access, source, cand);
       if (!neighbor || (inDateBounds && !inDateBounds(neighbor)) || isTrivialAck(neighbor.text)) return undefined;
+      if (group && (neighbor.role === item.role || (!before && (neighbor.sourceEntryId ?? neighbor.start) !== item.id))) return;
       if (item.createdAt && neighbor.createdAt && Math.abs(neighbor.createdAt - item.createdAt) > 6 * 3_600_000) return undefined;
       let snippet = truncateNeighborSnippet(neighbor.text, maxChars);
       if (covered && snippet === neighbor.text.replace(/\s+/g, " ").trim()) covered.add(neighbor.id);
@@ -855,8 +807,8 @@ export class AuthorizedHistory {
   original(input: P.MemoryHistoryRead, topicId?: string) { return this.#read(input, BG, undefined, topicId); }
   async #authorizedLink(tx: Tx, access: HistoryAccess, ref: string, caller?: number, topicId?: string) {
     const link = this.#index.resolve(ref);
-    if (caller !== undefined && link.caller !== caller) denied();
-    const { sources, here, readers } = historyView(access, link.caller, link.scope, topicId !== undefined ? "owner" : "search");
+    const { sources, here, readers } = historyView(access, caller ?? link.caller, link.scope, topicId !== undefined ? "owner" : "search");
+    if (link.caller !== here.cid) denied();
     const source = sources.find(s => s.cid === link.cid) ?? denied();
     if (topicId !== undefined && here.topic.id !== topicId) denied();
     const current = readers.map(reader => policy(access, here, source, link.scope, reader));

@@ -128,9 +128,16 @@ function messagePreview(item: ChatDisplayItem): string {
 
 export function buildConversationTurns(messages: ChatDisplayItem[]): ConversationTurn[] {
   const turns: ConversationTurn[] = [];
+  const byMessage = new Map<number, ConversationTurn>();
   for (const item of messages) {
-    if (isConversationTurn(item)) turns.push({ id: item.id, label: truncate(messagePreview(item), 64) || t("消息", "Message"), preview: "" });
-    else if (item.role === "assistant" && turns.length && !turns.at(-1)!.preview) turns.at(-1)!.preview = truncate(messagePreview(item), 180);
+    if (isConversationTurn(item)) {
+      const turn = { id: item.id, label: truncate(messagePreview(item), 64) || t("消息", "Message"), preview: "" };
+      turns.push(turn);
+      byMessage.set(item.id, turn);
+    } else if (item.role === "assistant") {
+      const turn = item.workspaceSourceMessageId ? byMessage.get(item.workspaceSourceMessageId) : turns.at(-1);
+      if (turn && !turn.preview) turn.preview = truncate(messagePreview(item), 180);
+    }
   }
   return turns;
 }

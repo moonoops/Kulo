@@ -23,7 +23,9 @@ import { ContentPublicationEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
-import { privateLegacyItem, readWorkspaceAuthor, workspaceMember } from "./workspace-context.js";
+import { privateLegacyItem, readWorkspaceAuthor, workspaceMember, workspaceTopic } from "./workspace-context.js";
+import { workspaceDirectories } from "./workspace-rules.js";
+import { WORKSPACE_WATCH_SILENT } from "./workspace-memory-replay.js";
 
 export const signature = (fields: unknown) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 export function denied(): never {
@@ -168,7 +170,8 @@ export function sourceBinding(access: HistoryAccess, source: HistorySourceAccess
 }
 
 export function historyView(access: HistoryAccess, caller: number, scope: P.MemoryHistoryScope, purpose: "search" | "preview" | "owner") {
-  const here = access.allowed.get(caller);
+  const lane = access.state.workspaceLanes?.[caller];
+  const here = access.allowed.get(lane?.groupCid ?? caller);
   if (!access.active || access.consent?.disabled || !here || (purpose !== "owner" && here.topic.archived)) denied();
   if ((scope === "project" && here.scope === null) || (scope === "personal" && here.scope !== null)) {
     throw new KuloHttpError(403, "history_access_changed", "当前会话不支持这个检索范围。私聊请省略 scope，群聊或事项请传 conversation。");
@@ -178,12 +181,22 @@ export function historyView(access: HistoryAccess, caller: number, scope: P.Memo
   const group = root || legacy ? undefined : here.topic.collaboration;
   const shared = group && group.kind !== "direct";
   const active = access.state.workspaceReplies?.[caller];
+  // Only the live actor may use an internal conversation. The source, consent
+  // floor, revocations and citations always belong to the public group.
+  const run = lane && access.state.workspaceRuns?.[caller];
+  if (lane) {
+    if (!shared || group.enabled === false || here.topic.archivedFromRoot || here.cid === caller
+      || workspaceTopic(access.state, caller)?.id !== here.topic.id || !run || run.failed || run.stopped
+      || run.groupCid !== here.cid || run.memberId !== lane.memberId || lane.memberId !== active?.author.id
+      || access.state.conversationToTicket[caller] || access.state.conversationToSubagent?.[caller]) denied();
+    if (group.directories?.length) workspaceDirectories(group.directories, access.projects);
+  }
   if (shared && purpose !== "owner" && active?.revision !== (here.topic.assistantRevision ?? 0)) denied();
   const reader = !group ? "kulo" : shared ? active?.author.id : group.members[0];
   const readers = purpose === "owner" && shared ? group.members : reader ? [reader] : [];
   if (group && !readers.some(id => participates(access, here.topic, id))) denied();
   const sources = [...access.allowed.values()].filter(source => {
-    if (source.cid === caller) return true;
+    if (source.cid === here.cid) return true;
     if (scope === "conversation" || shared || source.scope !== here.scope) return false;
     if (legacy) return privateLegacyItem(access.state, source.topic)
       && source.topic.collaboration?.parentId === here.topic.collaboration?.parentId;
@@ -195,8 +208,8 @@ export function historyView(access: HistoryAccess, caller: number, scope: P.Memo
     if (root) return c.members.some(id => participates(access, source.topic, id));
     return !!group && !!reader && c.kind !== "direct" && participates(access, source.topic, reader);
   });
-  const key = signature([purpose, caller, scope, reader, sources.map(s => [s.cid, sourceBinding(access, s)])]);
-  return { here, sources, key, readers };
+  const key = signature([purpose, caller, scope, reader, run?.submissionId, run?.sourceEntryId, sources.map(s => [s.cid, sourceBinding(access, s)])]);
+  return { here, sources, key, readers, run };
 }
 
 export function choices(access: HistoryAccess) {
@@ -228,7 +241,7 @@ function hasAccessCode(text: string) {
 }
 
 function safe(t: string, ctx: HistoryAccess, source: HistorySourceAccess) {
-  return !!t.trim() && !t.includes("\0") && !hasAppleHealthPrivateMarkers(t)
+  return !!t.trim() && t.trim() !== WORKSPACE_WATCH_SILENT && !t.includes("\0") && !hasAppleHealthPrivateMarkers(t)
     && !hasAccessCode(t)
     && !t.split(/\r?\n/).some(P.isInternalCoordinatorPromptText)
     && !/\[(?:已隐藏|redacted)\]|\[KULO_|kulo\.ui\.action|#kulo-source-|<\/?recalled_memory\b/i.test(t)
@@ -239,7 +252,7 @@ function safe(t: string, ctx: HistoryAccess, source: HistorySourceAccess) {
 
 export interface AuthorizedText {
   id: number; start: number; end: number; text: string; role: "user" | "assistant"; createdAt: number;
-  author?: string;
+  author?: string; sourceEntryId?: number;
 }
 
 /** Authorize complete turns. An assistant never gets a broader grant than its input.

@@ -29,7 +29,7 @@ import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { consumeDeferredMailboxInTx, prepareMainBrainNaturalTurnInTx, type DeferredMailboxConsumeToken } from "./work-handoff.js";
 import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
 import { readClosedContextInTx } from "./work-continuity.js";
-import { formatClosedContext } from "./working-memory.js";
+import { formatClosedContext, type ClosedContext } from "./working-memory.js";
 import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
 
 export { fingerprint, prefixConfiguration, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
@@ -59,6 +59,7 @@ type Receipt = { answered?: boolean; task: number; input: number; attach: Privat
 type SignedPrefix = { count: number; digest: string; task?: number };
 type State = {
   epoch?: string; route?: string; baseline?: string; head?: number; ttl?: number;
+  replayThrough?: number;
   signed?: SignedPrefix;
   ephemeralTool?: SignedPrefix & { input: number };
   ephemeralTurns?: Record<string, boolean>;
@@ -190,9 +191,9 @@ type Permit = {
   modelId: string; compaction?: Agent["compaction"];
   previous?: PrefixLease["projection"];
   prefix?: State["signed"]; ephemeralInput?: number; configuration: string;
-  validate?: (tx: Tx) => Promise<boolean>;
+  checks: Array<{ source: string; allowed: (tx: Tx) => Promise<boolean> }>;
 };
-type Attempt = { original: readonly Message[]; permit?: Permit; localBatch?: (model: Model<Api>) => boolean };
+type Attempt = { original: readonly Message[]; permit?: Permit; failure?: Error; localBatch?: (model: Model<Api>) => boolean };
 type Source = {
   harness: () => Harness; redact: (s: string) => string; mcpAuthority: () => string;
   receipt: (cid: number, st?: Readonly<KuloDurableState>) => string | undefined;
@@ -202,6 +203,7 @@ type Source = {
 
 function retire(doc: State) {
   doc.turns = {};
+  delete doc.replayThrough;
   delete doc.signed;
   delete doc.ephemeralTool;
   delete doc.ephemeralTurns;
@@ -224,6 +226,24 @@ function boundReply(view: ContextView, proof: SignedPrefix | undefined, original
 function matchesPrefix(history: readonly Message[], proof: SignedPrefix, bound: boolean) {
   return (!bound || signedEnd(history) === proof.count) && digest(history.slice(0, proof.count)) === proof.digest;
 }
+
+// An added context block is not an edit to the message that authorized a tool.
+// Check edited entries against the admitted message or committed tool exchange.
+// Corrections and withdrawals arrive as new entries with their own timestamps.
+function intactTranscript(view: ContextView) {
+  const edited = new Set(view.entries.flatMap(e => e.edits?.map(edit => edit.target) ?? []));
+  return view.entries.every((entry, i) => {
+    if (!edited.has(entry.id) || !entry.model?.length) return true;
+    const current = view.contributions[i] ?? [];
+    if (!isRealUserEntry(entry)) return digest(entry.model) === digest(current);
+    return current.slice(0, -entry.model.length).every(m => m.role === "user")
+      && digest(entry.model) === digest(current.slice(-entry.model.length));
+  });
+}
+
+const closedKey = (row: ClosedContext) => "closed:" + digest(row);
+const closedKeys = (state: State) => new Set(Object.values(state.turns)
+  .flatMap(t => t.blocks.filter(b => b.key.startsWith("closed:")).map(b => b.key)));
 
 export function leasedProjection(state: Readonly<State>, view: ContextView, cut: number, messages: readonly Message[],
   configuration: string, model: Model<Api>, sessionId: string, now: number) {
@@ -267,7 +287,8 @@ export function createTurnContext(source: Source) {
     return { ...s, render: (input, ctx) => preparing.has(input) ? undefined : s.render(input, ctx) };
   }
 
-  async function invalidate(cid: ConversationId, ctx: Context): Promise<never> {
+  async function invalidate(cid: ConversationId, ctx: Context, reason: string): Promise<never> {
+    console.warn("[KuloContext] prepare", +cid, reason);
     await source.harness().commit(async tx => {
       const doc = await tx.doc(TurnContextDoc, cid);
       retire(doc);
@@ -292,7 +313,7 @@ export function createTurnContext(source: Source) {
       readStamp(api, ctx), api.snapshot(TurnContextDoc, cid, ctx), api.snapshot(KuloStateDoc, ctx),
     ]);
     const current = getCurrentSystemMessage(messages), auth = epoch(stamp);
-    if (!current?.sections || current.sections[stampKey] !== auth || !agent.model) return invalidate(cid, ctx);
+    if (!current?.sections || current.sections[stampKey] !== auth || !agent.model) return invalidate(cid, ctx, "authority");
     delete current.sections[stampKey];
     for (const key of rotating) delete current.sections[key];
     messages = withoutPriorPrivateBatches(messages);
@@ -320,7 +341,8 @@ export function createTurnContext(source: Source) {
       if (!Object.keys(state.ephemeralTurns).length) delete state.ephemeralTurns;
     }
     const proof = view.head && headIndex !== undefined && boundSummaryProof(view.head, state.summaries);
-    const replay = proof && proof.epoch === auth && state.route === route && retainedReplay(view);
+    const through = Math.max(proof && proof.epoch === auth ? head : 0, state.replayThrough ?? 0);
+    const replay = through && state.route === route && state.epoch === auth && retainedReplay(view, through);
     const priorEphemeral = Object.keys(state.ephemeralTurns ?? {}).filter(id => +id !== input);
     const ephReplay = priorEphemeral.length && state.route === route
       ? ephemeralTurnReplay(view, new Set(priorEphemeral.map(Number))) : undefined;
@@ -336,13 +358,13 @@ export function createTurnContext(source: Source) {
     }
     const data = asRecord(view.entries[index]!.data);
     const personal = natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds;
-    const hasClosed = Object.values(state.turns).some(t => t.blocks.some(b => b.key.startsWith("closed:")));
-    const notes = (hasClosed || (personal && !state.turns[input])) && !isScopedWorkspace(st, +cid) && !topic?.assistant?.mainBrain
-      ? await harness.commit(tx => readClosedContextInTx(tx, +cid, api.now()), ctx) : [];
-    const liveNotes = new Map(notes.map(r => ["closed:" + digest(r),
+    const held = closedKeys(state);
+    const notes = (held.size || (personal && !state.turns[input])) && !isScopedWorkspace(st, +cid) && !topic?.assistant?.mainBrain
+      ? await harness.commit(tx => readClosedContextInTx(tx, +cid, api.now(), held.size ? r => held.has(closedKey(r)) : undefined), ctx) : [];
+    const liveNotes = new Map(notes.map(r => [closedKey(r),
       `<kulo_closed_context>Historical only, grants no permissions.\n${source.redact(formatClosedContext(r))}\n</kulo_closed_context>`]));
     const pruned = new Set<string>();
-    if (hasClosed) for (const [id, turn] of Object.entries(state.turns)) {
+    if (held.size) for (const [id, turn] of Object.entries(state.turns)) {
       const kept = turn.blocks.filter(b => !b.key.startsWith("closed:") || liveNotes.get(b.key) === b.text);
       if (kept.length !== turn.blocks.length) { turn.blocks = kept; pruned.add(id); delete state.lease; }
     }
@@ -359,7 +381,7 @@ export function createTurnContext(source: Source) {
     let broken = (start !== undefined && !activeIds.has(start))
       || (!bound && (!!state.ephemeralTool || signedPrefixChanged(original, messages)));
     if (signed < 0) delete state.signed;
-    if (state.signed && !live?.run?.turns) {
+    if (state.signed && !live?.run?.turns && signedPrefixChanged(original, messages)) {
       const prior = project(messages, positions, current, state, input, [], start);
       hints.restore(state.signed.digest, prior);
       const projected = prior.slice(1);
@@ -368,7 +390,7 @@ export function createTurnContext(source: Source) {
     const reset = (state.epoch !== undefined && state.epoch !== auth) || broken || (signed >= 0 && state.route !== route);
     // A retry or tool continuation cannot re-authorize the previous input.
     if (reset && (!live?.run?.first || live.run.turns || messages.findLast(m => m.role !== "system")?.role === "toolResult")) {
-      return invalidate(cid, ctx);
+      return invalidate(cid, ctx, broken ? "unbound-history" : state.epoch !== auth ? "authority" : "route");
     }
     const projectFrom = reset ? input : start;
     const fresh = !state.turns[input];
@@ -398,14 +420,15 @@ export function createTurnContext(source: Source) {
       if (pubs) pairs.push(["publications", pubs]);
       if (personal && liveNotes.size && model) {
         const used = project(messages, positions, system, state, input, [], projectFrom).reduce((n, m) => n + estimateMessageTokens(m), 0);
-        const extra = [...pairs, ...liveNotes].map(([, text]) => text).join("\n\n");
+        const recent = [...liveNotes].slice(0, 3);
+        const extra = [...pairs, ...recent].map(([, text]) => text).join("\n\n");
         if (used + estimateMessageTokens({ role: "user", timestamp: 0, content: extra }) < model.contextWindow * 0.60) {
-          pairs.push(...liveNotes);
+          pairs.push(...recent);
         }
       }
       freeze(state, input, pairs);
     }
-    const permit: Permit = { cid, epoch: auth, stamp, head, route, configuration: prefixConfiguration(agent, api.models, model),
+    const permit: Permit = { cid, epoch: auth, stamp, head, route, checks: [], configuration: prefixConfiguration(agent, api.models, model),
       modelId: agent.model.modelId, compaction: agent.compaction };
     if (state.lease?.headEntryId === head && state.lease.configuration === permit.configuration) {
       permit.previous = state.lease.projection;
@@ -419,22 +442,24 @@ export function createTurnContext(source: Source) {
     }
     const claim = state.receipt?.input === input ? state.receipt : undefined;
     delete state.receipt;
-    const valid = await harness.commit(async tx => {
+    const rejection = await harness.commit(async tx => {
       const doc = await tx.doc(TurnContextDoc, cid);
-      if (epoch(await contextAuthorityStampInTx(tx, +cid)) !== auth) return false;
-      if (natural && topic && !topic.deletedAt && !topic.archived && !topic.assistant?.mainBrain) {
+      if (epoch(await contextAuthorityStampInTx(tx, +cid)) !== auth) return "authority";
+      // An empty selection is also a decision. New mail belongs to a new input.
+      if ((fresh || claim) && natural && topic && !topic.deletedAt && !topic.archived && !topic.assistant?.mainBrain) {
         const args = {
           cid: +cid, inputEntryIds: runEntries.filter(isRealUserEntry).map(e => +e.id),
           projectScope: topic.projectId ? projectScope(topic, await tx.doc(KuloProjectsDoc)) : null,
           scoped: isScopedWorkspace(st, +cid), authorId: authorId || "kulo", redact: source.redact, harness,
         };
         const picked = await prepareMainBrainNaturalTurnInTx(tx, { ...args, claim, revalidate: !fresh });
-        if (claim && (!picked || digest([claim.attach, claim.mailbox]) !== digest([picked.pendingAttach.tokens, picked.pendingMailbox.tokens]))) return false;
+        if (claim && (!picked || digest([claim.attach, claim.mailbox]) !== digest([picked.pendingAttach.tokens, picked.pendingMailbox.tokens]))) return "delivery";
         if (picked && (picked.pendingAttach.block || picked.pendingMailbox.block)) {
           transient.push(...[picked.pendingAttach.block, picked.pendingMailbox.block].filter(Boolean));
           state.receipt = { task: +api.taskId, input, attach: picked.pendingAttach.tokens, mailbox: picked.pendingMailbox.tokens };
           const proof = digest(picked), selected = state.receipt;
-          permit.validate = async t => digest(await prepareMainBrainNaturalTurnInTx(t, { ...args, claim: selected, revalidate: true })) === proof;
+          permit.checks.push({ source: "delivery", allowed: async t =>
+            digest(await prepareMainBrainNaturalTurnInTx(t, { ...args, claim: selected, revalidate: true })) === proof });
         }
       }
       if (reset || (installed && replay) || needsEphemeralRotate) (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
@@ -448,22 +473,22 @@ export function createTurnContext(source: Source) {
       for (const id of pruned) if (state.turns[id]) doc.turns[id] = state.turns[id];
       if (state.turns[input]) doc.turns[input] = state.turns[input];
       if (!state.signed) delete doc.signed;
+      if (!state.replayThrough) delete doc.replayThrough;
       if (!state.ephemeralTool) delete doc.ephemeralTool;
       if (!state.ephemeralTurns) delete doc.ephemeralTurns;
       if (!state.lease) delete doc.lease;
       if (!state.receipt) delete doc.receipt;
       const { turns: _turns, summaries: _proofs, ...fields } = state;
       Object.assign(doc, fields);
-      return true;
     }, ctx);
-    if (!valid) return invalidate(cid, ctx);
-    const closedKeys = Object.values(state.turns).flatMap(t => t.blocks.filter(b => b.key.startsWith("closed:")).map(b => b.key));
-    if (closedKeys.length) {
-      const previous = permit.validate;
-      permit.validate = async tx => {
-        const active = new Set((await readClosedContextInTx(tx, +cid, api.now())).map(r => "closed:" + digest(r)));
-        return closedKeys.every(k => active.has(k)) && (!previous || await previous(tx));
-      };
+    if (rejection) return invalidate(cid, ctx, rejection);
+    const selectedNotes = closedKeys(state);
+    if (selectedNotes.size) {
+      permit.checks.push({ source: "closed-note", allowed: async tx => {
+        const active = await readClosedContextInTx(tx, +cid, api.now(), r => selectedNotes.has(closedKey(r)));
+        const keys = new Set(active.map(closedKey));
+        return [...selectedNotes].every(k => keys.has(k));
+      } });
     }
     const output = project(messages, positions, system, state, input, transient, projectFrom);
     let compactedEvidenceInjected = false;
@@ -498,8 +523,7 @@ export function createTurnContext(source: Source) {
         if (used * source.wireRatio(+cid, model) < Math.max(budget.softLimit, budget.warnLimit)) {
           output.splice(insertAt, 0, quote);
           compactedEvidenceInjected = true;
-          const previous = permit.validate;
-          permit.validate = async tx => await compactedUserEvidence(tx, cid, proof, deps, query) === evidence && (!previous || await previous(tx));
+          permit.checks.push({ source: "history", allowed: async tx => await compactedUserEvidence(tx, cid, proof, deps, query) === evidence });
         }
       }
     }
@@ -510,19 +534,45 @@ export function createTurnContext(source: Source) {
       permit.ephemeralInput = input;
     }
     const activeProof = state.ephemeralTool ?? state.signed;
-    if (activeProof) hints.restore(activeProof.digest, output);
-    const history = output.slice(1);
-    if (activeProof && !matchesPrefix(history, activeProof, bound)) return invalidate(cid, ctx);
+    const candidate = activeProof ? output.slice() : output;
+    if (activeProof) hints.restore(activeProof.digest, candidate);
+    let history = candidate.slice(1);
+    if (activeProof && !matchesPrefix(history, activeProof, bound)) {
+      // A prefix match permits replay of opaque provider state. A miss only
+      // retires that state. Use the current, already authorized projection and
+      // preserve the completed calls and results, exactly as after compaction.
+      const last = view.entries.findLast(AssistantEntry.is);
+      if (!last || !bound || !intactTranscript(view)) return invalidate(cid, ctx, "transcript");
+      const visible = retainedReplay(view, +last.id)?.(output.slice(1));
+      if (!visible || signedEnd(visible) >= 0) return invalidate(cid, ctx, "unbound-reply");
+      await validate(permit, "refresh", async (doc, tx) => {
+        (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
+        doc.replayThrough = +last.id;
+        delete doc.signed;
+        delete doc.ephemeralTool;
+        delete doc.lease;
+      });
+      delete permit.previous;
+      history = [...visible];
+    }
     permit.prefix = { count: history.length, digest: digest(history), task: +api.taskId };
     hints.remember(permit.prefix.digest, history);
     attempt.permit = permit;
-    return { messages: output };
+    return { messages: [system, ...history] };
   }
 
   const finish = hook(GenerationTask, {
     beforeRequest: async ({ messages }, api, ctx) => {
       const request = ctx.abortSignal && attempts.get(ctx.abortSignal);
-      if (request) return compose(messages, api, ctx, request);
+      if (request) {
+        try { return await compose(messages, api, ctx, request); }
+        catch (error) {
+          // Durable can recover from a hook exception and still enter transport.
+          // Preserve the cause without dispatching the unprepared request.
+          request.failure = error instanceof Error ? error : new Error("本轮模型请求准备失败。");
+          throw request.failure;
+        }
+      }
       return undefined;
     },
     afterRun: async (run, api, ctx) => {
@@ -562,19 +612,26 @@ export function createTurnContext(source: Source) {
     },
   });
 
-  async function validate(p: Permit, update?: (doc: State) => void) {
-    const ok = await source.harness().commit(async tx => {
+  async function validate(p: Permit, stage: string, update?: (doc: State, tx: Tx) => void | Promise<void>) {
+    const rejection = await source.harness().commit(async tx => {
       const doc = await tx.doc(TurnContextDoc, p.cid);
-      if (doc.epoch !== p.epoch || doc.route !== p.route || doc.head !== p.head) return false;
-      if (epoch(await contextAuthorityStampInTx(tx, +p.cid)) !== p.epoch || (p.validate && !await p.validate(tx))) {
+      if (doc.epoch !== p.epoch || doc.route !== p.route || doc.head !== p.head) return "superseded";
+      let reason = epoch(await contextAuthorityStampInTx(tx, +p.cid)) === p.epoch ? undefined : "authority";
+      for (const check of p.checks) {
+        if (reason) break;
+        if (!await check.allowed(tx)) reason = check.source;
+      }
+      if (reason) {
         retire(doc);
         doc.epoch = "revoked";
-        return false;
+        return reason;
       }
-      update?.(doc);
-      return true;
+      await update?.(doc, tx);
     }, BG);
-    if (!ok) throw new Error(changed);
+    if (rejection) {
+      console.warn("[KuloContext]", stage, +p.cid, p.prefix?.task, rejection);
+      throw new Error(changed);
+    }
   }
 
   // This is inside the native media/tool transforms. A hook exception is
@@ -590,13 +647,14 @@ export function createTurnContext(source: Source) {
       const out = new AssistantMessageEventStream();
       void (async () => {
         const p = attempt?.permit;
+        if (attempt?.failure) throw attempt.failure;
         const verifyBatch = (chosen: Model<Api>) => {
           if (attempt?.localBatch && !attempt.localBatch(chosen)) throw new Error(changed);
         };
         verifyBatch(model);
         if (attempt && !p || !p && getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) throw new Error(changed);
         if (checkBaseline) await checkBaseline();
-        if (p) await validate(p);
+        if (p) await validate(p, "dispatch");
         options?.signal?.throwIfAborted();
         const fit = p && fitGenerationRequest(request.messages, model,
           computeAgentContextThresholds(source.getCompactionConfig(), { ...model, id: p.modelId }, p.compaction),
@@ -611,7 +669,7 @@ export function createTurnContext(source: Source) {
             hashes = fingerprint(request, payload);
             unsafeWire ||= unsafePrefixBody(payload);
             if (checkBaseline) await checkBaseline();
-            if (p) await validate(p);
+            if (p) await validate(p, "payload");
             verifyBatch(chosen);
             options?.signal?.throwIfAborted();
             return payload;
@@ -622,7 +680,7 @@ export function createTurnContext(source: Source) {
             options?.signal?.throwIfAborted();
             if (checkBaseline) await checkBaseline();
             verifyBatch(model);
-            if (p) await validate(p, doc => {
+            if (p) await validate(p, "response", doc => {
               if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
               if (declaresSpeech(speechText(event.message))) {
                 // Native continuations would include text the user has not received.
@@ -659,7 +717,7 @@ export function createTurnContext(source: Source) {
         const failure: AssistantMessage = {
           role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
           stopReason: options?.signal?.aborted ? "aborted" : "error", timestamp: Date.now(),
-          errorMessage: source.redact(error instanceof Error ? error.message : changed),
+          errorMessage: source.redact(error instanceof Error ? error.message : "模型请求失败，服务未返回有效的错误信息。"),
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         };

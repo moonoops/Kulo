@@ -92,6 +92,9 @@ function beforeDiscussion(src: string, tokens: Token[]) {
   return src.slice(0, member.end).trim();
 }
 
+export const joinsWorkspaceNames = (gap: string) =>
+  /^\s*(?:、|,|和|与|以及|跟|还有|及|and)\s*$/iu.test(gap);
+
 function classify(src: string, tokens: Token[]) {
   const meaningful = src.trim();
   const literalQuestion = /(?:吗|么|呢|[?？])\s*[。!]*$/.test(meaningful);
@@ -112,7 +115,7 @@ function classify(src: string, tokens: Token[]) {
     const before = src.slice(0, t.start);
     const clause = before.split(/[,。!?？;；\n]/).at(-1)!;
     const after = src.slice(t.end).trimStart();
-    const related = previous && /^\s*(?:、|,|和|与|以及|跟|还有|及|and)\s*$/iu.test(before.slice(previous.end));
+    const related = previous && joinsWorkspaceNames(before.slice(previous.end));
     const addressed = /^\s*(?:(?:请|麻烦|帮我)\s*)?$/u.test(before);
     const role = assignments.test(after) && (addressed || /[,。:;；]\s*$/u.test(before) || t.at);
     if (role) roles.push(t);

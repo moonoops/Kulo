@@ -271,7 +271,7 @@ function AppShell() {
           <ConversationScene
             conversationKey={composerKey}
             empty={!workspace.historyOnly && !updates.length && !ov.preview.state.sessions.length && !conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !hub.historyLoading}
-            ready={Boolean(conv.localTopics.selected) || Boolean(s.viewingHistory) || hub.conversationLoaded || conv.messages.length > 0}
+            ready={conv.sceneReady}
             onChooseRecommendation={(task) => { conv.setCurrentDraft(task.prompt); focusRef(composerRef); }}
             transcript={(
               <><div className="kulo-chat-stage" data-has-outline={conv.turns.length > 1 || undefined}>

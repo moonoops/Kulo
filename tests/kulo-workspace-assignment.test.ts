@@ -29,6 +29,22 @@ async function submit(fx: HubFixture, text: string, topicId = "root", requestId 
 }
 
 describe("workspace addressees and stable member assignments", () => {
+  it("blocks a standing assignment without reassigning it until the same Agent returns", async () => {
+    const fx = await createHubFixture({ fallback: "ok" });
+    const ws = fx.hub.collaboration;
+    const c = await ws.saveAgent(input("Coder"));
+    await ws.saveAgent(input("Designer"));
+    await submit(fx, "以后编程实现都交给 Coder。");
+    const off = await ws.saveAgent({ ...c, enabled: false });
+    expect(workspaceAssignmentRules(await state(fx), root(fx))).toEqual([]);
+    const blocked = await submit(fx, "实现一下。");
+    expect(await blocked.policy()).toMatchObject({ requiredMemberIds: [], blocked: expect.stringContaining("已关闭") });
+    expect(lastUserText(fx.scripted!.calls.at(-1)!.ctx)).not.toContain(c.id);
+    await expect(submit(fx, "这次让 Coder 编写代码。")).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+    await ws.saveAgent({ ...off, enabled: true });
+    expect((await (await submit(fx, "实现一下。")).policy()).requiredMemberIds).toEqual([c.id]);
+  });
+
   it("binds an explicit member even with the member label and blocks an unavailable choice", async () => {
     const fx = await createHubFixture({ fallback: "收到" });
     const c = await fx.hub.collaboration.saveAgent(input("Coder"));

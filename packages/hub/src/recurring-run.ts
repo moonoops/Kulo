@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryId, JsonObject, RunningTask, TaskRuntime, Tx } from "@earendil-works/pi-durable";
-import type { MainCheckinPausedReason, OngoingTaskActionInput } from "@kulo/protocol";
+import { MODEL_TIMEOUTS, type MainCheckinPausedReason, type OngoingTaskActionInput } from "@kulo/protocol";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -195,7 +195,7 @@ export async function executeApproved(
   // Reading back an already admitted append after a restart is safe even
   // when the ordinary execution window has elapsed. It grants no new write.
   const verifying = Boolean(run.write);
-  const deadline = Math.min(p.expiresAt ?? Infinity, (verifying ? rt.now() : run.startedAt) + 10 * 60_000);
+  const deadline = Math.min(p.expiresAt ?? Infinity, (verifying ? rt.now() : run.startedAt) + MODEL_TIMEOUTS.totalMs);
   const timeout = AbortSignal.timeout(Math.max(0, deadline - rt.now()));
   const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, timeout]) : timeout;
   const guard = async (tx: Tx, r: Checkin) => {

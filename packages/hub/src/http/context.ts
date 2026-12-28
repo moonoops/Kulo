@@ -1,6 +1,6 @@
 import type { IncomingMessage, OutgoingHttpHeaders, Server, ServerResponse } from "node:http";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import type { NativeAppPermissionKind } from "@kulo/protocol";
+import type { DeviceTransport, NativeAppPermissionKind } from "@kulo/protocol";
 import { ClusterSyncHttpError } from "../cluster-sync.js";
 import { ConversationQueryError } from "../conversation-history.js";
 import { KuloHttpError, toHttpErrorResponse } from "../core/errors.js";
@@ -33,6 +33,7 @@ export interface HubHttpRouteContext {
   currentDevice: (req: IncomingMessage, parsedUrl: URL) => string;
   hasLocalDeviceControl?: (req: IncomingMessage, parsedUrl: URL) => boolean;
   requestAuthority?: (req: IncomingMessage, parsedUrl: URL) => HubRequestAuthority;
+  transportEvidence?: (req: IncomingMessage) => DeviceTransport;
   hasOwnerHubControl?: (req: IncomingMessage, parsedUrl: URL) => boolean;
   isHubSecret: (candidate: string) => boolean;
   openNativePermissionSettings: (kind: NativeAppPermissionKind) => Promise<void>;

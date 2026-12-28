@@ -10,6 +10,10 @@ import {
 } from "@earendil-works/pi-durable";
 import { RunawayTrajectory, RunawayWindow, type RunawayObservation } from "@kulo/env";
 
+import { createModelDeadline, MODEL_TIMEOUTS } from "@kulo/protocol";
+import { hasAmbientDeadline } from "./ambient-inference.js";
+import { modelFetch } from "./http-transport.js";
+
 export { RunawayTrajectory, RunawayWindow, type RunawayObservation };
 
 type StreamOptions = (ModelsSimpleStreamOptions | ModelsApiStreamOptions<Api>) & { disableNativeTools?: boolean };
@@ -146,30 +150,52 @@ function guardStream(
 ) {
   const out = new AssistantMessageEventStream();
   const parent = options?.signal;
+  // Count one upstream generation, including a guarded retry. Tool execution
+  // and human approval waits happen outside this stream.
+  const timer = parent && hasAmbientDeadline(parent) ? undefined : createModelDeadline(parent, "stream");
+  const lifetime = timer?.signal ?? parent!;
   let prior: Usage | undefined;
+  let partial: Attempt | undefined;
   // Some transports can finish a request after cancellation. Close the
   // consumer immediately and never let such a late event trigger recovery.
-  const cancel = () => finish(out, failure(model, "aborted", "生成已取消。"));
-  parent?.addEventListener("abort", cancel, { once: true });
+  const cancel = () => {
+    const reason = timer?.reason;
+    if (!reason) return finish(out, failure(model, "aborted", "生成已取消。"));
+    const detail = {
+      first_response_timeout: "等待模型首次响应超时。",
+      idle_timeout: "模型长时间没有新输出。",
+      total_timeout: "本次模型生成已超过时限。",
+    }[reason];
+    const error = failure(model, "error", `[${reason}] ${detail}请重试。`);
+    finish(out, withInterruptedUsage(withInterruptedUsage(error, partial?.usage), prior));
+  };
+  if (lifetime.aborted) { cancel(); return out; }
+  lifetime.addEventListener("abort", cancel, { once: true });
   void (async () => {
     for (let attempt = 0; attempt < 2; ++attempt) {
-      parent?.throwIfAborted();
+      lifetime.throwIfAborted();
       const child = new AbortController();
-      const signal = parent ? AbortSignal.any([parent, child.signal]) : child.signal;
+      const signal = AbortSignal.any([lifetime, child.signal]);
       if (parent) guard.linkAttempt?.(parent, signal);
-      const state = new Attempt(out);
+      const state = partial = new Attempt(out);
       const nativeTools = guard.nativeToolsEnabled?.(model);
-      const streamOptions = { ...options, signal };
+      const streamOptions = {
+        timeoutMs: MODEL_TIMEOUTS.totalMs, websocketConnectTimeoutMs: MODEL_TIMEOUTS.connectMs,
+        ...(model.api !== "bedrock-converse-stream" ? { fetch: modelFetch } : {}), ...options, signal,
+      };
       const stream = method === "streamSimple"
         ? models.streamSimple(model, request, streamOptions as ModelsSimpleStreamOptions)
         : models.stream(model, request, streamOptions as ModelsApiStreamOptions<Api>);
       let terminal: AssistantMessage | undefined;
       let runaway = false;
       for await (const event of stream) {
-        parent?.throwIfAborted();
+        lifetime.throwIfAborted();
         if (event.type === "done" || event.type === "error") {
           terminal = event.type === "done" ? event.message : event.error;
           break;
+        }
+        if ((event.type === "thinking_delta" || event.type === "text_delta" || event.type === "toolcall_delta") && event.delta.length) {
+          timer?.progress();
         }
         if (state.feed(event)) {
           runaway = true;
@@ -179,11 +205,11 @@ function guardStream(
       }
       if (!runaway && !state.end()) {
         const message = terminal ?? await stream.result();
-        parent?.throwIfAborted();
+        lifetime.throwIfAborted();
         return state.commit(withInterruptedUsage(message, prior));
       }
       child.abort();
-      parent?.throwIfAborted();
+      lifetime.throwIfAborted();
       // Durable has not seen a tool call yet. Server-side tools and dedicated
       // summary calls, on the other hand, may already have spent a slot.
       if (attempt || state.published || options?.disableNativeTools || nativeTools) {
@@ -193,20 +219,26 @@ function guardStream(
       prior = state.usage && { ...state.usage, cost: { ...state.usage.cost } };
     }
   })().catch((error: unknown) => {
-    const aborted = parent?.aborted;
-    const message = aborted ? "生成已取消。" : prior ? runawayMessage
+    if (lifetime.aborted) return;
+    const message = prior ? runawayMessage
       : error instanceof Error && guard.redact ? guard.redact(error.message) : "模型流异常中断。";
-    finish(out, withInterruptedUsage(failure(model, aborted ? "aborted" : "error", message), prior));
-  }).finally(() => parent?.removeEventListener("abort", cancel));
+    finish(out, withInterruptedUsage(failure(model, "error", message), prior));
+  }).finally(() => {
+    timer?.dispose();
+    lifetime.removeEventListener("abort", cancel);
+  });
   return out;
 }
 
 export function withRunawayGuardModels(models: Models, guard: StreamGuard = {}): Models {
   return new Proxy(models, {
     get(target, property) {
-      if (property === "stream" || property === "streamSimple") {
-        return (model: Model<Api>, request: Request, options?: StreamOptions) =>
-          guardStream(target, property, model, request, options, guard);
+      if (property === "stream" || property === "streamSimple" || property === "complete" || property === "completeSimple") {
+        const method = property === "stream" || property === "complete" ? "stream" : "streamSimple";
+        return (model: Model<Api>, request: Request, options?: StreamOptions) => {
+          const stream = guardStream(target, method, model, request, options, guard);
+          return property === "complete" || property === "completeSimple" ? stream.result() : stream;
+        };
       }
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;

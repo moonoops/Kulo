@@ -21,6 +21,7 @@ import {
 import { ClientEventStream, createClientSnapshotPublisher } from "./client-event-stream.js";
 import type { createClusterServerRuntime, HubServerState } from "./cluster-server.js";
 import { SSE_HEADERS, sseEventFrame, writeSseChunk, type HubHttpRouteContext } from "./context.js";
+import { isOfficialTurnTextOnly, isOfficialTurnTransport } from "./turn-media-policy.js";
 
 type MsgOf<T extends P.HubToClientMessage["type"]> = Extract<P.HubToClientMessage, { type: T }>;
 interface ClientMeta {
@@ -31,8 +32,9 @@ interface ClientMeta {
 const DELIVER_ACTIONS = new Set(["ticket.retry", "ticket.stop", "schedule.stop", "schedule.delete", "assistant.item_action"]);
 const VOICE_WS_RE = /^\/api\/voice\/calls\/([A-Za-z0-9_-]{1,240})\/socket$/;
 
-function rejectUpgrade(socket: Duplex, statusLine: string): void {
-  socket.write(`HTTP/1.1 ${statusLine}\r\n\r\n`);
+function rejectUpgrade(socket: Duplex, statusLine: string, headers?: Record<string, string>): void {
+  const extra = headers ? Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("") : "";
+  socket.write(`HTTP/1.1 ${statusLine}\r\n${extra}\r\n`);
   socket.destroy();
 }
 const upgradeTo = (wss: WebSocketServer, req: http.IncomingMessage, socket: Duplex, head: Buffer) =>
@@ -421,6 +423,10 @@ export async function createHubWsHub(
       if (!principal || !isSameOriginHttpRequest(req, requestOrigin)) return rejectUpgrade(socket, "401 Unauthorized");
       if (pathname === "/ws/client") return upgradeTo(clientWss, req, socket, head);
       if (voiceRoute) {
+        const transport = transportEvidence(req);
+        if (isOfficialTurnTextOnly(transport)) {
+          return rejectUpgrade(socket, "403 Forbidden", { "X-Kulo-Error-Code": "turn_text_only_mode" });
+        }
         return voiceWss.handleUpgrade(req, socket, head, (ws) => {
           const id = voiceRoute[1]!;
           voiceClients.set(ws, { id, principal });
@@ -432,6 +438,12 @@ export async function createHubWsHub(
         });
       }
       if (state.closing) return rejectUpgrade(socket, "401 Unauthorized");
+      const previewTransport = transportEvidence(req);
+      if (isOfficialTurnTransport(previewTransport)) {
+        return rejectUpgrade(socket, "403 Forbidden", {
+          "X-Kulo-Error-Code": isOfficialTurnTextOnly(previewTransport) ? "turn_text_only_mode" : "turn_media_restricted",
+        });
+      }
       const topicId = parsedUrl.searchParams.get("topicId") ?? "root";
       if (!topicId || topicId.length > 160 || /[\x00-\x20\x7f]/.test(topicId)) return rejectUpgrade(socket, "400 Bad Request");
       if ([...clients.values()].filter((m) => m.dispose && m.principal === principal).length >= 4) return rejectUpgrade(socket, "429 Too Many Requests");

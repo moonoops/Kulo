@@ -33,6 +33,7 @@ import { getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, Subconscious
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
 import { createGoalInTx, recordWorkCommitmentInTx } from "../packages/hub/src/work-continuity.js";
 import { WorkContinuityDoc } from "../packages/hub/src/work-continuity-doc.js";
+import { spyAmbientCompletion } from "./helpers/ambient-stream.js";
 import { createFakeAcpPipe, type FakeAcpHarnessOptions } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, extractSystemText } from "./helpers/hub-harness.js";
@@ -1860,22 +1861,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       let clockNow = Date.parse("2026-12-25T23:59:50Z");
       let beforeOnPayloadHook: (() => Promise<void>) | undefined;
       const underlyingModels = fx.scripted!.models;
-      const protoCompleteSimple = Object.getPrototypeOf(underlyingModels).completeSimple as typeof underlyingModels.completeSimple;
-      vi.spyOn(underlyingModels, "completeSimple").mockImplementation((async (model: never, context: never, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
-        if (options?.onPayload) {
-          try {
-            if (beforeOnPayloadHook) {
-              const fn = beforeOnPayloadHook;
-              beforeOnPayloadHook = undefined;
-              await fn();
-            }
-            await options.onPayload(context, model);
-          } catch (err) {
-            return fauxAssistantMessage("", { stopReason: "error", errorMessage: err instanceof Error ? err.message : String(err) });
-          }
-        }
-        return protoCompleteSimple.call(underlyingModels, model, context, options as never);
-      }) as typeof underlyingModels.completeSimple);
+      spyAmbientCompletion(underlyingModels, async () => {
+        const fn = beforeOnPayloadHook;
+        beforeOnPayloadHook = undefined;
+        await fn?.();
+      });
 
       const host = makeReviewHost(fx, { now: () => clockNow, timezone: () => "UTC" });
 
@@ -2201,22 +2191,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       let clockNow = Date.parse("2026-12-25T23:59:50Z");
       let onEnterOnPayload: (() => Promise<void>) | undefined;
       const underlyingModels = fx.scripted!.models;
-      const protoCompleteSimple = Object.getPrototypeOf(underlyingModels).completeSimple as typeof underlyingModels.completeSimple;
-      vi.spyOn(underlyingModels, "completeSimple").mockImplementation((async (model: never, context: never, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
-        if (options?.onPayload) {
-          try {
-            if (onEnterOnPayload) {
-              const fn = onEnterOnPayload;
-              onEnterOnPayload = undefined;
-              await fn();
-            }
-            await options.onPayload(context, model);
-          } catch (err) {
-            return fauxAssistantMessage("", { stopReason: "error", errorMessage: err instanceof Error ? err.message : String(err) });
-          }
-        }
-        return protoCompleteSimple.call(underlyingModels, model, context, options as never);
-      }) as typeof underlyingModels.completeSimple);
+      spyAmbientCompletion(underlyingModels, async () => {
+        const fn = onEnterOnPayload;
+        onEnterOnPayload = undefined;
+        await fn?.();
+      });
 
       let onConnectorCheck: ((src: string, count: number) => Promise<void>) | undefined;
       let connCheckCount = 0;
@@ -2647,18 +2626,8 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         await grantBackstageDirectApiInTx(tx, { consent: "granted", defaultProviderId: "kulo-gateway", now: clockNow + 5_000 });
       }, BG);
       const underlyingModels = fx.scripted!.models;
-      const protoCompleteSimple = Object.getPrototypeOf(underlyingModels).completeSimple as typeof underlyingModels.completeSimple;
       let onPayloadBeforeTxHook: (() => Promise<void>) | undefined;
-      vi.spyOn(underlyingModels, "completeSimple").mockImplementation((async (model: never, context: never, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
-        if (options?.onPayload) {
-          try {
-            await options.onPayload(context, model);
-          } catch (err) {
-            return fauxAssistantMessage("", { stopReason: "error", errorMessage: err instanceof Error ? err.message : String(err) });
-          }
-        }
-        return protoCompleteSimple.call(underlyingModels, model, context, options as never);
-      }) as typeof underlyingModels.completeSimple);
+      spyAmbientCompletion(underlyingModels);
 
       // Flip `localOnly = true` during `onWireSend`'s last connector check (while `onWireSend` is already entered, right before its `harness.commit`!):
       // Note that `txAuth.authorized` is `true` (via `local_ambient`), yet `txAuth.route` ("local_ambient") !== `lockedRoute` ("direct_main_brain") -> MUST block!

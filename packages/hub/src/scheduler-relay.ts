@@ -9,6 +9,7 @@ import { nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import type { KuloProjectsState } from "./projects.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc } from "./settings-doc.js";
 import { workspaceMemoryGrantCurrent } from "./workspace-memory-grant.js";
+import { workspaceTopic } from "./workspace-topic.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { CoordinatorEventEntry, isActiveRootConversation, type KuloDurableState, KuloStateDoc, WorkerRelayEntry } from "./state.js";
@@ -55,15 +56,15 @@ function runIdentity(t: Ticket) {
   };
 }
 
-// The agent is the speaker reviewing the results. Different delegated workers
-// can report to the same speaker, never to another group member.
+// A public result has one request and one speaker, even if several workers
+// supplied it. Separate requests can have different subscribers.
 export function workerRelayGroup(t: Ticket) {
   const m = t.memberExecution;
   return canonicalFingerprint({
     conversation: t.originConversationId, owner: t.relayOwnerKey, principal: t.senderSource?.deviceId,
     agent: m?.authorId ?? t.agentAssignment?.agentId ?? t.relayOwnerKey, project: t.projectId, grant: t.grantRevision,
     authorityEpoch: t.delegation?.authorityEpoch, memory: t.externalExecution?.memoryScope,
-    privacyClass: m?.scope, previewOnly: m?.previewOnly,
+    privacyClass: m?.scope, previewOnly: m?.previewOnly, request: m?.scope === "private" ? undefined : m?.sourceEntryId,
   });
 }
 
@@ -121,7 +122,8 @@ export async function resolveWorkerRelayOrigin(tx: ReadTx, expected: Ticket): Pr
     const doc = await tx.doc(SettingsAssistantDoc);
     if (mapped || settingsId !== cid || !isActiveSettingsConversation(cid, doc) || doc.archivedConversationIds?.includes(cid)) return undefined;
   } else {
-    const topic = topicId && st.topics?.[topicId];
+    const topic = workspaceTopic(st, cid);
+    if (st.workspaceLanes?.[cid] && (!t.memberExecution || !topic)) return undefined;
     if (!topic) {
       // Pre-topic stores can still identify the original root by its explicit conversation id.
       if (mapped || (topicId && topicId !== "root") || Object.keys(st.topics ?? {}).length || !isActiveRootConversation(cid, st)) return undefined;

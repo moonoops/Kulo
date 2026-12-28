@@ -114,7 +114,7 @@ export async function prepareRecurringHandoff(hub: HubRuntime, input: RecurringS
     userContent: JSON.stringify({ purpose: initial.purpose, recipient: initial.recipient, instruction: input.instruction,
       source: stepIndex ? "前一步稿件" : "飞书群增量", lines }),
     purpose: "backstage_review" as const, maxTokens: 1600, thinkingLevel: model.thinkingLevel,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), beforeSend: assertCurrent,
+    signal, diagnosticPurpose: "recurring_handoff", beforeSend: assertCurrent,
     onUsage: (_tokens?: number, usd?: number) => { cost = usd; },
   };
   try {

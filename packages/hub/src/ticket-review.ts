@@ -10,6 +10,7 @@ import { isActiveRootConversation, KuloStateDoc, ownRecordValue, type KuloDurabl
 import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
 import { directMemberOfTopic, resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
+import { workspaceTopic } from "./workspace-topic.js";
 
 type Ticket = Readonly<P.TicketRecord>;
 export interface TicketReviewScope {
@@ -35,7 +36,9 @@ function originStatus({ state: st, settings }: TicketReviewScope, t: Ticket): "a
   }
   // No receipt and no recorded source is possible on historical, manually-created tasks.
   if (!topicId && cid === undefined) return t.finalRelay ? "missing" : "active";
-  const topic = ownRecordValue(st.topics, topicId);
+  const lane = cid !== undefined && st.workspaceLanes?.[cid];
+  if (lane && t.memberExecution?.authorId !== lane.memberId) return "missing";
+  const topic = lane ? workspaceTopic(st, cid!) : ownRecordValue(st.topics, topicId);
   if (!topic) return !mapped && (!topicId || topicId === "root") && !Object.keys(st.topics ?? {}).length
     && isActiveRootConversation(cid, st) ? "active" : "missing";
   if (topic.deletedAt !== undefined || topic.id !== topicId || (cid !== undefined && (mapped !== topic.id || topic.conversationId !== cid))

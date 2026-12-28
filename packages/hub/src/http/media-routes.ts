@@ -6,6 +6,7 @@ import { URL } from "node:url";
 import {
   HTML_ARTIFACT_BROWSER_CSP, HTML_ARTIFACT_CSP, HTML_DIAGRAM_BROWSER_CSP, HTML_DIAGRAM_CSP,
   htmlArtifactBrowserDocument, htmlArtifactDocument, htmlDiagramBrowserDocument, isHtmlArtifact,
+  type DeviceTransport,
 } from "@kulo/protocol";
 import { KuloHttpError } from "../core/errors.js";
 import { readJsonObject, withRequestAbortSignal } from "../core/http-router.js";
@@ -19,6 +20,7 @@ import {
 import { hasPersonalAccess, resolveHttpRequestOrigin, type HubRequestAuthority } from "./authority.js";
 import { decodeUriParam, encodeDispositionFilename, writeResponse } from "./context.js";
 import { matchesIfNoneMatch } from "./static-assets.js";
+import { assertTurnDownloadAllowed, assertTurnUploadAllowed, limitAsyncByteStream, turnMediaRestrictionError } from "./turn-media-policy.js";
 
 export { matchesIfNoneMatch };
 
@@ -27,6 +29,7 @@ export interface MediaHttpOptions {
   authenticate: (req: IncomingMessage, url: URL) => string | undefined;
   requestAuthority?: (req: IncomingMessage, url: URL) => HubRequestAuthority;
   isMobileConnector?: (req: IncomingMessage) => boolean;
+  transportEvidence?: (req: IncomingMessage) => DeviceTransport;
   isPrincipalActive?: (principalId: string) => boolean;
   assertUploadTarget?: (target: MediaTargetScope) => Promise<string | undefined>;
   resolveReadChecker?: (principalId: string, personal: boolean) => Promise<(record: LoadedUpload["record"]) => boolean>;
@@ -197,6 +200,8 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
   };
   const handleUpload = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     const principal = reqAuth(options.authenticate(req, url));
+    const transport = options.transportEvidence?.(req);
+    const turnMaxBytes = assertTurnUploadAllowed(transport);
     const scope: MediaTargetScope = {};
     let sourceProjectId: string | undefined;
     const collectTarget = (fields: Record<string, unknown>) => {
@@ -245,6 +250,7 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
       const encoded = (dataUrl ? dataUrl[2] ?? "" : raw).replace(/\s+/g, "");
       if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) upErr("无效的 Base64 文件内容");
       const bytes = Buffer.from(encoded, "base64");
+      assertTurnUploadAllowed(transport, bytes.length);
       if (bytes.length > MAX_UPLOAD_BYTES) upErr("Base64 上传最大支持 25 MiB，请使用文件上传", 413);
       return void sendMediaJson(res, 201, {
         attachment: options.uploads.saveUpload({
@@ -256,13 +262,19 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     }
     await verifyTarget();
     const checkReuse = idempotencyKey ? await accessCheck(principal, false) : undefined;
-    if (Number(req.headers["content-length"]) > MAX_VIDEO_UPLOAD_BYTES) upErr("文件最大支持 250 MiB", 413);
+    const contentLength = Number(req.headers["content-length"]);
+    assertTurnUploadAllowed(transport, Number.isFinite(contentLength) ? contentLength : undefined);
+    if (contentLength > MAX_VIDEO_UPLOAD_BYTES) upErr("文件最大支持 250 MiB", 413);
     const hdrName = typeof req.headers["x-file-name"] === "string" ? req.headers["x-file-name"] : undefined;
     const name = url.searchParams.get("name") ?? (hdrName ? decodeUriParam(hdrName, () => new UploadError("无效的文件名编码", 400)) : undefined);
     await withRequestAbortSignal(req, res, async (signal) => {
+      const rawStream = req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>;
+      const boundedStream = turnMaxBytes !== undefined
+        ? limitAsyncByteStream(rawStream, turnMaxBytes, () => turnMediaRestrictionError("attachment", transport))
+        : rawStream;
       const attachment = await options.uploads.saveUploadStream({
         name, mimeType: url.searchParams.get("mimeType") ?? (ct || undefined),
-        stream: req.iterator({ destroyOnReturn: false }), ownerId: principal,
+        stream: boundedStream, ownerId: principal,
         signal: req.aborted ? AbortSignal.abort() : signal, sourceProjectId, idempotencyKey, checkReuse, ...voice,
       });
       if (!req.readableEnded) req.resume();
@@ -277,7 +289,6 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     if (!loaded) upErr("Attachment not found", 404);
     if (loaded.record.internalOnly) upErr("内部资源不可直接访问", 403);
     if (!check && !await authorizeRead(loaded, principal)) upErr("无权访问此资源", 403);
-    if (sub === "/preview" || sub === "/view") return serveHtmlPreview(req, res, loaded, sub === "/view");
     if (sub === "/meta") {
       if (req.method === "HEAD") writeResponse(res, 200, { "cache-control": "no-store", "content-type": "application/json; charset=utf-8" });
       else sendMediaJson(res, 200, { attachment: options.uploads.toChatAttachment(loaded.record) });
@@ -285,6 +296,8 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
     }
     const download = url.searchParams.get("download") === "1";
     const wantThumb = !download && url.searchParams.get("variant") === "thumb" && thumbs !== undefined;
+    assertTurnDownloadAllowed(options.transportEvidence?.(req), loaded.record.size, wantThumb);
+    if (sub === "/preview" || sub === "/view") return serveHtmlPreview(req, res, loaded, sub === "/view");
     const original = originalTarget(loaded, download);
     const inm = req.headers["if-none-match"];
     if (!req.headers.range && inm) {

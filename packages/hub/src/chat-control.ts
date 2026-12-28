@@ -8,6 +8,8 @@ import { isWorkerDecisionRequest, isWorkerRelayWakeCurrent, relayAssistantForReq
 import { KuloSettingsDoc } from "./settings.js";
 import * as S from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
+import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
+import { workspaceTopic } from "./workspace-topic.js";
 
 const AUTO = [
   S.WorkerRelayEntry.kind, S.WorkerWatchdogEntry.kind, S.WorkerRecoveryEntry.kind,
@@ -46,12 +48,12 @@ export async function submitAutomaticChatInput(tx: D.Tx, conv: D.ConversationHan
   }
   const st = await tx.doc(S.KuloStateDoc);
   const ck = String(conv.id);
-  const tid = st.conversationToTopic?.[ck];
-  const t = tid ? st.topics?.[tid] : undefined;
+  const t = workspaceTopic(st, +conv.id);
+  if (st.workspaceLanes?.[ck] && !t) return;
   const event = asRecord(d.entry.data)?.eventKind;
   const authorizedPlan = options?.independentPlan && k === S.CoordinatorEventEntry.kind &&
     (event === "main_scheduled_checkin" || event === "assistant_proactive_wake");
-  if (t && (t.deletedAt != null || t.archivedFromRoot || (t.archived && !authorizedPlan))) return;
+  if (t && (t.deletedAt != null || t.archivedFromRoot || (t.archived && !authorizedPlan) || !workspaceSpeakerEnabled(st, t))) return;
   const def = st.pausedChats?.[ck];
   const dropPaused = k === S.WorkerWatchdogEntry.kind || (k === S.CoordinatorEventEntry.kind && asRecord(d.entry.data)?.eventKind === "main_scheduled_checkin");
   if (def && dropPaused) return;
@@ -79,7 +81,7 @@ export type AcpMainBrainRelayTurnHandle = { turnId: string; done: Promise<void> 
 async function automaticRoute(tx: D.Tx, cid: number, requestId?: string) {
   const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
   const owner = requestId ? await relayAssistantForRequest(tx, cid, requestId) : undefined;
-  const current = st.topics?.[st.conversationToTopic?.[String(cid)] ?? ""]?.assistant ?? cfg.model;
+  const current = workspaceTopic(st, cid)?.assistant ?? cfg.model;
   return {
     native: shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(cfg.model?.mainBrain?.provider), cid, st, owner),
     detached: isDetachedOwner(cid, current, owner),

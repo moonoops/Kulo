@@ -4,6 +4,7 @@ import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { MODEL_TIMEOUTS } from "@kulo/protocol";
 import { preserveWindowsCoreEnv, resolveCrossPlatformSpawn } from "./platform-process.js";
 
 export interface ExternalAgentPipe { write(data: string): void; close(): void; exited: Promise<number>; cleanup?: () => Promise<boolean>; }
@@ -140,7 +141,7 @@ export function waitUntil(waiters: Set<() => void>, ms: number, check?: () => bo
 }
 export async function readExternalVersion(executable: string, nativePath: string, args: readonly string[] = ["--version"], signal?: AbortSignal) {
   const r = await runBoundedProcess({
-    executable, args, env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: nativePath }), timeoutMs: 10_000, signal,
+    executable, args, env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: nativePath }), timeoutMs: MODEL_TIMEOUTS.connectMs, signal,
   }).catch(() => undefined);
   return r && !r.overflow && r.code === 0 ? (r.stdout.trim() || r.output.trim()) : "";
 }
@@ -323,7 +324,7 @@ export class ExternalAgentRpc {
       }
     }
   }
-  call(method: string, params: RpcValue, ms = 30_000): Promise<RpcValue> {
+  call(method: string, params: RpcValue, ms: number = MODEL_TIMEOUTS.connectMs): Promise<RpcValue> {
     if (!this.#pipe || this.#calls.closed) return Promise.reject(new Error("RPC unavailable"));
     return this.#calls.open(ms, `Timeout on ${method}`, (id) => this.#send({ id, method, params }));
   }

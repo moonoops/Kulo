@@ -5,7 +5,7 @@ import { compact } from "./core/validation.js";
 import type { MainBrainRunnerDeps, MainBrainSettingsSlice } from "./main-brain-acp-runner.js";
 import * as DS from "./main-brain-delta-sync.js";
 import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
-import { MainBrainScopeError } from "./main-brain-scope.js";
+import { mainBrainTopic, MainBrainScopeError } from "./main-brain-scope.js";
 import { getMainBrainBinding, getMainBrainWatermarks, isDetachedOwner } from "./main-brain-state.js";
 import { relayAssistantForRequest } from "./scheduler-relay.js";
 import { cloneDurable } from "./ticket-card-view.js";
@@ -20,7 +20,7 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
   const fallback = d.getSettings().model.mainBrain;
   return d.harness.commit(async tx => {
     const st = await tx.doc(KuloStateDoc);
-    const topic = st.topics?.[st.conversationToTopic?.[String(cid)] ?? ""];
+    const topic = mainBrainTopic(st, st.conversationToTopic?.[String(cid)] ?? "", cid);
     if (!workspaceSpeakerEnabled(st, topic)) throw new MainBrainScopeError("当前成员已停用或不可用。");
     const assigned = topic?.assistant;
     const owner = requestId ? await relayAssistantForRequest(tx, cid, requestId) : undefined;

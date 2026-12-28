@@ -32,14 +32,15 @@ const questions = [
 beforeEach(stubCleanHubEnv);
 async function fixture(rootDir = useTempDir("kulo-p2-codex-")) {
   stubEnv({ OPENAI_API_KEY: "", CODEX_API_KEY: "" });
-  const native = { model: modelId, userId: "fixture-user", threadId };
+  const native = { model: modelId, userId: "fixture-user", threadId, resumeError: "" };
   const thread = () => ({ thread: { id: native.threadId }, model: native.model });
   const fake = createFakeAcpPipe({
     onTurn: (t) => { t.emitText("Agy reviewed."); t.finish(); },
     handlers: {
       "account/read": () => ({ account: { type: "chatgpt" }, userId: native.userId }),
       "model/list": () => ({ data: [{ id: modelId, model: modelId, supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }] }),
-      "thread/start": thread, "thread/resume": thread,
+      "thread/start": thread,
+      "thread/resume": (msg, pipe) => native.resumeError ? pipe.replyError(msg.id!, -32602, native.resumeError) : thread(),
     },
   });
   const calls: Array<{ name: string; conversationId: number; runId: string }> = [];
@@ -100,6 +101,42 @@ async function fixture(rootDir = useTempDir("kulo-p2-codex-")) {
   };
   return { fake, detection: probe.detection, base, ask, waiting, read, inspect, start, reply, finish, calls, native, service };
 }
+
+it.each([
+  ["no rollout found for thread id codex-thread", "session_not_found", 1],
+  ["invalid params: model not found", "exact model verification failed", 2],
+] as const)("classifies a failed resume before submitting a turn (%s)", async (reason, expected, attempts) => {
+  const f = await fixture();
+  const first = await f.start();
+  await f.finish(first.id);
+  f.native.resumeError = reason;
+  const requestId = "resume-failed";
+  await f.read({ ...f.base, requestId, runEpoch: 2, sessionId: threadId });
+  const failed = await waitFor(async () => {
+    const run = await f.inspect(requestId);
+    return run.quiescent && run;
+  });
+  expect(failed.error).toContain(expected);
+  expect(f.fake.sent.filter(m => m.method === "thread/resume")).toHaveLength(attempts);
+  expect(f.fake.sent.filter(m => m.method === "turn/start")).toHaveLength(1);
+});
+
+it.each([true, false])("keeps Codex commentary out of chat and delivers one final message (streamed = %s)", async streamed => {
+  const f = await fixture();
+  const run = await f.start();
+  const emit = (method: string, params: Record<string, unknown>) =>
+    f.fake.emit({ method, params: { threadId, turnId: "native-turn-1", ...params } });
+  const progress = { type: "agentMessage", id: "progress", phase: "commentary" };
+  const answer = { type: "agentMessage", id: "answer", phase: "final_answer" };
+  emit("item/started", { item: progress });
+  emit("item/agentMessage/delta", { itemId: progress.id, delta: "正在查数据。" });
+  emit("item/completed", { item: { ...progress, text: "正在查数据。" } });
+  emit("item/started", { item: answer });
+  if (streamed) emit("item/agentMessage/delta", { itemId: answer.id, delta: "还有 114 GB。" });
+  emit("item/completed", { item: { ...answer, text: "还有 114 GB。" } });
+  await f.finish(run.id);
+  expect((await f.read({ operation: "inspect", runId: run.id })).text).toBe("还有 114 GB。");
+});
 
 it("keeps Codex per-call usage distinct from repeated snapshots and native thread totals", async () => {
   const f = await fixture();
@@ -183,6 +220,22 @@ it("uses Codex native chat, isolated MCP delegation, read-only sandbox, and resu
   } }]);
   f.native.userId = "different-user";
   expect(await history()).toBeUndefined();
+});
+
+it("confines group subscriptions to the enabled tools of this isolated Codex loopback", async () => {
+  for (const tools of [["kulo_watch"], ["kulo_watch", "kulo_dispatch", "kulo_tasks"]]) {
+    const f = await fixture();
+    const run = await f.start({ ...f.base, mainBrain: { ...f.base.mainBrain!, enabledMcpTools: tools } });
+    const open = f.fake.sent.find(m => m.method === "thread/start")!.params!;
+    const server = (open.config as Record<string, { tools?: unknown }>)["mcp_servers.kulo-brain"]!;
+    expect(server.tools).toEqual({
+      kulo_watch: { approval_mode: "approve" },
+      ...(tools.includes("kulo_dispatch") && { kulo_dispatch: { approval_mode: "approve" } }),
+    });
+    expect(server).not.toHaveProperty("default_tools_approval_mode");
+    expect(open).not.toHaveProperty("approvalPolicy");
+    await f.finish(run.id);
+  }
 });
 
 it("does not preapprove a disabled dispatch tool, a different tool, or a worker", async () => {

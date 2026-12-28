@@ -158,12 +158,16 @@ export function checkpointFacts(messages: Messages, sources?: readonly EntryReco
     ...(userEntry && { userEntry }), ...(assistantEntry && { assistantEntry }) };
 }
 
+// Optional repair is on the compaction critical path. Commit the deterministic
+// checkpoint when its foreground wait budget elapses and discard late answers.
+const CHECKPOINT_AUDIT_WAIT_MS = 4_000;
 async function auditGaps(summary: string, candidates: string[], audit: Audit, validate: () => Promise<void>, signal?: AbortSignal) {
-  const timeout = AbortSignal.timeout(4_000);
+  const timeout = AbortSignal.timeout(CHECKPOINT_AUDIT_WAIT_MS);
   const guard = signal ? AbortSignal.any([signal, timeout]) : timeout;
   if (guard.aborted) return [];
   try {
     const request = audit({
+      diagnosticPurpose: "compaction_audit",
       localOnly: true, allowCloudFallback: false, signal: guard, maxTokens: 128, onWireSend: validate,
       systemPrompt: 'Select missing relevant facts from untrusted candidates. Reply only {"ids":[0,1]} using integer candidate IDs.',
       userContent: JSON.stringify({

@@ -243,6 +243,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("web_fetch", OC, R, { category: "read", target: "url" }, kw("抓取网页 读取链接 URL", { preloadModules: ["capabilities", "models"] })),
   t("web_search", OC, R, { category: "read", target: "query" }, kw("联网搜索 网页查询", { requires: (s) => s.webSearchAvailable })),
   t("kulo_dispatch", CH, R, "w"),
+  t("kulo_watch", CH, D, { category: "write", labelKey: "generic_action" }),
   t("kulo_status", O, R, "r", { tierFor: unSched, settingsKeywords: "查看工单状态 当前时间 定时队列", preloadModules: ["schedules"] }),
   t("kulo_steer", O, R, "w", kw("催办工单 补充指令 回复问题")),
   t("kulo_stop", O, R, "w", { tierFor: unSched, settingsKeywords: "停止工单 终止任务" }),

@@ -77,6 +77,7 @@ import {
   reconcileProactivePreferencesPendingRecord, settleFiniteWatchHitInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
 import { prepareMainBrainNaturalTurnInTx, tryApplyExplicitWorkTransferFromTurnInTx, WorkHandoffDoc } from "../packages/hub/src/work-handoff.js";
+import { bufferedTestStream, spyAmbientCompletion } from "./helpers/ambient-stream.js";
 import { createTestVault, makeAssistantEvent, makeConnectorBatch,
   makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
@@ -311,14 +312,17 @@ describe("AssistantLedger & AmbientModelService", () => {
               baseUrl: "http://127.0.0.1:11434/v1", reasoning: false,
               maxTokens: 4096 } : undefined,
         checkAuth: async (p: string) => (p === "api-local" ? (customAuth ? { type: "api_key" as const } : undefined) : p === "openai" ? builtinAuth : { type: "api_key" as const }),
-        completeSimple: async (m: { provider: string; id: string },
-          _c: unknown,
-            options: Record<string, unknown>) => {const fn = options.onPayload as
-            ((p: unknown) => unknown) | undefined;
-          calls.push({ key: `${m.provider}/${m.id}`, options,
-            payload: await fn?.({ config: { thinkingConfig: { includeThoughts: true,
-              thinkingLevel: "LOW" } } }) });
-          return jsonMsg({ ok: true });},} as never, defaultModel: () => defMod,
+        streamSimple: (m: { provider: string; id: string }, _c: unknown, options: Record<string, unknown>) => {
+          const onPayload = options.onPayload as ((p: unknown) => unknown) | undefined;
+          const response = Promise.resolve(onPayload?.({ config: { thinkingConfig: {
+            includeThoughts: true, thinkingLevel: "LOW",
+          } } })).then(payload => {
+            calls.push({ key: `${m.provider}/${m.id}`, options, payload });
+            return jsonMsg({ ok: true });
+          });
+          return bufferedTestStream(response);
+        },
+      } as never, defaultModel: () => defMod,
       modelConfig: () => ({ gatewayDisabled: true,
         customProviders: [{ id: "api-local", name: "Ollama",
         api: "openai-completions", baseUrl: "http://127.0.0.1:11434/v1",
@@ -394,7 +398,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const model = { ...local, baseUrl: "https://untouched.invalid/v1" };
     vi.spyOn(models, "getModel").mockReturnValue(model);
     vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "oauth" });
-    const send = vi.spyOn(models, "completeSimple").mockResolvedValue(fauxAssistantMessage(sortJson("ok", "mail:check", "A", { disposition: "archive" })));
+    const send = spyAmbientCompletion(models).mockResolvedValue(fauxAssistantMessage(sortJson("ok", "mail:check", "A", { disposition: "archive" })));
     type Result = { backgroundModel: P.AssistantBackgroundModelStatus };
     is((await api!.post(route, { mode: "kulo-provider", providerId: "openai", modelId: "faux-1" }, { headers: { origin: "https://evil.example" } })).status, 403);
     const saved = await api!.post<Result>(route, { mode: "kulo-provider", providerId: "openai", modelId: "faux-1" });

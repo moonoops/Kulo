@@ -32,6 +32,7 @@ import { hasBlockingOverlay } from "../shortcuts/shortcuts";
 import { composerDraftKey, conversationTaskOwner, isConversationUpdate, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
 import { TopicDraftStore } from "../topics/topic-drafts";
 import type { WorkspaceDraft } from "../chat/workspace-draft";
+import { singleWorkspaceReply, type WorkspaceControl } from "../chat/workspace-live";
 import { focusRef, type HubConnection, type ShellNavState } from "./use-workbench-state";
 
 export const isSideQuestionAwaitingReply = (v: SideQuestionView | null): boolean =>
@@ -178,7 +179,7 @@ export function focusComposerIfUnblocked(composerRef: RefObject<HTMLTextAreaElem
   requestAnimationFrame(() => void (!hasBlockingOverlay(document) && composerRef.current?.focus({ preventScroll: true })));
 }
 
-interface NavState { win?: ConversationMessageWindow; loading: boolean; locating: boolean; jump?: ConversationDestination }
+interface NavState { win?: ConversationMessageWindow; loading: boolean; locating: boolean; jump?: ConversationDestination; createdId?: string }
 const toastErr = (zh: string, en: string) => (e: unknown) => void toast.danger(errMsg(e, zh, en));
 
 export function useConversationState(
@@ -211,9 +212,9 @@ export function useConversationState(
   rt.current.scope = scope;
   rt.current.firstScope ??= scope;
 
-  const clearNav = useCallback(() => {
+  const clearNav = useCallback((createdId?: string) => {
     navReq.current?.abort();
-    setNav({ loading: false, locating: false });
+    setNav({ loading: false, locating: false, createdId });
   }, []);
   const topicDrafts = useMemo(() => new TopicDraftStore({
     create: ({ projectId, title, draft }) => kuloRest.createTopic(title, projectId, draft !== undefined ? { draft } : undefined),
@@ -242,8 +243,8 @@ export function useConversationState(
   }, [localTopics.selected, historyWin, hub.messages, hub.threadProjection?.tombstones]);
   const live: LiveStreamState = localTopics.selected ? { busy: false, activeTools: [], queuedCount: 0 } : hub.live;
   const canLoadHistory = !localTopics.selected && (historyWin ? historyWin.hasMore : hub.canLoadHistory);
-  const selectTopic = useCallback((id: string) => {
-    clearNav();
+  const selectTopic = useCallback((id: string, source?: "created") => {
+    clearNav(source === "created" ? id : undefined);
     if (topicDrafts.isLocal(id)) topicDrafts.select(id);
     else {
       topicDrafts.leave();
@@ -340,6 +341,11 @@ export function useConversationState(
   });
   const sideQuestion = useSideQuestion({ activeTopicId: activeId, activeTopicConvId: convId, deliveryScope: scope, connected, topicDrafts, checkTarget });
   const entryReady = Boolean(localTopics.selected) || hub.conversationLoaded;
+  useEffect(() => {
+    if (nav.createdId && (entryReady || !connected || nav.createdId !== activeId)) {
+      setNav(c => c.createdId === nav.createdId ? { ...c, createdId: undefined } : c);
+    }
+  }, [nav.createdId, entryReady, connected, activeId]);
   const animMsg = useMessageEntryMotion(draftKey, messages, hub.newMessageIds, entryReady);
   const animLive = useLiveResponseEntryMotion(draftKey, live, entryReady);
   const replyTo = useCallback((r: ChatReplyReference) => {
@@ -396,7 +402,7 @@ export function useConversationState(
 
   const lastMsgId = messages.at(-1)?.id ?? 0;
   const runFailure = useMemo(() => {
-    if (live.busy || !live.runFailure) return null;
+    if (live.workspaceTurns || live.busy || !live.runFailure) return null;
     const desc = describeLocalizedKuloError({
       reason: live.runFailure.reason, detail: live.runFailure.detail,
       modelId: sh.currentModelId, provider: live.runFailure.provider ?? sh.currentProviderId,
@@ -404,14 +410,14 @@ export function useConversationState(
     if (desc.isUserAbort) return null;
     const key = `${activeId}:${live.runFailure.taskId ?? `${lastMsgId}:${live.runFailure.reason}:${(live.runFailure.detail ?? "").slice(0, 120)}`}`;
     return dismissed.includes(key) ? null : { key, desc };
-  }, [live.busy, live.runFailure, sh.currentModelId, sh.currentProviderId, activeId, lastMsgId, dismissed, sh.language]);
+  }, [live.workspaceTurns, live.busy, live.runFailure, sh.currentModelId, sh.currentProviderId, activeId, lastMsgId, dismissed, sh.language]);
 
   const lastTaskUpdate = useMemo(() => hub.tickets.reduce((last, tk) =>
     conversationTaskOwner(tk) === activeId && isConversationUpdate(tk) ? Math.max(last, tk.updatedAt) : last, 0),
   [hub.tickets, activeId]);
   useChatAutoScroll(
     { scrollRef, nearBottomRef, enabled: !mode && !pid, skipRef: skipAnchorRef, scrollingToLatestRef: scrollLatestRef },
-    [messages.length, live.busy, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory,
+    [messages.length, live.busy, viewingHistory ? undefined : live.workspaceTurns, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory,
       activeId === "root" ? hub.assistantItems : undefined, lastTaskUpdate],
   );
   useEffect(() => {
@@ -529,11 +535,16 @@ export function useConversationState(
     hub.clearError();
     focusRef(composerRef);
   };
-  const openTopic = (id: string) => ws.runGuarded(() => {
-    leaveToChat();
-    selectTopic(id);
-    requestAnimationFrame(() => void (!document.querySelector(".kulo-topic-rename") && composerRef.current?.focus()));
-  });
+  const openTopic = (id: string, source?: "created") => {
+    const open = () => {
+      leaveToChat();
+      selectTopic(id, source);
+      requestAnimationFrame(() => void (!document.querySelector(".kulo-topic-rename") && composerRef.current?.focus()));
+    };
+    if (source !== "created") return ws.runGuarded(open);
+    // Keep the editor over the previous chat until guarded navigation runs.
+    return new Promise<void>(done => ws.runGuarded(() => { open(); done(); }, done));
+  };
   const navigate = (dest: ConversationDestination) => {
     if (dest.messageId === undefined) return openTopic(dest.topicId);
     ws.runGuarded(() => {
@@ -608,12 +619,24 @@ export function useConversationState(
       throw e;
     }
   };
+  const sole = singleWorkspaceReply(live);
   const turnTarget = {
     ...(activeId === "root" && rootConvId !== undefined ? { expectedConversationId: rootConvId } : {}),
-    ...(live.workspaceTurnId ? { expectedWorkspaceTurnId: live.workspaceTurnId } : {}),
+    ...(sole ? { expectedConversationId: convId, expectedWorkspaceTurnId: sole.workspaceTurnId }
+      : live.workspaceTurnId ? { expectedWorkspaceTurnId: live.workspaceTurnId } : {}),
+  };
+  const onWorkspaceControl: WorkspaceControl = async (type, expectedWorkspaceTurnId) => {
+    const turn = live.workspaceTurns?.find(t => t.workspaceTurnId === expectedWorkspaceTurnId);
+    if (!turn || !convId || !connected || !hub.subscriptionsReady ||
+      (type === "chat.retry" ? turn.busy || !turn.runFailure : !turn.busy && !turn.waitingFor)) {
+      throw new Error(t("当前回复已更改，请刷新对话后重试。", "This reply changed. Refresh the conversation and try again."));
+    }
+    if (type === "chat.retry") await targetDevice.waitForPendingTargetDevice(activeId);
+    if (scope !== rt.current.scope) throw new Error(t("中枢身份已更改。", "The Hub identity changed."));
+    await hub.sendWsWithAck({ type, topicId: activeId, expectedConversationId: convId, expectedWorkspaceTurnId });
   };
   const retryTurn = async () => {
-    if (retryingTurn || live.busy) return;
+    if (retryingTurn || live.busy || live.workspaceTurns) return;
     setRetryingTurn(true);
     setActionError(null);
     hub.clearError();
@@ -624,7 +647,7 @@ export function useConversationState(
     catch (e) { setActionError(errMsg(e, "重试请求失败", "Could not retry the request")); }
     finally { setRetryingTurn(false); }
   };
-  const abort = () => {
+  const abort = live.workspaceTurns && (!sole || !convId || !connected || !hub.subscriptionsReady || viewingHistory) ? undefined : () => {
     void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...turnTarget }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
     focusComposerIfUnblocked(composerRef);
   };
@@ -641,6 +664,8 @@ export function useConversationState(
 
   return {
     localTopics, convId, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
+    // A new topic can show its empty layout before the first snapshot. Read receipts still wait for the Hub.
+    sceneReady: entryReady || viewingHistory || messages.length > 0 || nav.createdId === activeId,
     messages, turns, orphanSub, setCurrentDraft, scopedKey, targetDevice, sideQuestion, showToBottom,
     chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, toLatest,
     loadEarlier, recoverSub, openTopic, navigate, openFromNotify, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
@@ -676,7 +701,8 @@ export function useConversationState(
     msgListProps: {
       responseMessages: respMsgs, pendingMessages: timeline.pending, pendingSubmissions: pendingSubs, activeTopicId: activeId,
       agentName: sh.agentName, connected, deliveryScope: scope, showProcess: hub.showProcess, viewingHistory, live,
-      outboxReady: hub.outboxReady, deliveryStatusNow: statusNow, lastPausedMessageId: lastPausedId,
+      outboxReady: hub.outboxReady, deliveryStatusNow: statusNow, lastPausedMessageId: live.workspaceTurns?.length ? undefined : lastPausedId,
+      onWorkspaceControl,
       animateMessageEntry: animMsg, animateLiveEntry: animLive, onReply: replyTo, onSideQuestion: sideQuestion.openFromSelection, onAdjustCard: adjustCard,
     },
   };

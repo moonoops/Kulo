@@ -8,6 +8,7 @@ import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { validateSubscriptionModelTemplates } from "../packages/hub/src/provider-connections.js";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { spyAmbientCompletion } from "./helpers/ambient-stream.js";
 import { makeOAuthCred } from "./helpers/domain-fixtures.js";
 import { defaultMockExternalClient } from "./helpers/mock-external-worker.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
@@ -288,7 +289,7 @@ describe("independent subscription connections", () => {
     const [root] = await hub.collaboration.listAgents();
     await hub.collaboration.saveAgent({ ...root!, assistant: { defaultProvider: b, defaultModel: id, thinkingLevel: "off" } });
     expect(hub.getSettingsView().blocks.model.value.defaultProvider).toBe(a);
-    const send = vi.spyOn(pm.models, "completeSimple").mockImplementation(async (model, _context, opts) => {
+    const send = spyAmbientCompletion(pm.models).mockImplementation(async (model, _context, opts) => {
       await opts?.onPayload?.({}, model);
       return fauxAssistantMessage("ok");
     });

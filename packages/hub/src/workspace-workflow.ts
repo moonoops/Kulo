@@ -37,6 +37,7 @@ import {
   sanitizeUntrustedDeliverableText,
 } from "./work-verification.js";
 import { assertWorkspaceDispatchOrder } from "./workspace-assignment.js";
+import { workspaceTopic } from "./workspace-topic.js";
 import { memberModelProof, memberProjectAllowed, resolveWorkspaceExecutor } from "./workspace-executor.js";
 
 type State = Readonly<KuloDurableState>;
@@ -274,7 +275,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
     }
     const isSetOrigin = !isOrchestratorConversation(cid, st) && isActiveSettingsConversation(cid, curSet);
     const mappedTopicId = st.conversationToTopic?.[String(cid)];
-    const liveTopic = mappedTopicId ? st.topics?.[mappedTopicId] : undefined;
+    const liveTopic = workspaceTopic(st, cid);
     if (isSetOrigin
       ? curSet.archivedConversationIds?.includes(cid)
       : (!liveTopic || liveTopic.conversationId !== cid || liveTopic.deletedAt !== undefined || liveTopic.archived || liveTopic.archivedFromRoot)) {

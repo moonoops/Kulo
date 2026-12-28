@@ -16,17 +16,18 @@ function fixture(options: FakeAcpHarnessOptions = {}) {
   const stateDir = useTempDir("kulo-agy-review");
   const controller = new AbortController();
   const cleanup = vi.fn(async () => true);
+  const progress = vi.fn();
   const run = (request = review) => completeAntigravity(request, {
-    stateDir, executable: process.execPath, signal: controller.signal, redact: s => s.replace("sensitive", "filtered"),
+    stateDir, executable: process.execPath, signal: controller.signal, progress, redact: s => s.replace("sensitive", "filtered"),
     pipe: async spec => ({ ...await acp.pipeFactory(spec), cleanup }),
   });
-  return { run, acp, controller, stateDir, cleanup };
+  return { run, acp, controller, stateDir, cleanup, progress };
 }
 
 describe("Antigravity review completion", () => {
   it("sends only the one requested review to a fresh verified, isolated tool-free session", async () => {
     let agent = "";
-    const { run, acp, stateDir, cleanup } = fixture({ onTurn(turn) {
+    const { run, acp, stateDir, cleanup, progress } = fixture({ onTurn(turn) {
       const { cwd } = acp.latestPipe!.options;
       agent = fs.readFileSync(path.join(cwd, ".agents/agents/kulo-review/agent.md"), "utf8");
       turn.emitThought("private thought");
@@ -40,6 +41,7 @@ describe("Antigravity review completion", () => {
       expect(fs.readdirSync(stateDir)).toEqual([]);
     }
     expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(progress.mock.calls).toEqual([[], [], [], [], [], []]);
     expect(new Set(acp.pipes.map(p => p.options.cwd)).size).toBe(2);
     expect(agent).toContain("tools: []");
     expect(agent).not.toContain("search_web");

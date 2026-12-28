@@ -20,7 +20,7 @@ export class VoiceCallsError extends KuloHttpError {
 export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string; autoAttachFrame?: boolean }
 export interface VoiceCallScope {
   topicId: string; clientId: string; principalId: string; commandId: string;
-  webrtc?: boolean; resumeCallId?: string; callGroupId?: string;
+  webrtc?: boolean; disallowVideo?: boolean; resumeCallId?: string; callGroupId?: string;
 }
 type Transcript = Extract<VoiceCallEvent, { type: "transcript" }>;
 export interface VoiceCallSummaryInput {
@@ -122,6 +122,7 @@ export class KuloVoiceCalls {
       callGroupId: input?.callGroupId !== undefined ? chkId(input.callGroupId, "通话分组标识") : undefined,
     });
     scope.webrtc = input?.webrtc === true;
+    scope.disallowVideo = input?.disallowVideo === true;
     return this.#q.run(async () => {
       if (this.#closed) fail(503, "voice_calls_closed", "语音服务已关闭。");
       const now = this.#now();
@@ -475,10 +476,21 @@ export class KuloVoiceCalls {
     if (c.session.transport === "webrtc") {
       if (v.type === "webrtc.offer" && !c.opening && validVideoOffer(v.sdp)) {
         const offer = parseLiveOffer(v);
-        if (offer) { void this.#open(c, v.sdp, offer.mode, offer.resumeCallId, offer.callGroupId); return; }
+        if (offer) {
+          if (c.scope.disallowVideo && offer.mode === "video") {
+            void this.#fail(c, "当前通过官方中转连接，暂不支持高清视频通话，请切换直连、自建中继或 Tailscale 后重试。", "turn_media_restricted");
+            return;
+          }
+          void this.#open(c, v.sdp, offer.mode, offer.resumeCallId, offer.callGroupId);
+          return;
+        }
       }
       if (c.conn && c.tools?.input(v)) return;
       if (v.type === "video" && c.conn && keys.length === 2 && (v.source === "camera" || v.source === "screen" || v.source === "off")) {
+        if (c.scope.disallowVideo && v.source !== "off") {
+          void this.#fail(c, "当前通过官方中转连接，暂不支持开启摄像头或画面共享，仅支持低码率语音通话。", "turn_media_restricted");
+          return;
+        }
         if (c.sharing === v.source) return;
         c.sharing = v.source;
         if (v.source !== "off") c.video = true;

@@ -8,6 +8,27 @@ import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import * as S from "./state.js";
 import { collectSupersededAncestors, discardStagedMetadataInTx, suppressTicketRecoveryLineage } from "./ticket-dispatch.js";
 import type { KuloUiCards } from "./ui-cards.js";
+import type { WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
+import { publishStoppedMemberTask } from "./workspace-delivery.js";
+
+export type DisabledMemberRun = { memberId: string; runEpoch: number };
+
+/** Recheck the exact run in the parking transaction. External clients settle
+ * through their own run admission and cancellation protocol. */
+export function canParkTicket(t: Readonly<TicketRecord> | undefined, state: Readonly<S.KuloDurableState> | undefined,
+  disabled?: DisabledMemberRun): t is Readonly<TicketRecord> {
+  if (!t || !S.isTicketUnfinished(t) || t.status === "waiting" || t.status === "blocked") return false;
+  return !disabled || (t.memberExecution?.memberId === disabled.memberId && t.runEpoch === disabled.runEpoch &&
+    state?.workspaceAgents?.[disabled.memberId]?.enabled === false && !t.externalExecution && !t.waiting &&
+    (t.status === "queued" || t.status === "running"));
+}
+
+// Parking during the delivery checkpoint would lose the worker's question.
+export function isDeliveringTicketReport(task: Awaited<ReturnType<Tx["task"]>>, workerKind: string, t: TicketRecord) {
+  if (task?.kind !== workerKind || (task.state.status !== "running" && task.state.status !== "pending")) return false;
+  const input = task.input as WorkerTicketTaskInput;
+  return input.ticketId === t.id && input.runEpoch === t.runEpoch && (task.state.checkpoint as WorkerTicketTaskState).phase === "deliver_report";
+}
 
 export interface AdmittedTicketStop {
   epoch: number; previousEpoch: number; activeTaskId?: number; stoppedReason: string; priorWaitingCardId?: string;
@@ -17,7 +38,8 @@ export interface FinalizeTicketStopDeps {
   getRoles: () => Record<string, RolePreset>; clearComputerHandoff: (id: string) => void;
   cancelConnectionRequests: (id: string) => void; stopChildTicket: (id: string, reason: string, ctx: Context) => Promise<TicketCardView>;
   stopMediaJobs: (id: string) => Promise<void>; releaseTicketExecution: (t: Readonly<TicketRecord>) => Promise<{ cleanupPending: boolean }>;
-  untrackWorker: (id: string, prevEpoch: number) => void; resumeIfReady: (pending: boolean) => void; broadcastTickets: (ctx: Context) => Promise<void>;
+  untrackWorker: (id: string, prevEpoch: number) => void; resumeIfReady: (pending: boolean, ticket: Readonly<TicketRecord>) => void;
+  broadcastTickets: (ctx: Context) => Promise<void>;
 }
 
 export async function abortTicketConversations(
@@ -65,6 +87,7 @@ export async function admitTicketStopInTx(
   const t = S.ownRecordValue(st.tickets, p.ticketId);
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (p.authorizeInTx) await p.authorizeInTx(tx, t);
+  const wasOpen = S.isTicketUnfinished(t);
   const previousEpoch = t.runEpoch;
   const prevTaskId = t.activeTaskId;
   const priorWaitingCardId = t.waiting?.cardId;
@@ -77,6 +100,7 @@ export async function admitTicketStopInTx(
   }
   const now = Date.now();
   S.transitionTicketStatus(t, "stopped", now);
+  if (wasOpen) await publishStoppedMemberTask(tx, st, t);
   for (const target of [t, ...collectSupersededAncestors(st, t)]) {
     if (!target.recovery) continue;
     const pr = target.recovery;
@@ -151,7 +175,7 @@ export async function finalizeTicketStop(
   await runTail(() => d.actionConfirmations.settlePendingForTicket(id, "任务已停止", undefined, ctx));
   if (priorWaitingCardId) await runTail(() => d.uiCards.settle(priorWaitingCardId, { status: "cancelled", resultSummary: "任务已停止" }));
   d.untrackWorker(id, previousEpoch);
-  d.resumeIfReady(Boolean(card.cleanupPending));
+  d.resumeIfReady(Boolean(card.cleanupPending), ticket);
   await runTail(() => d.broadcastTickets(ctx));
   if (tailErr !== undefined) throw tailErr;
   return card;

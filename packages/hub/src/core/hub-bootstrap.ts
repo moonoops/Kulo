@@ -387,6 +387,8 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   await rt.ticketReconciler.queueEnvReconcile();
   await rt.quietDelivery.start(Boolean(o.unverifiedRestore));
   await rt.chat.inputWindow.recover(Boolean(o.unverifiedRestore));
+  await rt.chat.members.recover(o.bootWasFailover || o.bootGate.crashLoopTripped);
+  await rt.chat.inbox.recover(o.bootWasFailover || o.bootGate.crashLoopTripped);
   await rt.superagent.reconcileStartup({ unverifiedReplica: o.unverifiedRestore }, ctx);
   // `appleHealth.start` runs after `rt.recovering = false` (`canWrite()`) and its `onReady` hook reconciles pending health reminders once ready.
   await Promise.all([
@@ -427,7 +429,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
       errors.push(e);
     }
   };
-  rt.quietDelivery.close(); rt.chat.inputWindow.close(); closePendingSpeech(hub.harness);
+  rt.quietDelivery.close(); rt.chat.inputWindow.close(); rt.chat.inbox.close(); await rt.chat.members.close(); closePendingSpeech(hub.harness);
   await finish(() => hub.voiceCalls.close());
   rt.closed = true;
   rt.ext.runHealth.close();

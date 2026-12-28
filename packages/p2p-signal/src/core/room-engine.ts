@@ -11,7 +11,12 @@ export const SIGNAL_ACTIVE_WINDOW_MS = 30_000;
 export const MAX_ROOM_CLIENTS = 8;
 export const PAIRING_CLIENT_DEVICE_ID = "pairing-client";
 
-export interface DialRequestFrame { type: "dial_request"; attemptId: string; ufrag: string; pwd: string; candidates?: string[]; fromDeviceId?: string }
+export interface DialRequestFrame {
+  type: "dial_request"; attemptId: string; ufrag: string; pwd: string; candidates?: string[];
+  mode?: "direct" | "turn_relay"; turnTicket?: string;
+  turnServers?: S.SignalIceServer[]; turnPolicyMode?: S.ActiveTurnPolicyMode;
+  fromDeviceId?: string;
+}
 export interface DialAnswerFrame { type: "dial_answer"; attemptId: string; toDeviceId?: string; ufrag: string; pwd: string; candidates?: string[] }
 export interface TrickleCandidateFrame { type: "trickle_candidate"; attemptId: string; toDeviceId?: string; fromDeviceId?: string; candidate: string }
 export interface DialCancelFrame { type: "dial_cancel"; attemptId: string; toDeviceId?: string; fromDeviceId?: string; reason?: string }
@@ -34,9 +39,23 @@ const candidates = E.optional<string[]>((v, p) =>
   Array.isArray(v) && v.length <= SIGNAL_MAX_CANDIDATES_PER_ATTEMPT && v.every(c => isClean(c, 512))
     ? { ok: true, value: v } : E.rejected("invalid_value", p),
 );
+const kpt1 = E.sealedTokenReader("kpt1");
 const dialBase = { attemptId, ufrag: cleanText(128), pwd: cleanText(256), candidates };
+const rawDialRequestReader = E.strictObject<Omit<DialRequestFrame, "fromDeviceId" | "turnServers" | "turnPolicyMode">>({
+  type: E.oneOf("dial_request"), ...dialBase,
+  mode: E.optional(E.oneOf<"direct" | "turn_relay">("direct", "turn_relay")),
+  turnTicket: E.optional(kpt1),
+});
+const dialRequestReader: E.Reader<Omit<DialRequestFrame, "fromDeviceId" | "turnServers" | "turnPolicyMode">> = (input, path) => {
+  const res = rawDialRequestReader(input, path);
+  if (!res.ok) return res;
+  const isTurn = res.value.mode === "turn_relay";
+  if (isTurn && !res.value.turnTicket) return E.rejected("missing_field", [...path, "turnTicket"]);
+  if (!isTurn && res.value.turnTicket !== undefined) return E.rejected("invalid_value", [...path, "turnTicket"]);
+  return res;
+};
 const frameReader = E.taggedUnion<SignalControlFrame>("type", {
-  dial_request: E.strictObject<Omit<DialRequestFrame, "fromDeviceId">>({ type: E.oneOf("dial_request"), ...dialBase }),
+  dial_request: dialRequestReader,
   dial_answer: E.strictObject<DialAnswerFrame>({ type: E.oneOf("dial_answer"), toDeviceId, ...dialBase }),
   trickle_candidate: E.strictObject<Omit<TrickleCandidateFrame, "fromDeviceId">>({ type: E.oneOf("trickle_candidate"), attemptId, toDeviceId, candidate: cleanText(512) }),
   dial_cancel: E.strictObject<Omit<DialCancelFrame, "fromDeviceId">>({ type: E.oneOf("dial_cancel"), attemptId, toDeviceId, reason: E.optional(cleanText(64)) }),
@@ -79,6 +98,7 @@ export interface SignalRoomHost {
   readonly storage: SignalRoomStorage; acceptWebSocket(ws: SignalWebSocket, tags: string[]): void;
   getWebSockets(tag?: string): SignalWebSocket[]; blockConcurrencyWhile<T>(op: () => Promise<T>): Promise<T>;
   now(): number; getIceConfig(now: number): S.SignalIceConfig;
+  unsealTurnTicket?(ticket: string, now: number): Promise<S.SealedTurnTicketPayload>;
   onPairingClosed?(ipHash: string, sessionId: string, now: number): Promise<void> | void;
 }
 export interface ConnectPeerParams {
@@ -367,6 +387,28 @@ export class SignalRoomEngine {
     if (frame.type === "dial_request") {
       await this.#scheduleEarlier(state.dialExp!);
       if (!this.#socks("role:hub").length) return safeSend(ws, peerStatus("hub", false, { roomEpoch: effective }));
+      if (frame.mode === "turn_relay") {
+        if (state.kind !== "room" || !frame.turnTicket || !this.host.unsealTurnTicket) {
+          return closeSaved(S.WS_CLOSE_INVALID_FRAME, "invalid_turn_ticket");
+        }
+        let ticket: S.SealedTurnTicketPayload;
+        try {
+          ticket = await this.host.unsealTurnTicket(frame.turnTicket, now);
+        } catch (err) {
+          if (err instanceof S.SignalError && err.code === "token_expired") {
+            clearDial(state);
+            ws.serializeAttachment(state);
+            return safeSend(ws, { type: "dial_cancel", attemptId: frame.attemptId, reason: "turn_ticket_expired" });
+          }
+          return closeSaved(S.WS_CLOSE_INVALID_FRAME, "invalid_turn_ticket");
+        }
+        if (ticket.roomId !== state.roomId || ticket.deviceId !== state.deviceId || ticket.deviceHash !== state.deviceHash) {
+          return closeSaved(S.WS_CLOSE_INVALID_FRAME, "invalid_turn_ticket");
+        }
+        const { turnTicket: _stripped, ...rest } = frame;
+        this.#forwardPeer(state, { ...rest, mode: "turn_relay", turnServers: ticket.iceServers, turnPolicyMode: ticket.policyMode });
+        return;
+      }
     }
     this.#forwardPeer(state, frame);
   }

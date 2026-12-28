@@ -1,5 +1,5 @@
 /** Pure WebSocket incoming message reducer & message identity helpers for KuloHub. */
-import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection } from "@kulo/protocol";
+import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection, validWorkspaceTurns } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
@@ -85,6 +85,9 @@ function acceptThread(ctx: WsCtx, m: ThreadFrame, topicId: string, conv?: number
   const result = advanceThreadProjection(start, scope, lane, m);
   if (!result) return;
   if (!snapshot && !ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
+  if (result.live && m.type !== "hub.messages" && !validWorkspaceTurns(m.live)) {
+    throw new Error(t("群回复状态无效，请重新连接。", "Invalid group reply state. Please reconnect."));
+  }
   if (start !== prev && old && old.streamEpoch && old.streamEpoch !== epoch) {
     result.projection = { ...result.projection, retiredEpochs: [...result.projection.retiredEpochs, old.streamEpoch] };
   }
@@ -105,14 +108,35 @@ export function installThreadDecision(r: HubRuntime, ops: HubOps, result: P.Thre
     const explicit = !result.invalidate && !result.reset;
     const hidden = new Set(result.projection.tombstones.map(t => t.entryId));
     if (!explicit) ops.cancelLive();
+    else if (r.pendingLive) r.pendingLive.live = workspaceLive(r.pendingLive.live, undefined, result.projection.tombstones);
     ops.patch(s => ({
       ...s, agentTerminal: null, historyPage: { topicId, messages: [], hasMore: true }, historyLoading: false,
       recentMessages: explicit ? s.recentMessages.filter(row => !hidden.has(row.id)) : [],
       historyBefore: explicit ? s.historyBefore : undefined,
-      live: explicit ? s.live : { busy: false, queuedCount: 0, activeTools: [] },
+      live: explicit ? workspaceLive(s.live, undefined, result.projection.tombstones) : { busy: false, queuedCount: 0, activeTools: [] },
       conversationLoaded: explicit ? s.conversationLoaded : false,
     }));
   }
+}
+
+// Membership comes from the complete set, never a union. A slow member can
+// report an older sequence in a frame that legitimately advances a sibling.
+function workspaceLive(next: P.LiveStreamState, prev?: P.LiveStreamState, hidden?: readonly P.ThreadTombstone[]): P.LiveStreamState {
+  const incoming = next.workspaceTurns;
+  if (!incoming || (!hidden?.length && !prev?.workspaceTurns?.some(turn => turn.runSeq !== undefined))) return next;
+  const prior = new Map(prev?.workspaceTurns?.map(turn => [turn.workspaceTurnId, turn]));
+  const turns = incoming.filter(turn => !hidden?.some(t => t.entryId === turn.sourceMessageId)).map(turn => {
+    const old = prior.get(turn.workspaceTurnId);
+    return old && old.author.id === turn.author.id && old.sourceMessageId === turn.sourceMessageId &&
+      old.runSeq !== undefined && turn.runSeq !== undefined && old.runSeq > turn.runSeq ? old : turn;
+  });
+  if (turns.length === incoming.length && turns.every((turn, i) => turn === incoming[i])) return next;
+  const representative = turns.find(turn => turn.workspaceTurnId === next.workspaceTurnId)
+    ?? turns.find(turn => turn.busy) ?? turns.find(turn => turn.runFailure);
+  return {
+    ...representative, busy: turns.some(turn => turn.busy), queuedCount: next.queuedCount,
+    activeTools: representative?.activeTools ?? [], workspaceTurns: turns, context: next.context,
+  };
 }
 
 function windowRows(d: P.ThreadDecision, s: HubState, messages: P.ChatDisplayItem[]) {
@@ -188,6 +212,7 @@ const WS_HANDLERS: WsHandlers = {
         generation: m.deliveryIdentity?.generation, streamEpoch: m.streamEpoch ?? "", topicId: selTopic, conversationId: 0,
       });
     }
+    const pending = r.pendingLive?.live;
     if (decision?.live) ops.cancelLive();
     sock.ping = m.supportsPing === true;
     sock.versioned = m.selectionVersion !== undefined;
@@ -232,7 +257,7 @@ const WS_HANDLERS: WsHandlers = {
       };
       if (!decision) return base;
       const recentMessages = decision.messages ? windowRows(decision, s, m.messages) : s.recentMessages;
-      const live = decision.live ? m.live : s.live;
+      const live = decision.live ? workspaceLive(m.live, pending ?? s.live, decision.projection.tombstones) : s.live;
       if (!decision.live && s.topicActivities[m.activeTopicId]) {
         base.topicActivities = { ...base.topicActivities, [m.activeTopicId]: s.topicActivities[m.activeTopicId] };
       }
@@ -279,16 +304,21 @@ const WS_HANDLERS: WsHandlers = {
     });
   },
   "hub.live": (m, ctx) => {
-    if (!acceptThread(ctx, m, m.topicId ?? ctx.r.topic, m.conversationId)?.live) return;
+    const decision = acceptThread(ctx, m, m.topicId ?? ctx.r.topic, m.conversationId);
+    if (!decision?.live) return;
     const { r, ops } = ctx;
     const topicId = m.topicId ?? r.topic;
-    const apply = (tid: string, live: P.LiveStreamState) => ops.patch((s) => ({ ...s, live, agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId: tid, live }) }));
+    const next = workspaceLive(m.live, r.pendingLive?.live, decision.projection.tombstones);
+    const apply = (tid: string, incoming: P.LiveStreamState) => ops.patch((s) => {
+      const live = workspaceLive(incoming, s.live);
+      return { ...s, live, agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId: tid, live }) };
+    });
     if (!m.live.busy || typeof requestAnimationFrame !== "function") {
       ops.cancelLive();
-      apply(topicId, m.live);
+      apply(topicId, next);
     } else if (r.pendingLive) {
       r.pendingLive.topicId = topicId;
-      r.pendingLive.live = m.live;
+      r.pendingLive.live = next;
     } else {
       r.pendingLive = {
         frameId: requestAnimationFrame(() => {
@@ -296,7 +326,7 @@ const WS_HANDLERS: WsHandlers = {
           r.pendingLive = null;
           if (q && !ctx.isClosed()) apply(q.topicId, q.live);
         }),
-        topicId, live: m.live,
+        topicId, live: next,
       };
     }
   },

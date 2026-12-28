@@ -19,6 +19,7 @@ import {
 } from "./context.js";
 import { handleHealthRoutes } from "./health-routes.js";
 import { deleteAssistantEvents } from "./assistant-event-delete.js";
+import { assertTurnVoiceCallCreateAllowed } from "./turn-media-policy.js";
 
 export interface ComposioRouteContext {
   req: http.IncomingMessage; res: http.ServerResponse; pathname: string; parsedUrl?: URL; connections: KuloConnections;
@@ -190,10 +191,12 @@ const router = createHubRouter<HubHttpRouteContext>([
     }
   }, { keys: ["text", "clientId", "preview"], err: () => new VoiceError(400, "invalid_voice_synthesis", "语音合成请求无效。") }],
   ["POST", "/api/voice/calls", async (c) => {
+    const { disallowVideo } = assertTurnVoiceCallCreateAllowed(c.transportEvidence?.(c.req));
     const topicId = reqStr(c.body.topicId, c.err), projectId = optStr(c.body.projectId, c.err);
     await assertMediaTarget(c.hub.harness, { topicId, projectId }, BACKGROUND_CONTEXT);
     return jsonResponse(201, await c.hub.voiceCalls.create(compact({
       topicId, clientId: reqStr(c.body.clientId, c.err), webrtc: optBool(c.body.webrtc, c.err),
+      disallowVideo: disallowVideo || undefined,
       commandId: reqStr(c.body.commandId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
       resumeCallId: optStr(c.body.resumeCallId, c.err), callGroupId: optStr(c.body.callGroupId, c.err),
     })));

@@ -11,17 +11,6 @@ import { SerialQueue } from "./core/json-store.js";
 import { asRecord, compact } from "./core/validation.js";
 
 const unref = <T extends NodeJS.Timeout>(t: T): T => t.unref();
-export async function withAssistantTimeout<T>(ctrls: Set<AbortController>, ms: number, fn: (sig: AbortSignal) => Promise<T>): Promise<T> {
-  const c = new AbortController();
-  const t = unref(setTimeout(() => c.abort(), ms));
-  ctrls.add(c);
-  try {
-    return await fn(c.signal);
-  } finally {
-    clearTimeout(t);
-    ctrls.delete(c);
-  }
-}
 
 // --- Background Event Sorter ---
 export interface EscalationPayload {
@@ -63,7 +52,7 @@ export class AssistantSorter {
   readonly #maxCoalesceMs: number;
   readonly #maxPerMin: number;
   readonly #buckets = new Map<string, Bucket>();
-  readonly #ctrls = new Set<AbortController>();
+  readonly #lifetime = new AbortController();
   readonly #queue = new SerialQueue();
   #calls: number[] = [];
   #retryTimer?: NodeJS.Timeout;
@@ -162,8 +151,7 @@ export class AssistantSorter {
     this.#queued.clear();
     this.#buckets.forEach(clearBucket);
     this.#buckets.clear();
-    this.#ctrls.forEach((c) => c.abort());
-    this.#ctrls.clear();
+    this.#lifetime.abort();
     await this.#queue.drain().catch(() => {});
   }
   #flush(key: string) {
@@ -275,10 +263,11 @@ export class AssistantSorter {
         const input = policy === S.SORTER_BASELINE ? baseline : prepareSorter(events, rules, now, policy.instructions);
         policyVersion = policy.version;
         this.#calls.push(now);
-        const raw = await withAssistantTimeout(this.#ctrls, 18_000, (signal) => this.opt.ambientModel.completeZeroToolJson({
-          systemPrompt: input.systemPrompt, userContent: input.userContent, maxTokens: SORTER_MAX_TOKENS, signal,
+        const raw = await this.opt.ambientModel.completeZeroToolJson({
+          diagnosticPurpose: "assistant_sorter", signal: this.#lifetime.signal,
+          systemPrompt: input.systemPrompt, userContent: input.userContent, maxTokens: SORTER_MAX_TOKENS,
           onModelResolved: (version: string) => { modelVersion = version; },
-        }));
+        });
         parsed = input.parse(raw);
         reason = "model";
       } catch (err) {

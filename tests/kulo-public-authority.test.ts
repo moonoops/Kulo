@@ -17,7 +17,7 @@ import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "../packages/hub
 import { buildLocalHubUrls } from "../packages/hub/src/device-cluster-state.js";
 import { buildUrlsFromIps } from "../packages/hub/src/device-helpers.js";
 import { DeviceInterconnectionManager, type DeviceState } from "../packages/hub/src/devices.js";
-import { proxyFetch, retainEnvironmentProxy } from "../packages/hub/src/http-transport.js";
+import { modelFetch, proxyFetch, retainEnvironmentProxy } from "../packages/hub/src/http-transport.js";
 import { authenticateHttpPrincipal, resolveHttpRequestOrigin, resolveHubRequestAuthority } from "../packages/hub/src/http/authority.js";
 import { handleConnectionEntryRoutes, handleDevicesAndClusterRoutes } from "../packages/hub/src/http/devices-cluster-routes.js";
 import { handlePublicAccessRoutes } from "../packages/hub/src/http/public-access-routes.js";
@@ -997,7 +997,13 @@ describe("HTTP proxy transport & Hub management auth", () => {
     proxy.on("connect", (req, sock, head) => (proxyReqs++, fwdConnectTunnel(sock, head, Number(new URL(`http://${req.url}`).port))));
     const relSse = useProxy(await listenUrl(proxy));
     const dec = new TextDecoder();
-    await runSeq([() => proxyFetch(`${sseOrigin}/events`), () => fetch(`${sseOrigin}/native-sdk`, { method: "POST", body: "{}", signal: AbortSignal.timeout(2_000) })], async (fn, i) => {
+    // The local CONNECT fixture tunnels this synthetic public origin to the same loopback server.
+    const modelOrigin = sseOrigin.replace("127.0.0.1", "model.example.invalid");
+    await runSeq([
+      () => proxyFetch(`${sseOrigin}/events`),
+      () => fetch(`${sseOrigin}/native-sdk`, { method: "POST", body: "{}", signal: AbortSignal.timeout(2_000) }),
+      () => modelFetch(`${modelOrigin}/model`, { signal: AbortSignal.timeout(2_000) }),
+    ], async (fn, i) => {
       const reader = (await fn()).body!.getReader();
       eq([dec.decode((await reader.read()).value).includes("first"), proxyReqs], [true, i + 1]);
       finish();
@@ -1011,6 +1017,7 @@ describe("HTTP proxy transport & Hub management auth", () => {
     const redir = await createMockHttpServer({ "*": () => ({ status, headers: { location: dest.url } }) });
     const relNoProxy = useProxy("http://127.0.0.1:1", "127.0.0.1");
     await rej(proxyFetch(redir.url, { headers: { Authorization: "Bearer fixture-only" } }));
+    await rej(modelFetch(redir.url, { headers: { Authorization: "Bearer fixture-only" } }));
     is(dest.requests.length, 0);
     await relNoProxy();
 

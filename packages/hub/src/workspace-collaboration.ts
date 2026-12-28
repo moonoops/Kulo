@@ -1,3 +1,4 @@
+import { purgeWorkspaceWatches } from "./workspace-watch.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
@@ -94,7 +95,6 @@ function editorView(st: State, agent: Agent) {
   const view = workspaceAgentView(st, agent);
   if (agent.id !== "kulo") {
     delete view.systemRole;
-    delete view.enabled;
     delete view.bindingRevision;
   }
   return view;
@@ -125,6 +125,7 @@ export class WorkspaceCollaboration {
   constructor(deps: Dependencies) { this.#d = deps; }
   onSystemAgentUpdate?: (tx: D.Tx, id: SystemSpecialist, old: Agent, next: Agent, allowBackgroundInference?: boolean) => Promise<void>;
   onSystemAgentChange?: (...change: Update) => Promise<void>;
+  onAgentDisabled?: (id: string) => Promise<void>;
 
   /** Run after the root conversation and legacy model migration, before any jobs resume. */
   ensureSystemAgents(ctx: Context = BG, legacyOrchestratorAssistant?: P.TopicAssistant) {
@@ -357,6 +358,67 @@ export class WorkspaceCollaboration {
     return st.topics![id]!;
   }
 
+  async #updateAgentConversations(
+    tx: D.Tx, st: State, id: string, direct: Topic, assistant: P.TopicAssistant | undefined, change: "disable" | "enable" | "rebind",
+  ) {
+    const cancel: NonNullable<Edit["cancel"]> = { tasks: [], inputs: [], sideQuestions: [], native: [] };
+    for (const t of vals(st.topics)) {
+      const c = t.collaboration;
+      if (t.deletedAt != null || !c?.members.includes(id)) continue;
+      const key = String(t.conversationId);
+      const reply = st.workspaceReplies?.[key];
+      const speaker = t.id === direct.id || reply?.author.id === id;
+      if (change === "disable") {
+        purgeWorkspaceWatches(st, t.conversationId, id);
+        for (const [k, lane] of Object.entries(st.workspaceLanes ?? {})) {
+          if (lane.groupCid !== t.conversationId || lane.memberId !== id) continue;
+          const task = (await tx.doc(D.LiveDoc, Number(k) as D.ConversationId)).run?.taskId;
+          if (task) cancel.tasks.push(task);
+          if (lane.assistant.mainBrain) cancel.native.push(+k);
+          if (st.workspaceRuns) delete st.workspaceRuns[k];
+          lane.revision = -1;
+        }
+        // Keep the speaker marker until the abort settles. A late tool must
+        // still see the disabled identity. Never abort a different speaker.
+        if (speaker) {
+          const cid = t.conversationId as D.ConversationId;
+          if (t.assistant?.mainBrain) cancel.native.push(cid);
+          cancel.sideQuestions.push(...await this.#d.closeSideQuestions(tx, t.id, cid, "Agent 已关闭"));
+          const task = (await tx.doc(D.LiveDoc, cid)).run?.taskId;
+          if (task) cancel.tasks.push(task);
+          for (const input of (await tx.doc(D.InboxDoc, cid)).items) {
+            if (input.mode !== "write") cancel.inputs.push(input.id);
+          }
+          if (st.pausedChats) delete st.pausedChats[key];
+          if (reply) {
+            reply.remaining = [];
+            delete reply.remainingEfforts;
+          }
+        } else if (reply?.remaining.includes(id)) {
+          reply.remaining = reply.remaining.filter(other => other !== id);
+          if (reply.remainingEfforts) reply.remainingEfforts = reply.remainingEfforts.filter(e => e.id !== id);
+        }
+      } else if (speaker || reply?.remaining.includes(id)) {
+        await this.#ensureIdle(tx, st, t);
+      }
+      if (speaker || reply?.remaining.includes(id)) {
+        if (change === "disable") t.assistantRevision = (t.assistantRevision ?? 0) + 1;
+        else invalidateReplies(st, t, t.id === direct.id ? assistant : undefined);
+      }
+      if (change !== "rebind") c.revision++;
+    }
+    if (change !== "disable") return;
+    const pending = await tx.doc(PendingChatAttachmentsDoc);
+    for (const [key, draft] of Object.entries(pending.messages)) {
+      const target = draft as typeof draft & { workspaceAuthor?: P.WorkspaceAuthor; remaining?: string[] };
+      if (draft.topicId !== direct.id && target.workspaceAuthor?.id !== id && !target.remaining?.includes(id)) continue;
+      await writeDeliveryReceipt(tx, draft.receipt, { topicId: draft.topicId, conversationId: draft.conversationId },
+        "admitted", { error: "workspace_agent_disabled" });
+      delete pending.messages[key];
+    }
+    return cancel;
+  }
+
   async #saveSpecialist(
     tx: D.Tx, st: State, cfg: KuloDurableSettings, id: SystemSpecialist, old: Agent, edit: SpecialistEdit,
   ): Promise<Edit> {
@@ -369,51 +431,8 @@ export class WorkspaceCollaboration {
       || !isDeepStrictEqual(assistant, old.assistant && clone(old.assistant));
     const toggled = enabled !== (old.enabled !== false);
     const changed = modelChanged || toggled;
-    const cancel: NonNullable<Edit["cancel"]> = { tasks: [], inputs: [], sideQuestions: [], native: [] };
-    if (changed) {
-      for (const t of vals(st.topics)) {
-        const c = t.collaboration;
-        if (t.deletedAt != null || !c?.members.includes(id)) continue;
-        const key = String(t.conversationId);
-        const reply = st.workspaceReplies?.[key];
-        const speaker = t.id === direct.id || reply?.author.id === id;
-        if (toggled && !enabled) {
-          // Keep the speaker marker until the abort settles. A late tool must
-          // still see the disabled identity. Never abort a different speaker.
-          if (speaker) {
-            const cid = t.conversationId as D.ConversationId;
-            if (t.assistant?.mainBrain) cancel.native.push(cid);
-            cancel.sideQuestions.push(...await this.#d.closeSideQuestions(tx, t.id, cid, "Evolver 已关闭"));
-            const task = (await tx.doc(D.LiveDoc, cid)).run?.taskId;
-            if (task) cancel.tasks.push(task);
-            for (const input of (await tx.doc(D.InboxDoc, cid)).items) {
-              if (input.mode !== "write") cancel.inputs.push(input.id);
-            }
-            if (st.pausedChats) delete st.pausedChats[key];
-            if (reply) reply.remaining = [];
-          } else if (reply?.remaining.includes(id)) {
-            reply.remaining = reply.remaining.filter(other => other !== id);
-          }
-        } else if (speaker || reply?.remaining.includes(id)) {
-          await this.#ensureIdle(tx, st, t);
-        }
-        if (t.id === direct.id || speaker || reply?.remaining.includes(id)) {
-          if (toggled && !enabled) t.assistantRevision = (t.assistantRevision ?? 0) + 1;
-          else invalidateReplies(st, t, t.id === direct.id ? assistant : undefined);
-        }
-        if (toggled) c.revision++;
-      }
-      if (toggled && !enabled) {
-        const pending = await tx.doc(PendingChatAttachmentsDoc);
-        for (const [key, draft] of Object.entries(pending.messages)) {
-          const target = draft as typeof draft & { workspaceAuthor?: P.WorkspaceAuthor; remaining?: string[] };
-          if (draft.topicId !== direct.id && target.workspaceAuthor?.id !== id && !target.remaining?.includes(id)) continue;
-          await writeDeliveryReceipt(tx, draft.receipt, { topicId: draft.topicId, conversationId: draft.conversationId },
-            "admitted", { error: "workspace_agent_disabled" });
-          delete pending.messages[key];
-        }
-      }
-    }
+    const cancel = changed ? await this.#updateAgentConversations(tx, st, id, direct, assistant,
+      !toggled ? "rebind" : enabled ? "enable" : "disable") : undefined;
     direct.collaboration.enabled = enabled;
     direct.title = name;
     if (avatar) direct.collaboration.avatar = avatar;
@@ -437,7 +456,7 @@ export class WorkspaceCollaboration {
         : !current.mainBrain && previous.defaultModel === current.defaultModel && previous.defaultProvider === current.defaultProvider);
     const update: Update | undefined = changed || consent !== undefined ? [id, before, clone(next), effortOnly] : undefined;
     if (update && !effortOnly) await this.onSystemAgentUpdate?.(tx, id, before, update[2], consent);
-    return { agent: clone(next), updates: update && [update], cancel: toggled && !enabled ? cancel : undefined };
+    return { agent: clone(next), updates: update && [update], cancel };
   }
 
   async saveAgent(input: unknown, ownerId?: string, ctx: Context = BG) {
@@ -450,13 +469,15 @@ export class WorkspaceCollaboration {
     if (input.systemRole !== undefined && (input.systemRole !== requestedId || (!specialist && requestedId !== "kulo"))) invalid();
     if (enabled !== undefined) {
       const alwaysEnabled = requestedId === "kulo" || requestedId === "orchestrator";
-      if (typeof enabled !== "boolean" || (requestedId !== "evolver" && !(alwaysEnabled && enabled))) invalid("只有 Evolver 可以关闭。");
+      if (typeof enabled !== "boolean" || !requestedId) invalid();
+      if (alwaysEnabled && !enabled) invalid("Kulo 和 Orchestrator 必须保持启用。");
     }
     if (consent !== undefined && (requestedId !== "orchestrator" || typeof consent !== "boolean")) invalid();
     const name = workspaceText(input.name, 80, this.#d.redact, true);
     if (["all", "所有人", "全体成员", "全员"].includes(comparableName(name)) || comparableName(name).startsWith("@")) invalid("请更换 Agent 名称。");
-    const instructions = workspaceText(specialist && input.instructions === undefined ? "" : input.instructions, 32000, this.#d.redact);
-    const memory = workspaceText(specialist && input.memory === undefined ? "" : input.memory, 32000, this.#d.redact);
+    const partial = specialist || (enabled !== undefined && requestedId !== "kulo");
+    const instructions = partial && input.instructions === undefined ? undefined : workspaceText(input.instructions, 32000, this.#d.redact);
+    const memory = partial && input.memory === undefined ? undefined : workspaceText(input.memory, 32000, this.#d.redact);
     if (specialist && (instructions || memory)) invalid("系统成员的职责和记忆由主机管理。");
     const result = await this.#d.harness.commit(async (tx): Promise<Edit> => {
       const st = await tx.doc(KuloStateDoc);
@@ -507,16 +528,29 @@ export class WorkspaceCollaboration {
         if (avatar && changedAvatar) bindPresentationAvatarUploads(this.#d.uploads, { avatar }, ownerId);
         return edit;
       }
-      const direct: P.TopicCollaboration = { kind: "direct", members: [id], ...(avatar ? { avatar } : {}), revision: (old ? st.topics?.[old.topicId]?.collaboration?.revision ?? 0 : 0) + 1 };
+      const active = id === "kulo" || (enabled ?? old?.enabled ?? true);
+      const toggled = active !== (old?.enabled !== false);
+      let cancel: Edit["cancel"];
+      const direct: P.TopicCollaboration = {
+        kind: "direct", members: [id], ...(id !== "kulo" && { enabled: active }), ...(avatar && { avatar }),
+        revision: (old ? st.topics?.[old.topicId]?.collaboration?.revision ?? 0 : 0) + 1,
+      };
       let topic: Topic;
       if (old) {
         const previous = own(st.topics, old.topicId);
         if (!previous || previous.deletedAt != null) throw unavailable();
         topic = previous;
-        for (const t of vals(st.topics)) {
-          if (t.deletedAt != null || (t.id !== topic.id && !t.collaboration?.members.includes(id))) continue;
-          await this.#ensureIdle(tx, st, t);
-          invalidateReplies(st, t, t.id === topic.id ? assistant : t.collaboration?.legacyAssistant);
+        if (toggled) {
+          if (topic.archived || topic.collaboration?.kind !== "direct" || topic.collaboration.members.length !== 1 ||
+            topic.collaboration.members[0] !== id) throw unavailable();
+          cancel = await this.#updateAgentConversations(tx, st, id, topic, assistant, active ? "enable" : "disable");
+          if (assistant) topic.assistant = clone(assistant);
+        } else {
+          for (const t of vals(st.topics)) {
+            if (t.deletedAt != null || (t.id !== topic.id && !t.collaboration?.members.includes(id))) continue;
+            await this.#ensureIdle(tx, st, t);
+            invalidateReplies(st, t, t.id === topic.id ? assistant : t.collaboration?.legacyAssistant);
+          }
         }
         topic.collaboration = direct;
         topic.title = id === "kulo" ? `与 ${name} 对话` : name;
@@ -532,19 +566,19 @@ export class WorkspaceCollaboration {
       if (avatar && old?.avatar !== avatar) bindPresentationAvatarUploads(this.#d.uploads, { avatar }, ownerId);
       st.workspaceAgents ??= {};
       const count = st.workspaceMemory?.entries.length;
-      const manual = reconcileWorkspaceEditor(st, id, memory, old?.memory ?? "");
+      const manual = memory === undefined ? old?.memory ?? "" : reconcileWorkspaceEditor(st, id, memory, old?.memory ?? "");
       if ((old?.memory && !manual) || count !== st.workspaceMemory?.entries.length) markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
       st.workspaceAgents[id] = compact({
-        id, name, avatar, topicId: topic.id, revision, assistant, instructions, memory: manual,
+        id, name, avatar, topicId: topic.id, revision, assistant, instructions: instructions ?? old?.instructions ?? "", memory: manual,
         ...(id === "kulo" ? {
           systemRole: "kulo" as const, enabled: true,
           bindingRevision: (main.bindingRevision ?? 1) + Number(!isDeepStrictEqual(main.assistant, assistant)),
-        } : {}),
+        } : { enabled: active, bindingRevision: toggled ? (old?.bindingRevision ?? 0) + 1 : old?.bindingRevision }),
       });
       const updates = id === "kulo" ? await this.syncFollowingAgents(tx) : undefined;
       refreshEffortViews(st, cfg, this.#supportsLiveEffort, [id, ...(updates ?? []).map(u => u[0])]);
       // Private delegation can relay a result before another user message configures the conversation.
-      if (old && assistant?.defaultModel && !assistant.mainBrain && !isDeepStrictEqual(initial, assistant)) {
+      if (old && active && assistant?.defaultModel && !assistant.mainBrain && (toggled || !isDeepStrictEqual(initial, assistant))) {
         const cwd = topic.projectId ? (await tx.doc(KuloProjectsDoc)).projects[topic.projectId]?.workspaceDir : undefined;
         await this.#d.configure(tx, topic.conversationId as D.ConversationId, topic, cwd);
       }
@@ -552,12 +586,13 @@ export class WorkspaceCollaboration {
           (main.assistant?.mainBrain || main.assistant?.defaultProvider !== assistant.defaultProvider || main.assistant?.defaultModel !== assistant.defaultModel)) {
         await startApiContext(tx, topic.conversationId, null);
       }
-      return { agent: workspaceAgentView(st, id === "kulo" ? primary(st, cfg) : clone(st.workspaceAgents[id]!)), updates };
+      return { agent: editorView(st, id === "kulo" ? primary(st, cfg) : clone(st.workspaceAgents[id]!)), updates, cancel };
     }, ctx);
-    if (result.updates?.length) {
+    if (result.updates?.length || result.cancel) {
       const h = this.#d.harness;
       await Promise.all([
-        this.publishSystemAgentChanges(result.updates),
+        this.publishSystemAgentChanges(result.updates ?? []),
+        result.cancel && this.onAgentDisabled?.(result.agent.id),
         result.cancel && this.#d.abortSideQuestions(result.cancel.sideQuestions, BG),
         result.cancel && this.#d.recheckVoiceTargets(),
         ...(result.cancel?.native ?? []).map(cid => this.#d.abortNative?.(cid)),
@@ -583,6 +618,7 @@ export class WorkspaceCollaboration {
         const c = t.collaboration;
         if (t.deletedAt != null || !c?.members.includes(id)) continue;
         await this.#ensureIdle(tx, st, t, true);
+        purgeWorkspaceWatches(st, t.conversationId, id);
         invalidateReplies(st, t);
         if (t.id === agent.topicId) continue;
         c.members = c.members.filter(member => member !== id);
@@ -620,6 +656,8 @@ export class WorkspaceCollaboration {
       const directoriesChanged = !isDeepStrictEqual(clone(c.directories ?? []), directories);
       if (members.length === c.members.length && c.adminId === admin && !directoriesChanged) continue;
       await this.#ensureIdle(tx, st, t, directoriesChanged);
+      if (directoriesChanged) purgeWorkspaceWatches(st, t.conversationId);
+      else for (const id of c.members) if (!members.includes(id)) purgeWorkspaceWatches(st, t.conversationId, id);
       c.members = members;
       if (admin) c.adminId = admin;
       else delete c.adminId;
@@ -675,7 +713,7 @@ export class WorkspaceCollaboration {
       const members = workspaceMembers(input.members === undefined ? previous?.members ?? inheritedMembers ?? ["kulo"] : input.members, st, parent);
       for (const id of members) if (!previous?.members.includes(id)) assertWorkspaceAgentEnabled(st, id);
       const adminId = parent
-        ? (inherited?.adminId && members.includes(inherited.adminId) && isWorkspaceAgentEnabled(st, inherited.adminId) ? inherited.adminId : undefined)
+        ? (inherited?.adminId && members.includes(inherited.adminId) ? inherited.adminId : undefined)
         : selectAdmin(input.adminId === undefined ? previous?.adminId : input.adminId, members);
       if (adminId && adminId !== previous?.adminId) assertWorkspaceAgentEnabled(st, adminId);
       const avatar = workspaceAvatar(input.avatar, previous?.avatar);
@@ -705,6 +743,8 @@ export class WorkspaceCollaboration {
         if (!selectionChanged && legacyAssistant) collab.legacyAssistant = clone(legacyAssistant);
         if (directoriesChanged || selectionChanged || previous?.note !== collab.note || !previous) {
           await this.#ensureIdle(tx, st, t, directoriesChanged);
+          if (directoriesChanged) purgeWorkspaceWatches(st, t.conversationId);
+          else for (const id of previous?.members ?? []) if (!members.includes(id)) purgeWorkspaceWatches(st, t.conversationId, id);
           // A classic conversation keeps its explicit AI until the owner changes
           // the participants. Merely editing a title or TOPIC.md cannot replace it.
           invalidateReplies(st, t, selectionChanged ? undefined : t.assistant);

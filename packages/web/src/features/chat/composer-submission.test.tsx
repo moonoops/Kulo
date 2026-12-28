@@ -1,5 +1,5 @@
 import { act, useRef, useState } from "react";
-import { formatSideQuestionInsertDraft, type ChatAttachment, type ClientToHubMessage, type ProjectView, type TopicSummary } from "@kulo/protocol";
+import { formatSideQuestionInsertDraft, type ChatAttachment, type ClientToHubMessage, type LiveStreamState, type ProjectView, type TopicSummary } from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { makeSettings, makeTopic } from "../../../test/helpers/fixtures";
@@ -41,6 +41,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     initialOutbox?: ReliableOutboxRecord[];
     loadingSettings?: boolean;
     member?: string;
+    live?: LiveStreamState;
     project?: ProjectView;
     targetDeviceId?: string;
     captureSeenSpeech?: () => number[];
@@ -55,12 +56,14 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     let shellRenders = 0;
     let actionError: string | null = null;
     let convApi!: ReturnType<typeof useConversationState>;
+    let setConversationLoaded!: (loaded: boolean) => void;
     let subApi!: ReturnType<typeof useChatSubmission>;
     let setMembership!: (id: string) => void;
     let setOutboxExternal!: (next: ReliableOutboxRecord[]) => void;
     let setProjectExternal!: (next: ProjectView) => void;
 
     const clearError = vi.fn();
+    const sendWsWithAck = vi.fn(async (_input: ClientToHubMessage) => ({}));
     const waitForQueuedAck = vi.fn(async () => ({}));
     const enqueueWs = vi.fn(async (envelope: ClientToHubMessage, metadata?: unknown) => {
       enqueued.push({ envelope, metadata });
@@ -83,6 +86,9 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     function Harness() {
       shellRenders++;
       const [topics, setTopics] = useState<TopicSummary[]>(opts.project || opts.member ? [rootTopic, activeTopic] : [rootTopic]);
+      const [activeTopicId, selectTopic] = useState(activeTopic.id);
+      const [conversationLoaded, setLoaded] = useState(true);
+      setConversationLoaded = setLoaded;
       setMembership = id => setTopics([rootTopic, team(id, 2)]);
       const [activeProject, setProject] = useState(opts.project);
       setProjectExternal = setProject;
@@ -100,28 +106,29 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         settings: opts.loadingSettings ? null : makeSettings(),
         outboxReady: true,
         deliveryScope: "scope-1",
-        activeTopicId: activeTopic.id,
+        activeTopicId,
         topics,
         setTopics,
         projects: activeProject ? [activeProject] : [],
         messages: [],
         assistantItems: [], tickets: [],
         newMessageIds: new Set<number>(),
-        conversationLoaded: true,
+        conversationLoaded,
         canLoadHistory: false,
         historyLoading: false,
         showProcess: false,
-        live: { busy: false, activeTools: [], queuedCount: 0 },
+        live: opts.live ?? { busy: false, activeTools: [], queuedCount: 0 },
+        subscriptionsReady: true,
         lastError: null,
         outboxRecords,
         clearError,
-        selectTopic: vi.fn(),
+        selectTopic,
         enqueueWs,
         retryQueuedWs: vi.fn(),
         waitForQueuedAck,
         removeAcceptedWs: vi.fn(async () => {}),
         discardFailedWs,
-        sendWsWithAck: vi.fn(async () => ({})),
+        sendWsWithAck,
         loadEarlierMessages: vi.fn(async () => {}),
       } as unknown as HubConnection;
 
@@ -174,6 +181,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
           connected
           canQueueMessages
           allowVoice={false}
+          busy={hub.live.busy} onAbort={conv.abort}
           conversationKey="topic:root:1"
           onSubmit={() => void sub.submitMessage()}
         />
@@ -230,6 +238,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
     return {
       enqueued,
+      sendWsWithAck,
       discarded,
       textarea,
       typeText,
@@ -238,6 +247,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       getShellRenders: () => shellRenders,
       getActionError: () => actionError,
       getConv: () => convApi,
+      setLoaded: (loaded: boolean) => act(() => setConversationLoaded(loaded)),
       getSub: () => subApi,
       setProject: (next: ProjectView) => act(() => setProjectExternal(next)),
       replaceMember: (id: string) => act(() => setMembership(id)),
@@ -249,6 +259,50 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       },
     };
   }
+
+  it("centers a newly created conversation while awaiting its first snapshot only", async () => {
+    const h = await mountWorkbench({ member: "coder" });
+    await h.setLoaded(false);
+    await act(async () => h.getConv().openTopic("root"));
+    expect(h.getConv().sceneReady).toBe(false);
+    await act(async () => h.getConv().openTopic("team", "created"));
+    expect(h.getConv().submissionSlice.activeTopicId).toBe("team");
+    expect(h.getConv().sceneReady).toBe(true);
+    await h.setLoaded(true);
+    expect(h.getConv().sceneReady).toBe(true);
+    await h.setLoaded(false);
+    expect(h.getConv().sceneReady).toBe(false);
+  });
+
+  it("keeps the composer available, targeting controls only at the chosen execution", async () => {
+    const busy = { busy: true, activeTools: [], queuedCount: 0 };
+    const a = { ...busy, author: { id: "kulo", name: "Kulo" }, workspaceTurnId: "turn-a" };
+    const b = { ...busy, author: { id: "coder", name: "Coder" }, workspaceTurnId: "turn-b" };
+    const failed = { ...b, busy: false, runFailure: { reason: "interrupted" }, workspaceTurnId: "turn-c" };
+    const h = await mountWorkbench({ member: "coder", live: { ...a, workspaceTurns: [a, b, failed] } });
+    expect(h.getConv().abort).toBeUndefined();
+    expect(dom.q('[aria-label="停止生成"]')).toBeNull();
+    await h.typeText("@Coder 再核一下报名人数");
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({ type: "chat.send", topicId: "team", workspaceMentions: [{ id: "coder" }] });
+    const control = h.getConv().msgListProps.onWorkspaceControl;
+    await control("chat.abort", "turn-b");
+    await control("chat.retry", "turn-c");
+    await expect(control("chat.abort", "expired")).rejects.toThrow();
+    expect(h.sendWsWithAck.mock.calls.map(([msg]) => msg)).toEqual([
+      { type: "chat.abort", topicId: "team", expectedConversationId: 3, expectedWorkspaceTurnId: "turn-b" },
+      { type: "chat.retry", topicId: "team", expectedConversationId: 3, expectedWorkspaceTurnId: "turn-c" },
+    ]);
+  });
+
+  it("keeps a single stop bound to the foreground turn even with a stale legacy projection", async () => {
+    const active = { busy: true, activeTools: [], queuedCount: 0, author: { id: "coder", name: "Coder" }, workspaceTurnId: "new" };
+    const h = await mountWorkbench({ member: "coder", live: { ...active, workspaceTurnId: "old", workspaceTurns: [active] } });
+    await dom.press(dom.named("停止生成"));
+    expect(h.sendWsWithAck).toHaveBeenCalledWith({
+      type: "chat.abort", topicId: "team", expectedConversationId: 3, expectedWorkspaceTurnId: "new",
+    });
+  });
 
   const project: ProjectView = {
     id: "p", name: "Alpha", deviceId: "mac", deviceName: "Mac", directoryId: "d", workspaceDir: "/projects/a",

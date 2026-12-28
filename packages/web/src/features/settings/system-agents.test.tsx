@@ -522,9 +522,9 @@ describe("built-in specialist Agents", () => {
       { index: 0, checked: true, disabled: true },
       { index: 1, checked: true, disabled: true },
       { index: 2, checked: false, disabled: false },
-      { index: 3, checked: true, disabled: true },
-      { index: 4, checked: true, disabled: true },
-      { index: 5, checked: true, disabled: true },
+      { index: 3, checked: true, disabled: false },
+      { index: 4, checked: true, disabled: false },
+      { index: 5, checked: true, disabled: false },
     ]);
     expect(named("设置 Evolver", "button", table).closest("td")).toBe(rows[5].children[3]);
     await click("设置 Evolver");
@@ -543,7 +543,7 @@ describe("built-in specialist Agents", () => {
     const switches = qa<HTMLInputElement>('[role="switch"]', list);
     expect(switches).toHaveLength(all.length);
     for (const sw of switches) expect(sw.closest("button")).toBeNull();
-    for (const label of ["Kulo 始终启用", "管家 始终启用", "Evolver 始终启用"]) {
+    for (const label of ["Kulo 始终启用", "管家 始终启用"]) {
       const input = named(label, "label", list).querySelector<HTMLInputElement>('input[role="switch"]')!;
       expect(input.checked).toBe(true);
       expect(input.disabled).toBe(true);
@@ -556,6 +556,24 @@ describe("built-in specialist Agents", () => {
     expect(calls.filter(c => c.method === "POST").map(c => c.body)).toEqual([{ id: "evolver", revision: 5, name: "复盘", enabled: false }]);
     await click("设置 复盘");
     expect(ctx.editAgent).toHaveBeenCalledExactlyOnceWith("evolver");
+  });
+
+  it.each([true, false])("toggles a custom Agent by identity without posting private documents (enabled=%s)", async enabled => {
+    catalog.setScope("specialist-" + ++scenario);
+    const agent = { ...ordinary, enabled };
+    const ctx = context([planner, reviewer, agent]);
+    const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["POST " + agentsPath]: { ...agent, enabled: !enabled } });
+    await mount(<CollaborationContext.Provider value={ctx}>
+      <AgentsModule settings={settings} connected />
+    </CollaborationContext.Provider>);
+    const input = named("启用 Evolver", "label").querySelector<HTMLInputElement>('input[role="switch"]')!;
+    expect(input.disabled).toBe(false);
+    expect(input.checked).toBe(enabled);
+    await toggleSwitch("启用 Evolver");
+    expect(ctx.editAgent).not.toHaveBeenCalled();
+    expect(calls.filter(c => c.method === "POST").map(c => c.body)).toEqual([
+      { id: "custom", revision: 5, name: "Evolver", enabled: !enabled },
+    ]);
   });
 
   it.each([kulo, planner, reviewer, ordinary])("shows SOUL.md before AGENT.md only for Kulo and omits legacy navigation for $id", async agent => {

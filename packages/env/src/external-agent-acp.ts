@@ -19,7 +19,7 @@ export interface AcpFlavorSpec {
   readonly macAppPaths?: (h: string) => readonly string[]; readonly extraToolDirs?: (h: string) => readonly string[];
   readonly approvedEnvKeys?: readonly string[]; readonly readableSkillSubdirs?: readonly string[];
   readonly initializeMeta?: Record<string, unknown>; readonly cancelMeta?: Record<string, unknown>;
-  readonly initializeTimeoutMs?: number; readonly modelAdvertisementGraceMs?: number;
+  readonly modelAdvertisementGraceMs?: number;
   readonly supportsHttpMcpWithoutCap?: boolean; readonly closeSessionOnWarmRelease?: boolean;
   readonly disableWarmPoolWithMcp?: boolean; readonly capabilityHints?: AgentCapabilityHints;
   readonly probeInitializeOnly?: boolean; readonly preferSetSessionModel?: boolean;
@@ -280,7 +280,7 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
   grok: fl("grok", "grok", ["agent", "stdio"], {
     readOnlyArgs: ["--permission-mode", "default", "agent", "stdio"], probeArgs: ["agent", "stdio"],
     approvedEnvKeys: ["XAI_API_KEY"], dirs: [".grok/bin"], readableSkillSubdirs: [".grok/skills", ".grok/rules"],
-    initializeMeta: { clientType: "extension" }, cancelMeta: { cancelTrigger: "ctrl_c" }, initializeTimeoutMs: 25_000,
+    initializeMeta: { clientType: "extension" }, cancelMeta: { cancelTrigger: "ctrl_c" },
     probeInitializeOnly: true, preferSetSessionModel: true, xaiPromptCompletionFallback: true,
     sessionLoadReplayIdleReadiness: true, detectAuth: detectGrokAuthenticated,
     capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: false, posture: "isolated_brain" },
@@ -322,7 +322,6 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
       ...hp(h, ["Applications/Hermes Agent.app/Contents/Resources/agent-payload/bin/hermes-acp"]),
     ],
     readableSkillSubdirs: [".hermes/skills", ".agents/skills"],
-    initializeTimeoutMs: 25_000,
     supportsHttpMcpWithoutCap: true,
     // Keep warm pool disabled with MCP: hermes-acp stores MCP servers in a process-global registry
     // (`tools/mcp/manager.py:_select_new_servers`), ignores re-registration for an existing server name,
@@ -337,7 +336,6 @@ export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
   }),
   openclaw: fl("openclaw", "openclaw", ["acp"], {
     readableSkillSubdirs: [".openclaw/skills", ".agents/skills"],
-    initializeTimeoutMs: 20_000,
     capabilityHints: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
   }),
 };

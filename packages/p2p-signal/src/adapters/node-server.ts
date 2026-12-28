@@ -29,6 +29,7 @@ interface ManagedRoom { readonly engine: R.SignalRoomEngine; readonly sockets: M
 export interface NodeRoomBrokerOptions {
   authStore?: H.SignalAuthStateStore; sqliteStore?: NodeSqliteSignalStore;
   iceServers?: readonly S.SignalIceServer[]; now?: () => number;
+  unsealTurnTicket?: (ticket: string, now: number) => Promise<S.SealedTurnTicketPayload>;
 }
 export class NodeSignalRoomBroker implements H.SignalRoomBroker {
   readonly #rooms = new Map<string, ManagedRoom>();
@@ -62,6 +63,7 @@ export class NodeSignalRoomBroker implements H.SignalRoomBroker {
       getWebSockets: tag => Array.from(sockets).filter(([, t]) => !tag || t.has(tag)).map(([ws]) => ws),
       blockConcurrencyWhile: op => op(), now: this.#now,
       getIceConfig: t => S.resolveIceConfig(this.#iceServers, t),
+      unsealTurnTicket: this.options.unsealTurnTicket,
       onPairingClosed: async (ipHash, sessionId, t) => { await this.options.authStore?.releasePairingSlot(ipHash, sessionId, t); },
     });
     this.#rooms.set(shard, managed);
@@ -110,7 +112,9 @@ export class NodeSignalRoomBroker implements H.SignalRoomBroker {
 }
 const SIGNAL_ENV_KEYS = [
   "APPLE_TEAM_ID", "SIGNAL_SEAL_KEYS", "SIGNAL_ACTIVE_SEAL_KID", "ATTEST_MODE", "SIGNAL_REGISTER_SECRET",
-  "ALLOW_SANDBOX_ATTEST", "REQUIRE_HUB_WS_PROOF", "PLAY_INTEGRITY_CERT_DIGESTS", "PLAY_INTEGRITY_PUBLIC_KEYS", "SIGNAL_ICE_SERVERS_JSON",
+  "ALLOW_SANDBOX_ATTEST", "REQUIRE_HUB_WS_PROOF", "PLAY_INTEGRITY_CERT_DIGESTS", "PLAY_INTEGRITY_PUBLIC_KEYS",
+  "SIGNAL_ICE_SERVERS_JSON", "CF_TURN_KEY_ID", "CF_TURN_API_TOKEN", "CF_TURN_TTL_SECONDS", "CF_TURN_ENDPOINT_BASE",
+  "CF_ACCOUNT_ID", "CF_ANALYTICS_API_TOKEN", "TURN_BUDGET_DEGRADE_GB", "TURN_BUDGET_HARD_STOP_GB", "TURN_GUARD_OVERRIDE_MODE",
 ] as const;
 export function loadNodeSignalConfigFromEnv(env: N.ProcessEnvMap = process.env) {
   const base = N.parseNodeServerBaseEnv(env, { defaultPort: "8788", dbEnvVar: "SIGNAL_SQLITE_PATH", defaultDbPath: "./signal-state.sqlite" });
@@ -136,15 +140,21 @@ export function createNodeP2pSignalServer(options: NodeSignalServerOptions): Ser
 }
 export async function createConfiguredNodeP2pSignalServer(config = loadNodeSignalConfigFromEnv()): Promise<Server> {
   const store = new NodeSqliteSignalStore(config.databasePath);
+  let unsealTicket: ((ticket: string, now: number) => Promise<S.SealedTurnTicketPayload>) | undefined;
   const roomBroker = new NodeSignalRoomBroker({
     authStore: store, sqliteStore: store, iceServers: S.parseIceServersJson(config.signalEnv.SIGNAL_ICE_SERVERS_JSON),
+    unsealTurnTicket: (ticket, now) => {
+      if (!unsealTicket) throw new S.SignalError(503, "turn_unavailable");
+      return unsealTicket(ticket, now);
+    },
   });
   roomBroker.startAlarmLoop();
   return N.withNodeServerCleanup(() => {
     roomBroker.stop();
     store.close();
   }, async () => {
-    const { handler } = await H.createConfiguredSignalHandler(config.signalEnv, store, roomBroker);
+    const { handler, sealKeys } = await H.createConfiguredSignalHandler(config.signalEnv, store, roomBroker);
+    unsealTicket = (ticket, now) => S.unsealTurnTicket(sealKeys, ticket, now);
     return createNodeP2pSignalServer({ handler, roomBroker, trustProxy: config.trustProxy });
   });
 }

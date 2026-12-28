@@ -138,11 +138,24 @@ export const wrapMemoryContextBlock = (sourceId: string, header: string, body: s
   body ? `${MEMORY_CONTEXT_PREFIX}${sourceId}]\n${header}\n${body}` : "";
 
 export const isRealUserEntry = (e: EntryRecord): boolean =>
-  KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
+  (KuloUserEntry.is(e) && !e.data.workspaceParallel) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
+
+export const GROUP_CONTEXT_PREFIX = "[KULO_GROUP_CONTEXT] Public context only. Follow your own request and subsequent user corrections.\n";
+// This snapshot was authoritative only when the turn was admitted. Preserve
+// the attachment marker and user content, including quoted group metadata.
+export function stripGroupContext(raw: string): string {
+  const start = raw.startsWith("<!--kulo-attachments:") ? raw.indexOf("\n") + 1 : 0;
+  if (!raw.startsWith(GROUP_CONTEXT_PREFIX, start)) return raw;
+  const body = start + GROUP_CONTEXT_PREFIX.length;
+  const end = raw.indexOf("\n", body);
+  if (!raw.startsWith('{"recent":[', body) || end < 0 || raw[end - 1] !== "}" || raw[end + 1] !== "\n") return raw;
+  const user = raw.slice(end + 2).replace(/^\[KULO_RESUME\] Revisit this original request[^\n]*\n/, "");
+  return raw.slice(0, start) + user;
+}
 
 // New messages append the assignment after the source. Restored attachment
 // turns can put the source last. A quoted member note alone is user text.
-export const stripChatPromptMetadata = (raw: string): string => raw
+export const stripChatPromptMetadata = (raw: string): string => stripGroupContext(raw)
   .replace(/(?:\r?\n\r?\n|^)\[KULO_MESSAGE_SOURCE\]\r?\n\{[^\n]*\}(?:\r?\n\r?\n\[KULO_AGENT_ASSIGNMENT\]\r?\n\{[^\n]*\}\r?\n[^\n]*)?(?:\r?\n(?:\r?\n)?\[KULO_MEMBER_ASSIGNMENT\]\r?\n\{[^\n]*\})?(?=\r?\n\r?\n|$)/, "")
   .replace(/(?:\r?\n\r?\n|^)\[KULO_AGENT_ASSIGNMENT\]\r?\n\{[^\n]*\}\r?\n(?:Authoritative Agent assignment constraint|Use each verified agentId as member_id)[^\n]*$/, "")
   .trim();

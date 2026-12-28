@@ -17,7 +17,7 @@ export interface CollaborationContextValue {
   editAgent: (id?: string, tab?: "basic" | "soul" | "instructions" | "memory") => void;
   editTopic: (id?: string, parentId?: string) => void;
   editLegacyModel?: (topic: TopicSummary) => void;
-  openTopic: (id: string) => void;
+  openTopic: (id: string, source?: "created") => void | Promise<void>;
 }
 
 export const CollaborationContext = createContext<CollaborationContextValue>({

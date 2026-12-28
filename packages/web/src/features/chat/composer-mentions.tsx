@@ -4,26 +4,27 @@ import {
 } from "react";
 import type { WorkspaceEffortMember } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
-import { insertMention, mentionChoices, mentionView, readMentionEdit, readMentionHistory, rememberMentionLabels, type MentionView } from "./composer-mentions-text";
+import { insertMention, mentionChoices, mentionPreedit, mentionView, readMentionEdit, readMentionHistory, rememberMentionLabels, type MentionView } from "./composer-mentions-text";
 import { MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import "./composer-mentions.css";
 
 const empty: WorkspaceEffortMember[] = [];
 type Input = HTMLTextAreaElement;
 type Caret = { text: string; start: number; end: number; direction?: Input["selectionDirection"] };
+type MentionDisplay = ReturnType<typeof mentionPreedit>;
 
 function readSelection(el: Input, view: MentionView): Caret {
   return { text: view.raw, start: view.rawIndex(el.selectionStart), end: view.rawIndex(el.selectionEnd), direction: el.selectionDirection };
 }
 
-function MentionLayer({ view, layer }: { view: MentionView; layer: RefObject<HTMLDivElement | null> }) {
+function MentionLayer({ view, layer }: { view: MentionDisplay; layer: RefObject<HTMLDivElement | null> }) {
   return (
     <div ref={layer} className="kulo-mention-layer kulo-composer-input pointer-events-none absolute inset-0 select-none overflow-hidden">
       {view.marks.map(({ id, from, to }, i) => (
         <Fragment key={id + ":" + i}>
           <span aria-hidden="true">{view.value.slice(view.marks[i - 1]?.to ?? 0, from)}</span>
           <MemberEffortMenu agentId={id} inlineText className="kulo-mention-target">
-            <span className="text-accent">{view.value.slice(from, to)}</span>
+            <span className="kulo-mention-label">{view.value.slice(from, to)}</span>
           </MemberEffortMenu>
         </Fragment>
       ))}
@@ -45,7 +46,7 @@ export function useComposerMentions(
   const caret = useRef<Caret | undefined>(undefined);
   const [search, setSearch] = useState<{ text: string; at: number; index: number; key?: string }>();
   const composing = useRef<MentionView | undefined>(undefined);
-  const [composition, setComposition] = useState<string>();
+  const [composition, setComposition] = useState<MentionDisplay>();
   const nativeEdit = useRef<{ text: string; caret: number; expected: string } | undefined>(undefined);
   const labels = useRef(new Map<string, number>());
   const editStart = useRef<number | undefined>(undefined);
@@ -53,8 +54,8 @@ export function useComposerMentions(
     ? mentionChoices(raw, search.at, members) : undefined;
   const selected = choices ? Math.min(search!.index, choices.options.length - 1) : 0;
   const optionId = (i: number) => id + "-" + i;
-  const value = composition ?? view.value;
-  const highlighted = active && composition === undefined && !!view.marks.length;
+  const display = composition ?? view;
+  const highlighted = active && !!display.marks.length;
   const dismiss = () => setSearch(undefined);
 
   function syncScroll() {
@@ -73,7 +74,7 @@ export function useComposerMentions(
   }, [conversationKey]);
 
   useLayoutEffect(() => {
-    const el = input.current, layer = mirror.current;
+    const el = input.current;
     if (!el || composing.current) return;
     if (active) rememberMentionLabels(labels.current, view);
     if (caret.current?.text === raw) {
@@ -82,7 +83,11 @@ export function useComposerMentions(
       if (a !== el.selectionStart || b !== el.selectionEnd) el.setSelectionRange?.(a, b, direction);
     }
     if (!active) caret.current = undefined;
-    if (!layer) return;
+  }, [active, view, composition, input]);
+
+  useLayoutEffect(() => {
+    const el = input.current, layer = mirror.current;
+    if (!el || !layer) return;
     const fit = () => {
       const style = getComputedStyle(el);
       layer.style.width = el.clientWidth + "px";
@@ -96,7 +101,7 @@ export function useComposerMentions(
     const observer = new ResizeObserver(fit);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [active, view, composition, input]);
+  }, [highlighted, display.value, input]);
 
   useLayoutEffect(() => {
     if (!choices) return;
@@ -142,7 +147,7 @@ export function useComposerMentions(
     const el = e.target;
     if (!active) return update(el.value);
     const native = e.nativeEvent as InputEvent;
-    if (composing.current) setComposition(el.value);
+    if (composing.current) setComposition(mentionPreedit(composing.current, el.value, el.selectionEnd));
     const command = nativeEdit.current?.expected === el.value ? nativeEdit.current : undefined;
     nativeEdit.current = undefined;
     const edit = command ?? (native.inputType?.startsWith("history")
@@ -232,7 +237,7 @@ export function useComposerMentions(
     if (!active) return;
     dismiss();
     composing.current = view;
-    setComposition(view.value);
+    setComposition(view);
   }
 
   function endComposition() {
@@ -246,7 +251,7 @@ export function useComposerMentions(
   }
 
   return {
-    active, value, onChange, handleKey, startComposition, endComposition, saving: enabled && efforts.busy,
+    active, value: display.value, onChange, handleKey, startComposition, endComposition, saving: enabled && efforts.busy,
     inputProps: !active ? {} : {
       "aria-autocomplete": "list" as const,
       "aria-controls": choices ? id : undefined,
@@ -259,7 +264,7 @@ export function useComposerMentions(
       },
     },
     layer: active && <>
-      {highlighted && <MentionLayer layer={mirror} view={view} />}
+      {highlighted && <MentionLayer layer={mirror} view={display} />}
       {choices && (
         <ul role="listbox" id={id} aria-label={t("选择成员", "Mention a member")}
           className="kulo-mention-choices kulo-list-surface scrollbar absolute start-0 z-10 overflow-y-auto p-1 text-sm">

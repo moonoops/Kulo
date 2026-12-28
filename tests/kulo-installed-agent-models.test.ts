@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
@@ -379,6 +380,24 @@ describe("installed Agent routing", () => {
     expect((await hub.ambientModel.status()).running).toBe(false);
     await expect(hub.ambientModel.completeZeroToolJson(query)).rejects.toThrow();
     expect(calls).toHaveLength(2);
+  });
+
+  it("keeps installed Pi timeout classification and progress in a single routing attempt", async () => {
+    const { hub, save, send, stateDir } = await fixture();
+    await save("orchestrator", choice(pi), true);
+    const input = { ...query, diagnosticPurpose: "group_routing", throwOnFailure: true, diagnosticRequestId: "private-id" };
+    send.mockRejectedValueOnce(Object.assign(new Error("private-error"), { code: "idle_timeout", firstResponseMs: 128 }));
+    await expect(hub.ambientModel.completeDedicatedBackgroundJson(input)).rejects.toMatchObject({ code: "idle_timeout" });
+    expect((await hub.ambientModel.status()).running).toBe(true);
+    send.mockResolvedValueOnce({ type: "model_completion", modelId: pi.models[0]!.id, text: "private-answer", firstResponseMs: 64 });
+    expect(await hub.ambientModel.completeDedicatedBackgroundJson(input)).toBe("private-answer");
+    const rows = readFileSync(join(stateDir, "background-inference.jsonl"), "utf8").trim().split("\n")
+      .map(s => JSON.parse(s)).filter(r => r.purpose === "group_routing");
+    expect(rows.map(r => r.result)).toEqual(["started", "idle_timeout", "started", "ok"]);
+    expect(rows[1]).toMatchObject({ provider: "acp:pi", effort: "medium", firstResponseMs: 128, id: rows[0].id });
+    expect(rows[3]).toMatchObject({ firstResponseMs: 64, id: rows[2].id });
+    expect(JSON.stringify(rows)).not.toContain("private-");
+    expect(send.mock.lastCall![1]).not.toHaveProperty("diagnosticRequestId");
   });
 
   it("revokes the background grant on client verification or explicit pause and rejects offline devices", async () => {

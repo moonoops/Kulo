@@ -17,7 +17,8 @@ import {
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
-import { workspaceAuthor, workspaceMember } from "./workspace-context.js";
+import { workspaceAuthor, workspaceMember, workspaceTopic } from "./workspace-context.js";
+import { registerWorkspaceRun } from "./workspace-run-state.js";
 import { KuloSettingsDoc } from "./settings.js";
 import {
   prepareSequentialAssignmentAdvanceInTx,
@@ -25,6 +26,7 @@ import {
   type SequentialAdvanceHost,
 } from "./workspace-workflow.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
+import { workspaceTicketSource } from "./workspace-ticket-source.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import { computeDeliverableRevision, isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
@@ -75,7 +77,7 @@ async function collectReadyPeers(tx: Tx, st: S.KuloDurableState, cur: P.TicketRe
   const cid = cur.originConversationId!;
   const ordered = st.workspaceReplies?.[cid]?.remaining.length;
   if (cur.relayAssistant?.mainBrain) {
-    const current = st.topics?.[st.conversationToTopic?.[cid] ?? ""]?.assistant ?? (await tx.doc(KuloSettingsDoc)).model;
+    const current = workspaceTopic(st, cid)?.assistant ?? (await tx.doc(KuloSettingsDoc)).model;
     if (isDetachedOwner(cid, current, cur.relayAssistant)) return others;
   }
   const group = workerRelayGroup(cur);
@@ -170,6 +172,12 @@ export async function deliverWorkerRelay(
       const until = Math.max(receipt.batchUntil ?? 0, ordinaryRelayRetryAt(st, originConvId, now) ?? 0);
       if (until > now) { retryAt = until; return; }
     }
+    // The model may be idle while its public answer is still being committed.
+    // Keep this relay pending until the prior answer has its own durable link.
+    const active = st.workspaceRuns?.[originConvId];
+    if (active && !active.failed) { retryAt = rt.now() + 500; return; }
+    const source = await workspaceTicketSource(tx, st, cur);
+    if (st.workspaceLanes?.[originConvId] && !source) { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
     const handover = cur.memberExecution ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
     if (handover === "busy") { retryAt = rt.now() + 500; return; }
     if (handover === "withheld") { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
@@ -250,6 +258,7 @@ export async function deliverWorkerRelay(
         data: compact({
           ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter, cur.memberExecution?.authorThinkingLevelOverride, cur.memberExecution?.authorThinkingLevelLabel) } }),
           requestId, ticketId, runEpoch: cur.runEpoch, relayKey: key, deliverableRevision: primaryDelivRev,
+          workspaceSourceEntryId: source?.sourceEntryId,
           voiceReply, combinedMembers, ordinaryRelay: ordinary || undefined,
           title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
           pendingAssets: pendingAssets.length ? pendingAssets : undefined,
@@ -258,7 +267,10 @@ export async function deliverWorkerRelay(
         }),
       },
     }, rt.now());
-    if (submitted.submissionId !== undefined) await handover?.();
+    if (submitted.submissionId !== undefined) {
+      await handover?.();
+      if (source) registerWorkspaceRun(st, originConvId, source.sourceEntryId, +submitted.submissionId);
+    }
     acpRelay = submitted.acpRelay;
     submittedToChat = submitted.submissionId !== undefined;
     const queuedInPaused = !submittedToChat && Boolean(st.pausedChats?.[String(originConvId)]?.some((draft) => draft.requestId === requestId));

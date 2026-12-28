@@ -12,6 +12,8 @@ import {
 
 const DEV_ID = "Developer ID Application:";
 const VAULT_HELPER_ID = "io.kulo.connection-vault-helper";
+export const DEFAULT_APPLE_NOTARY_PROFILE = "kulo-notary";
+const NOTARY_KEYCHAIN_ACCT_PREFIX = "com.apple.gke.notary.tool.saved-creds.";
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 export const MAC_APP_ENTITLEMENTS_PATH = join(SCRIPTS_DIR, "entitlements", "mac-app.entitlements.plist");
 export const MAC_RUNTIME_ENTITLEMENTS_PATH = join(SCRIPTS_DIR, "entitlements", "mac-runtime.entitlements.plist");
@@ -246,6 +248,32 @@ export function resolveAppleNotaryAuth(opts = {}) {
   return null;
 }
 
+export async function hasLocalAppleNotaryProfile(profile = DEFAULT_APPLE_NOTARY_PROFILE, opts = {}) {
+  if (process.platform !== "darwin" || !profile) return false;
+  const exec = opts.run ?? run;
+  const args = ["find-generic-password", "-a", `${NOTARY_KEYCHAIN_ACCT_PREFIX}${profile}`];
+  const keychain = (opts.keychain ?? "").trim();
+  if (keychain) args.push(keychain);
+  try {
+    await exec("/usr/bin/security", args, { timeout: 5_000, maxBuffer: 64 * 1024 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveEffectiveAppleNotaryAuth(opts = {}) {
+  const direct = resolveAppleNotaryAuth(opts);
+  if (direct) return direct;
+  if (opts.disableAutoKeychainProfile || (opts.env !== undefined && opts.hasKeychainProfile === undefined)) return null;
+  if (process.platform !== "darwin" && opts.hasKeychainProfile === undefined) return null;
+  const env = opts.env ?? process.env;
+  const profile = (opts.defaultProfile ?? DEFAULT_APPLE_NOTARY_PROFILE).trim();
+  const keychain = (opts.keychain ?? env.KULO_APPLE_NOTARY_KEYCHAIN ?? "").trim();
+  const exists = await (opts.hasKeychainProfile ?? hasLocalAppleNotaryProfile)(profile, { keychain, run: opts.run });
+  return exists ? { mode: "keychain-profile", profile, autoDetected: true, ...(keychain ? { keychain } : {}) } : null;
+}
+
 export async function verifyMacGatekeeper(targetPath, opts = {}) {
   const exec = opts.run ?? run;
   const spctlArgs = targetPath.endsWith(".dmg")
@@ -255,10 +283,10 @@ export async function verifyMacGatekeeper(targetPath, opts = {}) {
 }
 
 export async function notarizeMacArtifact(targetPath, opts = {}) {
-  const auth = resolveAppleNotaryAuth(opts);
+  const auth = await resolveEffectiveAppleNotaryAuth(opts);
   if (!auth) {
     if (opts.requireNotarize) {
-      throw new Error("缺少 Apple 公证凭据（请配置 KULO_APPLE_API_KEY_ID / KULO_APPLE_API_ISSUER_ID / KULO_APPLE_API_KEY_P8，或设置 KULO_APPLE_NOTARY_PROFILE）。");
+      throw new Error("缺少 Apple 公证凭据（请配置 KULO_APPLE_API_KEY_ID / KULO_APPLE_API_ISSUER_ID / KULO_APPLE_API_KEY_P8，或在本机钥匙串保存 kulo-notary / 设置 KULO_APPLE_NOTARY_PROFILE）。");
     }
     return false;
   }
@@ -347,6 +375,9 @@ export async function verifyMacApp(bundle, opts = {}) {
 export async function packageMacApp(opts = {}) {
   check(process.platform === "darwin", "当前 macOS 打包仅支持在 macOS 上运行。");
   const requireNotarize = Boolean(opts.requireNotarize);
+  const skipNotarize = Boolean(opts.skipNotarize) || process.env.KULO_SKIP_NOTARIZE === "1";
+  check(!(requireNotarize && skipNotarize), "不能同时启用 --require-notarize 与 --skip-notarize。");
+  const allowNotarize = opts.notarize !== false && !skipNotarize;
   const resolved = await resolveMacSignIdentity({ signIdentity: opts.signIdentity });
   if (requireNotarize && !resolved.label.startsWith(DEV_ID)) {
     throw new Error("启用了强制公证（--require-notarize），但未找到 Developer ID Application 签名证书。");
@@ -389,15 +420,15 @@ export async function packageMacApp(opts = {}) {
       console.log(`已构建：${bundle}（签名：${signedLabel}）`);
       if (signed.identity === "-") {
         console.warn("提示：当前使用 ad-hoc 临时签名；配置本机签名证书或 KULO_MAC_SIGN_IDENTITY 可保留系统权限。");
-      } else if (signed.label.startsWith(DEV_ID) && opts.notarize !== false && (opts.createDmg || opts.createZip || requireNotarize)) {
+      } else if (signed.label.startsWith(DEV_ID) && allowNotarize) {
         if (await notarizeMacArtifact(bundle, { ...opts.notary, requireNotarize })) {
           console.log(`已完成 macOS 应用公证、钉票与 Gatekeeper 校验：${bundle}`);
         } else {
-          console.warn("提示：未配置 Apple 公证凭据（KULO_APPLE_API_KEY_ID / ISSUER_ID / P8 或 KULO_APPLE_NOTARY_PROFILE），已跳过 notarytool 公证。");
+          console.warn("提示：未找到 Apple 公证凭据（KULO_APPLE_API_* 或本机钥匙串 kulo-notary），已跳过 notarytool 公证。");
         }
       }
       if (opts.createZip) console.log(`已生成自更新包：${await createMacZip(bundle, { appName, version: manifest.version, outputDir: output })}`);
-      if (opts.createDmg) console.log(`已生成安装包：${await createMacDmg(bundle, { appName, version: manifest.version, outputDir: output, resolved: signed, signIdentity: opts.signIdentity, notarize: opts.notarize, notary: opts.notary, requireNotarize })}`);
+      if (opts.createDmg) console.log(`已生成安装包：${await createMacDmg(bundle, { appName, version: manifest.version, outputDir: output, resolved: signed, signIdentity: opts.signIdentity, notarize: allowNotarize, notary: opts.notary, requireNotarize })}`);
       return bundle;
     },
   });

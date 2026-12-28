@@ -89,7 +89,10 @@ const vGrant = (hub: HubId, hubId: string, deviceId: string, voucherExp = NOW + 
   return { ...f, roomPublicKey: hub.roomPublicKey, hubGrantVoucher: hub.signVoucher(f) };
 };
 
-async function setupCf(opts: { env?: Partial<CF.CloudflareSignalWorkerEnv>; secret?: boolean; withAuth?: boolean } = {}) {
+async function setupCf(opts: {
+  env?: Partial<CF.CloudflareSignalWorkerEnv>; secret?: boolean; withAuth?: boolean;
+  turnProvider?: S.TurnCredentialsProvider; rateLimits?: Partial<Record<S.SignalRateBucket, number>>;
+} = {}) {
   let clock = NOW;
   const auth = opts.withAuth ? F.createAttestAuthority() : undefined;
   const SIGNAL_AUTH = F.createTestDurableNamespace(ctx => new CF.SignalAuthDurableObject(ctx), { freshActorPerCall: true });
@@ -130,7 +133,11 @@ async function setupCf(opts: { env?: Partial<CF.CloudflareSignalWorkerEnv>; secr
     ...(opts.secret ? { SIGNAL_REGISTER_SECRET: DEV_SECRET } : {}),
     ALLOW_SANDBOX_ATTEST: "true", SIGNAL_AUTH, SIGNAL_ROOM, ...opts.env,
   };
-  const handler = await CF.createCloudflareSignalWorkerHandler(env, { now: () => clock, ...(auth ? { trustedRoots: [auth.root] } : {}) });
+  const handler = await CF.createCloudflareSignalWorkerHandler(env, {
+    now: () => clock, ...(auth ? { trustedRoots: [auth.root] } : {}),
+    ...(opts.turnProvider ? { turnProvider: opts.turnProvider } : {}),
+    ...(opts.rateLimits ? { rateLimits: opts.rateLimits } : {}),
+  });
   const req = F.jsonClient("https://signal.kulo.dev", handler);
   const open = async (o: Parameters<typeof wsReq>[2], path = "/v1/room/ws") => upSocks.get(await wsReq(handler, path, o))!;
   const send = (sh: Shard, ws: MockWs, msg: string | ArrayBuffer | object) =>
@@ -588,6 +595,234 @@ describe("Node 22 SQLite + RFC 6455 WebSocket adapter & static isolation guard",
 
   it("enforces Apache-2.0, zero runtime deps, @kulo/edge-core-only imports, and Worker purity",
     () => {
-    expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."), { allowEdgeCore: true, minFiles: 9 }).violations).toEqual([]);
+    expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."), { allowEdgeCore: true, minFiles: 10 }).violations).toEqual([]);
+  });
+});
+
+describe("On-demand TURN credentials, anti-SSRF turnTicket, and monthly budget guard", () => {
+  it("mints Cloudflare Realtime TURN credentials, caches Set-Cookie, and binds kpt1 turnTicket inside Room DO", async () => {
+    const turnCalls: Array<{ url: string; cookie: string | null; body: Record<string, unknown> }> = [];
+    const provider = S.createCloudflareTurnProvider({
+      keyId: "turn-key-123",
+      apiToken: "turn-secret-token",
+      fetchFn: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        turnCalls.push({
+          url: String(input),
+          cookie: headers.get("cookie"),
+          body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({
+          iceServers: {
+            urls: [
+              "stun:stun.cloudflare.com:3478",
+              "turn:turn.cloudflare.com:3478?transport=udp",
+              "turns:turn.cloudflare.com:443?transport=tcp",
+            ],
+            username: "cf-user-1",
+            credential: "cf-pass-1",
+          },
+        }), { status: 200, headers: { "content-type": "application/json", "set-cookie": "__cf_turn=sticky-1; Path=/; HttpOnly" } });
+      },
+    });
+    const cf = await setupCf({ secret: true, turnProvider: provider, rateLimits: { turn_dev: 20, turn_dev_hour: 20 } });
+    const [hubA, hubB] = [await createHub(), await createHub()];
+    const gA = await cf.grant(hubA, "device-turn-a", F.fillB64(0x41));
+    const gA2 = await cf.grant(hubA, "device-turn-a2", F.fillB64(0x42));
+    const gB = await cf.grant(hubB, "device-turn-b", F.fillB64(0x43));
+
+    // Reject missing auth, Hub token (must be client token), and invalid reason.
+    errOf(await cf.req("/v1/signal/turn-credentials", { body: { reason: "symmetric_nat" } }), 401, "invalid_signal_token");
+    errOf(await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${gA.hubSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    }), 401, "invalid_signal_token");
+    errOf(await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${gA.clientSignalToken}` },
+      body: { reason: "arbitrary_reason" },
+    }), 400, "invalid_request");
+
+    // Valid on-demand minting strips stun: URLs, stamps expiresAt, returns policy + kpt1 turnTicket.
+    const r1 = await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${gA.clientSignalToken}` },
+      body: { reason: "symmetric_nat", attemptId: "att-turn-1" },
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.body).toMatchObject({
+      expiresAt: NOW + S.DEFAULT_TURN_TTL_SECONDS * 1000,
+      turnTicket: expect.stringMatching(/^kpt1\.k1\./),
+      policy: {
+        mode: "normal",
+        allowVoice: true,
+        allowVideo: false,
+        allowScreenStream: false,
+        maxAttachmentBytes: S.TURN_NORMAL_MAX_ATTACHMENT_BYTES,
+      },
+      iceServers: [{
+        urls: ["turn:turn.cloudflare.com:3478?transport=udp", "turns:turn.cloudflare.com:443?transport=tcp"],
+        username: "cf-user-1",
+        credential: "cf-pass-1",
+        expiresAt: NOW + S.DEFAULT_TURN_TTL_SECONDS * 1000,
+      }],
+    });
+    expect(turnCalls[0]!.url).toBe("https://rtc.live.cloudflare.com/v1/turn/keys/turn-key-123/credentials/generate-ice-servers");
+    expect(turnCalls[0]!.cookie).toBeNull();
+    expect(turnCalls[0]!.body).toMatchObject({ ttl: S.DEFAULT_TURN_TTL_SECONDS, customIdentifier: expect.stringMatching(/^d:[a-f0-9]{16}$/) });
+
+    // Second request reuses sticky Set-Cookie from Cloudflare.
+    const r2 = await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${gA2.clientSignalToken}` },
+      body: { reason: "udp_blocked" },
+    });
+    expect(r2.status).toBe(200);
+    expect(turnCalls[1]!.cookie).toBe("__cf_turn=sticky-1");
+
+    // Open Room WS for Hub A + Clients A & A2 + Client B in Hub B.
+    const hubWs = await cf.open({
+      token: gA.hubSignalToken, clusterEpoch: 1,
+      hubProof: hubA.signWsProof({ clusterEpoch: 1, ts: NOW, nonce: "turn-room-nonce-0001-ab" }),
+    });
+    const cliA = await cf.open({ token: gA.clientSignalToken });
+    const cliA2 = await cf.open({ token: gA2.clientSignalToken });
+    const shA = cf.shard(`room:${hubA.roomId}`);
+    const puts0 = shA.storage.putCount;
+
+    // Anti-SSRF: raw client-supplied turnServers must be rejected immediately with 4007.
+    const evilClient = await cf.open({ token: gA.clientSignalToken });
+    await cf.send(shA, evilClient, {
+      type: "dial_request", attemptId: "ssrf-1", ufrag: "u", pwd: "p",
+      mode: "turn_relay", turnTicket: r1.body.turnTicket,
+      turnServers: [{ urls: ["turn:169.254.169.254:3478"] }],
+    });
+    expect(evilClient.closeCode).toBe(4007);
+
+    // Cross-device ticket theft must be rejected with 4007 invalid_turn_ticket.
+    await cf.send(shA, cliA2, {
+      type: "dial_request", attemptId: "stolen-1", ufrag: "u", pwd: "p",
+      mode: "turn_relay", turnTicket: r1.body.turnTicket,
+    });
+    expect([cliA2.closeCode, cliA2.closeReason]).toEqual([4007, "invalid_turn_ticket"]);
+
+    // Cross-room ticket theft must also be rejected with 4007.
+    const rB = await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${gB.clientSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    });
+    const cliAForB = await cf.open({ token: gA.clientSignalToken });
+    await cf.send(shA, cliAForB, {
+      type: "dial_request", attemptId: "cross-room-1", ufrag: "u", pwd: "p",
+      mode: "turn_relay", turnTicket: rB.body.turnTicket,
+    });
+    expect([cliAForB.closeCode, cliAForB.closeReason]).toEqual([4007, "invalid_turn_ticket"]);
+
+    // Legitimate client dial_request with valid turnTicket: Room DO unseals, strips turnTicket, injects turnServers + turnPolicyMode with ZERO SQLite writes.
+    const cliGood = await cf.open({ token: gA.clientSignalToken });
+    hubWs.received.length = 0;
+    await cf.send(shA, cliGood, {
+      type: "dial_request", attemptId: "turn-ok-1", ufrag: "u-turn", pwd: "p-turn",
+      mode: "turn_relay", turnTicket: r1.body.turnTicket,
+      candidates: ["candidate:1 1 udp 1 198.51.100.5 50000 typ relay"],
+    });
+    expect(shA.storage.putCount).toBe(puts0);
+    const forwarded = hubWs.received.map(J).find(f => f.type === "dial_request" && f.attemptId === "turn-ok-1");
+    expect(forwarded).toMatchObject({
+      type: "dial_request",
+      attemptId: "turn-ok-1",
+      fromDeviceId: "device-turn-a",
+      mode: "turn_relay",
+      turnPolicyMode: "normal",
+      turnServers: r1.body.iceServers,
+    });
+    expect(forwarded).not.toHaveProperty("turnTicket");
+
+    // Expired turnTicket returns dial_cancel without closing the room socket or forwarding to Hub.
+    cf.adv(S.DEFAULT_TURN_TTL_SECONDS * 1000 + 1);
+    hubWs.received.length = 0;
+    await cf.send(shA, cliGood, {
+      type: "dial_request", attemptId: "turn-exp-1", ufrag: "u-exp", pwd: "p-exp",
+      mode: "turn_relay", turnTicket: r1.body.turnTicket,
+    });
+    expect(cliGood.closed).toBe(false);
+    expect(cliGood.received.map(J)).toContainEqual({ type: "dial_cancel", attemptId: "turn-exp-1", reason: "turn_ticket_expired" });
+    expect(hubWs.received).toEqual([]);
+    void cliA;
+  });
+
+  it("enforces monthly TURN budget guard transitions (normal -> text_only -> off -> next-month reset) and hourly caps", async () => {
+    const provider: S.TurnCredentialsProvider = {
+      generate: async ({ now, ttlSeconds }) => [{
+        urls: ["turns:turn.cloudflare.com:443?transport=tcp"],
+        username: "u", credential: "c", expiresAt: now + ttlSeconds * 1000,
+      }],
+    };
+    const cf = await setupCf({
+      secret: true,
+      turnProvider: provider,
+      env: { CF_ACCOUNT_ID: "acct-1", CF_ANALYTICS_API_TOKEN: "analytics-tok" },
+      rateLimits: { turn_dev: 20, turn_dev_hour: 20 },
+    });
+    const hub = await createHub();
+    const g = await cf.grant(hub, "device-budget-1", F.fillB64(0x55));
+
+    const runCronWithGb = (gb: number) => CF.syncTurnBudgetGuard(cf.env, {
+      now: cf.now,
+      fetchFn: async () => new Response(JSON.stringify({
+        data: { viewer: { accounts: [{ callsTurnUsageAdaptiveGroups: [{ sum: { egressBytes: Math.round(gb * 1e9) } }] }] } },
+      }), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+
+    // 1. 900 GB (>= 850 GB soft cap) -> text_only mode (voice & attachments disabled over TURN).
+    const stText = await runCronWithGb(900);
+    expect(stText).toMatchObject({ mode: "text_only", usedGb: 900, month: "2026-03" });
+    const resText = await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${g.clientSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    });
+    expect(resText.status).toBe(200);
+    expect(resText.body.policy).toEqual({
+      mode: "text_only", allowVoice: false, allowVideo: false, allowScreenStream: false, maxAttachmentBytes: 0,
+    });
+
+    // 2. 1850 GB (>= 1800 GB hard cap) -> off -> 503 turn_budget_exhausted.
+    const stOff = await runCronWithGb(1850);
+    expect(stOff).toMatchObject({ mode: "off", usedGb: 1850, month: "2026-03" });
+    errOf(await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${g.clientSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    }), 503, "turn_budget_exhausted");
+
+    // 3. Next UTC month (2026-04) automatically resets guard to normal even before next Cron tick!
+    cf.setNow(Date.UTC(2026, 3, 1, 0, 0, 5));
+    const resReset = await cf.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${g.clientSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    });
+    expect(resReset.status).toBe(200);
+    expect(resReset.body.policy).toMatchObject({ mode: "normal", allowVoice: true, maxAttachmentBytes: S.TURN_NORMAL_MAX_ATTACHMENT_BYTES });
+
+    // 4. Manual TURN_GUARD_OVERRIDE_MODE="off" kill switch blocks immediately.
+    const overrideHandler = await CF.createCloudflareSignalWorkerHandler(
+      { ...cf.env, TURN_GUARD_OVERRIDE_MODE: "off" },
+      { now: cf.now, turnProvider: provider },
+    );
+    const overrideReq = F.jsonClient("https://signal.kulo.dev", overrideHandler);
+    errOf(await overrideReq("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${g.clientSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    }), 503, "turn_budget_exhausted");
+
+    // 5. Per-device hourly cap (default 6/hr) stops runaway TURN credential minting.
+    const cfCap = await setupCf({ secret: true, turnProvider: provider, rateLimits: { turn_dev: 20, turn_dev_hour: 2 } });
+    const gCap = await cfCap.grant(hub, "device-cap-turn", F.fillB64(0x56));
+    for (let i = 0; i < 2; i++) {
+      expect((await cfCap.req("/v1/signal/turn-credentials", {
+        headers: { authorization: `Bearer ${gCap.clientSignalToken}` },
+        body: { reason: "symmetric_nat" },
+      })).status).toBe(200);
+    }
+    errOf(await cfCap.req("/v1/signal/turn-credentials", {
+      headers: { authorization: `Bearer ${gCap.clientSignalToken}` },
+      body: { reason: "symmetric_nat" },
+    }), 429, "rate_limited");
   });
 });

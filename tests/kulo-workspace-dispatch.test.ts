@@ -93,6 +93,8 @@ describe("workspace participant dispatch", () => {
     };
     expect(await route("请 @Coder 回复", "d", "d")).toEqual(["c"]);
     expect(await route("@UI Designer， @Coder @Coder")).toEqual(["d", "c"]);
+    expect(await route("@UI Designer 和 @Coder 请各自说说意见")).toEqual(["d", "c"]);
+    expect(await route("@UI Designer 等 @Coder 给出结果再确认")).toEqual(["d"]);
     expect(await route("@所有人，各自回答一次")).toEqual(["c", "d"]);
     expect(await route("@all @all")).toEqual(["c", "d"]);
     expect(await route("me@Coder.com，`@Coder`", "d", "c")).toEqual(["d"]);
@@ -108,7 +110,7 @@ describe("workspace participant dispatch", () => {
     expect(complete).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(complete.mock.calls)).not.toContain("test-model");
     complete.mockResolvedValueOnce('{"id":"kulo"}');
-    await expect(route("请帮忙")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    await expect(route("请帮忙")).rejects.toMatchObject({ code: "assistant_model_invalid_response" });
   });
 
   it("keeps direct memory, topic instructions and shared preferences in the right conversations", async () => {
@@ -292,9 +294,10 @@ describe("workspace participant dispatch", () => {
         members: [{ id: coder.id, name: coder.name }, { id: designer.id, name: designer.name }], message: "看看这个页面",
       });
       complete.mockResolvedValue(undefined);
-      await expect(hub.sendUserMessage("选谁", { topicId: topic.id, requestId: randomUUID() }, BG))
-        .rejects.toMatchObject({ code: "workspace_mention_required" });
-      expect((await hub.getTopicView(topic.id, BG)).messages).toHaveLength(rows.length);
+      await hub.sendUserMessage("选谁", { topicId: topic.id, requestId: randomUUID() }, BG);
+      await waitFor(async () => (await hub.getTopicView(topic.id, BG)).messages.at(-1)?.role === "system_note");
+      const received = (await hub.getTopicView(topic.id, BG)).messages.slice(rows.length);
+      expect(received).toMatchObject([{ role: "user", text: "选谁" }, { role: "system_note", text: expect.stringContaining("后台模型不可用") }]);
     } finally { complete.mockRestore(); }
   });
 
@@ -364,30 +367,32 @@ describe("workspace participant dispatch", () => {
     const prompts: string[] = [];
     const { hub } = await createHubFixture({ respond: async (transcript, call) => {
       prompts.push(JSON.stringify(transcript.messages));
-      if (prompts.length > 1) return "retried";
+      if (prompts.length > 1) return prompts.length === 2 ? "separate" : "retried";
       entered.resolve();
       const signal = call.options?.signal;
       if (!signal?.aborted) await new Promise<void>(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }));
       return fauxAssistantMessage("", { stopReason: "aborted" });
     } });
-    const { topic, coder } = await workspace(hub);
+    const { topic, coder, designer } = await workspace(hub);
     const send = (content: string) => hub.sendUserMessage(content, { topicId: topic.id, requestId: randomUUID() }, BG);
     await send("@all 依次回复");
     await entered.promise;
     try {
-      await expect(send("@Designer 请回复")).rejects.toMatchObject({ code: "workspace_busy" });
-      await expect(send("@Coder 请回复")).rejects.toMatchObject({ code: "workspace_busy" });
+      await send("@Designer 请回复");
+      const side = await waitFor(async () => (await hub.getTopicView(topic.id, BG)).messages.find(m => m.text === "separate"));
+      expect(side.author?.id).toBe(designer.id);
+      expect((await hub.getTopicView(topic.id, BG)).live.author?.id).toBe(coder.id);
     } finally {
       await hub.abortForegroundTurn(topic.id, BG);
     }
     const state = await hub.harness.snapshot(KuloStateDoc, BG);
     expect(state?.workspaceReplies?.[topic.conversationId]?.remaining).toEqual([]);
     expect(await hub.retryTurn(topic.id, randomUUID(), BG)).toEqual({ retried: true });
-    const rows = await waitReplies(hub, topic.id, 1);
-    expect(rows.filter(m => m.role === "user")).toHaveLength(1);
+    const rows = await waitReplies(hub, topic.id, 2);
+    expect(rows.filter(m => m.role === "user")).toHaveLength(2);
     expect(rows.at(-1)?.author?.id).toBe(coder.id);
-    expect(prompts).toHaveLength(2);
-    expect(prompts[1]).toContain("coder-specific-identity");
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]).toContain("coder-specific-identity");
   });
 
   it("rejects delayed controls targeting an earlier member or retry attempt", async () => {

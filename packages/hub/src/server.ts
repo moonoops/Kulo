@@ -151,7 +151,8 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   const authenticatedDevice = (req: http.IncomingMessage, url: URL) => cluster.requestAuthority(req, url).principalId;
   const mediaHttp = createMediaHttpHandler({
     uploads: hub.uploads, thumbnailsDir: path.join(hub.config.stateDir, "cache", "thumbnails"),
-    authenticate: authenticatedDevice, requestAuthority: cluster.requestAuthority, isMobileConnector: cluster.isMobileConnector,
+    authenticate: authenticatedDevice, requestAuthority: cluster.requestAuthority,
+    isMobileConnector: cluster.isMobileConnector, transportEvidence: cluster.transportEvidence,
     isPrincipalActive: (p) => devices.isLocalPrincipal(p) || devices.isActivePairedPrincipal(p),
     ...mediaUploadAccess(hub.harness, hub.uploads, BACKGROUND_CONTEXT),
   });
@@ -232,7 +233,8 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         const authority = cluster.requestAuthority(req, parsedUrl);
         const routeCtx: HubHttpRouteContext = {
           hub, req, res, parsedUrl, pathname, authority, readJsonObject, readJsonBody, sendJson,
-          requestAuthority: cluster.requestAuthority, requestOrigin: cluster.requestOrigin, currentDevice: (r, u) => authenticatedDevice(r, u) ?? devices.localNodeId,
+          requestAuthority: cluster.requestAuthority, transportEvidence: cluster.transportEvidence,
+          requestOrigin: cluster.requestOrigin, currentDevice: (r, u) => authenticatedDevice(r, u) ?? devices.localNodeId,
           isHubSecret: (c) => [authToken, ...Object.values(hub.config.envTokens ?? {})].some((t) => Boolean(t) && t === c.trim()),
           openNativePermissionSettings: (k) => (options.openNativePermissionSettings ?? openNativePermissionSettings)(k),
         };

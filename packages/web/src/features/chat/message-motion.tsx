@@ -142,18 +142,19 @@ export function useContentResize(ref: RefObject<HTMLElement | null>, changeKey: 
 export const messageMotionKey = (item: Pick<ChatDisplayItem, "id" | "requestId" | "submissionId" | "role" | "responseId">): string =>
   item.role === "user" ? threadSendKey({ ...item, entryId: item.id }) ?? `entry:${item.id}` : `message:${item.id}`;
 
-export function responseMotionScopes(items: readonly ChatDisplayItem[], pending: readonly ChatDisplayItem[], live: Pick<LiveStreamState, "responseId" | "author" | "speech">) {
+export function responseMotionScopes(items: readonly ChatDisplayItem[], pending: readonly ChatDisplayItem[], live: Pick<LiveStreamState, "responseId" | "author" | "speech" | "workspaceTurnId">) {
   const messages = new Map<number, string>();
   let boundary = "start";
   let previous: ChatDisplayItem | undefined;
-  const keyOf = ({ responseId, author, speech }: typeof live, fb: string) => {
+  const keyOf = ({ responseId, author, speech, workspaceTurnId }: typeof live, fb: string) => {
     if (responseId === undefined) return fb;
-    const key = `${boundary}:response:${responseId}${author?.id ? ":" + author.id : ""}`;
+    const key = `${boundary}:response:${responseId}${author?.id ? ":" + author.id : ""}${workspaceTurnId ? ":turn:" + workspaceTurnId : ""}`;
     return speech ? `${key}:speech:${speech.kind}:${speech.groupId}:${speech.index}` : key;
   };
   for (const item of items) {
     if (item.role === "assistant") {
-      if (previous && !sameResponseAuthor(previous.author, item.author)) boundary = messageMotionKey(previous);
+      if (previous && (!sameResponseAuthor(previous.author, item.author)
+        || previous.workspaceSourceMessageId !== item.workspaceSourceMessageId)) boundary = messageMotionKey(previous);
       messages.set(item.id, keyOf(item, messageMotionKey(item)));
       previous = item;
     } else if (item.role !== "dispatch") {

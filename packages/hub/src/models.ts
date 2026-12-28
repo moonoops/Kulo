@@ -202,7 +202,7 @@ export async function probeOpenAICompatibleGateway(
   if (targetApi !== "google-vertex") {
     try {
       const mRes = await modelFetch(PC.providerModelsUrl(targetApi, baseUrl), {
-        method: "GET", headers: { Accept: "application/json", ...authHeaders }, signal: probeSignal(8_000, signal),
+        method: "GET", headers: { Accept: "application/json", ...authHeaders }, signal: probeSignal(P.MODEL_TIMEOUTS.connectMs, signal),
       });
       if (mRes.ok) {
         const json = (await mRes.json()) as { data?: Array<{ id?: unknown }>; models?: Array<{ name?: unknown; id?: unknown }> };
@@ -226,7 +226,7 @@ export async function probeOpenAICompatibleGateway(
     const spec = probeSpec(targetApi, baseUrl, modelBaseUrl, model);
     const res = await modelFetch(spec.endpoint, {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", ...authHeaders, ...goSessionHeaders(spec.endpoint) },
-      body: JSON.stringify(spec.body), signal: probeSignal(15_000, signal),
+      body: JSON.stringify(spec.body), signal: probeSignal(P.MODEL_TIMEOUTS.totalMs, signal),
     });
     const latencyMs = Math.max(0, Date.now() - start);
     if (res.ok) return { ok: true, latencyMs, baseUrl, model, availableModels, checkedAt: Date.now() };

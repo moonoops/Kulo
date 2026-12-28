@@ -11,6 +11,7 @@ import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { ProjectError } from "./projects.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
+import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 
 type Card = P.UiCardSnapshot;
 type Att = P.ChatAttachment;
@@ -290,6 +291,9 @@ export class KuloUiCards {
       doc.receipts[cmdKey] = { fingerprint: fp, outcome: { ok: true, receipt: clone(receipt) } };
       chg = true;
       if (projectScope === undefined || opts?.localDecision || hk?.settledLocally) return { ok: true, receipt };
+      if (tid && !workspaceSpeakerEnabled(st, st.topics?.[tid])) {
+        fail("workspace_agent_disabled", "该 Agent 已关闭，无法提交。", 409, cur);
+      }
       const body = compact({
         type: "kulo.ui.action", schemaVersion: 1, cardId, revision, title: card.title,
         action: { id: act.id, label: act.label, kind: act.kind }, values: vr.data, commandId, systemEffect: hk?.systemEffect,

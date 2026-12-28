@@ -260,13 +260,47 @@ describe("independent API member execution", () => {
     expect(allToolResults(ctx, "kulo_publish_asset").at(-1)?.isError).toBe(true);
   });
 
-  it("pauses a scheduled run if the selected member changes model before it is due", async () => {
+  it("parks only the disabled member's running job and refuses a stale retry", async () => {
+    const first = createGate(), second = createGate();
+    const signals: Array<AbortSignal | undefined> = [];
+    const fx = await setup(async (_, { options, index }) => {
+      const gate = index === 0 ? first : second;
+      signals[index] = options?.signal;
+      options?.signal?.addEventListener("abort", () => gate.resolve(), { once: true });
+      await gate.promise;
+      return "检查完成";
+    });
+    const { hub, coder } = fx;
+    const peer = await hub.collaboration.saveAgent({ ...grant, name: "Reviewer" });
+    try {
+      const job = await hub.dispatchTicket({ ...request, memberId: coder.id });
+      await waitFor(() => signals[0]);
+      const other = await hub.dispatchTicket({ ...request, commandId: "member-two", memberId: peer.id });
+      await waitFor(() => signals[1]);
+      await hub.collaboration.saveAgent({ id: coder.id, name: coder.name, revision: coder.revision, enabled: false });
+      const state = (await hub.harness.snapshot(KuloStateDoc, BG))!;
+      expect(signals[0]!.aborted).toBe(true);
+      expect(state.tickets[job.id]).toMatchObject({ status: "waiting", waiting: { reason: "user" } });
+      expect(state.tickets[job.id]!.activeTaskId).toBeUndefined();
+      expect(state.slots.holders).not.toContain(job.id);
+      expect(signals[1]!.aborted).toBe(false);
+      expect(state.tickets[other.id]!.status).toBe("running");
+      await expect(hub.retryTicket(job.id)).rejects.toMatchObject({ code: "member_scope_changed" });
+      second.resolve();
+      expect((await settled(hub, other.id)).status).toBe("ready");
+      expect(attempts(fx)).toHaveLength(2);
+    } finally { first.resolve(); second.resolve(); }
+  });
+
+  it.each(["model change", "disable"])("pauses a scheduled run after a member %s before it is due", async change => {
     const fx = await setup(["不可执行"]);
     const { hub, coder } = fx;
     const { id } = await hub.dispatchTicket({
       ...request, memberId: coder.id, executeAt: new Date(Date.now() + 1500).toISOString(), repeatEverySeconds: 30,
     });
-    await hub.collaboration.saveAgent({ ...coder, assistant: { ...memberModel, defaultModel: "test-model" } });
+    await hub.collaboration.saveAgent(change === "disable"
+      ? { id: coder.id, name: coder.name, revision: coder.revision, enabled: false }
+      : { ...coder, assistant: { ...memberModel, defaultModel: "test-model" } });
     const t = await waitFor(async () => {
       const live = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[id]!;
       return Boolean(live.schedule?.plan?.pauseReason) && live;

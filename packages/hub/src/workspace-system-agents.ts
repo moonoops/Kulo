@@ -18,9 +18,10 @@ export const specialistDefaults = {
 // Only the reserved identity conveys a system role. A custom member's display
 // name, prompt or restored metadata can never promote it to a specialist.
 export function isWorkspaceAgentEnabled(st: State, id: string | undefined) {
-  if (!isSystemSpecialist(id)) return true;
+  if (!id || id === "kulo") return true;
   const member = st?.workspaceAgents?.[id];
-  return member?.id === id && (id !== "evolver" || member.enabled !== false);
+  if (isSystemSpecialist(id) && member?.id !== id) return false;
+  return id === "orchestrator" || member?.enabled !== false;
 }
 
 /** Decision 1-A: collapse system Orchestrator from the daily sidebar while keeping ordinary namesakes and enabled specialists. */
@@ -28,13 +29,14 @@ export function isSidebarVisibleWorkspaceAgent(agent: Pick<P.WorkspaceAgent, "id
   return agent.id !== "kulo" && agent.systemRole !== "orchestrator" && agent.enabled !== false;
 }
 
-export function disabledWorkspaceAgent() {
-  return new KuloHttpError(409, "workspace_agent_disabled", "Evolver 已关闭。请在 Agent 设置中重新开启。");
+export function disabledWorkspaceAgent(id?: string) {
+  return new KuloHttpError(409, "workspace_agent_disabled",
+    `${id === "evolver" ? "Evolver" : "该 Agent"} 已关闭。请在 Agent 设置中重新开启。`);
 }
 
 export function assertWorkspaceAgentEnabled(st: State, id: string | undefined) {
   if (isWorkspaceAgentEnabled(st, id)) return;
-  if (id === "evolver") throw disabledWorkspaceAgent();
+  if (id !== "orchestrator") throw disabledWorkspaceAgent(id);
   throw new KuloHttpError(409, "workspace_agent_unavailable", "请刷新 Agent 设置后重试。");
 }
 
@@ -52,8 +54,10 @@ export function workspaceSpeakerEnabled(st: State, t: P.TopicSummary | undefined
   const scope = t?.collaboration;
   if (!t || !scope || t.id === "root") return true;
   const id = scope.kind === "direct" ? scope.members[0] : st?.workspaceReplies?.[String(t.conversationId)]?.author.id;
+  if (scope.enabled === false || !isWorkspaceAgentEnabled(st, id)) return false;
+  if (!id) return scope.members.some(member => isWorkspaceAgentEnabled(st, member));
   if (!isSystemSpecialist(id)) return true;
-  if (!isWorkspaceAgentEnabled(st, id) || !scope.members.includes(id)) return false;
+  if (!scope.members.includes(id)) return false;
   return scope.kind !== "direct" || (scope.members.length === 1 && st?.workspaceAgents?.[id]?.topicId === t.id);
 }
 

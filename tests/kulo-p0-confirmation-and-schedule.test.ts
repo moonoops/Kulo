@@ -948,7 +948,7 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     expect(extZh).toContain("核验回执");
     expect(extEn).toContain("tool receipts");
     expect(KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"]).toBe(KULO_IDENTITY_TEMPLATES["SOUL.md"]);
-    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(17);
+    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(18);
     // Ensure kulo_messages MCP schema stayed 0-char bloated (no full-body / UI fields leaked into MCP schema)
     const msgTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_messages")!;
     expect(JSON.stringify(msgTool)).not.toContain("fullBody");

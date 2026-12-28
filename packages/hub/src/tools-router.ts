@@ -27,6 +27,7 @@ import {
 } from "./work-continuity.js";
 import { workspaceAssignmentRules } from "./workspace-assignment.js";
 import { workspaceActor, workspaceCandidates } from "./workspace-executor.js";
+import { createWorkspaceWatchTool } from "./workspace-watch.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionDecideTool, createHostActionTool, type HostActionController } from "./tools-host-action.js";
@@ -103,6 +104,7 @@ export interface CloseTicketParams {
 
 type ToolSource = { conversationId: number; callId: string };
 export interface OrchestratorController {
+  redact?(text: string): string;
   getMemberSettings?(): MemberSettings;
   getMemberWork?(cid: number, taskId: number, context: Context): Promise<unknown[] | undefined>;
   connections?: ConnectionToolController; hostActions?: HostActionController;
@@ -827,7 +829,7 @@ export function createOrchestratorToolsExtension(
       ...(ctl.showDeviceInvitation ? [deviceInviteTool] : []),
       dispatchTool, steerTool, stopTool, closeTool,
       ...(ctl.handleBoardTool || Object.prototype.hasOwnProperty.call(ctl, "harness") ? [boardTool] : []),
-      statusTool, inspectTool,
+      statusTool, inspectTool, createWorkspaceWatchTool(ctl.redact),
       ...(ctl.respondExternalAgentPermission ? [externalPermissionTool] : []),
       ...(ctl.askUserForTicket ? [ticketAskUserTool] : []),
       ...(ctl.inspectStagedDiff ? [inspectStagedDiffTool] : []),

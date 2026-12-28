@@ -124,8 +124,14 @@ export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
 ] as const;
 export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[number];
 
+export const WORKSPACE_WATCH_DESCRIPTION =
+  "Resume your own request on the next public update to a visible group ref. Copy its seen cursor into after. "
+  + "An optional note can remind you what remains, without private details. On changed, use the update now. "
+  + "On watching, share any useful answer in ordinary conversation or return only the silent value. "
+  + "Talk about the work and what is still needed. Keep subscription mechanics private. Cancel with watch_id as ref.";
+
 export const MAIN_BRAIN_MCP_TOOL_NAMES = [
-  "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule", "kulo_service", "kulo_evolve",
+  "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_watch", "kulo_messages", "kulo_schedule", "kulo_service", "kulo_evolve",
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
@@ -561,9 +567,11 @@ export type ExternalAgentRequest =
   | { operation: "answer"; runId: string; clarificationId: string; answers: ExternalAgentAnswer[]; cancel?: boolean }
   | { operation: "close"; runId: string; discardStaged?: boolean };
 
+export type ExternalModelTimeout = "connect_timeout" | import("./model-timeouts.js").ModelTimeoutReason;
+
 export type ExternalAgentResponse =
   | { type: "detection"; detection: ExternalAgentDetection }
-  | { type: "model_completion"; modelId: string; text: string; tokens?: number; costUSD?: number }
+  | { type: "model_completion"; modelId: string; text: string; tokens?: number; costUSD?: number; firstResponseMs?: number }
   | { type: "quota"; quota: ExternalAgentQuotaProbeResult }
   | { type: "run"; run: ExternalAgentRun }
   | { type: "diff"; diff: StagedWorkspaceDiffDetail }

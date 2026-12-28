@@ -142,9 +142,13 @@ export function buildDeviceClusterTopology(
 
 function currentTransport(source?: P.DeviceTransport & { online: boolean }): P.DeviceTransport {
   if (!source?.online || !source.transportRoute) return {};
-  const { transportRoute, relayNodeId, p2pPath } = source;
-  return { transportRoute, relayNodeId: transportRoute === "relay" ? relayNodeId : undefined,
-    p2pPath: transportRoute === "p2p" ? p2pPath : undefined };
+  const { transportRoute, relayNodeId, p2pPath, turnPolicyMode } = source;
+  return {
+    transportRoute,
+    relayNodeId: transportRoute === "relay" ? relayNodeId : undefined,
+    p2pPath: transportRoute === "p2p" ? p2pPath : undefined,
+    turnPolicyMode: transportRoute === "p2p" && p2pPath === "turn" ? turnPolicyMode : undefined,
+  };
 }
 
 function latestObservation(...values: (number | undefined)[]) {

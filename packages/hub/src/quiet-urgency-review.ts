@@ -187,7 +187,7 @@ export function createQuietUrgencyReviewer(host: QuietUrgencyHost) {
     });
     let wireDay: string | undefined, tokens: number | undefined;
     const opts = {
-      purpose: "backstage_review" as const, signal, systemPrompt: reviewPrompt, userContent, maxTokens: 128,
+      purpose: "backstage_review" as const, diagnosticPurpose: "quiet_urgency", signal, systemPrompt: reviewPrompt, userContent, maxTokens: 128,
       beforeSend: async () => { await guard(); },
       onWireSend: async () => {
         requireTrue(!wireDay, "duplicate_send");
@@ -227,8 +227,8 @@ export function createQuietUrgencyReviewer(host: QuietUrgencyHost) {
   };
 
   const assess = async (input: QuietUrgencyInput, entry: Entry): Promise<QuietUrgencyDecision> => {
-    const timeout = Math.max(1, Math.min(host.timeoutMs ?? 12_000, entry.until - now()));
-    const timer = setTimeout(() => entry.controller.abort(), timeout);
+    const timeout = Math.max(1, Math.min(host.timeoutMs ?? P.MODEL_TIMEOUTS.totalMs, entry.until - now()));
+    const timer = setTimeout(() => entry.controller.abort(new DOMException("Urgency review timed out", "TimeoutError")), timeout);
     timer.unref?.();
     let result: QuietUrgencyDecision;
     try {

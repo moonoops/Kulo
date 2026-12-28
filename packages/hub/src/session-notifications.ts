@@ -96,7 +96,7 @@ export function detectMainSessionNotification(input: {
   now?: number; createId?: () => string; redact?: (text: string) => string;
 }): { next: TopicNotificationBaseline; event: P.MainSessionNotificationEvent | null; replyEntryId?: number; decisionCardId?: string } {
   const { topicId, topicTitle, previous: prev, messages: msgs, live, redact } = input;
-  if (live.busy) return { next: prev, event: null };
+  if (live.busy && !live.workspaceTurns?.length) return { next: prev, event: null };
   const visible = msgs.filter((m) => isUserFacingAssistantMessage(m) && m.id > prev.lastVisibleAssistantId);
   // Advance over every visible item. Only a reply/result head can complete a reply.
   const newVis = visible.filter(m => !m.speech || (m.speech.index === 0
@@ -104,7 +104,8 @@ export function detectMainSessionNotification(input: {
   const head = newVis.at(-1);
   const cards = pendingCardsOf(msgs);
   const newCards = cards.filter((c) => !prev.pendingCardIds.has(c.cardId));
-  const nextFail = failureKey(live);
+  const failure = live.workspaceTurns?.find(t => t.runFailure) ?? live;
+  const nextFail = failureKey(failure);
   const next: TopicNotificationBaseline = {
     lastVisibleAssistantId: visible.reduce((m, x) => Math.max(m, x.id), prev.lastVisibleAssistantId),
     lastFailureKey: nextFail, pendingCardIds: new Set(cards.map((c) => c.cardId)),
@@ -115,7 +116,7 @@ export function detectMainSessionNotification(input: {
   });
   if (newCards.length) return { next, decisionCardId: newCards.at(-1)!.cardId, event: make("attention_required", sanitize(newCards.at(-1)!.title, redact)) };
   if (nextFail !== null && nextFail !== prev.lastFailureKey) {
-    const desc = live.runFailure ? P.describeKuloError({ reason: live.runFailure.reason, detail: live.runFailure.detail }) : undefined;
+    const desc = failure.runFailure ? P.describeKuloError({ reason: failure.runFailure.reason, detail: failure.runFailure.detail }) : undefined;
     return { next, event: make("run_failed", sanitize(desc?.title, redact)) };
   }
   const dispIds = new Set(msgs.flatMap((m) => (m.role === "dispatch" && m.responseId !== undefined ? [m.responseId] : [])));

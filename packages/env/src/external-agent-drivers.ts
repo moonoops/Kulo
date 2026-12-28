@@ -302,7 +302,7 @@ export async function connectAcp(
       key: warmKey, args: launchArgs, cwd: ctx.cwd, env: ctx.warmEnv ?? {}, readOnly,
       noLocalClient: Boolean(ctx.noLocalClient), runtimePaths: externalRuntimePaths(ctx.executable),
       pipeFactory: ctx.warmPipeFactory ?? ctx.pipe,
-      initializeMeta: flavor?.initializeMeta, initializeTimeoutMs: flavor?.initializeTimeoutMs ?? 30_000,
+      initializeMeta: flavor?.initializeMeta,
       cancelMeta: flavor?.cancelMeta,
     });
     return {
@@ -446,7 +446,7 @@ export async function connectAcp(
       key: warmKey, args: launchArgs, cwd: ctx.cwd, env: ctx.warmEnv ?? {}, readOnly,
       noLocalClient: Boolean(ctx.noLocalClient), runtimePaths: externalRuntimePaths(ctx.executable),
       pipeFactory: ctx.warmPipeFactory ?? ctx.pipe,
-      initializeMeta: flavor?.initializeMeta, initializeTimeoutMs: flavor?.initializeTimeoutMs ?? 30_000,
+      initializeMeta: flavor?.initializeMeta,
       sessionId, cancelMeta: flavor?.cancelMeta,
     }, {
       onRequest: handleRequest, onNotification: handleNotification,
@@ -537,7 +537,7 @@ export async function connectAcp(
         protocolVersion: 1, clientInfo: { name: "kulo", version: KULO_VERSION },
         clientCapabilities: acpClientCapabilities(ctx.noLocalClient),
         ...(flavor?.initializeMeta ? { _meta: flavor.initializeMeta } : {}),
-      }, flavor?.initializeTimeoutMs ?? 30_000);
+      });
     const initModels = lease ? lease.initModels : extractModelsFromAcpInitialize(init);
     const caps = lease ? lease.agentCapabilities : asObj(init.agentCapabilities), sessCaps = asObj(caps.sessionCapabilities);
     supportsImage = Boolean(asObj(caps.promptCapabilities).image); supportsAudio = Boolean(asObj(caps.promptCapabilities).audio);

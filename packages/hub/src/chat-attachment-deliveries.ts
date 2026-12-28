@@ -2,7 +2,7 @@ import type { Context as Ctx } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { sha256 } from "./capability-helpers.js";
-import type { ChatMessageSource } from "./chat-submissions.js";
+import type { ChatDeliveryMetadata } from "./chat-submissions.js";
 import * as DR from "./delivery-receipts.js";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { ProjectError } from "./projects.js";
@@ -19,14 +19,8 @@ export interface ChatVoiceTarget {
   expectedProjectScope?: string | null; expectedConversationId?: number;
 }
 
-export interface ChatDeliveryDraft {
-  clientInput?: true;
-  seenSpeechIds?: number[];
-  assistant?: P.TopicAssistant; assistantRevision?: number;
-  topicId: string; conversationId: number; targetDeviceId: string; content: string; attachmentIds: string[];
-  projectScope?: string | null; sourceProjectScopes?: Record<string, string>;
-  sourceScopes?: Record<string, string[]>; principalId: string; source?: ChatMessageSource; requestId?: string;
-  receivedAt: number; whenBusy: "steer" | "followUp"; replyTo?: P.ChatReplyReference;
+export interface ChatDeliveryDraft extends ChatDeliveryMetadata {
+  assistant?: P.TopicAssistant; content: string; replyTo?: P.ChatReplyReference;
   agentDispatchIntent?: P.AgentDispatchIntent; voiceDelegation?: boolean; receipt?: DR.DeliveryReceiptIdentity;
 }
 const sessionDoc = <T extends D.JsonObject>(kind: string, initial: () => T, n: number) =>

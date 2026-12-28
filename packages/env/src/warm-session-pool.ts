@@ -500,7 +500,7 @@ export class WarmSessionPool {
           clientInfo: { name: "kulo", version: KULO_VERSION },
           clientCapabilities: acpClientCapabilities(req.noLocalClient),
           ...(req.initializeMeta ? { _meta: req.initializeMeta } : {}),
-        }, req.initializeTimeoutMs ?? 30_000);
+        }, req.initializeTimeoutMs);
         if (this.#closed || !entry.alive) throw new Error("Warm ACP process exited during initialize");
         Object.assign(entry, {
           initResult,

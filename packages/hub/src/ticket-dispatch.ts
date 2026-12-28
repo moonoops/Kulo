@@ -551,7 +551,7 @@ export function collectPriorUserTurns(
 ): ER.PriorUserDeviceTurn[] {
   const turns: ER.PriorUserDeviceTurn[] = [];
   for (const entry of [...entries].reverse()) {
-    if (excludeIds.has(entry.id) || !KuloUserEntry.is(entry)) continue;
+    if (excludeIds.has(entry.id) || !KuloUserEntry.is(entry) || entry.data.workspaceParallel) continue;
     const r = chatRoutingData(entry);
     turns.push({ text: r.text, targetDeviceId: r.targetDeviceId || undefined, sourceDeviceId: r.source?.deviceId });
     if (turns.length >= limit) break;

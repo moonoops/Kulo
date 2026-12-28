@@ -2,7 +2,8 @@ import * as P from "@kulo/protocol";
 import { canonicalFingerprint as digest } from "./capability-helpers.js";
 import type { KuloDurableState } from "./state.js";
 import { executorGrantKey } from "./worker-model.js";
-import { isSystemSpecialist } from "./workspace-system-agents.js";
+import { workspaceTopic } from "./workspace-topic.js";
+import { isSystemSpecialist, isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
 
 type Clients = Readonly<Record<string, P.ExternalClientConnection>> | undefined;
 type Ticket = Readonly<P.TicketRecord>;
@@ -47,12 +48,14 @@ export function memberBindingBlock(t: Ticket, clients: Clients, model?: ModelSou
 
 export function memberInScope(st: State, cid: number, authorId: string, id: string) {
   if (isSystemSpecialist(authorId) || isSystemSpecialist(id)) return false;
-  const topicId = st.conversationToTopic?.[String(cid)];
-  const t = topicId ? st.topics?.[topicId] : undefined;
+  const lane = st.workspaceLanes?.[cid];
+  if (lane && lane.memberId !== authorId) return false;
+  const t = workspaceTopic(st, cid);
   if (!t || t.archived || t.deletedAt || t.archivedFromRoot || t.conversationId !== cid) return false;
   const scope = t.collaboration;
   const present = (key: string) => {
     if (key === "kulo") return true;
+    if (!isWorkspaceAgentEnabled(st, key)) return false;
     const agent = st.workspaceAgents?.[key];
     const direct = agent?.id === key && st.topics?.[agent.topicId];
     return !!direct && !direct.deletedAt && !direct.archived;

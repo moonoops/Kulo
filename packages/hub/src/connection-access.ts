@@ -3,6 +3,7 @@ import * as P from "@kulo/protocol";
 import type { KuloConnections } from "./connections.js";
 import { KuloHttpError } from "./core/errors.js";
 import type { KuloDurableState } from "./state.js";
+import { workspaceTopic } from "./workspace-topic.js";
 
 type State = Readonly<KuloDurableState> | undefined;
 type Member = Readonly<NonNullable<P.TicketRecord["memberExecution"]>>;
@@ -13,7 +14,8 @@ type Manager = Pick<KuloConnections, "getConnectionRecord">;
 export function connectionSpeaker(st: State, cid: number, voice = false) {
   const key = String(cid), tid = st?.conversationToTopic?.[key];
   if (st?.conversationToTicket?.[key] || st?.conversationToSubagent?.[key]) return;
-  const topic = tid && st?.topics?.[tid];
+  if (voice && st?.workspaceLanes?.[key]) return;
+  const topic = workspaceTopic(st, cid);
   if (!topic) return !tid && cid === Number(ROOT_CONVERSATION_ID) && !st?.topics?.root ? "kulo" : undefined;
   if (topic.id !== tid || topic.conversationId !== cid || topic.archived || topic.archivedFromRoot || topic.deletedAt != null) return;
   const scope = topic.collaboration;

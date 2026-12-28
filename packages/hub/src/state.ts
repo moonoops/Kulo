@@ -26,6 +26,11 @@ export type KuloDurableState = {
   workspaceAgents?: Rec<P.WorkspaceAgent>;
   workspaceModelsMigrated?: true;
   workspacePreferences?: P.WorkspacePreferences;
+  workspaceLanes?: Rec<import("./workspace-run-state.js").WorkspaceLane>;
+  workspaceRuns?: Rec<import("./workspace-run-state.js").WorkspaceRun>;
+  workspaceWatches?: import("./workspace-watch.js").WorkspaceWatchState;
+  workspaceWakes?: import("./workspace-run-state.js").WorkspaceWake[];
+  workspaceInbox?: Rec<import("./chat-submissions.js").GroupInput[]>;
   workspaceReplies?: Rec<{
     author: P.WorkspaceAuthor; remaining: string[]; revision: number; sourceSubmissionId: number; cursor: number;
     remainingEfforts?: WorkspaceReplyEffort[];
@@ -151,7 +156,7 @@ export function resolveTicketExecutionScope(s: RS | undefined, cid: unknown): Ti
   return sub && t ? { ticket: t, subagent: sub, isSubagent: true, role: sub.role, readOnly: !!(t.readOnly || sub.readOnly) } : undefined;
 }
 export const isInternalCoordinatorInputEntry = (e: E) => INT_K.has(e.kind);
-export const isRecoveryInputBoundary = (e: E) => REC_K.has(e.kind);
+export const isRecoveryInputBoundary = (e: E) => REC_K.has(e.kind) && !(isRecord(e.data) && e.data.workspaceParallel === true);
 export const isAutomaticSystemInputEntry = (e: E) => CoordinatorEventEntry.is(e) ? e.data.eventKind !== "user_task_instruction" : INT_K.has(e.kind);
 function bTxt(e: E) {
   const c = D.UserEntry.is(e) && e.model?.[0]?.role === "user" ? e.model[0].content : undefined;

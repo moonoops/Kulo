@@ -27,6 +27,10 @@ function agentRank(agent: WorkspaceAgent) {
   return agent.systemRole === "evolver" ? 2 : 3;
 }
 
+function canToggleAgent(agent: WorkspaceAgent) {
+  return agent.id !== "kulo" && agent.id !== "orchestrator";
+}
+
 export function AgentsModule({
   settings, envs, personalBots, onOpenPersonalBot, entryIntent, onIntentHandled, connected = true,
 }: {
@@ -53,7 +57,7 @@ export function AgentsModule({
   const changing = !!toggle.busy;
   useSettingsPending(changing);
   function setEnabled(agent: WorkspaceAgent, enabled: boolean) {
-    if (agent.systemRole !== "evolver" || !connected || changing || conflict) return;
+    if (!canToggleAgent(agent) || !connected || loading || changing || conflict || error) return;
     const { id, name, revision } = agent;
     void toggle.run(id, () => collaborationApi.saveAgent({ id, name, revision, enabled }), {
       onError: (message, cause) => {
@@ -85,8 +89,8 @@ export function AgentsModule({
           ]} />}>
             {orderedAgents.map((a) => {
               const role = specialistRole(a);
-              const canToggle = role === "evolver";
-              const saving = changing && canToggle;
+              const canToggle = canToggleAgent(a);
+              const saving = toggle.busy === a.id;
               const edit = () => editAgent(a.id);
               const model = a.assistant ? { ...base, ...a.assistant, mainBrain: a.assistant.mainBrain, defaultProvider: a.assistant.defaultProvider } : base;
               const picker = chatModelPicker(model, groups, role ? specialistClients(settings) : settings.externalClients, envs, a.id === "kulo" ? "kulo" : "member");

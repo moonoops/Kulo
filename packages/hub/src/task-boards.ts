@@ -12,7 +12,7 @@ import { cloneDurable, sha256Hex } from "./ticket-card-view.js";
 import { isStagedDraft } from "./ticket-handoff.js";
 import { pendingTicketResult, ticketResultReview } from "./ticket-review.js";
 import { memberTicketInScope } from "./workspace-binding.js";
-import { workspaceProjectAllowed } from "./workspace-context.js";
+import { workspaceProjectAllowed, workspaceTopic } from "./workspace-context.js";
 
 export const MAX_TASK_BOARDS = 64;
 export const MAX_TASK_BOARD_ENTRIES = 16;
@@ -79,7 +79,7 @@ function currentProjectKey(projectId: string, projs: Projs) {
 export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId: number): BoardCallerScope {
   const isActiveSettings = isActiveSettingsConversation(convId, sets);
   const tid = S.ownRecordValue(st?.conversationToTopic, String(convId));
-  const topic = S.ownRecordValue(st?.topics, tid);
+  const topic = st?.workspaceLanes?.[convId] ? workspaceTopic(st, convId) : S.ownRecordValue(st?.topics, tid);
   const currentTopic = topic?.deletedAt === undefined ? topic : undefined;
   const pid = currentTopic?.projectId;
   const currentProject = pid && currentProjectKey(pid, projs) ? S.ownRecordValue(projs?.projects, pid) : undefined;
@@ -101,7 +101,9 @@ const scoped = (topic?: P.TopicSummary) => !!topic?.collaboration && topic.id !=
 // A project directory authorizes file access. It does not merge separate
 // discussions. Historical project topics still share their own project boards.
 function discussionAllows(sc: Readonly<BoardCallerScope>, st: St, ref: Origin, member: boolean) {
-  const origin = S.ownRecordValue(st?.topics, ref.originTopicId);
+  const cid = ref.originConversationId;
+  const origin = cid && st?.workspaceLanes?.[cid] ? workspaceTopic(st, cid) : S.ownRecordValue(st?.topics, ref.originTopicId);
+  if (cid && st?.workspaceLanes?.[cid] && !origin) return false;
   if (!member && !scoped(sc.currentTopic) && !scoped(origin)) return true;
   return !!origin && origin.deletedAt === undefined && !origin.archived && !origin.archivedFromRoot
     && origin.conversationId === ref.originConversationId && ref.originConversationId === sc.conversationId

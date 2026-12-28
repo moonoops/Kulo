@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  HealthTrainingExerciseInputSchema, HealthTrainingSessionInputSchema, HealthTrainingSetInputSchema,
+  HealthTrainingExerciseInputSchema, HealthTrainingSessionInputSchema, HealthTrainingSetInputSchema, MODEL_TIMEOUTS,
   TrainingExtractCandidateSchema, TrainingExtractJobStatusSchema, TrainingExtractRequestSchema,
   type HealthTrainingSessionInput, type TrainingExtractCandidate, type TrainingExtractJobStatus,
   type TrainingExtractRequest, type TrainingSourceApp,
@@ -263,10 +263,10 @@ export class HealthTrainingExtractManager {
       if (epoch !== job.clearEpoch || this.#clearEpoch !== job.clearEpoch) throw cleared();
       signal.throwIfAborted();
     };
-    const timeout = this.#opts.jobTimeoutMs ?? 120_000;
+    const timeout = this.#opts.jobTimeoutMs ?? MODEL_TIMEOUTS.totalMs;
     const timer = timeout > 0 ? setTimeout(() => {
       this.#finish(job, "failed", "extract_timeout");
-      job.controller.abort();
+      job.controller.abort(new DOMException("Training extraction timed out", "TimeoutError"));
     }, timeout).unref() : undefined;
     try {
       check();
@@ -281,6 +281,7 @@ export class HealthTrainingExtractManager {
       job.state.updatedAt = this.#now();
       const escaped = (p.text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
       const pending = this.#opts.completeMultimodalJson({
+        diagnosticPurpose: "health_training",
         systemPrompt: buildTrainingExtractSystemPrompt(), userText: `<untrusted_workout_data>\n${escaped}\n</untrusted_workout_data>`,
         images: p.images, maxTokens: 4096, signal, preferMainModel: true, allowCloudFallback,
       });

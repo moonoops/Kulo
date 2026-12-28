@@ -108,6 +108,7 @@ export async function pauseRestoredAutomation(tx: Tx, unverified: boolean) {
     }
     if (state.workspaceMemory) state.workspaceMemory.receipts = {};
     delete state.workspaceReplies;
+    delete state.workspaceInbox;
     for (const sub of Object.values(state.subagents ?? {})) {
       if (sub.state == null ? !sub.lastSummary : sub.state === "running" || sub.state === "waiting" || sub.state === "queued") sub.state = "stopped";
     }

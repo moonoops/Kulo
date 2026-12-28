@@ -23,7 +23,7 @@ export async function installMacApp(opts = {}) {
   check(process.platform === "darwin", "当前安装脚本仅支持 macOS。");
   const dest = opts.destination ?? `/Applications/${APP_NAME}.app`, dataDir = opts.dataDir ?? join(os.homedir(), "Library/Application Support", APP_NAME);
   check(isAbsolute(dest) && isAbsolute(dataDir) && parse(dest).root !== dest && parse(dataDir).root !== dataDir, "安装位置和数据目录必须是独立绝对路径。");
-  const source = opts.source ?? await packageMacApp({ signIdentity: opts.signIdentity });
+  const source = opts.source ?? await packageMacApp({ signIdentity: opts.signIdentity, skipNotarize: opts.skipNotarize });
   await verifyMacApp(source);
   const rec = await importPkg(join(appOf(source), "package.json"), "@kulo/recovery"), mgr = new rec.RecoveryManager(dataDir);
   let oldId;
@@ -66,7 +66,10 @@ export async function installMacApp(opts = {}) {
   return dest;
 }
 if (isDirectRun(import.meta.url)) {
-  installMacApp({ launch: process.argv.includes("--launch") }).catch((e) => {
+  installMacApp({
+    launch: process.argv.includes("--launch"),
+    skipNotarize: process.argv.includes("--skip-notarize") || process.env.KULO_SKIP_NOTARIZE === "1",
+  }).catch((e) => {
     console.error(e instanceof Error ? e.message : "Kulo 安装失败。"); process.exitCode = 1;
   });
 }

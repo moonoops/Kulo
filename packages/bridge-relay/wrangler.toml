@@ -17,9 +17,13 @@ class_name = "BridgeRelayAuthDurableObject"
 name = "BRIDGE_TUNNEL"
 class_name = "BridgeRelayTunnelDurableObject"
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["BridgeRelayAuthDurableObject", "BridgeRelayTunnelDurableObject"]
+[exports.BridgeRelayAuthDurableObject]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.BridgeRelayTunnelDurableObject]
+type = "durable-object"
+storage = "sqlite"
 
 # Edge-native rate limiting bindings (zero DO RPC / zero SQLite writes on hot paths).
 [[ratelimits]]

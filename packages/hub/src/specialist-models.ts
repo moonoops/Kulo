@@ -202,7 +202,7 @@ export class SpecialistModels {
     const bindings = await check();
     let tokens: number | undefined, costUSD: number | undefined, model: string | undefined;
     const input = {
-      systemPrompt: q.systemPrompt, userContent: q.userContent, signal: q.signal, maxTokens: q.maxTokens,
+      diagnosticPurpose: "evolver", systemPrompt: q.systemPrompt, userContent: q.userContent, signal: q.signal, maxTokens: q.maxTokens,
       beforeSend: async () => { await check(); },
       onModelResolved: (id: string) => { if (id !== q.model) throw changed(); model = id; },
       onUsage: (total?: number, cost?: number) => { tokens = total; costUSD = cost; },

@@ -42,7 +42,7 @@ export interface WorkspaceAgent extends WorkspaceAuthor {
   /** Assigned by the Hub, independent of the editable display name. */
   systemRole?: "kulo" | "orchestrator" | "evolver";
   enabled?: boolean;
-  /** Specialist execution grants survive a rename, but not a model change or a toggle. */
+  /** Execution grants survive a rename. Toggling a member or rebinding a specialist revokes them. */
   bindingRevision?: number;
   assistant?: TopicAssistant;
   /** Only for specialists following Kulo's direct model. */
@@ -66,7 +66,7 @@ export interface WorkspaceAgentInput {
   expectedModelRevision?: number;
   /** External clients share the roles revision. Pin it when granting Pi background access. */
   expectedRolesRevision?: number;
-  /** Required for ordinary members. Specialist documents are managed by the Hub. */
+  /** Required for ordinary profile edits. Status changes may omit both documents. */
   instructions?: string;
   memory?: string;
 }

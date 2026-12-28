@@ -73,12 +73,12 @@ import {
   type WindowStateEventName,
 } from "../packages/desktop/src/window-state.js";
 import {
-  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertBundledQuickJS, assertClosedLinks, classifyMachOFile, finalizePackagedRelease,
-  MAC_APP_ENTITLEMENTS_PATH, MAC_RUNTIME_ENTITLEMENTS_PATH, materializeWindowsNodeModules, notarizeMacArtifact,
-  parseCodeSigningIdentities, prepareAgentClis, prepareMacAgentClis, prepareRecoveryRuntime, preserveConnectorBroker,
-  renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveAppleNotaryAuth, resolveTarget,
-  resolveMacSignIdentity, runPackagedSmokeTest, signMacAppBundle, verifyRecoveryCleanupRuntime,
-  withPreservedWorkspaceState,
+  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertBundledQuickJS, assertClosedLinks, classifyMachOFile,
+  DEFAULT_APPLE_NOTARY_PROFILE, finalizePackagedRelease, MAC_APP_ENTITLEMENTS_PATH, MAC_RUNTIME_ENTITLEMENTS_PATH,
+  materializeWindowsNodeModules, notarizeMacArtifact, parseCodeSigningIdentities, prepareAgentClis, prepareMacAgentClis,
+  prepareRecoveryRuntime, preserveConnectorBroker, renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink,
+  resolveAppleNotaryAuth, resolveEffectiveAppleNotaryAuth, resolveTarget, resolveMacSignIdentity, runPackagedSmokeTest,
+  signMacAppBundle, verifyRecoveryCleanupRuntime, withPreservedWorkspaceState,
 } from "../packages/desktop/scripts/package.mjs";
 import {
   patchMacAppBundleUuids, patchMachOUuidBuffer, patchMachOUuidFile, readMachOUuidsFromBuffer,
@@ -682,16 +682,18 @@ describe("macOS signing, channels, Mach-O UUIDs, and packaging scripts", () => {
     has(rInOut.log.at(-1)!, "runtime");
     expect(rInOut.log.at(-1)).not.toContain("--deep");
 
-    // Notary auth resolution (API key + keychain profile) & hard gate
+    // Notary auth resolution (API key + keychain profile + auto-detected kulo-notary) & hard gate
     eq(resolveAppleNotaryAuth({ env: {} }), null);
     mo(resolveAppleNotaryAuth({ env: { KULO_APPLE_API_KEY_ID: "K1", KULO_APPLE_API_ISSUER_ID: "I1", KULO_APPLE_API_KEY_P8: "P8" } }), { mode: "api-key", keyId: "K1" });
     mo(resolveAppleNotaryAuth({ env: { KULO_APPLE_NOTARY_PROFILE: "kulo-notary" } }), { mode: "keychain-profile", profile: "kulo-notary" });
+    mo(await resolveEffectiveAppleNotaryAuth({ env: {}, hasKeychainProfile: async () => true }), { mode: "keychain-profile", profile: DEFAULT_APPLE_NOTARY_PROFILE, autoDetected: true });
+    eq(await resolveEffectiveAppleNotaryAuth({ env: {}, hasKeychainProfile: async () => false }), null);
     await rej(notarizeMacArtifact("/tmp/Kulo.dmg", { env: {}, requireNotarize: true }), "缺少 Apple 公证凭据");
     const rNotary = mkRun();
-    is(await notarizeMacArtifact("/tmp/Kulo.dmg", { env: { KULO_APPLE_NOTARY_PROFILE: "kulo-notary" }, run: rNotary.run }), true);
+    is(await notarizeMacArtifact("/tmp/Kulo.dmg", { env: {}, hasKeychainProfile: async () => true, run: rNotary.run }), true);
     eq(rNotary.log.map((a) => a[0]), ["notarytool", "stapler", "stapler", "-a"]);
     has(rNotary.log[0]!, "--keychain-profile");
-    has(rNotary.log[0]!, "kulo-notary");
+    has(rNotary.log[0]!, DEFAULT_APPLE_NOTARY_PROFILE);
 
     eq([APP_NAME, APP_ID, resolveTarget({})], ["Kulo", REL_ID, { appName: "Kulo", appId: REL_ID }]);
     eq(resolveDesktopAppIdentity(), { appName: "Kulo", bundleId: REL_ID, sessionPartition: "persist:kulo" });

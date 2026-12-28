@@ -593,7 +593,10 @@ export class TicketControlService {
       },
       releaseTicketExecution: (t) => d.ports.reconciler.releaseTicketExecution(t),
       untrackWorker: (id, prev) => { d.ports.watchdog.untrack(id, prev); },
-      resumeIfReady: (pending) => { if (!pending) d.runtimeGates.resumeIfNotRecovering(); },
+      resumeIfReady: (pending, ticket) => {
+        if (!pending) d.runtimeGates.resumeIfNotRecovering();
+        this.#resumeWorkspace(ticket);
+      },
       broadcastTickets: (c) => d.runtimeGates.broadcastTickets(c),
     };
   }
@@ -708,7 +711,6 @@ export class TicketControlService {
     );
     const stopped = S.ownRecordValue((await this.#snap(ctx))?.tickets, ticketId);
     if (stopped) {
-      this.#resumeWorkspace(stopped);
       void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, stopped, "ticket_stopped", { detail: reason?.trim() || stopped.stoppedReason }, ctx).catch(() => {});
       if (stopped.status === "stopped") return { ...this.#card(stopped), stoppedReason: reason?.trim() };
     }
@@ -716,7 +718,7 @@ export class TicketControlService {
   }
 
   #resumeWorkspace(t: Readonly<P.TicketRecord>) {
-    if (t.memberExecution?.mode === "self" && t.memberExecution.scope !== "private" && t.originTopicId && t.originConversationId) {
+    if (t.memberExecution && t.memberExecution.scope !== "private" && t.originTopicId && t.originConversationId) {
       this.#d.ports.onWorkspaceTaskEnded?.(t.originTopicId, t.originConversationId);
     }
   }

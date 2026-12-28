@@ -4,7 +4,7 @@ import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "../ambient-model-service.js";
 import { AssistantDoc, hasMutedAssistantApp, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, plainJson, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
 import {
-  BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BackstageBudgetDoc, claimExpiredBackstageDraftForRecoveryInTx,
+  backstageReviewLeaseMs, BackstageBudgetDoc, claimExpiredBackstageDraftForRecoveryInTx,
   ensureBackstageBudgetState, grantBackstageDirectApiInTx, grantBackstageSubscriptionInTx,
   revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx, setBackstageLocalOnlyInTx,
   settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant,
@@ -550,7 +550,7 @@ export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBac
   const fallbackCandKey = `wake:assistant_wake:${rec.wakeId}`;
   const found = budgetDoc.reviewTasks?.[fallbackCandKey] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
     Boolean(t && (t.deliveryRecordKey === rec.key || (t.wakeId === rec.wakeId && t.topicId === rec.target))));
-  if (found && found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS) {
+  if (found && found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < backstageReviewLeaseMs(found)) {
     return { kind: "active" as const };
   }
   const canUseFound = Boolean(found && found.status !== "settled" && (found.lastOutcome === "publish_requested" || found.lastOutcome === "prepared" || found.lastOutcome === "silent_decided"));

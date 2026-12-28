@@ -87,9 +87,14 @@ describe("current device transport observations", () => {
 
   it("only accepts P2P path evidence for P2P streams and ties forwarded sockets to their lifetimes", () => {
     const tracker = new ConnectorTransports();
-    const read = (route: string, path?: string) => tracker.read({ "x-kulo-connector-route": route,
-      "x-kulo-connector-source-ip": "127.0.0.1", "x-kulo-connector-source-port": "41000", "x-kulo-connector-p2p-path": path }, () => undefined);
+    const read = (route: string, path?: string, turnPolicy?: string) => tracker.read({ "x-kulo-connector-route": route,
+      "x-kulo-connector-source-ip": "127.0.0.1", "x-kulo-connector-source-port": "41000", "x-kulo-connector-p2p-path": path,
+      ...(turnPolicy !== undefined ? { "x-kulo-connector-turn-policy": turnPolicy } : {}) }, () => undefined);
     expect(read("p2p", "turn")).toEqual({ transportRoute: "p2p", p2pPath: "turn" });
+    expect(read("p2p", "turn", "normal")).toEqual({ transportRoute: "p2p", p2pPath: "turn", turnPolicyMode: "normal" });
+    expect(read("p2p", "turn", "text_only")).toEqual({ transportRoute: "p2p", p2pPath: "turn", turnPolicyMode: "text_only" });
+    expect(read("p2p", "turn", "invalid")).toEqual({ transportRoute: "p2p", p2pPath: "turn" });
+    expect(read("p2p", "direct", "text_only")).toEqual({ transportRoute: "p2p", p2pPath: "direct" });
     expect(read("p2p", "direct")).toEqual({ transportRoute: "p2p", p2pPath: "direct" });
     expect(read("p2p", "other")).toEqual({ transportRoute: "p2p" });
     expect(read("lan", "direct")).toEqual({ transportRoute: "lan" });

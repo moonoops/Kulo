@@ -3,6 +3,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import type { ExternalAgentRequest, TicketRecord } from "@kulo/protocol";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
+import type { WorkerTicketTaskDependencies } from "../packages/hub/src/scheduler.js";
 import { pollExternalWorkerRun, startExternalWorkerRun } from "../packages/hub/src/scheduler-external-settle.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
@@ -45,12 +46,12 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void, project = tru
     };
   }, ctx);
   const runtime = { now: Date.now, snapshot: h.snapshot.bind(h), commit: h.commit.bind(h) };
-  const launch = async (epoch: number) => {
+  const launch = async (epoch: number, hooks?: Pick<WorkerTicketTaskDependencies, "resolveEnabledMcpTools" | "outputBoundary">) => {
     await h.commit(async (tx) => {
       (await tx.doc(KuloStateDoc)).tickets.T1!.runEpoch = epoch;
     }, ctx);
     const live = (await h.snapshot(KuloStateDoc, ctx))!.tickets.T1!;
-    await startExternalWorkerRun(deps as never, live, {
+    await startExternalWorkerRun({ ...deps, ...hooks } as never, live, {
       ticketId: "T1", runEpoch: epoch, attachmentIds: ["attachment"], promptOverride: "check the result",
     }, runtime as never, ctx);
   };
@@ -59,6 +60,36 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void, project = tru
 }
 
 describe("P0 worker session grants", () => {
+  it("rechecks a custom member disabled after admission but before the external run leaves the Hub", async ({ onTestFinished }) => {
+    const { calls, launch, h } = await fixture(onTestFinished, false);
+    await h.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      st.workspaceAgents = { reader: { id: "reader", name: "Reader", topicId: "direct", revision: 1, instructions: "", memory: "" } };
+      st.topics = {
+        root: { id: "root", conversationId: 1, title: "Kulo", createdAt: 1, updatedAt: 1 },
+        direct: { id: "direct", conversationId: 2, title: "Reader", createdAt: 1, updatedAt: 1,
+          collaboration: { kind: "direct", members: ["reader"], revision: 1 } },
+      };
+      st.conversationToTopic = { 1: "root", 2: "direct" };
+      const ticket = st.tickets.T1!;
+      ticket.originTopicId = "root";
+      ticket.originConversationId = 1;
+      ticket.memberExecution = { version: 1, memberId: "reader", authorId: "kulo", name: "Reader", mode: "delegated",
+        scope: "private", grantKey: "reader", instructions: "", assistant: { defaultModel: "", thinkingLevel: "off" } };
+    }, ctx);
+    const boundary = vi.fn(async (_ticket, phase) => {
+      if (phase === "begin") await h.commit(async tx => { (await tx.doc(KuloStateDoc)).workspaceAgents!.reader!.enabled = false; }, ctx);
+    });
+    await launch(2, { resolveEnabledMcpTools: async () => ["kulo_tool_output_read"], outputBoundary: boundary });
+    expect(boundary.mock.calls.map(([, phase]) => phase)).toEqual(["begin", "discard"]);
+    expect(calls).toHaveLength(0);
+    const ticket = (await h.snapshot(KuloStateDoc, ctx))!.tickets.T1!;
+    expect(ticket.externalExecution?.runId).toBeUndefined();
+    expect(ticket).toMatchObject({
+      latestReport: { state: "blocked" }, waiting: { reason: "user" },
+    });
+  });
+
   it("does not resume a worker after a memory clear and rejects obsolete prepared context", async ({ onTestFinished }) => {
     const { h, calls, launch, summary } = await fixture(onTestFinished);
     await launch(2);

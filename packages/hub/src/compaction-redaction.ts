@@ -9,7 +9,7 @@ import {
 import type { CompactionConfig } from "@kulo/protocol";
 import { computeAgentContextThresholds, DEFAULT_COMPACTION_CONFIG } from "./config.js";
 import { fitGenerationRequest } from "./context-request-budget.js";
-import type { NativeSearchMessage } from "./model-native-tools.js";
+import { prefixDigest, type NativeSearchMessage } from "./model-native-tools.js";
 import { compact, isRecord } from "./core/validation.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 
@@ -66,84 +66,72 @@ export const containsSummary = (messages: readonly Message[]) => messages.some(m
 const contentText = (content: string | readonly { type: string; text?: string }[]): string =>
   typeof content === "string" ? content : content.flatMap((b) => (b.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
 
-const assistantReplayKey = (m: AssistantMessage) => JSON.stringify([m.api, m.provider, m.model, m.timestamp, m.responseId]);
+// Providers can omit response IDs and emit multiple replies in one millisecond.
+// Match the opaque items themselves, without depending on redacted visible text.
+const assistantReplayKey = (m: AssistantMessage) => prefixDigest([
+  m.api, m.provider, m.model, m.timestamp, m.responseId, (m as NativeSearchMessage).kuloNativeContent?.contentHash,
+  m.content.map(b => b.type === "thinking" ? b.thinkingSignature : b.type === "toolCall" ? [b.id, b.thoughtSignature] : b.textSignature),
+]);
 
-function stripSignedReplies(replies: ReadonlySet<string>, calls: ReadonlyMap<string, string>) {
-  return (messages: readonly Message[]): readonly Message[] => messages.map(m => {
-    if (m.role === "toolResult" && calls.has(m.toolCallId)) return { ...m, toolCallId: calls.get(m.toolCallId)! };
-    if (m.role !== "assistant" || !replies.has(assistantReplayKey(m))) return m;
-    const { kuloNativeContent: _native, responseId: _response, ...visible } = m as NativeSearchMessage;
-    const content: AssistantMessage["content"] = [];
-    for (const block of m.content) {
-      if (block.type === "text") content.push({ type: "text", text: block.text });
-      if (block.type === "toolCall") {
-        const { thoughtSignature: _signature, ...call } = block;
-        content.push({ ...call, id: calls.get(call.id) ?? call.id });
-      }
-    }
-    return { ...visible, content };
-  });
-}
-
-// A new summary replaces the prefix that the old provider responses signed.
-// Replay only visible history for the retained suffix. Match by durable entry
-// order, never by provider clock or by parsing user-supplied summary tags.
-export function retainedReplay(view: ContextView) {
-  const head = view.head;
-  if (!head || !CompactionEntry.is(head)) return;
-  const replies = new Set<string>(), calls = new Map<string, string>();
+// Only remove provider state from the already filtered request. Never insert
+// messages from storage, or rerun a tool to obtain a fresh result.
+function visibleReplay(view: ContextView, include: (entry: EntryRecord, messages: readonly Message[]) => boolean) {
+  const replies = new Set<string>();
   for (const [i, entry] of view.entries.entries()) {
-    for (const m of view.contributions[i] ?? []) {
+    const contributed = view.contributions[i] ?? [];
+    if (!include(entry, contributed)) continue;
+    for (const m of contributed) {
       if (m.role !== "assistant") continue;
-      // Ambiguous identities stay on the normal signed-prefix validation path.
-      if (entry.id > head.id) {
-        replies.delete(assistantReplayKey(m));
-        for (const b of m.content) if (b.type === "toolCall") calls.delete(b.id);
-        continue;
-      }
-      if (!m.content.some(b => b.type === "thinking" || (b.type === "toolCall" ? b.thoughtSignature : b.textSignature))
-        && !(m as NativeSearchMessage).kuloNativeContent) continue;
-      replies.add(assistantReplayKey(m));
-      // Responses binds the second part of call_id|item_id to a reasoning
-      // item. Keep the call ID shared by the call and its result.
-      if (m.api.endsWith("-responses")) for (const b of m.content) {
-        if (b.type === "toolCall" && b.id.includes("|")) calls.set(b.id, b.id.split("|")[0]!);
-      }
+      if (m.content.some(b => b.type === "thinking" || (b.type === "toolCall" ? b.thoughtSignature : b.textSignature))
+        || (m as NativeSearchMessage).kuloNativeContent) replies.add(assistantReplayKey(m));
     }
   }
   if (!replies.size) return;
-  return stripSignedReplies(replies, calls);
+  return (messages: readonly Message[]): readonly Message[] => {
+    const calls = new Map<string, string>();
+    return messages.map(m => {
+      if (m.role === "toolResult" && calls.has(m.toolCallId)) {
+        const toolCallId = calls.get(m.toolCallId)!;
+        calls.delete(m.toolCallId);
+        return { ...m, toolCallId };
+      }
+      if (m.role !== "assistant" || !replies.has(assistantReplayKey(m))) return m;
+      const { kuloNativeContent: _native, responseId: _response, ...visible } = m as NativeSearchMessage;
+      const content: AssistantMessage["content"] = [];
+      for (const block of m.content) {
+        if (block.type === "text") content.push({ type: "text", text: block.text });
+        if (block.type === "toolCall") {
+          // Responses binds the item ID to the old reasoning. Keep the call ID
+          // shared by this call and its matching result.
+          const { thoughtSignature: _signature, ...call } = block;
+          if (m.api.endsWith("-responses") && call.id.includes("|")) {
+            const id = call.id.split("|")[0]!;
+            calls.set(call.id, id);
+            call.id = id;
+          }
+          content.push(call);
+        }
+      }
+      return { ...visible, content };
+    });
+  };
 }
 
-/** Strip opaque signed reasoning/native envelopes from completed earlier turns
- * whose request included one-turn ephemeral context (such as history recall quotes
- * or transient receipts) that is intentionally absent on later turns. */
+// A summary or a refreshed request replaces the prefix the provider saw.
+// Use committed entry order even when provider timestamps coincide.
+export function retainedReplay(view: ContextView, through: number) {
+  return visibleReplay(view, entry => entry.id <= through);
+}
+
 export function ephemeralTurnReplay(view: ContextView, turnIds: ReadonlySet<number>) {
   if (!turnIds.size) return;
-  const replies = new Set<string>(), calls = new Map<string, string>();
   let currentTurn: number | undefined;
-  for (const [i, entry] of view.entries.entries()) {
-    const contrib = view.contributions[i] ?? [];
-    if (!CompactionEntry.is(entry) && entry.kind !== "kulo.memory-context" && contrib.some(m => m.role === "user")) {
+  return visibleReplay(view, (entry, contributed) => {
+    if (!CompactionEntry.is(entry) && entry.kind !== "kulo.memory-context" && contributed.some(m => m.role === "user")) {
       currentTurn = +entry.id;
     }
-    for (const m of contrib) {
-      if (m.role !== "assistant") continue;
-      if (currentTurn === undefined || !turnIds.has(currentTurn)) {
-        replies.delete(assistantReplayKey(m));
-        for (const b of m.content) if (b.type === "toolCall") calls.delete(b.id);
-        continue;
-      }
-      if (!m.content.some(b => b.type === "thinking" || (b.type === "toolCall" ? b.thoughtSignature : b.textSignature))
-        && !(m as NativeSearchMessage).kuloNativeContent) continue;
-      replies.add(assistantReplayKey(m));
-      if (m.api.endsWith("-responses")) for (const b of m.content) {
-        if (b.type === "toolCall" && b.id.includes("|")) calls.set(b.id, b.id.split("|")[0]!);
-      }
-    }
-  }
-  if (!replies.size) return;
-  return stripSignedReplies(replies, calls);
+    return currentTurn !== undefined && turnIds.has(currentTurn);
+  });
 }
 
 // Older checkpoints unconditionally promoted keyword matches to constraints.

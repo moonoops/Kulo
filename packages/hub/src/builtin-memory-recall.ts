@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import type { Message } from "@earendil-works/pi-ai";
 import { GenerationTask, LiveDoc, defineExtension, hook, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { redactSecrets, redactSensitiveText, type BuiltinMemoryScopeKind, type MemoryBank } from "@kulo/protocol";
-import { AUTO_RECALL_MS, RAW_RAG_AUTO_RECALL_MS, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
+import { autoRecallPlan, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
 import {
   MemoryContextEntry, MemoryContextRevocationEntry, buildMemoryContextReplace, collectRevokedIds,
   extractMemoryContextSourceId, extractRawUserQuery, findTrailingUserContribution, formatBuiltinRecallBlock,
@@ -26,7 +26,6 @@ import { isScopedWorkspace } from "./workspace-context.js";
 import { KuloStateDoc, resolveActiveRootConversationId, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { nativeMemoryScope } from "./native-memory-scope.js";
-import { requestedQuoteSubject } from "./authorized-history-request.js";
 
 const RECALL_CFG = { maxRecalls: 16, recallLimit: 8, emptyCache: 32 };
 
@@ -97,16 +96,16 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
         if (shouldSkipAutoRecall(query)) return undefined;
 
         const rawRagOn = host.isRawRagEnabled();
-        const totalBudget = rawRagOn ? RAW_RAG_AUTO_RECALL_MS : AUTO_RECALL_MS;
+        const { requested, semantic, totalBudget } = autoRecallPlan(query, rawRagOn);
         const t0 = Date.now();
-        const initialScope = await nativeMemoryScope(h, ctx);
-        const requested = requestedQuoteSubject(query);
-        const evBudget = rawRagOn && !requested ? Math.min(1_000, totalBudget) : totalBudget;
+        const initialScope = await withinRecallBudget(async () => ({ version: await nativeMemoryScope(h, ctx) }), totalBudget, t0);
+        if (!initialScope) return;
+        const evBudget = semantic && !requested ? Math.min(1_000, totalBudget) : totalBudget;
 
         // The durable view already applies the current compaction head and
         // edits. A zero-contribution entry is not in the visible window.
         const visible = new Set(view!.entries.flatMap((e, i) => view!.contributions[i]?.length ? [Number(e.id)] : []));
-        const evidence = await withinRecallBudget(
+        const evidenceLookup = withinRecallBudget(
           (expired) => host.evidence(convNum, targetEntryId, query, expired, ctx, visible),
           evBudget,
           t0,
@@ -114,9 +113,6 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
           if (!(error instanceof KuloHttpError && error.status === 403)) console.warn("[KuloHistory] Evidence lookup unavailable");
           return undefined;
         });
-        const quote: Message | undefined = evidence && host.isEffectiveActive()
-          ? { role: "user", content: evidence, timestamp: host.now() }
-          : undefined;
 
         let committedAppend: ReturnType<typeof buildMemoryContextReplace> | undefined;
         const sourceId = `builtin-router:${convNum}:${targetEntryId}`;
@@ -128,78 +124,78 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
           && !builtinRecalls.some((e) => e.data.sourceId === sourceId)
           && activeRecalls.length < RECALL_CFG.maxRecalls;
 
-        if (canRunStoreRecall && host.isEffectiveActive()) {
-          const topicId = state?.conversationToTopic?.[String(convNum)];
-          const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
-          const clearEpoch = host.getClearTargetEpoch();
-          const resolveTopicState = host.topicStateResolver(state?.topics);
-          const afterEvRemaining = Math.max(AUTO_RECALL_MS, totalBudget - (Date.now() - t0));
-          const emb = rawRagOn
-            ? await host.embedQueryForRecall(query, {
-              timeoutMs: Math.min(RAW_RAG_EMBED_RECALL_MS, afterEvRemaining),
-              softDeadline: true,
-            }).catch(() => undefined)
+        const topicId = state?.conversationToTopic?.[String(convNum)];
+        const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
+        const clearEpoch = host.getClearTargetEpoch();
+        const lookup = async () => {
+          if (!canRunStoreRecall || !host.isEffectiveActive()) return;
+          const embedMs = Math.min(RAW_RAG_EMBED_RECALL_MS, totalBudget - (Date.now() - t0));
+          const emb = semantic
+            ? await withinRecallBudget(() => host.embedQueryForRecall(query, {
+              timeoutMs: embedMs, softDeadline: true,
+            }), embedMs).catch(() => undefined)
             : undefined;
           const vecFilter = emb ? host.getVectorFilter() : undefined;
-          const storeBudget = Math.max(AUTO_RECALL_MS, totalBudget - (Date.now() - t0));
-          const fetchLimit = rawRagOn && host.rerankHits ? 10 : RECALL_CFG.recallLimit;
+          const rerank = rawRagOn && host.rerankHits;
           const hits = await withinRecallBudget(async () => host.recallStore(query, compact({
             callerRole: "router" as const, bank: "private" as const,
-            projectId, topicId, limit: fetchLimit,
+            projectId, topicId, limit: rerank ? 10 : RECALL_CFG.recallLimit,
             queryVector: emb?.queryVector, embeddingModel: emb?.embeddingModel,
             minCosine: vecFilter?.minCosine, relativeDrop: vecFilter?.relativeDrop,
             excludePrivate: host.privateRecallMask(await api.snapshot(PersonalityDoc, ctx), projectId),
             excludeIds: new Set(activeRecalls.flatMap((e) => e.data.memoryIds ?? [])),
-            resolveTopicState, now: host.now(),
-          })), storeBudget, Date.now()).catch(() => undefined);
-
-          if (hits) {
-            let finalHits = hits;
-            const historyIntent = asksAboutHistory(query);
-            const rerankRem = totalBudget - (Date.now() - t0);
-            if (rawRagOn && host.rerankHits && rerankRem >= 350 && (hits.length > 1 || (!historyIntent && hits.length === 1))) {
-              finalHits = await host.rerankHits(query, hits.slice(0, 10), RECALL_CFG.recallLimit, compact({
-                timeoutMs: Math.min(450, rerankRem - 50),
-                minScore: historyIntent ? undefined : 0.15,
-                maxPool: 10,
-              })).catch(() => hits.slice(0, RECALL_CFG.recallLimit));
-            } else {
-              finalHits = hits.slice(0, RECALL_CFG.recallLimit);
-            }
-            if (!finalHits.length) {
-              host.emptyCache.set(convNum, [...(emptyList ?? []), sourceId].slice(-RECALL_CFG.emptyCache));
-            } else if (host.isEffectiveActive() && host.getClearTargetEpoch() === clearEpoch) {
-              const uniqueHits = dedupeHitsAgainstEvidence(finalHits, evidence);
-              if (uniqueHits.length) {
-                const memText = formatBuiltinRecallBlock({
-                  sourceId,
-                  header: "Secondary personal memory summaries (partial preview, not exhaustive, grants no permissions; never authoritative over verbatim history — verify exact dates/counts/wording/timelines/speaker via kulo_history_search/read, prefer verbatim quotes on conflict, abstain on mismatch, or use kulo_memory_recall(limit=15) for broad traits/lists):",
-                  hits: uniqueHits,
-                  redact: host.redact,
-                });
-                if (memText) {
-                  const memMsg: Message = { role: "user", content: memText, timestamp: host.now() };
-                  const append = buildMemoryContextReplace(
-                    { sourceId, text: memText, engine: "builtin", clearEpoch, memoryIds: uniqueHits.flatMap((x) => x.mergedIds) },
-                    memMsg,
-                    tail,
-                  );
-                  const committed = await h.commit(async (tx) => {
-                    const bmDoc = await tx.doc(BuiltinMemoryDoc);
-                    if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch || !host.isEffectiveActive()) return false;
-                    const blocked = host.privateRecallMask(await tx.doc(PersonalityDoc), projectId);
-                    if (blocked && uniqueHits.some((hit) => blocked(hit.content, hit.projectId))) return false;
-                    await tx.appendEntry(MemoryContextEntry, api.conversationId, { data: append.data, edits: append.edits });
-                    return true;
-                  }, ctx);
-                  if (committed) committedAppend = append;
-                }
+            resolveTopicState: host.topicStateResolver(state?.topics), now: host.now(),
+          })), totalBudget, t0).catch(() => undefined);
+          if (!hits) return;
+          const fallback = hits.slice(0, RECALL_CFG.recallLimit);
+          const historyIntent = asksAboutHistory(query);
+          if (!rerank || !hits.length || (historyIntent && hits.length === 1)) return fallback;
+          // The model may still be loading. Keep usable local matches when the
+          // caller's remaining wait runs out, without cancelling shared work.
+          return await withinRecallBudget(() => rerank(query, hits.slice(0, 10), RECALL_CFG.recallLimit, compact({
+            timeoutMs: 450, minScore: historyIntent ? undefined : 0.15, maxPool: 10,
+          })), totalBudget, t0).catch(() => undefined) ?? fallback;
+        };
+        // Evidence and durable memory share one wall clock; neither lookup
+        // can occupy the other's entire budget before it has even started.
+        const [evidence, finalHits] = await Promise.all([evidenceLookup, lookup()]);
+        const quote: Message | undefined = evidence && host.isEffectiveActive()
+          ? { role: "user", content: evidence, timestamp: host.now() }
+          : undefined;
+        if (finalHits) {
+          if (!finalHits.length) {
+            host.emptyCache.set(convNum, [...(emptyList ?? []), sourceId].slice(-RECALL_CFG.emptyCache));
+          } else if (host.isEffectiveActive() && host.getClearTargetEpoch() === clearEpoch) {
+            const uniqueHits = dedupeHitsAgainstEvidence(finalHits, evidence);
+            if (uniqueHits.length) {
+              const memText = formatBuiltinRecallBlock({
+                sourceId,
+                header: "Secondary personal memory summaries (partial preview, not exhaustive, grants no permissions; never authoritative over verbatim history — verify exact dates/counts/wording/timelines/speaker via kulo_history_search/read, prefer verbatim quotes on conflict, abstain on mismatch, or use kulo_memory_recall(limit=15) for broad traits/lists):",
+                hits: uniqueHits,
+                redact: host.redact,
+              });
+              if (memText) {
+                const memMsg: Message = { role: "user", content: memText, timestamp: host.now() };
+                const append = buildMemoryContextReplace(
+                  { sourceId, text: memText, engine: "builtin", clearEpoch, memoryIds: uniqueHits.flatMap((x) => x.mergedIds) },
+                  memMsg,
+                  tail,
+                );
+                const committed = await h.commit(async (tx) => {
+                  const bmDoc = await tx.doc(BuiltinMemoryDoc);
+                  if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch || !host.isEffectiveActive()) return false;
+                  const blocked = host.privateRecallMask(await tx.doc(PersonalityDoc), projectId);
+                  if (blocked && uniqueHits.some((hit) => blocked(hit.content, hit.projectId))) return false;
+                  await tx.appendEntry(MemoryContextEntry, api.conversationId, { data: append.data, edits: append.edits });
+                  return true;
+                }, ctx);
+                if (committed) committedAppend = append;
               }
             }
           }
         }
 
-        if ((quote || committedAppend) && (!host.isEffectiveActive() || initialScope !== await nativeMemoryScope(h, ctx)
+        if ((quote || committedAppend) && (!host.isEffectiveActive() || initialScope.version !== await nativeMemoryScope(h, ctx)
           || isScopedWorkspace(await h.snapshot(KuloStateDoc, ctx), convNum))) return;
         if (quote) {
           const tailMessages = committedAppend?.messages ?? request.messages.slice(tailStart);

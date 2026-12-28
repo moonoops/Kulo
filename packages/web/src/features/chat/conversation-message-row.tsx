@@ -2,7 +2,7 @@ import { Fragment, memo, useEffect, useMemo, useState, type ReactNode, type RefO
 import { Chip, Disclosure, Spinner } from "@heroui/react";
 import {
   getMessageParts, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
-  type LiveStreamState, type ToolActionStatus, type TopicSummary, type UiCardSnapshot, type UiValues,
+  type LiveStreamState, type ToolActionStatus, type TopicSummary, type UiCardSnapshot, type UiValues, type WorkspaceLiveTurn,
 } from "@kulo/protocol";
 import { CatAvatar } from "../../components/cat-avatar";
 import type { CatAppearance } from "../../components/cat-catalog";
@@ -21,6 +21,7 @@ import { conversationTurnId, isConversationTurn } from "./conversation-scene";
 import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-scene";
 import { canEditMemberEffort, MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel } from "./live-status";
+import { MessageReply } from "./message-actions";
 import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
 import { useReplyMotion, type ReplyReveal } from "./reply-motion";
@@ -28,6 +29,10 @@ import { SenderAvatar } from "./sender-avatar";
 import { sameSpeechSegment } from "./speech-segments";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { VoiceCallSummaryCard } from "./voice-call-summary";
+import {
+  sameWorkspaceReply, singleWorkspaceReply, workspaceReplySource, workspaceRows, workspaceSources, WorkspaceTurnButton,
+  WorkspaceTurnStatus, type WorkspaceControl,
+} from "./workspace-live";
 import "./chat-bubbles.css";
 import "./chat-ui.css";
 
@@ -52,7 +57,9 @@ export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly
     }
     const prev = merged.at(-1);
     if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" ||
-      prev.responseId !== item.responseId || !sameResponseAuthor(prev.author, item.author) || !sameSpeechSegment(prev.speech, item.speech)) {
+      prev.responseId !== item.responseId || prev.workspaceTurnId !== item.workspaceTurnId ||
+      prev.workspaceSourceMessageId !== item.workspaceSourceMessageId ||
+      !sameResponseAuthor(prev.author, item.author) || !sameSpeechSegment(prev.speech, item.speech)) {
       merged.push(item);
       continue;
     }
@@ -273,6 +280,33 @@ function AssistantRow({ children, author, fallback, name, continued, hasNextSame
   );
 }
 
+function WorkspaceStream({ turn, source, quote, control, animate, shared }: {
+  turn: WorkspaceLiveTurn; source?: ChatDisplayItem; quote: boolean; control?: WorkspaceControl; animate: boolean; shared: RowSharedProps;
+}) {
+  const cat = useCatPreferences();
+  const sender = <GroupSender author={turn.author} name={shared.agentName} readOnly={shared.readOnly} />;
+  const original = quote ? workspaceReplySource(source) : undefined;
+  const { waitRef, streamReveal } = useReplyMotion(turn.workspaceTurnId, undefined, turn);
+  return (
+    <div data-role="assistant" data-workspace-turn={turn.workspaceTurnId} className="kulo-message-target">
+      <AssistantRow author={turn.author} name={shared.agentName} group readOnly={shared.readOnly}
+        fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
+          state={turn.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
+        {original && <MessageReply reply={original} onNavigateReply={shared.onNavigateReply} />}
+        <div className="flex min-w-0 max-w-full items-end gap-1">
+          <MessageMotion as="article" className="min-w-0 max-w-full" scopeKey={turn.streamingText ? "reply" : "waiting"}
+            reveal={streamReveal} animateEntry={animate}>
+            {turn.streamingText
+              ? <StreamingMessage text={turn.streamingText} bubbleMode bubbleSender={sender} onPreviewImage={shared.onPreviewImage} />
+              : <KuloLiveWaitRow live={turn} topicKey={turn.workspaceTurnId} showProcess={shared.showProcess} bubbleMode waitRef={waitRef} bubbleSender={sender} />}
+          </MessageMotion>
+          <WorkspaceTurnButton turn={turn} source={source} control={control} connected={shared.connected} />
+        </div>
+      </AssistantRow>
+    </div>
+  );
+}
+
 export const ConversationMessageRow = memo(function ConversationMessageRow(p: ConversationMessageRowProps) {
   const { t } = useI18n();
   const { item, activeTopicId: tid, showProcess: proc, motionKey, animateEntry, isLiveTurn, bubbleMode = false, continued = false, hasNextSame = false } = p;
@@ -305,6 +339,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
           </div>
         ) : body}
         {p.deliveryStatus && bubbleMode ? <div className="kulo-bubble-delivery">{delivery}</div> : delivery}
+        {p.trailingContent && <div className="kulo-bubble-delivery flex max-w-full flex-col items-end">{p.trailingContent}</div>}
       </div>
     );
   }
@@ -359,6 +394,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
 });
 
 export interface ConversationMessageListProps extends RowSharedProps {
+  onWorkspaceControl?: WorkspaceControl;
   updates?: readonly { at: number; node: ReactNode }[];
   topic?: TopicSummary;
   responseMessages: readonly ChatViewItem[]; pendingMessages: readonly ChatViewItem[]; pendingSubmissions: readonly PendingSubmissionBackup[];
@@ -367,7 +403,7 @@ export interface ConversationMessageListProps extends RowSharedProps {
 }
 
 export function ConversationMessageList(p: ConversationMessageListProps) {
-  const { topic, updates: extra, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, ...shared } = p;
+  const { topic, updates: extra, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, onWorkspaceControl, ...shared } = p;
   const { activeTopicId: tid, showProcess: proc } = shared;
   const updates = !viewingHistory && extra?.length ? extra : undefined;
   const { chatStyle } = useChatDisplayPreferences();
@@ -376,14 +412,18 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
   const group = topic?.collaboration?.kind === "topic" || topic?.collaboration?.kind === "item";
   const bubbleMode = group || chatStyle === "bubble";
   const last = responseMessages.at(-1);
-  const active = !viewingHistory && live.busy && !live.voiceDelegation;
+  const turns = group && !viewingHistory ? live.workspaceTurns : undefined;
+  const control = !shared.readOnly && !topic?.archived ? onWorkspaceControl : undefined;
+  const sources = useMemo(() => group ? workspaceSources(responseMessages) : undefined, [group, responseMessages]);
+  const workspace = useMemo(() => turns && sources && workspaceRows(responseMessages, turns, sources.users), [turns, sources, responseMessages]);
+  const active = !turns && !viewingHistory && live.busy && !live.voiceDelegation;
   const motion = useReplyMotion(tid, last, active ? live : undefined);
   const showLiveReply = Boolean(motion.visible);
   const liveId = showLiveReply ? liveResponseMessageId(responseMessages, live) : undefined;
   const hasStandaloneLive = showLiveReply && liveId === undefined;
   const toolIds = useMemo(() => new Set(live.activeTools.map((x) => x.callId)), [live.activeTools]);
   const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live),
-    [responseMessages, pendingMessages, live.responseId, live.speech, live.author?.id, live.author?.thinkingLevelOverride, live.author?.thinkingLevelLabel]);
+    [responseMessages, pendingMessages, live.responseId, live.workspaceTurnId, live.speech, live.author?.id, live.author?.thinkingLevelOverride, live.author?.thinkingLevelLabel]);
   const pendingMap = useMemo(() => new Map(pendingSubmissions.map((s) => [submissionKey(s), s])), [pendingSubmissions]);
 
   const liveSince = useMemo(() => hasStandaloneLive ? Date.now() : undefined,
@@ -441,6 +481,9 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     ) : liveInner
   ) : null;
 
+  const sourceOf = (turn: WorkspaceLiveTurn) => turn.sourceMessageId ? sources?.users.get(turn.sourceMessageId) : undefined;
+  const status = (turn: WorkspaceLiveTurn) => <WorkspaceTurnStatus key={turn.workspaceTurnId} turn={turn}
+    connected={shared.connected} control={control} source={sourceOf(turn)} onNavigateReply={shared.onNavigateReply} />;
   let lastDay: string | undefined;
   const renderRow = (item: ChatViewItem) => {
     if (isSkipped(item.role)) return null;
@@ -450,8 +493,9 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     const rowKey = sys ? item.id : user ? messageMotionKey(item) : (scopes.messages.get(item.id) ?? messageMotionKey(item));
     const backup = user && item.clientSubmission ? pendingMap.get(item.clientSubmission.key) : undefined;
     const paused = user && item.id === lastPausedMessageId;
-    const isLive = Boolean(asst && proc && item.toolCalls?.length && showLiveReply && sameResponseAuthor(item.author, live.author) && sameSpeechSegment(item.speech, live.speech)
-      && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id))));
+    const member = asst && proc && item.toolCalls?.length ? workspace?.streams.find(turn => sameWorkspaceReply(item, turn)) : undefined;
+    const isLive = Boolean(member || (asst && proc && item.toolCalls?.length && showLiveReply && sameResponseAuthor(item.author, live.author) && sameSpeechSegment(item.speech, live.speech)
+      && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id)))));
     const g = groupMeta.byItem.get(item);
     const day = bubbleMode && g ? conversationDay(item.createdAt) : undefined;
     const showDay = day && day !== lastDay && (group || lastDay || day !== conversationDay(deliveryStatusNow));
@@ -460,14 +504,14 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
       <Fragment key={rowKey}>
         {showDay && <div className="kulo-chat-day">{day}</div>}
         <ConversationMessageRow
-          {...shared} item={item} motionKey={String(rowKey)}
+          {...shared} item={sources?.quoted.get(item.id) ?? item} motionKey={String(rowKey)}
           reveal={item === last ? motion.finalReveal : undefined}
           animateEntry={!(item === last && motion.committed) && animateMessageEntry(item)}
           deliveryStatus={user ? visibleChatDeliveryLabel(item, shared.connected, deliveryStatusNow) : undefined}
           backup={backup} editing={Boolean(backup && isEditingSubmission(backup))} isLastPaused={paused}
           resumingPaused={paused && resumingQueuedTopic === tid} liveBusy={paused && live.busy}
-          isLiveTurn={isLive} activeToolIds={isLive ? toolIds : undefined}
-          trailingContent={asst && item.id === liveId ? liveInner : undefined}
+          isLiveTurn={isLive} activeToolIds={member ? new Set(member.activeTools.map(tool => tool.callId)) : isLive ? toolIds : undefined}
+          trailingContent={user ? workspace?.bySource.get(item.id)?.map(status) : asst && item.id === liveId ? liveInner : undefined}
           bubbleMode={bubbleMode} group={group} continued={g?.continued} hasNextSame={g?.hasNextSame}
           agentAvatar={cat.appearance} agentAnimated={cat.animated}
           userAvatar={userProfile.userAvatar} userName={userProfile.userName}
@@ -484,6 +528,14 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     rows.push(renderRow(item));
   }
   while (updates && index < updates.length) rows.push(updates[index++]!.node);
+  if (workspace) {
+    rows.push(...workspace.unplaced.map(status));
+    for (const turn of workspace.streams) rows.push(
+      <WorkspaceStream key={turn.workspaceTurnId} turn={turn} source={sourceOf(turn)}
+        quote={turn.sourceMessageId !== sources?.latest} control={singleWorkspaceReply(live) ? undefined : control}
+        animate={animateLiveEntry} shared={shared} />
+    );
+  }
   rows.push(standaloneLiveNode, ...pendingMessages.map(renderRow));
   return <>{rows}</>;
 }

@@ -1,3 +1,4 @@
+import { closeWorkspaceGroup } from "./workspace-watch.js";
 import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -115,6 +116,7 @@ export interface HubTopicManagerDeps {
   };
   cleanup: {
     closeOrchestratorBrowserSession: (id: string) => Promise<void>; discardTicketStagedWorkspace: (t: P.TicketRecord) => Promise<unknown>;
+    onParticipantsChanged?: (ctx: Ctx) => Promise<void>;
     onTopicDeleted?: (id: string, cid: number, c: Ctx) => Promise<void>;
   };
 }
@@ -150,7 +152,7 @@ export class HubTopicManager {
       configure: async (tx, cid, topic, cwd) => {
         await D.configure(tx, cid, this.#spec(topic.id === "root", cwd ?? deps.orchestrator.mainWorkspaceDir, topic.assistant, topic));
       },
-      publish: async ctx => this.emitTopics(await this.listTopics(ctx)),
+      publish: async ctx => { await deps.cleanup.onParticipantsChanged?.(ctx); this.emitTopics(await this.listTopics(ctx)); },
       closeSideQuestions: (tx, id, cid, reason) => this.#offSq(tx, id, cid, reason),
       abortSideQuestions: (ids, ctx) => this.#abortSq(ids, ctx),
       abortNative: deps.abortMainBrain,
@@ -181,6 +183,10 @@ export class HubTopicManager {
     ...this.#d.orchestrator.resolveAgent(assistant), extensions: this.#d.orchestrator.extensions(r),
     ...workspaceToolConfig(topic, this.#d.orchestrator.tools(r)), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS,
   });
+  async createMemberConversation(t: Topic, assistant: P.TopicAssistant, ctx: Ctx) {
+    const cwd = t.projectId ? (await this.#d.projects.get(t.projectId, ctx)).workspaceDir : this.#d.orchestrator.mainWorkspaceDir;
+    return this.#d.harness.createConversation({ ownership: { kind: "ownerless" }, agent: this.#spec(false, cwd, assistant, t) }, ctx);
+  }
   async #drop(id: string, c: WatchedTopicCache, abortCtx?: Ctx) {
     if (abortCtx) {
       await abortConversationSafely(this.#d.harness, c.conversation, abortCtx);
@@ -198,8 +204,9 @@ export class HubTopicManager {
   async #busy(tx: D.Tx, cid: number, st?: State) {
     const [live, inbox] = await Promise.all([tx.doc(D.LiveDoc, cid as D.ConversationId), tx.doc(D.InboxDoc, cid as D.ConversationId)]);
     const queuedMembers = st?.workspaceReplies?.[String(cid)]?.remaining.length;
-    return Boolean(live.run || inbox.items.length || st?.pausedChats?.[String(cid)]?.length
-      || (queuedMembers && !live.runFailure) || this.#d.isMainBrainBusy?.(cid));
+    return Boolean(Object.values(st?.workspaceRuns ?? {}).some(r => r.groupCid === cid && !r.failed)
+      || live.run || inbox.items.length || st?.pausedChats?.[String(cid)]?.length
+      || st?.workspaceInbox?.[String(cid)]?.length || (queuedMembers && !live.runFailure) || this.#d.isMainBrainBusy?.(cid));
   }
   async #workspaceBusy(tx: D.Tx, cid: number, st: State) {
     return Boolean(this.#d.contextCompaction.isCompacting?.(cid) || await this.#busy(tx, cid, st)
@@ -305,7 +312,7 @@ export class HubTopicManager {
         if (ats.some((at) => at >= cut) || (recent.next && !ats.length)) continue;
         t.archived = true;
         if (t.collaboration) t.collaboration.revision++;
-        if (st.workspaceReplies) delete st.workspaceReplies[String(t.conversationId)];
+        closeWorkspaceGroup(st, t.conversationId);
         archived.push(clone(t));
         sqIds.push(...(await this.#offSq(tx, t.id, t.conversationId, "话题已自动归档")));
       }
@@ -458,7 +465,7 @@ export class HubTopicManager {
             row.updatedAt = Date.now();
           }
           if (row.archived) {
-            if (st.workspaceReplies) delete st.workspaceReplies[String(row.conversationId)];
+            closeWorkspaceGroup(st, row.conversationId);
             staged.push(...S.discardPendingTopicStagedTickets(st, row.id, Date.now()));
             sqIds.push(...await this.#offSq(tx, row.id, row.conversationId, "话题已归档"));
           }
@@ -496,7 +503,7 @@ export class HubTopicManager {
       if (t.master) fail(400, "default_topic", "默认主对话不可删除。");
       if (t.collaboration?.kind === "direct") fail(409, "workspace_direct_managed", "请在 Agent 设置中管理该会话。");
       if (childItems(st, id).length) fail(409, "topic_has_items", "请先删除该话题下的事项。");
-      if (st.workspaceReplies) delete st.workspaceReplies[String(t.conversationId)];
+      closeWorkspaceGroup(st, t.conversationId);
       const unf = S.findBlockingTopicTickets(st, id, t.conversationId);
       if (unf.length && !opts.stopTasks) fail(409, "topic_tasks_running", "会话仍有进行中或待合入的任务，请停止或合并相关任务后删除。", { activeTickets: unf.map((x) => x.id) });
       const at = Date.now();
@@ -649,7 +656,7 @@ export class HubTopicManager {
     const st = await this.#snap(ctx);
     const id = st?.conversationToTopic?.[String(cid)];
     const t = id ? st?.topics?.[id] : undefined;
-    if (!id || !t || t.deletedAt) return;
+    if (!id || !t || t.deletedAt || st?.workspaceLanes?.[String(cid)]) return;
     if (t.title) this.#tc.set(id, t.title);
     if (Number(this.#c.get(id)?.conversation.id) === cid) return;
     const conv = await this.#conv(cid, ctx);

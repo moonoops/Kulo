@@ -5,8 +5,11 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { WorkspaceAgent } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { submitWakeOrContextOnly } from "../packages/hub/src/assistant-proactive.js";
+import { submitAutomaticChatInput } from "../packages/hub/src/chat-control.js";
+import { makeUiFormCard } from "./helpers/domain-fixtures.js";
 import { workspaceCandidates } from "../packages/hub/src/workspace-executor.js";
 import { collectContextTools, createHubFixture, extractSystemText, sendAndWait, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
@@ -170,7 +173,7 @@ describe("built-in workspace agents", () => {
     expect(reset.bindingRevision).toBe(3);
   });
 
-  it("stops in-flight and queued work on disable and preserves the direct transcript on re-enable", async () => {
+  it.each(["evolver", "custom"])("stops in-flight and queued work for %s on disable and preserves the direct transcript on re-enable", async kind => {
     const entered = createGate();
     let calls = 0;
     const { hub } = await createHubFixture({ respond: async (_, call) => {
@@ -181,7 +184,7 @@ describe("built-in workspace agents", () => {
       return fauxAssistantMessage("", { stopReason: "aborted" });
     } });
     const ws = hub.collaboration;
-    const e = (await ws.listAgents())[2]!;
+    const e = kind === "custom" ? await ws.saveAgent({ name: "Neon", instructions: "", memory: "" }) : (await ws.listAgents())[2]!;
     const topicId = e.topicId;
     const send = (text: string) => hub.sendUserMessage(text, { topicId, requestId: randomUUID() });
     await sendAndWait(hub, "历史问题", { topicId });
@@ -189,7 +192,8 @@ describe("built-in workspace agents", () => {
     await entered.promise;
     await send("等待执行");
     const off = await ws.saveAgent({ ...draft(e), enabled: false });
-    expect(off).toMatchObject({ enabled: false, topicId, bindingRevision: 2 });
+    expect(off).toMatchObject({ enabled: false, topicId });
+    if (kind === "evolver") expect(off.bindingRevision).toBe(2);
     await waitFor(async () => !(await hub.getTopicView(topicId)).live.busy, 5000);
     expect((await hub.getTopicView(topicId)).messages.some(m => m.text === "正常答复")).toBe(true);
     expect((await hub.listTopics()).find(t => t.id === topicId)?.collaboration?.enabled).toBe(false);
@@ -197,11 +201,63 @@ describe("built-in workspace agents", () => {
     await expect(hub.retryTurn(topicId, randomUUID())).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     await expect(hub.patchTopic(topicId, { pinned: true })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     const on = await ws.saveAgent({ ...draft(off), enabled: true });
-    expect(on).toMatchObject({ enabled: true, topicId, bindingRevision: 3 });
+    expect(on).toMatchObject({ enabled: true, topicId });
+    if (kind === "evolver") expect(on.bindingRevision).toBe(3);
     await expect(hub.retryTurn(topicId, randomUUID())).rejects.toMatchObject({ code: "topic_assistant_changed" });
     await sendAndWait(hub, "恢复后主动提问", { topicId });
     expect(calls).toBe(3);
     expect((await hub.getTopicView(topicId)).messages.filter(m => m.text === "正常答复")).toHaveLength(2);
+  });
+
+  it("rejects stale forms and automatic wake-ups before queuing input for a disabled Agent", async () => {
+    const { hub, scripted } = await createHubFixture();
+    const a = await hub.collaboration.saveAgent({ name: "Neon", instructions: "", memory: "" });
+    const { conversationId } = await hub.getTopicView(a.topicId);
+    const conv = (await hub.harness.conversation(conversationId as ConversationId, BG))!;
+    const card = await hub.uiCards.show(makeUiFormCard(), { conversationId, callId: "form" });
+    await hub.collaboration.saveAgent({ ...draft(a), enabled: false });
+    await expect(hub.uiCards.submit({ commandId: "send", cardId: card.cardId, revision: card.revision, actionId: card.actions[0]!.id,
+      values: { name: "Example" } }, { conversationId })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+    await hub.harness.commit(async tx => {
+      const state = await tx.doc(KuloStateDoc);
+      const data = { eventKind: "assistant_proactive_wake" };
+      expect(await submitAutomaticChatInput(tx, conv, { type: "input", content: "wake",
+        entry: { kind: CoordinatorEventEntry.kind, data } }, { independentPlan: true })).toBeUndefined();
+      const result = await submitWakeOrContextOnly(tx, conv, state, { requestId: "test-wake", content: "wake", entryData: data });
+      expect(result.submissionId).toBeUndefined();
+      expect(result.acpRelay).toBeUndefined();
+    }, BG);
+    expect(scripted!.calls).toHaveLength(0);
+  });
+
+  it("removes only the disabled participants from a queued group, preserving later speakers' efforts", async () => {
+    const entered = createGate(), release = createGate();
+    const { hub } = await createHubFixture({ respond: async () => {
+      entered.resolve();
+      await release.promise;
+      return "完成";
+    } });
+    const ws = hub.collaboration;
+    const neon = await ws.saveAgent({ name: "Neon", instructions: "", memory: "" });
+    const writer = await ws.saveAgent({ name: "Writer", instructions: "", memory: "" });
+    const last = await ws.saveAgent({ name: "Reader", instructions: "", memory: "" });
+    const members = ["kulo", neon.id, writer.id, last.id];
+    const group = await ws.saveTopic({ title: "讨论", members, adminId: neon.id });
+    const topicId = group.id;
+    await hub.sendUserMessage("@所有人 分别答一次", { topicId, requestId: randomUUID() });
+    await entered.promise;
+    try {
+      for (const a of [neon, writer]) await ws.saveAgent({ ...draft(a), enabled: false });
+    } finally { release.resolve(); }
+    const view = await waitForTopicSettled(hub, topicId);
+    expect(view.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual(["kulo", last.id]);
+    expect((await ws.getEfforts(topicId)).members.map(m => m.id)).toEqual(["kulo", last.id]);
+    for (const a of [neon, writer]) {
+      await expect(hub.sendUserMessage("@" + a.name + " 帮忙", { topicId })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+    }
+    await sendAndWait(hub, "@所有人 再说一次", { topicId });
+    const after = await waitForTopicSettled(hub, topicId);
+    expect(after.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual(["kulo", last.id, "kulo", last.id]);
   });
 
   it("closes existing side questions and calls and blocks new ones while disabled", async () => {

@@ -14,6 +14,8 @@ import { KuloSkillsDoc } from "./skills.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { PersonalityDoc, type PersonalityState } from "./personality-doc.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState } from "./summary-source-doc.js";
+import { workspaceTopic } from "./workspace-topic.js";
+import { withoutParallelWorkspaceEntries } from "./workspace-memory-replay.js";
 
 export { CONTEXT_AUTHORITY_CHANGED } from "@kulo/protocol";
 const digest = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex");
@@ -52,7 +54,8 @@ function stamp(
   assistant: Readonly<AssistantDurableState> | undefined, capabilities: Readonly<KuloCapabilitiesState> | undefined,
   skillRevocationRevision = 0, executionTrustModeRevision = 1,
 ): ContextAuthorityStamp {
-  const topic = state?.topics?.[state.conversationToTopic?.[cid] ?? ""];
+  const lane = state?.workspaceLanes?.[cid];
+  const topic = workspaceTopic(state, cid);
   const ticket = state?.tickets?.[state.conversationToTicket?.[cid] ?? ""];
   const scope = topic?.collaboration, parent = scope?.parentId ? state?.topics?.[scope.parentId]?.collaboration : undefined;
   // A personal chat may have seen any project. A new directory starts at grant 1
@@ -78,10 +81,14 @@ function stamp(
     c.members, speaker && state?.workspaceAgents?.[speaker]?.enabled === false,
   ]);
   const health = assistant?.appleHealth;
+  // Revoking the shared transcript also invalidates a native session that saw
+  // it from a separate conversation. Preserve the stamp of ordinary sessions.
+  const laneGrant = lane ? [lane.groupCid, lane.memberId, lane.revision, lane.assistant,
+    state?.workspaceAgents?.[lane.memberId]?.bindingRevision, state?.workspaceMemory?.replayRevision?.[lane.groupCid]] : [];
   return {
     ...memoryAuthority(memory, personality),
     projectGrantRevision: digest([grants, scope?.directories, ticket?.grantRevision]),
-    membershipRevision: digest([topic?.id, topic?.deletedAt, members]),
+    membershipRevision: digest([topic?.id, topic?.deletedAt, members, ...laneGrant]),
     workspaceReplayRevision: state?.workspaceMemory?.replayRevision?.[cid] ?? 0,
     connectorRevision: digest([
       assistant?.providerEpochs ?? {}, !!assistant?.enabled, assistant?.mutedApps ?? [], assistant?.lark,
@@ -201,6 +208,7 @@ function verifiedApiPairs(entries: readonly EntryRecord[], key: string, project:
 // After revocation, a fresh client can only replay the contiguous suffix with proof of the new scope.
 // Keep the current input for private-turn classification even before there is a first trusted reply.
 export function memoryScopedHistory(entries: readonly EntryRecord[], currentIds: readonly number[], key?: string, project: string | null = null) {
+  entries = withoutParallelWorkspaceEntries(entries);
   if (!key) {
     return entries.filter((e) => {
       if (e.kind !== "kulo.content_publication") return true;

@@ -22,6 +22,7 @@ import { resolveGoalInContinuityDoc, WorkContinuityDoc } from "./work-continuity
 import { transferWorkAuthorityInTx } from "./work-handoff.js";
 import { BACKGROUND_TASK_HINT, enrichInspectResult, sumTicket } from "./ticket-inspection.js";
 import { memberWorkStatus } from "./workspace-work-status.js";
+import { workspaceWatchInTx } from "./workspace-watch.js";
 import { inferAgentTaskKind } from "./agent-routing.js";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
@@ -37,7 +38,7 @@ import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
 import { voiceFactContext } from "./voice-facts.js";
 import { materializeImages, type MainBrainUploadReader } from "./main-brain-attachments.js";
 import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMemoryDeps } from "./main-brain-memory-bridge.js";
-import { resolveMainBrainScope } from "./main-brain-scope.js";
+import { mainBrainTopic, resolveMainBrainScope } from "./main-brain-scope.js";
 import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
 import {
   createGuardedMainBrainScheduleDeps, dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
@@ -66,6 +67,7 @@ const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface MainBrainMcpDispatchDeps {
+  watch?(turn: MainBrainAuthorizedTurn, args: unknown): Promise<unknown>;
   evolve?: (cid: number, sourceEntryId: number, input: EvolverInput) => Promise<unknown>;
   service?: (cid: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
   privateConnectionChat?(cid: number): Promise<boolean>;
@@ -392,6 +394,10 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         }
         fail("main_brain_task_action_denied", "仅支持 status、members、environment、inspect、diff、apply、steer、stop、transfer、approve_permission 与 decide_host_action。");
       }
+      case "kulo_watch": {
+        if (!turn.scopedTools || turn.topicId === "root" || !deps.watch) fail("workspace_scope_denied", "只能在当前群中关注可见请求。");
+        return deps.watch(turn, inv.args);
+      }
       case "kulo_messages": {
         if (!deps.messages) fail("main_brain_tool_unavailable", "消息与通知桥接暂不可用。");
         return await dispatchMainBrainMessages(deps.messages, inv.args, turn, ARG_HELPERS);
@@ -545,7 +551,7 @@ export function createMainBrainWiring(d: {
         return !filtered || isUneditedIdentityPlaceholder(doc.file, filtered) ? [] : [{ ...doc, text: filtered }];
       });
     },
-    getTopicMeta: async (tid) => (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[tid],
+    getTopicMeta: async (tid, cid) => mainBrainTopic(await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), tid, cid),
     materializeImageAttachments: (e, c, ids, ep, check, caps) => materializeImages(d.envManager, d.uploads, e, c, ids, ep, check, caps),
     getTurnContext: async input => (await Promise.all([
       recall(input), voiceFactContext({ harness: d.harness, conversationId: input.conversationId, redact: d.redact }),
@@ -560,6 +566,7 @@ export function createMainBrainWiring(d: {
 
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({
     authorizeToolCall: (s) => runner.authorizeToolCall(s),
+    watch: (turn, raw) => d.harness.commit(tx => workspaceWatchInTx(tx, turn.conversationId, turn, raw, d.redact), BACKGROUND_CONTEXT),
     privateConnectionChat: async cid => privateConnectionChat(await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), cid),
     dispatchTicketForModel: (p, ctx) => d.tickets.dispatch.dispatchTicketForModel(p, ctx),
     stopTicket: (id, r, ctx, o) => d.tickets.stop.stopTicket(id, r, ctx, o),
@@ -683,7 +690,7 @@ export function createMainBrainWiring(d: {
         d.harness.snapshot(KuloStateDoc, ctx),
         d.projects.list(ctx).catch(() => []),
       ]);
-      const scope = resolveMainBrainScope(state?.topics?.[topicId], convId, projects);
+      const scope = resolveMainBrainScope(mainBrainTopic(state, topicId, convId), convId, projects);
       const topic = scope.topicMeta;
       const getSummary = d.getLivingSummary ?? settings.getLivingSummary;
       const livingSummary = getSummary ? await getSummary(topic?.projectId ?? undefined).catch(() => undefined) : undefined;

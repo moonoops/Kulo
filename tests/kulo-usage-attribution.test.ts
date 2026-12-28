@@ -4,6 +4,7 @@ import { AssistantEntry, defineEntry, type JsonObject } from "@earendil-works/pi
 import type { UsageStatsView } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { recordBackgroundUsage } from "../packages/hub/src/core/hub-usage.js";
+import { spyAmbientCompletion } from "./helpers/ambient-stream.js";
 import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
 
 const assistant = defineEntry<JsonObject>(AssistantEntry.kind);
@@ -102,7 +103,7 @@ describe("usage attribution", () => {
     const provider = "openai", modelId = "same-model";
     const { hub, models } = await createHubFixture({ provider, modelId });
     vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "oauth" });
-    vi.spyOn(models, "completeSimple").mockResolvedValue(message(provider, 45));
+    spyAmbientCompletion(models).mockResolvedValue(message(provider, 45));
     await hub.ambientModel.configure({ mode: "kulo-provider", providerId: provider, modelId });
     const input = { systemPrompt: "helper", userContent: "private test" };
     await hub.ambientModel.completeZeroToolJson(input);

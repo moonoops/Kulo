@@ -1,7 +1,7 @@
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  ANDROID_ACTIONS, androidMcpCallId, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
+  ANDROID_ACTIONS, androidMcpCallId, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, WORKSPACE_WATCH_DESCRIPTION, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj, RunawayTrajectory } from "./external-agent-rpc.js";
@@ -531,6 +531,9 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     inline_wait_ms: I(0, 24_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16),
   }, ["goal"]), false),
+  kulo_watch: T("kulo_watch", WORKSPACE_WATCH_DESCRIPTION, O({
+    action: E(["watch", "cancel"]), ref: S(256), after: I(0, Number.MAX_SAFE_INTEGER), note: S(500),
+  }, ["action", "ref"]), false),
   kulo_tasks: T("kulo_tasks", "task_id. transfer(mode=supervisor|owner,member_id?), approve_permission(run_epoch,permission_id,mode,choice_id).", O({
     action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members", "transfer"]),
     task_id: S(120), member_id: S(120), reason: S(500), text: S(8000), interrupt: B(),

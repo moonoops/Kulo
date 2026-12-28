@@ -4,6 +4,7 @@ import { CoordinatorEventEntry } from "./state.js";
 
 export interface WakeGateStateSlice {
   topics?: Record<string, { conversationId?: number; deletedAt?: number; assistant?: TopicAssistant }>;
+  workspaceLanes?: Record<string, { assistant: TopicAssistant }>;
   conversationToTopic?: Record<string, string>;
   conversationToTicket?: Record<string, string>;
   conversationToSubagent?: Record<string, string>;
@@ -17,7 +18,7 @@ export function shouldSubmitAsContextOnlyWrite(
   if (state?.conversationToTicket?.[key] || state?.conversationToSubagent?.[key]) return false;
   const tid = state?.conversationToTopic?.[key];
   const topic = tid ? state?.topics?.[tid] : Object.values(state?.topics ?? {}).find(t => t?.conversationId === conversationId);
-  const chosen = assistant ?? topic?.assistant;
+  const chosen = assistant ?? state?.workspaceLanes?.[key]?.assistant ?? topic?.assistant;
   if (chosen ? !isMainBrainProviderId(chosen.mainBrain?.provider) : !isAcpMainBrainActive) return false;
   if (topic) return topic.deletedAt == null;
   return !!tid || (!state?.topics && conversationId === Number(ROOT_CONVERSATION_ID));

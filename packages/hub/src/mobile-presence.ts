@@ -228,6 +228,7 @@ export class MobilePresenceRegistry {
         transportRoute: observed.transportRoute,
         ...(observed.transportRoute === "relay" && observed.relayNodeId && { relayNodeId: observed.relayNodeId }),
         ...(observed.transportRoute === "p2p" && observed.p2pPath && { p2pPath: observed.p2pPath }),
+        ...(observed.transportRoute === "p2p" && observed.p2pPath === "turn" && observed.turnPolicyMode && { turnPolicyMode: observed.turnPolicyMode }),
       } : undefined),
     };
   }

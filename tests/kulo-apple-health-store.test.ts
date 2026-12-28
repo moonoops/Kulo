@@ -56,6 +56,7 @@ import { isSafeMemoryText } from "../packages/hub/src/memory-helpers.js";
 import * as P from "@kulo/protocol";
 import { hasRequiredStartupSecrets } from "../packages/hub/src/connection-vault.js";
 import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2, migrateHealthSchemaV1ToV2 } from "../packages/hub/src/connectors/apple-health-schema.js";
+import { spyAmbientCompletion } from "./helpers/ambient-stream.js";
 import { makeHealthBatch, makeHealthBatchV2 } from "./helpers/domain-fixtures.js";
 import { createDeferred, registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
@@ -1805,7 +1806,7 @@ function mkAmb(main: Partial<Model<Api>> | null = {}, bg?: Partial<Model<Api>>) 
   vi.spyOn(models, "getModel").mockImplementation((p, id) =>
     bg && p === sec.provider && id === sec.id ? sec : main && p === model.provider && id === model.id ? model : undefined);
   const checkAuth = vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "api_key" });
-  const complete = vi.spyOn(models, "completeSimple").mockResolvedValue(fauxAssistantMessage("ok"));
+  const complete = spyAmbientCompletion(models).mockResolvedValue(fauxAssistantMessage("ok"));
   const pCfg = vi.fn<AmbientModelServiceHost["persistedConfig"]>().mockResolvedValue(
     { mode: "kulo-provider", modelId: bg ? sec.id : model.id, providerId: bg ? sec.provider : model.provider, revision: 1 },
   );

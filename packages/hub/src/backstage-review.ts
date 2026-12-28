@@ -159,9 +159,14 @@ export async function claimExpiredBackstageDraftForRecoveryInTx(
     usedEvidenceSources: snap.usedEvidenceSources, usedEvidenceEventIds: snap.usedEvidenceEventIds,
   };
 }
-export function hasInFlightBackstageReview(budgetDoc: Readonly<Pick<BackstageBudgetDurableState, "reviewTasks">> | undefined, keyOrWakeId?: string, nowMs = Date.now(), leaseMs = BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS): boolean {
+// A persisted decision needs only the publication recovery lease. An active
+// model call also owns its inference window, renewed on each wire send.
+export function backstageReviewLeaseMs(task: Pick<BackstageReviewTaskRecord, "lastOutcome">) {
+  return BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS + (task.lastOutcome ? 0 : P.MODEL_TIMEOUTS.totalMs);
+}
+export function hasInFlightBackstageReview(budgetDoc: Readonly<Pick<BackstageBudgetDurableState, "reviewTasks">> | undefined, keyOrWakeId?: string, nowMs = Date.now(), leaseMs?: number): boolean {
   const tasks = budgetDoc?.reviewTasks, needle = keyOrWakeId?.trim();
-  return Boolean(tasks && isRecord(tasks) && Object.values(tasks).some((t) => Boolean(t && t.status === "in_flight" && (typeof t.updatedAt !== "number" || !Number.isFinite(t.updatedAt) || nowMs - t.updatedAt < leaseMs) && (!needle || t.candidateKey === needle || t.wakeId === needle || t.deliveryRecordKey === needle))));
+  return Boolean(tasks && isRecord(tasks) && Object.values(tasks).some((t) => Boolean(t && t.status === "in_flight" && (typeof t.updatedAt !== "number" || !Number.isFinite(t.updatedAt) || nowMs - t.updatedAt < (leaseMs ?? backstageReviewLeaseMs(t))) && (!needle || t.candidateKey === needle || t.wakeId === needle || t.deliveryRecordKey === needle))));
 }
 export function getOrCreateDailyBucket(doc: BackstageBudgetDurableState, dayKey: string, now: number): BackstageDailyUsageBucket {
   ensureBackstageBudgetState(doc);
@@ -564,11 +569,16 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
       countedThisInvoke = true; llmCalls++;
     };
 
+    const options = {
+      purpose: "backstage_review" as const, diagnosticPurpose: personal ? "personal_followup" : "backstage_review",
+      systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onWireSend,
+      onUsage: (t?: number) => { callTokens = t; },
+    };
     const raw = lockedRoute === "subscription_main_brain"
-      ? await host.ambient.completeInstalled(mb!, subscriptionKey!, { purpose: "backstage_review", systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onWireSend, onUsage: (t) => { callTokens = t; } })
+      ? await host.ambient.completeInstalled(mb!, subscriptionKey!, options)
       : lockedRoute === "local_ambient"
-        ? await host.ambient.completeZeroToolJson({ purpose: "backstage_review", systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, preferMainModel: false, localOnly: true, allowCloudFallback: false, beforeSend, onWireSend, onUsage: (t) => { callTokens = t; } })
-        : await host.ambient.completeBoundText(directProvider, directModel!, { purpose: "backstage_review", thinkingLevel: authCheck.thinkingLevel, systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onWireSend, onUsage: (t) => { callTokens = t; } });
+        ? await host.ambient.completeZeroToolJson({ ...options, preferMainModel: false, localOnly: true, allowCloudFallback: false })
+        : await host.ambient.completeBoundText(directProvider, directModel!, { ...options, thinkingLevel: authCheck.thinkingLevel });
     if (!countedThisInvoke) await onWireSend();
     const estIn = Math.ceil((systemPrompt.length + userPayload.length) / 4), estOut = Math.ceil(raw.length / 4);
     const headroom = lockedRoute === "local_ambient" ? 0 : (!mb || mb.thinkingLevel !== "off" ? BACKSTAGE_THINKING_HEADROOM_TOKENS : 0);
