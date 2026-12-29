@@ -1020,7 +1020,7 @@ describe("project grants, daemon & native Env", () => {
     const sel = (list: () => EnvDesc[], over: Partial<Parameters<typeof selectDefaultEnv>[0]> = {}) =>
       selectDefaultEnv({
         listEnvs: list, localEnvId: "local", isLocalEnv: (id) => id === "local",
-        getEnvDescriptor: (id) => list().find((e) => e.id === id), pickDefaultEnvId: () => list()[0]!.id,
+        pickDefaultEnvId: () => list()[0]!.id,
         targetCwd: hostWs, mainWorkspaceDir: hostWs, activeSettings: false, hubTrustMode: SB, ...over,
       });
     const local = env("local", { platform: "darwin", rootDir: hostWs });
@@ -1032,7 +1032,10 @@ describe("project grants, daemon & native Env", () => {
     const off = sel(() => [rem()]);
     is(off?.activeEnvId, undefined);
     online = true;
-    eq(off?.resolveLazy(SB), { envId: "sb-env", cwd: "/app" });
+    mo(sel(() => [rem()]), { activeEnvId: "sb-env", cwd: "/app" });
+    const pinned = sel(() => [local, { ...rem(), online: false }], { topicTargetDeviceId: "sb-env" });
+    eq([pinned?.activeEnvId, pinned?.candidateEnv.id], [undefined, "sb-env"]);
+    eq(sel(() => [local], { topicTargetDeviceId: "missing" }), undefined);
     const descOnly = sel(() => [env("fix", { rootDir: "/srv/fix" })], { pickDefaultEnvId: () => boom("No env"), activeSettings: true });
     eq([descOnly?.activeEnvId, descOnly?.candidateEnv.id], [undefined, "fix"]);
     const rcwd = (over: Partial<Parameters<typeof resolveCwd>[0]>) =>

@@ -2,7 +2,7 @@ import { builtinSpeech } from "../speech-builtin.js";
 import { createBatchReadExtension } from "../batch-read.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
-import { defineExtension, section, type ConversationId, type EntryRecord, type Extension, type Harness, type JsonObject, type Storage } from "@earendil-works/pi-durable";
+import { defineExtension, section, type ConversationId, type Extension, type Harness, type JsonObject, type Storage } from "@earendil-works/pi-durable";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
@@ -11,7 +11,6 @@ import * as P from "@kulo/protocol";
 import { createTopicHandoverExtension } from "../topic-api-handover.js";
 import { voiceFactContext } from "../voice-facts.js";
 import { createAssetPublisher } from "../asset-publication.js";
-import { chatRoutingData } from "../chat-submissions.js";
 import { createCompactionPolicy } from "../compaction-policy.js";
 import { DEFAULT_COMPACTION_CONFIG, DEFAULT_CONTEXT_WINDOW, type KuloHubConfig, type KuloHubConfigOverrides, type KuloModelConfig } from "../config.js";
 import { liveTicketConnections } from "../connection-access.js";
@@ -36,7 +35,7 @@ import { preferenceMarkdown } from "../memory-preferences.js";
 import { createMemoryLifecycleExtension } from "../memory-lifecycle.js";
 import { createNativeMediaScopeExtension } from "../model-native-media.js";
 import { resolveModelThinkingSelection } from "../models.js";
-import { createOrchestratorCodingGuardExtension } from "../orchestrator-coding-guard.js";
+import { createOrchestratorCodingGuardExtension, type ChatToolBindingRequest } from "../orchestrator-coding-guard.js";
 import { createOrchestratorToolOverflowExtension } from "../orchestrator-tool-overflow.js";
 import { workspacePrompt } from "../workspace-context.js";
 import { createTurnContext } from "../turn-context.js";
@@ -168,43 +167,22 @@ export function lazyProxy<T extends object>(get: () => T, overrides?: Partial<T>
   });
 }
 
-const toSignals = (inputs: readonly EntryRecord[], topic?: { targetDeviceId?: string }): ER.ChatRoutingSignals[] =>
-  inputs.map((inp) => {
-    const r = chatRoutingData(inp);
-    return {
-      text: r.text, sourceDeviceId: r.source?.deviceId,
-      targetDeviceId: ER.reconcileTopicRoutingTarget(r.targetDeviceId, topic?.targetDeviceId, Boolean(topic)),
-    };
-  });
-
 async function readRoutingCtx(rt: HubRuntime, cid: number, tid: number | undefined, ctx: Context) {
   const st = await rt.harness.snapshot(KuloStateDoc, ctx);
   const topicId = st?.conversationToTopic?.[String(cid)] ?? "root", topic = st?.topics?.[topicId];
-  const inputs = topic && !topic.deletedAt ? await rt._rt.turnContext.currentControlInputs(cid, ctx, tid) : [];
-  return { topicId, topic, inputs, routings: toSignals(inputs, topic), envs: rt.envManager.listEnvs() };
+  const turn = topic && !topic.deletedAt ? await rt._rt.turnContext.deviceContext(cid, ctx, tid, topic) : { routings: [], priorUserTurns: undefined };
+  return { topicId, topic, ...turn, envs: rt.envManager.listEnvs() };
 }
 
 export async function resolveHubOrchestratorTargetEnvId(rt: HubRuntime, cid: number, tid: number | undefined, ctx: Context) {
-  const { topicId, topic, inputs, routings, envs } = await readRoutingCtx(rt, cid, tid, ctx);
+  const { topicId, topic, priorUserTurns, routings, envs } = await readRoutingCtx(rt, cid, tid, ctx);
   if (!topic || topic.deletedAt) throw new Error("会话已删除。");
-  const pre = ER.preflightOrchestratorTargetEnv({ routings, topicTargetDeviceId: topic.targetDeviceId, envs });
-  if (!pre.ok) throw new ProjectError(409, pre.code, pre.message);
   const projectDeviceId = topic.projectId ? (await rt.projects.get(topic.projectId, ctx)).deviceId : undefined;
-  const priorContextualComputerId = !projectDeviceId && !pre.explicitTarget
-    ? ER.resolvePriorContextualComputerId({
-      currentText: routings[0]?.text,
-      priorUserTurns: await rt._rt.turnContext.recentPriorUserTurns(cid, ctx, tid, new Set(inputs.map((e) => e.id)), 12),
-      envs,
-    })
-    : undefined;
-  const em = rt.envManager;
-  const res = ER.resolveOrchestratorTargetEnv({
-    explicitTarget: pre.explicitTarget, sourceId: pre.sourceId, projectDeviceId, priorContextualComputerId,
-    activeTopicBrowserEnvId: rt._rt.computer.activeOrchestratorBrowserEnvId(topicId),
-    getEnvDescriptor: (id) => em.getEnvDescriptor(id), isLocalEnv: (id) => em.isLocalEnv(id),
-    localEnvId: em.localEnvId, pickDefaultEnvId: () => em.pickDefaultEnvId(),
+  const res = ER.planChatDevice({
+    routings, priorUserTurns, envs, projectDeviceId, topicTargetDeviceId: topic.targetDeviceId,
+    localEnvId: rt.envManager.localEnvId, activeTopicBrowserEnvId: rt._rt.computer.activeOrchestratorBrowserEnvId(topicId),
   });
-  if (!res.ok) throw new ProjectError(409, res.code, res.message);
+  if (!res.ok) throw new ProjectError(409, res.code === "target_device_unavailable" ? "browser_device_unavailable" : res.code, res.message);
   return { topicId, envId: res.envId, descriptor: res.descriptor };
 }
 
@@ -228,28 +206,39 @@ export async function resolveHubOrchestratorSkillTarget(
   }
 }
 
-export async function assertHubChatReadTarget(
-  rt: HubRuntime, cid: number, tid: number, environment: string | undefined, ctx: Context, topic?: { targetDeviceId?: string },
-  operation?: "bash" | "read" | "write" | "edit",
-): Promise<void> {
-  const inputs = await rt._rt.turnContext.currentControlInputs(cid, ctx, tid), em = rt.envManager;
-  const envs = em.listEnvs(), localEnvId = em.localEnvId;
-  const pre = ER.inspectChatReadTarget({ routings: toSignals(inputs, topic), topicTargetDeviceId: topic?.targetDeviceId, envs, environment, localEnvId });
-  if (pre.status === "error") throw new ProjectError(409, pre.code, pre.message);
-  if (pre.status === "project") {
-    if (pre.explicitTarget && (await rt.projects.get(pre.projectId, ctx)).deviceId !== pre.explicitTarget) {
-      throw new ProjectError(409, "target_device_conflict", "所选设备与目录所在设备不同，请确认要读取哪个设备上的文件。");
-    }
-    return;
-  }
-  const priorUserTurns = !pre.explicitTarget && pre.envTargetId
-    ? await rt._rt.turnContext.recentPriorUserTurns(cid, ctx, tid, new Set(inputs.map((e) => e.id)), 12) : undefined;
-  const verified = ER.verifyChatReadTargetEnv({
-    ...pre, operation, priorUserTurns, envs, localEnvId, isLocalEnv: (id) => em.isLocalEnv(id),
-    hasLocalEnv: Boolean(em.getEnvDescriptor(localEnvId)), environment,
+async function chatToolPlan(
+  rt: HubRuntime, cid: number, tid: number, ctx: Context,
+  options: { topic?: { targetDeviceId?: string }; projectDeviceId?: string; activeSettings?: boolean; requestedEnvId?: string },
+) {
+  const { topic, projectDeviceId, activeSettings, requestedEnvId } = options;
+  const turn = await rt._rt.turnContext.deviceContext(cid, ctx, tid, topic);
+  const em = rt.envManager, envs = em.listEnvs();
+  return ER.planChatDevice({
+    ...turn, envs, localEnvId: em.localEnvId, projectDeviceId, topicTargetDeviceId: topic?.targetDeviceId,
+    commandTrust: em.getExecutionTrustMode(), activeSettings, requestedEnvId,
   });
+}
+
+async function bindChatTool(rt: HubRuntime, request: ChatToolBindingRequest, ctx: Context) {
+  const { cid, tid, environment, topic, operation, project, activeSettings } = request;
+  const em = rt.envManager, localEnvId = em.localEnvId;
+  if (project ? environment !== `kulo-project:${project.id}` : environment?.startsWith("kulo-project:")) {
+    throw new ProjectError(409, "project_binding_changed", "目录授权已变更，请核对关联目录。");
+  }
+  const plan = await chatToolPlan(rt, cid, tid, ctx, { topic, projectDeviceId: project?.deviceId, activeSettings });
+  if (!plan.ok) throw new ProjectError(409, plan.code, plan.message);
+  const { envId, descriptor } = plan;
+  const trusted = P.resolveEffectiveExecutionMode({
+    hubTrustMode: em.getExecutionTrustMode(), descriptor, isLocal: em.isLocalEnv(envId), requireOsIsolation: activeSettings,
+  }) === "trusted";
+  if (project) return { trusted }; // Keep the project proxy's live grant and revision checks.
+  // Check the very instance used for path checks, locks and execution. The
+  // harness's default can be a different computer, and has no task context.
+  const env = em.createExecutionEnv(envId, descriptor.rootDir, activeSettings ? { sandboxed: true, readOnly: true } : {});
+  const verified = ER.verifyChatReadTargetEnv({ explicitTarget: envId, operation, environment: env.id, localEnvId });
   if (!verified.ok) throw new ProjectError(409, verified.code, verified.message,
     verified.guidance && { guidance: verified.guidance });
+  return { env, trusted };
 }
 
 const voiceErr = (exp?: number) => new VoiceError(
@@ -296,7 +285,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       : [...(config.extraProtectedPaths ?? []), ...(config.managedProgramPaths ?? [])],
     getLiveIdentityDir: liveIdDir,
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), envManager: em, redact,
-    assertChatReadTarget: (cid, tid, envId, ctx, topic, op) => assertHubChatReadTarget(h(), cid, tid, envId, ctx, topic, op),
+    assertChatReadTarget: (...args) => bindChatTool(h(), ...args),
     getProject: (pid, ctx) => pr().get(pid, ctx),
   });
   const connections = lazyProxy<ConnectionToolController>(() => hr().connectionsBridge);
@@ -336,7 +325,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
 
   const publishAsset = createAssetPublisher({
-    cards: () => h().uiCards, projects: pr, envManager: em, uploads, mainWorkspaceDir,
+    cards: () => h().uiCards, projects: pr, envManager: em, uploads,
+    chatDevice: (...args) => chatToolPlan(h(), ...args),
     protectedPaths: () => [config.stateDir, liveIdDir()], redact,
   });
   const publishDiagram = createDiagramPublisher({ cards: () => h().uiCards, uploads, redact });
@@ -466,9 +456,18 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     redact,
     getMemberSettings: () => ss.get(),
     conversationFacts: (cid, first, limit, ctx) => bm().history.conversationFacts(cid, first, limit, ctx),
-    inspectRuntime: (req, ctx) => inspectRuntime({ harness: h().harness, localEnvId: em.localEnvId, customization: config.customization,
-      inspectUpdate: hr().deviceController?.inspectUpdate,
-      environments: em.listEnvs(), defaultExecutionMode: em.getExecutionTrustMode(), memoryActive: bm().isEffectiveActive(), background: () => h().ambientModel.status() }, req, ctx),
+    inspectRuntime: async (req, ctx) => {
+      const root = (await h().harness.snapshot(KuloStateDoc, ctx))?.topics?.root;
+      const projectId = root?.projectId;
+      const commandPlan = req.toolTaskId === undefined ? undefined : await chatToolPlan(h(), req.cid, req.toolTaskId, ctx, {
+        topic: root, projectDeviceId: projectId ? (await pr().get(projectId, ctx)).deviceId : undefined,
+      });
+      return inspectRuntime({
+        harness: h().harness, localEnvId: em.localEnvId, customization: config.customization, commandPlan,
+        inspectUpdate: hr().deviceController?.inspectUpdate, environments: em.listEnvs(),
+        defaultExecutionMode: em.getExecutionTrustMode(), memoryActive: bm().isEffectiveActive(), background: () => h().ambientModel.status(),
+      }, req, ctx);
+    },
     getMemberWork: async (cid, tid, ctx) => {
       if (cid !== Number(h().rootConversation.id)) return;
       const inputs = await hr().turnContext.currentControlInputs(cid, ctx, tid);
@@ -516,7 +515,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       .docs.find(doc => doc.file === "Member memory receipt")?.text,
   });
   const allSections = createOrchestratorSections({
-    preparingTurn: turns.preparingTurn, turnQuery: turns.query,
+    preparingTurn: turns.preparingTurn, turnQuery: turns.query, deviceContext: turns.deviceContext, localEnvId: em.localEnvId,
     getAgentName: () => ss.getAgentName(), getUserName: () => ss.getUserName(), getLanguage: () => ss.getLanguage(),
     getEnvs: () => em.listEnvs(),
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir,

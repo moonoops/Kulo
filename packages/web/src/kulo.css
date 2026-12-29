@@ -205,7 +205,7 @@
 .kulo-navigation-menu { font-weight: 400; }
 .kulo-navigation-menu-item { min-height: var(--kulo-control-height); gap: var(--kulo-control-gap); font: inherit; }
 .kulo-navigation-menu-label { font-size: inherit; line-height: inherit; font-weight: inherit; }
-.kulo-navigation-row { align-items: center; min-width: 0; height: var(--kulo-navigation-row-height, 32px); min-height: var(--kulo-navigation-row-height, 32px); border-radius: 8px; background: transparent; color: var(--foreground); }
+.kulo-navigation-row { align-items: center; min-width: 0; border-radius: 8px; background: transparent; color: var(--foreground); }
 .kulo-navigation-row:hover, .kulo-navigation-row:focus-within { background: var(--surface); }
 .kulo-sidebar :is(.kulo-personal-bot-nav-row, .kulo-topic-row):not([data-selected], [data-renaming], :hover, :focus-within, [data-menu-open]) {
   color: color-mix(in srgb, var(--foreground) 87%, var(--background));

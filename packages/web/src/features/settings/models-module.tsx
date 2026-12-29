@@ -341,7 +341,7 @@ export function ModelsModule({
   const isOauthDel = deleteConfirm?.kind === "oauth", delLbl = deleteConfirm?.label ?? "";
   const bgSuffix = deleteConfirm && bgStatus?.mode === "kulo-provider"
     && bgStatus.providerId === (deleteConfirm.kind === "gateway" ? "kulo-gateway" : deleteConfirm.id)
-    ? t(" 使用此连接的潜意识模型将暂停。", " The subconscious model using this connection will pause.") : "";
+    ? t(" 删除后需要为潜意识模型重新选择连接。", " Choose another connection for the subconscious model after removal.") : "";
   const showInlineError = !providerModal?.open && !oauthModal?.open;
   const connError = showInlineError && (modelDraft.error || catalogError);
 

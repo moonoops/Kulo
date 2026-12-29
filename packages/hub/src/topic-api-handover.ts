@@ -194,7 +194,7 @@ export function createTopicHandoverExtension(redact: (t: string) => string, getH
         const eligible = memoryScopedHistory(entries, [], scope, current)
           .filter(e => authorized.has(e.id) && !blocked.has(Number(e.id)));
         const { deltaPrefix } = buildMainBrainDeltaContext({
-          conversationId: Number(api.conversationId),
+          conversationId: Number(api.conversationId), scoped: !!t.collaboration && tid !== "root",
           orderedEntries: eligible, excludeEntryIds: new Set(), queuedInputEntryIds: new Set(),
           resetSession: true, projectScope: current, envs: [], redact,
           handover: { maxBytes, truncated: truncated || blocked.size > 0 || authorized.size !== entries.length },

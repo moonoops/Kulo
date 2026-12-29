@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { makeLiveState, makeTopic, noop, stubStorage } from "../../../test/helpers/fixtures";
-import { ConversationMessageList } from "./conversation-message-row";
+import { ConversationMessageList, KuloLiveWaitRow } from "./conversation-message-row";
 
 const dom = createDomHarness();
 const a = { id: "a", name: "Echo" };
@@ -58,17 +58,34 @@ describe("bubble groups and response handoff", () => {
     expect(document.querySelectorAll(".kulo-bubble-time")).toHaveLength(2);
   });
 
-  it("keeps a single untimed indicator when a bubble alternates between waiting and thinking", async () => {
+  it("keeps the same three dots across thinking, tool batches and the next wait by default", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     await mount([], waiting);
     const dots = one(".kulo-live-wait-pill .kulo-thinking-indicator");
     expect(dots?.children).toHaveLength(3);
     expect(dots?.getAttribute("aria-label")).toBe("思考中");
-    for (const streamingThinking of [undefined, "检查中", ""]) {
-      await mount([], { ...waiting, streamingThinking });
+    const tools = [{ callId: "1", name: "read" }, { callId: "2", name: "bash" }];
+    const pill = one(".kulo-live-wait-pill");
+    animations.length = 0;
+    for (const step of [{ streamingThinking: "检查中" }, { activeTools: tools }, { activeTools: tools.slice(1) }, {}, { activeTools: tools.slice(0, 1) }, {}]) {
+      await mount([], { ...waiting, ...step });
+      expect(one(".kulo-live-wait-pill")).toBe(pill);
       expect(one(".kulo-live-wait-status")?.textContent).toBe("");
       expect(one(".kulo-live-wait-pill [role=status]")).toBe(dots);
+      expect(dots?.getAttribute("aria-label")).toBe("思考中");
       expect(vi.getTimerCount()).toBe(0);
+    }
+    expect(animations).toHaveLength(0);
+  });
+
+  it.each([true, false])("only describes tools with process enabled, but always announces retries (bubble %s)", async bubbleMode => {
+    const tool = { ...waiting, activeTools: [{ name: "read", callId: "1" }] };
+    for (const showProcess of [true, false]) {
+      const render = (live: LiveStreamState) => dom.mount(<KuloLiveWaitRow topicKey="root" bubbleMode={bubbleMode} live={live} showProcess={showProcess} />);
+      await render(tool);
+      expect(one("[role=status]")?.textContent).toBe(showProcess ? (bubbleMode ? "正在读取文件" : "正在读取文件…") : "");
+      await render({ ...tool, retrying: { attempt: 2, at: now } });
+      expect(one("[role=status]")?.textContent).toContain("重试（第 2 次）");
     }
   });
 
@@ -102,7 +119,7 @@ describe("bubble groups and response handoff", () => {
     expect(document.querySelectorAll(".kulo-assistant-bubble")).toHaveLength(1);
     expect(animations.some(a => a.frames[0]?.transform)).toBe(false);
     await mount([reply], { ...waiting, activeTools: [{ name: "read", callId: "1" }] });
-    expect(one(".kulo-live-wait-pill [role=status]")?.textContent).toBe("正在读取文件");
+    expect(one(".kulo-live-wait-pill [role=status]")?.getAttribute("aria-label")).toBe("思考中");
   });
 
   it("protects independent members, retries and separate responses when a snapshot arrives", async () => {

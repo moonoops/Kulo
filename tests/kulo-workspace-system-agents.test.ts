@@ -136,6 +136,7 @@ describe("built-in workspace agents", () => {
     expect((await api.post(base, { ...consent, expectedModelRevision: modelRevision + 1 })).data)
       .toMatchObject({ code: "collaboration_changed" });
     expect((await api.post(base, { ...draft(e!), allowBackgroundInference: false })).status).toBe(400);
+    expect((await api.post(base, { ...draft(o!), allowBackgroundInference: false })).status).toBe(400);
     expect((await api.post(base, { ...draft(o!), enabled: false })).status).toBe(400);
     expect((await api.post(base, { name: "Custom", instructions: "", memory: "", enabled: true })).status).toBe(400);
     expect((await hub.collaboration.listAgents()).slice(1)).toEqual([o, e]);

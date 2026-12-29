@@ -378,7 +378,7 @@ export function createOrchestratorToolsExtension(
           return H.toolErrorResult("当前回合未开放主会话运行环境。");
         }
         const agent = await api.agent(ctx);
-        const runtime = await ctl.inspectRuntime({ cid: +api.conversationId, first: +first, path: "builtin",
+        const runtime = await ctl.inspectRuntime({ cid: +api.conversationId, first: +first, path: "builtin", toolTaskId: +api.taskId,
           configured: modelLabel(agent.model?.provider, agent.model?.modelId, agent.thinkingLevel),
           tools: agent.tools.map(t => t.name), deferred: agent.deferred.map(t => t.name) }, ctx);
         return H.jsonToolResult({ runtime }, { details: { privateContext: true } });

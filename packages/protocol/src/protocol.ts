@@ -44,6 +44,21 @@ export function getMessageParts(item: Pick<ChatDisplayItem, "id" | "role" | "tex
   return item.role === "user" ? [...assets, ...text] : [...text, ...assets];
 }
 
+/** Thinking and tool traces are execution history, even when the reader opts to display them. */
+export function isUserFacingAssistantMessage(item: ChatDisplayItem): boolean {
+  if (item.role !== "assistant") return false;
+  if (item.text.trim() || item.attachments?.length) return true;
+  return !!item.parts?.some(p => p.type === "markdown" ? p.text.trim().length > 0 : p.type === "code" ? p.code.trim().length > 0 : true);
+}
+
+export function latestAssistantReply(messages: readonly ChatDisplayItem[]): ChatDisplayItem | undefined {
+  let latest: ChatDisplayItem | undefined;
+  for (const item of messages) {
+    if ((!latest || item.id > latest.id) && isUserFacingAssistantMessage(item)) latest = item;
+  }
+  return latest;
+}
+
 export function messagePartFallback(part: MessagePart): string {
   switch (part.type) {
     case "markdown": return part.text;

@@ -377,8 +377,8 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
     if (reason === "failover") {
       // A revocation can be newer than the last replicated generation.
       await queued!.decline();
-      const { primaryRevision: revision, managed, consent, ...stale } = before;
-      await hub.collaboration.saveAgent({ id: "kulo", revision, subconsciousModel: { ...stale, consent: "pause" } });
+      await hub.ambientModel.configure({ mode: "off", expectedRevision: before.backgroundRevision });
+      expect((await read(hub)).consent).toBe("declined");
       const guard = j(c.s.dir, "failover-trust-guard.json");
       fs.mkdirSync(guard);
       await expect(c.promote(reason)).rejects.toThrow();

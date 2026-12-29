@@ -269,7 +269,13 @@ export async function connectCodex(
     const version = await R.readExternalVersion(ctx.executable, augmentedNativePath(process.env.PATH ?? ""));
     if (!version || version !== required.version) throw new ModelVerificationError("Codex version changed or unavailable");
   }
-  const launchArgs = ctx.noLocalClient ? ["app-server", "-c", "mcp_servers={}", "-c", 'sandbox_mode="read-only"'] : ["app-server"];
+  // These overrides apply only to this isolated process. Never let a chat
+  // read from or contribute to the signed-in coding client's memory store.
+  const launchArgs = ctx.noLocalClient ? [
+    "app-server", "-c", "mcp_servers={}", "-c", 'sandbox_mode="read-only"',
+    "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false",
+    "-c", 'personality="none"', "-c", "project_doc_max_bytes=0",
+  ] : ["app-server"];
   const pipe = await attachDriverPipe(ctx, launchArgs, ro, rpc, required ? (log) => {
     if (st.submitted) event("error", log);
   } : undefined);
@@ -319,6 +325,9 @@ export async function connectCodex(
         ctx.assertWorkspace?.();
         return rpc.call(st.sid ? "thread/resume" : "thread/start", defined({
           threadId: st.sid || undefined, cwd, model: modelId || undefined, serviceTier: serviceTier || undefined,
+          baseInstructions: ctx.noLocalClient && ctx.threePlaneTurn
+            ? "Use the current name and profile supplied by the chat host. Leave unspecified traits and duties unset. Respect tool permissions and keep private context confidential."
+            : undefined,
           ephemeral: ctx.connectionCheck || undefined, config: buildThreadConfig(servers, grace, loopback),
         })).catch((err: unknown) => {
           // Only an explicit missing thread on resume can use the Hub's

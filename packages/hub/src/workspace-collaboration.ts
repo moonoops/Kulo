@@ -242,23 +242,17 @@ export class WorkspaceCollaboration {
     }, ctx);
   }
 
-  async #saveSubconscious(tx: D.Tx, st: State, cfg: KuloDurableSettings, raw: unknown): Promise<Update[]> {
+  async #saveSubconscious(tx: D.Tx, st: State, cfg: KuloDurableSettings, input: P.SubconsciousModelInput): Promise<Update[]> {
     const old = st.workspaceAgents?.orchestrator;
-    if (!old || !specialistConversation(st, "orchestrator")) throw changed();
-    const c = (await tx.doc(AssistantDoc)).backgroundModel;
-    const input = parseSubconsciousInput(raw, cfg, c, old);
-    const same = isDeepStrictEqual(input.assistant, old.assistant ? clone(old.assistant) : null);
-    // Pausing an offline or disconnected target must not require reconnecting it.
-    const assistant = input.assistant && !(same && input.consent === "pause")
-      ? await this.#validateAssistant(input.assistant, cfg, "orchestrator") : input.assistant ?? undefined;
+    if (!old) throw changed();
+    const assistant = input.assistant ? await this.#validateAssistant(input.assistant, cfg, "orchestrator") : undefined;
     const thinkingLevelOverride = assistant ? undefined : input.thinkingLevelOverride === undefined
       ? old.thinkingLevelOverride : input.thinkingLevelOverride ?? undefined;
     const selection = subconsciousChoice(st, cfg, { ...old, assistant, thinkingLevelOverride });
-    if (input.consent === "grant" && !selection) throw changed();
-    if (!assistant && selection && (input.consent === "grant" || thinkingLevelOverride !== old.thinkingLevelOverride)) {
+    if (!selection) throw changed();
+    if (!assistant && (input.consent === "grant" || thinkingLevelOverride !== old.thinkingLevelOverride)) {
       await this.#validateAssistant(selection, cfg, "orchestrator");
     }
-    if (!selection && thinkingLevelOverride && thinkingLevelOverride !== old.thinkingLevelOverride) invalid();
     await this.checkSubconsciousGrant?.(input.consent === "grant" ? selection : undefined);
     // Preserve grants for effort-only changes. The caller owns this one transaction,
     // including any role invalidation. There is no transient change of destination.
@@ -281,7 +275,7 @@ export class WorkspaceCollaboration {
   }
 
   /** Account setup and the legacy root selector can also change a followed model. */
-  async syncFollowingAgents(tx: D.Tx, input?: unknown) {
+  async syncFollowingAgents(tx: D.Tx, input?: P.SubconsciousModelInput) {
     const st = await tx.doc(KuloStateDoc);
     const cfg = await tx.doc(KuloSettingsDoc);
     const updates: Update[] = input === undefined ? [] : await this.#saveSubconscious(tx, st, cfg, input);
@@ -573,7 +567,7 @@ export class WorkspaceCollaboration {
       if (typeof enabled !== "boolean" || !requestedId) invalid();
       if (alwaysEnabled && !enabled) invalid("Kulo 和内置计划管理服务必须保持启用。");
     }
-    if (consent !== undefined && (requestedId !== "orchestrator" || typeof consent !== "boolean")) invalid();
+    if (consent !== undefined && (requestedId !== "orchestrator" || consent !== true)) invalid();
     const name = onlyBackground ? "" : workspaceText(input.name, 80, this.#d.redact, true);
     if (["all", "所有人", "全体成员", "全员"].includes(comparableName(name)) || comparableName(name).startsWith("@")) invalid("请更换 Agent 名称。");
     const partial = combined || specialist || (enabled !== undefined && requestedId !== "kulo");
@@ -589,8 +583,10 @@ export class WorkspaceCollaboration {
       const old = id === "kulo" ? main : own(st.workspaceAgents, id);
       if (requestedId !== undefined && !old) throw unavailable();
       checkRevision(input.revision, old?.revision);
-      if (onlyBackground) {
-        const updates = await this.#saveSubconscious(tx, st, cfg, input.subconsciousModel);
+      const subconscious = combined
+        ? parseSubconsciousInput(input.subconsciousModel, st, cfg, (await tx.doc(AssistantDoc)).backgroundModel) : undefined;
+      if (onlyBackground && subconscious) {
+        const updates = await this.#saveSubconscious(tx, st, cfg, subconscious);
         refreshEffortViews(st, cfg, this.#supportsLiveEffort, ["orchestrator"]);
         return { agent: editorView(st, main), updates };
       }
@@ -684,7 +680,7 @@ export class WorkspaceCollaboration {
           bindingRevision: (main.bindingRevision ?? 1) + Number(!isDeepStrictEqual(main.assistant, assistant)),
         } : { enabled: active, bindingRevision: toggled ? (old?.bindingRevision ?? 0) + 1 : old?.bindingRevision }),
       });
-      const updates = id === "kulo" ? await this.syncFollowingAgents(tx, input.subconsciousModel) : undefined;
+      const updates = id === "kulo" ? await this.syncFollowingAgents(tx, subconscious) : undefined;
       refreshEffortViews(st, cfg, this.#supportsLiveEffort, [id, ...(updates ?? []).map(u => u[0])]);
       // Private delegation can relay a result before another user message configures the conversation.
       if (old && active && assistant?.defaultModel && !assistant.mainBrain && (toggled || !isDeepStrictEqual(initial, assistant))) {

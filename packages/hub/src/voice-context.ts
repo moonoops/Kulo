@@ -24,7 +24,7 @@ import { memoryCallerFromState } from "./tools-memory.js";
 import { VoiceCallSummaryEntry, resolveVoiceCallGroupFromEntries, voicePlaybackNotes, type ResolvedVoiceCallGroup } from "./voice-call-projection.js";
 import { voiceFactContext, VoiceFactEntry } from "./voice-facts.js";
 import { voiceSpeechEagerness, type LiveMode } from "./voice-live-session.js";
-import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { VoiceTranscriptEntry, VOICE_TRANSCRIPT_HEADER } from "./voice-transcripts.js";
 import { readClosedContextInTx } from "./work-continuity.js";
 import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "./working-memory.js";
 import { WORKSPACE_REPLY, workspacePrompt } from "./workspace-context.js";
@@ -213,7 +213,7 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (e.data.incomplete || (scope?.projectScope && e.data.projectScope !== scope.projectScope)) continue;
       const t = contrib.filter((m) => m.role === "user" || m.role === "assistant").map((m) => textOf(m.content))
         .filter(raw => !isMemoryContextMessageText(raw) && !isContextSyncMessageText(raw)).join("\n")
-        .replace(/^\[KULO_VOICE_CONTEXT: (?:(?:[\dT:+.\-]+ )?(?:用户|Kulo)在(?:语音|视频)?通话中说(?:（[^\n\]]+）)?|(?:User|Kulo) spoke in call)\]\n?/, "");
+        .replace(VOICE_TRANSCRIPT_HEADER, "");
       if (t.trim()) {
         const note = playback.get(+e.id);
         const item: HistMsg = { role: e.data.role, text: note ? t + "\n" + note : t };
@@ -538,7 +538,8 @@ export async function createVoiceContext(opts: {
   }
   if (profile.scoped) recalled = `Use only this conversation and its supplied documents. Do not retrieve other conversations or account-wide memories. ${recalled}`;
 
-  const cleanAgentName = bounded(redactSecrets(redactSensitiveText(redact(profile.author?.name || opts.agentName || "Kulo"))), 256);
+  const speaker = profile.author?.name || (profile.scoped ? "the assistant" : opts.agentName || "Kulo");
+  const cleanAgentName = bounded(redactSecrets(redactSensitiveText(redact(speaker))), 256);
   const cleanUserName = opts.userName?.trim()
     ? bounded(redactSecrets(redactSensitiveText(redact(opts.userName.replace(/[\r\n\0]+/g, " ").trim()))), 120)
     : undefined;

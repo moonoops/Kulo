@@ -589,6 +589,8 @@ describe("workspace participant dispatch", () => {
     expect(prompts[0]).toContain("native answer 1");
     expect(runs).toHaveLength(2);
     expect(runs.map(run => run.thinkingLevel)).toEqual(["medium", "high"]);
+    expect(runs.map(run => run.mainBrain?.memberId)).toEqual([a.id, b.id]);
+    expect(runs.map(run => run.mainBrain?.agentName)).toEqual(["member", "member"]);
     expect(runs[0]?.mainBrain?.staticPrompt).toContain("role-A");
     expect(runs[1]?.mainBrain?.staticPrompt).toContain("role-B");
     expect(runs[1]?.mainBrain?.staticPrompt).not.toContain("role-A");

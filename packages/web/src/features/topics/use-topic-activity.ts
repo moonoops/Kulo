@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { useConversationFocus } from "../chat/use-conversation-focus";
 import { visibleSpeechIds } from "../chat/speech-segments";
 import type { HubConnection } from "../shell/use-workbench-state";
@@ -220,5 +220,12 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
     state.reads.set(activeTopicId, cursor.readAt);
     sendWs({ type: "topic.read", ...cursor });
   }, [ready, key, topicReadAt, activeTopicId, latest, speech, displayed, activity, sendWs]);
+  // Activity can arrive one frame before its message. Defer only the badge while
+  // following the chat. Leaving before delivery must still reveal the unread reply.
+  const row = res.states[activeTopicId];
+  const replyId = activity?.lastAssistantMessageId;
+  if (visible && !latest && row?.unread && replyId && !messages.some(m => m.id === replyId && P.isUserFacingAssistantMessage(m))) {
+    return { ...res.states, [activeTopicId]: { ...row, unread: false } };
+  }
   return res.states;
 }

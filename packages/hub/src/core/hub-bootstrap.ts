@@ -90,24 +90,30 @@ function buildHarnessEnvResolver(params: {
           if (auth.grantRevision !== project.grantRevision) throw new ProjectError(409, "project_binding_changed", "目录授权已变更。");
           const envInfo = em.getEnvDescriptor(auth.deviceId), impl = auth.platform === "win32" ? path.win32 : path.posix;
           const baseScratch = auth.scratchRoot ?? impl.join(envInfo?.rootDir ?? impl.dirname(auth.workspaceDir), "scratch");
-          return em.createWorkerExecutionEnv(auth.deviceId, auth.workspaceDir, {
+          const worker = em.createWorkerExecutionEnv(auth.deviceId, auth.workspaceDir, {
             scratchDir: impl.join(baseScratch, `reader-${Number(target.conversationId)}`),
             projectId: auth.id, grantRevision: auth.grantRevision, readOnly: activeSettings, executionKey: `orchestrator-topic:${topic.id}`,
           });
+          if (worker.id !== P.workerEnvironmentId(auth.deviceId, worker.cwd)) {
+            throw new ProjectError(409, "target_device_conflict", "当前执行设备与目录所在设备不一致，未执行。");
+          }
+          return worker;
         });
       }
       const sel = selectOrchestratorDefaultEnv({
         listEnvs: () => em.listEnvs(), localEnvId: em.localEnvId, isLocalEnv: (id) => em.isLocalEnv(id),
-        getEnvDescriptor: (id) => em.getEnvDescriptor(id), pickDefaultEnvId: () => em.pickDefaultEnvId(),
+        pickDefaultEnvId: () => em.pickDefaultEnvId(),
         targetCwd: target.cwd, mainWorkspaceDir, topicTargetDeviceId: topic?.targetDeviceId, activeSettings, hubTrustMode: ss.getExecutionTrustMode(),
       });
       if (!sel) return undefined;
-      const execOpts = { ...(activeSettings ? { sandboxed: true, readOnly: true } : {}), offline: false };
-      // Resolve the chosen device only for a tool call. An unavailable
-      // execution backend must not interrupt chat or a follow-up diagnosis.
-      return lazyProjectEnvironment(`kulo-env:${sel.activeEnvId ?? sel.candidateEnv.id}`, sel.cwd, async () => {
-        const target = sel.activeEnvId ? { envId: sel.activeEnvId, cwd: sel.cwd } : sel.resolveLazy(ss.getExecutionTrustMode());
-        return em.createExecutionEnv(target.envId, target.cwd, execOpts);
+      // Prompt preparation must never start an execution backend. Pin this
+      // default for callers without a tool task; chat tools bind at call time.
+      const id = sel.activeEnvId ?? sel.candidateEnv.id;
+      const expected = P.commandEnvironmentId(id, em.localEnvId);
+      return lazyProjectEnvironment(expected, sel.cwd, async () => {
+        const bound = em.createExecutionEnv(id, sel.cwd, activeSettings ? { sandboxed: true, readOnly: true } : {});
+        if (bound.id !== expected) throw new ProjectError(409, "target_device_conflict", "执行设备已变化，未执行。");
+        return bound;
       });
     }
     const scope = S.resolveTicketExecutionScope(state, target.conversationId), tk = scope?.ticket;

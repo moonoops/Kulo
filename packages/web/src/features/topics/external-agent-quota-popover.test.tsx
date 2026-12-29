@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { ExternalClientQuotaItem, ExternalClientQuotasView } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { makeSettings } from "../../../test/helpers/fixtures";
-import { ExternalAgentQuotaPopover, QuotaPanel } from "./external-agent-quota-popover";
+import { quotaBinding, QuotaPanel } from "./external-agent-quota-popover";
 import type { QuotaState } from "./use-external-agent-quotas";
 
 const now = new Date(2026, 3, 3, 17, 15).getTime();
@@ -21,11 +21,11 @@ function render(items: ExternalClientQuotaItem[], props: Partial<QuotaState> = {
 
 describe("ExternalAgentQuotaPopover", () => {
   it("supports legacy role bindings and hides the trigger without connected clients", () => {
-    expect(renderToStaticMarkup(<ExternalAgentQuotaPopover settings={makeSettings()} envs={[]} />)).toBe("");
+    expect(quotaBinding(makeSettings(), [])).toBeNull();
     const settings = makeSettings({ blocks: { roles: { value: { codex: {
       id: "codex", label: "Codex", whenToUse: "coding", prompt: "code", external: { kind: "codex", envId: "local" },
     } } } } });
-    expect(renderToStaticMarkup(<ExternalAgentQuotaPopover settings={settings} envs={[]} />)).toContain('aria-label="剩余额度"');
+    expect(quotaBinding(settings, [])).toMatchObject({ showDevice: false });
   });
 
   it("shows remaining percentages, accessible values and fill widths in the same direction", () => {

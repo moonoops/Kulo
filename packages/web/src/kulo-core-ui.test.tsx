@@ -164,7 +164,8 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     expect(pickers.some(picker => /\bmultiple\b/.test(picker) && /\bhidden\b/.test(picker))).toBe(true);
     expect(html).not.toMatch(/aria-label="(?:使用统计|剩余额度)"/);
     expect(html).not.toMatch(/提醒事项|暂无后台任务|持续任务/);
-    expect(html).toContain('aria-label="计划"');
+    expect(html).toContain('aria-label="我，用户菜单"');
+    expect(html).not.toContain('aria-label="计划"');
     const DONE = "已完成";
     const ts = (p: Parameters<typeof TaskStatus>[0]) => render(<TaskStatus {...p} />);
     const td = (d: DispatchCardMeta, x: Parameters<typeof makeTicket>[0]) => {

@@ -109,14 +109,16 @@ function strict(value: unknown, keys: string[]): asserts value is Record<string,
   if (!isRecord(value) || Object.keys(value).some(k => !keys.includes(k))) invalid("潜意识模型的设置格式无效。");
 }
 
-export function parseSubconsciousInput(raw: unknown, cfg: KuloDurableSettings, c: Config, member: P.WorkspaceAgent) {
+export function parseSubconsciousInput(raw: unknown, st: State, cfg: KuloDurableSettings, c: Config) {
+  const member = st.workspaceAgents?.orchestrator;
+  if (!member || !specialistConversation(st, "orchestrator")) throw changed();
   strict(raw, ["assistant", "thinkingLevelOverride", "consent", "memberRevision", "backgroundRevision", "modelRevision", "rolesRevision"]);
   checkRevision(raw.memberRevision, member.revision);
   checkRevision(raw.backgroundRevision, c.revision);
   checkRevision(raw.modelRevision, cfg.revisions.model);
   checkRevision(raw.rolesRevision, cfg.revisions.roles);
   const { assistant, consent, thinkingLevelOverride: level } = raw;
-  if (consent !== undefined && consent !== "pause" && consent !== "grant") invalid();
+  if (consent !== undefined && consent !== "grant") invalid();
   if (level != null && (typeof level !== "string" || !level.trim() || level.length > 128 || assistant !== null)) invalid();
   if (assistant !== null) {
     strict(assistant, ["defaultModel", "defaultProvider", "mainBrain", "thinkingLevel"]);
@@ -129,6 +131,8 @@ export function parseSubconsciousInput(raw: unknown, cfg: KuloDurableSettings, c
           assistant.defaultModel || assistant.defaultProvider) invalid("请为潜意识模型选择已验证的 Pi 或直连模型。");
     } else if (!assistant.defaultProvider || assistant.defaultProvider.startsWith("acp:") || !assistant.defaultModel) invalid();
   }
+  // Check the original binding before either edit can make a stale grant look valid again.
+  if (!consent && authorizedBackground(st, cfg, c).mode !== "kulo-provider") throw changed();
   return raw as unknown as P.SubconsciousModelInput;
 }
 
@@ -174,12 +178,12 @@ export async function reconcileSelection(tx: Tx, st: State, cfg: Settings, input
   const stamp = selectionStamp(st, cfg);
   const a = subconsciousChoice(st, cfg);
   const approved = c.mode === "kulo-provider" && matches(a, c) && safeBackground(cfg, c).mode === "kulo-provider";
-  const grant = input?.consent === "grant", pause = input?.consent === "pause";
-  if (grant && !a) throw changed();
-  if (!grant && !pause && stamp === c.selectionStamp && (c.mode !== "kulo-provider" || approved)) return;
+  const grant = input?.consent === "grant";
+  if (input && (!a || (!grant && !approved))) throw changed();
+  if (!grant && stamp === c.selectionStamp && (c.mode !== "kulo-provider" || approved)) return;
   // A new sampling effort invalidates experiments and failed-work budgets, but
   // does not change the approved recipient or cancel an already dispatched call.
-  if (approved && !grant && !pause) {
+  if (approved && !grant) {
     if (input) c.editorBound = true;
     // A legacy editor has only the background revision. It must be able to
     // distinguish a new direct pin even if it selects the same destination.
@@ -189,11 +193,11 @@ export async function reconcileSelection(tx: Tx, st: State, cfg: Settings, input
     return modeChanged ? "binding" : "selection";
   }
   const revision = c.revision + 1;
-  if (grant || (!pause && approved)) {
+  if (grant) {
     doc.backgroundModel = pinDestination(cfg, { mode: "kulo-provider", ...destination(a), selectionStamp: stamp, revision });
   } else {
     doc.backgroundModel = compact({ mode: "off" as const, selectionStamp: stamp, revision,
-      consent: pause || c.consent === "declined" ? "declined" as const : undefined });
+      consent: c.consent === "declined" ? "declined" as const : undefined });
   }
   if (input || c.editorBound) doc.backgroundModel.editorBound = true;
   stampSelection(st, cfg, doc.backgroundModel);

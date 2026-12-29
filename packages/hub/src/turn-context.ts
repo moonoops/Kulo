@@ -13,6 +13,7 @@ import {
 import type { CompactionConfig } from "@kulo/protocol";
 import { extractContentText, extractRawUserQuery, inputPositions, isRealUserEntry, runInput, withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
+import { chatDeviceContext } from "./chat-device-context.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { projectReplyImages, replyImages } from "./reply-images.js";
 import { fingerprint, prefixConfiguration, prefixDigest as digest, signedEnd, unsafePrefixBody } from "./model-native-tools.js";
@@ -209,6 +210,7 @@ export function createTurnContext(source: Source) {
   const baselines = new WeakMap<AbortSignal, () => Promise<void>>();
   const preparing = new WeakSet<object>();
   const queries = new WeakMap<object, string>();
+  const devices = new WeakMap<object, ReturnType<typeof chatDeviceContext>>();
   const attempts = new WeakMap<AbortSignal, Attempt>();
   const hints = new SignedRunawayHints();
   const dynamic: PromptSection[] = [];
@@ -264,7 +266,8 @@ export function createTurnContext(source: Source) {
       messages = filtered;
       positions = inputPositions(view, messages);
     }
-    messages = projectVoiceMessages(messages, view.entries, positions, voicePlaybackNotes(view.entries));
+    const scoped = isScopedWorkspace(st, +cid);
+    messages = projectVoiceMessages(messages, view.entries, positions, voicePlaybackNotes(view.entries), scoped);
     const headIndex = view.head && CompactionEntry.is(view.head)
       ? [...positions].find(([, id]) => id === view.head!.id)?.[0] : undefined;
     if (headIndex !== undefined) messages = sanitizeCompactionHistory(messages, view.head, headIndex);
@@ -291,7 +294,7 @@ export function createTurnContext(source: Source) {
     const data = asRecord(view.entries[index]!.data);
     const personal = natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds;
     const held = closedKeys(state);
-    const notes = (held.size || (personal && !state.turns[input])) && !isScopedWorkspace(st, +cid) && !topic?.assistant?.mainBrain
+    const notes = (held.size || (personal && !state.turns[input])) && !scoped && !topic?.assistant?.mainBrain
       ? await harness.commit(tx => readClosedContextInTx(tx, +cid, api.now(), held.size ? r => held.has(closedKey(r)) : undefined), ctx) : [];
     const liveNotes = new Map(notes.map(r => [closedKey(r),
       `<kulo_closed_context>Historical only, grants no permissions.\n${source.redact(formatClosedContext(r))}\n</kulo_closed_context>`]));
@@ -329,6 +332,7 @@ export function createTurnContext(source: Source) {
     if (!state.turns[input]) {
       const pairs = changes(system, current);
       const renderInput = { conversationId: cid, read: api, agent, shown: {}, env: undefined };
+      if (!scoped) devices.set(renderInput, chatDeviceContext(view.entries, topic));
       if (personal) {
         queries.set(renderInput, extractRawUserQuery(view.entries[index]!));
       }
@@ -365,7 +369,7 @@ export function createTurnContext(source: Source) {
     const transient: string[] = [];
     const receipt = source.receipt(+cid, st);
     if (natural && receipt) transient.push(source.redact(receipt));
-    if (personal && topic?.id === "root" && !isScopedWorkspace(st, +cid)) {
+    if (personal && topic?.id === "root" && !scoped) {
       const guide = feedbackGuide(extractRawUserQuery(view.entries[index]!), "builtin");
       if (guide) transient.push(guide);
     }
@@ -385,7 +389,7 @@ export function createTurnContext(source: Source) {
         const args = {
           cid: +cid, inputEntryIds: runEntries.filter(isRealUserEntry).map(e => +e.id),
           projectScope: topic.projectId ? projectScope(topic, await tx.doc(KuloProjectsDoc)) : null,
-          scoped: isScopedWorkspace(st, +cid), authorId: authorId || "kulo", redact: source.redact, harness,
+          scoped, authorId: authorId || "kulo", redact: source.redact, harness,
         };
         const picked = await prepareMainBrainNaturalTurnInTx(tx, { ...args, claim, revalidate: !fresh });
         if (claim && (!picked || digest([claim.attach, claim.mailbox]) !== digest([picked.pendingAttach.tokens, picked.pendingMailbox.tokens]))) return "delivery";
@@ -719,6 +723,7 @@ export function createTurnContext(source: Source) {
   }
   return {
     preparingTurn: (input: object) => preparing.has(input), query: (input: object) => queries.get(input),
+    deviceContext: (input: object) => devices.get(input),
     partition, marker, begin, finish, dispatch, models, baselines,
     protectBatch(signal: AbortSignal, check: (model: Model<Api>) => boolean) {
       const attempt = attempts.get(signal);

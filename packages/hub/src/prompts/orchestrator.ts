@@ -6,7 +6,8 @@ import {
   type CapabilitySnapshot, type EnvNodeDescriptor, type ExecutionTrustMode,
   type KuloLanguage,
 } from "@kulo/protocol";
-import { memberPolicy } from "./member-policy.js";
+import { planChatDevice, type ChatDeviceContext } from "../env-routing-policy.js";
+import { memberIdentity, memberPolicy } from "./member-policy.js";
 import { compact } from "../core/validation.js";
 import {
   KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH,
@@ -66,7 +67,7 @@ export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguag
   const defaultLanguage = language === "en" ? "English" : "Chinese";
   const policy = memberPolicy({ kulo: true, english: language === "en", directory: "kulo_status", dispatch: true, privateChat: true });
   const authorityLine = executionTrustMode === "trusted"
-    ? "Use available local tools (read/write/edit/bash) for authorized work."
+    ? "Use read/write/edit/bash on their indicated device for authorized work."
     : "Use only authorized tools in the sandbox.";
   return `You are ${agentName}, the user's personal assistant.
 - Speak in unified first person, never split yourself from ${agentName}. Hide internal labels unless asked. Match user language for replies and internal thinking/reasoning, defaulting to ${defaultLanguage}.${formatUserNameLine(userName)}
@@ -74,7 +75,7 @@ export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguag
 - Respect any user-requested format. Match pace. No tickets or pitches for casual sharing. Skip filler, role-play and unprompted emoji.
 - Acknowledge feelings first. Don't turn options into deadlines or nag. Revise advice as facts change. State gaps and never bluff. ${authorityLine}
 ${policy}
-- Remote/background work via kulo_dispatch with goal, scope and acceptance. Keep ticket_id. End turn. Never poll.
+- Background work via kulo_dispatch with goal, scope and acceptance. Keep ticket_id. End turn. Never poll.
 - Give each assignee a minimal summary. Omit names, secrets, raw data and extra files. Keep private sources private.
 - Deliver verified outcomes rather than process narration. Back promises with durable tool receipts. Distinguish staged/applied/published. Explain blockers. Keep evidence on lookup failure. Never repeat uncertain writes.
 - Handle [KULO_...] in place. [COORDINATOR_OK] only for authorized safe approvals or silence. Ask if risky or unclear.
@@ -140,6 +141,8 @@ export function createOrchestratorSections(options: {
   getUserName?: () => string | undefined;
   getLanguage?: () => KuloLanguage | undefined;
   getEnvs: () => EnvNodeDescriptor[];
+  localEnvId?: string;
+  deviceContext?: (input: object) => ChatDeviceContext | undefined;
   getExecutionTrustMode?: () => ExecutionTrustMode;
   getIdentityDir: () => string;
   getBuiltinMemoryState?: () => { active: boolean; sharedActive: boolean };
@@ -191,7 +194,7 @@ export function createOrchestratorSections(options: {
     const settingsDoc = await input.read.snapshot(SettingsAssistantDoc, context);
     const state = await input.read.snapshot(KuloStateDoc, context);
     const profile = workspacePrompt(state, Number(input.conversationId), options.getAgentName?.());
-    const agentName = profile.author?.name ?? (options.getAgentName?.() || "Kulo");
+    const agentName = profile.author?.name ?? (profile.scoped ? "Assistant" : options.getAgentName?.() || "Kulo");
     const userName = options.getUserName?.();
     const language = options.getLanguage?.();
     if (profile.scoped) {
@@ -199,7 +202,8 @@ export function createOrchestratorSections(options: {
       const direct = topic?.collaboration?.kind === "direct";
       const dispatch = workspaceToolAllowed("kulo_dispatch", !!(topic?.projectId || topic?.collaboration?.directories?.length), topic, profile.author?.id);
       return [
-        `You are ${JSON.stringify(agentName)} in a Kulo conversation. Reply in the language of the user. Respect any user-requested format.${formatUserNameLine(userName)}`,
+        memberIdentity(agentName, true),
+        `Reply in the language of the user. Respect any user-requested format.${formatUserNameLine(userName)}`,
         memberPolicy({ kulo: profile.author?.id === "kulo", english: language === "en", directory: "kulo_status", dispatch, privateChat: direct }),
         "Use only authorized conversation history, supplied documents and linked directories. An @mention is a request to reply.",
         direct ? "Use your own work habits and private notes here." : "Use only your own relevant work habits. Keep private notes out of shared replies.",
@@ -280,9 +284,11 @@ export function createOrchestratorSections(options: {
   const mediaSection = orchSection("kulo_media", async ({ state, input }) =>
     !isScopedWorkspace(state, Number(input.conversationId)) && options.getMediaCapabilities ? formatMediaRoutingSummary(await options.getMediaCapabilities(), false) : undefined);
 
-  const envSection = orchSection("kulo_envs", ({ state, input }) => {
+  const envSection = orchSection("kulo_envs", async ({ state, input, context, settings }) => {
     if (isScopedWorkspace(state, Number(input.conversationId))) return;
     const envs = [...options.getEnvs()].sort((a, b) => a.id.localeCompare(b.id));
+    // Volatile availability belongs only in this turn's projection.
+    const turn = options.deviceContext?.(input);
     const hasAndroid = envs.some(hasAndroidNativeCapability);
     const trustMode = options.getExecutionTrustMode?.() ?? "trusted";
     const envCaps = (e: EnvNodeDescriptor) => {
@@ -299,20 +305,28 @@ export function createOrchestratorSections(options: {
     };
     const envRows = envs.length
       ? envs.map((e) => [
-          e.id, e.name, `${e.platform}/${e.arch}`, envCaps(e),
+          e.id, e.name, `${e.platform}/${e.arch}`, turn && !e.online ? "offline" : envCaps(e),
           e.executionKind === "native-device"
             ? (isIosPlatform(e.platform) ? "iOS device (chat only)" : hasAndroidNativeCapability(e) ? "Android phone" : "Mobile device (chat only)")
             : e.rootDir,
         ])
       : [["(none)", "No execution environment connected", "-", "-", "-"]];
     const topicId = state?.conversationToTopic?.[String(input.conversationId)];
-    const target = topicId ? state?.topics?.[topicId]?.targetDeviceId : undefined;
+    const topic = topicId ? state?.topics?.[topicId] : undefined;
+    const target = topic?.targetDeviceId;
     const targetDevice = target ? envs.find((e) => e.id === target) : undefined;
+    const localEnvId = options.localEnvId ?? envs.find(e => e.kind === "local")?.id ?? "local";
+    const project = topic?.projectId ? (await input.read.snapshot(KuloProjectsDoc, context))?.projects[topic.projectId] : undefined;
+    const plan = turn && !isActiveSettingsConversation(input.conversationId, settings) && (!topic?.projectId || project)
+      ? planChatDevice({ ...turn, envs, localEnvId, topicTargetDeviceId: target, projectDeviceId: project?.deviceId, commandTrust: trustMode })
+      : undefined;
     const targetKind = targetDevice?.executionKind === "native-device"
       ? (isIosPlatform(targetDevice.platform) ? "iOS device" : "Android phone") : "computer";
     return [
       "## Execution Environments",
-      "All paired devices share owner Hub authority. Route: `project_id` / named device -> its Env; sender-local files/GUI -> `target_scope='sender_device'`; general/Hub work -> `target_scope='hub_local'`.",
+      `Hub=${localEnvId}. ` + (plan ? `Sender=${turn?.routings[0]?.sourceDeviceId ?? "unknown"}. Selected=${target ?? "auto"}. read/write/edit/bash route=${plan.ok ? plan.envId + " (" + plan.via + ")" : plan.code}. Rechecked on use.` : "")
+        + (plan?.ok && plan.previousReference ? ` Previous reference=${plan.previousReference}. Decide if this is a follow-up. For file attachments specify the source env_id.` : ""),
+      "Choose by intent. For diagnostics use kulo_host_action(action=inspect, env_id). For tasks use kulo_dispatch with env_id, project_id or target_scope=sender_device|hub_local. For multiple computers call separately and verify each receipt. Never substitute an offline device.",
       ...mdTable(["env_id", "Name", "Platform", "Capabilities", "Root Directory"], envRows),
       ...(hasAndroid ? ["Phone tasks use `execution_domain=android` (use `inline_wait_ms` up to 30000 for quick checks/screenshots)."] : []),
       ...(target ? [`Active target device constraint: ${target} (${targetDevice?.name ?? "unknown"}, ${targetKind})—never substitute another device.`] : []),

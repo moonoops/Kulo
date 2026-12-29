@@ -123,11 +123,8 @@ describe("encrypted data lifecycle", () => {
     const read = async (h: typeof hub) => (await h.collaboration.backgroundSettings(await h.ambientModel.status())).subconsciousModel;
     const run = (h: typeof hub) => h.ambientModel.completeZeroToolJson({ systemPrompt: "classify", userContent: "test", maxTokens: 512 });
     const assistant = { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } as const;
-    const decide = async (decision: "grant" | "pause") => {
-      const { primaryRevision, managed, consent, ...model } = await read(hub);
-      await hub.collaboration.saveAgent({ id: "kulo", revision: primaryRevision, subconsciousModel: { ...model, assistant, consent: decision } });
-    };
-    await decide("grant");
+    const { primaryRevision, managed, consent, ...model } = await read(hub);
+    await hub.collaboration.saveAgent({ id: "kulo", revision: primaryRevision, subconsciousModel: { ...model, assistant, consent: "grant" } });
     expect(await run(hub)).toBe("应答");
     // Keep the context authority stable between the first reply and the
     // interruption, so a fresh recovery action really exists at backup time.
@@ -176,7 +173,8 @@ describe("encrypted data lifecycle", () => {
     const key = await payload(await call("key/start", { rotate: false, version: initial.version }));
     const { version } = await (await call("key/confirm", key)).json();
     const backup = await payload(await call("backup", { version }));
-    await decide("pause");
+    await hub.ambientModel.configure({ mode: "off" });
+    expect((await read(hub)).consent).toBe("declined");
     const verify = await call("restore/verify", Buffer.concat([key, backup]));
     expect(verify.status).toBe(200);
     const { ticket } = await verify.json();

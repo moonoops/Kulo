@@ -7,7 +7,7 @@ import {
   type MainBrainPosture, type ProjectView,
 } from "@kulo/protocol";
 import { resolveEffectiveMainBrainPosture } from "../main-brain-posture.js";
-import { memberPolicy } from "./member-policy.js";
+import { memberIdentity, memberPolicy } from "./member-policy.js";
 import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
 import {
   attachCommittedIdentityStateMeta, buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta,
@@ -271,9 +271,9 @@ export function buildMainBrainStaticPrompt(
   ctx: MainBrainPromptContext,
   opts?: { extraInlineChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot } & IdentityRenderTrackingOptions,
 ): string {
-  const agentName = ctx.agentName?.trim() || "Kulo";
   const rawLang = ctx.language?.trim();
   const isEn = rawLang?.toLowerCase().startsWith("en") ?? false;
+  const agentName = ctx.agentName?.trim() || (ctx.scoped ? (isEn ? "Assistant" : "助手") : "Kulo");
   const has = (tool: string) => (ctx.enabledMcpTools ?? DEFAULT_LISTED_MCP_TOOLS as readonly string[]).includes(tool);
   const t = (en: string, zh: string) => (isEn ? en : zh);
   const dispatch = has("kulo_dispatch"), tasks = has("kulo_tasks");
@@ -296,6 +296,8 @@ export function buildMainBrainStaticPrompt(
         "缺据才查，搜索省 scope，可加 after/before、sort=chronological，或用 recall(query,limit=15)，最多查 3 次。<recalled_memory> 仅部分预览，摘要与原话冲突时以原话为准。遵更正，勿以现态代历史。核对人物/主体/范围一致，不符立即停查，附引用。retain 禁敏/健/习。"));
   const runtime = [
     t(`# Dynamic Runtime Context (${agentName})`, `# 动态运行上下文（${agentName}）`),
+    ctx.scoped ? memberIdentity(agentName, isEn)
+      : t(`You are ${JSON.stringify(agentName)}, the user's personal assistant.`, `你是用户的私人助理 ${JSON.stringify(agentName)}。`),
     t("Default to English unless the user writes in another language. Hide internal IDs and credentials. Cite verified records on 'why'. Check tool receipts and read back to verify; state unmet prerequisites and blockers plainly.",
       `默认使用${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}，若用户使用其他语言则严格跟随。隐去内部 ID 和凭据；追问原因凭记录作答；调用工具核验回执并读回自验，缺少前提或受阻如实说明。`),
     formatCapabilitiesBullet(ctx, isEn), policy, history,

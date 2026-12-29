@@ -177,11 +177,17 @@ it("uses Codex native chat, isolated MCP delegation, read-only sandbox, and resu
   expect(isExternalAgentRequest({ ...f.base, mainBrain: { ...f.base.mainBrain, posture: "federated_os" } })).toBe(false);
   const run = await f.start();
   expect(run).toMatchObject({ sessionId: threadId, confirmedModelId: modelId });
+  expect(f.fake.latestPipe?.options.args).toEqual(expect.arrayContaining([
+    "memories.use_memories=false", "memories.generate_memories=false", 'personality="none"', "project_doc_max_bytes=0", 'sandbox_mode="read-only"',
+  ]));
   const turn = f.fake.sent.find((m) => m.method === "turn/start")!.params!;
   expect(turn.sandboxPolicy).toEqual({ type: "readOnly" });
   const contents = JSON.stringify(turn.input);
   for (const value of ["当日气温", "本地规则", "开场信息"]) expect(contents).toContain(value);
-  const config = f.fake.sent.find((m) => m.method === "thread/start")!.params!.config as Record<string, unknown>;
+  const started = f.fake.sent.find((m) => m.method === "thread/start")!.params!;
+  expect(started.baseInstructions).toContain("current name and profile");
+  expect(started.baseInstructions).not.toMatch(/Kulo|Codex|本地规则/);
+  const config = started.config as Record<string, unknown>;
   const mcp = config["mcp_servers.kulo-brain"] as { url: string; http_headers: Record<string, string> };
   if (!mcp) throw new Error("Missing loopback server");
   expect(mcp).toMatchObject({ tools: { kulo_dispatch: { approval_mode: "approve" } } });
@@ -200,6 +206,7 @@ it("uses Codex native chat, isolated MCP delegation, read-only sandbox, and resu
   const next = await f.start({ ...f.base, runEpoch: 2, requestId: "mb-next", sessionId: threadId });
   const resume = f.fake.sent.find((m) => m.method === "thread/resume")!.params!;
   expect(resume.threadId).toBe(threadId);
+  expect(resume.baseInstructions).toBe(started.baseInstructions);
   expect(resume).not.toHaveProperty("approvalPolicy");
   const nextServer = (resume.config as Record<string, typeof mcp & { tools: unknown }>)["mcp_servers.kulo-brain"]!;
   expect(nextServer.tools).toEqual({ kulo_dispatch: { approval_mode: "approve" } });
@@ -252,6 +259,8 @@ it("does not preapprove a disabled dispatch tool, a different tool, or a worker"
   f.service.setToolHandler(async () => ({}));
   const worker = await f.start({ ...f.base, taskId: "task", mainBrain: undefined, taskTools: true });
   const open = f.fake.sent.find(m => m.method === "thread/start")!.params!;
+  expect(open).not.toHaveProperty("baseInstructions");
+  expect(f.fake.latestPipe?.options.args).toEqual(["app-server"]);
   expect(Object.keys(open.config as object)).toContain("mcp_servers.kulo-task");
   expect(JSON.stringify(open).includes("approval_mode")).toBe(false);
   await f.finish(worker.id);

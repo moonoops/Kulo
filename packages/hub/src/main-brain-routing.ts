@@ -45,13 +45,17 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
       .slice(0, 4).map(t => t.id);
     const memory = await tx.doc(BuiltinMemoryDoc);
     const workspace = workspacePrompt(st, cid, d.getSettings().presentation?.agentName, "chat", memory.enabled && !memory.unverifiedReplica);
+    if (workspace.scoped && !workspace.author) throw new MainBrainScopeError("无法确认当前发言成员，消息未发送。");
+    const nativeIdentity = workspace.scoped
+      ? { agentName: "member", memberId: workspace.author!.id }
+      : { agentName: "kulo-main" };
     if (workspace.author && st.workspaceReplies?.[String(cid)]?.author.id === workspace.author.id) {
       workspace.author = st.workspaceReplies[String(cid)]!.author;
     }
     // Stamp the exact transaction that produced the workspace projection.
     const authority = await contextAuthorityStampInTx(tx, cid), memoryScope = await nativeMemoryScopeInTx(tx);
     return cloneDurable({ authority, memoryScope, historyEnabled: historySearchEnabled(memory),
-      mb: route?.mainBrain, workspace, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
+      mb: route?.mainBrain, workspace, nativeIdentity, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
   }, BG);
 }
 

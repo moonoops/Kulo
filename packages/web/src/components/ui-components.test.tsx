@@ -144,6 +144,7 @@ it("clips the cat, its paper and its trigger to a matching circle with space for
   expect(css("./cat-avatar.css")).toMatch(/\.kulo-cat-avatar\s*\{[^}]*overflow:\s*hidden;[^}]*border-radius:\s*50%/);
   expect(css("../kulo-controls.css")).toMatch(/\.kulo-cat-picker-trigger,\s*\.kulo-cat-picker-choice\)\s*\{[^}]*border-radius:\s*50%/);
   expect(css("./cat-picker.css")).toMatch(/\.kulo-cat-picker-gallery\s*\{[^}]*padding:\s*var\(--kulo-space-1\);[^}]*scroll-padding:/);
+  expect(css("./cat-picker.css")).toMatch(/\.kulo-cat-picker-dialog\s*\{[^}]*max-height:\s*inherit;[^}]*overflow-y:\s*auto/);
 });
 
 // Hub and Env serve these public paths as immutable for a year.

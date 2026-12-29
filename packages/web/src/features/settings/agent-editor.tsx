@@ -64,7 +64,7 @@ export function AgentEditor({ id: requestedId, initialTab, settings, envs, topic
   const [role, setRole] = useState(() => specialistRole(current));
   const [base, setBase] = useState(() => agentDraft(current, agents));
   const [draft, setDraft] = useState(base);
-  const [confirm, setConfirm] = useState<"delete" | "reload" | "model" | "grant" | "pause">();
+  const [confirm, setConfirm] = useState<"delete" | "reload" | "model">();
   const [imported, setImported] = useState<string>();
   const [replacement, setReplacement] = useState<LegacyDraft>();
   const [blocked, setBlocked] = useState<P.TopicSummary>();
@@ -91,7 +91,6 @@ export function AgentEditor({ id: requestedId, initialTab, settings, envs, topic
   const labels = distinctLabels(choices, role => role.label, role => role.id);
   const needsModel = Boolean((imported && !draft.assistant)
     || (isKulo && draft.assistant?.mainBrain && !isKuloMainBrainProvider(draft.assistant.mainBrain.provider)));
-  const editingPermission = confirm === "grant" || confirm === "pause" || confirm === "model";
   const brain = draft.assistant?.mainBrain;
   const previousBrain = base.assistant?.mainBrain;
   const modelChanged = draft.assistant?.defaultModel !== base.assistant?.defaultModel
@@ -100,10 +99,11 @@ export function AgentEditor({ id: requestedId, initialTab, settings, envs, topic
   const bindingChanged = modelChanged || draft.assistant?.thinkingLevel !== base.assistant?.thinkingLevel;
   const overrideChanged = !draft.assistant && draft.thinkingLevelOverride !== base.thinkingLevelOverride;
   const soulBlocked = isKulo && soul.dirty && (soul.tooLarge || soul.conflict || soul.loading || !soul.read);
-  const onlySubconscious = isKulo && !agentDirty && !soul.dirty && (subconscious.dirty || editingPermission);
+  const onlySubconscious = isKulo && !agentDirty && !soul.dirty && (subconscious.dirty || subconscious.needsDecision);
   const canSave = !busy && !pendingRefresh && connected && !missing && !stale && !soulBlocked
     && (onlySubconscious || Boolean(name) && !duplicate && !reserved && !needsModel)
-    && (!id || dirty || editingPermission) && (!isKulo || (!subconscious.blocked && (!editingPermission || subconscious.ready)));
+    && (!id || dirty || onlySubconscious) && (!isKulo || !subconscious.blocked)
+    && (confirm !== "model" || subconscious.needsDecision);
   const update = (patch: Partial<P.WorkspaceAgentInput>) => {
     if (isKulo && "assistant" in patch) subconscious.freeze();
     setDraft((cur) => ({ ...cur, ...patch }));
@@ -160,14 +160,14 @@ export function AgentEditor({ id: requestedId, initialTab, settings, envs, topic
       throw new Error(t("头像偏好无法保存。", "Unable to save the avatar preference."));
     }
   }
-  function save(consent?: "grant" | "pause") {
-    if (!canSave) return;
-    if (isKulo && subconscious.needsDecision && !consent) {
+  function save(confirmed = false) {
+    if (!canSave || (confirmed && confirm !== "model")) return;
+    if (isKulo && subconscious.needsDecision && !confirmed) {
       subconscious.freeze();
       return setConfirm("model");
     }
-    const subconsciousModel = isKulo ? subconscious.input(consent) : undefined;
-    if (consent && !subconsciousModel) return;
+    const subconsciousModel = isKulo ? subconscious.input(confirmed) : undefined;
+    if (confirmed && !subconsciousModel) return;
     setConfirm(undefined);
     void action.run("save", async () => {
       let saved = current;
@@ -233,7 +233,7 @@ export function AgentEditor({ id: requestedId, initialTab, settings, envs, topic
         following={!!role && !draft.assistant} override={draft.thinkingLevelOverride}
         initialChoice={!id && draft.assistant === base.assistant}
         onChange={(assistant, thinkingLevelOverride) => update({ assistant, thinkingLevelOverride })} />
-      {subconscious.fields({ disabled: busy || stale, otherDirty: agentDirty || soul.dirty, onConfirm: setConfirm,
+      {subconscious.fields({ disabled: busy || stale,
         onReload: () => dirty ? setConfirm("reload") : reload(), onSettingsUpdated })}
       {choices.length > 0 && (
         <div className="w-full">
@@ -302,8 +302,8 @@ export function AgentEditor({ id: requestedId, initialTab, settings, envs, topic
           </>
         )}
       </AppModal>
-      {editingPermission && <SubconsciousModelConfirmation {...subconscious.confirmation} mode={confirm}
-        disabled={!canSave} onCancel={() => setConfirm(undefined)} onSave={save} />}
+      {confirm === "model" && <SubconsciousModelConfirmation {...subconscious.confirmation}
+        disabled={!canSave} onCancel={() => setConfirm(undefined)} onSave={() => save(true)} />}
       {replacement && <ConfirmDialog open status="warning" isConfirmDisabled={busy || !connected}
         title={t("替换当前草稿？", "Replace the current draft?")}
         description={t("将替换名称和 AGENT.md，并清空模型选择。", "This replaces the name and AGENT.md and clears the selected model.")}

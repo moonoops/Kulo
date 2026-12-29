@@ -139,7 +139,7 @@ export class SpecialistServices {
     if (this.#closed) return;
     await this.cards.show(st.topics.root.conversationId, { kind: "background", offer }, "允许 Kulo 使用潜意识模型在后台处理？",
       [`使用 ${offer.provider} / ${offer.model}（${new URL(m.baseUrl).origin}）处理已授权的对话片段与来源事件，可能产生费用。`,
-        "用于生成标题、整理记忆、协调群聊和分拣消息。潜意识模型不能调用工具。以后可在 Kulo 设置中更改授权。"].join("\n"));
+        "用于生成标题、整理记忆、协调群聊和分拣消息。潜意识模型不能调用工具。可在 Agent 设置中更换模型。"].join("\n"));
   }
 
   async #decide(d: Decision, cid: number, action: Choice) {
@@ -153,7 +153,7 @@ export class SpecialistServices {
       }, BG);
       await hub.ambientModel.bindingChanged();
       await this.bindingChanged();
-      return action === "approve" ? "已允许后台处理" : "保持关闭";
+      return action === "approve" ? "已允许后台处理" : "未授权后台处理";
     }
     if (d.kind === "evolver" && action !== "approve") {
       const out = await this.evolver.decide({ id: d.id, revision: d.revision, proof: d.proof, conversationId: cid, action });

@@ -451,6 +451,30 @@ it("refreshes topic task status on ticket deltas without rewriting seen activity
   expect(drawTopics(false).B?.running).toBe(false);
 });
 
+it("ignores thinking and tool records when a snapshot lacks topic activity", async () => {
+  const ws = await mount();
+  const steps = [
+    { ...reply(2), text: "", thinking: "thinking" },
+    { ...reply(3), text: "", toolCalls: [{ id: "t", name: "read", argsSummary: "" }] },
+  ];
+  ws.rx(vs(0, "root", { messages: [reply(1), reply(0), ...steps], live: live(true) }));
+  expect(ren().topicActivities.root).toEqual(activity(1, true));
+  ws.rx(vs(0, "root", { messages: steps }));
+  expect(ren().topicActivities.root?.lastAssistantMessageId).toBeUndefined();
+});
+
+it("keeps the focused conversation quiet if a previous Hub reports a tool step as the latest reply", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  ws.rx(vs(0, "root", { topicReadAt: { root: 10 }, messages: [reply(1)], topicActivities: { root: activity(1) } }));
+  drawTopics();
+  ws.rx(F("topic_activity", { topicId: "root", activity: activity(2, true) }));
+  expect(drawTopics().root).toMatchObject({ unread: false, running: true });
+  ws.rx(F("messages", { topicId: "root", selectionVersion: 0, messages: [reply(1), { ...reply(2), text: "", thinking: "working" }] }));
+  expect(drawTopics().root?.unread).toBe(false);
+  eq(ofT(ws, "topic.read"), []);
+});
+
 it("publishes only rendered, focused, selected replies and consumes remote reads without hiding the next one", async () => {
   const ws = await mount();
   let focused = false;
@@ -464,7 +488,11 @@ it("publishes only rendered, focused, selected replies and consumes remote reads
   eq(ofT(ws, "topic.read"), []);
   expect(drawTopics().root?.unread).toBe(false);
   ws.rx(F("read_cursors", { topicReadAt: { root: 20 } }), F("topic_activity", { topicId: "root", activity: activity(3) }));
-  expect(drawTopics().root?.unread).toBe(true);
+  // The activity frame precedes the message. Keep the unread state if the reader leaves mid-delivery.
+  expect(drawTopics().root?.unread).toBe(false);
+  expect(drawTopics(false).root?.unread).toBe(true);
+  expect(drawTopics().root?.unread).toBe(false);
+  eq(ofT(ws, "topic.read").map(m => m.readAt), [20]);
   ws.rx(F("messages", { topicId: "root", selectionVersion: 0, messages: [reply(3)] }));
   expect(drawTopics().root?.unread).toBe(false);
   drawTopics();

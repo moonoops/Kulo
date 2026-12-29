@@ -1,4 +1,4 @@
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 
 /** Both snapshots and live updates may arrive after a newer acknowledgement. */
 export function mergeReadCursors(current: Record<string, number> | undefined, incoming: Record<string, number>) {
@@ -16,7 +16,7 @@ export function visibleTopicRead(topic: P.TopicSummary | undefined, activity: P.
   if (!topic || topic.deletedAt || topic.draft) return;
   let loadedAt = 0, assistantId = 0, loaded = false;
   for (const m of messages) {
-    if (m.delivery) continue;
+    if (m.delivery || (m.role === "assistant" && !P.isUserFacingAssistantMessage(m))) continue;
     loaded = true;
     loadedAt = Math.max(loadedAt, m.createdAt ?? 0);
     if (m.role === "assistant") assistantId = Math.max(assistantId, m.id);

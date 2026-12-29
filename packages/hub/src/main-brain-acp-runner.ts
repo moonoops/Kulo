@@ -551,7 +551,7 @@ export class MainBrainAcpRunner {
           applyMemoryScope: memoryScopedHistory, ctx: BG,
         });
         const delta = DS.buildMainBrainDeltaContext({
-          conversationId: cid,
+          conversationId: cid, scoped: profile.scoped,
           consumedPublicationRefs: consumedPubRefsSet,
           alreadyConsumedEntryIds: prevOooIds.length ? new Set(prevOooIds) : undefined,
           prevSyncedThroughEntryId: effPrevSynced,
@@ -661,7 +661,7 @@ export class MainBrainAcpRunner {
         ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
         ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),
         mainBrain: compact({
-          mode: "main_brain" as const, conversationId: cid, turnToken: a.turnToken, agentName: "kulo-main",
+          mode: "main_brain" as const, conversationId: cid, turnToken: a.turnToken, ...route.nativeIdentity,
           posture, warmSession: restore.warmSession,
           ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
           ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),

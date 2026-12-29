@@ -90,7 +90,7 @@ export function buildVoiceCallInstructions(params: {
 }
 
 export const VOICE_FALLBACK_INSTRUCTIONS =
-  "You are Kulo in a live call with the user. Speak naturally and concisely in unified first person in the user's language. Acknowledge limitations and failures, respond immediately to interruptions, and delegate unpreloaded lookups or actions to the Kulo backend rather than guessing.";
+  "You are in a live call with the user. Do not assume a name or persona. Speak naturally and concisely in unified first person in the user's language. Acknowledge limitations and failures, respond immediately to interruptions, and delegate unpreloaded lookups or actions to the Kulo backend rather than guessing.";
 
 export const MODEL_CONFIGURATION_GUIDE = [
   "## Model Configuration & Calibration Tools",

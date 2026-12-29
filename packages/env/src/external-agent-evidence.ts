@@ -10,7 +10,7 @@ export type DriverEvidence = {
 };
 export interface RunEvidence extends P.ExternalCapabilityObservation {
   source: "codex_app_server" | "claude_sdk" | "acp" | "observed";
-  deviceId: string; clientFingerprint: string; conversationId?: number;
+  deviceId: string; clientFingerprint: string; conversationId?: number; memberId?: string;
   accountRef?: string; version?: string; modelId?: string;
   /** An observation from a mixed-model run cannot be promoted to a model catalog. */
   mixed?: true;
@@ -24,6 +24,7 @@ export function initialEvidence(req: Req, exe: string): RunEvidence {
     source: kind === "codex" ? "codex_app_server" : kind === "claude-code" ? "claude_sdk" : kind === "grok-bot" ? "observed" : "acp",
     mode: req.mainBrain ? req.mainBrain.posture ?? P.mainBrainPostureForKind(kind) : req.workspaceMode ?? (req.readOnly ? "read_only" : "direct"),
     ...(req.mainBrain && { conversationId: req.mainBrain.conversationId }),
+    ...(req.mainBrain?.memberId && { memberId: req.mainBrain.memberId }),
     deviceId: envId, clientFingerprint: clientFingerprint(req.binding, exe), verified: {},
   };
 }
@@ -57,10 +58,15 @@ export function recordCompletion(st: StoredRun, resumed: boolean, sentImages: bo
   if (sentImages) markObserved(st, "attachments");
 }
 
-/** An isolated native Codex thread cannot cross users, conversations, devices or executables. */
+/** A native member session cannot cross speakers, conversations or clients.
+ * Codex additionally requires the verified account and model. */
 export function matchesChatThread(st: StoredRun, req: Req, exe: string) {
-  if (req.binding.kind !== "codex" || !req.mainBrain) return true;
   const e = st.evidence;
+  if (req.mainBrain?.memberId || e?.memberId) {
+    if (!e?.memberId || e.memberId !== req.mainBrain?.memberId || e.conversationId !== req.mainBrain.conversationId
+      || e.mode !== "isolated_brain" || e.clientFingerprint !== clientFingerprint(req.binding, exe)) return false;
+  }
+  if (req.binding.kind !== "codex" || !req.mainBrain) return true;
   return !!e && e.conversationId === req.mainBrain.conversationId && e.mode === "isolated_brain" && e.clientFingerprint === clientFingerprint(req.binding, exe)
     && !!req.modelRequirement && e.modelId === req.modelRequirement.modelId && e.version === req.modelRequirement.version
     && e.accountRef === req.modelRequirement.accountRef;

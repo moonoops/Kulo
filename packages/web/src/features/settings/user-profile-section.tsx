@@ -7,7 +7,7 @@ import { saveUserProfilePreferences, useUserProfilePreferences } from "../../com
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { useDirtyEffect, useSettingsBlockDraft } from "../../lib/async-hooks";
-import { SettingsList, SettingsSection } from "./settings-layout";
+import { SettingsList } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
 import { actionBtn } from "./settings-shared-utils";
 import "./chat-display-settings.css";
@@ -15,7 +15,7 @@ import "./chat-display-settings.css";
 const EMPTY_PRES: KuloSettingsView["blocks"]["presentation"]["value"] = { agentName: "Kulo", workbenchName: "Kulo" };
 const conflictMsg = () => t("约定称呼已被其他会话更新，本地修改已保留。", "Preferred name changed in another window. Your draft is preserved.");
 
-export function UserProfileSection({
+export function UserProfileFields({
   settings,
   connected = true,
   onSettingsUpdated,
@@ -96,7 +96,7 @@ export function UserProfileSection({
   };
 
   return (
-    <SettingsSection title={t("我的资料", "My profile")}>
+    <>
       <SettingsList label={t("我的资料偏好", "My profile preferences")}>
         <div className="kulo-settings-row">
           <span className="kulo-field-label text-sm text-foreground">{t("我的头像", "My avatar")}</span>
@@ -169,6 +169,6 @@ export function UserProfileSection({
           {pres.error ?? conflictMsg()}
         </StatusAlert>
       )}
-    </SettingsSection>
+    </>
   );
 }

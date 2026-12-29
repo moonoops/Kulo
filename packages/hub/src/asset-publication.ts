@@ -5,7 +5,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type JsonObject, type ToolExecutionApi, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import {
-  diagramDisplayName, extractInlineSvgsFromHtml, isHtmlArtifact, validateAndNormalizeDiagramSvg,
+  diagramDisplayName, extractInlineSvgsFromHtml, isHtmlArtifact, validateAndNormalizeDiagramSvg, workerEnvironmentId,
   wrapInlineDiagramDocument, type ChatAttachment, type DiagramMotionMode, type TicketRecord,
 } from "@kulo/protocol";
 import { errCode, own, safeInt, sha256 as sha, vals } from "./capability-helpers.js";
@@ -13,6 +13,7 @@ import { assertAttachmentImport, prepareAttachmentPublication } from "./attachme
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { publishExecutionAsset } from "./content-assets.js";
 import { compact } from "./core/validation.js";
+import type { ChatDevicePlan } from "./env-routing-policy.js";
 import { KuloProjectsDoc, assertProjectBinding, type KuloProjects } from "./projects.js";
 import {
   SettingsAssistantDoc, isActiveSettingsConversation, parseSettingsTopicConversationId, settingsTopicId,
@@ -26,6 +27,7 @@ import { UiCardError, type KuloUiCards, type UiAssetPublicationInput, type UiCar
 import { ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
 import { assertMediaSourcePolicy, canUseUploadSource, snapshotUploadScope } from "./upload-access.js";
 import { KuloUploadStore, UploadError, VISION_IMAGE_MIMES } from "./uploads.js";
+import { isScopedWorkspace, workspaceProjectAllowed } from "./workspace-context.js";
 
 export interface AssetInspectionInput { assetId: string; offset?: number; limit?: number }
 export interface DiagramPublisherOptions { cards: () => KuloUiCards; uploads: KuloUploadStore; redact: (text: string) => string }
@@ -35,7 +37,10 @@ export interface PublishedDiagramResult {
 }
 interface AssetPublisherOptions {
   cards: () => KuloUiCards; projects: () => KuloProjects; envManager: EnvManager; uploads: KuloUploadStore;
-  mainWorkspaceDir: string; protectedPaths: () => string[]; redact: (text: string) => string;
+  chatDevice: (cid: number, tid: number, ctx: Context, options: {
+    topic?: { targetDeviceId?: string }; projectDeviceId?: string; requestedEnvId?: string;
+  }) => Promise<ChatDevicePlan>;
+  protectedPaths: () => string[]; redact: (text: string) => string;
 }
 
 export const ASSET_INSPECTION_MAX_SERIALIZED_BYTES = 44 * 1024;
@@ -346,12 +351,31 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
     const { state, settings } = await snapBoth(api, ctx);
     const caller = callerSource(state, settings, api);
     let ticket = input.ticketId ? ownedTicket(state, input.ticketId, caller) : caller.ticket;
+    const topic = state?.topics?.[caller.source.topicId!];
+    const linked = !caller.ticket && !ticket?.projectId && topic?.projectId ? await opts.projects().get(topic.projectId, ctx) : undefined;
+    checkScope(!ticket || !input.envId || ticket.envId === input.envId, "附件来源设备与任务所在设备不符。");
+    // Resolve a chat path on one computer before looking for an owning task.
+    // Other computers may have identical files or task directories.
+    let chat: { root: string; deviceId: string } | undefined;
     if (!ticket) {
-      const matches = vals(state?.tickets).filter((e) => {
-        const impl = implFor(e.envId);
-        const abs = impl.resolve(api.env?.cwd ?? opts.mainWorkspaceDir, input.path);
-        return e.executionDomain !== "android" && inside(abs, ticketRoot(e, { ...input, path: abs }), impl);
+      if (isScopedWorkspace(state, +api.conversationId)) {
+        checkScope(linked && workspaceProjectAllowed(topic, linked), "请使用已关联目录中的文件或当前会话收到的附件和任务产物。");
+      }
+      const route = await opts.chatDevice(+api.conversationId, +api.taskId, ctx, {
+        topic, projectDeviceId: linked?.deviceId, requestedEnvId: input.envId,
       });
+      if (!route.ok) throw new UiCardError(route.code, route.message, 409);
+      if (route.previousReference) {
+        throw new UiCardError("target_device_conflict",
+          `上轮提到 ${route.previousReference}，本轮默认设备为 ${route.envId}。请按文件来源指定 env_id，未发送。`, 409);
+      }
+      const root = linked?.workspaceDir ?? route.descriptor.rootDir;
+      checkScope(root, "当前设备工作目录不可用。");
+      chat = { root, deviceId: route.envId };
+      const impl = implFor(route.envId);
+      const abs = impl.resolve(root, input.path);
+      const matches = vals(state?.tickets).filter(e => e.envId === route.envId && e.executionDomain !== "android"
+        && inside(abs, ticketRoot(e, { ...input, path: abs }), impl));
       if (matches.length) {
         const own = matches.filter((e) => ticketMatchesOrigin(e, caller.originCid, caller.source.topicId));
         checkScope(own.length, "任务文件不属于当前聊天。");
@@ -361,15 +385,16 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
     }
     checkScope(!ticket || isLiveTicket(ticket), "任务已停止、关闭或仍在清理，无法发送文件。");
     checkScope(!ticket?.memberExecution?.previewOnly, "本次只允许预览，不能发送附件。");
-    const projectId = ticket?.projectId ?? (!caller.ticket ? state?.topics?.[caller.source.topicId!]?.projectId : undefined);
-    const project = projectId ? await opts.projects().get(projectId, ctx) : undefined;
+    const project = ticket?.projectId ? await opts.projects().get(ticket.projectId, ctx) : linked;
     checkScope(!(ticket && project && !sameGrant(project, ticket)), "原任务的目录授权已变化，无法发送旧任务文件。");
-    const allowedRoot = ticket ? ticketRoot(ticket, input) : project?.workspaceDir ?? opts.mainWorkspaceDir;
+    const allowedRoot = ticket ? ticketRoot(ticket, input) : chat?.root;
+    const deviceId = ticket?.envId ?? chat?.deviceId;
+    checkScope(deviceId && allowedRoot, "无法核实附件来源设备和工作目录。");
     const activeStaged = ticket ? getActiveStagedCwd(ticket) : undefined;
     const env = caller.ticket || (project && !ticket)
       ? api.env
       : opts.envManager.createWorkerExecutionEnv(
-          ticket?.envId ?? opts.envManager.pickDefaultEnvId(),
+          deviceId,
           ticket ? getEffectiveWorkspaceDir(ticket) : allowedRoot,
           compact({
             readOnly: true, scratchDir: ticket?.scratchDir, projectId: ticket?.projectId,
@@ -377,7 +402,12 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
             stagedTaskId: ticket && activeStaged && !ticket.externalExecution ? ticket.id : undefined,
           }),
         );
-    return { source: compact({ ...caller.source, ticketId: ticket?.id }), ticket, project, allowedRoot, env, worker: Boolean(caller.ticket) };
+    if (!caller.ticket) {
+      checkScope(env, "附件读取环境不可用。");
+      const expected = project && !ticket ? `kulo-project:${project.id}` : workerEnvironmentId(deviceId, env.cwd);
+      checkScope(env.id === expected, "附件读取环境与目标设备不一致，未发送。");
+    }
+    return { source: compact({ ...caller.source, ticketId: ticket?.id }), ticket, project, deviceId, allowedRoot, env, worker: Boolean(caller.ticket) };
   };
 
   const publish = async (input: UiAssetPublicationInput, api: ToolExecutionApi, ctx: Context, reviewOnly = false): Promise<ChatAttachment> => {
@@ -394,6 +424,7 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
           });
 
       if (input.assetId) {
+        checkCard(!input.envId, "invalid_asset_publication", "env_id 只用于指定文件路径所在的电脑。");
         checkCard(input.path === `asset:${input.assetId}`, "invalid_asset_publication", "path 和 asset_id 只能选择一个。");
         const init = receivedAsset(await snapshotUploadScope(api, ctx), api, input);
         checkCard(
@@ -427,7 +458,9 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
             },
           );
           const cur = await resolve(input, api, ctx);
-          checkScope(cur.source.conversationId === init.source.conversationId && cur.ticket?.runEpoch === init.ticket?.runEpoch, "文件发送期间任务归属或执行资格已变化。");
+          checkScope(cur.source.conversationId === init.source.conversationId && cur.deviceId === init.deviceId &&
+            cur.allowedRoot === init.allowedRoot && cur.ticket?.id === init.ticket?.id && cur.ticket?.runEpoch === init.ticket?.runEpoch,
+            "文件发送期间设备、目录或任务归属已变化。");
           return asset;
         },
         async (tx, asset) => {

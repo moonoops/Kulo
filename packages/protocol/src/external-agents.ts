@@ -198,6 +198,8 @@ export interface MainBrainSessionBinding {
 }
 export interface MainBrainRunOptions {
   mode: "main_brain"; conversationId: number; turnToken: string; systemPromptAppend?: string; agentName: string;
+  /** Stable workspace speaker, separate from the native launcher's generic agent slug. */
+  memberId?: string;
   posture?: MainBrainPosture; warmSession?: boolean; skillBundlePaths?: string[]; enabledMcpTools?: string[];
   livingSummary?: string; staticPrompt?: string; sessionSeed?: string; contextDelta?: string; reanchorInstructions?: boolean;
 }

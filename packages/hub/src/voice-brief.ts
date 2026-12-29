@@ -5,6 +5,7 @@ import { isSuspiciousMemoryInstruction } from "./working-memory.js";
 
 type Redact = (s: string) => string;
 export interface VoiceBriefInput {
+  topicId?: string;
   video?: true; resumed?: true; usage?: { seconds: number; estimatedUsd: number };
   highlights?: readonly { role: "user" | "assistant"; text: string }[];
   facts?: readonly string[]; requests?: readonly string[];
@@ -79,7 +80,7 @@ function extract(input: VoiceBriefInput, redact: Redact): string | undefined {
   const substantiveAnswers = answers.filter(m => !lowSignalAssistant.test(m.text));
   const answerPool = substantiveAnswers.length ? substantiveAnswers : answers;
   const answer = answerPool.findLast(m => finding.test(m.text)) ?? answerPool.at(-1);
-  add("Kulo 回复", answer?.text);
+  add(input.topicId && input.topicId !== "root" ? "助手回复" : "Kulo 回复", answer?.text);
   const followUp = answerPool.findLast(m => /接下来|下一步|后续|还需要|待确认|\bnext step\b/i.test(m.text));
   if (followUp && followUp !== answer) add("后续建议", followUp.text);
   if (Array.isArray(input.requests)) {

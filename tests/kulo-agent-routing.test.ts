@@ -32,8 +32,8 @@ import {
 } from "../packages/hub/src/agent-routing.js";
 import { ActiveComputerHandoffTracker, buildComputerHandoffCard, formatComputerHandoffResumePrompt as fmtHo } from "../packages/hub/src/action-confirmations.js";
 import {
-  inspectChatReadTarget as inspRead, reconcileTopicRoutingTarget as recTarget,
-  resolveOrchestratorTargetEnv, resolvePriorContextualComputerId as priorComp, verifyChatReadTargetEnv as verifyRead,
+  planChatDevice, reconcileTopicRoutingTarget as recTarget,
+  resolvePriorContextualComputerId as priorComp, verifyChatReadTargetEnv as verifyRead,
 } from "../packages/hub/src/env-routing-policy.js";
 import { userDisplayEntry } from "../packages/hub/src/hub-chat-pipeline.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
@@ -762,7 +762,6 @@ describe("Multi-Device Env Routing Policy", () => {
     const local = makeEnvDescriptor({ id: "local", name: "Macmini.local", rootDir: "/tmp/hub", capabilities: ["fs", "bash", "worker-isolation"] });
     const macBook = mkEnv("device-mbp", { name: "Dev-Laptop.local", capabilities: ["fs", "bash", "browser"] });
     const phone = mkMob("pixel", "android", { name: "Pixel 9", capabilities: ["android-native-v1"] });
-    const isLocal = (id: string) => id === "local";
     const bind = (over: Partial<Parameters<typeof resolveComputerEnvBinding>[0]>) =>
       resolveComputerEnvBinding({ sourceEnvId: "laptop-a", userMessage: "调研", localEnv: local, pickFallbackEnvId: () => "local", ...over });
 
@@ -857,30 +856,60 @@ describe("Multi-Device Env Routing Policy", () => {
     eq(extractDisplayMessages([plainEntry])[0]?.sourceDeviceKind, undefined);
 
     eq([recTarget("stale", undefined, true), recTarget("stale", "rem", true), recTarget("set", undefined, false)], [undefined, "rem", "set"]);
-    const baseRead = { envs: [local, macBook], localEnvId: "local", environment: "node:local" };
-    const pre = inspRead({ ...baseRead, routings: [], topicTargetDeviceId: "device-mbp" });
-    mo(verifyRead({ ...(pre as Extract<typeof pre, { status: "env" }>), ...baseRead, isLocalEnv: isLocal, hasLocalEnv: true }), { ok: false, code: "read_device_mismatch" });
-    mo(inspRead({ ...baseRead, routings: [{ text: "请读取 Macmini.local 上的文件" }], topicTargetDeviceId: "device-mbp" }), { status: "error", code: "target_device_conflict" });
+    const baseRead = { envs: [local, macBook], localEnvId: "local", topicTargetDeviceId: "device-mbp" };
+    const pre = planChatDevice({ ...baseRead, routings: [] });
+    if (!pre.ok) throw new Error(pre.code);
+    mo(verifyRead({ explicitTarget: pre.envId, environment: "node:local", localEnvId: "local", operation: "read" }),
+      { ok: false, code: "read_device_mismatch" });
+    mo(planChatDevice({ ...baseRead, routings: [{ text: "请读取 Macmini.local 上的文件" }] }), { ok: false, code: "target_device_conflict" });
 
     const pEnvs = [local, macBook, phone];
-    const route = (over: Partial<Parameters<typeof resolveOrchestratorTargetEnv>[0]>, list = pEnvs) =>
-      resolveOrchestratorTargetEnv({
-        sourceId: phone.id, getEnvDescriptor: (id) => list.find((e) => e.id === id),
-        isLocalEnv: isLocal, localEnvId: "local", pickDefaultEnvId: () => "local", ...over,
-      });
+    const route = (over: Partial<Parameters<typeof planChatDevice>[0]>, list = pEnvs) =>
+      planChatDevice({ routings: [{ sourceDeviceId: phone.id }], localEnvId: "local", envs: list, ...over });
     const pTurns = [{ text: "打开 Dev-Laptop.local 上的浏览器", sourceDeviceId: phone.id }];
     const priorId = priorComp({ currentText: "再截个图", priorUserTurns: pTurns, envs: pEnvs });
     eq(priorId, "device-mbp");
     for (const [over, list, exp] of [
       [{}, pEnvs, { ok: true, envId: "local" }],
-      [{ priorContextualComputerId: priorId }, pEnvs, { ok: true, envId: "device-mbp" }],
+      [{ priorUserTurns: pTurns }, pEnvs, { ok: true, envId: "device-mbp" }],
       [{ activeTopicBrowserEnvId: "device-mbp" }, pEnvs, { ok: true, envId: "device-mbp" }],
-      [{ priorContextualComputerId: "device-mbp" }, [local, { ...macBook, online: false }, phone], { ok: false, code: "browser_device_unavailable" }],
+      [{ priorUserTurns: pTurns }, [local, { ...macBook, online: false }, phone], { ok: false, code: "target_device_unavailable" }],
     ] as const) mo(route(over, [...list]), exp);
-    mo(verifyRead({
-      sourceId: phone.id, currentText: "看 README.md", priorUserTurns: pTurns, envs: pEnvs,
-      localEnvId: "local", isLocalEnv: isLocal, hasLocalEnv: true, environment: "node:local",
-    }), { ok: false, code: "read_device_mismatch" });
+    const second = mkEnv("second");
+    const explicitPeer = { envs: [local, macBook, second], proposedEnvId: second.id, sourceEnvId: macBook.id };
+    for (const over of [
+      { userMessage: "只看这台电脑" }, { userMessage: "检查 Macmini.local 上的文件" },
+      { envs: [local, macBook, { ...second, online: false }] }, { targetScope: "sender_device" as const },
+      { targetScope: "hub_local" as const }, { proposedEnvId: local.id, localEnv: { ...local, online: false } },
+    ]) ok(bind({ ...explicitPeer, ...over }).conflictWithSource);
+    for (const list of [[second, macBook, phone], [phone, macBook, second]]) {
+      mo(route({}, list), { ok: false, code: "target_device_conflict" });
+      mo(route({ requestedEnvId: second.id }, list), { ok: true, envId: second.id, via: "model" });
+    }
+    mo(route({}, [phone]), { ok: false, code: "target_device_unavailable" });
+    mo(route({ routings: [{ sourceDeviceId: local.id }, { sourceDeviceId: macBook.id }] }), { ok: false, code: "source_device_ambiguous" });
+    const phoneRead = planChatDevice({
+      routings: [{ sourceDeviceId: phone.id, text: "看 README.md" }], priorUserTurns: pTurns, envs: pEnvs, localEnvId: "local",
+    });
+    if (!phoneRead.ok) throw new Error(phoneRead.code);
+    eq(phoneRead.envId, "device-mbp");
+    mo(verifyRead({ explicitTarget: phoneRead.envId, environment: "node:local", localEnvId: "local", operation: "read" }),
+      { ok: false, code: "read_device_mismatch" });
+  });
+
+  it("honors a model-selected paired computer for an unbound task without inventing an alias for the user's wording", async () => {
+    const f = await createPairedHub({ enableLocalEnv: true });
+    const from = await f.pair("Laptop");
+    const other = await f.pair("Workstation");
+    await f.connectEnv(from);
+    await f.connectEnv(other);
+    const chat = await f.connectChat(from);
+    f.actions.set("[compare]", [dCall("from", { env_id: from.deviceId }), dCall("other", { env_id: other.deviceId })]);
+    await chat.send("compare", "[compare] 两台配对电脑各自跑一遍计算，对比结果");
+    await f.waitReady("from", from.deviceId);
+    const task = await f.readyIdle("other", other.deviceId);
+    eq(task.senderSource?.deviceId, from.deviceId);
+    no(canSw(task));
   });
 
   it("enforces live Batch 1b routing, attachments, isolation, carry-over", async () => {

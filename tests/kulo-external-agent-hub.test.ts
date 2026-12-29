@@ -1872,6 +1872,8 @@ describe("Native Codex, Claude Code & ACP drivers", () => {
   it("configures Claude Code native options, thinking/service tiers, readOnly guards & MCP init hardening", async () => {
     const f = makeDriver(CC, {}, { permission: vi.fn(async () => "allow-suggested") });
     const base = nativeClaudeOptions(f.ctx);
+    const member = nativeClaudeOptions({ ...f.ctx, noLocalClient: true, developerInstructions: "You are Neon." });
+    mo(member, { systemPrompt: "You are Neon.", settingSources: [], settings: { disableAllHooks: true, autoMemoryEnabled: false } });
     noProps(base, "tools", "disallowedTools", "hooks", "sandbox", "permissionMode", "mcpServersDelivery", "strictMcpConfig", "mcpServers", "effort", "thinking");
     is(base.settingSources.join(","), "user,project,local");
     const sugg = [{ type: "setMode", mode: "acceptEdits", destination: "session" }];

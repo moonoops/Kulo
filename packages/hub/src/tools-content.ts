@@ -30,12 +30,12 @@ const CARD_FIELDS = {
 };
 const cardInput = (a: { title: string; spec: unknown; actions: unknown[]; fallback_text?: string }): UiCardInput =>
   compact({ title: a.title, spec: a.spec, actions: a.actions, fallbackText: a.fallback_text || undefined }) as unknown as UiCardInput;
-const ASSET_REF = { asset_id: optStr(), ticket_id: optStr(), path: optStr() };
+const ASSET_REF = { asset_id: optStr(), ticket_id: optStr(), path: optStr(), env_id: optStr() };
 const assetInput = (a: {
-  path?: string; asset_id?: string; ticket_id?: string; name?: string; mime_type?: string; caption?: string;
+  path?: string; env_id?: string; asset_id?: string; ticket_id?: string; name?: string; mime_type?: string; caption?: string;
 }): UiAssetPublicationInput => compact({
   path: a.path ?? (a.asset_id ? `asset:${a.asset_id}` : ""), assetId: a.asset_id || undefined,
-  ticketId: a.ticket_id || undefined, name: a.name || undefined,
+  ticketId: a.ticket_id || undefined, envId: a.env_id?.trim() || undefined, name: a.name || undefined,
   mimeType: a.mime_type || undefined, caption: a.caption || undefined,
 });
 const toResult = (value: unknown) => jsonToolResult(value, { details: value as never });
@@ -114,7 +114,7 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
       name: "kulo_publish_asset", deferred: true, replay: "safe",
       description:
         "Publish a verified file/media asset to chat (`status: \"published\"` confirms delivery; failed calls mean undelivered). "
-        + "Pass `path` for an authorized file in this workspace, `asset_id` for "
+        + "Use `path` and the file's source `env_id` for a workspace file, `asset_id` for "
         + "staged files or `ticket_id` + `path` for task files. Tasks only stage for review. Never link a local path. 关键词：发送文件 发布附件 导出图片 交付产物 分享文档",
       parameters: toolObj({
         ...ASSET_REF, name: optStr(), mime_type: optStr(), caption: optStr(),
@@ -128,8 +128,7 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
     ...(options.inspectAsset ? [defineTool({
       name: "kulo_inspect_asset", replay: "safe",
       description:
-        "Inspect an image or paginated text of a staged artifact (`asset_id`, or `ticket_id` + `path`) "
-        + "without sending it. Publish the verified file with kulo_publish_asset when requested.",
+        "Review images or paged text via asset_id, ticket_id + path or env_id + path. Send only on request via kulo_publish_asset.",
       parameters: toolObj({ ...ASSET_REF, offset: opt(int({ minimum: 0 })), limit: opt(int({ minimum: 1, maximum: 24000 })) }),
       execute: (args, api, context) => tryRun(async () =>
         options.inspectAsset!(compact({ ...assetInput(args), offset: args.offset, limit: args.limit }), api, context),

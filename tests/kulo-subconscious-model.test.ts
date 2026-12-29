@@ -66,6 +66,27 @@ async function setup(previous?: Pick<Awaited<ReturnType<typeof createHubFixture>
 }
 
 describe("Kulo subconscious selection and consent", () => {
+  it("rejects a paused or unapproved selection without changing either model", async () => {
+    const { api, draft, read, agent, hub } = await setup();
+    const initial = await read();
+    expect((await api.post(save, await draft())).status).toBe(409);
+    expect(await read()).toEqual(initial);
+    expect((await api.post(save, await draft({ consent: "grant" }))).status).toBe(200);
+    const before = await read(), main = await agent(), pending = await draft();
+    expect(before.backgroundModel.running).toBe(true);
+    expect((await api.post(save, { ...pending, subconsciousModel: { ...pending.subconsciousModel, consent: "pause" } })).status).toBe(400);
+    expect((await api.post(save, await draft({ assistant: external(pi) }))).status).toBe(409);
+    for (const client of [other, agy]) {
+      expect((await api.post(save, { ...pending, name: "Changed", assistant: external(client) })).status).toBe(409);
+    }
+    expect(await agent()).toEqual(main);
+    expect(await read()).toEqual(before);
+    await hub.harness.commit(async tx => { (await tx.doc(AssistantDoc)).backgroundModel.selectionStamp = "stale"; }, BG);
+    expect((await read()).subconsciousModel.consent).toBe("stale");
+    expect((await api.post(save, await draft({ assistant: direct }))).status).toBe(409);
+    expect((await read()).subconsciousModel.consent).toBe("stale");
+  });
+
   it("uses the requested direct model effort at dispatch and restores inheritance", async () => {
     const catalog = [{ id: direct.defaultModel, reasoning: true }];
     const sent: (string | undefined)[] = [];
@@ -382,18 +403,20 @@ describe("Kulo subconscious selection and consent", () => {
     const { api, draft, complete, calls, hub, send, envs, read } = await setup();
     const enable = () => draft({ assistant: external(other), consent: "grant" }).then(body => api.post(save, body));
     expect((await enable()).status).toBe(200);
-    const pause = await draft({ consent: "pause" });
+    const revoke = () => hub.ambientModel.configure({ mode: "off" });
     await expect(hub.ambientModel.completeZeroToolJson({ ...query, beforeSend: async () => {
-      expect((await api.post(save, pause)).status).toBe(200);
+      expect((await revoke()).mode).toBe("off");
     } })).rejects.toThrow();
     expect(calls).toHaveLength(0);
     expect((await enable()).status).toBe(200);
     send.mockImplementationOnce(async () => {
-      expect((await api.post(save, await draft({ consent: "pause" }))).status).toBe(200);
+      expect((await revoke()).mode).toBe("off");
       return { type: "model_completion", text: "late", modelId: other.models[0]!.id };
     });
     await expect(complete()).rejects.toThrow();
     expect((await read()).subconsciousModel).toMatchObject({ consent: "declined", assistant: external(other) });
+    expect((await api.post(save, await draft())).status).toBe(409);
+    expect((await read()).subconsciousModel.consent).toBe("declined");
     expect((await enable()).status).toBe(200);
     envs[1]!.online = false;
     expect((await read()).backgroundModel).toMatchObject({ running: false, clientId: other.id });

@@ -400,26 +400,23 @@ export function ensureHermesIsolationConfig(opts: {
   if (!fs.existsSync(configPath) || fs.readFileSync(configPath, "utf8") !== yaml) {
     fs.writeFileSync(configPath, yaml, { mode: 0o600 });
   }
-  let soulPath: string | undefined;
-  if (opts.soulMarkdown !== undefined) {
-    const targetSoul = path.join(hermesHome, "SOUL.md");
-    const trimmedSoul = opts.soulMarkdown.trim();
-    if (trimmedSoul) {
-      const desired = `${trimmedSoul}\n`;
-      const lst = fs.existsSync(targetSoul) ? fs.lstatSync(targetSoul) : undefined;
-      const cur = lst && !lst.isSymbolicLink() && lst.isFile() ? fs.readFileSync(targetSoul, "utf8") : undefined;
-      if (cur !== desired) {
-        if (lst?.isSymbolicLink()) fs.unlinkSync(targetSoul);
-        const tmp = `${targetSoul}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmp, desired, { mode: 0o600 });
-        fs.renameSync(tmp, targetSoul);
-      }
-      soulPath = targetSoul;
-    } else if (fs.existsSync(targetSoul)) {
-      try { fs.unlinkSync(targetSoul); } catch { /* ignore */ }
-    }
-  }
+  const soulPath = opts.soulMarkdown === undefined ? undefined : syncHermesSoul(hermesHome, opts.soulMarkdown);
   return { hermesHome, configPath, ...(soulPath ? { soulPath } : {}) };
+}
+
+export function syncHermesSoul(hermesHome: string, markdown: string): string | undefined {
+  const target = path.join(hermesHome, "SOUL.md");
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!markdown.trim()) {
+    if (stat) fs.unlinkSync(target);
+    return;
+  }
+  const desired = `${markdown.trim()}\n`;
+  if (stat?.isFile() && fs.readFileSync(target, "utf8") === desired) return target;
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, desired, { mode: 0o600, flag: "wx" });
+  fs.renameSync(tmp, target);
+  return target;
 }
 
 interface HermesGatewayPidRecord {

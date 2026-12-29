@@ -337,7 +337,7 @@ describe("model connection accounts", () => {
       [`GET ${bg}`]: active, [`POST ${bg}`]: off, [path]: { ok: true, provider: null },
     });
     await click("删除工作");
-    expect(document.body.textContent).toContain("使用此连接的潜意识模型将暂停");
+    expect(document.body.textContent).toContain("需要为潜意识模型重新选择连接");
     await click("确认删除");
     expect(writes()).toEqual([
       ["POST /api/settings/model", expect.objectContaining({ value: expect.objectContaining({
@@ -356,7 +356,7 @@ describe("model connection accounts", () => {
     expect(check).not.toHaveBeenCalled();
     await click("删除工作");
     expect(check).toHaveBeenCalledOnce();
-    expect(document.body.textContent).not.toContain("使用此连接的潜意识模型将暂停");
+    expect(document.body.textContent).not.toContain("需要为潜意识模型重新选择连接");
     await click("确认删除");
     expect(writes().map(([key]) => key)).toEqual(["POST /api/settings/model", path]);
   });

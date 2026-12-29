@@ -118,6 +118,80 @@ afterEach(() => {
 });
 
 describe("GPT-Live voice and video", () => {
+  it.each(["createOffer", "setLocalDescription"] as const)("releases a stalled %s before the Hub deadline and ignores late completion", async step => {
+    const c = setup(true, true);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const gate = deferred<void>();
+    if (step === "createOffer") c.peer.createOffer.mockImplementationOnce(async () => {
+      await gate.promise;
+      return { type: "offer", sdp };
+    });
+    else c.peer.setLocalDescription.mockImplementationOnce(async () => { await gate.promise; return undefined; });
+    await c.start();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(c.render().call).toMatchObject({ state: "ended", error: expect.stringContaining("准备") });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(step));
+    expect(c.mic.stop).toHaveBeenCalledOnce();
+    expect(c.peer.close).toHaveBeenCalledOnce();
+    expect(c.closeCall).toHaveBeenCalledOnce();
+    gate.resolve(undefined);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(c.sent.some(m => m.type === "webrtc.offer")).toBe(false);
+    expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes a missing answer from a stalled media connection without logging SDP", async () => {
+    const c = setup(true, true);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await c.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("waitingForAnswer"));
+    await c.start();
+    c.negotiate();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(log).toHaveBeenLastCalledWith(expect.stringContaining("waitingForMedia"));
+    expect(log.mock.calls.flat().join(" ")).not.toMatch(/rtpmap|test answer|m=audio/);
+  });
+
+  it.each(["audio", "video"] as const)("sends one %s offer even if ICE gathering stalls across settings navigation", async mode => {
+    const c = setup(true, true);
+    await c.start(mode);
+    const chat = { topicId: "test" }, settings = { ...chat, settings: "appearance" };
+    c.render(settings);
+    c.peer.localDescription.sdp += "a=candidate:1 1 udp 123 192.0.2.1 1234 typ host\r\n";
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(c.sent).toEqual([{ type: "webrtc.offer", sdp: c.peer.localDescription.sdp, mode: mode === "video" ? "video" : "voice" }]);
+    expect(c.mic.enabled).toBe(false);
+    expect(c.cameraCapture).not.toHaveBeenCalled();
+    expect(c.render(chat).call?.state).toBe("connecting");
+    c.negotiate();
+    c.openChannel();
+    c.hub({ type: "state", state: "listening" });
+    await tick();
+    const started = c.render(settings).call?.startedAt;
+    expect(started).toBeDefined();
+    expect(c.render(chat).call).toMatchObject({ startedAt: started, state: "listening" });
+    expect(c.sent.filter(m => m.type === "webrtc.offer")).toHaveLength(1);
+    expect(c.closeCall).not.toHaveBeenCalled();
+    expect(c.mic.enabled).toBe(true);
+  });
+
+  it("treats an end before connection as a failed dial and retains the video retry mode", async () => {
+    const c = setup(true, true);
+    await c.start("video");
+    c.hub({ type: "state", state: "ended" });
+    expect(c.render().call).toMatchObject({ state: "ended", error: expect.stringContaining("连接") });
+    expect(c.mic.stop).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(c.sent.some(m => m.type === "webrtc.offer")).toBe(false);
+    await c.render().retry();
+    c.ws.onopen?.();
+    await tick();
+    c.negotiate();
+    expect(c.sent.find(m => m.type === "webrtc.offer")).toMatchObject({ mode: "video" });
+    expect(c.cameraCapture).not.toHaveBeenCalled();
+  });
+
   it("sends only UI changes after both ready signals, never from another topic", async () => {
     const c = setup(true, true);
     await c.start("video");

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { historyEntryText } from "../packages/hub/src/conversation-history.js";
 import { buildContinuousFlushBatch } from "../packages/hub/src/memory-flush.js";
-import { VoiceTranscriptEntry } from "../packages/hub/src/voice-transcripts.js";
+import { projectVoiceMessages, VoiceTranscriptEntry } from "../packages/hub/src/voice-transcripts.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
 import { projectScopeKey } from "../packages/hub/src/main-brain-scope.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
@@ -16,7 +16,7 @@ import {
 } from "../packages/hub/src/voice-call-summary.js";
 import { createVoiceContext } from "../packages/hub/src/voice-context.js";
 import { VoiceFactEntry, voiceFactContext } from "../packages/hub/src/voice-facts.js";
-import { createHubFixture, extractSystemText, seedKuloTicket, sendAndWait, type HubFixture } from "./helpers/hub-harness.js";
+import { createHubFixture, extractSystemText, seedKuloTicket, sendAndWait, textTurn, type HubFixture } from "./helpers/hub-harness.js";
 
 const redact = (s: string) => s.replaceAll("vault-sentinel", "[hidden]");
 const note = "蓝色备用钥匙放在进门左手边的白色抽屉里";
@@ -44,6 +44,44 @@ async function access(f: HubFixture, cid = +f.hub.rootConversation.id) {
 }
 
 describe("Local voice briefs and consent", () => {
+  it("changes only the generated reply label for member call summaries", () => {
+    const highlights = [
+      { role: "user", text: "请保留「Kulo 回复」的原文。" },
+      { role: "assistant", text: "已确认「Kulo 回复」的内容。" },
+    ] as const;
+    const brief = (topicId: string) => buildVoiceCallSummaryData({ ...base, topicId, highlights }, redact).brief;
+    expect(brief("root")).toBe("需求 请保留「Kulo 回复」的原文。\nKulo 回复 已确认「Kulo 回复」的内容。");
+    expect(brief("member")).toBe("需求 请保留「Kulo 回复」的原文。\n助手回复 已确认「Kulo 回复」的内容。");
+  });
+
+  it("keeps member calls independent of Kulo in new transcripts and replay of older calls", async () => {
+    let outgoing = "";
+    const f = await createHubFixture({ respond: ctx => { outgoing = JSON.stringify(ctx.messages); return textTurn("好"); } });
+    const member = await f.hub.collaboration.saveAgent({ name: "Neon", instructions: "", memory: "" });
+    const state = await f.hub.harness.snapshot(KuloStateDoc, BG);
+    const d = await access(f, state!.topics![member.topicId]!.conversationId);
+    const old = "[KULO_VOICE_CONTEXT: Kulo在通话中说]\n请问 Kulo 是否在线";
+    await d.target.conversation.submit({ type: "write", entry: {
+      kind: VoiceTranscriptEntry.kind,
+      data: { role: "assistant", text: "请问 Kulo 是否在线", callId: "legacy", createdAt: 123, projectScope: null },
+      model: [{ role: "user", content: old, timestamp: 123 }],
+    } }, BG);
+    await d.transcript("current", "assistant", "绿色方案");
+    const entries = (await d.target.conversation.context(BG)).entries.filter(VoiceTranscriptEntry.is);
+    expect(entries[1]?.model?.[0]?.content).toContain("助手在语音通话中说");
+    const first = entries[0]!;
+    const projected = projectVoiceMessages(first.model!, entries, new Map([[0, Number(first.id)]]), new Map(), true);
+    expect(projected[0]?.content).toBe("[KULO_VOICE_CONTEXT: 助手在通话中说]\n请问 Kulo 是否在线");
+    const call = await d.context();
+    expect(call.instructions).toContain("You are Neon");
+    expect(call.history.map(m => m.text)).toEqual(["请问 Kulo 是否在线", "绿色方案"]);
+    await sendAndWait(f.hub, "继续刚才的话题", { topicId: member.topicId });
+    expect(outgoing).toContain("助手（通话）");
+    expect(outgoing).toContain("请问 Kulo 是否在线");
+    expect(outgoing).not.toMatch(/Kulo在通话中说|Kulo（通话）/);
+    expect(entries[0]?.model?.[0]?.content).toBe(old);
+  });
+
   it("continues from complete voice turns only and keeps temporary transcripts out of long-term recall", async () => {
     let outgoing = "";
     const fx = await createHubFixture({ orchestrator: ctx => { outgoing = JSON.stringify(ctx.messages); return "好。"; } });

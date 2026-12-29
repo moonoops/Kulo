@@ -85,6 +85,13 @@ describe("topic read cursors", () => {
     expect(visibleTopicRead({ ...topic, draft: true }, activity, [reply])).toBeUndefined();
   });
 
+  it("does not let process rows advance the read position or cover an undelivered reply", () => {
+    const step = { ...reply, id: 5, createdAt: 50, text: "", thinking: "working" };
+    expect(visibleTopicRead(topic, undefined, [step])).toBeUndefined();
+    expect(visibleTopicRead(topic, activity, [reply, step])).toEqual(open);
+    expect(visibleTopicRead(topic, { ...activity, lastAssistantMessageId: 4, lastAssistantMessageAt: 40 }, [reply, step])).toBeUndefined();
+  });
+
   it("preserves unread messages across cold starts without counting a topic rename as a message", () => {
     const cold = (at: number) => reconcileTopicActivity({
       topics: [topic], tickets: [], seen: {}, topicReadAt: { A: at }, topicActivities: {},

@@ -218,7 +218,7 @@ it("keeps an offline computer visible, and never treats signing out as an availa
   expect(calls.some(c => c.key === connect)).toBe(false);
 });
 
-it("shows oauthAccountLabel under OAuth sources in the model picker and selected field trigger", async () => {
+it("shows only the model name in the field and the selected OAuth account when reopened", async () => {
   const { makeProvider, makeProviderModel } = await import("../../../test/helpers/fixtures");
   const { providerCatalog } = await import("../../kulo-api");
   providerCatalog.setScope("oauth-picker-label");
@@ -248,5 +248,10 @@ it("shows oauthAccountLabel under OAuth sources in the model picker and selected
   await press(oauthRow);
   await click("GPT-5.6 Codex", '[role="option"]', panel());
   const trigger = named("选择模型");
-  expect(trigger.textContent).toContain("OpenAI Codex · alice@example.com · GPT-5.6 Codex");
+  expect(trigger.textContent).toBe("GPT-5.6 Codex");
+  await press(trigger);
+  const selected = q('[role="row"][aria-selected="true"]', panel());
+  expect(selected.textContent).toContain("OpenAI Codex");
+  expect(selected.textContent).toContain("alice@example.com");
+  expect(q('[role="option"][aria-selected="true"]', panel()).textContent).toBe("GPT-5.6 Codex");
 });

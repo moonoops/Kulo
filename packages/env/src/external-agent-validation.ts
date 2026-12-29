@@ -57,7 +57,7 @@ const okAttach = H({
 const okMainBrain = H({
   mode: (v) => v === "main_brain", conversationId: I(0), turnToken: Re(TOKEN_RE, true),
   systemPromptAppend: O(noNull(64_000, 0)), agentName: Re(/^[a-zA-Z0-9_-]{1,64}$/, true),
-  posture: O(okPosture), warmSession: OB,
+  memberId: OId, posture: O(okPosture), warmSession: OB,
   skillBundlePaths: O(L(64, safeBundlePath)),
   enabledMcpTools: O(L(32, E(P.MAIN_BRAIN_MCP_TOOL_NAMES))),
   livingSummary: O(noNull(64_000, 0)),
@@ -134,6 +134,8 @@ const REQ_SPECS: Record<string, R.Pred> = {
 };
 export const isExternalAgentRequest = (v: unknown): v is P.ExternalAgentRequest =>
   isObj(v) && typeof v.operation === "string" && Boolean(REQ_SPECS[v.operation]?.(v)) &&
+  (v.operation !== "run" || !isObj(v.mainBrain) || v.mainBrain.memberId === undefined ||
+    (v.mainBrain.posture === "isolated_brain" && v.readOnly === true && !!R.trim(v.mainBrain.staticPrompt))) &&
   (v.operation !== "answer" || Array.isArray(v.answers) && (v.cancel === true ? !v.answers.length : v.answers.length > 0)) &&
   (v.operation !== "run" || !v.mainBrain || R.asObj(v.binding).kind !== "codex" || (v.modelRequirement !== undefined && R.asObj(v.mainBrain).posture !== "federated_os")) &&
   (v.modelRequirement === undefined || (v.operation === "run" && isObj(v.binding) &&

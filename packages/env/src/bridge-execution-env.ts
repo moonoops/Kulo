@@ -189,7 +189,7 @@ export function createBridgeWorkerExecutionEnv(
     envId, cwd, scratchDir, network, projectId, grantRevision, stagedTaskId,
     Boolean(readOnly), effectiveMode, executionKey ?? "", JSON.stringify(protectedPaths),
   ]);
-  return cachedRemoteEnv(ctx, key, `kulo-worker:${envId}:${cwd}`, cwd, desc.platform, () => {
+  return cachedRemoteEnv(ctx, key, P.workerEnvironmentId(envId, cwd), cwd, desc.platform, () => {
     const base = { envId, cwd, scratchDir, projectId, executionMode: effectiveMode, executionKey };
     if (isLocal) {
       const sandbox = prepareLocalWorkerSandbox({
@@ -216,6 +216,7 @@ export function createBridgeExecutionEnv(
   options?: { sandboxed?: boolean; readOnly?: boolean; offline?: boolean; executionMode?: P.ExecutionTrustMode },
 ): ExecutionEnv {
   ctx.assertPiEnv(envId);
+  const id = P.commandEnvironmentId(envId, ctx.localEnvId);
   const isLocal = ctx.isLocalEnv(envId), requireOsIsolation = Boolean(options?.readOnly || options?.offline);
   const network: WorkerNetworkPolicy = omitUndefined({ localConnectPorts: [], localListenPorts: [], offline: options?.offline ? true : undefined });
   if (isLocal || ctx.hasWsPeer(envId)) {
@@ -237,7 +238,7 @@ export function createBridgeExecutionEnv(
         const target = canonicalExecutionPath(cwd), priv = ctx.localProjects.privateDirectory;
         const coreProtectedPaths = [...protectedPaths, priv], blockedEnvNames = [...ctx.getBlockedEnvNames()];
         const key = JSON.stringify(["trusted-main", target, coreProtectedPaths, blockedEnvNames]);
-        return cachedRemoteEnv(ctx, key, "node:local", target, process.platform, () => {
+        return cachedRemoteEnv(ctx, key, id, target, process.platform, () => {
           const sandbox = createTrustedWorkerSession({ workspaceDir: target, controlRoot: path.join(priv, "executions"),
             coreProtectedPaths, blockedEnvNames });
           return { envId, cwd: target, executionMode: "trusted", isOrchestrator: true, sandbox,
@@ -246,7 +247,7 @@ export function createBridgeExecutionEnv(
       }
       const connection = ctx.getWsPeerConnection(envId, effectiveMode);
       if (!connection) throw new Error(`Execution environment '${envId}' has no Pi Env connection`);
-      return new RemoteExecutionEnv({ connection, id: `pi-env:${envId}`, cwd });
+      return new RemoteExecutionEnv({ connection, id, cwd });
     }
     const ready = P.isWorkerEnvReady(desc!, "sandboxed", { isLocal, requireStrictNetwork: Boolean(options?.offline), requireOsIsolation: true });
     if (isLocal ? !ready || !ctx.localProjects : !ready || !isApproved(ctx, envId)) {
@@ -260,7 +261,7 @@ export function createBridgeExecutionEnv(
       Boolean(options?.readOnly), Boolean(options?.offline), "sandboxed", JSON.stringify(protectedPaths),
     ]);
     return cachedRemoteEnv(
-      ctx, key, isLocal ? "node:local" : `pi-env:${envId}`, targetCwd,
+      ctx, key, id, targetCwd,
       isLocal ? process.platform : desc!.platform, () => {
       if (isLocal) {
         const root = canonicalExecutionPath(desc!.rootDir);
@@ -283,7 +284,7 @@ export function createBridgeExecutionEnv(
   const sshConn = ctx.getSshPeerConnection?.(envId);
   if (sshConn) {
     if (options?.sandboxed) throw new Error(`Sandboxed execution is not supported on SSH Env '${envId}'; refusing unsandboxed fallback.`);
-    return new RemoteExecutionEnv({ connection: sshConn, id: `pi-env:${envId}`, cwd });
+    return new RemoteExecutionEnv({ connection: sshConn, id, cwd });
   }
   throw new Error(`Unknown execution environment '${envId}'`);
 }

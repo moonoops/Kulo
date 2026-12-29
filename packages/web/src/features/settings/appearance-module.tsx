@@ -17,7 +17,7 @@ import { formatDesktopUpdateSummary, useDesktopUpdater } from "./desktop-updater
 import { syncDesktopLocale, syncPresentationLanguage } from "./language-sync";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { biOpts } from "./settings-shared-utils";
-import { UserProfileSection } from "./user-profile-section";
+import { UserProfileFields } from "./user-profile-section";
 import { QuietHoursSettings } from "./quiet-hours-settings";
 
 const sw = (label: string, p: Omit<ComponentProps<typeof SwitchRow>, "label" | "ariaLabel">) =>
@@ -135,13 +135,15 @@ export function AppearanceModule({ settings, connected = true, deliveryScope, on
           </p>
         )}
       </>)}
-      <UserProfileSection
-        settings={settings}
-        connected={connected}
-        onSettingsUpdated={onSettingsUpdated}
-        onDirtyChange={setProfileDirty}
-        onPreviewNameChange={setPreviewUserName}
-      />
+      <SettingsSection title={t("我的资料", "My profile")}>
+        <UserProfileFields
+          settings={settings}
+          connected={connected}
+          onSettingsUpdated={onSettingsUpdated}
+          onDirtyChange={setProfileDirty}
+          onPreviewNameChange={setPreviewUserName}
+        />
+      </SettingsSection>
       {group("Kulo 形象", "Kulo appearance", <>
         {sw(t("自动切换形象", "Automatically switch appearance"), { isSelected: cat.appearance === "auto", onChange: setAutoCat })}
         {sw(t("动态", "Animate"), { isSelected: cat.animated, onChange: (animated) => saveCatPreferences({ animated }) })}

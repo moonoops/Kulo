@@ -3,9 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, GenerationTask, hook, LiveDoc, ToolTask, type Harness, type HookApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import { getOrThrow } from "@earendil-works/pi-durable/env";
+import { getOrThrow, type ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { canonicalExecutionPath, isApplicationPrivatePath, KULO_CORE_STATE_SENSITIVE_NAMES, type EnvManager } from "@kulo/env";
-import { classifyShellSafetyFloor, type ExecutionTrustMode, type ProjectRecord, type TicketRecord } from "@kulo/protocol";
+import { classifyShellSafetyFloor, commandEnvironmentDeviceId, type ExecutionTrustMode, type ProjectRecord, type TicketRecord } from "@kulo/protocol";
 import { createProactiveWakeBeforeToolHook } from "./assistant-proactive-guard.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { toolErrorResult } from "./core/tool-helpers.js";
@@ -103,10 +103,15 @@ export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathChecker
   };
 }
 
+export interface ChatToolBindingRequest {
+  cid: number; tid: number; environment?: string; topic?: { targetDeviceId?: string };
+  operation: "bash" | "read" | "write" | "edit"; project?: ProjectRecord; activeSettings: boolean;
+}
+
 export interface OrchestratorCodingGuardDeps extends ProtectedPathCheckerConfig {
   getHarness: () => Pick<Harness, "abortTask">;
   envManager: Pick<EnvManager, "localEnvId" | "isLocalEnv">; redact: (text: string) => string;
-  assertChatReadTarget: (convId: number, toolTaskId: number, envId: string | undefined, ctx: Context, topic?: { targetDeviceId?: string }, operation?: "bash" | "read" | "write" | "edit") => Promise<void>;
+  assertChatReadTarget: (request: ChatToolBindingRequest, ctx: Context) => Promise<{ env?: ExecutionEnv; trusted: boolean } | void>;
   getProject: (projectId: string, ctx: Context) => Promise<ProjectRecord>;
 }
 
@@ -331,23 +336,29 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
         if (topic?.deletedAt) return toolErrorResult("会话已删除。");
 
         let proj: ProjectRecord | undefined;
+        let trusted = false;
         try {
-          await d.assertChatReadTarget(Number(api.conversationId), Number(api.taskId), api.env?.id, ctx, topic, name);
           if (topic?.projectId) proj = await d.getProject(topic.projectId, ctx);
+          const binding = await d.assertChatReadTarget({
+            cid: +api.conversationId, tid: +api.taskId, environment: api.env?.id, topic, operation: name, project: proj, activeSettings: activeSet,
+          }, ctx);
+          if (binding?.env) api = { ...api, env: binding.env };
+          trusted = !activeSet && (binding?.trusted ?? d.getExecutionTrustMode?.() === "trusted");
         } catch (e) {
           if (e instanceof ProjectError && (e.code === "command_device_mismatch" || e.code === "read_device_mismatch")) {
             const guidance = e.details?.guidance;
             return { ...toolErrorResult(d.redact(e.message), { code: e.code }),
               details: { code: e.code, ...(guidance && { guidance }) } };
           }
+          if (e instanceof ProjectError) return toolErrorResult(d.redact(e.message), { code: e.code });
           return redactErr(e);
         }
 
         const wsDir = proj?.workspaceDir ?? api.env?.cwd ?? d.mainWorkspaceDir;
         const localId = d.envManager.localEnvId;
-        const targetEnvId = proj?.deviceId ?? (api.env?.id === "node:local" ? localId : api.env?.id?.startsWith("pi-env:") ? api.env.id.slice(7) : localId);
-        const isLocal = api.env?.id === "node:local" || d.envManager.isLocalEnv(targetEnvId);
-        const trusted = !activeSet && d.getExecutionTrustMode?.() === "trusted";
+        const targetEnvId = proj?.deviceId ?? (api.env ? commandEnvironmentDeviceId(api.env.id, localId) : localId);
+        if (!targetEnvId) return toolErrorResult("无法核实当前执行设备，未执行。");
+        const isLocal = d.envManager.isLocalEnv(targetEnvId);
         const tickets = Object.values(st?.tickets ?? {});
 
         // A directory can be locked by work from a different conversation.
@@ -373,7 +384,7 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
             if (!allowed) return toolErrorResult("请通过已关联目录访问文件。远端目录请通过 kulo_dispatch 指定已关联的 project_id 自办。");
           }
           if (isLocal) {
-            const b = checkProtected(abs, { forceSandboxed: activeSet || scoped });
+            const b = checkProtected(abs, { forceSandboxed: !trusted || scoped });
             if (b) return toolErrorResult(b);
             if (isRemoteKuloCorePath(abs)) return toolErrorResult("禁止直接读取或修改 Kulo 核心运行状态、配置或加密凭据文件。");
           } else {
@@ -407,7 +418,7 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
           }
           if (isLocal) {
             const resolved = path.resolve(baseDir, token);
-            const blocked = checkProtected(resolved, { forceSandboxed: activeSet });
+            const blocked = checkProtected(resolved, { forceSandboxed: !trusted });
             if (blocked) return toolErrorResult(blocked);
             if (isRemoteKuloCorePath(resolved)) {
               return toolErrorResult("禁止通过 bash 直接访问 Kulo 核心运行状态、数据库或凭据文件。");

@@ -251,7 +251,7 @@ describe("Conversation publication evidence", () => {
   it("F7 separates a rejected command, successful sandbox calculation and actual publication", async ({ onTestFinished }) => {
     let commandError = false, error = "", sandbox = "", result = "";
     const verify = routing.verifyChatReadTargetEnv;
-    const { hub } = await createHubFixture({ orchestrator: [
+    const { hub } = await createHubFixture({ enableLocalEnv: true, orchestrator: [
       () => {
         const spy = vi.spyOn(routing, "verifyChatReadTargetEnv").mockImplementationOnce(input => verify({ ...input, explicitTarget: "other" }));
         onTestFinished(() => spy.mockRestore());

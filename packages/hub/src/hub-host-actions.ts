@@ -12,10 +12,9 @@ import {
 import {
   isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle, type AutomaticChatInputDraft,
 } from "./chat-control.js";
-import { chatRoutingData } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { compact } from "./core/validation.js";
-import { reconcileTopicRoutingTarget, resolveHostActionTargetEnv } from "./env-routing-policy.js";
+import { planChatDevice } from "./env-routing-policy.js";
 import type { HubRuntimeGates, InlineDispatchWaiters, TurnContextReader } from "./hub-kernel-ports.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloProjects } from "./projects.js";
@@ -99,7 +98,7 @@ async function submitHostActionWakeInTx(
 
 export interface HubHostActionsDeps {
   harness: Harness;
-  envManager: Pick<EnvManager, "getEnvDescriptor" | "getExecutionTrustMode" | "isLocalEnv" | "listEnvs" | "localEnvId" | "pickDefaultEnvId" | "requestHostAction">;
+  envManager: Pick<EnvManager, "getEnvDescriptor" | "getExecutionTrustMode" | "isLocalEnv" | "listEnvs" | "localEnvId" | "requestHostAction">;
   projects: Pick<KuloProjects, "get">; actionConfirmations: KuloActionConfirmations;
   connectionManager: Pick<KuloConnections, "redact">; inlineWaiters: Pick<InlineDispatchWaiters, "notify">;
   runtimeGates: Pick<HubRuntimeGates, "resumeIfNotRecovering" | "broadcastTickets" | "recordTicketOutwardAction">;
@@ -159,28 +158,16 @@ export class HubHostActions {
     const state = await harness.snapshot(KuloStateDoc, context);
     const topicId = caller.isSettings ? undefined : state?.conversationToTopic?.[String(caller.conversationId)];
     const topic = topicId ? state?.topics?.[topicId] : undefined;
-    const projectDeviceId = topic?.projectId
-      ? (await projects.get(topic.projectId, context).catch(() => undefined))?.deviceId
-      : undefined;
-    let turn: Record<string, unknown> = {};
-    if (!requestedEnvId?.trim() && turnContext) {
-      const inputs = await turnContext.currentControlInputs(caller.conversationId, context, caller.toolTaskId).catch(() => []);
-      const first = chatRoutingData(inputs[0]);
-      const messageTargetDeviceId = reconcileTopicRoutingTarget(first.targetDeviceId, topic?.targetDeviceId, Boolean(topic));
-      const priorUserTurns = !projectDeviceId && !messageTargetDeviceId && !topic?.targetDeviceId
-        ? await turnContext.recentPriorUserTurns(caller.conversationId, context, caller.toolTaskId, new Set(inputs.map((e) => e.id))).catch(() => [])
-        : undefined;
-      turn = { messageTargetDeviceId, sourceDeviceId: first.source?.deviceId, currentText: first.text, priorUserTurns };
-    }
-    const resolved = resolveHostActionTargetEnv({
-      requestedEnvId, projectDeviceId, topicTargetDeviceId: topic?.targetDeviceId, ...turn,
-      envs: envManager.listEnvs(), getEnvDescriptor: (id) => envManager.getEnvDescriptor(id),
-      localEnvId: envManager.localEnvId, pickDefaultEnvId: () => envManager.pickDefaultEnvId(),
+    const projectDeviceId = topic?.projectId ? (await projects.get(topic.projectId, context)).deviceId : undefined;
+    const turn = await turnContext?.deviceContext(caller.conversationId, context, caller.toolTaskId, topic);
+    const resolved = planChatDevice({
+      routings: turn?.routings ?? [], priorUserTurns: turn?.priorUserTurns, requestedEnvId, projectDeviceId, topicTargetDeviceId: topic?.targetDeviceId,
+      envs: envManager.listEnvs(), localEnvId: envManager.localEnvId,
     });
     if (!resolved.ok) throw new Error(resolved.message);
     return compact({
       envId: resolved.envId, envName: resolved.descriptor.name || resolved.envId,
-      routedToHubFallback: resolved.routedToHubFallback ? true : undefined,
+      routedToHubFallback: resolved.via === "hub" && turn?.routings[0]?.sourceDeviceId ? true : undefined,
     });
   }
 

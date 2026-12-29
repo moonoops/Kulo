@@ -20,7 +20,7 @@ import {
   type MainBrainMcpInvocation, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import {
-  beginMainBrainShadowWriter, cleanupHermesGatewaysForEnv, ensureMainBrainIsolationDirs, launchMainBrainAcpTurn,
+  beginMainBrainShadowWriter, cleanupHermesGatewaysForEnv, hermesIsolatedHomePath, launchMainBrainAcpTurn, mainBrainStateDir,
   prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture, resolveMainBrainWorkspace,
 } from "./main-brain-acp-host.js";
 import * as Q from "./external-agent-quota.js";
@@ -262,8 +262,12 @@ export class ExternalAgentService {
   }
 
   #mainBrainCwd(req: RunReq) {
-    const posture = resolveMainBrainPosture(req.binding.kind, req.mainBrain!.posture);
-    return resolveMainBrainWorkspace(req, posture, this.#reg) ?? ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
+    const { kind } = req.binding, mb = req.mainBrain!;
+    const stateDir = mainBrainStateDir(this.rootDir, kind, mb);
+    const workspace = resolveMainBrainWorkspace(req, resolveMainBrainPosture(kind, mb.posture), this.#reg);
+    if (workspace) return workspace;
+    if (kind === "hermes") this.#hermesHomes.add(hermesIsolatedHomePath(stateDir));
+    return privDir(path.join(stateDir, "main-brain-workspace"));
   }
   #start(req: RunReq): P.ExternalAgentRun {
     const { binding, taskId, runEpoch, requestId, projectId, directoryId, grantRevision, readOnly, timeoutMs, sessionId } = req;
@@ -525,6 +529,16 @@ export class ExternalAgentService {
       compacted: () => { if (!isTerm(run.state) && !run.compacted) { run.compacted = true; this.#emitDelta(live, { compacted: true }); void this.#p.flush(stored); } },
       session: (sid) => {
         if (typeof sid !== "string" || !sid || sid.length > 512) throw new Error("Invalid session ID");
+        if (run.sessionId !== sid) {
+          if (req.mainBrain?.memberId && run.sessionId) throw new Error("Native member session changed");
+          for (const previous of this.#runs.values()) {
+            if (previous.run.sessionId === sid && previous.run.kind === run.kind &&
+                (req.mainBrain?.memberId || previous.evidence?.memberId) &&
+                previous.evidence?.clientFingerprint === stored.evidence?.clientFingerprint) {
+              throw new Error("Client returned an existing native session across member contexts");
+            }
+          }
+        }
         run.sessionId = sid;
         this.#emitDelta(live, { state: run.state, sessionId: sid });
         void this.#p.flush(stored);

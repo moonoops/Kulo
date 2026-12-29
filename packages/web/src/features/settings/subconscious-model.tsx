@@ -5,7 +5,6 @@ import {
   type AssistantBackgroundModelStatus, type EnvNodeDescriptor, type KuloSettingsView,
   type SubconsciousModelInput, type SubconsciousModelView, type ThinkingEffort, type TopicAssistant,
 } from "@kulo/protocol";
-import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
@@ -21,7 +20,8 @@ interface BackgroundModelView {
   canManageHub?: boolean;
 }
 type LegacyConfig =
-  | { mode: "off"; onlyIfProviderId?: string; expectedRevision: number }
+  | { mode: "off"; onlyIfProviderId: string; expectedRevision: number }
+  | { mode: "cancel-deployment"; expectedRevision: number }
   | { mode: "local-managed"; engine: "omlx" | "ollama"; modelId: string; confirmed: true; expectedRevision: number };
 const path = "/api/assistant/background-model";
 export const backgroundModelApi = {
@@ -30,8 +30,9 @@ export const backgroundModelApi = {
 };
 
 const pending = (bg?: AssistantBackgroundModelStatus) => bg?.job?.status === "running" || bg?.job?.status === "queued";
+const canRetry = (bg: AssistantBackgroundModelStatus) => !pending(bg) && !bg.running && bg.engine && bg.modelId
+  && (bg.error || bg.job?.status === "failed");
 type Selection = Pick<SubconsciousModelView, "assistant" | "thinkingLevelOverride" | "managed">;
-type Decision = "model" | "grant" | "pause";
 type Edit = { initial: SubconsciousModelView; choice: Selection };
 type Props = {
   enabled: boolean; connected: boolean; revision?: number; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[];
@@ -52,7 +53,7 @@ function useManagedModel({ enabled, connected, revision, settings }: Props) {
   // The Hub keeps the deployment POST open until the runtime is ready. Keep
   // reading its job while it runs so the same window can still cancel it.
   const start = useKeyedAction(t("启动托管模型失败。", "Could not start the managed model."));
-  const stop = useKeyedAction(t("停止托管模型失败。", "Could not stop the managed model."));
+  const stop = useKeyedAction(t("取消部署失败。", "Could not cancel deployment."));
   const snap = useWorkspaceSnapshot<BackgroundModelView>({
     enabled: enabled && !!settings, connected, load: backgroundModelApi.get, pollMs: 2000, poll: (poll || !!start.busy) && !stop.busy,
     deps: [revision, settings?.blocks.model.revision, settings?.blocks.roles.revision],
@@ -65,12 +66,12 @@ function useManagedModel({ enabled, connected, revision, settings }: Props) {
   const change = (restart: boolean) => {
     if (!bg || !connected || busy || (start.busy && !deploying) || snap.snapshot?.canManageHub === false) return;
     const { engine, modelId, revision: expectedRevision } = bg;
-    if (restart && (!engine || !modelId)) return;
+    if (restart ? !canRetry(bg) : !deploying) return;
     const action = restart ? start : stop;
     (restart ? stop : start).setError(undefined);
     void action.run(restart ? "start" : "stop", () => backgroundModelApi.configure(restart
       ? { mode: "local-managed", engine: engine!, modelId: modelId!, confirmed: true, expectedRevision }
-      : { mode: "off", expectedRevision }), {
+      : { mode: "cancel-deployment", expectedRevision }), {
       onSuccess: () => { void snap.refresh(); },
       onError: (message, cause) => {
         action.setError(cause instanceof KuloApiError && cause.status === 409
@@ -120,22 +121,20 @@ export function useSubconsciousModel(p: Props) {
     verifiedChatModel(primaryClient, follow.mainBrain) && primaryDevice?.online &&
     (primaryDevice.kind === "local" || primaryDevice.capabilities.includes(EXTERNAL_AGENT_COMPLETION_CAPABILITY))));
   const reason = following && !follow ? primary?.mainBrain?.provider === "acp:antigravity"
-    ? t("Antigravity 暂不支持潜意识模型。", "Antigravity cannot be used as a subconscious model.")
-    : t("暂无可跟随的主模型。", "No eligible primary model to follow.")
+    ? t("Antigravity 暂不支持后台处理，请选择其他潜意识模型。", "Antigravity cannot run background tasks. Choose a different subconscious model.")
+    : t("暂无可跟随的主模型，请选择潜意识模型。", "No eligible primary model to follow. Choose a subconscious model.")
     : selected?.mainBrain && client && !device?.online ? t("所选设备离线。", "The selected device is offline.")
     : unsupportedDevice ? t("请更新所选设备的 Kulo。", "Update Kulo on the selected device.")
     : unsupportedEffort ? t("原思考强度不适用于此模型，请重新选择。", "Choose a thinking effort supported by this model.")
     : !choice?.managed && choice && !model && !catalog.loading ? t("潜意识模型不可用，请检查连接。", "Subconscious model unavailable. Check its connection.") : undefined;
   const source = model && !reason && (selected?.mainBrain || (!catalog.loading && !catalog.error))
     ? [group?.label, group?.accountLabel].filter(Boolean).join(" · ") : undefined;
-  // Changing an effort or toggling follow for the very same approved destination
-  // is not a request for new consent. An explicit pause stays paused.
-  const needsDecision = !!initial && !choice?.managed && (dirty || following && targetChanged) &&
-    (initial.managed || (targetChanged && initial.consent !== "declined"));
-  const blocked = (dirty && (!ready || !source)) ||
-    (following && targetChanged && !!initial && (conflict || unsupportedEffort));
-  const permission = !dirty && !targetChanged && !choice?.managed && initial
-    ? initial.consent === "granted" ? "pause" : source ? "grant" : undefined : undefined;
+  // Saving an unchanged, previously unapproved selection still requires consent.
+  // Keep the grant when only the effort or follow mode changes at the same destination.
+  const needsGrant = !!initial && !choice?.managed && (initial.managed || initial.consent !== "granted" || targetChanged);
+  const primaryChanged = destination(primary ?? undefined) !== destination(original ?? undefined);
+  const blocked = (primaryChanged && (!snap.snapshot || !!snap.error)) ||
+    ((dirty || (primaryChanged && !denied && (following || needsGrant))) && (!ready || !source));
   const choose = (assistant: TopicAssistant | null, thinkingLevelOverride?: ThinkingEffort) => {
     if (!ready || !initial) return;
     const next = { assistant, thinkingLevelOverride };
@@ -144,12 +143,12 @@ export function useSubconsciousModel(p: Props) {
   const freeze = () => {
     if (initial && choice && !edit && !choice.managed) setEdit({ initial, choice });
   };
-  function input(consent?: SubconsciousModelInput["consent"]): SubconsciousModelInput | undefined {
-    if (!choice || !initial || choice.managed || (!dirty && !consent)) return;
+  function input(confirmed: boolean): SubconsciousModelInput | undefined {
+    if (!choice || !initial || choice.managed || (!dirty && !confirmed)) return;
     const { memberRevision, backgroundRevision, modelRevision, rolesRevision } = initial;
     return { memberRevision, backgroundRevision, modelRevision, rolesRevision,
       assistant: choice.assistant, ...(!choice.assistant && { thinkingLevelOverride: choice.thinkingLevelOverride ?? null }),
-      ...(consent && { consent }) };
+      ...(confirmed && { consent: "grant" }) };
   }
   function reset() {
     setEdit(undefined);
@@ -157,24 +156,19 @@ export function useSubconsciousModel(p: Props) {
     void snap.refresh();
   }
   return {
-    busy: snap.busy, ready, dirty, blocked, conflict, freeze, reset, input,
-    needsDecision: !!(needsDecision && ready && (source || initial?.managed)),
+    busy: snap.busy, dirty, blocked, freeze, reset, input,
+    needsDecision: needsGrant && ready && !!source,
     confirmation: { model: selected, settings, source, managed: !!initial?.managed },
-    fields({ disabled, otherDirty, onConfirm, onReload, onSettingsUpdated }: {
-      disabled: boolean; otherDirty: boolean; onConfirm: (mode: Decision) => void; onReload: () => void;
+    fields({ disabled, onReload, onSettingsUpdated }: {
+      disabled: boolean; onReload: () => void;
       onSettingsUpdated: (view: KuloSettingsView) => void;
     }) {
       if (!enabled || !settings) return null;
       const locked = disabled || !ready;
-      const action = permission && !otherDirty && <Button variant="ghost" className="shrink-0"
-        aria-label={permission === "grant" ? t("允许使用潜意识模型", "Allow subconscious model") : t("暂停潜意识模型", "Pause subconscious model")}
-        isDisabled={locked} onPress={() => { freeze(); onConfirm(permission); }}>
-        {permission === "pause" ? t("暂停", "Pause") : initial?.consent === "declined" ? t("恢复", "Resume") : t("允许", "Allow")}
-      </Button>;
       return <>
         {choice && <AgentModelField purpose="subconscious" settings={settings} envs={envs} specialist
           value={following ? follow : selected} following={following} override={choice.thinkingLevelOverride}
-          action={action} canFollow={canFollow} managedLabel={choice.managed ? bg?.modelId ?? t("托管模型", "Managed model") : undefined}
+          canFollow={canFollow} managedLabel={choice.managed ? bg?.modelId ?? t("托管模型", "Managed model") : undefined}
           onChange={choose} disabled={locked} onSettingsUpdated={onSettingsUpdated} />}
         {snap.loading && !bg && <Spinner size="sm" aria-label={t("读取潜意识模型", "Loading subconscious model")} />}
         {snap.error ? <StatusAlert status="danger" action={<Button variant="ghost" size="sm" isDisabled={!connected || snap.loading || disabled}
@@ -184,8 +178,10 @@ export function useSubconsciousModel(p: Props) {
             onPress={onReload}>{t("重新加载", "Reload")}</Button>}>{t("模型设置已变化，草稿已保留。", "Model settings changed. Your draft is preserved.")}</StatusAlert>
           : snap.snapshot && !initial ? <StatusAlert status="warning">{t("升级 Hub 后可设置潜意识模型。", "Update the Hub to configure the subconscious model.")}</StatusAlert>
           : reason ? <StatusAlert status="warning">{reason}</StatusAlert>
-          : !dirty && !targetChanged && initial?.consent === "stale" &&
-            <StatusAlert status="warning">{t("原授权已失效，请核对模型来源。", "Previous permission expired. Review the model source.")}</StatusAlert>}
+          : !dirty && !targetChanged && needsGrant && source && <StatusAlert status="warning">
+            {initial?.consent === "stale" ? t("原授权已失效，请核对模型来源。", "Previous permission expired. Review the model source.")
+              : t("潜意识模型待授权，请点击「保存」确认。", "Select Save to authorize the subconscious model.")}
+          </StatusAlert>}
         {snap.snapshot && bg && initial && (snap.deploying || (!dirty && !reason)) && <ManagedModelControls view={snap.snapshot} onChange={snap.change}
           starting={snap.starting}
           disabled={!connected || disabled || snap.busy || snap.loading || !!snap.error || conflict} />}
@@ -212,21 +208,21 @@ export function ManagedModelControls({ view, disabled, starting, onChange }: {
       <Chip size="sm" variant="soft" color={deploying ? "default" : bg.running ? "success" : "warning"}>
         {deploying ? bg.job?.progress || t("正在启动…", "Starting…") : bg.running ? t("运行中", "Running") : t("未运行", "Stopped")}
       </Chip>
-      {view.canManageHub !== false && (deploying || bg.running ?
+      {view.canManageHub !== false && (deploying ?
         <Button size="sm" variant="ghost" isDisabled={disabled} onPress={() => onChange(false)}>
-          {deploying ? t("取消并停止", "Cancel and stop") : t("停止", "Stop")}
+          {t("取消部署", "Cancel deployment")}
         </Button> :
-        bg.engine && bg.modelId && <Button size="sm" variant="secondary" isDisabled={disabled || starting} isPending={starting} onPress={() => onChange(true)}>
-          {t("重新启动", "Restart")}
+        canRetry(bg) && <Button size="sm" variant="secondary" isDisabled={disabled || starting} isPending={starting} onPress={() => onChange(true)}>
+          {t("重试启动", "Retry start")}
         </Button>)}
     </div>
     {bg.error && !deploying && <StatusAlert status="warning">{redactSensitiveText(bg.error)}</StatusAlert>}
   </>;
 }
 
-export function SubconsciousModelConfirmation({ model, source, settings, mode, managed, disabled, onCancel, onSave }: {
-  mode: Decision; managed: boolean; model?: TopicAssistant; source?: string; settings: KuloSettingsView | null;
-  disabled: boolean; onCancel: () => void; onSave: (consent: "grant" | "pause") => void;
+export function SubconsciousModelConfirmation({ model, source, settings, managed, disabled, onCancel, onSave }: {
+  managed: boolean; model?: TopicAssistant; source?: string; settings: KuloSettingsView | null;
+  disabled: boolean; onCancel: () => void; onSave: () => void;
 }) {
   const { t } = useI18n();
   const mv = settings?.blocks.model.value;
@@ -236,10 +232,6 @@ export function SubconsciousModelConfirmation({ model, source, settings, mode, m
   const origin = endpoint && /^https?:$/.test(endpoint.protocol) ? endpoint.origin : undefined;
   const local = origin && endpoint && ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname);
   const target = [source, model?.mainBrain?.modelId ?? model?.defaultModel, origin].filter(Boolean).join(" · ");
-  if (mode === "pause") return <ConfirmDialog open status="warning" title={t("暂停潜意识模型？", "Pause the subconscious model?")}
-    isConfirmDisabled={disabled} isKeyboardDismissDisabled={false} onCancel={onCancel} onConfirm={() => onSave("pause")}
-    confirmLabel={t("暂停", "Pause")} description={t("将暂停记忆整理、分拣消息和群聊自动选人。仍可直接对话或点名。",
-      "Pauses memory organization, message triage and automatic group routing. Direct chats and mentions stay available.")} />;
   return <AlertDialog isOpen onOpenChange={open => { if (!open) onCancel(); }}>
     <AlertDialog.Backdrop isOpen onOpenChange={open => { if (!open) onCancel(); }}>
       <AlertDialog.Container placement="center" size="md">
@@ -258,10 +250,7 @@ export function SubconsciousModelConfirmation({ model, source, settings, mode, m
           </AlertDialog.Body>
           <AlertDialog.Footer className="flex-wrap">
             <Button variant="tertiary" onPress={onCancel}>{t("取消", "Cancel")}</Button>
-            {mode === "model" && <Button variant="secondary" isDisabled={disabled} onPress={() => onSave("pause")}>
-              {t("保存并暂停潜意识", "Save and pause subconscious model")}
-            </Button>}
-            <Button variant="primary" isDisabled={disabled || !source} onPress={() => onSave("grant")}>
+            <Button variant="primary" isDisabled={disabled || !source} onPress={onSave}>
               {t("允许并保存", "Allow and save")}
             </Button>
           </AlertDialog.Footer>

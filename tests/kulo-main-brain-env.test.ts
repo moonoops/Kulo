@@ -162,6 +162,52 @@ const mcpTxt = (res?: Record<string, unknown>) => (
       "";
 
 describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
+  it("isolates member workspaces and refuses to resume another member's native transcript", async () => {
+    const root = td("kulo-member-native-");
+    const handlers: Record<string, () => { sessionId: string }> = {};
+    const acp = createFakeAcpPipe({ handlers, onTurn: t => { t.emitText("ok"); t.finish(); } });
+    const svc = mkSvc(root, acp);
+    const request = (id: string, cid: number, memberId: string, sessionId?: string) => {
+      const base = runReq(`main-brain-conv-${cid}`, id, cid, id, "hi", root, { sessionId });
+      return { ...base, mainBrain: { ...base.mainBrain, memberId, agentName: "member",
+        posture: "isolated_brain" as const, staticPrompt: `You are ${memberId}` } };
+    };
+    const start = async (req: ReturnType<typeof request>) => {
+      await svc.request(req);
+      const { run } = await waitRun(svc, req.requestId);
+      await wf(async () => {
+        const r = await svc.request({ operation: "inspect", runId: req.requestId });
+        return r.type === "run" && r.run.quiescent ? true : undefined;
+      });
+      const handshake = acp.sent.findLast(m => m.method === "session/new" || m.method === "session/resume" || m.method === "session/load");
+      const { cwd, args } = acp.pipes.find(p => p.options.cwd === handshake?.params?.cwd)!.options;
+      return { sessionId: run.sessionId!, cwd, gemini: args[args.indexOf("--gemini-dir") + 1] };
+    };
+    const a = await start(request("a1", 11, "m1"));
+    expect(a.sessionId).toBeTruthy();
+    const md = fs.readFileSync(path.join(a.cwd, ".agents/agents/member/agent.md"), "utf8");
+    expect(md).not.toMatch(/Kulo personal assistant|你是 .*Kulo|大总管|m1/i);
+    expect(md).toContain("search_web");
+    await expect(svc.request(request("bad-member", 11, "m2", a.sessionId))).rejects.toThrow(/does not belong/);
+    await expect(svc.request(request("bad-topic", 12, "m1", a.sessionId))).rejects.toThrow(/does not belong/);
+    await expect(svc.request(runReq("owner", "bad-owner", 1, "owner", "hi", root, { sessionId: a.sessionId })))
+      .rejects.toThrow(/does not belong/);
+    const b = await start(request("b1", 12, "m2"));
+    expect(b.cwd).not.toBe(a.cwd);
+    expect(b.gemini).not.toBe(a.gemini);
+    expect(await start(request("a2", 11, "m1", a.sessionId))).toEqual(a);
+    handlers["session/new"] = () => ({ sessionId: a.sessionId });
+    for (const req of [request("clash", 13, "m3"), runReq("owner", "owner-clash", 1, "owner", "hi", root)]) {
+      await svc.request(req);
+      const clash = await wf(async () => {
+        const r = await svc.request({ operation: "inspect", runId: req.requestId });
+        return r.type === "run" && ["failed", "completed"].includes(r.run.state) ? r.run : undefined;
+      });
+      expect(clash.error).toContain("existing native session");
+    }
+    expect(acp.seenPrompts).toHaveLength(3);
+  });
+
   it("counts per-call ACP reports only for the selected session and model, never context occupancy", async () => {
     const acp = createFakeAcpPipe({
       onTurn: turn => {

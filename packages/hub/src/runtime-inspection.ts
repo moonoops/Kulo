@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { type EntryId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import { KULO_VERSION, MANAGED_FILE_WRITE_PROTECTION, type ExecutionTrustMode, type AssistantBackgroundModelStatus, type EnvNodeDescriptor } from "@kulo/protocol";
+import type { ChatDevicePlan } from "./env-routing-policy.js";
 import { chatRoutingData } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -12,14 +13,14 @@ import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
 
 export type RuntimeRequest = {
-  cid: number; first: number; path: "builtin" | "acp"; configured?: ReturnType<typeof modelLabel>;
+  cid: number; first: number; toolTaskId?: number; path: "builtin" | "acp"; configured?: ReturnType<typeof modelLabel>;
   tools: readonly string[]; deferred?: readonly string[];
 };
 type Host = {
   inspectUpdate?: import("./tools-devices.js").HubDeviceController["inspectUpdate"];
   customization?: import("./config.js").KuloCustomizationConfig;
   harness: Harness; localEnvId: string; defaultExecutionMode: ExecutionTrustMode;
-  environments: readonly EnvNodeDescriptor[]; memoryActive: boolean;
+  environments: readonly EnvNodeDescriptor[]; memoryActive: boolean; commandPlan?: ChatDevicePlan;
   background: () => Promise<AssistantBackgroundModelStatus>;
 };
 
@@ -42,7 +43,7 @@ export async function inspectRuntime(host: Host, req: RuntimeRequest, ctx: Conte
   if (host.customization || host.inspectUpdate) {
     const target = await host.harness.commit(async tx => {
       const { st, input } = await currentRequest(tx, req);
-      return chatRoutingData(input).targetDeviceId ?? st.topics?.root?.targetDeviceId;
+      return st.topics?.root ? st.topics.root.targetDeviceId : chatRoutingData(input).targetDeviceId;
     }, ctx);
     for (const id of new Set([host.localEnvId, target])) if (id && host.inspectUpdate) updates.set(id, host.inspectUpdate(id));
   }
@@ -68,11 +69,17 @@ export async function inspectRuntime(host: Host, req: RuntimeRequest, ctx: Conte
         online: !!env.online, platform: env.platform, version: env.kuloVersion, update,
         managedFileWrites: env.online && env.capabilities.includes(MANAGED_FILE_WRITE_PROTECTION) ? "protected" : "unverified" });
     };
+    const plan = host.commandPlan;
+    const selected = topic ? topic.targetDeviceId : targetDeviceId;
     const tool = (name: string) => req.tools.includes(name) ? "registered" : req.deferred?.includes(name) ? "discoverable" : "not_listed";
     return compact({
       version: KULO_VERSION, ...build, member: "kulo", topic: "root", path: req.path, configured: req.configured,
       defaultExecutionMode: host.defaultExecutionMode,
-      inputDevice: source?.kind ?? "unknown", hub: node(host.localEnvId), target: node(targetDeviceId ?? topic?.targetDeviceId),
+      inputDevice: source?.kind ?? "unknown", hub: node(host.localEnvId), target: selected ? node(selected) : "auto",
+      routing: plan && {
+        hub: host.localEnvId, sender: source?.deviceId ?? "unknown", selected: selected || "auto",
+        command: plan.ok ? compact({ envId: plan.envId, via: plan.via, previousReference: plan.previousReference }) : { blockedBy: plan.code },
+      },
       projectBound: !!topic?.projectId, memory: enabled ? "enabled" : "disabled", history: history ? "enabled" : "disabled",
       memoryMaintenance: enabled ? memoryCheckpoint((await tx.doc(KuloWorkingMemoryDoc)).cursors[String(req.cid)],
         { memory, cid: req.cid }) : undefined,
@@ -81,6 +88,7 @@ export async function inspectRuntime(host: Host, req: RuntimeRequest, ctx: Conte
         read: tool("read"), command: tool("bash"), compute: tool("kulo_batch_read"), delegate: tool("kulo_dispatch"),
         history: !history ? "disabled" : tool(req.path === "builtin" ? "kulo_history_read" : "kulo_memory") },
       hint: "配置、实际请求、客户端回执和上游确认分开看。工具注册不授予执行权。历史关闭或过滤时，不能据此推断没有回复。build 标记已登记启动制品。worktree 仅比对获准的运行源码集合和锁文件，差异不能说明哪个更新，未核实不表示一致。"
+        + (plan ? "auto 表示未固定设备。command 是本轮命令与文件工具的预计位置，实际执行以工具回执为准。" : "")
         + "默认执行模式不代表本次权限。managedFileWrites 表示设备声明的 Agent 进程写入保护。修改 Kulo 自身需用户确认，不能据此推断某次失败原因。"
         + "记忆整理单列最近两次结果。reservedAttempts 是已预留次数，末次结果未知。模型返回和工作记忆提交分开，新增零条不证明记住了具体内容。"
         + ([...updates.values()].some(update => update?.lastVerified)

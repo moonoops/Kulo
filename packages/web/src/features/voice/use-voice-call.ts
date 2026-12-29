@@ -240,6 +240,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
         ctrl: new AbortController(), cameraOnConnect, ready: false, muted: false, playing: false, act: new MicrophoneActivity(),
       };
       resRef.current = cur;
+      let connectedOnce = false;
       const rememberDrop = () => {
         const id = cur.session?.id ?? cur.resumeCallId;
         const callGroupId = cur.session?.callGroupId ?? cur.callGroupId;
@@ -247,6 +248,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
       };
       const interrupted = (message: string) => {
         if (resRef.current !== cur) return;
+        if (!connectedOnce) cur.rtc?.logSetupFailure();
         rememberDrop();
         fail(message);
       };
@@ -323,6 +325,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
       const initialStatus = new Map<string, VoiceCallEvent>();
       const ended = () => {
         if (resRef.current !== cur) return;
+        if (!connectedOnce) return interrupted(t("通话连接未能建立，请重试", "Could not establish the call. Try again."));
         dropped.current = undefined;
         release(false);
         patch({ state: "ended", video: undefined, live: undefined });
@@ -347,6 +350,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
           if (cur.rtc && (!cur.rtc.opened || !hubListening)) return;
           lastHubMessage = performance.now();
           cur.ready = true;
+          connectedOnce = true;
           clearTimeout(cur.timer);
           if (!cur.rtc || cur.muted) sendWs(ws, { type: "mute", muted: cur.muted });
           setTrackMute(stream, cur.muted);

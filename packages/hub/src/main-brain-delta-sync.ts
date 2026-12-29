@@ -40,7 +40,7 @@ import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { parseUserEntryContent } from "./uploads.js";
 import { finalVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
 import { voicePlaybackNotes } from "./voice-call-projection.js";
-import { VoiceTranscriptEntry, voiceTranscriptEvidence } from "./voice-transcripts.js";
+import { VoiceTranscriptEntry, voiceTranscriptEvidence, voiceTranscriptSpeaker } from "./voice-transcripts.js";
 
 // --- Local-Managed Ambient Fallback (never calls paid cloud APIs) ---
 
@@ -224,8 +224,8 @@ export async function generateMainBrainFallback(input: MainBrainFallbackInput): 
         const reply = await input.ambientModel.completeDedicatedBackgroundJson({
           diagnosticPurpose: "main_brain_failure",
           systemPrompt: en
-            ? `You are Kulo. ${brand} failed; never fabricate results. Give 2-3 calm sentences explaining why (no stack traces), noting no paid API was used, and next steps. Output plain English text only.`
-            : `你是 Kulo。${brand} 异常，勿编造结果。用 2-3 句简明中文说明原因、强调未消耗付费 API 并给建议。`,
+            ? `Write a neutral failure notice for ${brand}. Do not adopt an identity or fabricate results. Give 2-3 calm sentences explaining why (no stack traces), noting no paid API was used, and next steps. Output plain English text only.`
+            : `为 ${brand} 生成客观的故障通知，不代入角色，勿编造结果。用 2-3 句简明中文说明原因、强调未消耗付费 API 并给建议。`,
           userContent: `${en ? "Failure" : "故障"}: ${en ? c[1] : c[0]}\n${en ? "Message" : "消息"}: ${redact(input.userMessage).slice(0, 400)}\n${en ? "Alternatives" : "备选"}: ${altSummary || (en ? "Settings → Models" : "设置 → 模型")}`,
           maxTokens: 320, signal: input.signal, localOnly: true,
         });
@@ -300,7 +300,7 @@ export function buildMainBrainFallbackAlternatives(o: {
 }
 
 export function extractMainBrainEntryPlainText(
-  entry: EntryRecord, options?: { uploads?: MainBrainUploadReader; redact?: (t: string) => string; conversationId?: number },
+  entry: EntryRecord, options?: { uploads?: MainBrainUploadReader; redact?: (t: string) => string; conversationId?: number; scoped?: boolean },
 ): { role: string; isUser?: boolean; publicationRef?: string; text: string; retryPromptText?: string; attachmentIds?: string[]; createdAt?: number; source?: ChatMessageSource } | undefined {
   const redact = options?.redact ?? ((t: string) => t);
   const pub = extractPublicationPlainText(entry, { conversationId: options?.conversationId, redact });
@@ -317,7 +317,7 @@ export function extractMainBrainEntryPlainText(
       ? entry.data.createdAt : fallbackTs;
     const medium = entry.data.video === true ? "视频通话" : entry.data.video === false ? "语音通话" : "通话";
     return compact({
-      role: `${entry.data.role === "assistant" ? "Kulo" : "用户"}（${medium}）`,
+      role: `${voiceTranscriptSpeaker(entry.data.role, options?.scoped)}（${medium}）`,
       isUser: entry.data.role === "user",
       text,
       createdAt,
@@ -374,7 +374,7 @@ export function extractMainBrainEntryPlainText(
   if (AssistantEntry.is(entry)) {
     const blocks = (first as { content?: Array<{ type?: string; text?: string }> } | undefined)?.content ?? [];
     const text = blocks.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text!.trim()).filter(Boolean).join("\n");
-    return text ? { role: "Kulo", text } : undefined;
+    return text ? { role: options?.scoped ? "助手" : "Kulo", text } : undefined;
   }
   return undefined;
 }
@@ -470,7 +470,7 @@ export function buildMainBrainDeltaContext(opts: {
   prevSyncedThroughEntryId?: number; prevConsumedPubThroughEntryId?: number; unscannedPublicationMinId?: number;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
   onReplay?: (entry: EntryRecord) => void; handover?: boolean | HandoverBudget; projectScope?: string | null;
-  conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>;
+  conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>; scoped?: boolean;
 }): {
   deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number;
   firstSkippedUserId?: number; firstSkippedPublicationId?: number; replayedPublicationRefs: string[]; hasPrivateHealth: boolean;
@@ -546,7 +546,7 @@ export function buildMainBrainDeltaContext(opts: {
     const voice = opts.handover && KuloUserEntry.is(entry) && Array.isArray(entry.data.attachments)
       && entry.data.attachments.length && entry.data.attachments.every(a => isRecord(a) && a.kind === "audio");
     const ext = extractMainBrainEntryPlainText(entry, {
-      uploads: opts.handover && !voice ? undefined : uploads, redact, conversationId: opts.conversationId,
+      uploads: opts.handover && !voice ? undefined : uploads, redact, conversationId: opts.conversationId, scoped: opts.scoped,
     });
     if (!ext) continue;
     if (isVoiceTranscript) ext.text += `（${voiceTranscriptEvidence(entry.data.role)}）` + (playback.get(id) ?? "");

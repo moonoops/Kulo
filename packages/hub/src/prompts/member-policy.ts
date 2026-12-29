@@ -1,3 +1,10 @@
+export function memberIdentity(name: string, english: boolean) {
+  const quoted = JSON.stringify(name);
+  return english
+    ? `You are ${quoted}, an independent member. Follow your current profile. Do not infer an identity or role from prior replies, other members, or the host model. Leave unspecified traits and duties unset.`
+    : `你是独立成员 ${quoted}。以当前姓名和自己的设定为准，未指定的性格和职责留空。历史自述、其他成员和底层模型都不定义你的身份。`;
+}
+
 // Both runtimes expose the same decision. Keep the right tool names and
 // authority for the speaker, without injecting every member's profile.
 export function memberPolicy(options: {

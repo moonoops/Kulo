@@ -10,7 +10,7 @@ import { unfinishedTicket, type SidebarSharedProps } from "../projects/project-m
 import { useDesktopUpdater } from "../settings/desktop-updater";
 import type { SettingsModuleId } from "../settings/settings-helpers";
 import { SettingsNavigation } from "../settings/settings-navigation";
-import { modulePage, pageIcon, pageTitle, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
+import { modulePage, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
 import { hasSidebarVoiceCall } from "../voice/voice-call-panel";
 import { useVoiceWorkspace } from "../voice/voice-context";
 import { PersonalBotSidebarList } from "../personal-bots/personal-bot-sidebar-list";
@@ -19,7 +19,7 @@ import type { AgentTerminalEntry } from "./agent-terminal-state";
 import { AgentNavigation, TopicTreeRow } from "./topic-navigation";
 import { isChatParticipant, topicTree } from "./topic-tree";
 import { DeleteConfirmDialog, ErrAlert, icon, type TopicPatch } from "./topic-row";
-import { ExternalAgentQuotaPopover } from "./external-agent-quota-popover";
+import { SidebarUserMenu } from "./sidebar-user-menu";
 import { focusEl, indexTopicNotifications, raf } from "./use-topic-activity";
 
 export interface TopicsSidebarProps extends Omit<SidebarSharedProps, "onProjectsChange"> {
@@ -116,7 +116,6 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
     if (conn && available) editTopic();
   };
   const setLbl = t("设置", "Settings");
-  const plansLabel = pageTitle("schedules");
   const selectPage = p.onSelectSettingsPage ?? ((id: SettingsPage) => onMod(SETTINGS_PAGES[id][1]));
   const navigation = inSet ? (
     <div className={navClass}>
@@ -159,20 +158,13 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
           </Button>
         </div>
       )}
-      <footer className="kulo-navigation-footer flex shrink-0 items-center justify-between gap-2 pt-2">
+      <footer className="kulo-navigation-footer flex shrink-0 items-center gap-1 pt-2">
+        <SidebarUserMenu key={p.deliveryScope} settings={p.settings} connected={conn} envs={p.envs}
+          onSettingsUpdated={p.onSettingsUpdated} onPlans={() => selectPage("schedules")} />
         <Tooltip delay={350} closeDelay={0}>
-          <Button isIconOnly variant="ghost" aria-label={setLbl} onPress={onSet}>{icon("settings", 18)}</Button>
+          <Button isIconOnly variant="ghost" aria-label={setLbl} onPress={onSet}>{icon("settings", 18, "translate-x-px translate-y-[0.5px]")}</Button>
           <Tooltip.Content placement="top">{setLbl}</Tooltip.Content>
         </Tooltip>
-        <div className="flex shrink-0 items-center gap-1">
-          <Tooltip delay={350} closeDelay={0}>
-            <Button isIconOnly variant="ghost" aria-label={plansLabel} aria-haspopup="dialog" onPress={() => selectPage("schedules")}>
-              {icon(pageIcon("schedules"), 18)}
-            </Button>
-            <Tooltip.Content placement="top">{plansLabel}</Tooltip.Content>
-          </Tooltip>
-          <ExternalAgentQuotaPopover key={p.deliveryScope} settings={p.settings} envs={p.envs} />
-        </div>
       </footer>
     </>
   );

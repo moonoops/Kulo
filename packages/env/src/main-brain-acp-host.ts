@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   mainBrainPostureForKind, EXTERNAL_CHAT_KINDS, MAIN_BRAIN_SUPPORTED_KINDS as PRIMARY_KINDS,
-  type ExecutionTrustMode, type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
+  type ExecutionTrustMode, type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture, type MainBrainRunOptions,
 } from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.js";
@@ -26,7 +26,7 @@ import {
 } from "./main-brain-turn-context.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
 import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
-import { diagnoseHermesModelFailure, ensureHermesIsolationConfig } from "./hermes-isolation.js";
+import { diagnoseHermesModelFailure, ensureHermesIsolationConfig, syncHermesSoul } from "./hermes-isolation.js";
 import { diagnosePiFailure } from "./pi-isolation.js";
 
 export {
@@ -71,15 +71,24 @@ function sanitizeAgentName(raw?: string): string {
 export function renderMainBrainAgentMarkdown(agentName: string = MAIN_BRAIN_DEFAULT_AGENT_NAME): string {
   return `---
 name: ${sanitizeAgentName(agentName)}
-description: Kulo personal assistant main brain (web search + Kulo MCP remote controls only).
+description: Isolated chat with web search and authorized MCP tools.
 mainAgent: true
 subagent: false
 tools:
   - search_web
 ---
 
-你是 **Kulo**，用户的私人助理大总管。无本地硬盘或终端直连权限，只通过 \`search_web\` 与 Kulo MCP 工具协作。
+姓名与角色以本次会话的动态运行上下文为准。无本地硬盘或终端直连权限，只通过 \`search_web\` 与获准的 MCP 工具协作。
 `;
+}
+
+/** The same member can speak privately and in several shared topics. Keep
+ * native state and process pools separate even when they select the same model. */
+export function mainBrainStateDir(root: string, kind: ExternalAgentKind, mb: MainBrainRunOptions): string {
+  if (mb.memberId === undefined) return root;
+  if (!mb.memberId || mb.posture !== "isolated_brain" || !mb.staticPrompt?.trim()) throw isoErr("missing member context");
+  const key = sha256(JSON.stringify([kind, mb.memberId, mb.conversationId])).slice(0, 32);
+  return ensurePrivateDir(path.join(root, `member-${key}`));
 }
 
 export interface MainBrainIsolationDirs { workspaceDir: string; geminiDir: string; agentMdPath: string; mcpConfigPath: string; }
@@ -97,7 +106,7 @@ function assertCleanMcpFile(file: string): void {
   if (Object.keys(parsed).some((k) => k !== "mcpServers")) throw isoErr("unexpected mcp_config keys");
 }
 
-/** Prepares and verifies the isolated workspace (`kulo-main/agent.md`) and `--gemini-dir` (fail-closed). */
+/** Prepare the isolated workspace, native agent.md and --gemini-dir for this speaker. */
 export function ensureMainBrainIsolationDirs(
   stateDir: string, agentName: string = MAIN_BRAIN_DEFAULT_AGENT_NAME, homeDir = os.homedir(),
 ): MainBrainIsolationDirs {
@@ -382,10 +391,11 @@ export interface MainBrainAcpHostLaunchOptions extends Pick<
 export async function launchMainBrainAcpTurn(
   o: MainBrainAcpHostLaunchOptions,
 ): Promise<{ driver: ExternalDriver; mcp: MainBrainMcpServer; dirs: MainBrainIsolationDirs }> {
-  const { stateDir, request: req, projectRegistry, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
+  const { stateDir: root, request: req, projectRegistry, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
   const mb = req.mainBrain;
   if (!mb || mb.mode !== "main_brain") throw new Error("Missing mainBrain options");
   const kind = req.binding.kind;
+  const stateDir = mainBrainStateDir(root, kind, mb);
   if (kind === "codex" && (!req.modelRequirement || mb.posture === "federated_os")) throw new Error("Codex chat requires a verified isolated model");
   if (!CHAT_KINDS.has(kind)) throw new Error(`Unsupported chat client: ${kind}`);
   if (!o.executable) throw new Error(`${kind === "antigravity" ? "Antigravity" : kind} executable unavailable`);
@@ -419,9 +429,7 @@ export async function launchMainBrainAcpTurn(
   const livingSummary = mb.livingSummary?.trim() || req.livingSummary?.trim();
   const staticBody = [mb.staticPrompt?.trim(), skillIndexLine].filter(Boolean).join("\n\n") || undefined;
   const hermesNativeSoul = usesThreePlane && usesOutOfBandStaticSoulChannel(kind, prep.posture) && Boolean(staticBody);
-  if (hermesNativeSoul) {
-    ensureHermesIsolationConfig({ stateDir, homeDir, soulMarkdown: staticBody });
-  }
+  if (prep.warmEnv?.HERMES_HOME) syncHermesSoul(prep.warmEnv.HERMES_HOME, hermesNativeSoul ? staticBody ?? "" : "");
   const combinedAppend = [
     mb.systemPromptAppend?.trim(),
     livingSummary ? `# Living Summary\n${livingSummary}` : undefined,

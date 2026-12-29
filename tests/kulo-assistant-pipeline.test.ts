@@ -22,6 +22,7 @@ import { buildSparkCliArgs, inferSparkAccessTier,
   SparkMailConnector } from "../packages/env/src/connectors/spark-mail.js";
 import { AmbientModelService,
   loopbackJsonPost } from "../packages/hub/src/ambient-model-service.js";
+import * as hostPath from "../packages/hub/src/host-path.js";
 import {AssistantCoordinator, AssistantEchoSuppressor, AssistantSorter,
   parseCoordinatorDecision, parseSorterOutput, situationIdFromKey,
 } from "../packages/hub/src/assistant-engine.js";
@@ -370,24 +371,30 @@ describe("AssistantLedger & AmbientModelService", () => {
     mo(calls[2]!.options, { reasoning: "low", maxTokens: 2448 });
 
     let aborted = false;
-    let relInst: (() => void) | null = null;
-    let cCfg: typeof cfg = { mode: "off", revision: 1 };
+    const installing = Promise.withResolvers<void>();
+    let cCfg: typeof cfg = { mode: "kulo-provider", providerId: "openai", modelId: "gpt-5.4", revision: 1 };
     const cSvc = reg(new AmbientModelService({...baseHost,
       stateDir: useTempDir("kulo-amb-c-"), models: createModels(), persistedConfig: async () => cCfg,
           saveConfig: async (n) => void (cCfg = n), commandRunner: (_c, _a, _e,
         sig) => new Promise((res) => {sig?.addEventListener("abort",
           () => ((aborted = true), res({ ok: false, stdout: "",
             stderr: "aborted" })), { once: true });
-        relInst = () => res({ ok: true, stdout: "ok", stderr: "" });}),}));
+        installing.resolve();}),}));
     const dep = { engine: "omlx" as const,
       modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit" };
-    const depP = cSvc.deployLocalManaged(dep).catch(() => null);
-    await sleep(30);
-    if (relInst) {
+    const executable = vi.spyOn(hostPath, "findHostExecutable").mockImplementation(name => name === "brew" ? "brew" : undefined);
+    try {
+      const depP = cSvc.deployLocalManaged(dep);
+      await Promise.race([installing.promise, depP]);
       await rejO(cSvc.deployLocalManaged(dep), { status: 409 });
-      eq([(await cSvc.configure({ mode: "off" })).mode, aborted],
-        ["off", true]);}
-    await depP;});});
+      await rejO(cSvc.configure({ mode: "cancel-deployment", expectedRevision: 2 }), { status: 409 });
+      eq([(await cSvc.configure({ mode: "cancel-deployment", expectedRevision: 1 })).mode, aborted],
+        ["kulo-provider", true]);
+      expect((await depP).job).toBeUndefined();
+      mo(cCfg, { mode: "kulo-provider", providerId: "openai", modelId: "gpt-5.4", revision: 1 });
+    } finally { executable.mockRestore(); }
+  });
+});
 
 describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and proactive wake",
   () => {
@@ -413,13 +420,11 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     sorter.enqueue(inserted);
     await sorter.flushAll();
     expect(send).toHaveBeenCalledTimes(2);
-    for (const mode of ["off", "auto"]) {
-      const stopped = await api!.post<Result>(route, { mode });
-      eq(stopped.status, 200);
-      mo(stopped.data.backgroundModel, { mode: "off", running: false });
-      is(stopped.data.backgroundModel.providerId, undefined);
-      is(stopped.data.backgroundModel.modelId, undefined);
+    for (const mode of ["off", "auto", "cancel-deployment"]) {
+      const stopped = await api!.post<Result>(route, { mode, expectedRevision: saved.data.backgroundModel.revision });
+      eq(stopped.status, 409);
     }
+    mo(await hub.ambientModel.status(), { ...saved.data.backgroundModel, running: true });
     const fake = makeConnectorBatch({ driverId: "lark-cli", streamId: "x:local:lark:feishu" });
     mo(await hub._ingestConnectorBatch("env", fake), { status: "rejected", code: "invalid_source" });
   });

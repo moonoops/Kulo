@@ -11,7 +11,7 @@ import { buildVoiceBrief, type VoiceBriefInput } from "./voice-brief.js";
 import {
   VoiceCallClusterTracker, VoiceCallSummaryEntry, formatVoiceCallSummaryText, type VoiceCallSummaryData,
 } from "./voice-call-projection.js";
-import { VoiceTranscriptEntry, voiceTranscriptEvidence, type VoiceTranscriptData } from "./voice-transcripts.js";
+import { VoiceTranscriptEntry, voiceTranscriptEvidence, voiceTranscriptSpeaker, type VoiceTranscriptData } from "./voice-transcripts.js";
 export { persistVoiceFact } from "./voice-facts.js";
 export { VoiceCallSummaryEntry, formatVoiceCallSummaryText, type VoiceCallSummaryData };
 
@@ -88,7 +88,7 @@ export async function persistVoiceTranscript(
     role: ev.role, text, createdAt, video: deps.video, itemId: ev.id || undefined, incomplete: ev.incomplete ? true : undefined,
   });
   const medium = deps.video ? "视频通话" : "语音通话";
-  const speaker = ev.role === "user" ? "用户" : "Kulo";
+  const speaker = voiceTranscriptSpeaker(ev.role, target.topicId !== "root");
   const evidence = voiceTranscriptEvidence(ev.role);
   await target.conversation.submit({
     type: "write",
@@ -113,7 +113,9 @@ export async function persistVoiceCallSummary(
       && t.createdAt >= deps.input.startedAt && t.createdAt <= deps.input.endedAt)
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((t) => t.id)
     : [];
-  const data = buildVoiceCallSummaryData({ ...deps.input, delegatedTicketIds: [...deps.input.delegatedTicketIds, ...fromState] }, deps.redact);
+  const data = buildVoiceCallSummaryData({
+    ...deps.input, topicId: deps.target.topicId, delegatedTicketIds: [...deps.input.delegatedTicketIds, ...fromState],
+  }, deps.redact);
   if (!data.turnCount && !data.delegatedTicketIds.length && (deps.input.hadDelegations || data.brief)) data.hasActivity = true;
   await deps.target.conversation.submit({
     type: "write", entry: { kind: VoiceCallSummaryEntry.kind,

@@ -25,6 +25,8 @@ interface RtcCallbacks {
 }
 export type LiveOffer = { mode: "voice" | "video"; resumeCallId?: string; callGroupId?: string };
 export const WEBRTC_DISCONNECT_GRACE_MS = 6_000;
+const LOCAL_OFFER_TIMEOUT_MS = 8_000;
+const ICE_GATHERING_BUDGET_MS = 2_000;
 
 const stop = (stream?: MediaStream) => stream?.getTracks().forEach((track) => track.stop());
 const disconnected = () => t("实时通话连接中断，请重试", "Live call disconnected. Try again.");
@@ -51,6 +53,9 @@ export class VoiceWebRtc {
   #capture?: MediaStream;
   #request?: symbol;
   #offered = false;
+  #offerTimer?: ReturnType<typeof setTimeout>;
+  readonly #started = performance.now();
+  #stage = "waitingForSocket";
   #answered = false;
   #opened = false;
   #closed = false;
@@ -96,6 +101,13 @@ export class VoiceWebRtc {
 
   get opened() { return this.#opened; }
 
+  // Only log transport state. SDP, network addresses and call contents stay out of desktop logs.
+  logSetupFailure() {
+    const stage = this.#opened ? "waitingForHub" : this.#stage;
+    console.error(`[KuloVoiceLive] setup failed stage=${stage} elapsedMs=${Math.round(performance.now() - this.#started)}` +
+      ` gathering=${this.#peer.iceGatheringState} connection=${this.#peer.connectionState} buffered=${this.ws.bufferedAmount ?? 0}`);
+  }
+
   #clearDisconnectGrace(notify = true) {
     if (this.#disconnectGrace !== undefined) {
       clearTimeout(this.#disconnectGrace);
@@ -123,6 +135,11 @@ export class VoiceWebRtc {
     if (this.#closed || !this.cb.valid()) return;
     const pc = this.#peer;
     try {
+      this.#stage = "createOffer";
+      // These local promises can stall before ICE gathering even starts.
+      this.#offerTimer = setTimeout(() => {
+        this.#fail(t("本机音视频准备超时，请重试", "Audio and video setup timed out on this device. Try again."));
+      }, LOCAL_OFFER_TIMEOUT_MS);
       for (const track of mic.getAudioTracks()) pc.addTrack(track, mic);
       this.#video = pc.addTransceiver("video", { direction: "sendonly" });
       const events = this.#events = pc.createDataChannel("oai-events");
@@ -138,29 +155,43 @@ export class VoiceWebRtc {
 
       const offer = await pc.createOffer();
       if (this.#closed) return;
+      this.#stage = "setLocalDescription";
       await pc.setLocalDescription(offer);
       if (this.#closed) return;
-      // Single SDP exchange. The enclosing call timeout also bounds ICE gathering.
-      pc.onicegatheringstatechange = () => this.#sendOffer();
-      this.#sendOffer();
+      clearTimeout(this.#offerTimer);
+      this.#stage = "gathering";
+      // A slow interface must not consume the Hub's entire pending-call window.
+      // Send a single snapshot of the latest local SDP, even if gathering stalls.
+      if (pc.iceGatheringState === "complete") return this.#sendOffer();
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === "complete") this.#sendOffer();
+      };
+      this.#offerTimer = setTimeout(() => this.#sendOffer(), ICE_GATHERING_BUDGET_MS);
     } catch { this.#fail(negotiationError()); }
   }
 
   #sendOffer() {
     const pc = this.#peer;
-    if (this.#closed || this.#offered || pc.iceGatheringState !== "complete" || !this.cb.valid()) return;
+    if (this.#closed || this.#offered || !this.cb.valid()) return;
+    clearTimeout(this.#offerTimer);
     pc.onicegatheringstatechange = null;
     const sdp = pc.localDescription?.sdp;
     if (!sdp || !/^m=video /m.test(sdp) || !/^a=rtpmap:\d+ H264\/90000\s*$/im.test(sdp)) return this.#fail(negotiationError());
     this.#offered = true;
+    this.#stage = "sendOffer";
     this.#send({ type: "webrtc.offer", sdp, ...this.live });
+    this.#stage = "waitingForAnswer";
   }
 
   async answer(sdp: string) {
     if (this.#closed || !this.cb.valid()) return;
     if (!this.#offered || this.#answered || typeof sdp !== "string" || !sdp) return this.#fail(negotiationError());
     this.#answered = true;
-    try { await this.#peer.setRemoteDescription({ type: "answer", sdp }); }
+    this.#stage = "setRemoteDescription";
+    try {
+      await this.#peer.setRemoteDescription({ type: "answer", sdp });
+      this.#stage = "waitingForMedia";
+    }
     catch { this.#fail(negotiationError()); }
   }
 
@@ -252,6 +283,7 @@ export class VoiceWebRtc {
   close(drain = false) {
     if (this.#closed) return;
     this.#closed = true;
+    clearTimeout(this.#offerTimer);
     this.#clearDisconnectGrace(false);
     this.#request = undefined;
     this.#releaseVideo();

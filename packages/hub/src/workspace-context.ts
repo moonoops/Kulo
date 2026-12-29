@@ -146,6 +146,9 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
     // Identity changes must start a fresh native session even if both Agents chose the same model.
     binding: member ? createHash("sha256").update(JSON.stringify([
       member.id, member.name, member.instructions, member.bindingRevision,
+      // Retire native transcripts created with the old owner's persona. A direct
+      // note edit must not leave its previous text in a resumed client either.
+      ...(scoped ? ["member-v2", scope.kind === "direct" && memoryEnabled ? member.memory : undefined] : []),
     ])).digest("hex") : undefined,
   };
 }

@@ -18,12 +18,12 @@ import { createGate, waitFor } from "./helpers/temp-env.js";
 
 const request = { action: "observe", days: 7 };
 afterEach(() => vi.restoreAllMocks());
-async function fixture(foreground: ReturnType<typeof toolTurn>[] = []) {
+async function fixture(foreground: ReturnType<typeof toolTurn>[] = [], enableLocalEnv = false) {
   const models = [{ id: "test-model" }, { id: "reviewer" }];
   const observed: string[] = [], later: string[] = [];
   let review = false, check = false, turn = 0;
   const { hub, scripted } = await createHubFixture({
-    config: { model: { subscriptionModels: { openai: models } } },
+    enableLocalEnv, config: { model: { subscriptionModels: { openai: models } } },
     scripted: { models, respond(ctx) {
       if (check) { later.push(JSON.stringify(ctx.messages)); return "new answer"; }
       if (!review) {
@@ -252,7 +252,7 @@ describe("one-time Evolver observation of Kulo publications", () => {
   });
 
   it("F7 shows a rejected command and an alternative with no task, without inferring an unresolved chat failure", async () => {
-    const f = await fixture();
+    const f = await fixture([], true);
     const verify = routing.verifyChatReadTargetEnv;
     f.scripted.setHandlers({ orchestrator: [
       () => {

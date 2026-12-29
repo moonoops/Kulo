@@ -27,8 +27,8 @@ const isLocalId = (id: string, localId: string) => id === localId || id === "loc
 
 export interface PriorUserDeviceTurn { text?: string; targetDeviceId?: string; sourceDeviceId?: string; }
 export interface NamedOrContextualEnvResolution { envId: string; source: "current" | "context"; }
-export interface ChatRoutingSignals { text?: string; targetDeviceId?: string; sourceDeviceId?: string; }
-type ErrCode = "target_device_conflict" | "source_device_ambiguous" | "browser_device_unavailable" | "read_device_mismatch" | "command_device_mismatch";
+export interface ChatRoutingSignals extends PriorUserDeviceTurn { sourceKind?: P.DeviceClientKind; }
+type ErrCode = "target_device_conflict" | "source_device_ambiguous" | "browser_device_unavailable" | "target_device_unavailable" | "read_device_mismatch" | "command_device_mismatch";
 export type DeviceMismatchGuidance = "source_free_compute" | "verify_device_and_directory";
 type Err = { ok: false; code: ErrCode; message: string; guidance?: DeviceMismatchGuidance };
 type EnvLookup = (id: string) => P.EnvNodeDescriptor | undefined;
@@ -38,8 +38,6 @@ type SkillRoutingInput = {
 };
 
 const err = (code: ErrCode, message: string): Err => ({ ok: false, code, message });
-const fallbackComputer = (getEnv: EnvLookup, localId: string, pickDefault: () => string) =>
-  isOnlineComputer(getEnv(localId)) ? localId : pickDefault();
 const AMBIGUOUS_SRC = "本轮有来自不同设备的消息，请用 kulo_dispatch 并填写对应的 source_request_id。";
 
 export function resolveNamedOrContextualEnv(i: {
@@ -146,61 +144,52 @@ export function resolveComputerEnvBinding(i: DispatchSignals & {
     if (i.proposedEnvId === i.sourceEnvId && !(i.targetScope === "hub_local" && isLocalId(i.sourceEnvId, localId))) {
       return sender(i.targetScope === "hub_local");
     }
-    if (i.proposedEnvId && !isLocalId(i.proposedEnvId, localId)) return sender(true);
+    if (i.proposedEnvId && !isLocalId(i.proposedEnvId, localId)) {
+      // The model can select a known peer for unbound work. Preserve the
+      // worker's cross-device guard, unlike a computer named by the user.
+      const peer = i.envs?.find(e => e.id === i.proposedEnvId);
+      if (i.targetScope || !isOnlineComputer(peer) || namedDispatchDevices(i.userMessage, i.envs ?? []).length) return sender(true);
+      return bound(peer.id, "pool_fallback");
+    }
+    if (i.proposedEnvId && !localReady && i.proposedEnvId !== i.sourceEnvId) return sender(true);
     return localReady ? bound(localId, "hub_local") : sender(false);
   }
   const res = i.proposedEnvId ?? (localReady ? localId : i.pickFallbackEnvId());
   return bound(res, isLocalId(res, localId) ? "hub_local" : "pool_fallback");
 }
 
+function isMobileSource(r: ChatRoutingSignals, envs: readonly P.EnvNodeDescriptor[]) {
+  return r.sourceKind ? r.sourceKind !== "computer" : envs.find(d => d.id === r.sourceDeviceId)?.executionKind === "native-device";
+}
+
 function preflightRouting(
-  routings: readonly ChatRoutingSignals[], topicTarget: string | undefined, envs: readonly P.EnvNodeDescriptor[], readMode: boolean,
+  routings: readonly ChatRoutingSignals[], topicTarget: string | undefined, envs: readonly P.EnvNodeDescriptor[], requested?: string,
 ): { ok: true; explicitTarget?: string; sourceId?: string; text?: string; bound?: string; multiSource: boolean } | Err {
   const msg = routings[0] ?? {};
-  const named = msg.text ? [...new Set(namedDispatchDevices(msg.text, envs).flat())] : [];
-  if (named.length > 1) {
-    return err("target_device_conflict", readMode ? "消息中提到多台设备，请用 kulo_dispatch 指定文件所在的设备。" : "消息中提到多台设备，请用 kulo_dispatch 明确指定执行设备。");
-  }
   const bound = msg.targetDeviceId || topicTarget;
-  const conflict = readMode ? bound : msg.targetDeviceId;
-  if (conflict && named[0] && conflict !== named[0]) {
-    return err("target_device_conflict", readMode ? "消息中指定的设备与会话选定的设备不同，请确认文件所在设备。" : "消息中指定的设备与会话选定的设备不同，请先确认目标设备。");
+  if (routings.some(r => r.targetDeviceId && r.targetDeviceId !== bound) || (topicTarget && topicTarget !== bound)) {
+    return err("target_device_conflict", "消息与会话的目标设备不一致，请核对会话选定的设备。");
+  }
+  const named = new Set(routings.flatMap(r => namedDispatchDevices(r.text, envs).flat()));
+  // A reference to the sending computer may be one of several targets.
+  // Check the model's choice against the whole set, not two competing rules.
+  for (const r of routings) {
+    if (r.sourceDeviceId && !isMobileSource(r, envs) && hasExplicitSenderReference(r.text)) named.add(r.sourceDeviceId);
+  }
+  if (named.size > 1 && !requested) {
+    return err("target_device_conflict", "涉及多台电脑，未执行。请按用户意图用 kulo_host_action(inspect) 或 kulo_dispatch 逐台指定 env_id，分别核对回执。");
+  }
+  if (requested && named.size && !named.has(requested)) {
+    return err("target_device_conflict", `请求的设备 ${requested} 与消息指定的设备 ${[...named].join(", ")} 不符，请核对 env_id。`);
+  }
+  const selected = requested || named.values().next().value;
+  if (bound && selected && bound !== selected) {
+    return err("target_device_conflict", `会话选定的设备 ${bound} 与请求的设备 ${selected} 不同，请先核对目标设备。`);
   }
   return {
-    ok: true, explicitTarget: bound || named[0], sourceId: msg.sourceDeviceId, text: msg.text, bound,
+    ok: true, explicitTarget: bound || selected, sourceId: msg.sourceDeviceId, text: msg.text, bound,
     multiSource: routings.some((r) => r.sourceDeviceId !== msg.sourceDeviceId) && !bound,
   };
-}
-
-export function preflightOrchestratorTargetEnv(i: {
-  routings: readonly ChatRoutingSignals[]; topicTargetDeviceId?: string; envs: readonly P.EnvNodeDescriptor[];
-}): { ok: true; explicitTarget?: string; sourceId?: string } | Err {
-  const pre = preflightRouting(i.routings, i.topicTargetDeviceId, i.envs, false);
-  if (!pre.ok) return pre;
-  return pre.multiSource ? err("source_device_ambiguous", AMBIGUOUS_SRC) : { ok: true, explicitTarget: pre.explicitTarget, sourceId: pre.sourceId };
-}
-
-export function resolveOrchestratorTargetEnv(i: {
-  explicitTarget?: string; sourceId?: string; projectDeviceId?: string; priorContextualComputerId?: string;
-  activeTopicBrowserEnvId?: string; getEnvDescriptor: EnvLookup; isLocalEnv: (id: string) => boolean;
-  localEnvId: string; pickDefaultEnvId: () => string;
-}): { ok: true; envId: string; descriptor: P.EnvNodeDescriptor } | Err {
-  let envId: string;
-  if (i.projectDeviceId) {
-    if (i.explicitTarget && i.explicitTarget !== i.projectDeviceId) {
-      return err("target_device_conflict", "所选设备与当前目录所在设备不同，请确认目标设备或使用 kulo_dispatch。");
-    }
-    envId = i.projectDeviceId;
-  } else if (i.explicitTarget) envId = i.explicitTarget;
-  else if (i.sourceId && !(i.isLocalEnv(i.sourceId) && !i.getEnvDescriptor(i.localEnvId))) {
-    envId = i.getEnvDescriptor(i.sourceId)?.executionKind === "native-device"
-      ? (i.priorContextualComputerId ?? i.activeTopicBrowserEnvId ?? fallbackComputer(i.getEnvDescriptor, i.localEnvId, i.pickDefaultEnvId))
-      : i.sourceId;
-  } else envId = i.pickDefaultEnvId();
-  const desc = i.getEnvDescriptor(envId);
-  return isOnlineComputer(desc)
-    ? { ok: true, envId, descriptor: desc }
-    : err("browser_device_unavailable", "目标电脑当前不在线或不支持桌面浏览器；请连接该电脑或用 kulo_dispatch 指定其他在线电脑。");
 }
 
 function summarizeCaps(descs: readonly P.EnvNodeDescriptor[], sort: boolean): { platform?: string; capabilities: string[] } {
@@ -240,21 +229,6 @@ export function resolveOrchestratorConflictSkillTarget(
 export const reconcileTopicRoutingTarget = (entryTarget: string | undefined, topicTarget: string | undefined, hasTopic: boolean) =>
   hasTopic ? (topicTarget || undefined) : (entryTarget || undefined);
 
-export function inspectChatReadTarget(i: {
-  routings: readonly ChatRoutingSignals[]; topicTargetDeviceId?: string;
-  envs: readonly P.EnvNodeDescriptor[]; environment?: string; localEnvId: string;
-}):
-  | { status: "project"; projectId: string; explicitTarget?: string }
-  | { status: "env"; explicitTarget?: string; envTargetId?: string; sourceId?: string; currentText?: string }
-  | ({ status: "error" } & Omit<Err, "ok">) {
-  const pre = preflightRouting(i.routings, i.topicTargetDeviceId, i.envs, true);
-  if (!pre.ok) return { status: "error", code: pre.code, message: pre.message };
-  if (i.environment?.startsWith("kulo-project:")) return { status: "project", projectId: i.environment.slice(13), explicitTarget: pre.explicitTarget };
-  if (pre.multiSource) return { status: "error", code: "source_device_ambiguous", message: AMBIGUOUS_SRC };
-  const envTargetId = i.environment === "node:local" ? i.localEnvId : i.environment?.startsWith("pi-env:") ? i.environment.slice(7) : undefined;
-  return { status: "env", explicitTarget: pre.explicitTarget, envTargetId, sourceId: pre.sourceId, currentText: pre.text };
-}
-
 export function resolvePriorContextualComputerId(i: {
   currentText?: string; priorUserTurns?: readonly PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
 }): string | undefined {
@@ -270,68 +244,81 @@ export function resolvePriorContextualComputerId(i: {
   return undefined;
 }
 
-export function resolveHostActionTargetEnv(i: {
-  requestedEnvId?: string; projectDeviceId?: string; messageTargetDeviceId?: string; topicTargetDeviceId?: string;
-  sourceDeviceId?: string; currentText?: string; priorUserTurns?: readonly PriorUserDeviceTurn[];
-  envs: readonly P.EnvNodeDescriptor[]; getEnvDescriptor: EnvLookup; localEnvId: string; pickDefaultEnvId: () => string;
-}): { ok: true; envId: string; descriptor: P.EnvNodeDescriptor; routedToHubFallback?: boolean } | { ok: false; message: string } {
-  const namedAll = i.currentText ? namedDispatchDevices(i.currentText, i.envs) : [];
-  const namedIds = [...new Set(namedAll.filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
-  const single = namedAll.length > 0 && namedAll.every((ids) => ids.length === 1) && namedIds.length === 1 ? namedIds[0] : undefined;
-  let envId: string | undefined;
-  let routed = false;
-  if (i.requestedEnvId?.trim()) envId = i.requestedEnvId.trim();
-  else if (i.projectDeviceId) {
-    if (single && single !== i.projectDeviceId) return { ok: false, message: "消息中指定的设备与当前目录所在设备不同，请显式传入 env_id。" };
-    envId = i.projectDeviceId;
-  } else if (i.messageTargetDeviceId || i.topicTargetDeviceId) envId = i.messageTargetDeviceId || i.topicTargetDeviceId;
-  else if (single && !hasExplicitSenderReference(i.currentText)) envId = single;
-  else {
-    const prior = resolvePriorContextualComputerId({ currentText: i.currentText, priorUserTurns: i.priorUserTurns, envs: i.envs });
-    if (prior) envId = prior;
-    else if (i.sourceDeviceId) {
-      if (i.getEnvDescriptor(i.sourceDeviceId)?.executionKind === "native-device") {
-        envId = fallbackComputer(i.getEnvDescriptor, i.localEnvId, i.pickDefaultEnvId);
-        routed = true;
-      } else envId = i.sourceDeviceId;
-    } else envId = i.pickDefaultEnvId();
+export interface ChatDeviceContext {
+  routings: readonly ChatRoutingSignals[];
+  priorUserTurns?: readonly PriorUserDeviceTurn[];
+}
+export type ChatDevicePlan = {
+  ok: true; envId: string; descriptor: P.EnvNodeDescriptor; previousReference?: string;
+  via: "project" | "selected" | "model" | "named" | "context" | "browser" | "sender" | "hub" | "default";
+} | Err;
+
+// Model choices are per-call. Never mutate the topic, authorize a directory,
+// or let a browser session or a previous tool's working directory steer a shell.
+export function planChatDevice(i: ChatDeviceContext & {
+  requestedEnvId?: string; projectDeviceId?: string; topicTargetDeviceId?: string; activeTopicBrowserEnvId?: string;
+  envs: readonly P.EnvNodeDescriptor[]; localEnvId: string; commandTrust?: P.ExecutionTrustMode; activeSettings?: boolean;
+}): ChatDevicePlan {
+  const requested = i.requestedEnvId?.trim() || undefined;
+  const pre = preflightRouting(i.routings, i.topicTargetDeviceId, i.envs, requested);
+  if (!pre.ok) return pre;
+  if (pre.multiSource && !i.projectDeviceId) return err("source_device_ambiguous", AMBIGUOUS_SRC);
+  if (i.projectDeviceId && pre.explicitTarget && pre.explicitTarget !== i.projectDeviceId) {
+    return err("target_device_conflict", `当前目录在 ${i.projectDeviceId}，与请求的设备 ${pre.explicitTarget} 不同。请核对关联目录和目标设备。`);
   }
-  const d = envId ? i.getEnvDescriptor(envId) : undefined;
-  if (!d) return { ok: false, message: `找不到执行设备 '${envId ?? ""}'。` };
-  if (!d.online) {
-    const isSender = Boolean(i.sourceDeviceId && envId === i.sourceDeviceId && !i.requestedEnvId);
-    return { ok: false, message: isSender ? `当前设备 '${d.name}' (${envId}) 执行通道离线；如需在主机执行请显式指定 env_id。` : `目标设备 '${d.name}' (${envId}) 当前离线。` };
+  const byId = (id?: string) => i.envs.find(e => e.id === id);
+  const mobile = isMobileSource(i.routings[0] ?? {}, i.envs);
+  const fixed = i.projectDeviceId || pre.explicitTarget;
+  // Desktop follow-ups get a hint, never a silent change of computer.
+  const prior = !fixed ? resolvePriorContextualComputerId({
+    currentText: pre.text, priorUserTurns: i.priorUserTurns, envs: i.envs,
+  }) : undefined;
+  if (!fixed && mobile && hasExplicitSenderReference(pre.text)) {
+    return err("target_device_conflict", "发信设备不支持电脑命令。请区分手机操作和目标电脑上的操作。");
   }
+  const sender = !mobile && pre.sourceId;
+  const context = mobile && prior;
+  const browser = mobile && i.activeTopicBrowserEnvId;
+  const target = fixed || context || browser || sender || byId(i.localEnvId)?.id;
+  const candidates = target ? [] : i.envs.filter(isOnlineComputer);
+  if (candidates.length > 1) {
+    return err("target_device_conflict", "有多台可用电脑，未执行。请根据用户意图逐台指定 env_id，目标不明时再询问。");
+  }
+  const id = target || candidates[0]?.id;
+  const d = byId(id);
+  if (!d) return err("target_device_unavailable", id
+    ? `找不到目标设备 ${id}，未执行。请检查该设备的连接。` : "当前没有可用的电脑执行环境。");
+  if (!d.online) return err("target_device_unavailable", id === sender && !i.projectDeviceId && !pre.bound && !requested
+    ? `发信电脑 ${id} 执行通道离线，未执行。请连接该电脑。` : `目标设备 ${id} 当前离线，未执行。请连接该电脑。`);
   if (d.executionKind === "native-device" || P.isWatchOsPlatform(d.platform)) {
-    return { ok: false, message: `设备 '${d.name}' 是 ${P.mobileDeviceLabel(d.platform)}，不支持电脑本机操作。` };
+    return err("target_device_unavailable", `设备 ${id} 不支持电脑操作，请核对目标设备类型。`);
   }
-  return compact({ ok: true as const, envId: d.id, descriptor: d, routedToHubFallback: routed ? true : undefined });
+  if (i.commandTrust && !i.projectDeviceId && (!d.rootDir || !isOrchestratorComputerEnvUsable(d, {
+    hubTrustMode: i.commandTrust, activeSettings: !!i.activeSettings, isLocal: d.id === i.localEnvId,
+  }))) {
+    return err("target_device_unavailable", `设备 ${id} 的执行环境或权限不可用，未执行。请检查该设备的配置。`);
+  }
+  const via = i.projectDeviceId ? "project" : pre.bound ? "selected" : requested ? "model"
+    : pre.explicitTarget && !(id === sender && hasExplicitSenderReference(pre.text)) ? "named"
+    : context ? "context" : browser ? "browser" : sender ? "sender" : id === i.localEnvId ? "hub" : "default";
+  return { ok: true, envId: d.id, descriptor: d, via, ...(prior && prior !== d.id && { previousReference: prior }) };
 }
 
 export function verifyChatReadTargetEnv(i: {
-  operation?: "bash" | "read" | "write" | "edit";
-  explicitTarget?: string; envTargetId?: string; sourceId?: string; currentText?: string;
-  priorUserTurns?: readonly PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
-  localEnvId: string; isLocalEnv: (id: string) => boolean; hasLocalEnv: boolean; environment?: string;
+  operation: "bash" | "read" | "write" | "edit";
+  explicitTarget: string; localEnvId: string; environment: string;
 }): { ok: true } | Err {
-  const ctxEnv = !i.explicitTarget && i.envTargetId
-    ? resolveNamedOrContextualEnv({ currentText: i.currentText, priorUserTurns: i.priorUserTurns, envs: i.envs, proposedEnvId: i.envTargetId })?.envId : undefined;
-  const nativeSrc = Boolean(i.sourceId && i.envs.find((e) => e.id === i.sourceId)?.executionKind === "native-device");
-  const phoneTarget = !i.explicitTarget && !ctxEnv && nativeSrc
-    ? resolvePriorContextualComputerId({ currentText: i.currentText, priorUserTurns: i.priorUserTurns, envs: i.envs }) : undefined;
-  const target = i.explicitTarget || ctxEnv
-    || (nativeSrc ? phoneTarget : i.sourceId && i.isLocalEnv(i.sourceId) && !i.hasLocalEnv ? undefined : i.sourceId);
-  const exp = target && i.isLocalEnv(target) ? "node:local" : target ? `pi-env:${target}` : undefined;
-  if (!target || i.environment === exp) return { ok: true };
+  const target = i.explicitTarget;
+  if (i.environment === P.commandEnvironmentId(target, i.localEnvId)) return { ok: true };
+  const actual = P.commandEnvironmentDeviceId(i.environment, i.localEnvId);
+  const mismatch = `目标设备 ${target}，实际绑定的设备 ${actual ?? "无法核实"}。`;
   if (i.operation === "bash") return {
     ok: false, code: "command_device_mismatch", guidance: "source_free_compute",
-    message: "当前命令环境与目标设备不一致，命令未执行。若只需对已有数据计算，可在 kulo_batch_read 中指定 sources:[] 使用无数据源的 JavaScript 沙箱。需要设备操作时，请先核对目标和可用权限。",
+    message: mismatch + "命令未执行。先核对会话目标与连接，勿换机重试。仅计算已有数据时可使用 kulo_batch_read 的 sources:[]。",
   };
   return {
     ok: false, code: "read_device_mismatch", guidance: "verify_device_and_directory",
-    message: i.operation === "write" || i.operation === "edit"
-      ? "当前环境与目标设备不一致，未修改文件。请核对目标设备及目录权限。"
-      : "当前环境与目标设备不一致，未读取文件。请核对目标设备及目录权限。",
+    message: mismatch + (i.operation === "write" || i.operation === "edit" ? "未修改文件。" : "未读取文件。") + "请核对目标设备及目录权限，勿换机重试。",
   };
 }
 
@@ -366,33 +353,26 @@ export function resolveOrchestratorDefaultCwd(i: {
 
 export function selectOrchestratorDefaultEnv(i: {
   listEnvs: () => readonly P.EnvNodeDescriptor[]; localEnvId: string; isLocalEnv: (id: string) => boolean;
-  getEnvDescriptor: EnvLookup; pickDefaultEnvId: () => string; targetCwd?: string; mainWorkspaceDir: string;
+  pickDefaultEnvId: () => string; targetCwd?: string; mainWorkspaceDir: string;
   topicTargetDeviceId?: string; activeSettings: boolean; hubTrustMode: P.ExecutionTrustMode;
-}): { candidateEnv: P.EnvNodeDescriptor; activeEnvId?: string; cwd: string; resolveLazy: (latestTrustMode: P.ExecutionTrustMode) => { envId: string; cwd: string } } | undefined {
-  const usable = (d: P.EnvNodeDescriptor | undefined, mode = i.hubTrustMode) =>
-    isOrchestratorComputerEnvUsable(d, { hubTrustMode: mode, activeSettings: i.activeSettings, isLocal: Boolean(d && i.isLocalEnv(d.id)) });
-  const onlineCount = (list: readonly P.EnvNodeDescriptor[]) => list.filter(isOnlineComputer).length;
-  const topicDesc = () => (!i.activeSettings && i.topicTargetDeviceId ? i.getEnvDescriptor(i.topicTargetDeviceId) : undefined);
-  const cwdOf = (resolvedEnvId: string | undefined, envRootDir: string | undefined, onlineComputerCount: number) =>
-    resolveOrchestratorDefaultCwd({
-      targetCwd: i.targetCwd, mainWorkspaceDir: i.mainWorkspaceDir, localEnvId: i.localEnvId,
-      resolvedEnvId, envRootDir, topicTargetDeviceId: i.topicTargetDeviceId, activeSettings: i.activeSettings, onlineComputerCount,
-    });
-  const envs = i.listEnvs(), usableEnvs = envs.filter((e) => usable(e));
-  if (!usableEnvs.length) return undefined;
-  const exp = topicDesc(), candidateEnv = exp && usable(exp) ? exp : usableEnvs[0]!;
+}): { candidateEnv: P.EnvNodeDescriptor; activeEnvId?: string; cwd: string } | undefined {
+  const usable = (d: P.EnvNodeDescriptor) => isOrchestratorComputerEnvUsable(d, {
+    hubTrustMode: i.hubTrustMode, activeSettings: i.activeSettings, isLocal: i.isLocalEnv(d.id),
+  });
+  const envs = i.listEnvs();
+  const target = !i.activeSettings && i.topicTargetDeviceId;
+  const candidates = envs.filter(d => (!target || target === d.id) && usable(d));
+  const candidateEnv = candidates[0];
+  if (!candidateEnv) return undefined;
   let defaultId: string | undefined;
   try { defaultId = i.pickDefaultEnvId(); } catch { defaultId = undefined; }
-  const defDesc = defaultId ? i.getEnvDescriptor(defaultId) : undefined;
   const active = defaultId === undefined ? undefined
-    : exp?.online && usable(exp) ? exp : defDesc?.online && usable(defDesc) ? defDesc : usableEnvs.find((e) => e.online);
+    : candidates.find(e => e.id === defaultId && e.online) ?? candidates.find(e => e.online);
   const eff = active ?? candidateEnv;
-  return {
-    candidateEnv, activeEnvId: active?.id, cwd: cwdOf(eff.id, eff.rootDir, onlineCount(envs)),
-    resolveLazy: (latestMode) => {
-      const latest = topicDesc();
-      const envId = latest?.online && usable(latest, latestMode) ? latest.id : i.pickDefaultEnvId();
-      return { envId, cwd: cwdOf(envId, i.getEnvDescriptor(envId)?.rootDir, onlineCount(i.listEnvs())) };
-    },
-  };
+  const cwd = resolveOrchestratorDefaultCwd({
+    targetCwd: i.targetCwd, mainWorkspaceDir: i.mainWorkspaceDir, localEnvId: i.localEnvId,
+    resolvedEnvId: eff.id, envRootDir: eff.rootDir, topicTargetDeviceId: i.topicTargetDeviceId,
+    activeSettings: i.activeSettings, onlineComputerCount: envs.filter(isOnlineComputer).length,
+  });
+  return { candidateEnv, activeEnvId: active?.id, cwd };
 }

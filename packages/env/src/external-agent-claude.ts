@@ -130,7 +130,7 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
   const append = ctx.developerInstructions?.trim();
   const tierOpts = claudeServiceTierOptions(serviceTier);
   const tierSettings = R.isObj(tierOpts.settings) ? tierOpts.settings : undefined;
-  const settings = iso ? { ...(tierSettings ?? {}), disableAllHooks: true } : tierSettings;
+  const settings = iso ? { ...(tierSettings ?? {}), disableAllHooks: true, autoMemoryEnabled: false } : tierSettings;
   const { extraArgs, plugins } = parseSafeClaudeExtraArgs(ctx.extraArgs, iso);
 
   const canUseTool: NonNullable<Options["canUseTool"]> = async (name, input, req) => {
@@ -154,7 +154,8 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
     settingSources: (iso ? [] : ["user", "project", "local"]) as Options["settingSources"],
     pathToClaudeCodeExecutable: executable, includePartialMessages: true,
     env: nativeAgentEnvironment("claude-code", { trustMode, blockedEnvNames }),
-    systemPrompt: { type: "preset" as const, preset: "claude_code" as const, ...(append ? { append, snapshot: true } : {}) },
+    systemPrompt: iso && append ? append
+      : { type: "preset" as const, preset: "claude_code" as const, ...(append ? { append, snapshot: true } : {}) },
     ...claudeThinkingOptions(thinkingLevel),
     ...(settings ? { settings } : {}),
     ...(iso ? { tools: [] as string[], strictMcpConfig: true } : {}),

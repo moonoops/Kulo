@@ -56,6 +56,7 @@ describe("Voice startup context injection", () => {
     expect(neutral).not.toContain("in a live voice call");
     expect(neutral).toContain(`Current local time: ${expectedTs}`);
     expect(VOICE_FALLBACK_INSTRUCTIONS).toContain("in a live call");
+    expect(VOICE_FALLBACK_INSTRUCTIONS).not.toContain("You are Kulo");
     expect(VOICE_FALLBACK_INSTRUCTIONS).not.toContain("in a live voice call");
 
     const video = buildVoiceCallInstructions({ agentName: "Kulo", liveMode: "video", personaSections: [], recalledMemory: "none" });

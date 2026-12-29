@@ -213,8 +213,10 @@ export function KuloLiveWaitRow({ live, topicKey, showProcess, bubbleMode = fals
     const id = setInterval(() => setElapsed(Math.floor((Date.now() - t0) / 1000)), 1000);
     return () => clearInterval(id);
   }, [showTimer, topicKey]);
+  const showStatus = hasAction ? !!live.retrying || showProcess : !bubbleMode;
+  const st = showStatus ? resolveLiveWaitStatus(live, { elapsedSeconds: elapsed, showProcess, language }) : null;
   if (bubbleMode) {
-    const label = hasAction ? resolveLiveWaitStatus(live, { showProcess, language }).label?.replace(/…$/, "") : null;
+    const label = st?.label?.replace(/…$/, "");
     return (
       <div ref={waitRef} className="kulo-assistant-bubble kulo-live-wait-pill">
         {bubbleSender}
@@ -225,11 +227,10 @@ export function KuloLiveWaitRow({ live, topicKey, showProcess, bubbleMode = fals
       </div>
     );
   }
-  const st = resolveLiveWaitStatus(live, { elapsedSeconds: elapsed, showProcess, language });
   return (
     <div ref={waitRef} className="flex items-center gap-2.5 py-2 text-xs text-muted">
-      <KuloThinkingIndicator decorative={Boolean(st.label)} />
-      {st.label && (
+      <KuloThinkingIndicator decorative={Boolean(st?.label)} />
+      {st?.label && (
         <span className="inline-flex min-w-0 items-baseline truncate">
           <span role="status" aria-live="polite" className="truncate">{st.label}</span>
           {st.elapsedSuffix && <span aria-hidden="true" className="shrink-0 tabular-nums">{st.elapsedSuffix}</span>}

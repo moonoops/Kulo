@@ -22,7 +22,7 @@ import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { isHomeAssistantPreDispatchError } from "../packages/hub/src/connectors/home-assistant.js";
 import { DeliveryReceiptDoc, clientDeliveryIntent, deliveryReceiptKey } from "../packages/hub/src/delivery-receipts.js";
-import { resolveHostActionTargetEnv as resolveTarget } from "../packages/hub/src/env-routing-policy.js";
+import { planChatDevice as resolveTarget } from "../packages/hub/src/env-routing-policy.js";
 import { executeApprovedHostAction as execApproved } from "../packages/hub/src/hub-host-actions.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { injectEventToolsInTx } from "../packages/hub/src/tool-surface.js";
@@ -757,17 +757,21 @@ describe("Host action authority, settlement & routing", () => {
       [[hub, mb], "local", "检查 MacMini 进程", { projectDeviceId: "macbook" }, { ok: false }],
       [[hub, mb], "local", "在 MacMini 上检查端口，然后重启 MacMini 服务", { projectDeviceId: "macbook" }, { ok: false }],
       [[hub, mb], "local", "在 MacBook 上检查端口，然后重启 MacBook 服务", {}, ok("macbook")],
-      [[hub, mb], "local", "检查 MacMini 的端口，再检查 MacBook 的端口", {}, ok("local")],
+      [[hub, mb], "local", "检查 MacMini 的端口，再检查 MacBook 的端口", {}, { ok: false, code: "target_device_conflict" }],
+      [[hub, mb], "local", "检查 MacMini 的端口，再检查 MacBook 的端口", { requestedEnvId: "macbook" }, ok("macbook")],
+      [[hub, mb], "local", "检查两个设备", { requestedEnvId: "macbook" }, ok("macbook", { via: "model" })],
+      [[hub, mb], "local", "检查两个设备", { requestedEnvId: "macbook", projectDeviceId: "local" }, { ok: false }],
+      [[hub, mb], "macbook", "检查这台电脑", { requestedEnvId: "local" }, { ok: false }],
+      [[hub, mb], "macbook", "检查 MacMini 的端口", { requestedEnvId: "macbook" }, { ok: false }],
       [[hub, mb, ph], "pixel", "再看下内存", { priorUserTurns: prior }, ok("macbook")],
       [[hub, mbOff, ph], "pixel", "再看下内存", { priorUserTurns: prior }, { ok: false, message: expect.stringContaining("当前离线") }],
       [[hub, mb], "macbook", "查一下本机端口", {}, ok("macbook")],
       [[hub, mbOff], "macbook", "查一下本机端口", {}, { ok: false, message: expect.stringContaining("执行通道离线") }],
-      [[hub, mb, ph], "pixel", "查一下后台服务", {}, ok("local", { routedToHubFallback: true })],
+      [[hub, mb, ph], "pixel", "查一下后台服务", {}, ok("local", { via: "hub" })],
     ];
     for (const [envs, sourceDeviceId, currentText, over, exp] of cases) {
       mo(resolveTarget({
-        envs, getEnvDescriptor: (id) => envs.find((e) => e.id === id),
-        localEnvId: "local", pickDefaultEnvId: () => "local", sourceDeviceId, currentText, ...over,
+        envs, localEnvId: "local", routings: [{ sourceDeviceId, text: currentText }], ...over,
       }), exp);
     }
   });

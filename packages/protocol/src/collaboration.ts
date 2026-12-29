@@ -73,11 +73,11 @@ export interface SubconsciousModelView extends SubconsciousRevisions {
 }
 
 export interface SubconsciousModelInput extends SubconsciousRevisions {
-  /** An explicit null follows the saved primary, even when currently unavailable. */
+  /** An explicit null follows the saved primary when eligible for background work. */
   assistant: TopicAssistant | null;
   thinkingLevelOverride?: ThinkingEffort | null;
-  /** Omission cannot grant permission. */
-  consent?: "grant" | "pause";
+  /** Omission requires an existing grant for the same destination. */
+  consent?: "grant";
 }
 
 /** Selection only. The Hub separately validates the installation, consent and availability.
@@ -114,7 +114,7 @@ export interface WorkspaceAgentInput {
   /** When following Kulo, omit to keep the effort or pass null to inherit again. */
   thinkingLevelOverride?: ThinkingEffort | null;
   enabled?: boolean;
-  allowBackgroundInference?: boolean;
+  allowBackgroundInference?: true;
   /** The connected model configuration shown when granting background use. */
   expectedModelRevision?: number;
   /** External clients share the roles revision. Pin it when granting Pi background access. */

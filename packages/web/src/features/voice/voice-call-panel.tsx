@@ -141,6 +141,7 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
     setTitleTruncated(Boolean(el && el.scrollWidth > el.clientWidth + 1));
   };
   const video = ended ? undefined : call.video;
+  const connecting = call.state === "connecting" || call.state === "reconnecting";
   const connectingVideo = video?.pending === "camera" && call.state === "connecting";
   const status = connectingVideo
     ? (hideConnectionStatus ? null : tr("正在连接视频通话", "Connecting video call"))
@@ -202,7 +203,7 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
                   onPress={() => onToggleVideo(source)}
                 >
                   <KuloIcon name={source === "camera" ? "video" : "screen-share"} size={22} />
-                  {requesting && <span className="kulo-voice-call-pending-ring" aria-hidden="true" />}
+                  {requesting && !connecting && <span className="kulo-voice-call-pending-ring" aria-hidden="true" />}
                 </CallButton>
               );
             })}

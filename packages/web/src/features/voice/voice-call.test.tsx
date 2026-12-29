@@ -203,14 +203,19 @@ describe("VoiceCall UI", () => {
 
     const video = { camera: true, screen: true, busy: false };
     it("lets the user cancel a pending camera without indicating an active share or losing camera icon identity", () => {
-      for (const state of ["connecting", "listening"] as const) {
+      for (const state of ["connecting", "reconnecting", "listening"] as const) {
         const html = renderPanel({ state, video: { ...video, pending: "camera", busy: true } });
         expect(html).toContain(state === "connecting" ? "正在连接视频通话" : "正在开启摄像头");
         expect(html).not.toMatch(/<video|正在共享摄像头/);
         const cancel = controlsIn(html)!.match(/<button\b[^>]*aria-label="取消开启摄像头"[^>]*>[\s\S]*?<\/button>/)?.[0];
         expect(cancel).toBeDefined();
         expect(cancel).toContain('data-requesting="true"');
-        expect(cancel).toContain("kulo-voice-call-pending-ring");
+        if (state === "listening") {
+          expect(cancel).toContain("kulo-voice-call-pending-ring");
+        } else {
+          expect(html).toContain("spinner");
+          expect(controlsIn(html)).not.toMatch(/spinner|kulo-voice-call-pending-ring/);
+        }
         expect(cancel).toContain(KULO_ICONS.video);
         expect(cancel).not.toContain(KULO_ICONS.close);
         expect(cancel).not.toMatch(/disabled=""|data-pending="true"|aria-pressed="true"/);

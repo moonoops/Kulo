@@ -234,14 +234,21 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/assistant/background-model", async (c) => {
     assertAsst(c, false, "请在 Kulo 中修改潜意识模型。", "请通过受信任的 Kulo 客户端修改潜意识模型。", false);
     const b = c.body;
-    const mode = b.mode === "auto" ? "off" : b.mode;
+    const mode = b.mode;
     const expectedRevision = b.expectedRevision;
     if (expectedRevision !== undefined && (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
       throw httpErr(400, "", "推理设置版本无效。");
     }
     const withWs = qStr(c, "includeWorkspace") === "1";
     const wrap = async (extra: Record<string, unknown>) => compact({ ...extra, snapshot: withWs ? await c.hub.getAssistantWorkspace() : undefined, ...hostFlags(c) });
-    if (mode !== "off" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "潜意识模型模式无效。");
+    // Older clients used a revision-checked off request to cancel an installation.
+    // Never translate it into disabling an existing model, even if deployment just finished.
+    const onlyIfProviderId = readNonEmptyString(b.onlyIfProviderId);
+    if (b.onlyIfProviderId !== undefined && (!onlyIfProviderId || mode !== "off")) throw httpErr(400, "", "潜意识模型连接无效。");
+    if (mode === "auto" || (mode === "off" && !onlyIfProviderId && (expectedRevision === undefined || !c.hub.ambientModel.deploying))) {
+      throw httpErr(409, "background_model_required", "请在 Agent 设置中选择可用的潜意识模型。");
+    }
+    if (mode !== "off" && mode !== "cancel-deployment" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "潜意识模型模式无效。");
     if (mode === "local-managed") {
       const adv = c.hub.ambientModel.advise();
       const engine = b.engine === "omlx" || b.engine === "ollama" ? b.engine : (adv.recommendedEngine ?? "omlx");
@@ -257,11 +264,10 @@ const router = createHubRouter<HubHttpRouteContext>([
       return wrap({ backgroundModel: await c.hub.ambientModel.deployLocalManaged({ engine, modelId, expectedRevision: pinned }) });
     }
     if (mode === "kulo-provider" && (!readNonEmptyString(b.providerId) || !readNonEmptyString(b.modelId))) throw httpErr(400, "", "请选择有效的供应商与对话模型。");
-    const onlyIfProviderId = readNonEmptyString(b.onlyIfProviderId);
-    if (b.onlyIfProviderId !== undefined && (!onlyIfProviderId || mode !== "off")) throw httpErr(400, "", "潜意识模型连接无效。");
     return wrap({
       backgroundModel: await c.hub.ambientModel.configure({
-        mode, onlyIfProviderId, expectedRevision: await c.hub.collaboration.legacyBackgroundRevision(expectedRevision, onlyIfProviderId),
+        mode: mode === "off" && !onlyIfProviderId ? "cancel-deployment" : mode, onlyIfProviderId,
+        expectedRevision: await c.hub.collaboration.legacyBackgroundRevision(expectedRevision, onlyIfProviderId),
         providerId: typeof b.providerId === "string" ? b.providerId : undefined,
         modelId: typeof b.modelId === "string" ? b.modelId : undefined,
       }),

@@ -4,14 +4,11 @@ import type { Context as Ctx } from "@earendil-works/chord/context";
 import { buildCoreStateProtectedPaths } from "@kulo/env";
 import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { chatRoutingData } from "./chat-submissions.js";
+import { chatDeviceContext, controlInputs, priorUserDeviceTurns } from "./chat-device-context.js";
 import { FAILOVER_TRUST_GUARD_FILE } from "./cluster-sync-extras.js";
 import { DEFAULT_COMPACTION_CONFIG, type KuloHubConfig } from "./config.js";
-import type { PriorUserDeviceTurn } from "./env-routing-policy.js";
 import { resolveEffectiveIdentityDir, type KuloDurableSettings as DurSet } from "./settings.js";
 import * as S from "./state.js";
-import { TurnAbortedEntry } from "./turn-aborted.js";
-import { KuloUserEntry } from "./ui-cards.js";
 
 export interface LiveSettingsReplaceResult {
   applied: boolean; oldIdentityDir: string; newIdentityDir: string;
@@ -136,14 +133,10 @@ export class TurnContextReader {
     return cv ? [...(await cv.context(x, asst == null ? undefined : { at: asst })).entries] : [];
   }
   async currentControlInputs(cid: number | undefined, x: Ctx, tid?: number) {
-    const out: D.EntryRecord[] = [];
-    for (const e of [...(await this.#entries(cid, x, tid, true))].reverse()) {
-      if (out.length && (D.AssistantEntry.is(e) || TurnAbortedEntry.is(e))) break;
-      if (!S.isRecoveryInputBoundary(e)) continue;
-      if (S.isInternalCoordinatorInputEntry(e) || S.isLegacyInternalUserEntry(e)) return out.length ? out : [e];
-      out.push(e);
-    }
-    return out;
+    return controlInputs(await this.#entries(cid, x, tid, true));
+  }
+  async deviceContext(cid: number, x: Ctx, tid: number | undefined, topic?: { targetDeviceId?: string }) {
+    return chatDeviceContext(await this.#entries(cid, x, tid, true), topic);
   }
   async currentControlInput(cid: number | undefined, x: Ctx, tid?: number) { return (await this.currentControlInputs(cid, x, tid))[0]; }
   async currentRecoveryGuard(cid: number | undefined, x: Ctx, tid?: number) {
@@ -151,14 +144,7 @@ export class TurnContextReader {
     return e && S.WorkerRecoveryEntry.is(e) ? e.data : undefined;
   }
   async recentPriorUserTurns(cid: number | undefined, x: Ctx, tid: number | undefined, excl: ReadonlySet<D.EntryId>, lim = 12) {
-    const out: PriorUserDeviceTurn[] = [];
-    for (const e of [...(await this.#entries(cid, x, tid, false))].reverse()) {
-      if (excl.has(e.id) || !KuloUserEntry.is(e) || e.data.workspaceParallel) continue;
-      const r = chatRoutingData(e);
-      out.push({ text: r.text, targetDeviceId: r.targetDeviceId || undefined, sourceDeviceId: r.source?.deviceId });
-      if (out.length >= lim) break;
-    }
-    return out;
+    return priorUserDeviceTurns(await this.#entries(cid, x, tid, false), excl, lim);
   }
 }
 

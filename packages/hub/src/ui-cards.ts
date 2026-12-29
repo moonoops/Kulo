@@ -28,7 +28,7 @@ export interface UiCardSource {
   registerDecision?: (tx: Tx, card: Card) => Promise<void>;
   registerConfirmation?: (tx: Tx, card: Card) => Promise<void>;
 }
-export interface UiAssetPublicationInput { path: string; assetId?: string; name?: string; mimeType?: string; caption?: string; ticketId?: string }
+export interface UiAssetPublicationInput { path: string; envId?: string; assetId?: string; name?: string; mimeType?: string; caption?: string; ticketId?: string }
 export interface UiDiagramPublicationInput { title: string; svg: string; fallbackText: string; caption?: string; motion?: P.DiagramMotionMode; allowGeometryWarnings?: boolean }
 export interface ContentPublicationData { speech?: P.SpeechSegment; responseId?: number; parts: P.MessagePart[]; fallbackText: string; createdAt?: number; source?: { conversationId: number; callId: string }; delivery?: AttachmentReceipt }
 export const ContentPublicationEntry = defineEntry<ContentPublicationData & JsonObject>("kulo.content_publication");

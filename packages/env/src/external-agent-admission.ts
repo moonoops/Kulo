@@ -114,7 +114,9 @@ export function checkWorkspaceAdmission(
   if (!isMb && [...live].some((l) => !isTermState(l.stored.run.state) && conflicts(l.stored, cwd, req, mbRuns))) throw new Error("Another task owns write access");
   if (sessionId && !startupErr) {
     const previous = runs.filter((i) => i.run.sessionId === sessionId && i.run.kind === binding.kind);
-    if ((!isMb || binding.kind === "codex" || projectId || req.workspaceEpoch || previous.some((i) => i.projectId || i.run.workspaceEpoch)) && !previous.some((i) =>
+    const requireOwner = !isMb || binding.kind === "codex" || req.mainBrain?.memberId || projectId || req.workspaceEpoch
+      || previous.some((i) => i.evidence?.memberId || i.projectId || i.run.workspaceEpoch);
+    if (requireOwner && !previous.some((i) =>
       matchesChatThread(i, req, executable) && i.run.taskId === taskId && i.run.quiescent === true && isTermState(i.run.state) && i.cwd === cwd && i.executable === executable &&
       i.projectId === projectId && i.directoryId === directoryId && i.grantRevision === grantRevision &&
       (i.run.workspaceEpoch ?? 0) === (req.workspaceEpoch ?? 0))) {

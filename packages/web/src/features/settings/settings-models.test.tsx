@@ -507,18 +507,18 @@ describe("configured model selection, catalog cache, modalities, legacy model co
 
   it.each<readonly [string, P.AssistantBackgroundModelStatus, boolean, string[], string[]]>([
     ["local managed running", { mode: "local-managed", engine: "omlx", modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit", running: true, revision: 4 }, true,
-      ["本机托管（oMLX）", "mlx-community/Qwen3-4B-Instruct-2507-4bit", "运行中", "停止"], ["重新启动", "切回默认"]],
+      ["本机托管（oMLX）", "mlx-community/Qwen3-4B-Instruct-2507-4bit", "运行中"], ["停止", "重试启动", "恢复", "暂停", "切回默认"]],
     ["host managed stopped", { mode: "local-managed", engine: "ollama", modelId: "qwen3:4b", running: false, error: "ollama 进程已退出", revision: 5 }, false,
-      ["主机托管（Ollama）", "未运行", "重新启动", "ollama 进程已退出"], []],
+      ["主机托管（Ollama）", "未运行", "重试启动", "ollama 进程已退出"], ["停止", "暂停", "恢复"]],
   ])("renders managed model %s", (_n, status, localHost, want, absent) => has(renderBg(status, localHost), want, absent));
 
-  it("keeps cancel-and-disable clickable while deploy job is running", () => {
+  it("offers only deployment cancellation while a job is running", () => {
     const html = renderBg({
       mode: "off", engine: "omlx", modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit", running: false, revision: 6,
       job: { id: "amb-1", operation: "deploy", status: "running", progress: "正在拉起 omlx 并加载 mlx-community/Qwen3-4B-Instruct-2507-4bit…", updatedAt: Date.now() },
     });
-    has(html, ["正在拉起 omlx", "取消并停止"]);
-    expect(html.match(/<button\b[^>]*>取消并停止<\/button>/)?.[0] ?? "").not.toContain("disabled");
+    has(html, ["正在拉起 omlx", "取消部署"], ["停止", "暂停", "恢复", "重试启动"]);
+    expect(html).toMatch(/<button\b(?![^>]*disabled)[^>]*>取消部署<\/button>/);
   });
 
   it("separates Kulo from external member clients and keeps legacy settings readable", () => {

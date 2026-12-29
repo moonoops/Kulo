@@ -8,7 +8,7 @@ import { collectVoiceReplies } from "../packages/hub/src/voice-delivery.js";
 import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "../packages/hub/src/main-brain-auto-recall.js";
 import {
-  buildMainBrainAssistantMessage, buildMainBrainDeltaContext, extractMainBrainEntryPlainText,
+  buildMainBrainAssistantMessage, buildMainBrainDeltaContext, extractMainBrainEntryPlainText, generateMainBrainFallback,
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildSafeFtsMatchQuery, isChitchatRecallQuery } from "../packages/hub/src/memory-text-tokens.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
@@ -236,6 +236,36 @@ describe("voice delegation auto-recall query cleaning", () => {
 });
 
 describe("main-brain delta sync for live voice transcripts and voice delegations", () => {
+  it("attributes call history without inventing an owner in a member chat or model handover", () => {
+    const entry = {
+      id: 1, kind: VoiceTranscriptEntry.kind, model: [],
+      data: { role: "assistant", callId: "video", video: true, text: "一只鸟", createdAt: 123 },
+    } as unknown as EntryRecord;
+    const opts = {
+      scoped: true, orderedEntries: [entry], excludeEntryIds: new Set<number>(), queuedInputEntryIds: new Set<number>(),
+      resetSession: true, envs: [], redact: (s: string) => s,
+    };
+    for (const handover of [false, true, { maxBytes: 4096, truncated: false }]) {
+      const { deltaPrefix } = buildMainBrainDeltaContext({ ...opts, handover });
+      expect(deltaPrefix).toContain("助手（视频通话）");
+      expect(deltaPrefix).not.toContain("Kulo（视频通话）");
+    }
+  });
+
+  it.each(["zh", "en"])("does not adopt the primary identity for local failure messages (%s)", async language => {
+    const completeDedicatedBackgroundJson = vi.fn().mockResolvedValue("offline");
+    await generateMainBrainFallback({
+      error: new Error("no_online_antigravity"), userMessage: "hello", language,
+      alternatives: { otherOnlineAntigravityDevices: [], otherExternalClients: [] },
+      ambientModel: {
+        status: async () => ({ mode: "local-managed", engine: "omlx", modelId: "test", running: true, revision: 1 }),
+        completeDedicatedBackgroundJson,
+      },
+    });
+    expect(completeDedicatedBackgroundJson).toHaveBeenCalledOnce();
+    expect(completeDedicatedBackgroundJson.mock.calls[0]![0].systemPrompt).not.toMatch(/你是 Kulo|You are Kulo/);
+  });
+
   it("extracts VoiceTranscriptEntry and kulo.voice.delegation cleanly in extractMainBrainEntryPlainText", () => {
     const redact = (t: string) => t.replace(/SECRET/g, "[REDACTED]");
 

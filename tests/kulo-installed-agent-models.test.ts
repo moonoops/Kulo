@@ -424,7 +424,7 @@ describe("installed Agent routing", () => {
     expect(send.mock.lastCall![1]).not.toHaveProperty("diagnosticRequestId");
   });
 
-  it("revokes the background grant on client verification or explicit pause and rejects offline devices", async () => {
+  it("revokes the background grant on client verification, aborts on revocation and rejects offline devices", async () => {
     const { hub, save, calls, connect, envs, send, agent } = await fixture();
     await save("orchestrator", choice(pi), true);
     expect(await hub.ambientModel.willUseCloudModel()).toBe(true);
@@ -449,7 +449,10 @@ describe("installed Agent routing", () => {
     });
     const blocked = expect(hub.ambientModel.completeZeroToolJson(query)).rejects.toThrow();
     await waitFor(() => !!inflight, 1000);
-    await hub.collaboration.saveAgent({ ...await agent("orchestrator"), allowBackgroundInference: false });
+    await expect(hub.collaboration.saveAgent({ ...await agent("orchestrator"), allowBackgroundInference: false }))
+      .rejects.toMatchObject({ status: 400 });
+    expect(inflight?.aborted).toBe(false);
+    await hub.ambientModel.configure({ mode: "off" });
     await blocked;
     expect(inflight?.aborted).toBe(true);
     expect(await persisted()).toMatchObject({ mode: "off", consent: "declined" });

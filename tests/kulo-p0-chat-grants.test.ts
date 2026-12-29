@@ -419,7 +419,7 @@ describe("P0 chat admission checks", () => {
     hub.uploads.bindAttachments([att], "conversation:" + cid, "local");
     const inspect = createAssetPublisher({
       cards: () => hub.uiCards, uploads: hub.uploads, projects: () => hub.projects, envManager: hub.envManager,
-      mainWorkspaceDir: grant.workspaceDir, protectedPaths: () => [], redact: (s) => s,
+      chatDevice: async () => { throw new Error("asset_id must not open a file path"); }, protectedPaths: () => [], redact: (s) => s,
     });
     const api = { conversationId: cid, callId: "inspect", snapshot: hub.harness.snapshot.bind(hub.harness) } as unknown as ToolExecutionApi;
     const input = { assetId: att.id, path: "asset:" + att.id };

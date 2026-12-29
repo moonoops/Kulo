@@ -7,13 +7,13 @@ import type { ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../../kulo-i18n";
 import { NEUTRAL_HEALTH_SUMMARY_EN, NEUTRAL_HEALTH_SUMMARY_ZH } from "../notifications/session-notification-format";
-import { makeSettings, makeTicket, makeTopic } from "../../../test/helpers/fixtures";
+import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import { CollaborationContext, type CollaborationContextValue } from "../collaboration/context";
 import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 import { TopicsSidebar } from "./topics-sidebar";
 
-const { createPresses, planPresses } = vi.hoisted(() => ({
-  createPresses: [] as Array<() => void>, planPresses: [] as Array<() => void>,
+const { createPresses, settingsPresses } = vi.hoisted(() => ({
+  createPresses: [] as Array<() => void>, settingsPresses: [] as Array<() => void>,
 }));
 vi.mock("@heroui/react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@heroui/react")>();
@@ -21,7 +21,7 @@ vi.mock("@heroui/react", async (importOriginal) => {
       if (typeof props.className === "string" && props.className.includes("kulo-navigation-create")) {
         createPresses.push(() => props.onPress?.({} as never));
       }
-      if (props["aria-label"] === "计划") planPresses.push(() => props.onPress?.({} as never));
+      if (props["aria-label"] === "设置") settingsPresses.push(() => props.onPress?.({} as never));
       return <actual.Button {...props} />;
     },
   };
@@ -34,7 +34,7 @@ const topic = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id,
 
 function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}, context: Partial<CollaborationContextValue> = {}) {
   createPresses.length = 0;
-  planPresses.length = 0;
+  settingsPresses.length = 0;
   return renderToStaticMarkup(<CollaborationContext.Provider value={{
     agents: [], available: true, reload: vi.fn(async () => {}), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(), ...context,
   }}><TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
@@ -65,28 +65,20 @@ describe("TopicsSidebar navigation", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("opens plans from the chat footer even without a quota provider and keeps the settings sidebar unchanged", () => {
+  it("keeps only the user menu and direct settings action in the chat footer", () => {
     const selectPage = vi.fn(), enterSettings = vi.fn();
     const props = { onSelectSettingsPage: selectPage, onEnterSettings: enterSettings };
-    expect(renderSidebar([], props)).toContain('aria-label="计划"');
-    expect(planPresses).toHaveLength(1);
-    planPresses[0]!();
-    expect(selectPage).toHaveBeenCalledExactlyOnceWith("schedules");
-    expect(enterSettings).not.toHaveBeenCalled();
-    expect(renderSidebar([], { ...props, settingsMode: true })).not.toContain('aria-label="计划"');
-  });
-
-  it("only shows the remaining quota trigger when an external agent is configured, directly after plans", () => {
-    expect(renderSidebar([])).not.toContain('aria-label="剩余额度"');
-    const settings = makeSettings({ externalClients: {
-      "codex:local": { id: "codex:local", kind: "codex", envId: "local", models: [], updatedAt: 1 },
-    } });
-    const html = renderSidebar([], { settings });
-    const triggers = html.match(/<button\b[^>]*aria-label="剩余额度"[^>]*>/g);
-    expect(triggers).toHaveLength(1);
-    expect(triggers?.[0]).toContain('aria-expanded="false"');
-    expect(html).toMatch(/<footer\b[^>]*>[\s\S]*?aria-label="计划"[\s\S]*?aria-label="剩余额度"[\s\S]*?<\/footer>/);
-    expect(html).not.toContain("使用统计");
+    const html = renderSidebar([], props);
+    const footer = html.match(/<footer\b[^>]*>([\s\S]*?)<\/footer>/)?.[1]!;
+    expect(footer.match(/<button\b/g)).toHaveLength(2);
+    expect(footer).toContain('aria-label="我，用户菜单"');
+    expect(footer).toContain('aria-expanded="false"');
+    expect(footer).not.toMatch(/计划|剩余额度/);
+    expect(settingsPresses).toHaveLength(1);
+    settingsPresses[0]!();
+    expect(enterSettings).toHaveBeenCalledOnce();
+    expect(selectPage).not.toHaveBeenCalled();
+    expect(renderSidebar([], { ...props, settingsMode: true })).not.toContain("用户菜单");
   });
 
   it("scopes failures and cleanup counts and renders flat pinned-first topics without groups", () => {

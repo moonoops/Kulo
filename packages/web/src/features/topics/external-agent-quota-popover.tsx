@@ -1,10 +1,9 @@
-import { useMemo, useState } from "react";
-import { Button, Chip, Meter, Popover, Separator, Skeleton, Tooltip } from "@heroui/react";
+import { Button, Chip, Meter, Popover, Separator, Skeleton } from "@heroui/react";
 import { deriveConnectedExternalClients, EXTERNAL_AGENT_QUOTA_CAPABILITY } from "@kulo/protocol";
 import type { EnvNodeDescriptor, ExternalAgentQuotaStatus, ExternalAgentQuotaWindow, ExternalClientQuotaItem, KuloSettingsView } from "@kulo/protocol";
 import { useI18n, type Translate } from "../../kulo-i18n";
 import { icon } from "./topic-row";
-import { useExternalAgentQuotas, type QuotaState } from "./use-external-agent-quotas";
+import type { QuotaState } from "./use-external-agent-quotas";
 
 const statusLabels: Record<Exclude<ExternalAgentQuotaStatus, "ok">, [string, string]> = {
   api_key_billing: ["API 按量计费", "API billing"], unauthenticated: ["未登录", "Not signed in"],
@@ -130,31 +129,13 @@ export function QuotaPanel({ view, clockOffsetMs, busy, error, refresh, showDevi
   </>;
 }
 
-function QuotaPopover({ showDevice }: { showDevice: boolean }) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const quota = useExternalAgentQuotas(open);
-  const label = t("剩余额度", "Remaining quota");
-  return <Popover isOpen={open} onOpenChange={setOpen}>
-    <Tooltip delay={350} closeDelay={0} isDisabled={open}>
-      <Button isIconOnly variant="ghost" aria-label={label}>{icon("gauge", 18)}</Button>
-      <Tooltip.Content placement="top">{label}</Tooltip.Content>
-    </Tooltip>
-    <Popover.Content placement="top start" className="w-[340px] max-w-[calc(100vw-24px)] motion-reduce:animate-none">
-      <Popover.Dialog aria-label={label} className="flex flex-col gap-3 outline-none">
-        <QuotaPanel {...quota} showDevice={showDevice} />
-      </Popover.Dialog>
-    </Popover.Content>
-  </Popover>;
-}
-
-export function ExternalAgentQuotaPopover({ settings, envs }: { settings: KuloSettingsView | null; envs: EnvNodeDescriptor[] }) {
-  const clients = useMemo(() => deriveConnectedExternalClients(settings?.blocks.roles.value, settings?.externalClients), [settings]);
+export function quotaBinding(settings: KuloSettingsView | null, envs: EnvNodeDescriptor[]) {
+  const clients = deriveConnectedExternalClients(settings?.blocks.roles.value, settings?.externalClients);
   if (!clients.length) return null;
   const scope = clients.map(c => {
     const env = envs.find(e => e.id === c.envId);
     return [c.id, c.kind, c.envId, c.updatedAt, c.verifiedAt, c.version, env?.online, env?.capabilities.includes(EXTERNAL_AGENT_QUOTA_CAPABILITY)];
   });
   const showDevice = envs.filter(e => e.executionKind !== "native-device").length > 1 || new Set(clients.map(c => c.kind)).size < clients.length;
-  return <QuotaPopover key={JSON.stringify(scope)} showDevice={showDevice} />;
+  return { key: JSON.stringify(scope), showDevice };
 }

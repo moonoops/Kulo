@@ -59,11 +59,6 @@ function replySummary(newVis: readonly P.ChatDisplayItem[], all: readonly P.Chat
   }
   return undefined;
 }
-export function isUserFacingAssistantMessage(item: P.ChatDisplayItem): boolean {
-  if (item.role !== "assistant") return false;
-  if (item.text.trim() || item.attachments?.length) return true;
-  return P.getMessageParts(item).some((p) => p.type === "markdown" ? p.text.trim().length > 0 : p.type === "code" ? p.code.trim().length > 0 : true);
-}
 /** Do not turn suppressed small talk into a wake-up digest. */
 export function isWorkReply(rows: readonly P.ChatDisplayItem[], id: number): boolean {
   const index = rows.findLastIndex(r => r.id === id);
@@ -86,7 +81,7 @@ function failureKey(live: P.LiveStreamState) {
   return `${f.taskId ?? "none"}:${f.reason}:${(f.detail ?? "").slice(0, 120)}`;
 }
 export const createTopicNotificationBaseline = (msgs: readonly P.ChatDisplayItem[], live: P.LiveStreamState): TopicNotificationBaseline => ({
-  lastVisibleAssistantId: msgs.reduce((m, x) => (isUserFacingAssistantMessage(x) && x.id > m ? x.id : m), 0),
+  lastVisibleAssistantId: P.latestAssistantReply(msgs)?.id ?? 0,
   lastFailureKey: failureKey(live),
   pendingCardIds: new Set(pendingCardsOf(msgs).map((c) => c.cardId)),
 });
@@ -97,7 +92,7 @@ export function detectMainSessionNotification(input: {
 }): { next: TopicNotificationBaseline; event: P.MainSessionNotificationEvent | null; replyEntryId?: number; decisionCardId?: string } {
   const { topicId, topicTitle, previous: prev, messages: msgs, live, redact } = input;
   if (live.busy && !live.workspaceTurns?.length) return { next: prev, event: null };
-  const visible = msgs.filter((m) => isUserFacingAssistantMessage(m) && m.id > prev.lastVisibleAssistantId);
+  const visible = msgs.filter((m) => m.id > prev.lastVisibleAssistantId && P.isUserFacingAssistantMessage(m));
   // Advance over every visible item. Only a reply/result head can complete a reply.
   const newVis = visible.filter(m => !m.speech || (m.speech.index === 0
     && m.speech.kind !== "progress" && m.speech.kind !== "followup")).sort((a, b) => a.id - b.id);

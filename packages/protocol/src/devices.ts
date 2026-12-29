@@ -152,6 +152,14 @@ export type DeviceSystemInfo = z.infer<typeof DeviceSystemInfoSchema>;
 export const isDeviceSystemInfo = (value: unknown): value is DeviceSystemInfo => DeviceSystemInfoSchema.safeParse(value).success;
 
 export type MobileDevicePlatform = "android" | "ios" | "watchos";
+// ExecutionEnv.id identifies the backend, not the chat client or a project.
+// Hub guards and Env constructors must agree on the exact same identity.
+export const commandEnvironmentId = (deviceId: string, localId: string) =>
+  deviceId === localId ? "node:local" : `pi-env:${deviceId}`;
+export const commandEnvironmentDeviceId = (id: string, localId: string) =>
+  id === "node:local" ? localId : id.startsWith("pi-env:") ? id.slice(7) || undefined : undefined;
+export const workerEnvironmentId = (deviceId: string, cwd: string) => `kulo-worker:${deviceId}:${cwd}`;
+
 export type DeviceClientKind = "computer" | MobileDevicePlatform;
 export type DeviceConnectionMode = "direct-lan" | "direct-public" | "direct-relay" | "companion-relay";
 export const isIosPlatform = (platform?: string) => platform?.trim().toLowerCase() === "ios";

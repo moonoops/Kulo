@@ -305,14 +305,17 @@ export class AmbientModelService {
     }
   }
 
-  async configure(input: { mode: "off" | "kulo-provider"; providerId?: string; modelId?: string; onlyIfProviderId?: string; expectedRevision?: number }) {
-    const pid = readNonEmptyString(input.providerId), mid = readNonEmptyString(input.modelId);
+  async configure(input: { mode: "off" | "kulo-provider" | "cancel-deployment"; providerId?: string; modelId?: string; onlyIfProviderId?: string; expectedRevision?: number }) {
+    const pid = readNonEmptyString(input.providerId), mid = readNonEmptyString(input.modelId), job = this.#job;
     // A different device can switch accounts while the removal dialog is open.
     if (input.mode === "off" && input.onlyIfProviderId !== undefined) {
       const seq = this.#opSeq, current = await this.#h.persistedConfig();
       if (seq !== this.#opSeq || current.mode !== "kulo-provider" || current.providerId !== input.onlyIfProviderId) return this.status();
     }
     if (input.expectedRevision !== undefined) this.#checkRevision(input.expectedRevision, await this.#h.persistedConfig());
+    if (input.mode === "cancel-deployment" && (!this.deploying || this.#job !== job)) {
+      throw codedError("background_model_changed", 409, "部署已结束，请刷新后重试。");
+    }
     if (input.mode === "kulo-provider") {
       if (P.isMainBrainProviderId(pid)) throw codedError("assistant_model_unavailable", 400, "请在 Kulo 的潜意识模型设置中确认客户端与授权。");
       const res = await this.#resolveProviderModel(pid, mid);
@@ -320,10 +323,9 @@ export class AmbientModelService {
     }
     const mySeq = ++this.#opSeq;
     this.#execAbort?.abort(); this.#execAbort = null;
-    if (this.#job?.status === "queued" || this.#job?.status === "running") {
-      this.#job = { ...this.#job, status: "failed", error: "已取消本地模型部署", updatedAt: Date.now() };
-    }
+    if (this.deploying) this.#job = undefined;
     await this.#stopManagedProcess();
+    if (input.mode === "cancel-deployment") { this.#h.onStatusChanged?.(); return this.status(); }
     if (this.#closed || mySeq !== this.#opSeq) return this.status();
     const prev = await this.#h.persistedConfig();
     if (this.#closed || mySeq !== this.#opSeq) return this.status();
@@ -343,7 +345,7 @@ export class AmbientModelService {
   async deployLocalManaged(input: { engine: P.AmbientLocalEngine; modelId: string; expectedRevision?: number }) {
     if (input.expectedRevision !== undefined) this.#checkRevision(input.expectedRevision, await this.#h.persistedConfig());
     if (this.#closed) throw new Error("Ambient model service is closed");
-    if (this.#job?.status === "running" || this.#job?.status === "queued") {
+    if (this.deploying) {
       throw Object.assign(new Error("本机模型正在配置中，请等待完成或先取消当前部署。"), { status: 409 });
     }
     const mySeq = ++this.#opSeq;
