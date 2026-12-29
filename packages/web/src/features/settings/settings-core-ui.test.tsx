@@ -73,18 +73,15 @@ describe("settings controls and layout accessibility", () => {
   it("renders appearance, named sections, Agents, runtime/identity, shell", () => {
     const app = ssr(<AppearanceModule />);
     cnt(app, /aria-haspopup="listbox"/g, 3);
-    cnt(app, /class="[^"]*\bkulo-settings-row\b/g, 14);
-    expect(app).toContain('aria-checked="true" aria-label="石墨 · 深色"');
-    for (const label of ["主题", "我的气泡颜色", "Agent 气泡颜色"]) {
-      expect(app).toContain(`role="radiogroup" aria-label="${label}"`);
-    }
-    for (const theme of ["雾蓝", "石墨", "松绿", "暖茶"]) {
-      for (const mode of ["浅色", "深色"]) expect(app).toContain(`aria-label="${theme} · ${mode}"`);
+    cnt(app, /class="kulo-theme-tile"/g, 5);
+    for (const theme of ["墨橙", "石墨", "雾蓝", "松绿", "暖茶"]) {
+      expect(app).toContain(`aria-label="${theme}"`);
+      expect(app).not.toContain(`>${theme}</`);
     }
     has(
       app,
-      ["主题", "石墨 · 跟随系统", "中 · 14 px", "中文", "对话样式", "气泡", "我的气泡颜色", "Agent 气泡颜色", "我的资料", "我的头像", "更换头像", "约定称呼", "自动切换形象", "系统通知"],
-      ["明暗模式", 'type="radio"', 'type="range"'],
+      ["外观模式", "跟随系统", "浅色", "深色", "主题", "气泡配色", "跟随主题", "中 · 14 px", "中文", "对话样式", "气泡", "我的资料", "我的头像", "更换头像", "约定称呼", "自动切换形象", "系统通知"],
+      ["石墨 · 跟随系统", 'type="range"'],
     );
 
     const sections = ssr(

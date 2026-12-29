@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appearanceContrast, validateAppearanceCustomization } from "@kulo/protocol";
 import { stubStorage } from "../test/helpers/fixtures";
-import { APPEARANCE_PRESETS, presetVariables } from "./appearance-presets";
+import { APPEARANCE_PRESETS, DEFAULT_PRESET, presetVariables, themeBubbles } from "./appearance-presets";
 import { applyAppearanceCustomizationToRoot, parseAppearance, resolveMode } from "./kulo-appearance";
-import { applyChatDisplayToRoot, CHAT_DISPLAY_STORAGE_KEY } from "./features/chat/chat-display-preferences";
+import { applyChatDisplayToRoot, CHAT_DISPLAY_STORAGE_KEY, DEFAULT_CHAT_DISPLAY, parseChatDisplayPreferences } from "./features/chat/chat-display-preferences";
 
 const key = "kulo:appearance";
 const bubbles = { chatStyle: "bubble", userBubbleColor: "neutral", assistantBubbleColor: "neutral" } as const;
@@ -48,7 +48,37 @@ describe("appearance presets and independent bubble colors", () => {
         }
       }
     }
-    expect(surfaces.size).toBe(4);
+    expect(surfaces.size).toBe(5);
+  });
+
+  it.each(["light", "dark"] as const)("follows each palette independently with readable text in %s", (mode) => {
+    const { root, vars } = rootFixture();
+    const legacy = parseChatDisplayPreferences({ userBubbleColor: "blue", assistantBubbleColor: "neutral" });
+    expect(DEFAULT_PRESET).toBe("ink");
+    expect(APPEARANCE_PRESETS.map(({ id }) => id)).toEqual(["ink", "graphite", "mist", "pine", "tea"]);
+    for (const { id } of APPEARANCE_PRESETS) {
+      const { user, assistant } = themeBubbles(id, mode);
+      const palette = presetVariables(id, mode);
+      for (const tone of [user, assistant]) expect(appearanceContrast(tone.bg, tone.fg)).toBeGreaterThanOrEqual(4.5);
+      for (const surface of ["--surface", "--overlay", "--field-background"]) {
+        expect(appearanceContrast(palette["--focus"]!, palette[surface]!)).toBeGreaterThanOrEqual(3);
+        expect(appearanceContrast(palette["--accent"]!, palette[surface]!)).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(appearanceContrast(palette["--kulo-action"]!, palette["--kulo-action-fg"]!)).toBeGreaterThanOrEqual(4.5);
+      applyChatDisplayToRoot(legacy, mode, root, id);
+      const mine = vars.get("--kulo-user-bubble-bg");
+      const theirs = vars.get("--kulo-assistant-bubble-bg");
+      expect(mine).toBe(mode === "light" ? "#4A6FA5" : "#3F6490");
+      applyChatDisplayToRoot({ ...legacy, assistantBubbleColor: "theme" }, mode, root, id);
+      expect(vars.get("--kulo-user-bubble-bg")).toBe(mine);
+      expect(vars.get("--kulo-assistant-bubble-bg")).toBe(assistant.bg);
+      applyChatDisplayToRoot({ ...legacy, userBubbleColor: "theme" }, mode, root, id);
+      expect(vars.get("--kulo-user-bubble-bg")).toBe(user.bg);
+      expect(vars.get("--kulo-user-bubble-selection")).toBeUndefined();
+      expect(vars.get("--kulo-assistant-bubble-bg")).toBe(theirs);
+      applyChatDisplayToRoot(DEFAULT_CHAT_DISPLAY, mode, root, id);
+      expect(vars.get("--kulo-assistant-bubble-bg")).toBe(assistant.bg);
+    }
   });
 
   it("remembers the same family on a system mode change without writing to chat preferences", async () => {
@@ -88,5 +118,8 @@ describe("appearance presets and independent bubble colors", () => {
     expect(app.getAppearanceCustomization()).toEqual(personal);
     app.applyAppearanceCustomizationToRoot(app.getAppearanceCustomization(), "light", root, saved.preset);
     expect(vars.get("--surface")).toBe(personal.palettes.light.surface);
+    expect(vars.has("--kulo-action")).toBe(false);
+    applyChatDisplayToRoot(DEFAULT_CHAT_DISPLAY, "light", root, "tea", personal);
+    expect(vars.get("--kulo-user-bubble-bg")).toBe(personal.palettes.light.default);
   });
 });

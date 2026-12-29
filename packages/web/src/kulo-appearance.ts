@@ -1,7 +1,7 @@
 /** Persisted appearance preferences shared by the workbench and its Portals. */
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import { APPEARANCE_COLOR_TOKENS, appearanceCustomizationVariables, validateAppearanceCustomization, type AppearanceCustomization } from "@kulo/protocol";
-import { DEFAULT_PRESET, isAppearancePreset, presetVariables, type AppearancePresetId } from "./appearance-presets";
+import { PRESET_CONTROL_VARS, DEFAULT_PRESET, isAppearancePreset, presetVariables, type AppearancePresetId } from "./appearance-presets";
 import "./appearance-customization.css";
 
 export type KuloModePreference = "system" | "light" | "dark";
@@ -17,7 +17,7 @@ export const CHAT_FONT_SIZE_OPTIONS = [{ value: 13, label: "小" }, { value: 14,
 
 const STORAGE_KEY = "kulo:appearance";
 const DEFAULT_APPEARANCE: KuloAppearance = { mode: "dark", chatFontSize: CHAT_FONT_SIZE.default };
-const OWNED_VARS = [...Object.values(APPEARANCE_COLOR_TOKENS), "--kulo-ui-font", "--kulo-chat-font", "--kulo-code-font", "--font-sans", "--font-mono"];
+const OWNED_VARS = [...PRESET_CONTROL_VARS, ...Object.values(APPEARANCE_COLOR_TOKENS), "--kulo-ui-font", "--kulo-chat-font", "--kulo-code-font", "--font-sans", "--font-mono"];
 const isMode = (v: unknown): v is KuloModePreference => v === "light" || v === "dark" || v === "system";
 
 function parseChatFontSize(value: unknown): number {

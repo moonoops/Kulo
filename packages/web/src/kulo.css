@@ -195,7 +195,7 @@
   --kulo-nav-entry-height: 46px;
   --kulo-nav-leading: 18px;
   --kulo-nav-avatar-gap: 10px;
-  --kulo-nav-selection: var(--surface-tertiary);
+  --kulo-nav-selection: var(--kulo-selected, var(--surface-tertiary));
 }
 .kulo-navigation-search-trigger {
   height: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); min-height: max(var(--kulo-control-height), var(--kulo-navigation-row-height));
@@ -210,7 +210,7 @@
 .kulo-sidebar :is(.kulo-personal-bot-nav-row, .kulo-topic-row):not([data-selected], [data-renaming], :hover, :focus-within, [data-menu-open]) {
   color: color-mix(in srgb, var(--foreground) 87%, var(--background));
 }
-.kulo-navigation-row[data-selected="true"], .kulo-topic-row[data-selected="true"] { background: var(--kulo-nav-selection, var(--default)); color: var(--default-foreground); }
+.kulo-navigation-row[data-selected="true"], .kulo-topic-row[data-selected="true"] { background: var(--kulo-nav-selection, var(--default)); color: var(--accent); }
 
 /* Device Identity and Topics */
 .kulo-device-name { display: inline; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -251,7 +251,7 @@
 .kulo-topic-state { display: grid; grid-template-columns: 16px 16px; align-items: center; width: 36px; height: var(--kulo-leading-body); gap: var(--kulo-space-1); color: var(--muted); }
 .kulo-topic-state[aria-hidden="true"] { display: none; }
 .kulo-topic-state-slot { display: grid; width: 16px; height: 16px; place-items: center; }
-.kulo-topic-unread { display: block; width: 4px; height: 4px; border-radius: 50%; background: var(--accent); }
+.kulo-topic-unread { display: block; width: 6px; height: 6px; border-radius: 50%; background: var(--kulo-action, var(--accent)); }
 .kulo-topic-attention { color: var(--warning-soft-foreground); font-weight: 500; font-variant-numeric: tabular-nums; }
 .kulo-topic-failure { color: var(--danger); }
 
@@ -267,7 +267,8 @@
   box-shadow: var(--kulo-composer-shadow);
   container: kulo-composer / inline-size; transition: background-color 180ms, border-color 180ms;
 }
-.kulo-composer:focus-within { background: var(--surface-tertiary); border-color: var(--kulo-control-edge); }
+.kulo-composer:focus-within { border-color: var(--focus); }
+.kulo-composer .kulo-composer-input { caret-color: var(--accent); }
 .kulo-composer[data-drag-active="true"] { border-color: var(--accent); background: var(--accent-soft); }
 .kulo-composer::after { position: absolute; inset-inline-start: calc(50% - 22px); bottom: 3px; width: 44px; height: 2px; border-radius: 2px; background: var(--focus); opacity: 0; pointer-events: none; content: ""; }
 .kulo-composer[data-keyboard-focus="true"]:has(.kulo-composer-input:focus)::after { opacity: 0.85; }

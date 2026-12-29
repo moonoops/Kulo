@@ -1,6 +1,7 @@
 import type { CSSProperties, KeyboardEvent } from "react";
+import { Radio, RadioGroup } from "@heroui/react";
 import type { AppearanceCustomization } from "@kulo/protocol";
-import { APPEARANCE_PRESETS, type AppearancePresetId } from "../../appearance-presets";
+import { APPEARANCE_PRESETS, themeBubbles, type AppearancePresetId } from "../../appearance-presets";
 import type { KuloModePreference } from "../../kulo-appearance";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -10,7 +11,6 @@ interface ColorChoice {
   name: string;
   color: string;
   ink: string;
-  secondColor?: string;
   selected: boolean;
   choose: () => void;
 }
@@ -43,13 +43,11 @@ export function AppearanceColorRow({ label, choices }: { label: string; choices:
             className="kulo-bubble-swatch"
             style={{
               "--kulo-swatch-color": item.color, "--kulo-swatch-check": item.ink,
-              "--kulo-swatch-second": item.secondColor,
             } as CSSProperties}
             onKeyDown={(event) => moveSelection(event, i, choices.length)}
             onClick={item.choose}
           >
-            {item.secondColor && <span className="kulo-swatch-split" aria-hidden="true" />}
-            {item.selected && <KuloIcon name="check" size={14} />}
+            {item.id === "theme" ? <KuloIcon name="palette" size={16} /> : item.selected && <KuloIcon name="check" size={14} />}
           </button>
         ))}
       </div>
@@ -57,33 +55,61 @@ export function AppearanceColorRow({ label, choices }: { label: string; choices:
   );
 }
 
-export function ThemeColorRow({ mode, preset, customization, onChange }: {
+export function ThemeColorRow({ mode, resolved, preset, customization, onChange }: {
   mode: KuloModePreference;
+  resolved: "light" | "dark";
   preset: AppearancePresetId;
   customization: AppearanceCustomization | null;
   onChange: (preset: AppearancePresetId | "personal", mode: KuloModePreference) => void;
 }) {
   const { t } = useI18n();
-  const palettes = APPEARANCE_PRESETS.map(({ id, zh, en, light, dark }) => ({ id, name: t(zh, en), light, dark }));
-  const all = customization
-    ? [...palettes, { id: "personal" as const, name: customization.name, ...customization.palettes }]
-    : palettes;
+  const modes = [
+    { id: "system", icon: "desktop", label: t("跟随系统", "System") },
+    { id: "light", icon: "sun", label: t("浅色", "Light") },
+    { id: "dark", icon: "moon", label: t("深色", "Dark") },
+  ] as const;
+  const palettes = APPEARANCE_PRESETS.map(({ id, zh, en, ...colors }) => ({
+    id, name: t(zh, en), colors: colors[resolved], bubbles: themeBubbles(id, resolved),
+  }));
+  const all = customization ? [...palettes, {
+    id: "personal" as const, name: customization.name, colors: customization.palettes[resolved],
+    bubbles: themeBubbles(preset, resolved, { ...customization, useDefaultColors: false }),
+  }] : palettes;
   const active = customization && !customization.useDefaultColors ? "personal" : preset;
-  const current = all.find((entry) => entry.id === active) ?? palettes[0]!;
-  const choices: ColorChoice[] = [{
-    id: "system", name: `${current.name} · ${t("跟随系统", "System")}`,
-    color: current.light.surfaceTertiary, secondColor: current.dark.surfaceTertiary, ink: "#fff",
-    selected: mode === "system", choose: () => onChange(current.id, "system"),
-  }];
-  for (const palette of all) {
-    for (const tone of ["light", "dark"] as const) {
-      const suffix = tone === "light" ? t("浅色", "Light") : t("深色", "Dark");
-      choices.push({
-        id: `${palette.id}-${tone}`, name: `${palette.name} · ${suffix}`,
-        color: palette[tone].surfaceTertiary, ink: palette[tone].foreground,
-        selected: current.id === palette.id && mode === tone, choose: () => onChange(palette.id, tone),
-      });
-    }
-  }
-  return <AppearanceColorRow label={t("主题", "Theme")} choices={choices} />;
+  const modeLabel = t("外观模式", "Appearance mode");
+  const themeLabel = t("主题", "Theme");
+  return (
+    <>
+      <div className="kulo-settings-row">
+        <span className="kulo-field-label text-sm text-foreground">{modeLabel}</span>
+        <div className="kulo-field-control kulo-mode-options">
+          <RadioGroup aria-label={modeLabel} orientation="horizontal" value={mode} className="kulo-mode-group"
+            onChange={(id) => onChange(active, modes.find((choice) => choice.id === id)!.id)}>
+            {modes.map(({ id, icon, label }) => (
+              <Radio key={id} value={id} className="kulo-mode-option">
+                <Radio.Content><KuloIcon name={icon} size={16} />{label}</Radio.Content>
+              </Radio>
+            ))}
+          </RadioGroup>
+        </div>
+      </div>
+      <div className="kulo-settings-row kulo-settings-row--palette">
+        <span className="kulo-field-label text-sm text-foreground">{themeLabel}</span>
+        <RadioGroup aria-label={themeLabel} orientation="horizontal" value={active} className="kulo-field-control kulo-theme-options"
+          onChange={(id) => onChange(all.find((choice) => choice.id === id)!.id, mode)}>
+          {all.map(({ id, name, colors, bubbles }) => (
+            <Radio key={id} value={id} aria-label={name} className="kulo-theme-option">
+              <Radio.Content>
+                <span className="kulo-theme-tile" aria-hidden="true" style={{
+                  "--rail": colors.surfaceTertiary, "--panel": colors.surface,
+                  "--chip": id === "personal" ? customization?.palettes[resolved].accent : "#FF903E",
+                  "--mine": bubbles.user.bg, "--theirs": bubbles.assistant.bg,
+                } as CSSProperties}><span /></span>
+              </Radio.Content>
+            </Radio>
+          ))}
+        </RadioGroup>
+      </div>
+    </>
+  );
 }

@@ -1,9 +1,13 @@
 /** Persisted chat display preferences (document vs adaptive bubble mode & left/right bubble tints). */
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
+import type { AppearanceCustomization } from "@kulo/protocol";
+import { DEFAULT_PRESET, themeBubbles, type AppearancePresetId } from "../../appearance-presets";
 
 export type ChatDisplayStyle = "document" | "bubble";
-export type UserBubbleColorId = "blue" | "neutral" | "green" | "indigo" | "coral" | "amber" | "graphite";
-export type AssistantBubbleColorId = "neutral" | "mist" | "warm" | "sage" | "lavender" | "rose";
+export type UserBubbleColorId = "theme" | UserBubblePresetId;
+type UserBubblePresetId = "blue" | "neutral" | "green" | "indigo" | "coral" | "amber" | "graphite";
+export type AssistantBubbleColorId = "theme" | AssistantBubblePresetId;
+type AssistantBubblePresetId = "neutral" | "mist" | "warm" | "sage" | "lavender" | "rose";
 
 export interface ChatDisplayPreferences {
   chatStyle: ChatDisplayStyle;
@@ -31,7 +35,7 @@ export interface BubbleColorPreset<Id extends string> {
   readonly dark: BubbleToneTokens;
 }
 
-export const USER_BUBBLE_PRESETS: readonly BubbleColorPreset<UserBubbleColorId>[] = [
+export const USER_BUBBLE_PRESETS: readonly BubbleColorPreset<UserBubblePresetId>[] = [
   {
     id: "blue",
     labelZh: "雾蓝",
@@ -90,7 +94,7 @@ export const USER_BUBBLE_PRESETS: readonly BubbleColorPreset<UserBubbleColorId>[
   },
 ] as const;
 
-export const ASSISTANT_BUBBLE_PRESETS: readonly BubbleColorPreset<AssistantBubbleColorId>[] = [
+export const ASSISTANT_BUBBLE_PRESETS: readonly BubbleColorPreset<AssistantBubblePresetId>[] = [
   {
     id: "neutral",
     labelZh: "中性",
@@ -144,26 +148,26 @@ export const ASSISTANT_BUBBLE_PRESETS: readonly BubbleColorPreset<AssistantBubbl
 export const CHAT_DISPLAY_STORAGE_KEY = "kulo:chat-display";
 export const DEFAULT_CHAT_DISPLAY: ChatDisplayPreferences = {
   chatStyle: "bubble",
-  userBubbleColor: "blue",
-  assistantBubbleColor: "neutral",
+  userBubbleColor: "theme",
+  assistantBubbleColor: "theme",
 };
 
-const USER_PRESET_MAP = new Map<string, BubbleColorPreset<UserBubbleColorId>>(
+const USER_PRESET_MAP = new Map<string, BubbleColorPreset<UserBubblePresetId>>(
   USER_BUBBLE_PRESETS.map((p) => [p.id, p]),
 );
-const ASSISTANT_PRESET_MAP = new Map<string, BubbleColorPreset<AssistantBubbleColorId>>(
+const ASSISTANT_PRESET_MAP = new Map<string, BubbleColorPreset<AssistantBubblePresetId>>(
   ASSISTANT_BUBBLE_PRESETS.map((p) => [p.id, p]),
 );
 
 const isChatStyle = (v: unknown): v is ChatDisplayStyle => v === "document" || v === "bubble";
-const isUserBubbleColor = (v: unknown): v is UserBubbleColorId => typeof v === "string" && USER_PRESET_MAP.has(v);
-const isAssistantBubbleColor = (v: unknown): v is AssistantBubbleColorId => typeof v === "string" && ASSISTANT_PRESET_MAP.has(v);
+const isUserBubbleColor = (v: unknown): v is UserBubbleColorId => typeof v === "string" && (v === "theme" || USER_PRESET_MAP.has(v));
+const isAssistantBubbleColor = (v: unknown): v is AssistantBubbleColorId => typeof v === "string" && (v === "theme" || ASSISTANT_PRESET_MAP.has(v));
 
-export function getUserBubblePreset(id: UserBubbleColorId): BubbleColorPreset<UserBubbleColorId> {
+export function getUserBubblePreset(id: UserBubblePresetId): BubbleColorPreset<UserBubblePresetId> {
   return USER_PRESET_MAP.get(id) ?? USER_BUBBLE_PRESETS[0]!;
 }
 
-export function getAssistantBubblePreset(id: AssistantBubbleColorId): BubbleColorPreset<AssistantBubbleColorId> {
+export function getAssistantBubblePreset(id: AssistantBubblePresetId): BubbleColorPreset<AssistantBubblePresetId> {
   return ASSISTANT_PRESET_MAP.get(id) ?? ASSISTANT_BUBBLE_PRESETS[0]!;
 }
 
@@ -186,9 +190,12 @@ export function applyChatDisplayToRoot(
   prefs: ChatDisplayPreferences,
   mode: "light" | "dark",
   root: HTMLElement,
+  preset: AppearancePresetId = DEFAULT_PRESET,
+  custom?: AppearanceCustomization | null,
 ): void {
-  const userTone = getUserBubblePreset(prefs.userBubbleColor)[mode];
-  const assistantTone = getAssistantBubblePreset(prefs.assistantBubbleColor)[mode];
+  const theme = themeBubbles(preset, mode, custom);
+  const userTone: BubbleToneTokens = prefs.userBubbleColor === "theme" ? theme.user : getUserBubblePreset(prefs.userBubbleColor)[mode];
+  const assistantTone = prefs.assistantBubbleColor === "theme" ? theme.assistant : getAssistantBubblePreset(prefs.assistantBubbleColor)[mode];
   root.dataset.chatStyle = prefs.chatStyle;
   root.dataset.userBubbleColor = prefs.userBubbleColor;
   root.dataset.assistantBubbleColor = prefs.assistantBubbleColor;
@@ -263,11 +270,13 @@ export function useChatDisplayPreferences() {
   return { ...snap, setChatStyle, setUserBubbleColor, setAssistantBubbleColor };
 }
 
-export function useSyncChatDisplayToRoot(resolvedMode: "light" | "dark"): ChatDisplaySnapshot {
+export function useSyncChatDisplayToRoot(
+  resolvedMode: "light" | "dark", preset: AppearancePresetId, custom: AppearanceCustomization | null,
+): ChatDisplaySnapshot {
   const snap = useSyncExternalStore(subscribeChatDisplayPreferences, getChatDisplayPreferences, getChatDisplayPreferences);
   useLayoutEffect(() => {
     if (typeof document === "undefined") return;
-    applyChatDisplayToRoot(snap, resolvedMode, document.documentElement);
-  }, [snap.chatStyle, snap.userBubbleColor, snap.assistantBubbleColor, resolvedMode]);
+    applyChatDisplayToRoot(snap, resolvedMode, document.documentElement, preset, custom);
+  }, [snap.chatStyle, snap.userBubbleColor, snap.assistantBubbleColor, resolvedMode, preset, custom]);
   return snap;
 }

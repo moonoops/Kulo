@@ -28,21 +28,40 @@
   transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
 }
 
-.kulo-swatch-split {
-  position: absolute;
-  inset: 0 0 0 50%;
-  z-index: -1;
-  border-radius: 0 999px 999px 0;
-  background: var(--kulo-swatch-second);
+.kulo-mode-options { display: flex; justify-content: flex-end; }
+.kulo-mode-group { display: flex; flex-direction: row; gap: 2px; padding: 3px; max-width: 100%; }
+.kulo-mode-option .radio__content {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px;
+  padding-inline: clamp(5px, 2cqi, 12px); white-space: nowrap; cursor: pointer;
 }
-
-.kulo-swatch-split + .mc-icon { mix-blend-mode: difference; }
-
-/* Include both saved personal tones alongside the built-in pairs. */
-@media (pointer: fine) {
-  .kulo-bubble-swatch-group:has(> :nth-child(10)) { gap: 6px; }
-  .kulo-bubble-swatch-group:has(> :nth-child(10)) .kulo-bubble-swatch { width: 22px; height: 22px; }
+.kulo-theme-options {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
+  gap: clamp(10px, 2.2cqi, 14px); --theme-ring: var(--accent);
 }
+.kulo-theme-option { min-width: 0; }
+.kulo-theme-option .radio__content { display: grid; width: 100%; min-width: 0; min-height: 44px; align-items: center; cursor: pointer; }
+.kulo-theme-tile {
+  display: block; position: relative; width: 100%; aspect-ratio: 1.6; border-radius: 8px;
+  background: linear-gradient(90deg, var(--rail) 26%, var(--panel) 26%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 17%, transparent);
+}
+.kulo-theme-tile > span {
+  position: absolute; left: 9%; top: 16%; width: 9%; aspect-ratio: 1; border-radius: 50%; background: var(--chip);
+}
+.kulo-theme-tile::before, .kulo-theme-tile::after {
+  content: ""; position: absolute; height: 21%; border-radius: 5px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.kulo-theme-tile::before { background: var(--mine); width: 41%; right: 9%; top: 19%; border-bottom-right-radius: 1.5px; }
+.kulo-theme-tile::after { background: var(--theirs); width: 36%; left: 35%; bottom: 23%; border-bottom-left-radius: 1.5px; }
+.kulo-theme-option[data-selected="true"] .kulo-theme-tile { outline: 2px solid var(--theme-ring); outline-offset: 2px; }
+.kulo-theme-option .radio__content[data-hovered="true"] .kulo-theme-tile {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 45%, transparent);
+}
+.kulo-theme-option:has(.radio__content[data-focus-visible="true"]) {
+  outline: 2px solid var(--focus); outline-offset: 5px; border-radius: 8px;
+}
+.kulo-mode-option:has(.radio__content[data-focus-visible="true"]) { outline: 2px solid var(--focus); outline-offset: 1px; }
 
 .kulo-bubble-swatch:hover {
   transform: scale(1.08);
@@ -94,6 +113,7 @@
 }
 
 @container kulo-settings-fields (max-width: 640px) {
+  .kulo-mode-options,
   .kulo-bubble-swatch-group,
   .kulo-user-profile-avatar-control {
     justify-content: flex-start;

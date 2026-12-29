@@ -73,8 +73,8 @@ function NavToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => 
 export const App = () => <ShortcutSaveProvider><AppShell /></ShortcutSaveProvider>;
 
 function AppShell() {
-  const { resolved: resolvedTheme } = useKuloAppearance();
-  useSyncChatDisplayToRoot(resolvedTheme);
+  const { resolved: resolvedTheme, preset, effectiveCustomization } = useKuloAppearance();
+  useSyncChatDisplayToRoot(resolvedTheme, preset, effectiveCustomization);
   const { language } = useI18n();
   const saveActive = useShortcutSaveTrigger();
   const hub = useKuloHubConnection();

@@ -101,11 +101,11 @@ describe("Plan C adaptive bubble markdown splitting & grouping", () => {
 });
 
 describe("chat display & user profile preferences", () => {
-  it("defaults to bubble mode, Morandi slate blue right bubble, and neutral left bubble", () => {
+  it("defaults to bubbles following the selected theme on both sides", () => {
     expect(parseChatDisplayPreferences(undefined)).toEqual({
       chatStyle: "bubble",
-      userBubbleColor: "blue",
-      assistantBubbleColor: "neutral",
+      userBubbleColor: "theme",
+      assistantBubbleColor: "theme",
     });
     expect(parseChatDisplayPreferences("{invalid")).toEqual(DEFAULT_CHAT_DISPLAY);
     expect(parseChatDisplayPreferences({ chatStyle: "document", userBubbleColor: "green", assistantBubbleColor: "mist" })).toEqual({
@@ -126,7 +126,7 @@ describe("chat display & user profile preferences", () => {
       },
     } as unknown as HTMLElement;
 
-    applyChatDisplayToRoot(DEFAULT_CHAT_DISPLAY, "light", root);
+    applyChatDisplayToRoot({ ...DEFAULT_CHAT_DISPLAY, userBubbleColor: "blue" }, "light", root);
     expect(dataset.chatStyle).toBe("bubble");
     expect(vars.get("--kulo-user-bubble-bg")).toBe("#4A6FA5");
     expect(vars.get("--kulo-user-bubble-fg")).toBe("#FFFFFF");

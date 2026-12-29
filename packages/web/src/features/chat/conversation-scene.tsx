@@ -11,6 +11,7 @@ import { chatDeliveryLabel, legacyInvitationCode, type ChatViewItem, type Pendin
 import { ReplySourceAction } from "./reply-status";
 import "./chat-ui.css";
 import "./conversation-outline.css";
+import "./conversation-welcome.css";
 
 export const TRANSIENT_DELIVERY_DELAY_MS = 2000;
 const isTransient = (state: SubmissionState | undefined, connected: boolean) => connected && (state === "queued" || state === "sending");
@@ -363,6 +364,8 @@ export const shouldCenterConversation = ({ empty, ready, sameConversation, wasCe
   empty: boolean; ready: boolean; sameConversation: boolean; wasCentered: boolean;
 }): boolean => empty && (ready || (sameConversation && wasCentered));
 
+const wordmarkUrl = new URL("./kulo-wordmark.svg", import.meta.url).href;
+
 export function ConversationScene({ conversationKey, empty, ready, transcript, composer, welcomeTitle, recommendations = EMPTY_RECOMMENDED_TASKS, onChooseRecommendation }: {
   conversationKey: string; empty: boolean; ready: boolean; transcript: ReactNode; composer: ReactNode;
   welcomeTitle?: string;
@@ -380,8 +383,9 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
     return () => clearTimeout(timer);
   }, [conversationKey, ready]);
   const sameConversation = prevRef.current?.key === conversationKey;
+  const hasWordmark = welcomeTitle === undefined;
   const centered = shouldCenterConversation({ empty, ready, sameConversation, wasCentered: Boolean(prevRef.current?.centered) });
-  const departing = departure === conversationKey || Boolean(sameConversation && prevRef.current?.centered && !centered && !empty);
+  const departing = departure === conversationKey && !reduced;
   useLayoutEffect(() => {
     const scene = sceneRef.current, capsule = composerRef.current;
     if (!scene || !capsule) return;
@@ -389,8 +393,11 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
     const measure = () => {
       if (!centered) return;
       const [sh, ch] = [scene.clientHeight, capsule.offsetHeight];
-      const targetTop = Math.min(Math.max((headingRef.current?.offsetHeight ?? 0) + 32, sh * 0.44 - ch / 2), Math.max(0, sh - ch));
-      capsule.style.setProperty("--kulo-intro-offset", `${Math.min(0, targetTop - (sh - ch))}px`);
+      const room = Math.max(0, sh - ch);
+      if (hasWordmark) headingRef.current?.style.setProperty("--kulo-intro-room", `${room}px`);
+      const heading = headingRef.current?.offsetHeight ?? 0;
+      const targetTop = hasWordmark ? (room + heading) / 2 : Math.max(heading + 32, sh * 0.44 - ch / 2);
+      capsule.style.setProperty("--kulo-intro-offset", `${Math.min(0, targetTop - room)}px`);
       prevRef.current = { key: conversationKey, centered: true, top: capsule.getBoundingClientRect().top };
     };
     const animations: Animation[] = [];
@@ -414,10 +421,10 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
       clearTimeout(finishTimer);
       animations.forEach((a) => a.cancel());
     };
-  }, [conversationKey, centered, empty, reduced]);
+  }, [conversationKey, centered, empty, reduced, hasWordmark]);
 
   return (
-    <div ref={sceneRef} className="kulo-conversation-scene" data-intro={centered || undefined}>
+    <div ref={sceneRef} className="kulo-conversation-scene" data-intro={centered || undefined} data-wordmark={(hasWordmark && (centered || departing)) || undefined}>
       <div ref={transcriptRef} className="kulo-conversation-transcript" data-kulo-navigation-key={conversationKey} data-kulo-navigation="content" data-kulo-navigation-ready={ready} aria-busy={!ready || undefined}>
         {!ready && loadingKey === conversationKey && (
           <div className="kulo-conversation-loading" role="status" aria-label={t("加载对话", "Loading conversation")}>
@@ -431,7 +438,9 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
       <div ref={composerRef} className="kulo-conversation-composer">
         {(centered || departing) && (
           <div ref={headingRef} className="kulo-conversation-welcome" data-kulo-navigation-key={conversationKey} data-exiting={!centered || undefined} aria-hidden={!centered || undefined}>
-            <h2 className="kulo-page-title">{welcomeTitle ?? t("今天想一起做点什么？", "What shall we work on today?")}</h2>
+            <h2 className="kulo-page-title">
+              {welcomeTitle ?? <img className="kulo-conversation-wordmark" src={wordmarkUrl} alt="Kulo" draggable={false} />}
+            </h2>
           </div>
         )}
         {composer}

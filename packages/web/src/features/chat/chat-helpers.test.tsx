@@ -629,15 +629,17 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
     [true, false, true, true, true], [true, false, false, true, false]] as const)
     .forEach(([empty, ready, sameConversation, wasCentered, exp]) =>
       eq(center({ empty, ready, sameConversation, wasCentered }), exp));
-  const sn = (empty: boolean, ready: boolean) => render(
-    <ConversationScene conversationKey="t1" empty={empty} ready={ready} transcript={<div>消息</div>}
+  const sn = (empty: boolean, ready: boolean, welcomeTitle?: string) => render(
+    <ConversationScene conversationKey="t1" empty={empty} ready={ready} welcomeTitle={welcomeTitle} transcript={<div>消息</div>}
       composer={<textarea aria-label="输入" defaultValue="草稿" />} onChooseRecommendation={noop} />,
   );
-  const W = "今天想一起做点什么？";
+  const mark = "kulo-conversation-wordmark";
   const sEmpty = sn(true, true);
-  ok(sEmpty, [W], ["推荐任务", "查看当前在线节点"]);
-  eq([sEmpty.match(/<textarea\b/g)?.length, sn(true, false).includes(W),
-    sn(false, true).includes(W),
+  ok(sEmpty, [mark, 'alt="Kulo"', 'draggable="false"', "kulo-wordmark.svg"],
+    ["今天想一起做点什么？", "kulo-chat-cat-avatar", "推荐任务", "查看当前在线节点"]);
+  ok(sn(true, true, "想和 Pixel 聊点什么？"), ["想和 Pixel 聊点什么？"], [mark]);
+  eq([sEmpty.match(/<textarea\b/g)?.length, sn(true, false).includes(mark),
+    sn(false, true).includes(mark),
     render(<RecommendedTasks onChoose={noop} />)], [1, false, false, ""]);
   ok(render(<RecommendedTasks tasks={[{ id: "1", title: "整理需求",
     prompt: "转待办" }]} onChoose={noop} />),

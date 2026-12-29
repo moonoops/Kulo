@@ -1,5 +1,5 @@
 import { useState, type ComponentProps, type ReactNode } from "react";
-import { Button } from "@heroui/react";
+import { Button, Disclosure } from "@heroui/react";
 import type { KuloSettingsView } from "@kulo/protocol";
 import { syncPresentationAvatar } from "../../components/avatar-sync";
 import { isCatAppearance } from "../../components/cat-catalog";
@@ -48,6 +48,7 @@ export function AppearanceModule({ settings, connected = true, deliveryScope, on
     chatStyle, userBubbleColor, assistantBubbleColor,
     setChatStyle, setUserBubbleColor, setAssistantBubbleColor, error: chatDisplayError,
   } = useChatDisplayPreferences();
+  const followsTheme = userBubbleColor === "theme" && (chatStyle === "document" || assistantBubbleColor === "theme");
   const [previewUserName, setPreviewUserName] = useState<string | undefined>();
   const [profileDirty, setProfileDirty] = useState(false);
   const [quietDirty, setQuietDirty] = useState(false);
@@ -104,11 +105,26 @@ export function AppearanceModule({ settings, connected = true, deliveryScope, on
         {sel(t("语言", "Language"), language, LANGUAGE_OPTIONS, onLang)}
         {sel(t("对话字号", "Chat font size"), String(chatFontSize), fontOpts, (v) => setChatFontSize(Number(v)))}
         {sel(t("对话样式", "Chat style"), chatStyle, biOpts(CHAT_STYLES), setChatStyle)}
-        <ThemeColorRow mode={mode} preset={preset} customization={cust} onChange={setTheme} />
-        <UserBubbleColorRow value={userBubbleColor} resolvedTheme={resolved} onChange={setUserBubbleColor} />
-        {chatStyle === "bubble" && (
-          <AssistantBubbleColorRow value={assistantBubbleColor} resolvedTheme={resolved} onChange={setAssistantBubbleColor} />
-        )}
+        <ThemeColorRow mode={mode} resolved={resolved} preset={preset} customization={cust} onChange={setTheme} />
+        <Disclosure>
+          <Disclosure.Heading>
+            <Disclosure.Trigger aria-label={t("气泡配色", "Bubble colors")} className="kulo-settings-list-row w-full cursor-pointer justify-between text-sm font-normal">
+              {t("气泡配色", "Bubble colors")}
+              <span className="flex items-center gap-2 text-muted">
+                {followsTheme ? t("跟随主题", "Follow theme") : t("自定义", "Custom")}
+                <Disclosure.Indicator />
+              </span>
+            </Disclosure.Trigger>
+          </Disclosure.Heading>
+          <Disclosure.Content>
+            <Disclosure.Body>
+              <UserBubbleColorRow value={userBubbleColor} resolvedTheme={resolved} onChange={setUserBubbleColor} />
+              {chatStyle === "bubble" && (
+                <AssistantBubbleColorRow value={assistantBubbleColor} resolvedTheme={resolved} onChange={setAssistantBubbleColor} />
+              )}
+            </Disclosure.Body>
+          </Disclosure.Content>
+        </Disclosure>
       </>, <>
         <ChatDisplayPreview chatStyle={chatStyle} agentName={agentName} userNameOverride={previewUserName} />
         {appearanceError && <p className="text-sm text-danger" role="alert">{appearanceError}</p>}

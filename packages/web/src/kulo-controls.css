@@ -26,7 +26,8 @@
   .kulo-ui :is(.kulo-cat-picker-trigger, .kulo-cat-picker-choice) { border-radius: 50%; }
   .kulo-ui .kulo-agent-profile-overview { border-radius: var(--kulo-list-radius); }
   .kulo-ui .kulo-settings-navigation-item[aria-current="page"] {
-    --button-bg: var(--surface-tertiary); --button-bg-hover: var(--surface-tertiary); border-color: transparent;
+    --button-bg: var(--kulo-selected, var(--surface-tertiary)); --button-bg-hover: var(--button-bg);
+    --button-fg: var(--accent); border-color: transparent;
   }
   .kulo-ui .kulo-agent-profile[data-calling="true"] .kulo-agent-profile-overview { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
   .kulo-ui .kulo-composer-control {
@@ -36,6 +37,11 @@
     --button-fg: color-mix(in srgb, var(--foreground) 88%, var(--surface));
     border: 1px solid color-mix(in srgb, var(--foreground) 4%, transparent);
     --tw-shadow: 0 1px 2px color-mix(in srgb, var(--background) 10%, transparent);
+  }
+  .kulo-ui :is(.kulo-composer-call, .kulo-composer-send:not(.kulo-composer-control)):not(.button--danger, [data-disabled="true"]) {
+    --button-bg: var(--kulo-action, var(--accent)); --button-fg: var(--kulo-action-fg, var(--accent-foreground));
+    --button-bg-hover: color-mix(in srgb, var(--button-bg) 93%, var(--button-fg));
+    --button-bg-pressed: color-mix(in srgb, var(--button-bg) 86%, var(--button-fg)); border-color: transparent;
   }
   .kulo-ui .kulo-voice-call-circle:not(.button--danger) {
     --button-bg: color-mix(in oklab, var(--foreground) 8%, var(--surface-tertiary));
@@ -60,12 +66,22 @@
   .kulo-ui .number-field__decrement-button { border-width: 0; border-inline-end-width: 1px; }
   .kulo-ui .switch {
     --switch-control-bg: var(--surface-tertiary); --switch-control-bg-hover: color-mix(in oklab, var(--foreground) 8%, var(--surface-tertiary));
-    --switch-control-bg-pressed: var(--switch-control-bg-hover); --switch-control-bg-checked: var(--foreground);
-    --switch-control-bg-checked-hover: color-mix(in oklab, var(--foreground) 88%, var(--surface)); --accent: var(--foreground);
-    --accent-foreground: var(--surface);
+    --switch-control-bg-pressed: var(--switch-control-bg-hover); --switch-control-bg-checked: var(--kulo-action, var(--accent));
+    --switch-control-bg-checked-hover: color-mix(in oklab, var(--switch-control-bg-checked) 88%, var(--surface));
   }
+  .kulo-ui .switch[data-selected="true"] .switch__thumb { background-color: var(--kulo-action-fg, var(--accent-foreground)); }
   .kulo-ui .switch:not([data-selected="true"], [aria-checked="true"], [data-disabled="true"], [aria-disabled="true"]) .switch__thumb { background-color: var(--foreground); }
   .kulo-ui :is(.radio, .checkbox) { --accent: var(--foreground); --accent-hover: color-mix(in oklab, var(--foreground) 88%, var(--surface)); --accent-foreground: var(--surface); }
+  .kulo-ui .kulo-mode-group {
+    --mode-accent: var(--accent); background: var(--segment); border-radius: var(--kulo-control-radius);
+  }
+  .kulo-ui .kulo-mode-option { color: var(--muted); border-radius: calc(var(--kulo-control-radius) - 2px); }
+  .kulo-ui .kulo-mode-option .radio__content { color: inherit; }
+  .kulo-ui .kulo-mode-option:has(.radio__content[data-hovered="true"]) { color: var(--foreground); }
+  .kulo-ui .kulo-mode-option[data-selected="true"] {
+    color: var(--mode-accent); background: var(--kulo-selected, var(--surface));
+    box-shadow: inset 0 0 0 1px var(--kulo-selected-line, var(--border));
+  }
   .kulo-ui :is(.kulo-list-surface, .kulo-settings-list, .kulo-mention-choices, .table-root, .kulo-search-plan-list, .alert) {
     border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); background: var(--kulo-list-background);
     box-shadow: var(--kulo-list-shadow);

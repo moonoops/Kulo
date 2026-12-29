@@ -19,17 +19,21 @@ import "./chat-display-settings.css";
 
 function BubbleColorSwatchRow<Id extends string>({ label, value, presets, resolvedTheme, onChange }: {
   label: string;
-  value: Id;
+  value: Id | "theme";
   presets: readonly BubbleColorPreset<Id>[];
   resolvedTheme: "light" | "dark";
-  onChange: (next: Id) => void;
+  onChange: (next: Id | "theme") => void;
 }) {
   const { t } = useI18n();
-  return <AppearanceColorRow label={label} choices={presets.map((preset) => ({
+  const follow = {
+    id: "theme", name: t("跟随主题", "Follow theme"), color: "var(--surface)", ink: "var(--accent)",
+    selected: value === "theme", choose: () => onChange("theme"),
+  };
+  return <AppearanceColorRow label={label} choices={[follow, ...presets.map((preset) => ({
     id: preset.id, name: t(preset.labelZh, preset.labelEn),
     color: preset.swatch[resolvedTheme], ink: preset[resolvedTheme].fg,
     selected: preset.id === value, choose: () => onChange(preset.id),
-  }))} />;
+  }))]} />;
 }
 
 export function UserBubbleColorRow({

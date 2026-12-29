@@ -10,6 +10,7 @@
   grid-column: 2; grid-row: 1; width: 100%; min-width: 0; max-width: none;
 }
 .kulo-settings-row > :is(.description, .field-error) { grid-column: 2; min-width: 0; }
+.kulo-settings-row--palette { --kulo-settings-control-width: 476px; }
 .kulo-settings-row--number > :is(.number-field__group, .kulo-field-control) { width: min(100%, var(--kulo-settings-number-width)); justify-self: end; }
 .kulo-settings-row--choice > .select__trigger { width: fit-content; max-width: 100%; justify-self: end; }
 .kulo-settings-row--toggle { grid-template-columns: minmax(0, 1fr) auto; }
