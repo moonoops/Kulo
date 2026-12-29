@@ -38,6 +38,7 @@ export const CLUSTER_PUSH_V2_CAPABILITY = "push-v2";
 export const CLUSTER_KULO_CLOUD_P2P_CAPABILITY = "kulo-cloud-p2p-v1";
 export const CLUSTER_ENCRYPTED_SQLITE_CAPABILITY = "encrypted-sqlite-v1";
 export const BUILTIN_MEMORY_FAILOVER_PAUSE_FILE = "memory.sqlite.failover-paused";
+export const FAILOVER_TRUST_GUARD_FILE = "failover-trust-guard.json";
 export const APNS_HEALTH_MANIFEST_RESOURCE = `manifest:${CLUSTER_APNS_HEALTH_CAPABILITY}`;
 export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([
   CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,

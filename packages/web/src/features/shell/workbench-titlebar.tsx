@@ -41,9 +41,9 @@ const DangerBanner = ({ title, action, children }: { title?: string; action?: Re
 
 export function ConversationBanners(p: {
   settingsMode: boolean; projectedTicketId?: string; topBannerError: { desc: FriendlyErrorDescriptor } | null;
-  orphanedSubmission?: PendingSubmissionBackup; failedTaskSubmission?: PendingSubmissionBackup;
+  failedTaskSubmission?: PendingSubmissionBackup;
   outboxReady: boolean; viewingHistory: boolean; onOpenModelSettings: () => void; onClearTopError: () => void;
-  onRecoverOrphan: () => void; onRecoverTask: () => void; onRetryTask: () => void; onJumpToLatest: () => void;
+  onRecoverTask: () => void; onRetryTask: () => void; onJumpToLatest: () => void;
 }) {
   useI18n();
   if (p.settingsMode) return null;
@@ -56,12 +56,6 @@ export function ConversationBanners(p: {
             <Button size="sm" variant="ghost" onPress={p.onClearTopError}>{t("关闭", "Close")}</Button>
           </>
         )}>{p.topBannerError.desc.hint}</DangerBanner>
-      )}
-      {p.orphanedSubmission && !p.projectedTicketId && (
-        <DangerBanner action={<Button size="sm" variant="secondary" onPress={p.onRecoverOrphan}>{t("恢复到当前对话", "Restore to this chat")}</Button>}>
-          <span className="block text-xs">{p.orphanedSubmission.error || t("原话题已不可用", "The original topic is unavailable")}</span>
-          <p className="truncate text-sm">{p.orphanedSubmission.rawUserText || p.orphanedSubmission.draftAttachments[0]?.name}</p>
-        </DangerBanner>
       )}
       {!p.topBannerError && p.failedTaskSubmission && (
         <DangerBanner action={(
@@ -111,6 +105,10 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
   const [botEditOpen, setBotEditOpen] = useState(false);
   const inPersonalBot = !settingsMode && !projectedTicketId && Boolean(personalBotTitle);
   const inConv = !settingsMode && !projectedTicketId && !inPersonalBot;
+  const settingsLabel = t("设置", "Settings");
+  const newItemLabel = t("新建", "New item");
+  const pinLabel = activeTopic?.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin");
+  const archiveLabel = activeTopic?.archived ? t("恢复", "Restore") : t("归档", "Archive");
   return (
     <div className="kulo-workbench-header">
       {projectedTicketId && !settingsMode && (
@@ -170,24 +168,25 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
       {inConv && activeTopic && !activeTopic.master && !direct && group?.kind !== "direct" && (
         <Dropdown>
           <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("话题操作", "Topic actions")}><KuloIcon name="more-vert" size={20} /></Button>
-          <Dropdown.Popover placement="bottom end">
+          <Dropdown.Popover placement="bottom end" className="min-w-28">
             <Dropdown.Menu aria-label={t("话题操作", "Topic actions")} onAction={(key) => {
               if (key === "edit") editTopic(activeTopic.id);
               else if (key === "item") editTopic(undefined, activeTopic.id);
               else if (key === "pin") void p.onPatchTopic(activeTopic.id, { pinned: !activeTopic.pinned });
               else if (key === "archive") void p.onPatchTopic(activeTopic.id, { archived: !activeTopic.archived });
             }}>
-              {!p.isLocalTopic && !activeTopic.archived && <Dropdown.Item id="edit" textValue={t("话题设置", "Topic settings")}>
-                <KuloIcon name="settings" size={16} /><Label>{group?.kind === "item" ? t("事项设置", "Item settings") : t("话题设置", "Topic settings")}</Label>
+              {!p.isLocalTopic && !activeTopic.archived && <Dropdown.Item id="edit" textValue={settingsLabel}
+                aria-label={group?.kind === "item" ? t("事项设置", "Item settings") : t("话题设置", "Topic settings")}>
+                <KuloIcon name="settings" size={16} /><Label>{settingsLabel}</Label>
               </Dropdown.Item>}
-              {group?.kind === "topic" && !activeTopic.archived && <Dropdown.Item id="item" textValue={t("新建事项", "New item")}>
-                <KuloIcon name="add" size={16} /><Label>{t("新建事项", "New item")}</Label>
+              {group?.kind === "topic" && !activeTopic.archived && <Dropdown.Item id="item" textValue={newItemLabel} aria-label={t("新建事项", "New item")}>
+                <KuloIcon name="add" size={16} /><Label>{newItemLabel}</Label>
               </Dropdown.Item>}
-              <Dropdown.Item id="pin" textValue={activeTopic.pinned ? t("取消置顶", "Unpin") : t("置顶话题", "Pin topic")}>
-                <KuloIcon name="pin" size={16} /><Label>{activeTopic.pinned ? t("取消置顶", "Unpin") : t("置顶话题", "Pin topic")}</Label>
+              <Dropdown.Item id="pin" textValue={pinLabel}>
+                <KuloIcon name="pin" size={16} /><Label>{pinLabel}</Label>
               </Dropdown.Item>
-              <Dropdown.Item id="archive" textValue={activeTopic.archived ? t("恢复话题", "Restore topic") : t("归档话题", "Archive topic")}>
-                <KuloIcon name={activeTopic.archived ? "unarchive" : "archive"} size={16} /><Label>{activeTopic.archived ? t("恢复话题", "Restore topic") : t("归档话题", "Archive topic")}</Label>
+              <Dropdown.Item id="archive" textValue={archiveLabel}>
+                <KuloIcon name={activeTopic.archived ? "unarchive" : "archive"} size={16} /><Label>{archiveLabel}</Label>
               </Dropdown.Item>
             </Dropdown.Menu>
           </Dropdown.Popover>

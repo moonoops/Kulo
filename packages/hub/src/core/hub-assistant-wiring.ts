@@ -33,7 +33,8 @@ import type { OngoingTasks } from "../ongoing-tasks.js";
 import { PROACTIVE_WAKE_MAX_TURNS } from "../run-health-policy.js";
 import { resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
 import * as S from "../settings.js";
-import { agentSelection, safeBackground, storeBackground } from "../specialist-models.js";
+import { storeBackground } from "../specialist-models.js";
+import { authorizedBackground, subconsciousChoice } from "../subconscious-model.js";
 import type { SpecialistServices } from "../specialist-services.js";
 import { KuloStateDoc } from "../state.js";
 import { SubconsciousTendingDoc } from "../subconscious-tending.js";
@@ -155,15 +156,18 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       if (main.mainBrain || !main.defaultModel) return undefined;
       return { provider: main.defaultProvider?.trim() || providerId, modelId: main.defaultModel };
     },
-    persistedConfig: async () => safeBackground(live(), (await snapAsst())?.backgroundModel),
+    persistedConfig: async () => {
+      const [st, doc] = await Promise.all([harness.snapshot(KuloStateDoc, BG), snapAsst()]);
+      return st ? authorizedBackground(st, live(), doc?.backgroundModel) : { mode: "off", revision: doc?.backgroundModel.revision ?? 1 };
+    },
     orchestrator: async () => {
       const state = await harness.snapshot(KuloStateDoc, BG);
-      return state && agentSelection(state, live(), "orchestrator");
+      return state && subconsciousChoice(state, live());
     },
     onNeedsConsent: () => _rt.specialists?.offerBackground(),
     onUsage: (usage) => recordBackgroundUsage(harness, usage, models.getProvider(usage.provider)?.name).catch(logErr("[KuloUsage]")),
     saveConfig: async (next) => {
-      await harness.commit(tx => storeBackground(tx, next), BG);
+      await harness.commit(tx => storeBackground(tx, next, selection => rt._rt.topics.collaboration.pinLegacyBackground(tx, selection)), BG);
       await _rt.specialists?.bindingChanged();
     },
   });

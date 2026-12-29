@@ -23,6 +23,7 @@ const LINUX_LIBS = /^(?:linux-vdso\.so|ld-linux|lib(?:c|m|dl|pthread|rt|stdc\+\+
 const COMMON_FILES = ["dist/main.js", "dist/shell.js", "dist/runtime.js", "web/dist/index.html", "assets/kulo-icon.png"];
 const CLEANUP_BIN = "macos-worker-cleanup", CLEANUP_META = "kulo-cleanup-runtime.json", CLN = "救援清理程序", MOD = "手机连接模块";
 const IGNORED_PNPM = ["dev", "production", "dedupePeerDependents", "dedupeInjectedDeps", "enableGlobalVirtualStore", "nodeLinker"];
+const PACKAGED_STORAGE_FORMAT = "protected-sqlite-v1";
 export const TRAY_TEMPLATES = ["", "@2x"].map((s) => `assets/kulo-trayTemplate${s}.png`);
 export const TRAY_BADGES = ["light", "dark"].flatMap((t) => ["", "@2x"].map((s) => `assets/kulo-tray-badge-${t}${s}.png`));
 const TRAY_THEMED = ["light", "dark"].flatMap((t) => ["", "@2x"].map((s) => `assets/kulo-tray-${t}${s}.png`));
@@ -77,11 +78,21 @@ const isCleanHttps = (u) => u.protocol === "https:" && !u.username && !u.passwor
 const readOpt = (f) => fs.readFile(f, "utf8").catch((e) => (e.code === "ENOENT" ? null : Promise.reject(e)));
 const buildId = async (root, src) => ({
   ...(src.commit ? { sourceCommit: src.commit } : {}),
-  sourceTreeHash: src.treeHash, dependencyLockHash: await sha256File(join(root, "pnpm-lock.yaml")),
+  sourceTreeHash: src.treeHash, dependencyLockHash: await lockDigest(root),
 });
 const assertNoLinkFile = async (f, max, msg) => {
   const s = await fs.lstat(f); check(s.isFile() && !s.isSymbolicLink() && s.size <= max, msg); return s;
 };
+async function lockDigest(root) {
+  const file = join(root, "pnpm-lock.yaml"), msg = "构建锁文件必须是未被替换的普通文件。";
+  const st = await assertNoLinkFile(file, 16 * 1024 ** 2, msg);
+  const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const now = await handle.stat();
+    check(now.isFile() && now.nlink === 1 && now.dev === st.dev && now.ino === st.ino && now.size === st.size, msg);
+    return createHash("sha256").update(await handle.readFile()).digest("hex");
+  } finally { await handle.close(); }
+}
 const assertDirNoLink = (s, msg) => check(s.isDirectory() && !s.isSymbolicLink(), msg);
 async function walkDir(dir, fn) {
   for (const e of await fs.readdir(dir, { withFileTypes: true })) {
@@ -153,9 +164,27 @@ export async function createBuildIdentity(srcRoot = workspaceRoot) {
   return buildId(root, await (await loadCustomSrc()).customizationSourceIdentity(root));
 }
 
+// This small file lives inside the existing release inventory. The adjacent
+// runtime/bundle.json is useful to the launcher but is not a release pin.
+export async function writeBuildInputs(appDir, root, { source, inputs }) {
+  const id = await buildId(root, source);
+  check(inputs.formatVersion === 1 && inputs.dependencyLockHash === id.dependencyLockHash &&
+    /^[a-f0-9]{64}$/.test(inputs.sourceInputsHash) && /^[a-f0-9]{64}$/.test(id.sourceTreeHash) &&
+    Number.isSafeInteger(inputs.fileCount) && inputs.fileCount > 0, "构建输入不完整或锁文件在打包期间发生变化。");
+  await writeLine(join(appDir, "kulo-build-inputs.json"), {
+    formatVersion: 1, sourceTreeHash: id.sourceTreeHash, sourceInputsHash: inputs.sourceInputsHash,
+    dependencyLockHash: id.dependencyLockHash, fileCount: inputs.fileCount,
+  }, { flag: "wx" });
+  return id;
+}
+
 export async function finalizePackagedRelease(appDir, runtimeDir, opts) {
   const rec = await importPkg(join(appDir, "package.json"), "@kulo/recovery");
-  const rel = await rec.createReleaseManifest(appDir, opts);
+  const rel = await rec.createReleaseManifest(appDir, {
+    ...opts,
+    storageFormat: PACKAGED_STORAGE_FORMAT,
+  });
+  check(rel.storageFormat === PACKAGED_STORAGE_FORMAT, "打包的恢复组件未能记录存储格式，已停止生成制品。");
   await rec.writeReleaseManifest(appDir, rel);
   for (const f of ["kulo-release.json", "kulo-release.identity.json"]) await safeChmod(join(appDir, f), 0o644);
   const bf = join(runtimeDir, "bundle.json");
@@ -658,13 +687,12 @@ export async function preparePackagedStage(appDir, runtimeDir, opts) {
   const nodePath = await portableNode(runtimeDir, { platform });
   await prepareRecoveryRuntime(appDir, runtimeDir, { platform });
   const manifest = await readJson(join(desktopRoot, "package.json")), helpers = await loadCustomSrc();
-  let src;
+  const prepared = await helpers.packageBuildSource(workspaceRoot, archiveSource ? join(appDir, "kulo-source.json.gz") : undefined, manifest.version);
   if (archiveSource) {
-    src = await helpers.createCustomizationSourceArchive(workspaceRoot, join(appDir, "kulo-source.json.gz"), { version: manifest.version });
-    await writeLine(join(appDir, "kulo-source.json"), src);
+    await writeLine(join(appDir, "kulo-source.json"), prepared.source);
     await safeChmod(join(appDir, "kulo-source.json.gz"), 0o644);
-  } else src = await helpers.customizationSourceIdentity(workspaceRoot);
-  const id = await buildId(workspaceRoot, src);
+  }
+  const id = await writeBuildInputs(appDir, workspaceRoot, prepared);
   await writeJson(join(runtimeDir, "bundle.json"), {
     appId, ...extraBundle, appVersion: manifest.version,
     nodeVersion: process.versions.node, platform, arch: process.arch, ...id, builtAt: new Date().toISOString(),

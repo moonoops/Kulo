@@ -21,6 +21,18 @@ function replayLedger(events: Event[]) {
   return { scope, version, run, messages, tombstones };
 }
 
+function webThread() {
+  const records: ReliableOutboxRecord[] = [];
+  let state = { recentMessages: [], outboxRecords: records, ticketSnapshotVersion: 0, topicActivities: {}, agentTerminal: null } as unknown as HubState;
+  const patch: PatchHubState = update => { state = typeof update === "function" ? update(state) : { ...state, ...update }; };
+  const ctx = {
+    ws: {}, sock: {}, r: { topic: "root", selVer: 0, seenIds: new Set() },
+    ops: { patch, applyDeliveryIdentity() {}, cancelLive() {} }, acceptsFrame: () => true,
+  } as unknown as WsCtx;
+  const dispatch = (frame: object) => dispatchHubWsMessage(frame as IncomingHubMsg, ctx);
+  return { records, ctx, dispatch, read: () => state };
+}
+
 // Exercise the same incoming frame dispatcher and outbox projection as the browser.
 // The fixture has opaque submission ids. The Hub wire encodes them as positive integers.
 function replayWeb(events: Event[]) {
@@ -31,14 +43,7 @@ function replayWeb(events: Event[]) {
     requestId: m.requestId, submissionId: sub(m.submissionId),
     attachments: m.attachmentIds?.map(id => ({ id, name: id, size: 1, mimeType: "text/plain", kind: "file", url: id })),
   });
-  const records: ReliableOutboxRecord[] = [];
-  let state = { recentMessages: [], outboxRecords: records, ticketSnapshotVersion: 0, topicActivities: {}, agentTerminal: null } as unknown as HubState;
-  const patch: PatchHubState = update => { state = typeof update === "function" ? update(state) : { ...state, ...update }; };
-  const ctx = {
-    ws: {}, sock: {}, r: { topic: "root", selVer: 0, seenIds: new Set() },
-    ops: { patch, applyDeliveryIdentity() {}, cancelLive() {} }, acceptsFrame: () => true,
-  } as unknown as WsCtx;
-  const dispatch = (frame: object) => dispatchHubWsMessage(frame as IncomingHubMsg, ctx);
+  const { records, ctx, dispatch, read } = webThread();
   const snapshot = (scope: typeof scopes.primary, e?: Event) => dispatch({
     type: "hub.snapshot", selectionVersion: 0, activeTopicId: scope.topicId, activeConversationId: scope.conversationId,
     deliveryIdentity: scope, streamEpoch: scope.streamEpoch, ...e?.version,
@@ -74,7 +79,7 @@ function replayWeb(events: Event[]) {
         Object.assign(r, { state: "accepted", ack: { submissionId: sub(e.submissionId), conversationId } });
         const queued = item({ ...e, text: r.envelope.type === "chat.send" ? r.envelope.content : "", role: "user" });
         dispatch({ type: "hub.messages", ...fields, messages: [queued] });
-        expect(mergeChatSubmissions(state.recentMessages, outboxSubmissions(records), topicId, conversationId)).toEqual([queued]);
+        expect(mergeChatSubmissions(read().recentMessages, outboxSubmissions(records), topicId, conversationId)).toEqual([queued]);
         break;
       }
       case "failed":
@@ -90,14 +95,15 @@ function replayWeb(events: Event[]) {
         break;
       case "page":
         if (currentThreadPage({ ...fields, privacyRevision: e.privacyRevision }, ctx.r.thread)) {
-          const rows = threadPageItems(e.messages!.map(item), e.beforeEntryId!, state.recentMessages, ctx.r.thread!.tombstones, x => x.id);
-          patch({ recentMessages: [...rows, ...state.recentMessages] });
+          const rows = threadPageItems(e.messages!.map(item), e.beforeEntryId!, read().recentMessages, ctx.r.thread!.tombstones, x => x.id);
+          ctx.ops.patch({ recentMessages: [...rows, ...read().recentMessages] });
         }
         break;
       default: throw new Error(e.kind);
     }
   }
   const { scope, version, run, tombstones } = ctx.r.thread!;
+  const state = read();
   const messages = mergeChatSubmissions(state.recentMessages, outboxSubmissions(records), scope.topicId, scope.conversationId).map(m => {
     const submissionId = m.submissionId ? subs[m.submissionId - 1] : undefined;
     return {
@@ -111,6 +117,25 @@ function replayWeb(events: Event[]) {
 }
 
 describe("four-client thread ledger vectors", () => {
+  it.each([true, false])("removes the retry link for a revoked question without affecting siblings (group %s)", (group) => {
+    const { dispatch, read } = webThread();
+    const scope = scopes.primary;
+    const idle = { busy: false, activeTools: [], queuedCount: 0 };
+    const failed = { ...idle, runFailure: { stage: "model_start", reason: "interrupted", sourceMessageId: 1 } };
+    const other = { ...idle, busy: true, workspaceTurnId: "b", author: { id: "b", name: "B" }, sourceMessageId: 2 };
+    const live = group ? { ...failed, busy: true, workspaceTurns: [
+      { ...failed, workspaceTurnId: "a", author: { id: "a", name: "A" } }, other,
+    ] } : failed;
+    const version = { messagesRevision: 2, liveRevision: 1, privacyRevision: 0, maxCommittedEntryId: 2 };
+    dispatch({ type: "hub.snapshot", selectionVersion: 0, activeTopicId: "root", activeConversationId: 1,
+      deliveryIdentity: scope, streamEpoch: scope.streamEpoch, ...version, messages: [], topics: [], tickets: [], live });
+    expect(read().live.runFailure).toEqual(failed.runFailure);
+    dispatch({ type: "hub.messages", ...scope, ...version, messages: [], messagesRevision: 3, privacyRevision: 1,
+      tombstones: [{ entryId: 1, revision: 1, reason: "revoked" }] });
+    expect(read().live.runFailure).toBeUndefined();
+    expect(read().live.workspaceTurns).toEqual(group ? [other] : undefined);
+  });
+
   it("keeps ten distinct scenarios including restart and primary promotion", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(new Set(vectors.map(v => v.name)).size).toBe(10);

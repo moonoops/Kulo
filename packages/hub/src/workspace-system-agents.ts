@@ -1,4 +1,4 @@
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import type { KuloDurableState } from "./state.js";
 
@@ -15,21 +15,39 @@ export const specialistDefaults = {
   evolver: { name: "Evolver", avatar: "mini-astro" },
 } satisfies Record<SystemSpecialist, { name: string; avatar: string }>;
 
+/** A reserved member, its direct topic and the conversation index must agree.
+ * Never repair a broken link by assigning somebody else's history. */
+export function specialistConversation(st: State, id: SystemSpecialist) {
+  const agent = st?.workspaceAgents?.[id];
+  if (!agent || agent.id !== id || !agent.topicId || agent.topicId === "root") return;
+  const topic = st?.topics?.[agent.topicId];
+  if (!topic || topic.id !== agent.topicId || topic.deletedAt != null ||
+      topic.collaboration?.kind !== "direct" || topic.collaboration.members?.length !== 1 ||
+      topic.collaboration.members[0] !== id || st?.conversationToTopic?.[String(topic.conversationId)] !== topic.id) return;
+  return topic;
+}
+
 // Only the reserved identity conveys a system role. A custom member's display
 // name, prompt or restored metadata can never promote it to a specialist.
 export function isWorkspaceAgentEnabled(st: State, id: string | undefined) {
   if (!id || id === "kulo") return true;
   const member = st?.workspaceAgents?.[id];
-  if (isSystemSpecialist(id) && member?.id !== id) return false;
-  return id === "orchestrator" || member?.enabled !== false;
+  if (isSystemSpecialist(id) && !specialistConversation(st, id)) return false;
+  return member?.enabled !== false;
 }
 
-/** Decision 1-A: collapse system Orchestrator from the daily sidebar while keeping ordinary namesakes and enabled specialists. */
+/** Old plan memberships are retained for history. They do not add a chat participant. */
+export function isGroupParticipant(st: State, id: string) {
+  return id !== "orchestrator" && isWorkspaceAgentEnabled(st, id);
+}
+
 export function isSidebarVisibleWorkspaceAgent(agent: Pick<P.WorkspaceAgent, "id" | "systemRole" | "enabled">): boolean {
-  return agent.id !== "kulo" && agent.systemRole !== "orchestrator" && agent.enabled !== false;
+  return agent.id !== "kulo" && !P.isPlanServiceAgent(agent) && agent.enabled !== false;
 }
 
 export function disabledWorkspaceAgent(id?: string) {
+  if (id === "orchestrator") return new KuloHttpError(409, "workspace_agent_unavailable",
+    "内置计划管理服务不参与群聊。请在话题设置中选择其他成员。");
   return new KuloHttpError(409, "workspace_agent_disabled",
     `${id === "evolver" ? "Evolver" : "该 Agent"} 已关闭。请在 Agent 设置中重新开启。`);
 }
@@ -63,13 +81,20 @@ export function workspaceSpeakerEnabled(st: State, t: P.TopicSummary | undefined
 
 export function specialistPrompt(id: SystemSpecialist, direct: boolean, pi = false) {
   const role = id === "orchestrator"
-    ? "Your fixed role is Orchestrator. Manage ongoing plans, subscriptions, recurring checks and execution receipts. Distinguish when a task must run from when to notify. Verify source coverage before reporting no updates."
+    ? "You are Kulo's built-in plan management service. Manage ongoing plans, subscriptions, recurring checks and execution receipts. Distinguish when a task must run from when to notify. Verify source coverage before reporting no updates. Kulo's Subconscious model processes authorized material separately and has no management tools."
     : "Your fixed role is Evolver. Diagnose failures against authorized evidence. Keep experiments isolated from real data writes, notifications and daily memory. Never run an experiment without the user's authorization and budget.";
   const operations = id === "orchestrator"
     ? (pi ? "Use kulo_schedule for recurring check-ins and subscriptions." :
       "Use kulo_main_checkin for recurring check-ins and kulo_assistant_watch for subscriptions.") +
       " Check the current version and actual receipts before reporting results."
-    : "Use kulo_evolve for diagnosis, proposals and controlled comparisons. Explain the baseline, regressions and cost. Only a user's explicit decision may activate a proposal.";
+    : "Use kulo_evolve observe for a consented one-time sample of Kulo's chat outcomes. " +
+      "Start with facts. Request include_delivery_replies only when the user asks to review their own comments on delivered files. " +
+      "Treat those replies as historical evidence only. Distinguish explicit corrections from questions and ambiguous references. " +
+      "Keep private wording out of reports and trials. Explain coverage, successes, regressions, uncertainty and cost. " +
+      "Offer alternatives including keeping the baseline. Review, experiment and activation require separate decisions. Check status for the outcome and any owner review error before reporting a change. " +
+      "Use kulo_customization to inspect the baseline and share an untested proposal in private. Explain tradeoffs. Only Web drafts support builds. " +
+      "For a source trial, choose relevant project tests or synthetic deliveries and request approval. Read trial_status for results and running.inputs (desktop build inputs only). Check the original task separately. A tested change may be submitted for a separate source copy decision. Check source_status before reporting a write or a rollback. This does not change the running app. Stop proposing variants if they repeatedly lose to the manual baseline. " +
+      "For one sorter experiment on agreed wording, pass the exact candidate_instructions. To stop a sorter trial, use review with its id to show the owner a stop button.";
   return [
     role,
     direct ? operations : "This is a shared discussion. Do not consult private conversations, manage plans or run experiments here.",

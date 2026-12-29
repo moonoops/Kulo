@@ -558,7 +558,7 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
 
 describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
   it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 13-tool MCP budget", async () => {
-    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(13);
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(18);
     const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
     const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
     const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));
@@ -909,11 +909,13 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
   it("4. collapses Orchestrator owl from default sidebar projection while preserving legacy direct topic & enforces B6 soul contract", async () => {
     expect(isSidebarVisibleWorkspaceAgent({ id: "kulo", systemRole: "kulo", enabled: true })).toBe(false);
     expect(isSidebarVisibleWorkspaceAgent({ id: "orchestrator", systemRole: "orchestrator", enabled: true })).toBe(false);
+    expect(isSidebarVisibleWorkspaceAgent({ id: "orchestrator", enabled: true })).toBe(false);
+    expect(isSidebarVisibleWorkspaceAgent({ id: "legacy-id", systemRole: "orchestrator", enabled: true })).toBe(false);
     expect(isSidebarVisibleWorkspaceAgent({ id: "evolver", systemRole: "evolver", enabled: true })).toBe(true);
     expect(isSidebarVisibleWorkspaceAgent({ id: "evolver", systemRole: "evolver", enabled: false })).toBe(false);
     expect(isSidebarVisibleWorkspaceAgent({ id: "custom-orch", enabled: true })).toBe(true);
 
-    // Existing Orchestrator direct topic remains accessible and functional via advanced settings entry
+    // Older clients retain the direct topic and existing scheduling protocol.
     const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => textTurn("排程检查正常。") });
     const agents = await hub.collaboration.listAgents();
     const orch = agents.find((a) => a.systemRole === "orchestrator")!;
@@ -948,7 +950,8 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     expect(extZh).toContain("核验回执");
     expect(extEn).toContain("tool receipts");
     expect(KULO_IDENTITY_TEMPLATES_ZH["SOUL.md"]).toBe(KULO_IDENTITY_TEMPLATES["SOUL.md"]);
-    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(18);
+    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(19);
+    expect(externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, false)).not.toContain("kulo_customization");
     // Ensure kulo_messages MCP schema stayed 0-char bloated (no full-body / UI fields leaked into MCP schema)
     const msgTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_messages")!;
     expect(JSON.stringify(msgTool)).not.toContain("fullBody");

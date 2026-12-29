@@ -4,6 +4,8 @@ import {
 } from "react";
 import type { WorkspaceEffortMember } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
+import { useCollaboration } from "../collaboration/context";
+import { WorkspaceAvatar } from "../settings/workspace-avatar";
 import { insertMention, mentionChoices, mentionPreedit, mentionView, readMentionEdit, readMentionHistory, rememberMentionLabels, type MentionView } from "./composer-mentions-text";
 import { MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import "./composer-mentions.css";
@@ -38,6 +40,7 @@ export function useComposerMentions(
   update: (text: string) => void, conversationKey?: string,
 ) {
   const efforts = useChatEfforts();
+  const { agents } = useCollaboration();
   const active = enabled && efforts.group;
   const members = active ? efforts.members : empty;
   const view = useMemo(() => mentionView(raw, members), [raw, members]);
@@ -52,6 +55,7 @@ export function useComposerMentions(
   const editStart = useRef<number | undefined>(undefined);
   const choices = active && search && search.text === raw && search.key === conversationKey && !composing.current
     ? mentionChoices(raw, search.at, members) : undefined;
+  const avatars = choices && new Map(agents.map(agent => [agent.id, agent.avatar]));
   const selected = choices ? Math.min(search!.index, choices.options.length - 1) : 0;
   const optionId = (i: number) => id + "-" + i;
   const display = composition ?? view;
@@ -267,13 +271,14 @@ export function useComposerMentions(
       {highlighted && <MentionLayer layer={mirror} view={display} />}
       {choices && (
         <ul role="listbox" id={id} aria-label={t("选择成员", "Mention a member")}
-          className="kulo-mention-choices kulo-list-surface scrollbar absolute start-0 z-10 overflow-y-auto p-1 text-sm">
+          className="kulo-mention-choices scrollbar absolute start-0 z-10 space-y-1 overflow-y-auto p-1 text-sm">
           {choices.options.map((member, i) => (
             <li key={member.id} role="option" id={optionId(i)} aria-selected={selected === i}
-              className="cursor-pointer truncate px-3 py-2"
+              className="flex cursor-pointer items-center gap-2 px-3 py-2 pointer-coarse:min-h-11"
               onMouseDown={e => e.preventDefault()} onClick={() => choose(i)}
               onPointerMove={() => { if (selected !== i) setSearch({ ...search!, index: i }); }}>
-              @{member.name}
+              <WorkspaceAvatar agentId={member.id} avatar={avatars?.get(member.id)} name={member.name} size={24} />
+              <span className="truncate">{member.name}</span>
             </li>
           ))}
         </ul>

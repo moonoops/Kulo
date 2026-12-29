@@ -23,6 +23,7 @@ import { redactCredentialDataTracked } from "./credential-redaction.js";
 import { authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, CONTEXT_AUTHORITY_CHANGED } from "./native-memory-scope.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { Handover } from "./topic-api-handover.js";
+import { mayRememberVoice, VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { boundSummaryProof, fingerprint, leasedProjection, prefixConfiguration, signedEnd, TurnContextDoc, unsafePrefixBody } from "./turn-context.js";
 import { mergeSummarySourceIds, summarySourceIds } from "./compaction-evidence.js";
 
@@ -381,6 +382,9 @@ export interface CompactionPolicyOptions {
 async function privateRange(input: Input, api: HookApi, ctx: Context) {
   const { entries } = input;
   const privacy = await transcriptPagePrivacy(api, entries, ctx);
+  for (const entry of entries) if (VoiceTranscriptEntry.is(entry) && !mayRememberVoice(entry.data)) {
+    privacy.privateIds.add(+entry.id);
+  }
   // An ordinary-looking follow-up may quote private data emitted earlier
   // in its tool round. Apply one privacy decision to the entire turn.
   for (const { from, to } of transcriptPrivacyTurns(entries)) {

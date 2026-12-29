@@ -148,11 +148,18 @@ export interface KuloModelConfig {
   compaction: P.CompactionConfig; customProviders: P.CustomProviderConfig[];
   subscriptionModels?: Record<string, P.CustomModelConfig[]>; gatewayName?: string; gatewayModels?: P.CustomModelConfig[]; gatewayDisabled?: boolean;
 }
-export interface KuloCustomizationConfig { dataDir: string; appRoot: string; trustedRoot?: string; nodePath: string; shellVersion?: string; sourceRoot?: string; }
+export interface KuloCustomizationConfig {
+  dataDir: string; appRoot: string; trustedRoot?: string; nodePath: string; shellVersion?: string; sourceRoot?: string;
+  /** Short label from this desktop launch. For observation only, never authorization. */
+  runtimeArtifact?: string;
+  macInventoryHash?: string;
+}
 export interface KuloHubConfig {
   stateDir: string; identityDir: string; host: string; port: number; authToken?: string;
   envTokens: Record<string, string>; workerEnvIds: string[]; enableLocalEnv: boolean;
   localEnvId?: string; localEnvRoot?: string; localEnvName?: string; extraProtectedPaths?: string[];
+  /** Executable resources and registered source. Trusted tools may inspect these under OS write protection. */
+  managedProgramPaths?: string[];
   customization?: KuloCustomizationConfig; maxConcurrentWorkers: number; maxSubagentsPerTicket: number;
   watchdogMinutes: number; inlineDispatchWaitMs?: number; completedTaskDisplayHours?: P.CompletedTaskDisplayHours;
   model: KuloModelConfig; roles: Record<string, P.RolePreset>; presentation: P.PresentationConfig;
@@ -261,6 +268,7 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
     enableLocalEnv: overrides.enableLocalEnv ?? true, localEnvId: overrides.localEnvId || undefined,
     localEnvRoot: overrides.localEnvRoot, localEnvName: overrides.localEnvName,
     extraProtectedPaths: overrides.extraProtectedPaths?.length ? [...overrides.extraProtectedPaths] : undefined,
+    managedProgramPaths: overrides.managedProgramPaths?.slice(),
     customization: overrides.customization ? { ...overrides.customization } : undefined,
     maxConcurrentWorkers: overrides.maxConcurrentWorkers ?? overrides.normalSlots ?? parseIntEnv(env.KULO_MAX_WORKERS ?? env.KULO_NORMAL_SLOTS, 3, 1),
     maxSubagentsPerTicket: Math.min(8, Math.max(1, overrides.maxSubagentsPerTicket ?? parseIntEnv(env.KULO_MAX_SUBAGENTS_PER_TICKET, 4, 1))),

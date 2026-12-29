@@ -66,7 +66,7 @@
   }
   .kulo-ui .switch:not([data-selected="true"], [aria-checked="true"], [data-disabled="true"], [aria-disabled="true"]) .switch__thumb { background-color: var(--foreground); }
   .kulo-ui :is(.radio, .checkbox) { --accent: var(--foreground); --accent-hover: color-mix(in oklab, var(--foreground) 88%, var(--surface)); --accent-foreground: var(--surface); }
-  .kulo-ui :is(.kulo-list-surface, .kulo-settings-list, .table-root, .kulo-search-plan-list, .alert) {
+  .kulo-ui :is(.kulo-list-surface, .kulo-settings-list, .kulo-mention-choices, .table-root, .kulo-search-plan-list, .alert) {
     border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); background: var(--kulo-list-background);
     box-shadow: var(--kulo-list-shadow);
   }

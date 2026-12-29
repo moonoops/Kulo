@@ -1,7 +1,7 @@
 import path from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { INSTALL_STAGE_MARKER } from "@kulo/env";
-import { isValidLocalSshAlias, type DeviceSshAddRequest, type DeviceSshOnboardingStage, type DeviceSshOnboardingStatus } from "@kulo/protocol";
+import { isValidLocalSshAlias, isValidSshSourceDeviceId, type DeviceSshAddRequest, type DeviceSshOnboardingStage, type DeviceSshOnboardingStatus } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { captureSshProcess, prepareSshAuthSession } from "./connection-ssh-auth.js";
@@ -11,6 +11,7 @@ import {
   buildLocalSshArgs, classifyLocalSshFailure, localSshProcessEnv, resolveExplicitSshConfigPath, resolveLocalSshHost, type ResolvedLocalSshHost,
 } from "./ssh-config-discovery.js";
 import { UPGRADE_PEER_REMOTE, runLegacySshPeerUpgrade } from "./device-ssh-update.js";
+import type { PeerSshOnboarding, PeerSshTarget, PeerSshTunnel } from "./device-ssh-source.js";
 
 export const MANAGED_NODE_VERSION = "22.24.0";
 export const PREPARE_MARKER = "KULO-PREPARE-JSON:";
@@ -31,7 +32,7 @@ export interface CredentialDeviceSshRecord {
   remoteShell?: RemoteSshShell; name?: string; rootDir?: string;
 }
 export interface LocalConfigDeviceSshRecord {
-  deviceId: string; sshConfigHost: string; resolvedHost?: string; remotePort: number; remoteNodePath: string;
+  deviceId: string; sshConfigHost: string; sshSourceDeviceId?: string; resolvedHost?: string; remotePort: number; remoteNodePath: string;
   remoteShell?: RemoteSshShell; name?: string; rootDir?: string;
 }
 export type DeviceSshRecord = CredentialDeviceSshRecord | LocalConfigDeviceSshRecord;
@@ -50,19 +51,21 @@ export interface DeviceSshCredentialProvider {
 export interface DeviceSshConnectorOptions {
   hubPort: number | (() => number); credentials: DeviceSshCredentialProvider;
   findBoundDevice?: (id: string) => { id: string; name: string } | undefined;
-  findBoundLocalHost?: (alias: string) => { id: string; name: string } | undefined;
+  findBoundLocalHost?: (alias: string, sshSourceDeviceId?: string) => { id: string; name: string } | undefined;
   resolveLocalHost?: (alias: string, signal?: AbortSignal) => Promise<ResolvedLocalSshHost | undefined>;
   getLocalKnownHostsPath?: () => string | undefined;
   localSshConfigPath?: string; localHomeDir?: string;
+  peerSsh?: PeerSshOnboarding;
   createInvitation: (req: { name?: string; rootDir?: string; hubUrl: string; kind: "ssh" }) => Promise<{ deviceId: string; inviteToken: string }>;
   onError?: (id: string, msg: string) => void; onAddFailed?: (id: string, msg: string) => void;
   redact?: (text: string) => string; platform?: NodeJS.Platform;
 }
 
 type Cred = ResolvedDeviceSshCredential;
-type SshTarget =
+type HubSshTarget =
   | { kind: "credential"; cred: Cred }
   | { kind: "local"; host: ResolvedLocalSshHost; extraKnownHostsPath?: string };
+type SshTarget = HubSshTarget | PeerSshTarget;
 type Stage = DeviceSshOnboardingStage;
 type OnbStatus = DeviceSshOnboardingStatus;
 const CONN_RE = /^connection-[a-f0-9-]{16,64}$/;
@@ -260,16 +263,21 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const errCode = (e: unknown) => (isRecord(e) && typeof e.code === "string" ? e.code : undefined);
 const validPort = (p: number) => Number.isInteger(p) && p >= 1 && p <= 65_535;
 export const isCredentialDeviceSshRecord = (v: unknown): v is CredentialDeviceSshRecord =>
-  isRecord(v) && typeof v.connectionId === "string" && CONN_RE.test(v.connectionId);
+  isRecord(v) && v.sshSourceDeviceId === undefined && v.sshConfigHost === undefined && typeof v.connectionId === "string" && CONN_RE.test(v.connectionId);
 export const isLocalConfigDeviceSshRecord = (v: unknown): v is LocalConfigDeviceSshRecord =>
-  isRecord(v) && typeof v.sshConfigHost === "string" && isValidLocalSshAlias(v.sshConfigHost);
-export const sshTargetKey = (req: Pick<DeviceSshAddRequest, "connectionId" | "sshConfigHost">): string =>
-  req.connectionId ? req.connectionId : `local:${req.sshConfigHost ?? ""}`;
+  isRecord(v) && v.connectionId === undefined && isValidLocalSshAlias(v.sshConfigHost)
+    && (v.sshSourceDeviceId === undefined || isValidSshSourceDeviceId(v.sshSourceDeviceId));
+export const sshTargetKey = (req: DeviceSshAddRequest): string =>
+  req.connectionId ?? (req.sshSourceDeviceId ? `peer:${req.sshSourceDeviceId}:${req.sshConfigHost}` : `local:${req.sshConfigHost ?? ""}`);
 
 export function validateDeviceSshAddRequest(v: DeviceSshAddRequest): DeviceSshAddRequest {
   if (!isRecord(v)) fail("请选择 SSH 主机或已验证的 SSH 凭据。");
   const connectionId = typeof v.connectionId === "string" ? v.connectionId.trim() : "";
   const sshConfigHost = typeof v.sshConfigHost === "string" ? v.sshConfigHost.trim() : "";
+  const sshSourceDeviceId = v.sshSourceDeviceId;
+  if (sshSourceDeviceId !== undefined && (!isValidSshSourceDeviceId(sshSourceDeviceId) || !sshConfigHost || v.connectionId !== undefined)) {
+    fail("所选 SSH 配置来源无效，请重新选择设备。", "device_ssh_invalid_source");
+  }
   if (connectionId && sshConfigHost) fail("请仅选择一种 SSH 连接来源。");
   if (!connectionId && !sshConfigHost) fail("请选择有效的 SSH 凭据或本机 SSH 主机。");
   if (connectionId && !CONN_RE.test(connectionId)) fail("请选择有效的 SSH 凭据。");
@@ -279,7 +287,7 @@ export function validateDeviceSshAddRequest(v: DeviceSshAddRequest): DeviceSshAd
   const rootDir = typeof v.rootDir === "string" ? v.rootDir.trim() : undefined;
   if (rootDir && (rootDir.length > 4096 || CTRL_RE.test(rootDir))) fail("设备工作目录无效。");
   return compact({
-    connectionId: connectionId || undefined, sshConfigHost: sshConfigHost || undefined,
+    connectionId: connectionId || undefined, sshConfigHost: sshConfigHost || undefined, sshSourceDeviceId,
     name: name || undefined, rootDir: rootDir || undefined,
   });
 }
@@ -340,7 +348,7 @@ export const INSTALL_REMOTE = [
   "  try{",
   "    if(cx)throw new Error('设备安装已取消。');if(!win)fs.chmodSync(dir,0o700);",
   "    const f=path.join(dir,win?'install.ps1':'install.sh');",
-  "    const r=await fetch(new URL(win?'/connect/install.ps1':'/connect/install.sh',cfg.hubUrl)," +
+  "    const r=await fetch(new URL((cfg.apiPrefix===true?'/api':'')+(win?'/connect/install.ps1':'/connect/install.sh'),cfg.hubUrl)," +
     "{redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(30000),fa.signal])});",
   "    if(!r.ok)throw new Error('无法下载设备安装程序：HTTP '+r.status);",
   "    fs.writeFileSync(f,await r.text(),{mode:0o700});if(cx)throw new Error('设备安装已取消。');",
@@ -376,6 +384,7 @@ const sumFail = (out: string, err: string, fb: string) =>
   `${err}\n${out}`.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(" ").slice(0, 400) || fb;
 interface Tunnel {
   record: DeviceSshRecord; child?: ChildProcessWithoutNullStreams; timer?: NodeJS.Timeout;
+  peer?: PeerSshTunnel; opening?: AbortController;
   attempts: number; reconnect: boolean; stopped: boolean; paused: boolean; connected: boolean;
 }
 
@@ -417,7 +426,7 @@ export class DeviceSshConnector {
     return this.o.redact ? this.o.redact(clean) : clean;
   }
 
-  #classify(r: SshTarget, input: { error?: unknown; exitCode?: number; stderr?: string; output?: string }) {
+  #classify(r: HubSshTarget, input: { error?: unknown; exitCode?: number; stderr?: string; output?: string }) {
     if (r.kind === "local") {
       const d = classifyLocalSshFailure({ ...input, host: r.host.hostname, platform: this.#p });
       const status = d.code === "connection_cancelled" ? 408 : d.code === "connection_host_untrusted" || d.code === "connection_host_mismatch" ? 409 : 400;
@@ -436,7 +445,12 @@ export class DeviceSshConnector {
     } as const;
   }
 
-  async #resolveLocal(alias: string, signal?: AbortSignal): Promise<SshTarget> {
+  #peer() {
+    return this.o.peerSsh ?? fail("SSH 来源设备暂不可用。", "connection_device_unsupported", 409);
+  }
+
+  async #resolveConfig(alias: string, sourceId?: string, signal?: AbortSignal): Promise<SshTarget> {
+    if (sourceId !== undefined) return this.#peer().target(sourceId, alias);
     if (this.#p === "win32") fail("此环境暂不支持本机 ~/.ssh/config 接入。", "connection_ssh_platform_unavailable");
     const host = this.o.resolveLocalHost
       ? await this.o.resolveLocalHost(alias, signal)
@@ -446,7 +460,7 @@ export class DeviceSshConnector {
   }
 
   async #prepareSession(
-    r: SshTarget,
+    r: HubSshTarget,
     opts: { timeoutMs: number; forwardingMode: "none" | "reverse-tunnel"; reverseForward?: { remotePort: number; hubPort: number }; serverAliveIntervalSec?: number; serverAliveCountMax?: number; signal?: AbortSignal },
   ) {
     if (r.kind === "local") {
@@ -470,7 +484,9 @@ export class DeviceSshConnector {
   async #runSsh(
     r: SshTarget, cmd: string,
     opts: { timeoutMs: number; input?: string; rawInput?: boolean; keepStdinOpen?: boolean; onStdoutLine?: (l: string) => void; signal?: AbortSignal },
+    peerTunnel?: PeerSshTunnel,
   ) {
+    if (r.kind === "peer") return this.#peer().run(r, cmd, opts, peerTunnel);
     const auth = await this.#prepareSession(r, { timeoutMs: opts.timeoutMs, forwardingMode: "none", signal: opts.signal });
     const res = await captureSshProcess("ssh", [...auth.args, cmd], { environment: auth.environment, ...opts }).finally(() => auth.cleanup());
     if (res.exitCode === 255) throw this.#classify(r, res);
@@ -523,6 +539,8 @@ export class DeviceSshConnector {
   #kill(t: Tunnel) {
     t.connected = false;
     this.#stopTimer(t);
+    t.opening?.abort();
+    t.peer?.close();
     t.child?.stdin.end();
     t.child?.kill();
   }
@@ -546,8 +564,8 @@ export class DeviceSshConnector {
       const bound = this.o.findBoundDevice?.(req.connectionId);
       if (bound) fail(`此 SSH 凭据已关联设备「${bound.name}」，请勿重复添加。`, "device_ssh_credential_bound", 409);
     } else if (req.sshConfigHost) {
-      const bound = this.o.findBoundLocalHost?.(req.sshConfigHost);
-      if (bound) fail(`此本机 SSH 主机已关联设备「${bound.name}」，请勿重复添加。`, "device_ssh_local_host_bound", 409);
+      const bound = this.o.findBoundLocalHost?.(req.sshConfigHost, req.sshSourceDeviceId);
+      if (bound) fail(`此 SSH 主机已关联设备「${bound.name}」，请勿重复添加。`, "device_ssh_local_host_bound", 409);
     }
     const ac = new AbortController();
     const sig = ac.signal;
@@ -557,7 +575,7 @@ export class DeviceSshConnector {
       resolveDone = r;
     });
     const progress: OnbStatus = compact({
-      connectionId: req.connectionId, sshConfigHost: req.sshConfigHost,
+      connectionId: req.connectionId, sshConfigHost: req.sshConfigHost, sshSourceDeviceId: req.sshSourceDeviceId,
       stage: "probing" as const, startedAt, updatedAt: startedAt, jobId: opts?.jobId,
     });
     const active: ActiveAdd = { ac, cancelling: false, done, progress };
@@ -581,12 +599,12 @@ export class DeviceSshConnector {
       this.#assertActive(gen, sig);
       const target: SshTarget = req.connectionId
         ? { kind: "credential", cred: await this.o.credentials.resolveVerified(req.connectionId) }
-        : await this.#resolveLocal(req.sshConfigHost!, sig);
+        : await this.#resolveConfig(req.sshConfigHost!, req.sshSourceDeviceId, sig);
       this.#assertActive(gen, sig);
       const prep = await this.#prepare(target, sig, setStage);
       this.#assertActive(gen, sig);
       const hubUrl = `http://127.0.0.1:${prep.port}`;
-      const defaultName = target.kind === "credential" ? target.cred.connection.name : target.host.alias;
+      const defaultName = target.kind === "credential" ? target.cred.connection.name : req.sshConfigHost;
       ({ deviceId, inviteToken } = await this.o.createInvitation({ name: req.name ?? defaultName, rootDir: req.rootDir, hubUrl, kind: "ssh" }));
       this.#assertActive(gen, sig);
       setStage("opening-tunnel", deviceId);
@@ -596,26 +614,30 @@ export class DeviceSshConnector {
           remoteShell: prep.remoteShell, name: req.name, rootDir: req.rootDir,
         })
         : compact({
-          deviceId, sshConfigHost: req.sshConfigHost!, resolvedHost: target.kind === "local" ? target.host.hostname : undefined,
+          deviceId, sshConfigHost: req.sshConfigHost!, sshSourceDeviceId: req.sshSourceDeviceId,
+          resolvedHost: target.kind === "local" ? target.host.hostname : undefined,
           remotePort: prep.port, remoteNodePath: prep.nodePath, remoteShell: prep.remoteShell, name: req.name, rootDir: req.rootDir,
         });
       const tunnel: Tunnel = { record, attempts: 0, reconnect: false, stopped: false, paused: false, connected: false };
       this.#t.set(deviceId, tunnel);
       await this.#openTunnel(tunnel, target, sig);
       this.#assertActive(gen, sig);
+      if (!tunnel.connected) fail("设备接入过程中 SSH 隧道已断开，请重试。", "device_ssh_tunnel_closed", 502);
       setStage("downloading-peer");
       const res = await this.#runSsh(target, buildRemoteNodeBase64Command(record.remoteNodePath, INSTALL_REMOTE, record.remoteShell), {
-        timeoutMs: 330_000, input: `${JSON.stringify({ hubUrl, inviteToken, watchStdin: true })}\n`, rawInput: true, keepStdinOpen: true, signal: sig,
+        timeoutMs: 330_000, input: `${JSON.stringify({ hubUrl, inviteToken, watchStdin: true, apiPrefix: target.kind === "peer" || undefined })}\n`,
+        rawInput: true, keepStdinOpen: true, signal: sig,
         onStdoutLine: (l) => {
           const t = l.trim();
           if (!t.startsWith(INSTALL_STAGE_MARKER)) return;
           const st = t.slice(INSTALL_STAGE_MARKER.length).trim() as Stage;
           if (STAGES.has(st)) setStage(st);
         },
-      });
+      }, tunnel.peer);
       if (res.exitCode !== 0) fail(sumFail(res.stdout, res.stderr, `设备安装程序退出：${res.exitCode}`), "device_ssh_install_failed");
       this.#assertActive(gen, sig);
       if (tunnel.stopped) cancelled();
+      if (!tunnel.connected) fail("设备接入过程中 SSH 隧道已断开，请重试。", "device_ssh_tunnel_closed", 502);
       tunnel.reconnect = true;
       return record;
     } catch (e) {
@@ -645,9 +667,25 @@ export class DeviceSshConnector {
     if (!validPort(rec.remotePort) || !validPort(hubPort)) fail("SSH 转发端口无效。", "device_ssh_invalid_port");
     const resolved: SshTarget = initial ?? (isCredentialDeviceSshRecord(rec)
       ? { kind: "credential", cred: await this.o.credentials.resolveForRestore(rec.connectionId) }
-      : await this.#resolveLocal(rec.sshConfigHost, sig));
+      : await this.#resolveConfig(rec.sshConfigHost, rec.sshSourceDeviceId, sig));
     if (dead()) cancelled(CONN_CX);
     const cmd = buildRemoteNodeEvalCommand(rec.remoteNodePath, `console.log('${TUNNEL_READY}');process.stdin.resume()`, rec.remoteShell);
+    if (resolved.kind === "peer") {
+      const opening = t.opening = new AbortController();
+      const signal = sig ? AbortSignal.any([sig, opening.signal]) : opening.signal;
+      const peer = await this.#peer().open(resolved, rec.remotePort, cmd, signal).finally(() => { t.opening = undefined; });
+      if (dead()) { peer.close(); cancelled(CONN_CX); }
+      t.peer = peer;
+      t.connected = true;
+      t.attempts = 0;
+      void peer.closed.then((error) => {
+        if (t.peer !== peer) return;
+        t.peer = undefined;
+        t.connected = false;
+        if (!t.stopped && t.reconnect && !t.paused && !this.#closed) this.#handleFail(t, error);
+      });
+      return;
+    }
     const auth = await this.#prepareSession(resolved, {
       timeoutMs: 45_000, forwardingMode: "reverse-tunnel", reverseForward: { remotePort: rec.remotePort, hubPort },
       serverAliveIntervalSec: 15, serverAliveCountMax: 3, signal: sig,
@@ -795,7 +833,7 @@ export class DeviceSshConnector {
     }
     const target: SshTarget = isCredentialDeviceSshRecord(t.record)
       ? { kind: "credential", cred: await this.o.credentials.resolveForRestore(t.record.connectionId) }
-      : await this.#resolveLocal(t.record.sshConfigHost, opts.signal);
+      : await this.#resolveConfig(t.record.sshConfigHost, t.record.sshSourceDeviceId, opts.signal);
     const command = buildRemoteNodeBase64Command(t.record.remoteNodePath, UPGRADE_PEER_REMOTE, t.record.remoteShell);
     await runLegacySshPeerUpgrade({
       record: t.record,

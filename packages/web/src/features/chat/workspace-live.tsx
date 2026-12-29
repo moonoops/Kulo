@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { Button } from "@heroui/react";
 import type { ChatDisplayItem, LiveStreamState, WorkspaceLiveTurn } from "@kulo/protocol";
-import { describeLocalizedKuloError } from "../../kulo-error";
+import { describeReplyFailure } from "../../kulo-error";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { sameResponseAuthor } from "./chat-bubble-layout";
 import { messageReply, replyPreview } from "./message-actions";
+import { ReplySourceAction } from "./reply-status";
 import { sameSpeechSegment } from "./speech-segments";
 
 export type WorkspaceControl = (action: "chat.abort" | "chat.retry", turnId: string) => Promise<void>;
@@ -56,13 +57,15 @@ export function workspaceSources<T extends ChatDisplayItem>(items: readonly T[])
   return { users, quoted, latest };
 }
 
+export const workspaceSourceId = (turn: WorkspaceLiveTurn) => turn.sourceMessageId ?? turn.runFailure?.sourceMessageId;
+
 export function workspaceRows(items: readonly ChatDisplayItem[], turns: readonly WorkspaceLiveTurn[], users: ReadonlyMap<number, ChatDisplayItem>) {
   const streams: WorkspaceLiveTurn[] = [], unplaced: WorkspaceLiveTurn[] = [];
   const bySource = new Map<number, WorkspaceLiveTurn[]>();
   for (const turn of turns) {
     if (turn.waitingFor || !turn.busy) {
       if (!turn.waitingFor && !turn.runFailure && !turn.queuedCount) continue;
-      const id = turn.sourceMessageId;
+      const id = workspaceSourceId(turn);
       if (id && users.has(id)) {
         const list = bySource.get(id) ?? [];
         list.push(turn);
@@ -116,17 +119,15 @@ export function WorkspaceTurnButton({ turn, connected, control, source }: Worksp
 export function WorkspaceTurnStatus(p: WorkspaceActionProps & { onNavigateReply: (id: number) => void }) {
   const { t } = useI18n();
   const { turn } = p;
-  const error = !turn.busy && turn.runFailure ? describeLocalizedKuloError(turn.runFailure) : undefined;
+  const error = !turn.busy && turn.runFailure ? describeReplyFailure(turn.runFailure) : undefined;
   if (error?.isUserAbort) return null;
   const label = error?.title || turn.waitingFor || t("待开始", "Queued");
-  const id = turn.sourceMessageId;
   return (
     <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 text-xs" data-workspace-turn={turn.workspaceTurnId}>
       <span role={error ? "alert" : "status"} className={error ? "min-w-0 break-words text-danger" : "min-w-0 break-words text-muted"}>
         {turn.author.name} {label}
       </span>
-      {!p.source && id && <div className="kulo-message-actions"><Button type="button" size="sm" variant="ghost" className="kulo-message-action"
-        onPress={() => p.onNavigateReply(id)}>{t("查看原消息", "View original")}</Button></div>}
+      {!p.source && <ReplySourceAction sourceMessageId={workspaceSourceId(turn)} onNavigateReply={p.onNavigateReply} />}
       {(error?.retryable || turn.waitingFor) && <WorkspaceTurnButton {...p} />}
     </div>
   );

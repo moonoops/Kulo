@@ -18,7 +18,7 @@ const route = (delivery: VoiceReplyRoute["delivery"]): VoiceReplyRoute => ({ cal
 const delegation = (delivery: VoiceReplyRoute["delivery"]) =>
   entry(1, "kulo.voice.delegation", { voiceReply: route(delivery), rawUserText: "后台请求" });
 const result = (id: number, text: string, data: object = {}) => entry(id, AssistantEntry.kind, data, [textTurn(text)]);
-const transcript = entry(5, VoiceTranscriptEntry.kind, { callId: "call", text: "用户原话", video: true, createdAt: 44, role: "user" });
+const transcript = entry(5, VoiceTranscriptEntry.kind, { callId: "call", text: "用户原话", video: true, createdAt: 44, role: "user", memoryAuthorized: true });
 const summary = entry(6, VoiceCallSummaryEntry.kind, {
   callId: "call", durationMs: 60000, startedAt: 1, endedAt: 60001, turnCount: 1, video: true, brief: "摘要", delegatedTicketIds: [],
 });

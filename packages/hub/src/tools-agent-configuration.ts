@@ -17,6 +17,7 @@ import { resolveDeferredAddTools } from "./tool-surface.js";
 export interface AgentConfigurationToolsOptions {
   service: Pick<KuloAgentConfiguration, "scan" | "quickConnect" | "readGuide">;
   context: (expectedConversationId?: number) => Promise<P.SettingsAssistantContext>;
+  propose?: SettingsAssistant["proposeAgentConnection"];
 }
 
 const cmdId = (callId: string) =>
@@ -35,7 +36,7 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
       || !Number.isSafeInteger(cap.pageGeneration) || cap.pageGeneration! < 1
     ) throw new Error("请在智能体设置页面发起外部 Agent 配置。");
     return {
-      clientId: cap.clientId,
+      clientId: cap.clientId, expectedConvId,
       guard: async () => {
         const cur = await options.context(expectedConvId);
         if (
@@ -73,19 +74,30 @@ export function createAgentConfigurationToolsExtension(options: AgentConfigurati
       ),
       tool(
         "kulo_agent_configuration_connect",
-        "One-step protocol probe, optional minimal roundtrip verification (`run_test: true` only with user consent; "
-        + "`false` saves disabled), and save for a detected external Agent client using native defaults "
+        "Propose a protocol probe, optional roundtrip (`run_test: true`; `false` saves disabled), and save after "
+        + "the user confirms the target on a card. Use a detected external Agent client with native defaults "
         + "as a model connection. This does not create, assign or modify workspace members.",
         toolObj({
           client_kind: strEnum(P.ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS),
           env_id: str(), run_test: bool(), label: optStr(), agent_ref: optStr(),
         }),
         async (a, s, id) => {
-          const { settings, ...result } = await svc.quickConnect(compact({
+          if (!options.propose || !s.expectedConvId) throw new Error("无用户确认入口，请在智能体设置中连接。");
+          const input = compact({
             clientId: s.clientId, kind: a.client_kind, envId: a.env_id, commandId: cmdId(id),
             runTest: a.run_test, label: a.label, agentRef: a.agent_ref,
-          }), s.guard);
-          return result;
+          });
+          return options.propose(input.commandId, [
+            `执行设备 ${input.envId} · ${input.kind}`, ...(input.agentRef ? [`实例 ${input.agentRef}`] : []),
+            ...(input.label ? [`名称 ${input.label}`] : []),
+            input.runTest ? "检查协议，实际调用客户端一次并保存连接，可能产生费用" : "仅检查协议，保存为停用连接",
+          ], async (expectedRevision, checkAuthority) => {
+            const { settings, ...result } = await svc.quickConnect(input, async () => {
+              await s.guard();
+              checkAuthority();
+            }, { expectedRevision });
+            return result;
+          }, s.expectedConvId, { ...input, commandId: undefined });
         },
       ),
     ],
@@ -129,7 +141,7 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
         "kulo_model_calibrate",
         "Atomically calibrate public parameters (contextWindow, maxTokens, modalities, vision, reasoning, "
         + "thinkingEnabled, thinkingLevels, thinkingLevelMap, nativeTools, name, purpose) across existing connections "
-        + "with an undoable receipt card. Never modifies baseUrl/api/credentials. `updates_json`: JSON array of `{ providerId, models: [{ id, patch }] }`.",
+        + "after user confirmation on a single review card. Never modifies baseUrl/api/credentials. `updates_json`: JSON array of `{ providerId, models: [{ id, patch }] }`.",
         toolObj({ updates_json: str(), title: optStr() }),
         async (a, id) => {
           if (!options.calibrate) throw new Error("批量模型校准当前不可用。");
@@ -204,9 +216,11 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
         "kulo_settings_read",
         "Read current or specified settings section (`current`, `models`, `workers`, `identity`, `machines`, "
         + "`appearance`, `capabilities`, `connections`, `permissions`, `schedules`, `archives`) "
-        + "without secrets. 关键词：读取设置 查看配置 模型并发设备外观权限定时归档",
-        toolObj({ section: optEnum(["current", ...P.SETTINGS_ASSISTANT_MODULES] as const) }),
+        + "without secrets. Or use action_id (the id from a settings proposal) alone to check its outcome in this conversation. "
+        + "A pending proposal is not a change. 关键词：读取设置 修改结果 查看配置 模型并发设备外观权限定时归档",
+        toolObj({ section: optEnum(["current", ...P.SETTINGS_ASSISTANT_MODULES] as const), action_id: optStr() }),
         async (a, api, context) => {
+          if (a.action_id !== undefined) return get().readAction(a.action_id, Number(api.conversationId));
           const value = await get().read(a.section, Number(api.conversationId));
           const followUps = SECTION_FOLLOWUPS[a.section ?? "current"];
           const addTools = followUps?.length ? await resolveDeferredAddTools(api, context, [...followUps]) : [];
@@ -216,7 +230,7 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
       ),
       gTool(
         "kulo_settings_update",
-        "Apply allowlisted settings changes after reading settings. Allowed sections are model, executor and presentation. "
+        "Propose allowlisted settings changes after reading settings. A card requests approval. The desktop may require local confirmation. Check the result with kulo_settings_read(action_id). Allowed sections are model, executor and presentation. "
         + "Use a changes object. This excludes credentials, "
         + "URLs, and Identity files). "
         + "关键词：修改设置 调整并发上限 切换默认模型 改名 自动归档",
@@ -225,7 +239,7 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
       ),
       gTool(
         "kulo_local_model_register",
-        "Register or update a keyless self-hosted local/LAN OpenAI-compatible chat model provider "
+        "Request user approval to discover and register a keyless self-hosted local/LAN OpenAI-compatible chat model provider "
         + "(`openai-completions` or `openai-responses` on loopback/private LAN/Tailscale hosts only, e.g. "
         + "`http://192.168.1.50:8000/v1`, Ollama, vLLM, llama-server, oMLX). Live-discovers from `/models` "
         + "(or verifies `model_ids`) without API keys; never use for cloud APIs requiring secrets. "

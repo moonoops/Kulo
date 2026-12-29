@@ -240,7 +240,7 @@ export class TicketControlService {
       if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {
         const limit = originConvId === undefined ? memberFileBoundary(p.text) : memberSource?.fileBoundary;
         if (limit === "preview" || (limit === "read_only" && !live.readOnly)) {
-          fail(409, "member_preview_required", "原任务的写入权限超出本次限制，请根据当前要求单独派发。");
+          fail(409, "member_preview_required", "原任务的写入权限超出本次限制。补充未转达，此操作不会停止原任务。请先核对已有改动和执行状态，安全停止旧工作后再按新范围安排。");
         }
       }
       if (member && !p.internalResume && !p.onWorkspaceResponse && !p.decisionOptionId &&
@@ -250,6 +250,7 @@ export class TicketControlService {
         const policy = workspaceDispatchPolicy(state, isCrossOwner ? originConvId! : live.originConversationId!, {
           entryId: memberSource?.entryId, intent: memberSource?.intent, data: asRecord(memberSource?.input?.data),
           text: memberSource?.input ? chatRoutingData(memberSource.input).text : p.text,
+          guidingActiveMember: originConvId === undefined && !live.externalExecution && live.status === "running",
         });
         if (!isCrossOwner && (policy.blocked || (policy.selfOnly && member.mode !== "self") || policy.excludedMemberIds.includes(member.memberId) ||
             (policy.requiredMemberIds.length && !policy.requiredMemberIds.includes(member.memberId)))) {

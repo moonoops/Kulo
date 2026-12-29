@@ -24,6 +24,19 @@ export function linuxSandboxAvailable(): boolean {
   return (isolationAvailable = !res.error && res.status === 0);
 }
 
+// Keep a trusted process's project directories and network. Only the
+// registered program and state mounts are read-only in its process tree.
+export function linuxManagedCommand(command: readonly string[], roots: readonly string[]): readonly string[] {
+  const exe = bubblewrap();
+  if (!exe) throw new Error("Linux managed execution requires bubblewrap");
+  return [
+    exe, "--unshare-user", "--unshare-pid", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+    "--bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+    ...roots.filter(p => fs.existsSync(p)).flatMap(p => ["--ro-bind", p, p]),
+    "--", ...command,
+  ];
+}
+
 /** The filter is installed after bubblewrap has created its namespaces. */
 export function buildLinuxSeccompFilter(architecture: string): Buffer {
   const arm = architecture === "arm64";

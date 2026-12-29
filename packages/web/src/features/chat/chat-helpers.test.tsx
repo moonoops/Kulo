@@ -150,11 +150,8 @@ it("composer voice, stop pill, media, keyboard & actions", () => {
   const off = (canQueueMessages: boolean, attachments: DraftAttachment[] = []) =>
     bDis(comp({ draftText: "离线", connected: false, canQueueMessages, attachments }), SEND);
   eq([off(true), off(false), off(true, [draft({ status: "error", error: "失败" })])], [false, true, true]);
-  const base = comp();
-  ok(base, ['accept="image/png,image/jpeg,image/webp,image/gif"', 'accept="audio/*"',
-    'accept="video/*"',
-    al(MIC), 'class="textarea']);
-  eq(base.match(/type="file"/g)?.length, 4);
+  ok(comp(), [al("添加附件"), al(MIC), 'class="textarea']);
+  ok(comp({ allowAttachments: false }), [], [al("添加附件"), 'type="file"']);
   const proc = comp({ attachments: [draft({ progress: 100 })] });
   ok(proc, ["正在处理…", al(`取消上传 ${VW}`), 'data-file-type="audio"']);
   eq(bDis(proc, SEND), true);

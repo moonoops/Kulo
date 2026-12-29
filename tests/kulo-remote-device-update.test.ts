@@ -25,6 +25,7 @@ import {
   type EnvNodeDescriptor,
   type HubToEnvControlMessage,
   type KuloReleaseFeed,
+  type RemoteDeviceUpdateRequest,
 } from "@kulo/protocol";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import { createHubApiClient, createHubFixture } from "./helpers/hub-harness.js";
@@ -106,6 +107,8 @@ function registerManualWsPeer(
     token: string;
     kuloVersion?: string;
     updateMode?: string;
+    headlessReceipt?: EnvNodeDescriptor["headlessReceipt"];
+    macInventoryHash?: string;
     capabilities?: string[];
     executionKind?: "pi-env" | "native-device";
     platform?: string;
@@ -129,6 +132,8 @@ function registerManualWsPeer(
         info: collectDeviceSystemInfo(),
         ...(opts.kuloVersion !== undefined ? { kuloVersion: opts.kuloVersion } : {}),
         ...(opts.updateMode !== undefined ? { updateMode: opts.updateMode } : {}),
+        ...(opts.headlessReceipt && { headlessReceipt: opts.headlessReceipt }),
+        ...(opts.macInventoryHash && { macInventoryHash: opts.macInventoryHash }),
       }));
     });
     ws.on("message", (data, isBin) => {
@@ -169,6 +174,11 @@ describe("remote device version & upgrade protocol", () => {
     expect(isRemoteDeviceUpdateRequest({ mode: "official", expectedVersion: "0.2.1", force: false })).toBe(true);
     expect(isRemoteDeviceUpdateRequest({ mode: "peer-bundle", expectedVersion: "0.2.0", peerBundleSha256: validHash, depsScriptSha256: validHash })).toBe(true);
     expect(isRemoteDeviceUpdateRequest({ mode: "official", peerBundleSha256: validHash })).toBe(false);
+    const pinned = { mode: "official", expectedVersion: "0.2.1", expectedArchiveSha256: validHash };
+    expect(isRemoteDeviceUpdateRequest(pinned)).toBe(true);
+    expect(isRemoteDeviceUpdateRequest({ ...pinned, mode: "peer-bundle" })).toBe(false);
+    expect(isRemoteDeviceUpdateRequest({ ...pinned, expectedVersion: undefined })).toBe(false);
+    expect(isRemoteDeviceUpdateRequest({ ...pinned, expectedArchiveSha256: "bad" })).toBe(false);
     expect(isRemoteDeviceUpdateRequest({ mode: "official", url: "https://evil.example/a.zip" })).toBe(false);
     expect(isRemoteDeviceUpdateRequest({ mode: "peer-bundle", expectedVersion: "not-semver" })).toBe(false);
     expect(isRemoteDeviceUpdateRequest({ mode: "peer-bundle", peerBundleSha256: "short" })).toBe(false);
@@ -180,8 +190,300 @@ describe("remote device version & upgrade protocol", () => {
 
     expect(isRemoteDeviceUpdateStatusReport({ state: "downloading", targetVersion: "0.2.1", downloadedBytes: 100, totalBytes: 1000 })).toBe(true);
     expect(isRemoteDeviceUpdateStatusReport({ state: "restarting", targetVersion: "0.2.1" })).toBe(true);
+    const receipt = { archiveSha256: validHash, runtimeSha256: "b".repeat(64) };
+    const report = { state: "restarting", targetVersion: "0.2.1", headlessReceipt: receipt };
+    expect(isRemoteDeviceUpdateStatusReport(report)).toBe(true);
+    expect(isRemoteDeviceUpdateStatusReport({ ...report, state: "checking" })).toBe(false);
+    expect(isRemoteDeviceUpdateStatusReport({ ...report, targetVersion: undefined })).toBe(false);
+    for (const headlessReceipt of [null, {}, { ...receipt, runtimeSha256: "x" }, { ...receipt, path: "/tmp" }]) {
+      expect(isRemoteDeviceUpdateStatusReport({ ...report, headlessReceipt })).toBe(false);
+    }
+    const macHealth = { formatVersion: 1, version: "0.2.1", archiveSha256: "a".repeat(64), inventoryHash: "b".repeat(64) };
+    const req = { mode: "official", expectedVersion: macHealth.version, expectedMacHealth: macHealth };
+    expect(isRemoteDeviceUpdateRequest(req)).toBe(true);
+    expect(isRemoteDeviceUpdateRequest({ ...req, expectedVersion: "0.2.2" })).toBe(false);
+    expect(isRemoteDeviceUpdateRequest({ ...req, expectedArchiveSha256: macHealth.archiveSha256 })).toBe(false);
+    expect(isRemoteDeviceUpdateStatusReport({ state: "restarting", targetVersion: macHealth.version, macHealth })).toBe(true);
+    expect(isRemoteDeviceUpdateStatusReport({ ...report, macHealth })).toBe(false);
     expect(isRemoteDeviceUpdateStatusReport({ state: "idle" })).toBe(false);
     expect(isRemoteDeviceUpdateStatusReport({ state: "downloading", downloadedBytes: -1 })).toBe(false);
+  });
+
+  it("keeps waiting for the requested build when a different or unknown version reconnects", () => {
+    const coord = new DeviceUpdateCoordinator({} as ConstructorParameters<typeof DeviceUpdateCoordinator>[0]);
+    const peer: EnvNodeDescriptor = { id: "host", name: "test", kind: "reverse-ws", online: true,
+      platform: "linux", arch: "arm64", rootDir: "/tmp", updateMode: "headless-runtime",
+      connectedAt: Date.now(), lastSeenAt: Date.now(), capabilities: [] };
+    const headlessReceipt = { archiveSha256: "a".repeat(64), runtimeSha256: "b".repeat(64) };
+    const reconnect = (kuloVersion?: string) => coord.observePeerRegistered(peer.id, { ...peer, kuloVersion, headlessReceipt });
+    const pending = { state: "restarting", targetVersion: "0.2.1+chosen", headlessReceipt } as const;
+    coord.observeRemoteUpdateStatus(peer.id, pending);
+    const first = coord.getDeviceStatus(peer.id);
+    for (const version of [undefined, "0.2.0", "0.2.2", "unknown", "0.2.1", "0.2.1+other"]) {
+      reconnect(version);
+      expect(coord.getDeviceStatus(peer.id)).toEqual(first);
+    }
+    for (const proof of [undefined, { ...headlessReceipt, archiveSha256: "c".repeat(64) }, { ...headlessReceipt, runtimeSha256: "d".repeat(64) }]) {
+      coord.observePeerRegistered(peer.id, { ...peer, kuloVersion: "0.2.1+chosen", headlessReceipt: proof });
+      expect(coord.getDeviceStatus(peer.id)).toEqual(first);
+    }
+    reconnect("v0.2.1+chosen");
+    expect(coord.getDeviceStatus(peer.id)).toBeUndefined();
+
+    coord.observeRemoteUpdateStatus(peer.id, { state: "restarting" });
+    reconnect("0.2.1");
+    expect(coord.getDeviceStatus(peer.id)?.state).toBe("restarting");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+    try {
+      expect(coord.getDeviceStatus(peer.id)).toMatchObject({ state: "error", error: expect.stringContaining("未确认") });
+    } finally { clock.mockRestore(); }
+  });
+
+  it("keeps the checked Mac selection through feed refresh, native handoff and reconnect", async () => {
+    const dir = useTempDir("kulo-mac-selection-"), version = KULO_VERSION;
+    const { publicPem, privateKey } = makeEd25519Keys();
+    const release = (name: string) => ({ formatVersion: 1 as const, version,
+      archiveSha256: sha256(name + "-zip"), inventoryHash: sha256(name + "-installed") });
+    const first = release("first"), other = release("other");
+    const publish = async (macHealth: typeof first) => {
+      const url = await startLocalFeedServer({
+        formatVersion: 1, version, tag: "v" + version, publishedAt: new Date().toISOString(), artifacts: [
+          { target: "darwin-arm64-app-zip", platform: "darwin", arch: "arm64", kind: "app-zip",
+            name: "Kulo-arm64.zip", size: 1024, sha256: macHealth.archiveSha256, macHealth },
+        ],
+      }, "test", privateKey);
+      fs.writeFileSync(path.join(dir, "kulo-update-trust.json"), JSON.stringify({
+        formatVersion: 1, keys: { test: publicPem }, feedUrls: [url],
+      }));
+    };
+    const host: EnvNodeDescriptor = {
+      id: "mac", name: "Mac", kind: "reverse-ws", online: true, kuloVersion: version,
+      platform: "darwin", arch: "arm64", rootDir: dir, updateMode: "desktop", macInventoryHash: other.inventoryHash,
+      connectedAt: 1, lastSeenAt: 1, capabilities: [REMOTE_UPDATE_CAPABILITY],
+    };
+    const requestRemoteUpdate = vi.fn(async (_id: string, _request: RemoteDeviceUpdateRequest) =>
+      ({ status: "accepted" as "accepted" | "up-to-date", targetVersion: version }));
+    const guardRemoteTasks = vi.fn(async () => {});
+    const options = {
+      updateTrustDir: dir, updateStateDir: dir, allowLocalUpdateHttp: true,
+      devices: { isLocalPrincipal: (id: string) => id === "local", getDeviceRecord: () => host } as unknown as DeviceInterconnectionManager,
+      env: { getEnvDescriptor: () => host, requestRemoteUpdate } as unknown as EnvManager,
+      getSshConnector: () => undefined, guardLocalTasks: async () => {}, guardRemoteTasks,
+    };
+    await publish(first);
+    const coord = new DeviceUpdateCoordinator(options);
+    await coord.checkUpdates();
+    guardRemoteTasks.mockImplementationOnce(async () => {
+      await publish(other);
+      await coord.checkUpdates({ force: true });
+    });
+    await coord.triggerDeviceUpdate(host.id);
+    expect(requestRemoteUpdate.mock.calls[0]?.[1]).toMatchObject({ expectedVersion: version, expectedMacHealth: first });
+    coord.observeRemoteUpdateStatus(host.id, { state: "restarting", targetVersion: version, macHealth: other });
+    expect(coord.getDeviceStatus(host.id)).toMatchObject({ state: "error", error: expect.stringContaining("不一致") });
+    host.macInventoryHash = first.inventoryHash;
+    requestRemoteUpdate.mockResolvedValueOnce({ status: "up-to-date", targetVersion: version });
+    await expect(coord.triggerDeviceUpdate(host.id)).rejects.toThrow(/尚未核实/);
+    const local = vi.fn(async () => ({ status: "accepted" as const, targetVersion: version }));
+    const boot = (inventoryHash: string) => new DeviceUpdateCoordinator({ ...options, localMac: { inventoryHash, arch: "arm64" }, onLocalDesktopUpdate: local });
+    const hub = boot(first.inventoryHash);
+    await hub.checkUpdates();
+    await hub.triggerDeviceUpdate("local");
+    expect(local).toHaveBeenCalledWith(expect.any(Function), version, other);
+    hub.observeRemoteUpdateStatus("local", { state: "restarting", targetVersion: version, macHealth: other });
+    expect(boot(first.inventoryHash).getDeviceStatus("local")?.state).toBe("restarting");
+    expect(boot(other.inventoryHash).getDeviceStatus("local")).toBeUndefined();
+    expect(local).toHaveBeenCalledOnce();
+  });
+
+  it("pins a checked headless archive across feed refresh and does not accept a different installed build", async () => {
+    const dir = useTempDir("kulo-handoff-");
+    const { publicPem, privateKey } = makeEd25519Keys();
+    const version = "0.2.1";
+    const chosen = { archiveSha256: sha256("original"), runtimeSha256: sha256("verified files") };
+    const replacement = { archiveSha256: sha256("republished"), runtimeSha256: sha256("other files") };
+    const publish = async (digest: string, release = version) => {
+      const feed = await startLocalFeedServer({
+        formatVersion: 1, version: release, tag: "v" + release, publishedAt: new Date().toISOString(),
+        artifacts: [{ target: "linux-x64-runtime", platform: "linux", arch: "x64", kind: "headless-runtime",
+          name: `Kulo-Runtime-${release}-linux-x64.tar.gz`, size: 1024, sha256: digest }],
+      }, "test", privateKey);
+      fs.writeFileSync(path.join(dir, "kulo-update-trust.json"), JSON.stringify({
+        formatVersion: 1, keys: { test: publicPem }, feedUrls: [feed],
+      }));
+    };
+    const host: EnvNodeDescriptor = {
+      id: "host", name: "test", kind: "reverse-ws", online: true, kuloVersion: version,
+      platform: "linux", arch: "x64", rootDir: dir, updateMode: "headless-runtime", headlessReceipt: chosen,
+      connectedAt: Date.now(), lastSeenAt: Date.now(), capabilities: [REMOTE_UPDATE_CAPABILITY],
+    };
+    const requestRemoteUpdate = vi.fn(async (_id: string, _request: RemoteDeviceUpdateRequest) =>
+      ({ status: "accepted" as "accepted" | "up-to-date", targetVersion: version }));
+    const guardRemoteTasks = vi.fn(async () => {});
+    const coord = new DeviceUpdateCoordinator({
+      updateTrustDir: dir, allowLocalUpdateHttp: true,
+      devices: { isLocalPrincipal: () => false, getDeviceRecord: () => host } as unknown as DeviceInterconnectionManager,
+      env: { getEnvDescriptor: () => host, requestRemoteUpdate } as unknown as EnvManager,
+      getSshConnector: () => undefined, guardLocalTasks: async () => {}, guardRemoteTasks,
+    });
+    await publish(chosen.archiveSha256);
+    await coord.checkUpdates();
+    guardRemoteTasks.mockImplementationOnce(async () => {
+      await publish(replacement.archiveSha256);
+      await coord.checkUpdates({ force: true });
+    });
+    await coord.triggerDeviceUpdate(host.id);
+    expect(requestRemoteUpdate.mock.calls[0]?.[1]).toMatchObject({ expectedVersion: version, expectedArchiveSha256: chosen.archiveSha256 });
+    coord.observeRemoteUpdateStatus(host.id, { state: "restarting", targetVersion: version, headlessReceipt: chosen });
+    coord.observePeerRegistered(host.id, { ...host, headlessReceipt: replacement });
+    expect(coord.getDeviceStatus(host.id)?.state).toBe("restarting");
+    coord.observePeerRegistered(host.id, host);
+    expect(coord.getDeviceStatus(host.id)).toBeUndefined();
+
+    requestRemoteUpdate.mockResolvedValueOnce({ status: "up-to-date", targetVersion: version });
+    await expect(coord.triggerDeviceUpdate(host.id)).rejects.toThrow(/尚未核实/);
+    expect(requestRemoteUpdate.mock.calls[1]?.[1]?.expectedArchiveSha256).toBe(replacement.archiveSha256);
+    await coord.triggerDeviceUpdate(host.id);
+    coord.observeRemoteUpdateStatus(host.id, { state: "restarting", targetVersion: version, headlessReceipt: chosen });
+    coord.observePeerRegistered(host.id, host);
+    expect(coord.getDeviceStatus(host.id)).toMatchObject({ state: "error", error: expect.stringContaining("不一致") });
+
+    const desktop = vi.fn(async () => ({ status: "up-to-date" as const }));
+    const local = new DeviceUpdateCoordinator({
+      updateTrustDir: dir, allowLocalUpdateHttp: true,
+      devices: { isLocalPrincipal: () => true } as unknown as DeviceInterconnectionManager,
+      env: {} as EnvManager, getSshConnector: () => undefined, guardRemoteTasks,
+      guardLocalTasks: async () => {
+        await publish(replacement.archiveSha256, "0.3.0");
+        await local.checkUpdates({ force: true });
+      },
+      onLocalDesktopUpdate: desktop,
+    });
+    await local.checkUpdates();
+    await local.triggerDeviceUpdate("local");
+    expect(desktop).toHaveBeenCalledWith(expect.any(Function), version, undefined);
+  });
+
+  it("does not interrupt active work for unsupported updates even when force is set", async () => {
+    const guard = vi.fn(async () => {});
+    const coord = new DeviceUpdateCoordinator({
+      devices: { isLocalPrincipal: (id: string) => id === "local", getDeviceRecord: () => ({ id: "peer" }) } as unknown as DeviceInterconnectionManager,
+      env: { getEnvDescriptor: () => ({ online: true, updateMode: "git-checkout", capabilities: [REMOTE_UPDATE_CAPABILITY] }) } as unknown as EnvManager,
+      getSshConnector: () => undefined, guardLocalTasks: guard, guardRemoteTasks: guard,
+    });
+    for (const id of ["local", "peer"]) {
+      await expect(coord.triggerDeviceUpdate(id, { force: true })).rejects.toMatchObject({ code: "update_unsupported" });
+    }
+    expect(guard).not.toHaveBeenCalled();
+  });
+
+  it("verifies headless release receipt end-to-end across KuloEnvAgent, EnvManager, and DeviceUpdateCoordinator", async () => {
+    const dir = useTempDir("kulo-headless-receipt-");
+    const env = new EnvManager({ enableLocal: true, localEnvId: "local", localRootDir: dir, localUpdateMode: "headless-runtime" });
+    await env.start();
+    registerCleanup(() => env.close());
+
+    const devices = new DeviceInterconnectionManager(dir, env, true);
+    devices.setEnabled(true);
+    const inv = devices.createInvitation({ name: "Linux Headless Peer", hubUrl: "http://192.0.2.1:7788" });
+    const cfg = devices.pair({ inviteToken: inv.inviteToken, info: collectDeviceSystemInfo() });
+
+    const srv = http.createServer();
+    const { WebSocketServer } = await import("ws");
+    const wss = new WebSocketServer({ server: srv, path: "/ws/env" });
+    wss.on("connection", (ws) => env.handleEnvWebSocket(ws));
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("bind failed");
+    registerCleanup(() => new Promise<void>((r) => { wss.close(() => srv.close(() => r())); }));
+
+    const coord = new DeviceUpdateCoordinator({} as ConstructorParameters<typeof DeviceUpdateCoordinator>[0]);
+    const registrations: EnvNodeDescriptor[] = [];
+    const statuses: Parameters<DeviceUpdateCoordinator["observeRemoteUpdateStatus"]>[1][] = [];
+    env.setClusterHandlers({
+      onPeerRegistered: (id, desc) => {
+        if (id !== cfg.deviceId) return;
+        coord.observePeerRegistered(id, desc);
+        registrations.push(desc);
+      },
+      onRemoteUpdateStatus: (id, st) => {
+        if (id !== cfg.deviceId) return;
+        coord.observeRemoteUpdateStatus(id, st);
+        statuses.push(st);
+      },
+    });
+
+    const targetVersion = KULO_VERSION;
+    const oldReceipt = { archiveSha256: sha256("headless-old-archive"), runtimeSha256: sha256("headless-old-runtime") };
+    const targetReceipt = { archiveSha256: sha256("headless-target-archive"), runtimeSha256: sha256("headless-target-runtime") };
+    const wrongArchiveReceipt = { archiveSha256: sha256("headless-wrong-archive"), runtimeSha256: targetReceipt.runtimeSha256 };
+    const wrongRuntimeReceipt = { archiveSha256: targetReceipt.archiveSha256, runtimeSha256: sha256("headless-wrong-runtime") };
+
+    const connectPeer = async (
+      headlessReceipt?: { archiveSha256: string; runtimeSha256: string } | undefined,
+      onRemoteUpdate?: ConstructorParameters<typeof KuloEnvAgent>[0]["onRemoteUpdate"],
+    ) => {
+      const prevRegs = registrations.length;
+      const agent = new KuloEnvAgent({
+        hubUrl: `ws://127.0.0.1:${addr.port}/ws/env`,
+        envId: cfg.deviceId,
+        name: cfg.name,
+        rootDir: path.join(dir, "peer-root"),
+        authToken: cfg.envToken,
+        updateMode: "headless-runtime",
+        ...(headlessReceipt ? { headlessReceipt } : {}),
+        ...(onRemoteUpdate ? { onRemoteUpdate } : {}),
+      });
+      await agent.start();
+      registerCleanup(() => agent.stop());
+      await waitFor(() => registrations.length > prevRegs && env.getEnvDescriptor(cfg.deviceId)?.online === true);
+      const desc = env.getEnvDescriptor(cfg.deviceId);
+      const registeredDesc = registrations.at(-1);
+      if (!desc || !registeredDesc) throw new Error("expected registered descriptor");
+      expect(desc.updateMode).toBe("headless-runtime");
+      expect(desc.kuloVersion).toBe(KULO_VERSION);
+      if (headlessReceipt) {
+        expect(desc.headlessReceipt).toEqual(headlessReceipt);
+        expect(registeredDesc.headlessReceipt).toEqual(headlessReceipt);
+      } else {
+        expect(desc.headlessReceipt).toBeUndefined();
+        expect(registeredDesc.headlessReceipt).toBeUndefined();
+      }
+      return { agent, desc };
+    };
+
+    const disconnectPeer = async (agent: KuloEnvAgent) => {
+      await agent.stop();
+      await waitFor(() => env.getEnvDescriptor(cfg.deviceId)?.online !== true);
+    };
+
+    const initial = await connectPeer(oldReceipt, async (req, ctx) => {
+      expect(req.expectedArchiveSha256).toBe(targetReceipt.archiveSha256);
+      const nextVersion = req.expectedVersion ?? targetVersion;
+      ctx.reportStatus({ state: "restarting", targetVersion: nextVersion, headlessReceipt: targetReceipt });
+      return { status: "accepted", version: KULO_VERSION, targetVersion: nextVersion };
+    });
+    expect(initial.desc.capabilities).toContain(REMOTE_UPDATE_CAPABILITY);
+
+    const res = await env.requestRemoteUpdate(cfg.deviceId, { mode: "official", expectedVersion: targetVersion, expectedArchiveSha256: targetReceipt.archiveSha256 });
+    expect(res).toEqual({ status: "accepted", version: KULO_VERSION, targetVersion });
+    await waitFor(() => statuses.some((st) => st.state === "restarting"));
+
+    const restarting = statuses.find((st) => st.state === "restarting");
+    expect(restarting).toEqual({ state: "restarting", targetVersion, headlessReceipt: targetReceipt });
+    const pending = coord.getDeviceStatus(cfg.deviceId);
+    expect(pending).toMatchObject({ state: "restarting", targetVersion });
+    await disconnectPeer(initial.agent);
+
+    for (const receipt of [oldReceipt, undefined, wrongArchiveReceipt, wrongRuntimeReceipt]) {
+      const peer = await connectPeer(receipt);
+      expect(coord.getDeviceStatus(cfg.deviceId)).toEqual(pending);
+      await disconnectPeer(peer.agent);
+    }
+
+    const matched = await connectPeer(targetReceipt);
+    expect(coord.getDeviceStatus(cfg.deviceId)).toBeUndefined();
+    await disconnectPeer(matched.agent);
   });
 
   it("reports kuloVersion & updateMode via KuloEnvAgent, persists offline, and omits for mobile", async () => {
@@ -328,6 +630,70 @@ describe("remote device version & upgrade protocol", () => {
     expect(exitedCode).toBe(0);
   });
 
+  it.each(["headless", "mac"])("reopens the actual Hub after %s handoff and waits for the selected runtime without re-dispatch", async mode => {
+    stubCleanHubEnv();
+    const options = { authToken: ADMIN, enableLocalEnv: true, http: true };
+    const first = await createHubFixture(options);
+    const { stateDir, identityDir, localEnvRoot } = first;
+    const reopen = () => createHubFixture({ ...options, config: { stateDir, identityDir, localEnvRoot } });
+    const api = first.api!;
+    expect((await api.patch("/api/devices", { enabled: true })).status).toBe(200);
+    const invitation = await api.post<{ command: string }>("/api/devices/invitations", {
+      hubUrl: first.server!.url.replace("127.0.0.1", "192.0.2.2"), name: "Runtime test",
+    });
+    expect(invitation.status).toBe(201);
+    const paired = await fetch(first.server!.url + "/api/devices/pair", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ inviteToken: /'([A-Za-z0-9_-]{24,200})'/.exec(invitation.data.command)?.[1], info: collectDeviceSystemInfo() }),
+    }).then(r => r.json() as Promise<{ deviceId: string; envToken: string }>);
+    const envId = paired.deviceId, route = `/api/devices/${envId}/update`;
+    const targetVersion = "0.3.1+approved";
+    const receipt = { archiveSha256: sha256("selected"), runtimeSha256: sha256("running") };
+    const mac = mode === "mac";
+    const handoff = mac ? { macHealth: { formatVersion: 1, version: targetVersion,
+      archiveSha256: receipt.archiveSha256, inventoryHash: receipt.runtimeSha256 } } : { headlessReceipt: receipt };
+    const view = async (fx: typeof first) => (await fx.api!.get<DeviceInterconnectionView>("/api/devices"))
+      .data.devices.find(d => d.id === envId);
+    let sent = 0;
+    const connect = async (fx: typeof first, kuloVersion: string, headlessReceipt?: typeof receipt) => {
+      const peer = await registerManualWsPeer(fx.server!.envWsUrl, {
+        envId, token: paired.envToken, kuloVersion,
+        ...(mac ? { platform: "darwin", updateMode: "desktop", macInventoryHash: headlessReceipt?.runtimeSha256 }
+          : { platform: "linux", updateMode: "headless-runtime", headlessReceipt }),
+        onRemoteUpdateRequest: (msg, ws) => {
+          sent++;
+          ws.send(JSON.stringify({ type: "env.remote_update_result", requestId: msg.requestId, result: { status: "accepted", targetVersion } }));
+          ws.send(JSON.stringify({ type: "env.remote_update_status", status: { state: "restarting", targetVersion, ...handoff } }));
+        },
+      });
+      registerCleanup(peer.close);
+      await waitFor(async () => (await view(fx))?.status === "online");
+      return peer;
+    };
+    const old = await connect(first, "0.1.0");
+    expect((await api.post(route, {})).status).toBe(200);
+    await waitFor(async () => (await view(first))?.updateStatus?.state === "restarting");
+    const expected = (await view(first))!.updateStatus;
+    await old.close();
+    await first.close();
+
+    const second = await reopen();
+    expect((await view(second))?.updateStatus).toEqual(expected);
+    const wrong = await connect(second, targetVersion, { ...receipt, runtimeSha256: sha256("other") });
+    expect((await view(second))?.updateStatus).toEqual(expected);
+    expect((await second.api!.post(route, { force: true })).status).toBe(409);
+    await wrong.close();
+    const right = await connect(second, targetVersion, receipt);
+    await waitFor(async () => (await view(second))?.updateStatus === undefined);
+    await right.close();
+    await second.close();
+    const third = await reopen();
+    expect(await view(third)).toBeDefined();
+    expect((await view(third))?.updateStatus).toBeUndefined();
+    expect(sent).toBe(1);
+    await third.close();
+  });
+
   it("handles Hub HTTP routes, signed feed checks, mobile exclusion, active-task guard, and SSH fallback", async () => {
     stubCleanHubEnv();
     const trustDir = useTempDir("kulo-trust-");
@@ -355,10 +721,12 @@ describe("remote device version & upgrade protocol", () => {
     }), "utf8");
 
     const { hub } = await createHubFixture({ authToken: ADMIN, enableLocalEnv: true });
+    const onLocalDesktopUpdate = vi.fn(async () => ({ status: "accepted" as const }));
     const server = await startKuloHubServer(hub, {
       port: 0,
       host: "127.0.0.1",
       updateTrustDir: trustDir,
+      onLocalDesktopUpdate,
       allowLocalUpdateHttp: true,
       localUpdateMode: "desktop",
       enableMcpAppSandboxProxy: false,
@@ -378,6 +746,10 @@ describe("remote device version & upgrade protocol", () => {
     expect(checkedRes.data.hubVersion).toBe(KULO_VERSION);
     expect(checkedRes.data.latestRelease?.version).toBe("0.3.0");
     expect(checkedRes.data.view.latestRelease?.version).toBe("0.3.0");
+
+    const localUpdate = await api.post("/api/devices/local/update", { force: false });
+    expect(localUpdate.status).toBe(200);
+    expect(onLocalDesktopUpdate).toHaveBeenCalledWith(expect.any(Function), "0.3.0", undefined);
 
     // Pair a computer peer reporting older version 0.1.0 with remote-update-v1.
     const invRes = await api.post<{ deviceId: string; command: string }>("/api/devices/invitations", {

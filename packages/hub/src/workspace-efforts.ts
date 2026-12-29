@@ -6,7 +6,7 @@ import type { KuloDurableSettings as Settings } from "./settings.js";
 import type { KuloDurableState as State } from "./state.js";
 import { assistantEfforts, defaultMemberAssistant, groupEffort, withEffort } from "./topic-assistant.js";
 import { invalid } from "./workspace-rules.js";
-import { isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
+import { isGroupParticipant, isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
 
 type Supported = (choice: P.TopicAssistant) => boolean;
 const missing = () => new KuloHttpError(404, "topic_not_found", "该会话已不可用。");
@@ -29,7 +29,7 @@ export function effortView(st: State, cfg: Settings, topicId: string, supported:
   const modelOptions = new Map<string, P.WorkspaceEffortMember["options"]>();
   for (const id of ids) {
     const agent = own(st.workspaceAgents, id);
-    if (!agent || !isWorkspaceAgentEnabled(st, id) || (group && !group.collaboration!.members.includes(id))) continue;
+    if (!agent || !(group ? isGroupParticipant(st, id) && group.collaboration!.members.includes(id) : isWorkspaceAgentEnabled(st, id))) continue;
     const choice = defaultMemberAssistant(st, id, cfg, scope);
     const mb = choice.mainBrain;
     const key = JSON.stringify(mb ? [mb.provider, mb.clientId, mb.modelId] : [choice.defaultProvider, choice.defaultModel]);

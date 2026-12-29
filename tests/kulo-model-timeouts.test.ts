@@ -63,7 +63,8 @@ describe("model inference budgets", () => {
     input.push({ type: "text_delta", delta: "", contentIndex: 0, partial });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(controller.signal.aborted).toBe(false);
-    await expect(out.result()).resolves.toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("first_response_timeout") });
+    await expect(out.result()).resolves.toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("first_response_timeout"),
+      kuloFailure: { stage: "model_start", timeout: "first_response_timeout" } });
     input.end(fauxAssistantMessage("too late"));
     await vi.advanceTimersByTimeAsync(1);
     expect(open).toHaveBeenCalledOnce();
@@ -82,7 +83,8 @@ describe("model inference budgets", () => {
     await vi.advanceTimersByTimeAsync(119_999);
     expect(vi.getTimerCount()).toBe(2);
     await vi.advanceTimersByTimeAsync(1);
-    await expect(done).resolves.toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("idle_timeout") });
+    await expect(done).resolves.toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("idle_timeout"),
+      kuloFailure: { stage: "model_stream", timeout: "idle_timeout" } });
     input.end(partial);
     await vi.advanceTimersByTimeAsync(1);
     expect(vi.getTimerCount()).toBe(0);

@@ -70,13 +70,14 @@ export class DeviceInterconnectionManager {
   }
   get sshRecords(): StoredDeviceSshRecord[] { return this.#s.devices.flatMap((d) => (d.ssh ? [d.ssh] : [])); }
   getSshRecord(id: string): StoredDeviceSshRecord | undefined { return this.#active(id)?.ssh; }
-  getDeviceRecord(id: string): { id: string; kind: "reverse-ws" | "ssh"; mobile: boolean; kuloVersion?: string; updateMode?: P.DeviceUpdateMode; hasSsh: boolean } | undefined {
+  getDeviceRecord(id: string): { id: string; kind: "reverse-ws" | "ssh"; mobile: boolean; pairedAt?: number; kuloVersion?: string; updateMode?: P.DeviceUpdateMode; hasSsh: boolean } | undefined {
     const d = this.#active(id);
     if (!d) return undefined;
     return {
       id: d.id,
       kind: d.kind,
       mobile: Boolean(d.mobile),
+      pairedAt: d.pairedAt,
       kuloVersion: d.kuloVersion,
       updateMode: d.updateMode,
       hasSsh: Boolean(d.ssh && (isCredentialDeviceSshRecord(d.ssh) || isLocalConfigDeviceSshRecord(d.ssh))),
@@ -110,8 +111,10 @@ export class DeviceInterconnectionManager {
   findSshDevicesByConnectionId(cid: string) {
     return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isCredentialDeviceSshRecord(d.ssh) && d.ssh.connectionId === cid).map(({ id, name }) => ({ id, name }));
   }
-  findSshDevicesByLocalHost(alias: string) {
-    return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && d.ssh.sshConfigHost === alias).map(({ id, name }) => ({ id, name }));
+  findSshDevicesByLocalHost(alias: string, sshSourceDeviceId?: string) {
+    const source = sshSourceDeviceId !== undefined && this.isLocalPrincipal(sshSourceDeviceId) ? undefined : sshSourceDeviceId;
+    return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isLocalConfigDeviceSshRecord(d.ssh)
+      && d.ssh.sshSourceDeviceId === source && d.ssh.sshConfigHost === alias).map(({ id, name }) => ({ id, name }));
   }
   findSshResolvedHost(deviceId: string) {
     const d = this.#find(deviceId);
@@ -473,7 +476,11 @@ export class DeviceInterconnectionManager {
     e.removeDevice(id);
   }
 
-  recordSsh(record: DeviceSshRecord) { const d = this.#find(record.deviceId); if (!d) H.devErr("SSH 设备配对记录不存在。", 404); d.ssh = record; this.#save(); }
+  recordSsh(record: DeviceSshRecord) {
+    if (!H.isValidStoredDeviceSshRecord(record)) H.devErr("SSH 设备连接记录无效。");
+    if (!this.#find(record.deviceId)) H.devErr("SSH 设备配对记录不存在。", 404);
+    this.#patch(record.deviceId, d => ({ ...d, ssh: record }));
+  }
   setError(id: string, msg: string) { const d = this.#find(id); if (d) { d.error = msg; this.#save(); } }
   #observe(envs: P.EnvNodeDescriptor[]) { if (CS.observeDeviceHeartbeats(this.#s, envs)) this.#save(); }
 
@@ -580,7 +587,7 @@ export class DeviceInterconnectionManager {
   #requireMobile() { if (!this.enabled) H.devErr("设备互联已关闭。", 403, "mobile_interconnection_disabled"); }
   #commit(s: CS.DeviceState) { this.#save(s); this.#s = s; }
   #save(s = this.#s, notifyStandbys = true) {
-    writeJsonFileAtomic(this.#file, s, { mode: 0o600, pretty: true });
+    writeJsonFileAtomic(this.#file, CS.deviceStateForStorage(s), { mode: 0o600, pretty: true });
     this.#pendingObservations.clear();
     this.#pendingMetadata = false;
     if (notifyStandbys) this.#onWrite?.();

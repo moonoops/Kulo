@@ -107,7 +107,10 @@ function readSnapshot(data: unknown) {
   return s as unknown as Snapshot;
 }
 
-type Source = { entryId?: number; text?: string; intent?: P.AgentDispatchIntent; data?: unknown; assignmentVersions?: readonly number[] };
+type Source = {
+  entryId?: number; text?: string; intent?: P.AgentDispatchIntent; data?: unknown; assignmentVersions?: readonly number[];
+  guidingActiveMember?: boolean;
+};
 type Policy = { requiredMemberIds: string[]; excludedMemberIds: string[]; selfOnly: boolean; blocked?: string; ruleVersions: number[] };
 
 function applies(category: string, kinds: Set<string>, text: string) {
@@ -137,8 +140,10 @@ function policyFor(st: State, cid: number, source: Source, actor?: string): Poli
   const text = source.text ?? "";
   if (greetingOnly(text)) return blocked("这是问候，直接回复，不派工。");
   const parsed = snap ? undefined : readWorkspaceRequest(text, Object.values(st.workspaceAgents ?? {}), false);
+  // A question sent to a specific running ticket can refine its deliverable.
+  // It cannot create work, restart a settled task or change the recipient.
   if (asRecord(source.data)?.workspaceAnswer || (parsed && (parsed.revoking || parsed.memory || parsed.missing ||
-    (parsed.changing && parsed.directives.length) || parsed.asks || parsed.opinions || parsed.voidCommand))) {
+    (parsed.changing && parsed.directives.length) || (parsed.asks && !source.guidingActiveMember) || parsed.opinions || parsed.voidCommand))) {
     return blocked("查询、引用和纠正分工不能创建新工作。");
   }
   if (actor !== "kulo" || (snap && snap.recipients.length > 1)) return { ...policy, selfOnly: true };

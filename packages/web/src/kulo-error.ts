@@ -2,7 +2,25 @@ import {
   describeKuloError, parseTurnLimitStepCount, redactSecrets, resolveMainBrainBrandLabel,
   type FriendlyErrorDescriptor, type FriendlyErrorInput, type FriendlyErrorKind,
 } from "@kulo/protocol";
-import { getLanguage } from "./kulo-i18n";
+import { getLanguage, translate as t } from "./kulo-i18n";
+
+/** A stage comes from the Hub. Never infer it from a provider's error text or elapsed time. */
+function replyStage(stage: string | undefined) {
+  switch (stage) {
+    case "context": return t("准备上下文", "Preparing context");
+    case "model_start": return t("等待模型首次响应", "Waiting for the first response");
+    case "model_stream": return t("接收模型回复", "Receiving the response");
+    case "tool": return t("执行工具", "Running a tool");
+    case "continuation": return t("继续回复", "Continuing the response");
+    case "publication": return t("发表回复", "Publishing the response");
+  }
+}
+
+export function describeReplyFailure(input: FriendlyErrorInput & { stage?: string }): FriendlyErrorDescriptor {
+  const desc = describeLocalizedKuloError(input);
+  const stage = replyStage(input.stage);
+  return stage && !desc.isUserAbort ? { ...desc, title: `${stage} · ${desc.title}` } : desc;
+}
 
 type MainBrainReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_credential_refresh" | "main_brain_isolation" | "main_brain_model" | "main_brain";
 function resolveLocalizedMainBrainMessage(

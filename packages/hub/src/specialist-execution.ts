@@ -215,7 +215,7 @@ async function resolveOngoingTaskTargetInTx(tx: Pick<Tx, "doc">, taskId: string)
   return undefined;
 }
 
-export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kind: "evolver" | "background" }>, cid: number) {
+export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kind: "evolver" | "background" | "observation" | "source_trial" }>, cid: number) {
   if (d.kind === "create" && d.plan.boundConversationId === cid && !d.plan.evolverId) {
     const expectedEpoch = readScheduleDecisionAuthEpoch(d);
     const verifyCreateInTx = expectedEpoch

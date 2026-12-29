@@ -190,7 +190,9 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
     await selectDirectApp(hub);
     await hub.settingsAssistant.send("设置并发", ctx, "sent");
     const before = await settledText(hub, "settings-only");
-    const action = before.actions.find((a) => a.canUndo)!;
+    const action = before.actions.find((a) => a.requiresConfirmation)!;
+    is(exVal(hub).maxConcurrentWorkers, 2);
+    await hub.settingsAssistant.decide(action.id, "confirm", ctx.clientId);
     is(exVal(hub).maxConcurrentWorkers, 3);
     await setBlk(hub, "model", { defaultProvider: "", defaultModel: "" });
     await hub.settingsAssistant.send("设置并发", ctx, "sent");
@@ -298,6 +300,7 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
     await c2.sa("subscribe", { context: { ...ctx, clientId: "other-client" }, requestId: "sub2" });
     await c1.sa("send", { content: "settings-old-request-marker", context: ctx, expectedTopicId: null, requestId: "old-send" });
     const orig = await settledText(hub, "old");
+    await c1.sa("action", { actionId: orig.actions[0]!.id, decision: "confirm", clientId: ctx.clientId, requestId: "approve-old" });
     is(exVal(hub).maxConcurrentWorkers, 3);
 
     const marks = [c1.mark(), c2.mark()];
@@ -379,7 +382,7 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
     is((await snap(hub)).conversations[0]?.topicId, legSnap.topicId);
     await sa2.selectConversation(legSnap.topicId!, null);
     const rec = await snap(hub);
-    expect(rec.actions).toContainEqual(expect.objectContaining({ title: "histW", historical: true, requiresConfirmation: false, canUndo: false }));
+    expect(rec.actions).toContainEqual(expect.objectContaining({ title: "修改执行设置", historical: true, requiresConfirmation: false, canUndo: false }));
     await rej(sa2.decide(rec.actions[0]!.id, "undo", ctx.clientId), "历史回执仅供查看");
 
     await setBlk(hub, "model", { defaultProvider: "", defaultModel: "" });
@@ -423,9 +426,11 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
 
     await setBlk(hub, "model", { defaultProvider: "openai", defaultModel: "settings-model", thinkingLevel: "off" });
     await cl.sa("send", { content: "w", context: ctx, requestId: "d1" });
-    const s1 = await settled(hub, (s) => s.actions.some((a) => a.status === "applied"));
-    const act = s1.actions.find((a) => a.status === "applied")!;
-    eq([act.requiresConfirmation, act.canUndo, exVal(hub).maxConcurrentWorkers], [false, true, 3]);
+    const s1 = await settled(hub, (s) => s.actions.some((a) => a.status === "pending"));
+    const act = s1.actions.find((a) => a.status === "pending")!;
+    eq([act.requiresConfirmation, act.canUndo, exVal(hub).maxConcurrentWorkers], [true, false, 2]);
+    await cl.sa("action", { actionId: act.id, decision: "confirm", clientId: ctx.clientId, requestId: "approve-first" });
+    is(exVal(hub).maxConcurrentWorkers, 3);
 
     seenTools.forEach((names) => {
       eq(names, expect.arrayContaining(["kulo_settings_update", "tool_search"]));
@@ -643,6 +648,7 @@ describe("settings assistant safety boundaries", () => {
 
     await sa.read("workers");
     const dispAct = await sa.update("executor", '{"completedTaskDisplayHours":null}', "always", "dn");
+    await sa.decide(dispAct.id, "confirm", ctx.clientId);
     eq([dispAct.changes.includes("已完成任务显示时长：3 小时 → 一直显示"), exVal(hub).completedTaskDisplayHours], [true, null]);
     await sa.decide(dispAct.id, "undo", ctx.clientId);
     is(exVal(hub).completedTaskDisplayHours, 3);
@@ -651,6 +657,7 @@ describe("settings assistant safety boundaries", () => {
     await rej(sa.update("executor", '{"completedTaskDisplayHours":"3"}', "x", "dt"), "类型无效");
 
     const archAct = await sa.update("executor", '{"autoArchiveEnabled":false,"autoArchiveDays":14}', "arch", "ap");
+    await sa.decide(archAct.id, "confirm", ctx.clientId);
     eq(archAct.changes, expect.arrayContaining(["自动归档：开启 → 关闭", "未活动天数：7 天 → 14 天"]));
     await sa.decide(archAct.id, "undo", ctx.clientId);
     mo(exVal(hub), { autoArchiveEnabled: true, autoArchiveDays: 7 });
@@ -661,13 +668,15 @@ describe("settings assistant safety boundaries", () => {
     await setBlk(hub, "executor", { maxConcurrentWorkers: 4 });
     await rej(sa.update("executor", '{"maxConcurrentWorkers":3}', "3", "st"), "已被其他操作更新");
     await sa.read("workers");
-    const set3 = await sa.update("executor", '{"maxConcurrentWorkers":3}', "3", "s3");
+    const proposal = await sa.update("executor", '{"maxConcurrentWorkers":3}', "3", "s3");
+    await sa.decide(proposal.id, "confirm", ctx.clientId);
+    const set3 = (await snap(hub)).actions.find(a => a.id === proposal.id)!;
     const r3 = hub.getSettingsView().globalRevision;
     sa.updateContext({ ...ctx, hasUnsavedChanges: true });
     eq(await sa.update("executor", '{"maxConcurrentWorkers":3}', "3", "s3"), set3);
     sa.forgetContext(ctx.clientId);
     eq([await sa.update("executor", '{"maxConcurrentWorkers":3}', "3", "s3"), hub.getSettingsView().globalRevision], [set3, r3]);
-    sa.updateContext(ctx);
+    sa.updateContext(ctx, { principalId: "local" });
 
     await setBlk(hub, "executor", { maxConcurrentWorkers: 5 });
     await rej(sa.decide("s3", "undo", ctx.clientId), "相关设置已被修改");
@@ -733,7 +742,7 @@ describe("settings assistant safety boundaries", () => {
     await sa.clientAction("navigate", { module: "models", intent: "add-api" }, "open-api");
     const bReconn = await snap(hub);
     sa.forgetContext(ctx.clientId);
-    sa.updateContext({ ...ctx, module: "models" });
+    sa.updateContext({ ...ctx, module: "models" }, { principalId: "local" });
     eq(await snap(hub), bReconn);
     await sa.newConversation(bReconn.topicId, "lp");
     await sa.selectConversation(bReconn.topicId!, (await snap(hub)).topicId);
@@ -745,7 +754,9 @@ describe("settings assistant safety boundaries", () => {
     const delAct = await sa.removeConnection("api-del", "rc");
     sa.forgetContext(ctx.clientId);
     const other = { ...ctx, clientId: "new-win", module: "models" as const };
-    sa.updateContext({ ...other, hasUnsavedChanges: true });
+    sa.updateContext(other, { principalId: "different" });
+    await rej(sa.decide(delAct.id, "confirm", other.clientId), "另一台浏览器");
+    sa.updateContext({ ...other, hasUnsavedChanges: true }, { principalId: "local" });
     await rej(sa.decide(delAct.id, "confirm", other.clientId), "尚未保存");
     sa.updateContext(other);
     const logout = vi.spyOn(f.models, "logout").mockResolvedValue(undefined);
@@ -836,8 +847,9 @@ describe("settings assistant safety boundaries", () => {
     }
 
     await sa.send("sw", { ...ctx, module: "models" }, "cm");
-    await settledText(hub, "switched");
+    const sw = await settledText(hub, "switched");
     eq(reqModels, ["settings-model", "settings-model"]);
+    await sa.decide(sw.actions.find(a => a.status === "pending")!.id, "confirm", ctx.clientId);
     await sa.send("next", ctx, "nt");
     await vi.waitFor(() => eq(reqModels, ["settings-model", "settings-model", "second-model"]));
     await sa.abort();

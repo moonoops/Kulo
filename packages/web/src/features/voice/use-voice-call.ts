@@ -79,7 +79,7 @@ export class VoicePlayback {
   private nextTime = 0;
   private readonly sources = new Set<AudioBufferSourceNode>();
   constructor(readonly context: AudioContext, readonly onActive: (active: boolean) => void) {}
-  enqueue(data: string, rate: number) {
+  enqueue(data: string, rate: number, played?: () => void) {
     if (!Number.isSafeInteger(rate) || rate < 8000 || rate > 96000) throw new Error(t("通话音频采样率无效", "Invalid call audio sample rate"));
     const samples = decodePcm16(data);
     if (this.nextTime - this.context.currentTime > 15) throw new Error(t("语音播放积压，请重新连接", "Audio playback is backed up. Reconnect to continue"));
@@ -90,9 +90,10 @@ export class VoicePlayback {
     const wasSilent = !this.sources.size;
     this.sources.add(src);
     src.onended = () => {
+      if (!this.sources.delete(src)) return;
       src.disconnect();
-      this.sources.delete(src);
       if (!this.sources.size) this.onActive(false);
+      if (this.context.state !== "closed") played?.();
     };
     const start = Math.max(this.context.currentTime + 0.015, this.nextTime);
     this.nextTime = start + buffer.duration;
@@ -422,8 +423,11 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowWeb
           } else if (msg.type === "webrtc.answer") {
             if (!cur.rtc) return fail(t("通话连接方式无效", "Invalid call transport"));
             void cur.rtc.answer(msg.sdp);
-          } else if (msg.type === "audio") { if (!cur.act.isSpeaking(performance.now())) cur.pb?.enqueue(msg.data, msg.sampleRate); }
-          else if (msg.type === "interrupted") cur.pb?.interrupt();
+          } else if (msg.type === "audio") {
+            if (!cur.act.isSpeaking(performance.now())) cur.pb?.enqueue(msg.data, msg.sampleRate, () => {
+              if (resRef.current === cur && msg.playbackId) sendWs(ws, { type: "audio.played", playbackId: msg.playbackId });
+            });
+          } else if (msg.type === "interrupted") cur.pb?.interrupt();
           else if (msg.type === "transcript") patch((p) => ({ ...p, captions: mergeVoiceCaption(p.captions, msg) }));
           else if (msg.type === "error") {
             const error = formatVoiceCallError(new Error(msg.message));

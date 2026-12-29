@@ -1,7 +1,7 @@
 import { Fragment, memo, useEffect, useMemo, useState, type ReactNode, type RefObject } from "react";
 import { Chip, Disclosure, Spinner } from "@heroui/react";
 import {
-  getMessageParts, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
+  getMessageParts, isReplyFailureNotice, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
   type LiveStreamState, type ToolActionStatus, type TopicSummary, type UiCardSnapshot, type UiValues, type WorkspaceLiveTurn,
 } from "@kulo/protocol";
 import { CatAvatar } from "../../components/cat-avatar";
@@ -18,19 +18,20 @@ import { resolveChatGroupFlags, sameResponseAuthor, type BubbleSpeaker, type Cha
 import { useChatDisplayPreferences } from "./chat-display-preferences";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { conversationTurnId, isConversationTurn } from "./conversation-scene";
-import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-scene";
+import { FailedMessageActions, UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-scene";
 import { canEditMemberEffort, MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel } from "./live-status";
 import { MessageReply } from "./message-actions";
 import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
 import { useReplyMotion, type ReplyReveal } from "./reply-motion";
+import { recoveryTarget, ReplySourceAction, type RetryOf, UnconfirmedReply } from "./reply-status";
 import { SenderAvatar } from "./sender-avatar";
 import { sameSpeechSegment } from "./speech-segments";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { VoiceCallSummaryCard } from "./voice-call-summary";
 import {
-  sameWorkspaceReply, singleWorkspaceReply, workspaceReplySource, workspaceRows, workspaceSources, WorkspaceTurnButton,
+  sameWorkspaceReply, singleWorkspaceReply, workspaceReplySource, workspaceRows, workspaceSourceId, workspaceSources, WorkspaceTurnButton,
   WorkspaceTurnStatus, type WorkspaceControl,
 } from "./workspace-live";
 import "./chat-bubbles.css";
@@ -243,10 +244,12 @@ interface RowSharedProps {
   activeTopicId: string; agentName: string; connected: boolean; deliveryScope?: string; showProcess: boolean; outboxReady: boolean;
   onPreviewImage: (image: PreviewableImage) => void; onReply: (reply: ChatReplyReference) => void;
   onSideQuestion: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply: (messageId: number) => void;
-  onRetrySubmission: (target: PendingSubmissionBackup) => void; onEditSubmission: (target: PendingSubmissionBackup) => void;
+  onRetrySubmission: (target: PendingSubmissionBackup) => void | Promise<unknown>; onEditSubmission: (target: PendingSubmissionBackup) => void;
+  onDeleteSubmission?: (target: PendingSubmissionBackup) => Promise<void>;
   onResumePaused: () => void; onAdjustCard: (card: UiCardSnapshot, values: UiValues) => void;
 }
 export interface ConversationMessageRowProps extends RowSharedProps {
+  onResumeReply?: () => void;
   item: ChatViewItem; motionKey: string; animateEntry: boolean; reveal?: ReplyReveal; deliveryStatus?: string;
   backup?: PendingSubmissionBackup; editing: boolean; isLastPaused: boolean;
   resumingPaused: boolean; liveBusy: boolean; isLiveTurn: boolean; activeToolIds?: ReadonlySet<string>; trailingContent?: ReactNode;
@@ -287,21 +290,25 @@ function WorkspaceStream({ turn, source, quote, control, animate, shared }: {
   const sender = <GroupSender author={turn.author} name={shared.agentName} readOnly={shared.readOnly} />;
   const original = quote ? workspaceReplySource(source) : undefined;
   const { waitRef, streamReveal } = useReplyMotion(turn.workspaceTurnId, undefined, turn);
+  if (!shared.connected && !turn.streamingText) {
+    return <div data-workspace-turn={turn.workspaceTurnId}><UnconfirmedReply name={turn.author.name} /></div>;
+  }
   return (
     <div data-role="assistant" data-workspace-turn={turn.workspaceTurnId} className="kulo-message-target">
       <AssistantRow author={turn.author} name={shared.agentName} group readOnly={shared.readOnly}
         fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
-          state={turn.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
+          state={!shared.connected ? "offline" : turn.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
         {original && <MessageReply reply={original} onNavigateReply={shared.onNavigateReply} />}
         <div className="flex min-w-0 max-w-full items-end gap-1">
           <MessageMotion as="article" className="min-w-0 max-w-full" scopeKey={turn.streamingText ? "reply" : "waiting"}
-            reveal={streamReveal} animateEntry={animate}>
+            reveal={shared.connected ? streamReveal : undefined} animateEntry={shared.connected && animate}>
             {turn.streamingText
               ? <StreamingMessage text={turn.streamingText} bubbleMode bubbleSender={sender} onPreviewImage={shared.onPreviewImage} />
               : <KuloLiveWaitRow live={turn} topicKey={turn.workspaceTurnId} showProcess={shared.showProcess} bubbleMode waitRef={waitRef} bubbleSender={sender} />}
           </MessageMotion>
-          <WorkspaceTurnButton turn={turn} source={source} control={control} connected={shared.connected} />
+          {shared.connected && <WorkspaceTurnButton turn={turn} source={source} control={control} connected />}
         </div>
+        {!shared.connected && <UnconfirmedReply />}
       </AssistantRow>
     </div>
   );
@@ -317,13 +324,19 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
   if (item.role === "user") {
     if (!isConversationTurn(item)) return null;
     const name = p.userName || t("我", "Me");
+    const failed = item.clientSubmission?.state === "failed";
+    const failure = failed && p.deliveryStatus && (
+      <FailedMessageActions key={`${p.backup?.outboxScope}:${p.backup?.localSequence}`} item={item} status={p.deliveryStatus} backup={p.readOnly ? undefined : p.backup}
+        outboxReady={p.outboxReady} editing={p.editing} onRetry={p.onRetrySubmission} onEdit={p.onEditSubmission} onDelete={p.onDeleteSubmission} />
+    );
     const body = (
       <MessageMotion className="w-full" scopeKey={motionKey} animateEntry={animateEntry}>
-        <ConnectedMessageContent {...contentProps} bubbleName={name} />
+        <ConnectedMessageContent {...contentProps} bubbleName={name} deliveryFailure={failure} />
       </MessageMotion>
     );
-    const delivery = (
-      <UserDeliveryStatus item={item} status={p.deliveryStatus} backup={p.readOnly ? undefined : p.backup} outboxReady={p.outboxReady} editing={p.editing} isLastPaused={!p.readOnly && p.isLastPaused} resumingPaused={p.resumingPaused} liveBusy={p.liveBusy} onRetry={p.onRetrySubmission} onEdit={p.onEditSubmission} onResumePaused={p.onResumePaused} />
+    const delivery = !failed && p.deliveryStatus && (
+      <UserDeliveryStatus item={item} status={p.deliveryStatus} outboxReady={p.outboxReady} isLastPaused={!p.readOnly && p.isLastPaused}
+        resumingPaused={p.resumingPaused} liveBusy={p.liveBusy} onResumePaused={p.onResumePaused} />
     );
     return (
       <div
@@ -338,7 +351,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
             <SenderAvatar name={name} spacer={hasNextSame}><UserAvatar avatar={p.userAvatar} size={40} /></SenderAvatar>
           </div>
         ) : body}
-        {p.deliveryStatus && bubbleMode ? <div className="kulo-bubble-delivery">{delivery}</div> : delivery}
+        {delivery && bubbleMode ? <div className="kulo-bubble-delivery">{delivery}</div> : delivery}
         {p.trailingContent && <div className="kulo-bubble-delivery flex max-w-full flex-col items-end">{p.trailingContent}</div>}
       </div>
     );
@@ -351,7 +364,12 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
           <VoiceCallSummaryCard summary={item.voiceSummary} createdAt={item.createdAt} />
         </div>
       )
-      : <div className="max-w-full self-center break-words rounded-2xl bg-surface-secondary px-3 py-1 text-center text-xs text-muted">{localizeSystemNoteText(item.text, t)}</div>;
+      : (
+        <div className="max-w-full self-center break-words rounded-2xl bg-surface-secondary px-3 py-1 text-center text-xs text-muted">
+          {localizeSystemNoteText(item.text, t)}
+          <ReplySourceAction notice={item} sourceMessageId={item.meta?.sourceMessageId} onNavigateReply={p.onNavigateReply} onResume={p.onResumeReply} />
+        </div>
+      );
   }
   if (!(item.text || item.parts?.length || item.attachments?.length || (proc && (item.thinking || item.toolCalls?.length)))) return null;
   const article = (
@@ -394,6 +412,8 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
 });
 
 export interface ConversationMessageListProps extends RowSharedProps {
+  onResumeReply?: (target: RetryOf) => void;
+  visibleFailureNoticeId?: number;
   onWorkspaceControl?: WorkspaceControl;
   updates?: readonly { at: number; node: ReactNode }[];
   topic?: TopicSummary;
@@ -403,7 +423,7 @@ export interface ConversationMessageListProps extends RowSharedProps {
 }
 
 export function ConversationMessageList(p: ConversationMessageListProps) {
-  const { topic, updates: extra, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, onWorkspaceControl, ...shared } = p;
+  const { topic, updates: extra, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, onWorkspaceControl, onResumeReply, visibleFailureNoticeId, ...shared } = p;
   const { activeTopicId: tid, showProcess: proc } = shared;
   const updates = !viewingHistory && extra?.length ? extra : undefined;
   const { chatStyle } = useChatDisplayPreferences();
@@ -414,11 +434,14 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
   const last = responseMessages.at(-1);
   const turns = group && !viewingHistory ? live.workspaceTurns : undefined;
   const control = !shared.readOnly && !topic?.archived ? onWorkspaceControl : undefined;
-  const sources = useMemo(() => group ? workspaceSources(responseMessages) : undefined, [group, responseMessages]);
-  const workspace = useMemo(() => turns && sources && workspaceRows(responseMessages, turns, sources.users), [turns, sources, responseMessages]);
+  const sources = useMemo(() => workspaceSources(responseMessages), [responseMessages]);
+  const workspace = useMemo(() => turns && workspaceRows(responseMessages, turns, sources.users), [turns, sources, responseMessages]);
   const active = !turns && !viewingHistory && live.busy && !live.voiceDelegation;
-  const motion = useReplyMotion(tid, last, active ? live : undefined);
-  const showLiveReply = Boolean(motion.visible);
+  const echo = active && live.streamingText && last?.role === "system_note"
+    ? responseMessages.findLast(item => !isReplyFailureNotice(item)) : last;
+  const motion = useReplyMotion(tid, last, active ? live : undefined, echo);
+  const unconfirmed = !shared.connected && Boolean(motion.visible);
+  const showLiveReply = Boolean(motion.visible && (shared.connected || live.streamingText));
   const liveId = showLiveReply ? liveResponseMessageId(responseMessages, live) : undefined;
   const hasStandaloneLive = showLiveReply && liveId === undefined;
   const toolIds = useMemo(() => new Set(live.activeTools.map((x) => x.callId)), [live.activeTools]);
@@ -456,8 +479,8 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     <GroupSender author={live.author} name={shared.agentName} readOnly={shared.readOnly} />;
   const liveInner = showLiveReply ? (
     <MessageMotion key={live.speech ? scopes.live : tid} as={liveId === undefined ? "article" : "div"} className="flex w-full min-w-0 flex-col gap-2"
-      scopeKey={live.streamingText ? "reply" : "waiting"} reveal={motion.streamReveal}
-      animateEntry={animateLiveEntry && liveId === undefined}>
+      scopeKey={live.streamingText ? "reply" : "waiting"} reveal={shared.connected ? motion.streamReveal : undefined}
+      animateEntry={shared.connected && animateLiveEntry && liveId === undefined}>
       {live.streamingText
         ? <StreamingMessage text={live.streamingText} bubbleMode={bubbleMode} bubbleSender={liveSender} onPreviewImage={shared.onPreviewImage} />
         : <KuloLiveWaitRow live={live} topicKey={tid} showProcess={proc} bubbleMode={bubbleMode} waitRef={motion.waitRef} bubbleSender={liveSender} />}
@@ -474,27 +497,33 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
       >
         <AssistantRow author={live.author} name={shared.agentName} {...groupMeta.liveFlags} group={group} readOnly={shared.readOnly}
           fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
-            state={live.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
+            state={!shared.connected ? "offline" : live.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
           {liveInner}
         </AssistantRow>
       </div>
     ) : liveInner
   ) : null;
 
-  const sourceOf = (turn: WorkspaceLiveTurn) => turn.sourceMessageId ? sources?.users.get(turn.sourceMessageId) : undefined;
+  const sourceOf = (turn: WorkspaceLiveTurn) => {
+    const id = workspaceSourceId(turn);
+    return id ? sources.users.get(id) : undefined;
+  };
   const status = (turn: WorkspaceLiveTurn) => <WorkspaceTurnStatus key={turn.workspaceTurnId} turn={turn}
     connected={shared.connected} control={control} source={sourceOf(turn)} onNavigateReply={shared.onNavigateReply} />;
+  const resume = !group && !shared.readOnly && !topic?.archived && shared.connected && !live.busy ? onResumeReply : undefined;
   let lastDay: string | undefined;
   const renderRow = (item: ChatViewItem) => {
     if (isSkipped(item.role)) return null;
     const user = item.role === "user";
     const sys = item.role === "system_note";
+    if (sys && !shared.readOnly && item.id === visibleFailureNoticeId) return null;
+    const retry = sys && resume && recoveryTarget(item, sources.users);
     const asst = !user && !sys;
     const rowKey = sys ? item.id : user ? messageMotionKey(item) : (scopes.messages.get(item.id) ?? messageMotionKey(item));
     const backup = user && item.clientSubmission ? pendingMap.get(item.clientSubmission.key) : undefined;
     const paused = user && item.id === lastPausedMessageId;
-    const member = asst && proc && item.toolCalls?.length ? workspace?.streams.find(turn => sameWorkspaceReply(item, turn)) : undefined;
-    const isLive = Boolean(member || (asst && proc && item.toolCalls?.length && showLiveReply && sameResponseAuthor(item.author, live.author) && sameSpeechSegment(item.speech, live.speech)
+    const member = shared.connected && asst && proc && item.toolCalls?.length ? workspace?.streams.find(turn => sameWorkspaceReply(item, turn)) : undefined;
+    const isLive = Boolean(member || (shared.connected && asst && proc && item.toolCalls?.length && showLiveReply && sameResponseAuthor(item.author, live.author) && sameSpeechSegment(item.speech, live.speech)
       && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id)))));
     const g = groupMeta.byItem.get(item);
     const day = bubbleMode && g ? conversationDay(item.createdAt) : undefined;
@@ -504,7 +533,8 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
       <Fragment key={rowKey}>
         {showDay && <div className="kulo-chat-day">{day}</div>}
         <ConversationMessageRow
-          {...shared} item={sources?.quoted.get(item.id) ?? item} motionKey={String(rowKey)}
+          {...shared} item={sources.quoted.get(item.id) ?? item} motionKey={String(rowKey)}
+          onResumeReply={resume && retry ? () => resume(retry) : undefined}
           reveal={item === last ? motion.finalReveal : undefined}
           animateEntry={!(item === last && motion.committed) && animateMessageEntry(item)}
           deliveryStatus={user ? visibleChatDeliveryLabel(item, shared.connected, deliveryStatusNow) : undefined}
@@ -532,10 +562,10 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     rows.push(...workspace.unplaced.map(status));
     for (const turn of workspace.streams) rows.push(
       <WorkspaceStream key={turn.workspaceTurnId} turn={turn} source={sourceOf(turn)}
-        quote={turn.sourceMessageId !== sources?.latest} control={singleWorkspaceReply(live) ? undefined : control}
+        quote={turn.sourceMessageId !== sources.latest} control={singleWorkspaceReply(live) ? undefined : control}
         animate={animateLiveEntry} shared={shared} />
     );
   }
-  rows.push(standaloneLiveNode, ...pendingMessages.map(renderRow));
+  rows.push(standaloneLiveNode, unconfirmed && <UnconfirmedReply key="unconfirmed" />, ...pendingMessages.map(renderRow));
   return <>{rows}</>;
 }

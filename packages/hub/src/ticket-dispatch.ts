@@ -290,6 +290,20 @@ export async function requeueTicketRunInTx(
   t.waiting = t.resumePrompt = t.resumeAttachmentIds = t.wakePending = undefined;
   if (t.schedule) t.schedule.nextRunAt = null;
   t.cleanupPending = false;
+  // Retire only the files already reported by the previous run. Its immutable
+  // relay still owns the references. A pending media wake may have staged new
+  // inputs in the same queue since that report was sent.
+  const staged = st.workerArtifacts?.[t.id];
+  if (staged?.length && t.latestReport?.attachments?.length) {
+    const reported = new Set(t.latestReport.attachments.map(a => a.id));
+    st.workerArtifacts![t.id] = staged.filter(a => !reported.has(a.id));
+  }
+  // The dispatching tool already consumed that run's result. Its old claim
+  // must not suppress a follow-up relay. Leave a live inline waiter alone.
+  if (t.deliveryClaim === "claimed_inline") {
+    delete t.deliveryClaim;
+    delete t.inlineResult;
+  }
   delete t.finalRelay;
   delete t.finalRelayPending;
   t.latestReport = { state: "progress", summary: o.summary, at: o.now };

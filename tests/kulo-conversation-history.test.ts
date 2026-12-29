@@ -340,7 +340,7 @@ describe("complete conversation history", () => {
     await rej(fRe.rd(sysE), "history_not_found");
 
     const voice = await fRe.add({ kind: VoiceTranscriptEntry.kind, data: { callId: "c1",
-      role: "user", text: "准确阈值", createdAt: 1200 } });
+      role: "user", text: "准确阈值", createdAt: 1200, memoryAuthorized: true } });
     const pub = await fRe.add({
       kind: ContentPublicationEntry.kind,
       data: { parts: [{ partId: "p1", type: "markdown", text: "最终决定" }], fallbackText: "备",

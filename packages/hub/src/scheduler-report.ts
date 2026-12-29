@@ -29,7 +29,7 @@ import { publishMemberUpdate } from "./workspace-delivery.js";
 import { workspaceTicketSource } from "./workspace-ticket-source.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
-import { computeDeliverableRevision, isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
+import { computeDeliverableRevision, isVerificationAcceptedForCurrentTicket, workerRelayMember } from "./work-verification.js";
 
 function ordinaryReport(t: P.TicketRecord) {
   return t.status === "ready" && t.latestReport?.state === "ready" && !t.latestReport.question
@@ -232,19 +232,9 @@ export async function deliverWorkerRelay(
     });
     const batchSources = [...sources, ...others.flatMap(t => t.finalRelay?.pendingCitations?.sources ?? [])];
     const suggestions = [...new Set([...searchSuggestions, ...others.flatMap(t => t.finalRelay?.pendingCitations?.searchSuggestions ?? [])])];
-    const pendingAssets = [...new Set([cur, ...others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
-    const primaryDelivRev = computeDeliverableRevision(cur, report);
-    const combinedMembers = others.length
-      ? [
-          { ticketId: cur.id, runEpoch: cur.runEpoch, deliverableRevision: primaryDelivRev, relayKey: key },
-          ...others.map((t) => ({
-            ticketId: t.id,
-            runEpoch: t.runEpoch,
-            deliverableRevision: computeDeliverableRevision(t, t.latestReport),
-            relayKey: t.finalRelay!.key,
-          })),
-        ]
-      : undefined;
+    const primary = workerRelayMember(cur, report, key);
+    const members = [primary, ...others.map(t => workerRelayMember(t, t.latestReport!, t.finalRelay!.key))];
+    const pendingAssets = [...new Set(members.flatMap(m => m.pendingAssets ?? []))];
     const next = preparedAdvance.kind === "ready"
       ? `Hub verified this stage; once your review reply commits without steering or rejecting this task, Hub will automatically start the next authorized stage (${preparedAdvance.memberName}). Do NOT call kulo_dispatch.`
       : preparedAdvance.kind === "blocked"
@@ -257,9 +247,9 @@ export async function deliverWorkerRelay(
         kind: S.WorkerRelayEntry.kind,
         data: compact({
           ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter, cur.memberExecution?.authorThinkingLevelOverride, cur.memberExecution?.authorThinkingLevelLabel) } }),
-          requestId, ticketId, runEpoch: cur.runEpoch, relayKey: key, deliverableRevision: primaryDelivRev,
+          requestId, ...primary,
           workspaceSourceEntryId: source?.sourceEntryId,
-          voiceReply, combinedMembers, ordinaryRelay: ordinary || undefined,
+          voiceReply, combinedMembers: others.length ? members : undefined, ordinaryRelay: ordinary || undefined,
           title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
           pendingAssets: pendingAssets.length ? pendingAssets : undefined,
           question: report.question ?? null, sources: batchSources.length ? batchSources : undefined,

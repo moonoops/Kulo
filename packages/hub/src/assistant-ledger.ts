@@ -15,6 +15,7 @@ import {
 } from "./assistant-matter.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
+import { lastPolicyDispatch, sorterRows, type PolicyLookup } from "./assistant-dispatch-history.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 
 export interface StoredAssistantEvent {
@@ -39,7 +40,7 @@ export interface StoredAssistantDigest {
   digest: string; eventIds: string[]; situationKey: string; driverId?: string; direction?: AssistantMessageDirection;
 }
 export type AssistantDispatch = {
-  policyVersion?: string; modelVersion?: string; reason?: string; evidence?: string; ruleEvidence?: Record<string, string>;
+  policyVersion?: string; policyActivation?: string; modelVersion?: string; reason?: string; evidence?: string; ruleEvidence?: Record<string, string>;
   candidateRules?: AssistantWatchRule[]; pendingRuleVersions?: Record<string, string>;
   matchedRuleIds?: string[]; deterministicRuleIds?: string[]; rulesOnly?: boolean;
   ruleVersions?: Record<string, string>; suggested: "remind" | "verify"; title: string; startedAt: number;
@@ -663,18 +664,14 @@ export class AssistantLedger {
       outcome === "failed" ? null : at, outcome, JSON.stringify(recipients), JSON.stringify({ at, outcome, recipients }), JSON.stringify(ids)));
   }
 
+  lastPolicyDispatch(lookup: PolicyLookup) {
+    return this.#run(() => this.#exists() ? lastPolicyDispatch(this.#sqlite, lookup) : null);
+  }
+
   sorterHistory(opts: SorterHistoryQuery = {}): Promise<SorterHistoryEntry[]> {
     return this.#run(() => {
       if (!this.#exists()) return [];
-      const filters = ["p.recognized_at >= ?"], params: SQLInputValue[] = [opts.sinceMs ?? 0];
-      if (opts.appIds) { filters.push("d.app_id IN (SELECT value FROM json_each(?))"); params.push(JSON.stringify(opts.appIds)); }
-      if (opts.digestIds) { filters.push("d.id IN (SELECT value FROM json_each(?))"); params.push(JSON.stringify(opts.digestIds)); }
-      if (opts.eventIds) {
-        filters.push("EXISTS (SELECT 1 FROM json_each(d.event_ids_json) WHERE value IN (SELECT value FROM json_each(?)))");
-        params.push(JSON.stringify(opts.eventIds));
-      }
-      const rows = this.#all(`SELECT d.*,p.* FROM assistant_dispatch p JOIN digests d ON d.id=p.digest_id
-        WHERE ${filters.join(" AND ")} ORDER BY p.recognized_at DESC,p.rowid DESC LIMIT ?`, ...params, Math.max(1, Math.min(opts.limit ?? 60, 200)));
+      const rows = sorterRows(this.#sqlite, opts);
       return rows.map((row) => {
         const digest = mapDigest(row), recognizedAt = Number(row.recognized_at);
         const events = this.#all(`SELECT * FROM events WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL

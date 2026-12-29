@@ -24,6 +24,7 @@ import type { HubMemoryRuntime } from "./hub-memory-runtime.js";
 import type { HubTopicManager } from "./hub-topic-manager.js";
 import { KuloMediaJobsDoc } from "./media-jobs.js";
 import { extractEntryTextAndRole } from "./memory-flush.js";
+import { MemoryFlushNotice } from "./memory-flush-notice.js";
 import { ProjectError } from "./projects.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { abortSideQuestionConversations, offlineSideQuestionsInTx } from "./side-questions.js";
@@ -90,7 +91,8 @@ async function hasArchivableEntries(tx: Tx, convId: ConversationId, redact: (t: 
   for (let cursor: Cursor | undefined; ; ) {
     const page = await tx.scanEntries({ conversationId: convId, order: "descending" }, 100, cursor);
     if (!page.items.length) return false;
-    if (extractDisplayMessages(page.items).length > 0 || page.items.some((e) => extractEntryTextAndRole(e, redact) !== undefined)) return true;
+    const entries = page.items.filter(e => !MemoryFlushNotice.is(e));
+    if (extractDisplayMessages(entries).length > 0 || entries.some((e) => extractEntryTextAndRole(e, redact) !== undefined)) return true;
     if (!page.next) return false;
     cursor = page.next;
   }

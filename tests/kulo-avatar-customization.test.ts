@@ -43,6 +43,19 @@ function webpSize(buf: Buffer): { width: number; height: number } {
 }
 
 describe("Kulo server-driven avatar catalog, manifest verification & Hub custom avatar persistence", () => {
+  const catIds = ["sunglasses", "programmer", "headphones", "hat-scarf", "beanie"];
+
+  it("ships a distinct square portrait for each of the five picker cats", () => {
+    const dir = fileURLToPath(new URL("../packages/web/public/mascots/cat/", import.meta.url));
+    expect(PICKER_CAT_APPEARANCES.map((c) => c.id)).toEqual(catIds);
+    const portraits = catIds.map((id) => {
+      const bytes = fs.readFileSync(path.join(dir, `${id}.webp`));
+      expect(webpSize(bytes)).toEqual({ width: 320, height: 320 });
+      return createHash("sha256").update(bytes).digest("hex");
+    });
+    expect(new Set(portraits).size).toBe(catIds.length);
+  });
+
   it("ships 40 verified high-DPI WebP avatars (24 animals + 16 characters) with matching v2 manifest", () => {
     const dir = fileURLToPath(new URL("../packages/web/public/mascots/animals/", import.meta.url));
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")) as {
@@ -62,8 +75,7 @@ describe("Kulo server-driven avatar catalog, manifest verification & Hub custom 
 
     expect(manifest.formatVersion).toBe(2);
     expect(manifest.defaultUserAvatar).toBe("shiba");
-    expect(manifest.pickerCatIds).toEqual(PICKER_CAT_APPEARANCES.map((c) => c.id));
-    expect(PICKER_CAT_APPEARANCES).toHaveLength(8);
+    expect(manifest.pickerCatIds).toEqual(catIds);
     expect(ANIMAL_AVATARS).toHaveLength(40);
     expect(ANIMAL_AVATARS.filter((a) => a.style === "animal")).toHaveLength(24);
     expect(ANIMAL_AVATARS.filter((a) => a.style === "character")).toHaveLength(16);
@@ -112,7 +124,7 @@ describe("Kulo server-driven avatar catalog, manifest verification & Hub custom 
     expect(etag1).toBeTruthy();
     const cat1 = (await res1.json()) as P.KuloAvatarCatalogResponse;
     expect(cat1.defaultUserAvatar).toBe("shiba");
-    expect(cat1.pickerCatIds).toHaveLength(8);
+    expect(cat1.pickerCatIds).toEqual(catIds);
     expect(cat1.avatars).toHaveLength(40);
     const marmot = cat1.avatars.find((a) => a.id === "marmot")!;
     expect(marmot.url).toMatch(/^\/api\/avatars\/assets\/marmot\/[a-f0-9]{12}$/);

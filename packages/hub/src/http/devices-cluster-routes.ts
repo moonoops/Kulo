@@ -18,7 +18,7 @@ import { KuloHttpError } from "../core/errors.js";
 import { readRawBody, type HttpMethod, type RoutePathPattern } from "../core/http-router.js";
 import { compact, isRecord } from "../core/validation.js";
 import type { DeviceSshConnector } from "../device-ssh.js";
-import type { DeviceSshJobManager } from "../device-ssh-jobs.js";
+import { finishSshPairing, type DeviceSshJobManager } from "../device-ssh-jobs.js";
 import { DeviceConnectionError, normalizedHubUrl, type DeviceInterconnectionManager } from "../devices.js";
 import type { DeviceUpdateCoordinator } from "../device-updates.js";
 import type { KuloHub } from "../hub.js";
@@ -573,12 +573,9 @@ const deviceRouter = createHubRouter<DeviceCtx>([
     const signal = c.req.aborted || closed() ? AbortSignal.abort() : c.signal;
     try {
       const record = await sshDevices.add(body as P.DeviceSshAddRequest, { signal });
-      if (signal.aborted || closed()) {
-        sshDevices.remove(record.deviceId);
-        devices.remove(record.deviceId);
-        return;
-      }
-      devices.recordSsh(record);
+      const cancelled = signal.aborted || closed();
+      finishSshPairing(record, sshDevices, devices, cancelled);
+      if (cancelled) return;
       return jsonResponse(201, deviceView(c.req, c.parsedUrl).devices.find((x) => x.id === record.deviceId));
     } catch (error) {
       if (signal.aborted && closed()) return;

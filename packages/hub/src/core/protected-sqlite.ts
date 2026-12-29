@@ -165,6 +165,16 @@ export function isPlainDatabase(file: string) {
   } finally { fs.closeSync(fd); }
 }
 
+/** Read the pre-migration source under the Hub owner lock. The key may
+ * already be registered while the old installation is still plaintext.
+ * SQLite must see committed WAL frames, so an immutable reader is unsafe. */
+export function openStateForVersionCheck(dir: string, beforeUnlock: boolean): DatabaseSync | "locked" | undefined {
+  const file = path.join(dir, "kulo.sqlite");
+  if (!checkPaths(file)?.size) return;
+  if (isPlainDatabase(file)) return new DatabaseSync(file, { readOnly: true });
+  return beforeUnlock ? "locked" : openDatabase(file, { readOnly: true });
+}
+
 async function migrateOne(file: string, key: Buffer) {
   const temp = file + ".encrypting";
   // A process interrupted before the atomic rename leaves the original

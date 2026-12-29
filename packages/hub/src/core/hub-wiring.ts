@@ -50,6 +50,7 @@ import type { BootGateStartResult } from "../restart-gate.js";
 import { ExternalTelemetryCache } from "../scheduler-external-settle.js";
 import { KuloSearch } from "../search.js";
 import { SettingsAssistant } from "../settings-assistant.js";
+import { settingsOwner } from "../settings-owner.js";
 import { OngoingTasks } from "../ongoing-tasks.js";
 import { ticketReviewScope } from "../ticket-review.js";
 import { canUseUploadSource } from "../upload-access.js";
@@ -84,7 +85,7 @@ import { mutateProactivePreferencesWithRevision, WorkContinuityDoc } from "../wo
 import type { KuloBackstageWakeEvent, ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
 import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
-import { handleExternalAgentPermission } from "./hub-confirmations.js";
+import { customizationToolsHost, handleExternalAgentPermission } from "./hub-confirmations.js";
 import {
   resolveHubOrchestratorTargetEnvId, type HubEventListener, type HubExtensionsBundle,
 } from "./hub-extensions.js";
@@ -408,10 +409,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getContextGuard: () => contextGuard, hasPendingMediaRelay: (cid) => mediaDelivery.hasPendingRelay(cid),
     getMainBrainLiveOverlay: (cid) => mainBrain?.runner.getLiveOverlay(cid), getSettingsSurfaceState: saSurface,
   });
+  const owner = settingsOwner(config, text => cm.redact(text));
   const settingsAssistant: SettingsAssistant = new SettingsAssistant({
+    owner,
     completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson({ ...input, diagnosticPurpose: "settings_title" }),
     harness, cwd: mainWorkspaceDir, ...ext.settingsParts, connections: cm, settings: settingsView, providers, envs, agent: orchAgent,
-    registerLocalModel: (inp, sig) => modelConfiguration.registerLocalProvider(inp, sig),
+    actionConfirmations, registerLocalModel: (inp, sig, rev) => modelConfiguration.registerLocalProvider(inp, sig, rev),
     processText: async (text, reqId) => cm.processText(ext.deviceJoinStaging.sealText(text, (v) => cm.rememberSecrets(v)).text, { requestId: reqId }),
     prepareInput: async (text, atts, pid, tx) => {
       const scope = atts.length ? await ticketReviewScope(tx) : undefined;
@@ -426,7 +429,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       return uploads.buildMultimodalContent(text, atts);
     },
     bindAttachments: (atts, cid, pid) => uploads.bindAttachments(atts, `conversation:${cid}`, pid),
-    workspaceRead: (cid) => rt.getCapabilitiesSnapshot(cid),
+    workspaceRead: (cid) => rt.getCapabilitiesSnapshot(cid), skills,
     scheduledTasks: async () => (await ongoingTasks.list()).tasks,
     applyWorkspaceOperation: async (op) => {
       if (op.kind === "capability-remove") return capabilities.remove(op.id, op.expectedRevision, op.commandId);
@@ -642,8 +645,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
   });
   const capAssembly = createHubCapabilityAssembly({
+    customizationEnabled: !!config.customization,
     stateDir: config.stateDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
     memoryRuntime: mr, personality, skills, search, uploads, uiCards,
+    proposeSkill: (cid, input) => settingsAssistant.proposeMainSkillChange(cid, input),
     voice, mediaJobs, appleHealth, connectionsBridge, mediaDelivery, getAndroidHubId: () => _rt.androidHubId, redact,
     prepareDeviceAlert: input => _rt.quietDelivery.prepareDeviceAlert(input),
     canNotify: () => _rt.quietDelivery.canAlert(), permitsAlert: () => _rt.quietDelivery.allowsLocal(),
@@ -668,6 +673,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   em.setExternalAgentToolHandler(externalRuntime.createToolHandler());
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
+    customization: config.customization,
+    inspectUpdate: id => _rt.deviceController?.inspectUpdate?.(id),
+    customizationTools: config.customization ? customizationToolsHost(() => rt) : undefined,
     memberConnectionScope: () => canonicalFingerprint([
       cm.listConnectionRecords().filter(r => r.allAgentsAvailable === true).map(r => [r.id, r.revision, r.deviceStatus]),
       getTelegramStatus(harness, false).map(c => [c.id, c.deviceId, c.accountLabel, c.remark]),
@@ -675,7 +683,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     archive: { stateDir: config.stateDir, nodeId: em.localEnvId, mcpAuthority: () => cm.mcpAuthority(),
       redact: text => P.redactSensitiveText(P.redactDeviceInvitationText(text), cm.knownSecrets, { toolArchive: true }) },
     service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
-    evolve: (cid, source, input) => _rt.specialists.evolver.propose(cid, source, input),
+    evolve: (cid, source, input, signal) => _rt.specialists.evolver.propose(cid, source, input, signal),
     ...core, uiCards, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
     onConversationIdle: (tid, cid) => { chat.members.idle(tid, cid); void chat.resumeWorkspaceReplies(tid, cid); },
     memory: { builtinMemory: bm, getForgottenTerms: (pid, source) => personality.getForgottenTerms(pid, source) },
@@ -792,7 +800,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     runtimeGates, closeHealthBridge, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
-    externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst),
+    externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst, owner?.confirm),
   });
   return {
     config, envManager: em, harness, identityFiles, personality, uploads, settingsAssistant, sideQuestions,

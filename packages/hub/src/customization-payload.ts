@@ -6,7 +6,7 @@ import { createReleaseManifest, readReleaseManifest, RecoveryError, verifyReleas
 const CP_OPTS = {
   recursive: true, dereference: false, verbatimSymlinks: true, force: false, errorOnExist: true, mode: constants.COPYFILE_FICLONE,
 } as const;
-const STRIP_FILES = ["kulo-release.json", "kulo-release.identity.json", "kulo-source.json", "kulo-source.json.gz"];
+const STRIP_FILES = ["kulo-release.json", "kulo-release.identity.json", "kulo-source.json", "kulo-source.json.gz", "kulo-build-inputs.json"];
 
 function fail(msg: string): never {
   throw new RecoveryError("customization_payload_invalid", msg);
@@ -95,11 +95,13 @@ export async function prepareWebCustomizationPayload(
     await fs.cp(webRoot, path.join(outWeb, "dist"), CP_OPTS);
     const {
       version, shellVersion, platform, arch, nodeMajor,
-      protocolVersion, dataVersion, minDataVersion, maxDataVersion, runtimeEntry, webDir, id,
+      protocolVersion, dataVersion, minDataVersion, maxDataVersion, storageFormat, runtimeEntry, webDir, id,
     } = manifest;
     const cand = await createReleaseManifest(outputRoot, {
       version, kind: "custom", shellVersion, platform, arch, nodeMajor,
-      protocolVersion, dataVersion, minDataVersion, maxDataVersion, runtimeEntry, webDir, baseReleaseId: id,
+      protocolVersion, dataVersion, minDataVersion, maxDataVersion,
+      ...(storageFormat ? { storageFormat } : {}),
+      runtimeEntry, webDir, baseReleaseId: id,
     });
     await verifyRelease(outputRoot, cand, { full: true });
   } catch (e) {

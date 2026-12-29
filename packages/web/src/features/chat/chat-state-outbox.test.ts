@@ -253,6 +253,33 @@ describe("reliable outbox", () => {
     await s.release(scope, "f");
     return (await s.get(scope, id))!;
   };
+  it("does not discard a replacement that reused the failed message id while confirmation was open", async () => {
+    const storage = ro.createMemoryOutboxStorage();
+    const original = await failedRow(storage);
+    const { outbox } = await ready(storage);
+    await outbox.remove(original.id, original.sequence);
+    await outbox.remove(original.id, original.sequence); // Another tab already removed this copy.
+    const replacement = await failedRow(storage, original.id);
+    await expect(outbox.remove(original.id, original.sequence)).rejects.toMatchObject({ code: "outbox_remove_conflict" });
+    eq(await storage.get(scope, original.id), replacement);
+    is(outbox.getError(), undefined);
+  });
+
+  it("reports a failed local removal to the caller without blocking delivery or leaving a global alert", async () => {
+    const storage = ro.createMemoryOutboxStorage();
+    const failed = await failedRow(storage);
+    const onError = vi.fn();
+    const { outbox } = await ready(storage, { onError });
+    vi.spyOn(storage, "remove").mockRejectedValueOnce(new Error("写入失败"));
+    await rej(outbox.remove(failed.id, failed.sequence), "写入失败");
+    eq(outbox.getSnapshot(), [failed]);
+    expect(onError).not.toHaveBeenCalled();
+    is(outbox.getError(), undefined);
+    await outbox.remove(failed.id, failed.sequence);
+    eq(outbox.getSnapshot(), []);
+    is(outbox.getError(), undefined);
+  });
+
   it("persists late success for the exact failed send, never a different request or a queued-only echo", async () => {
     const storage = ro.createMemoryOutboxStorage();
     const failed = await failedRow(storage);

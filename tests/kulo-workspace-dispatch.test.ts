@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -297,7 +299,7 @@ describe("workspace participant dispatch", () => {
       await hub.sendUserMessage("选谁", { topicId: topic.id, requestId: randomUUID() }, BG);
       await waitFor(async () => (await hub.getTopicView(topic.id, BG)).messages.at(-1)?.role === "system_note");
       const received = (await hub.getTopicView(topic.id, BG)).messages.slice(rows.length);
-      expect(received).toMatchObject([{ role: "user", text: "选谁" }, { role: "system_note", text: expect.stringContaining("后台模型不可用") }]);
+      expect(received).toMatchObject([{ role: "user", text: "选谁" }, { role: "system_note", text: expect.stringContaining("潜意识模型不可用") }]);
     } finally { complete.mockRestore(); }
   });
 
@@ -437,6 +439,40 @@ describe("workspace participant dispatch", () => {
       gate.resolve();
       await hub.abortForegroundTurn(topic.id, BG);
     }
+  });
+
+  it("keeps a member's file access tied to the shared directory even when two folders have the same name", async () => {
+    const { hub, dir, scripted } = await createHubFixture({ enableLocalEnv: true, fallback: "done" });
+    const { coder, designer } = await workspace(hub);
+    const make = async (parent: string, content: string) => {
+      const workspaceDir = join(dir, parent, "reports");
+      mkdirSync(workspaceDir, { recursive: true });
+      const path = join(workspaceDir, "summary.txt");
+      writeFileSync(path, content);
+      const project = await hub.projects.create({ commandId: randomUUID(), name: parent, deviceId: "local", workspaceDir });
+      return { path, ref: { projectId: project.id, grantRevision: project.grantRevision } };
+    };
+    const shared = await make("mobile", "approved-result"), sibling = await make("desktop", "outside-grant");
+    const topic = await hub.collaboration.saveTopic({
+      title: "手机报告", members: [coder.id], directories: [shared.ref],
+    });
+    const unrelated = await hub.collaboration.saveTopic({ title: "其他讨论", members: [designer.id] });
+    const read = (path: string) => toolTurn("read", { path });
+    const receipts: { denied: boolean; value: string }[] = [];
+    const capture = (ctx: Parameters<typeof allToolResults>[0]) => {
+      const msg = allToolResults(ctx).at(-1)!;
+      receipts.push({ denied: msg?.isError, value: toolResultText(msg) });
+      return "已核对。";
+    };
+    scripted!.setHandlers({ orchestrator: [read(shared.path), capture, read(sibling.path), capture, read(shared.path), capture] });
+    for (const [id, name, count] of [[topic.id, "Coder", 1], [topic.id, "Coder", 2], [unrelated.id, "Designer", 1]] as const) {
+      await hub.sendUserMessage("@" + name + " 核对这份报告", { topicId: id, requestId: randomUUID() }, BG);
+      await waitReplies(hub, id, count);
+    }
+    expect(receipts[0]).toMatchObject({ denied: false, value: expect.stringContaining("approved-result") });
+    expect(receipts.slice(1).map(r => r.denied)).toEqual([true, true]);
+    expect(JSON.stringify(receipts.slice(1))).not.toMatch(/approved-result|outside-grant/);
+    expect((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets).toEqual({});
   });
 
   it("checks each linked directory again on send and retry after a grant changes", async () => {

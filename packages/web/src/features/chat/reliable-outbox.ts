@@ -49,7 +49,8 @@ const safeCall = (fn: () => void, msg: string) => {
   catch (e) { console.error(msg, e); }
 };
 
-export const isReliableEnvelope = (m: ClientToHubMessage): m is ReliableEnvelopeInput => ACTIONS.has(m.type);
+export const isReliableEnvelope = (m: ClientToHubMessage): m is ReliableEnvelopeInput =>
+  ACTIONS.has(m.type) && !(m.type === "chat.retry" && "retryOf" in m);
 export const newDeliveryId = (prefix: string) => `${prefix}:${uid()}`;
 export const reliableEnvelopeId = (m: ReliableEnvelopeInput) => (("commandId" in m ? m.commandId : "requestId" in m ? m.requestId : "") ?? "").trim();
 export const restoreDraftAttachments = (id: string, atts?: readonly ChatAttachment[]): DraftAttachment[] =>
@@ -231,8 +232,11 @@ function buildStorage(runTx: RunTx, ls: Set<(e: ReliableOutboxStorageEvent) => v
       then(tx.lease(s), (l) => (l?.owner === owner ? then(tx.lease(s, null), () => ({ out: undefined, ev: {} })) : { out: undefined }))),
     removeAccepted: (s: string, ids: readonly string[], sequence?: number) => rw<void>(["messages"], s, (tx) =>
       then(ids.reduce<Maybe<unknown>>((ch, id) => then(ch, () => then(tx.get(s, id), (r) => (r?.state === "accepted" && (sequence === undefined || sequence === r.sequence) ? tx.del(r.sequence) : undefined))), undefined), () => ({ out: undefined, ev: {} }))),
-    remove: (s: string, id: string) => onRec<void>(["messages"], s, id, (tx, rec) => {
+    remove: (s: string, id: string, sequence?: number) => onRec<void>(["messages"], s, id, (tx, rec) => {
       if (!rec) return { out: undefined };
+      if (sequence !== undefined && rec.sequence !== sequence) {
+        throw coded(tr("这条未发送的消息已变更，请重新选择。", "This unsent message changed. Select it again."), "outbox_remove_conflict");
+      }
       if (rec.state !== "failed") throw coded("只能移除发送失败的请求", "outbox_remove_conflict");
       return then(tx.del(rec.sequence), () => ({ out: undefined, ev: { removed: { id, sequence: rec.sequence } } }));
     }),
@@ -419,13 +423,13 @@ export class ReliableOutbox {
       }
     })().finally(() => void (this.run.refresh = undefined)));
   };
-  private async commit<T>(op: () => Promise<T>, cfg: { sem?: boolean; kick?: boolean; after?: (r: T) => void } = {}): Promise<T> {
+  private async commit<T>(op: () => Promise<T>, cfg: { handled?: (e: unknown) => boolean; kick?: boolean; after?: (r: T) => void } = {}): Promise<T> {
     this.alive();
     await this.ready;
     let res: T;
     try { res = await op(); }
     catch (e) {
-      if (!cfg.sem || !isSemantic(e)) this.fail(e);
+      if (!cfg.handled?.(e)) this.fail(e);
       throw e;
     }
     try {
@@ -440,7 +444,7 @@ export class ReliableOutbox {
     const atts = metadata?.draftAttachments?.filter((i) => i.status === "ready" && i.attachment).map(({ previewUrl: _p, ...i }) => i);
     const meta = metadata ? { ...safe.metadata, ...(atts ? { draftAttachments: atts } : {}) } : undefined;
     return this.commit(() => this.o.storage.enqueue(this.o.scope, safe.envelope, meta, this.cfg.now()), {
-      sem: true, kick: true,
+      handled: isSemantic, kick: true,
       after: (rec) => {
         this.clearErr();
         if (rec.state !== "accepted") this.acks.delete(rec.id);
@@ -477,7 +481,7 @@ export class ReliableOutbox {
       if (!this.run.drain) void this.o.storage.release(this.o.scope, this.cfg.owner).catch((e: unknown) => this.fail(e));
     }
   }
-  retry = (id: string) => this.commit(() => this.o.storage.retry(this.o.scope, id, this.cfg.now()), { sem: true, kick: true, after: () => this.clearErr() });
+  retry = (id: string) => this.commit(() => this.o.storage.retry(this.o.scope, id, this.cfg.now()), { handled: isSemantic, kick: true, after: () => this.clearErr() });
   async acceptLateChatAck(requestId: string, ack: ReliableOutboxAck) {
     await this.ready;
     const rec = this.st.snap.find(r => r.id === requestId);
@@ -501,7 +505,11 @@ export class ReliableOutbox {
     }
   });
   removeAccepted = (ids: readonly string[]) => this.commit(() => this.o.storage.removeAccepted(this.o.scope, ids));
-  remove = (id: string) => this.commit(() => this.o.storage.remove(this.o.scope, id), { sem: true });
+  remove = (id: string, sequence?: number) => this.commit(() => this.o.storage.remove(this.o.scope, id, sequence), {
+    // The caller reports a failed, sequence-checked removal at the point of
+    // action. The original is still stored and unrelated sends can continue.
+    handled: e => sequence !== undefined || isSemantic(e),
+  });
   dispose(): void {
     if (this.st.dead) return;
     Object.assign(this.st, { dead: true, on: false });

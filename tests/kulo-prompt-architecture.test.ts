@@ -18,7 +18,7 @@ import { KULO_IDENTITY_TEMPLATES as TPL_EN, KULO_IDENTITY_TEMPLATES_ZH as TPL_ZH
 import { probeOpenAICompatibleGateway } from "../packages/hub/src/models.js";
 import { buildPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "../packages/hub/src/prompts/events-and-jobs.js";
-import { VOICE_FALLBACK_INSTRUCTIONS, buildSettingsAssistantPrompt, buildVoiceCallInstructions } from "../packages/hub/src/prompts/surfaces.js";
+import { DEVICES_INTERCONNECTION_GUIDE, VOICE_FALLBACK_INSTRUCTIONS, buildSettingsAssistantPrompt, buildVoiceCallInstructions } from "../packages/hub/src/prompts/surfaces.js";
 import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
 import {
   buildExternalAgentPrompt, buildExternalAgentRunRequest, defaultExternalAgentRolePrompt, formatWorkerInitialPrompt,
@@ -160,7 +160,10 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     const callable = (await f.hub.rootConversation.agent(ctx)).callable.map((t) => t.name);
     noTools(callable, ["kulo_skill_materialize", "kulo_device_invite", "kulo_synthesize_speech"]);
     const [sLen, tLen] = [sysChars(first), toolSchemaChars(first)];
-    ok(sLen > 2_000, sLen < 11_000, tLen > 3_000, tLen < 21_000, sLen + tLen < 30_500);
+    ok(sLen > 2_000, tLen > 3_000);
+    expect(sLen, "system instructions").toBeLessThan(11_000);
+    expect(tLen, "tool schemas").toBeLessThan(21_000);
+    expect(sLen + tLen, "total initial prompt").toBeLessThan(30_500);
 
     const { api } = await f.startHttpServer();
     const zhId = await api.get<IdentityRead>("/api/soul?lang=zh-CN");
@@ -371,15 +374,17 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     for (const s of [main, renamed, sConn, voice, VOICE_FALLBACK_INSTRUCTIONS]) {
       expect(s).not.toMatch(/assistant in Kulo|voice interface of Kulo|operating in Kulo's/i);
       expect(s).toMatch(/unified first person|unified first-person/i);
+      lacks(s, ["platform restricting you"]);
     }
     has(main, ["You are Kulo, the user's personal assistant", "internal thinking/reasoning", "defaulting to Chinese"]);
     expect(main).toMatch(/never split yourself from Kulo/i);
     has(mainEn, ["internal thinking/reasoning", "defaulting to English"]);
     has(renamed, ["You are 小墨, the user's personal assistant"]);
-    has(sConn, ["kulo_assistant_read"]);
-    has(buildSettingsAssistantPrompt({ promptContext: "activeModule=models", module: "models" }), [
-      "kulo_assistant_read", "kulo_assistant_configure", "kulo_settings_read(section='models')",
-    ]);
+    has(sConn, ["kulo_assistant_read", "kulo_settings_read(action_id=", "owner"]);
+    lacks(sConn + DEVICES_INTERCONNECTION_GUIDE, ["full Hub command authority", "Every paired device belongs to the same owner"]);
+    const models = buildSettingsAssistantPrompt({ promptContext: "activeModule=models", module: "models" });
+    has(models, ["kulo_assistant_read", "kulo_settings_read(section='models')", "Subconscious model", "Kulo's Agent editor"]);
+    lacks(models, ["confirmed=true", "Configure via `kulo_assistant_configure`"]);
     const sWorkers = buildSettingsAssistantPrompt({ promptContext: "activeModule=workers", module: "workers" });
     has(sWorkers, ["Third-Party Agent connection", "Only Kulo can delegate"]);
     lacks(sWorkers, ["run on the built-in engine"]);

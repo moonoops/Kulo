@@ -10,20 +10,20 @@ import { SettingsNavigation } from "./settings-navigation";
 import { findSettingsPages, modulePage, pageTitle, SETTINGS_GROUPS, SETTINGS_PAGES, settingsLink, type SettingsPage } from "./settings-pages";
 
 describe("settings entry points", () => {
-  it("renders all 9 settings entries expanded under 3 non-collapsible groups", () => {
+  it("renders all 8 settings entries expanded under 3 non-collapsible groups", () => {
     const html = renderToStaticMarkup(<SettingsNavigation page="appearance" onSelect={() => {}} />);
     expect(SETTINGS_GROUPS.map((g) => g.zh)).toEqual(["常规", "AI 与能力", "连接与系统"]);
     for (const label of [
       "常规", "AI 与能力", "连接与系统",
-      "通用", "用户偏好", "数据与记忆", "模型 &amp; 订阅", "Agents 管理", "工具技能", "连接与凭据", "设备互联", "系统权限",
+      "通用", "数据与记忆", "模型 &amp; 订阅", "Agents 管理", "工具技能", "连接与凭据", "设备互联", "系统权限",
       "搜索设置",
     ]) expect(html).toContain(label);
-    for (const label of ["定时任务", "已归档会话", "历史范围与清空", "项目范围", "已连接工具", "工具参数"]) {
+    for (const label of ["用户全局偏好", "用户偏好", "用户记忆", "定时任务", "已归档会话", "历史范围与清空", "项目范围", "已连接工具", "工具参数"]) {
       expect(html).not.toContain(label);
     }
     expect(html).not.toContain("aria-expanded");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
-    expect(findSettingsPages()).toHaveLength(9);
+    expect(findSettingsPages()).toHaveLength(8);
     expect(html).not.toContain("第三方 Personal Agent");
     for (const word of ["服务与凭据", "连接器", "飞书", "Telegram"]) expect(findSettingsPages(word)).toContain("connections");
     for (const word of ["其他信息", "参考信息"]) expect(findSettingsPages(word)).toEqual([]);
@@ -31,7 +31,9 @@ describe("settings entry points", () => {
     for (const path of ["#/settings/connections/information", "#settings:connections?tab=information", "#/settings/information"]) {
       expect(settingsLink(new URL("https://kulo.invalid/" + path))).toBeUndefined();
     }
-    expect(findSettingsPages("USER.md")).toEqual(["profile"]);
+    for (const term of ["用户全局偏好", "全局偏好", "Global user preferences", "用户偏好", "个人偏好", "用户记忆", "user.md", "User preferences", "User memory"]) {
+      expect(findSettingsPages(term)).toEqual(["memory"]);
+    }
     expect(findSettingsPages("SOUL.md")).toEqual(["roles"]);
     expect(findSettingsPages("助理身份")).toEqual(["roles"]);
     expect(settingsLink(new URL("https://kulo.invalid/#settings/assistantProfile"))).toBe("roles");
@@ -65,8 +67,8 @@ describe("settings entry points", () => {
       expect(findSettingsPages(" " + en.toUpperCase() + " ")).toContain(expected[id]);
     }
     for (const [legacy, target] of [
-      ["defaultAI", "models"], ["apps", "models"], ["api", "models"], ["background", "models"],
-      ["personalBots", "roles"], ["history", "memory"], ["service", "memory"], ["toolOptions", "capabilities"], ["skills", "capabilities"],
+      ["defaultAI", "models"], ["apps", "models"], ["api", "models"], ["background", "roles"], ["orchestrator", "roles"],
+      ["personalBots", "roles"], ["profile", "memory"], ["history", "memory"], ["service", "memory"], ["toolOptions", "capabilities"], ["skills", "capabilities"],
     ] as const) {
       expect(settingsLink(new URL("https://kulo.invalid/#settings/" + legacy))).toBe(target);
     }
@@ -90,8 +92,8 @@ describe("settings entry points", () => {
     );
     const orderedHeadings = ["API &amp; 订阅", "第三方 Agent"];
     expect(modelsHtml).not.toContain("后台模型");
-    for (const query of ["后台模型", "云端分拣"]) expect(findSettingsPages(query)).toEqual([]);
-    for (const query of ["Orchestrator", "Evolver"]) expect(findSettingsPages(query)).toEqual(["roles"]);
+    expect(findSettingsPages("云端分拣")).toEqual([]);
+    for (const query of ["潜意识模型", "Subconscious model", "后台模型", "调度员", "Orchestrator", "Evolver"]) expect(findSettingsPages(query)).toEqual(["roles"]);
     for (const query of ["Pi AI", "agy", "Antigravity"]) expect(findSettingsPages(query)).toEqual(["models"]);
     expect(modelsHtml).not.toContain("默认模型");
     const positions = orderedHeadings.map((h) => modelsHtml.indexOf(h));

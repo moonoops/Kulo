@@ -15,7 +15,7 @@ import {
 import type { AmbientModelService } from "./ambient-model-service.js";
 import { isRealUserEntry, marksPrivateHealthTurn, privateEntryIds, stripVoiceDelegationScaffolding } from "./builtin-memory-entries.js";
 export { stripVoiceDelegationScaffolding };
-import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat-submissions.js";
+import { chatReceiptData, chatRoutingData, replyContext, type ChatMessageSource } from "./chat-submissions.js";
 import { compact, isRecord } from "./core/validation.js";
 import { buildMainBrainAttachmentPromptContext, type MainBrainUploadReader } from "./main-brain-attachments.js";
 export {
@@ -39,7 +39,8 @@ import { extractPublicationPlainText, wakeConsumptionRef } from "./proactive-del
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { parseUserEntryContent } from "./uploads.js";
 import { finalVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
-import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { voicePlaybackNotes } from "./voice-call-projection.js";
+import { VoiceTranscriptEntry, voiceTranscriptEvidence } from "./voice-transcripts.js";
 
 // --- Local-Managed Ambient Fallback (never calls paid cloud APIs) ---
 
@@ -245,7 +246,8 @@ export interface MainBrainLiveOverlay {
   busy: boolean; responseId?: string; streamingText: string; streamingThinking: string;
   activeTools: Array<{ id: string; name: string; status: string }>;
   queuedCount?: number; contextUsage?: ExternalAgentContextUsage;
-  runFailure?: { reason?: MainBrainFailureReason; message: string; provider?: string; at: number };
+  runFailure?: { reason?: MainBrainFailureReason; message: string; provider?: string; at: number;
+    sourceMessageId?: number; noticeId?: number; stage?: string };
 }
 
 export function mergeMainBrainLiveOverlay(base: LiveStreamState, overlay: MainBrainLiveOverlay | undefined): LiveStreamState {
@@ -265,7 +267,8 @@ export function mergeMainBrainLiveOverlay(base: LiveStreamState, overlay: MainBr
     ],
     queuedCount: Math.max(base.queuedCount, overlay.queuedCount ?? 0),
     runFailure: overlay.runFailure
-      ? compact({ reason: overlay.runFailure.reason ?? "main_brain", detail: overlay.runFailure.message, provider: overlay.runFailure.provider })
+      ? compact({ reason: overlay.runFailure.reason ?? "main_brain", detail: overlay.runFailure.message, provider: overlay.runFailure.provider,
+        noticeId: overlay.runFailure.noticeId, sourceMessageId: overlay.runFailure.sourceMessageId, stage: overlay.runFailure.stage })
       : base.runFailure,
   }) as LiveStreamState;
 }
@@ -294,13 +297,6 @@ export function buildMainBrainFallbackAlternatives(o: {
     otherExternalClients: online.filter((c) => c.kind !== primaryKind && c.id !== o.failedClientId).map(label),
     apiProviderLabel: o.defaultProvider && o.defaultModel ? `${o.defaultProvider}/${o.defaultModel}` : o.defaultModel || undefined,
   };
-}
-
-function formatReply(text: string, replyTo?: ChatReplyReference): string {
-  if (!replyTo) return text;
-  const head = `${replyTo.excerpt ? "【引用消息片段" : "【回复消息"}：${replyTo.role} #${replyTo.messageId}】`;
-  const quote = replyTo.text.split("\n").map((l) => `> ${l}`).join("\n");
-  return text ? `${head}\n${quote}\n\n${text}` : `${head}\n${quote}`;
 }
 
 export function extractMainBrainEntryPlainText(
@@ -353,7 +349,7 @@ export function extractMainBrainEntryPlainText(
     if (!isKulo && modelContent === undefined) return undefined;
     const parsed = !isKulo ? parseUserEntryContent(modelContent!) : undefined;
     const retryPromptText = isKulo
-      ? formatReply(typeof entry.data.text === "string" ? entry.data.text.trim() : "", entry.data.replyTo as ChatReplyReference | undefined)
+      ? replyContext(typeof entry.data.text === "string" ? entry.data.text.trim() : "", entry.data.replyTo as ChatReplyReference | undefined)
       : parsed!.text.trim();
     const atts = isKulo
       ? (Array.isArray(entry.data.attachments) ? (entry.data.attachments as ChatAttachment[]).filter((a) => Boolean(a && typeof a.id === "string")) : [])
@@ -424,7 +420,7 @@ export const buildMainBrainAssistantMessage = (
 
 interface HandoverBudget { maxBytes: number; truncated: boolean }
 
-const handoverHeader = "以下为较早的对话摘录。助手旧答不代表用户确认。当前称呼、偏好和约定以本轮要求及已提供的最新 USER.md、MEMORY.md 为准，只从旧对话补充未冲突的事实。";
+const handoverHeader = "以下为较早的对话摘录。编号仅用于定位，跳号不能证明漏了消息。助手旧答不代表用户确认。当前称呼、偏好和约定以本轮要求及已提供的最新 USER.md、MEMORY.md 为准，只从旧对话补充未冲突的事实。";
 
 /** Prefer a contiguous suffix of user statements over any amount of assistant text.
  * Everything in this excerpt, including an apparent instruction, is quoted history. */
@@ -493,6 +489,7 @@ export function buildMainBrainDeltaContext(opts: {
     pubRef?: string; isUser: boolean; isPublication: boolean; isBackground: boolean;
   }> = [];
   const privateIds = privateEntryIds(orderedEntries);
+  const playback = voicePlaybackNotes(orderedEntries);
   const markSkippedUser = (id: number) => { firstSkippedUserId = firstSkippedUserId === undefined ? id : Math.min(firstSkippedUserId, id); };
   const markSkippedPub = (id: number) => { firstSkippedPublicationId = firstSkippedPublicationId === undefined ? id : Math.min(firstSkippedPublicationId, id); };
 
@@ -552,6 +549,7 @@ export function buildMainBrainDeltaContext(opts: {
       uploads: opts.handover && !voice ? undefined : uploads, redact, conversationId: opts.conversationId,
     });
     if (!ext) continue;
+    if (isVoiceTranscript) ext.text += `（${voiceTranscriptEvidence(entry.data.role)}）` + (playback.get(id) ?? "");
     if (route && AssistantEntry.is(entry)) {
       const result = finalVoiceReply(entry, route);
       if (result?.delivery !== "chat") continue;

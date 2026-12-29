@@ -463,7 +463,7 @@ describe("Round 2 (R2.3) Implicit Preference Auto-Recall & L2 Rerank Precision G
 });
 
 describe("Round 2 (R2.4) Cross-Session Semantic Superseding & Gentler Freshness Decay", () => {
-  it("validates supersedesId against validSupersedesIds and raises per-batch extraction cap to 32", () => {
+  it("validates supersedesId against validSupersedesIds and keeps every complete item beyond the former 32-item cap", () => {
     const batch = [{ entryId: 5, role: "user" as const, text: "Updated camera trips to 5.", timestamp: 1_700_000_000_000, charOffset: 0, isPartial: false }];
     const allowed = new Set(["mem-real-123"]);
     const parsed = parseFlushExtraction({
@@ -481,7 +481,6 @@ describe("Round 2 (R2.4) Cross-Session Semantic Superseding & Gentler Freshness 
       expect(parsed.records[1]!.supersedesId).toBeUndefined();
     }
 
-    // 32 items accepted (was 24)
     const many = Array.from({ length: 35 }, (_, i) => ({
       category: "fact", summary: `Distinct durable personal fact number ${i + 1}`, anchorEntryId: 5, scope: "local",
     }));
@@ -489,7 +488,12 @@ describe("Round 2 (R2.4) Cross-Session Semantic Superseding & Gentler Freshness 
       rawJson: JSON.stringify({ items: many }),
       batch, conversationId: 1, topicId: "t1", redact: (t) => t,
     });
-    expect(parsedMany.ok && parsedMany.records.length).toBe(32);
+    expect(parsedMany.ok && parsedMany.records.length).toBe(35);
+    const parse = (items: unknown[]) => parseFlushExtraction({
+      rawJson: JSON.stringify({ items }), batch, conversationId: 1, topicId: "t1", redact: t => t,
+    });
+    expect(parse([many[0], { summary: "bad anchor" }])).toMatchObject({ ok: false });
+    expect(parse([])).toEqual({ ok: true, records: [] });
   });
 
   it("queries cross-session memory.sqlite records during flush and supersedes outdated running totals end-to-end", async () => {

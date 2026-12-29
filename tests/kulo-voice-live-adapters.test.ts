@@ -104,6 +104,25 @@ describe("Live voice adapters", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps interrupted assistant output incomplete, including a final delta in the interruption packet", async () => {
+    const oa = await ready("openai");
+    oa.socket.receive({ type: "session.output_audio.delta", delta: pcm(2400) });
+    oa.socket.receive({ type: "session.output_transcript.delta", delta: "未播完" });
+    inDelta(oa.socket, "等一下", 450, 650);
+    expect.soft(oa.events).toContainEqual(oc({ type: "transcript", role: "assistant", text: "未播完", final: true, incomplete: true }));
+    await closeC(oa.conn);
+    const g = await ready("vertex", "gemini-live-2.5-flash-native-audio");
+    g.socket.receive({ serverContent: { outputTranscription: { text: "上半句" } } });
+    g.socket.receive({ serverContent: { interrupted: true, outputTranscription: { text: "未播出的尾句" },
+      modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: pcm(480) } }] }, turnComplete: true } });
+    g.socket.receive({ serverContent: { outputTranscription: { text: "下一轮" }, turnComplete: true } });
+    const turns = g.events.filter(e => e.type === "transcript" && e.final);
+    expect(turns).toMatchObject([{ text: "上半句未播出的尾句", incomplete: true }, { text: "下一轮" }]);
+    expect(turns[1]).not.toHaveProperty("incomplete");
+    expect(g.events.filter(e => e.type === "audio")).toEqual([]);
+    await closeC(g.conn);
+  });
+
   it("handshakes OpenAI GPT-Live, projectless Vertex Key, and proxied Gemini", async () => {
     const oa = begin("openai", undefined, { history: [{ role: "user", text: "r1" }, { role: "assistant", text: "a1" }] });
     let resolved = false;

@@ -1,8 +1,8 @@
-import type { ProjectView, TopicSummary, WorkspaceAgent } from "@kulo/protocol";
+import { isPlanServiceAgent, type ProjectView, type TopicSummary, type WorkspaceAgent } from "@kulo/protocol";
 
 export type TreeEntry = { topic: TopicSummary; expandable: boolean; expanded: boolean };
 
-export const isChatParticipant = (agent: WorkspaceAgent) => agent.systemRole !== "orchestrator" && agent.enabled !== false;
+export const isChatParticipant = (agent: WorkspaceAgent) => !isPlanServiceAgent(agent) && agent.enabled !== false;
 
 // Resolve duplicate rows when a list arrives. Selection, sidebar and read cursors
 // must all see the same version, even if the stale row appears last.

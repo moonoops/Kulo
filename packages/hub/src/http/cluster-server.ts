@@ -7,6 +7,7 @@ import { ClusterSyncHttpError, ClusterSyncService, ensureLocalClusterKeys } from
 import { syncTlsIdentityToVault } from "../cluster-tls-identity.js";
 import { compact } from "../core/validation.js";
 import { DeviceConnectionError, type DeviceInterconnectionManager } from "../devices.js";
+import { deviceUpdateOwner } from "../device-update-owner.js";
 import { DeviceUpdateCoordinator } from "../device-updates.js";
 import type { KuloHub } from "../hub.js";
 import { MobileConnector } from "../mobile-connector.js";
@@ -353,6 +354,8 @@ export function createClusterServerRuntime(
   );
   const deviceUpdates = new DeviceUpdateCoordinator({
     devices, env: hub.envManager, getSshConnector: () => state.sshRuntime?.connector,
+    updateStateDir: hub.config.stateDir,
+    reviewInstall: deviceUpdateOwner(hub.config),
     guardLocalTasks: guardLocalUpdate,
     guardRemoteTasks: (id, force) => guardRemote([id], force),
     updateTrustDir: serverOptions.updateTrustDir ?? hub.config.customization?.trustedRoot ?? hub.config.customization?.appRoot,
@@ -360,6 +363,7 @@ export function createClusterServerRuntime(
     updateFetch: serverOptions.updateFetch,
     localHeadlessInstall: serverOptions.localHeadlessInstall,
     onLocalDesktopUpdate: serverOptions.onLocalDesktopUpdate,
+    localMac: hub.config.customization?.macInventoryHash ? { inventoryHash: hub.config.customization.macInventoryHash, arch: process.arch } : undefined,
   });
   const revokeRelay = (id: string) => {
     if (devices.isLocalPrincipal(id)) return;
@@ -421,6 +425,7 @@ export function createClusterServerRuntime(
 
   hub.bindDeviceController({
     view: controllerView,
+    inspectUpdate: id => deviceUpdates.inspectUpdate(id),
     setEnabled: async (enabled, force = false, cid) => {
       await applyInterconnectionEnabled(enabled, force, false);
       return controllerView(cid);

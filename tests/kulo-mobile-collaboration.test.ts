@@ -1,11 +1,14 @@
 import { ServerResponse, IncomingMessage } from "node:http";
 import { Socket } from "node:net";
+import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import type { TopicSummary } from "@kulo/protocol";
+import type { MemoryPreferencesView, TopicSummary } from "@kulo/protocol";
 import type { HubHttpRouteContext } from "../packages/hub/src/http/context.js";
 import { handleDataRoutes } from "../packages/hub/src/http/data-routes.js";
 import { registerCleanup } from "./helpers/temp-env.js";
 import { hasWatchTestConnector, openWatchTestHub } from "./helpers/watch-hub.js";
+import { connectHubWs } from "./helpers/net-ws-harness.js";
+import { sendAndWait, waitForTopicSettled } from "./helpers/hub-harness.js";
 
 const base = "/api/collaboration";
 const members = base + "/members";
@@ -33,6 +36,154 @@ it.each([
 });
 
 describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
+  it("honors a phone's forget request on the second reader, the next model request and pending shares", async () => {
+    const f = await openWatchTestHub();
+    registerCleanup(f.close);
+    const { hub } = f, phone = f.phone.clientToken, android = (await f.pairAndroid()).clientToken;
+    const value = "导出格式用白纸版";
+    const prefs = "/api/builtin-memory/preferences";
+    const settings = async (token: string): Promise<MemoryPreferencesView> => {
+      const read = await f.request(prefs, "GET", undefined, token);
+      expect(read.status).toBe(200);
+      return JSON.parse(read.data);
+    };
+    const source = await hub.createTopic("手册"), recipient = await hub.createTopic("下周的文稿");
+    await sendAndWait(hub, "记住" + value, { topicId: source.id });
+    await waitForTopicSettled(hub, source.id);
+    const current = await settings(phone);
+    expect(current.entries).toMatchObject([{ text: value }]);
+    expect((await settings(android)).entries).toEqual(current.entries);
+    const prompts: string[] = [];
+    const ask = async () => {
+      f.provider.setResponses([ctx => {
+        prompts.push(JSON.stringify(ctx.messages));
+        return fauxAssistantMessage([fauxText("还需确认。")]);
+      }]);
+      await sendAndWait(hub, "以后用哪种格式？", { topicId: recipient.id });
+      await waitForTopicSettled(hub, recipient.id);
+    };
+    await ask();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("白纸版");
+    const history = hub.memoryRuntime.builtinMemory.history;
+    await history.drain();
+    const search = () => history.search(recipient.conversationId, { query: value, scope: "personal" });
+    const ref = (await search()).matches[0]!.ref;
+    const quote = (token: string) => f.request("/api/builtin-memory/history/read", "POST", { ref, topicId: recipient.id }, token);
+    for (const reader of [phone, android]) {
+      const result = await quote(reader);
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.data).text).toContain(value);
+    }
+    const svc = hub.collaboration.discussions;
+    const topicId = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!.topicId;
+    const excerpt = "可以对比两种排版，先试试" + value + "。";
+    f.provider.setResponses([() => fauxAssistantMessage([fauxText(excerpt)])]);
+    await sendAndWait(hub, "先提出建议", { topicId });
+    const proposal = await waitForTopicSettled(hub, topicId, v => v.messages.some(m => m.text === excerpt));
+    const messageId = proposal.messages.find(m => m.text === excerpt)!.id;
+    const input = { topicId, messageId, excerpt, newTitle: "排版讨论" };
+    const pending = await svc.preview("owner", input);
+    const forget = await f.request(prefs, "POST", { action: "forget", id: current.entries[0]!.id, confirm: true,
+      expectedRevision: current.revision }, phone);
+    expect(forget.status).toBe(200);
+    for (const reader of [android, phone]) {
+      const denied = await quote(reader);
+      expect(denied.status).toBe(403);
+      expect(denied.data).not.toContain(value);
+      expect((await settings(reader)).entries).toEqual([]);
+    }
+    await expect(svc.publish("owner", pending.id)).rejects.toMatchObject({ status: 403 });
+    await expect(svc.preview("owner", input)).rejects.toMatchObject({ status: 403 });
+    await ask();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).not.toContain("白纸版");
+    await history.drain();
+    expect((await search()).matches).toEqual([]);
+    expect((await settings(android)).entries).toEqual([]);
+    expect((await hub.listTopics()).some(t => t.title === input.newTitle)).toBe(false);
+  }, 15_000);
+
+  it("continues an earlier question once across paired iOS and Android sockets and a replay", async () => {
+    const f = await openWatchTestHub();
+    registerCleanup(f.close);
+    const resumed = vi.fn(() => fauxAssistantMessage([fauxText("Original answer")]));
+    f.provider.setResponses([
+      () => fauxAssistantMessage([], { stopReason: "error", errorMessage: "private test failure" }),
+      () => fauxAssistantMessage([fauxText("Later answer")]), resumed, resumed,
+    ]);
+    const connect = (p: typeof f.phone) => connectHubWs(f.origin + "/ws/client", p.clientToken, p.spkiSHA256);
+    const clients = await Promise.all([connect(f.phone), connect(await f.pairAndroid())] as const);
+    const [ios, android] = clients;
+    const [first] = await Promise.all(clients.map(c => c.waitType("hub.snapshot")));
+    const turn = { topicId: "root", expectedConversationId: first!.activeConversationId };
+    ios.send({ ...turn, type: "chat.send", requestId: "first", content: "Original question" });
+    await waitForTopicSettled(f.hub, "root", v => !!v.live.runFailure);
+    android.send({ ...turn, type: "chat.send", requestId: "next", content: "Later question" });
+    await waitForTopicSettled(f.hub, "root", v => v.messages.some(m => m.text === "Later answer"));
+    const commands = await Promise.all(clients.map(async (client, i) => {
+      client.send({ type: "state.sync" });
+      const snap = await client.waitType("hub.snapshot", s => s.messages.some(m => m.text === "Later answer") && !s.live.busy, 4000);
+      expect(snap.capabilities).toContain("targeted-retry-v1");
+      const note = snap.messages.find(m => m.meta?.retryable);
+      expect(note?.meta?.sourceMessageId).toEqual(snap.messages.find(m => m.text === "Original question")?.id);
+      return { ...turn, type: "chat.retry" as const, requestId: "resume-" + i,
+        retryOf: { sourceMessageId: Number(note!.meta!.sourceMessageId), failureTaskId: Number(note!.meta!.failureTaskId) } };
+    }));
+    expect(commands[0]!.retryOf).toEqual(commands[1]!.retryOf);
+    clients.forEach((client, i) => client.send(commands[i]!));
+    await Promise.all(clients.map((client, i) => client.waitType("hub.ack", a => a.requestId === commands[i]!.requestId, 4000)));
+    // Reconnect with the original pending request as if its receipt never arrived.
+    await ios.close();
+    const reconnected = await connect(f.phone);
+    await reconnected.waitType("hub.snapshot");
+    reconnected.send(commands[0]!);
+    expect((await reconnected.waitType("hub.ack", a => a.requestId === commands[0]!.requestId)).deduplicated).toBe(true);
+    await waitForTopicSettled(f.hub, "root", v => v.messages.some(m => m.text === "Original answer"));
+    for (const client of [reconnected, android]) {
+      client.send({ type: "state.sync" });
+      const final = await client.waitType("hub.snapshot", s => !s.live.busy && s.messages.some(m => m.text === "Original answer"), 4000);
+      expect(final.messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["Later answer", "Original answer"]);
+      expect(final.messages.find(m => m.text === "Original answer")?.replyTo?.messageId).toBe(commands[0]!.retryOf.sourceMessageId);
+      expect(final.messages.some(m => m.meta?.retryable)).toBe(false);
+    }
+    expect(resumed).toHaveBeenCalledOnce();
+  });
+
+  it("refreshes the subconscious projection on both phone platforms without granting desktop rights", async () => {
+    const f = await openWatchTestHub();
+    registerCleanup(f.close);
+    const phone = f.phone.clientToken, android = (await f.pairAndroid()).clientToken;
+    const path = "/api/assistant/background-model";
+    const read = async (token: string) => {
+      const response = await f.request("/api/assistant", "GET", undefined, token);
+      expect(response.status).toBe(200);
+      const view = JSON.parse(response.data);
+      expect(view.canManageHub).toBe(false);
+      expect(view).not.toHaveProperty("subconsciousModel");
+      return view.backgroundModel;
+    };
+    const before = await read(phone);
+    expect(before).toMatchObject({ selection: "follow", legacyEditable: false });
+    expect(await read(android)).toEqual(before);
+    vi.spyOn(f.hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+    const { primaryRevision, managed, consent, ...model } = (await f.hub.collaboration.backgroundSettings(await f.hub.ambientModel.status())).subconsciousModel!;
+    const change = { id: "kulo", revision: primaryRevision, subconsciousModel: { ...model, consent: "grant",
+      assistant: { defaultProvider: "openai", defaultModel: "watch-test", thinkingLevel: "off" } } };
+    for (const token of [phone, android]) {
+      expect((await f.request("/api/collaboration/agents", "POST", change, token)).status).toBe(403);
+      expect((await f.request(path, "GET", undefined, token)).status).toBe(403);
+    }
+    expect((await f.admin("/api/collaboration/agents", "POST", change)).status).toBe(200);
+    for (const token of [android, phone]) {
+      const next = await read(token);
+      expect(next).toMatchObject({ selection: "fixed", selectedModelId: "watch-test", thinkingLevel: "off", running: true });
+      expect(next.revision).toBeGreaterThan(before.revision);
+      expect((await f.request(path, "POST", { mode: "off", expectedRevision: next.revision }, token)).status).toBe(403);
+      expect((await read(token)).revision).toBe(next.revision);
+    }
+  });
+
   it("lets paired phones resume tasks and update display and archive preferences without changing host trust", async () => {
     const f = await openWatchTestHub();
     registerCleanup(f.close);

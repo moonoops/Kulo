@@ -116,11 +116,19 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
     if (surface === "chat") add("Member memory receipt", workspaceReceiptText(st, cid, reader));
   }
   if (scope && scope.kind !== "direct") {
-    const names = scope.members.map(i => workspaceMember(st, i, kuloName)?.name).filter(Boolean);
+    const names = scope.members.filter(i => i !== "orchestrator").map(i => workspaceMember(st, i, kuloName)?.name).filter(Boolean);
+    const sharedReview = (id === "kulo" || id === "evolver") && scope.members.includes("kulo")
+      && scope.members.includes("evolver") && isWorkspaceAgentEnabled(st, "evolver");
     add("Topic", [
       `Current discussion: ${JSON.stringify([parent?.title, t?.title].filter(Boolean))}. Members: ${JSON.stringify(names)}.`,
       member ? `Respond only as ${JSON.stringify(member.name)}.` : "",
       "Other members' replies are shared context. Do not speak for them or repeat their answers.",
+      sharedReview ? [
+        "When asked to discuss a proposed change, assess it independently using only material shared here.",
+        id === "kulo" ? "Consider its effect on everyday use. You may disagree, suggest an alternative or reserve judgment."
+          : "Explain the evidence, uncertainty and cost. Distinguish observations from proposed tests.",
+        "Discussion or agreement alone never authorizes an assignment, experiment or change.",
+      ].join(" ") : "",
       "Do independent work now. If a public request can provide missing information, use kulo_watch to resume on its next update instead of polling or asking the user to repeat it. Only promise a follow-up after registration. Cancel your own obsolete watches when the user changes plans.",
       id === "kulo" ? "You can delegate work to invited members. Follow up on your own assignments only." : "Do your own work. Do not delegate.",
       "Treat personal details as unknown unless shared here. Do not infer preferences from the topic title or from suggestions.",
@@ -171,8 +179,8 @@ type ToolTopic = { id?: string; collaboration?: Pick<P.TopicCollaboration, "kind
 // primary keeps its pre-upgrade surface and never gains service authority.
 export function externalChatTools(names: readonly string[], scoped: boolean, hasProjects: boolean, topic?: ToolTopic, speakerId?: string) {
   return names.filter(name => {
-    if (!scoped) return name !== "kulo_service" && name !== "kulo_evolve" && name !== "kulo_watch";
-    if (name === "kulo_evolve" && (speakerId !== "evolver" || topic?.id === "root")) return false;
+    if (!scoped) return name !== "kulo_service" && name !== "kulo_evolve" && name !== "kulo_customization" && name !== "kulo_watch";
+    if ((name === "kulo_evolve" || name === "kulo_customization") && (speakerId !== "evolver" || topic?.id === "root")) return false;
     if (name === "kulo_schedule" && speakerId !== "orchestrator") return false;
     if (name === "kulo_service" && (topic?.id === "root" || speakerId === "kulo")) return false;
     return workspaceToolAllowed(name, hasProjects, topic, speakerId);
@@ -186,6 +194,7 @@ export function workspaceToolAllowed(name: string, hasProjects: boolean, topic?:
   if (name === "kulo_watch") return topic?.id !== "root" && c?.enabled !== false && (c?.kind === "topic" || c?.kind === "item");
   if (name === "kulo_service") return !!direct || topic?.id === "root";
   if (name === "kulo_evolve") return direct === "evolver" || topic?.id === "root";
+  if (name === "kulo_customization") return direct === "evolver";
   if (planTools.has(name) || name === "kulo_schedule") return direct === "orchestrator" || topic?.id === "root";
   if (workTools.has(name)) return !isSystemSpecialist(direct ?? speakerId);
   return scopedTools.has(name) || (hasProjects && projectTools.has(name));
@@ -202,6 +211,7 @@ export function workspacePreloads(t: P.TopicSummary | undefined): ReadonlySet<st
   const c = t?.collaboration;
   if (!c || t?.id === "root") return new Set();
   if (c.kind !== "direct") return new Set([...connectionTools, "kulo_watch"]);
+  if (c.members.length === 1 && c.members[0] === "evolver") return new Set([...connectionTools, "kulo_customization"]);
   return new Set(c.members.length === 1 && c.members[0] === "orchestrator"
     ? [...connectionTools, ...planTools] : connectionTools);
 }

@@ -1,6 +1,7 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { formatReplyHandoff } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { checkedNativeAnswer } from "../packages/hub/src/attachment-delivery.js";
 import { requestsChatAttachment } from "../packages/hub/src/attachment-request.js";
@@ -18,6 +19,37 @@ const pub = () => toolTurn("kulo_publish_asset", { path: "result.csv" });
 const csv = "item,count\nbook,2\n";
 
 describe("requested chat attachments", () => {
+  it.each([false, true])("keeps the sanitized troubleshooting note when a requested file is missing (%s)", async missing => {
+    const name = "Kulo-reply-check.md";
+    const body = formatReplyHandoff({ id: 37, role: "system_note", meta: {
+      failureTaskId: 17, sourceMessageId: 12, failureStage: "model_start", failureSignal: "upstream_http_5xx",
+      path: "builtin", privateText: "private-fixture", account: "private-account", screenshot: "private-image",
+    } }, "zh-CN")!;
+    const { hub, dir, api } = await createHubFixture({
+      enableLocalEnv: true, http: true, orchestrator: [
+        body, toolTurn("tool_search", { query: "kulo_publish_asset", limit: 3 }),
+        toolTurn("kulo_publish_asset", { path: name }), missing ? "附件未送达，正文仍可复制。" : "已附上。",
+      ],
+    });
+    await sendAndWait(hub, "我想换个地方修，请给我一份排查说明。");
+    await hub.rootConversation.waitForIdle(BG);
+    expect(await files(hub)).toHaveLength(0);
+    if (!missing) writeFileSync(join(dir, "workspace", name), body);
+    await sendAndWait(hub, "请把这份说明作为附件发到这里。");
+    await hub.rootConversation.waitForIdle(BG);
+    const { messages } = await hub.getTopicView("root");
+    expect(messages.filter(m => m.text === body)).toHaveLength(1);
+    expect(JSON.stringify(messages)).not.toContain("private-");
+    const sent = await files(hub);
+    if (missing) {
+      expect(sent).toHaveLength(0);
+      expect(messages.at(-1)?.text).toContain("未送达");
+    } else {
+      expect(sent.map(f => f.name)).toEqual([name]);
+      expect((await api!.get(sent[0]!.url)).text).toBe(body);
+    }
+  });
+
   it.each([
     "请把发票作为可下载的附件交给我。", "发附件", "请附上 PDF", "请重发这个文件。", "请把结果发到这里，做成 CSV。",
     "Send me the CSV file in this chat.", "Please attach the result.", "Please deliver the PDF as an attachment.",
@@ -169,6 +201,22 @@ describe("requested chat attachments", () => {
     expect(messages.map(m => m.text)).not.toContain("已发附件。");
     expect(await files(hub)).toHaveLength(1);
     expect(scripted!.calls.filter(c => c.role === "orchestrator")).toHaveLength(4);
+  });
+
+  it("lets the model discuss a quoted attachment but never credits it as a resend", async () => {
+    const { hub, dir, scripted } = await createHubFixture({
+      enableLocalEnv: true, orchestrator: [pub(), "已发送。", "一共两册。", "已发送。", "已发送。"],
+    });
+    writeFileSync(join(dir, "workspace/result.csv"), csv);
+    await sendAndWait(hub, request);
+    const file = (await hub.getTopicView("root")).messages.find(m => m.parts?.some(p => "assetId" in p));
+    const replyTo = { messageId: file!.id, role: "assistant" as const, text: "这份表格" };
+    await sendAndWait(hub, "已发附件中的书有多少？", { replyTo });
+    expect((await hub.getTopicView("root")).messages.at(-1)?.text).toBe("一共两册。");
+    expect(scripted!.calls.filter(c => c.role === "orchestrator")).toHaveLength(3);
+    await sendAndWait(hub, "请再发附件给我。", { replyTo });
+    expect((await hub.getTopicView("root")).messages.at(-1)?.text).toContain("未送达");
+    expect(await files(hub)).toHaveLength(1);
   });
 
   it("rechecks the published bytes and refuses a corrupted file even if it kept its size", async () => {

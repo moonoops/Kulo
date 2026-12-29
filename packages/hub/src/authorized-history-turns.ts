@@ -1,16 +1,34 @@
-import type { ConversationId, EntryId, EntryRecord, Tx } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, EntryRecord, SubmissionId, Tx } from "@earendil-works/pi-durable";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { authorizedTurn, signature, type AuthorizedText, type HistoryAccess, type HistorySourceAccess } from "./authorized-history-access.js";
 import type { HistoryCandidate } from "./authorized-history-index.js";
-import { transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import { startsTranscriptTurn, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import { KuloUserEntry, WorkspaceReceived } from "./chat-submissions.js";
 import { asRecord } from "./core/validation.js";
+import { RecoveryInput, RunFailureEntry } from "./run-failure-entry.js";
+import { submissionLink } from "./conversation-links.js";
 import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
 import { isParallelWorkspaceEntry, withoutParallelWorkspaceEntries } from "./workspace-memory-replay.js";
 
 const PAGE = 128, MAX_TURN = 1024;
 const uint = (value: unknown, min: number, max: number): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+
+// Privacy can be established later in the same turn. Decline a truncated
+// turn and always pass the complete result through visibleTurn before use.
+export async function referencedTurn(tx: Tx, target: EntryRecord, maxEntryId: EntryId) {
+  const conversationId = target.conversationId;
+  const previous = !startsTranscriptTurn(target) && await tx.scanEntries({
+    conversationId, order: "descending", maxEntryId: (target.id - 1) as EntryId,
+  }, 32);
+  const first = previous ? previous.items.find(startsTranscriptTurn) : target;
+  if (!first) return;
+  const page = await tx.scanEntries({ conversationId, order: "ascending", minEntryId: first.id, maxEntryId }, 64);
+  const t = transcriptPrivacyTurns(page.items)[0];
+  if (!t || t.private || (page.next && t.to === page.items.length && !isNonToolCallAssistantEntry(page.items.at(-1)!))) return;
+  const turn = page.items.slice(t.from, t.to);
+  if (turn.some(e => e.id === target.id)) return turn;
+}
 
 // Dispatching a previously unaddressed receipt writes another user entry
 // for model execution. A new id must never re-authorize the original text.
@@ -19,7 +37,8 @@ async function validReceipt(tx: Tx, ctx: HistoryAccess, source: HistorySourceAcc
   const id = input.data.workspaceReceivedId;
   if (!uint(id, 1, +input.id - 1)) return false;
   const original = await tx.entry(id as EntryId);
-  if (!original || !WorkspaceReceived.is(original) || original.data.text !== input.data.text) return false;
+  if (!original || original.conversationId !== input.conversationId || !WorkspaceReceived.is(original)
+    || original.data.requestId !== input.data.requestId || original.data.text !== input.data.text) return false;
   return authorizedTurn(ctx, source, [{ ...original, kind: KuloUserEntry.kind }]).length > 0;
 }
 
@@ -45,10 +64,28 @@ async function parallelText(tx: Tx, ctx: HistoryAccess, source: HistorySourceAcc
 
 // A group follow-up is a signed reply marker, never a second user message.
 // Recheck the original request and intervening privacy flags on every read.
-async function visibleTurn(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
+async function authorizedRows(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
   const marker = turn[0];
   if (marker && isParallelWorkspaceEntry(marker)) return turn.length === 1 ? parallelText(tx, ctx, source, marker) : [];
   if (marker && !await validReceipt(tx, ctx, source, marker)) return [];
+  if (marker && RecoveryInput.is(marker)) {
+    // Reauthorize the exact input and any later corrections. A control entry
+    // must neither confer access nor become a second searchable user message.
+    const { sourceMessageId: id, failureTaskId, through } = marker.data;
+    if (!uint(id, 1, +marker.id - 1) || !uint(through, id, +marker.id - 1)) return [];
+    const page = await tx.scanEntries({ conversationId: source.cid as ConversationId, minEntryId: id as EntryId,
+      maxEntryId: through as EntryId, order: "ascending" }, 256);
+    const input = page.items[0];
+    if (page.next || !input || input.id !== id || !KuloUserEntry.is(input) || page.items.at(-1)?.id !== through) return [];
+    const note = page.items.find(e => RunFailureEntry.is(e) && e.data.sourceMessageId === id && e.data.failureTaskId === failureTaskId);
+    const proof = note && RunFailureEntry.is(note) && note.data.recovery;
+    if (!proof || !proof.inputs.includes(id)) return [];
+    const next = (await submissionLink(tx, source.cid, proof.owner)).next;
+    const sub = next && await tx.submission(next as SubmissionId);
+    if (!sub || sub.conversationId !== marker.conversationId || sub.entry !== marker.id) return [];
+    for (const row of page.items) if (KuloUserEntry.is(row) && !authorizedTurn(ctx, source, [row]).length) return [];
+    return authorizedTurn(ctx, source, [...page.items, ...turn]);
+  }
   if (marker?.kind !== WORKSPACE_REPLY) return authorizedTurn(ctx, source, turn);
   const data = asRecord(marker.data), author = readWorkspaceAuthor(data);
   if (!author || !uint(data?.sourceEntryId, 1, +marker.id - 1) || data?.projectScope !== source.scope) return [];
@@ -62,6 +99,22 @@ async function visibleTurn(tx: Tx, ctx: HistoryAccess, source: HistorySourceAcce
     || primary.slice(1).some(e => KuloUserEntry.is(e)) || !await validReceipt(tx, ctx, source, user)) return [];
   return authorizedTurn(ctx, source, [...primary, ...turn]).filter(t => t.id > +marker.id && t.role === "assistant")
     .map(t => ({ ...t, start: +marker.id, author: author.name }));
+}
+
+// A retry can have an authorized input and a recorded publication but no
+// quotable answer. Keep the original input out of the retry's searchable text.
+export async function historyTurnView(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
+  const rows = await authorizedRows(tx, ctx, source, turn);
+  const marker = turn[0];
+  const visible = marker && RecoveryInput.is(marker)
+    ? rows.filter(t => t.id > +marker.id && t.role === "assistant")
+      .map(t => ({ ...t, start: +marker.id, sourceEntryId: marker.data.sourceMessageId }))
+    : rows;
+  return { authorized: rows.length > 0, visible };
+}
+
+export async function visibleTurn(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
+  return (await historyTurnView(tx, ctx, source, turn)).visible;
 }
 
 export async function currentText(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, hit: HistoryCandidate) {

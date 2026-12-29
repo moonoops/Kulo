@@ -20,6 +20,10 @@ import { containsToolOverflowMarker } from "./orchestrator-tool-overflow.js";
 import { isContextSyncEntry } from "./task-boards.js";
 import { resolveResponseContext } from "./response-context.js";
 import { RunHealthEscalationEntry } from "./run-health-policy.js";
+import { failureEvidence, failureText, RunFailureEntry } from "./run-failure-stage.js";
+import { failureSignal, RecoveryInput } from "./run-failure-entry.js";
+import { InterruptionNotice, interruptionDisplay } from "./conversation-interruptions.js";
+import { MemoryFlushNotice, memoryFlushNoticeText } from "./memory-flush-notice.js";
 import { SearchEvidenceHistory, loadSearchEvidencePrefix } from "./search.js";
 import { nativeSearchEvidence, sanitizeSearchSources as cleanSrcs, selectCitedSources } from "./search-sources.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
@@ -191,6 +195,9 @@ export function entryTimestamp(e: Entry): number | undefined {
   if (ContentPublicationEntry.is(e)) return num(e.data.createdAt);
   if (VoiceCallSummaryEntry.is(e)) return num(e.data.endedAt);
   if (RunHealthEscalationEntry.is(e)) return num(e.data.at);
+  if (RunFailureEntry.is(e)) return num(e.data.at ?? e.data.noticeAt);
+  if (InterruptionNotice.is(e)) return num(e.data.at);
+  if (MemoryFlushNotice.is(e)) return num(e.data.at);
   return TurnAbortedEntry.is(e) ? num(e.data.abortedAt) : undefined;
 }
 export function summarizeEntryForInspect(e: Entry): P.WorkerInspectEntrySummary {
@@ -253,8 +260,10 @@ function formatUiAction(raw: string, cmds: ReadonlyMap<string, P.UiActionReceipt
   } catch { return raw; }
 }
 export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): Msg[] {
+  const recovered = new Set(es.flatMap(e => RecoveryInput.is(e) ? [e.data.failureTaskId] : []));
   const items: Msg[] = [];
   let author: P.WorkspaceAuthor | undefined, sourceId: number | undefined;
+  let retryReference: Msg["replyTo"];
   const pend = new Map<string, NonNullable<Msg["toolCalls"]>[number]>();
   const red = opts.redactToolText ?? P.redactSensitiveText;
   let budget = 32_768;
@@ -271,6 +280,16 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   const routes = new VoiceReplyTracker();
   for (const e of es) {
     const voice = routes.advance(e);
+    if (S.isRecoveryInputBoundary(e)) retryReference = undefined;
+    if (RecoveryInput.is(e)) {
+      sourceId = e.data.sourceMessageId;
+      const visible = items.findLast(item => item.role === "user" && item.id === sourceId);
+      const text = visible && red(visible.text).trim();
+      if (text) retryReference = { messageId: sourceId, role: "user", text: text.slice(0, 240), ...(text.length > 240 && { excerpt: true }) };
+      srcs.length = sugs.length = mcps.length = 0;
+      automatic = recov = false;
+      continue;
+    }
     if (voice && S.isRecoveryInputBoundary(e)) srcs.length = sugs.length = mcps.length = 0;
     if (!asRecord(e.data)?.workspaceParallel && (KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY)) {
       author = readWorkspaceAuthor(e.data);
@@ -341,7 +360,18 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       addSrc(e.data.sources);
       if (e.data.searchSuggestions) addSug(e.data.searchSuggestions.filter((v) => isStr(v) && v.length <= 24_000));
     } else if (D.CompactionEntry.is(e)) note("已压缩早期上下文");
+    else if (MemoryFlushNotice.is(e)) note(memoryFlushNoticeText(e.data));
     else if (RunHealthEscalationEntry.is(e)) note(red(String(e.data.text ?? "")).trim());
+    else if (InterruptionNotice.is(e)) {
+      const { text, meta } = interruptionDisplay(e.data);
+      note(text, { meta });
+    }
+    else if (RunFailureEntry.is(e)) {
+      const { sourceMessageId, failureTaskId, failureStage, timeout: timeoutCategory, version: hubVersion } = e.data;
+      note(failureText(e.data), { meta: compact({ sourceMessageId, failureTaskId, failureStage, timeoutCategory, hubVersion, path: "builtin",
+        failureSignal: failureSignal(e.data.signal),
+        retryable: e.data.recovery && !recovered.has(failureTaskId) ? true : undefined }) });
+    }
     else if (TurnAbortedEntry.is(e)) note(formatTurnAbortedDisplayText(e.data, red));
     else if (D.ToolResultEntry.is(e)) {
       const m = e.model?.[0] as ToolMsg | undefined;
@@ -415,7 +445,9 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       });
     } else if (D.AssistantEntry.is(e)) {
       const m = e.model?.[0];
-      if (!m || m.role !== "assistant") continue;
+      // Provider error drafts also precede automatic retries. They were
+      // never published as an answer and can contain private diagnostics.
+      if (!m || m.role !== "assistant" || m.stopReason === "error") continue;
       const nat = nativeSearchEvidence(m);
       addSrc(nat.sources);
       addSug(nat.searchSuggestions);
@@ -459,6 +491,7 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       ] : undefined;
       if (hasText || calls.length || thk.length || parts?.length) {
         push("assistant", {
+          replyTo: hasText && !calls.length ? retryReference : undefined,
           text, parts, speech: readSpeech(e.data) ?? readSpeech(m), ...cite(cited), thinking: thk.length ? thk.join("\n") : undefined, toolCalls: calls.length ? calls : undefined,
         });
       }
@@ -506,6 +539,11 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
   }));
   const busy = Boolean(live?.run);
   const rf = live?.runFailure;
+  // Search prefixes retain boundaries without the original input data.
+  const evidence = rf && failureEvidence(rf, v.entries);
+  const detail = !evidence ? rf?.detail
+    : evidence.failureStage === "context" ? P.CONTEXT_AUTHORITY_CHANGED
+    : evidence.failureStage === "model_start" ? "模型请求失败。" + failureText(evidence) : failureText(evidence);
   return compact({
     voiceDelegation: busy && voice ? true as const : undefined,
     busy, responseId: busy ? resolveCurrentResponseId(respEs, lastIdx) : undefined,
@@ -513,7 +551,8 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
     streamingThinking: !voice && th.length ? th.join("") : undefined, activeTools: voice ? [] : activeTools, queuedCount,
     retrying: busy && live?.generation?.retry ? { attempt: live.generation.attempt, at: live.generation.retry.at } : undefined,
     runFailure: rf ? compact({
-      taskId: typeof rf.taskId === "number" ? Number(rf.taskId) : undefined, reason: rf.reason, detail: rf.detail,
+      stage: evidence?.failureStage, sourceMessageId: evidence?.sourceMessageId,
+      taskId: typeof rf.taskId === "number" ? Number(rf.taskId) : undefined, reason: rf.reason, detail,
       provider: isRecord(rf) && isStr((rf as Record<string, unknown>).provider) ? String((rf as Record<string, unknown>).provider) : undefined,
     }) : undefined,
   });

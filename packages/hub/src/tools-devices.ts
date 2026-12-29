@@ -56,6 +56,7 @@ export class DeviceJoinStaging {
 }
 
 export interface HubDeviceController {
+  inspectUpdate?: import("./device-updates.js").DeviceUpdateCoordinator["inspectUpdate"];
   view(clientId?: string): View;
   setEnabled(enabled: boolean, force?: boolean, clientId?: string): Promise<View>;
   rename(deviceId: string, name: string, clientId?: string): Promise<View>;

@@ -1853,7 +1853,7 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
       }],
     }, oc({ disableNativeTools: true, cacheRetention: "none", maxTokens: 4096 }));
     await rej(runM({ userText: "x" }), { code: "assistant_multimodal_invalid_response" });
-    await rej(runM({ userText: "x" }), { code: "assistant_multimodal_invalid_response" });
+    await rej(runM({ userText: "x" }), { code: "assistant_model_output_length" });
     is(await svc.completeZeroToolVisionJson({ ...PRM, userText: "cam [private]", imageBase64: "c2V0", mimeType: "image/jpeg" }), "[redacted]");
     await svc.close();
     await rThr(svc.completeZeroToolVisionJson({ ...PRM, userText: "x", imageBase64: "c2V0", mimeType: "image/jpeg" }), "ambient_model_closed");

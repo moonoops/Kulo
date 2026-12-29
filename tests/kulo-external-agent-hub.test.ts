@@ -833,16 +833,21 @@ describe("Settings Agent configuration flow & custom ACP UI-only enforcement", (
     const before = native.mock.calls.length;
     native.mockImplementationOnce(async () => pending.promise);
     const revTraces: TranscriptContext[] = [];
-    faux.setResponses([() => cfgTool("connect", { client_kind: "codex", env_id: dev.id, run_test: false }), (t) => (revTraces.push(t), textTurn("检查已停止"))]);
+    faux.setResponses([() => cfgTool("connect", { client_kind: "codex", env_id: dev.id, run_test: false }), (t) => (revTraces.push(t), textTurn("等待确认检查"))]);
+    await send("连接 Codex，不跑测试", "flow-4");
+    await settled("等待确认检查");
+    const first = toolVal(revTraces[0]!, "connect");
+    mo(first, { requiresConfirmation: true, action: { status: "pending" } });
+    is(native.mock.calls.length, before);
+    const expired = expect(sa.decide(first.action.id, "confirm", setupCtx.clientId)).rejects.toThrow();
     try {
-      await send("连接 Codex，不跑测试", "flow-4");
       await waitFor(() => native.mock.calls.length > before);
       sa.updateContext({ ...setupCtx, active: false, pageGeneration: 2 });
     } finally {
       pending.resolve({ type: "detection", detection: det });
     }
-    await settled("检查已停止");
-    is(allToolResults(revTraces[0]!, `${CFG_P}connect`).at(-1)?.isError, true);
+    await expired;
+    is((await sa.getSnapshot()).actions.find(a => a.id === first.action.id)?.status, "failed");
     expect((await f.hub.harness.snapshot(KuloSettingsDoc, ctx))!.externalClients?.[`codex:${dev.id}`]).toBeUndefined();
 
     const leaveTraces: TranscriptContext[] = [];
@@ -853,10 +858,20 @@ describe("Settings Agent configuration flow & custom ACP UI-only enforcement", (
     await turn([
       () => cfgTool("scan"),
       (t) => ((scanned = toolVal(t, "scan").candidates.filter((c: any) => c.installed).map((c: any) => c.kind)), cfgTool("connect", { client_kind: CC, env_id: dev.id, run_test: false })),
-      (t) => ((connected = toolVal(t, "connect")), textTurn("已连接")),
-    ], "扫描并连接", "flow-6", "已连接", { ...setupCtx, module: "workers", active: true, pageGeneration: 4 });
+      (t) => ((connected = toolVal(t, "connect")), textTurn("请确认本次连接")),
+    ], "扫描并连接", "flow-6", "请确认本次连接", { ...setupCtx, module: "workers", active: true, pageGeneration: 4 });
     eq(scanned, ["codex", CC]);
-    mo(connected, { clientId: `${CC}:${dev.id}`, enabled: false, verificationLevel: "protocol" });
+    const key = `${CC}:${dev.id}`;
+    mo(connected, { requiresConfirmation: true, action: { status: "pending" } });
+    expect((await f.hub.harness.snapshot(KuloSettingsDoc, ctx))!.externalClients?.[key]).toBeUndefined();
+    await sa.decide(connected.action.id, "confirm", setupCtx.clientId);
+    is((await sa.getSnapshot()).actions.find(a => a.id === connected.action.id)?.status, "applied");
+    const saved = (await f.hub.harness.snapshot(KuloSettingsDoc, ctx))!.externalClients?.[key];
+    mo(saved, { id: key, kind: CC, envId: dev.id });
+    expect(saved?.verifiedAt).toBeFalsy();
+    const { SettingsAssistantDoc } = await import("../packages/hub/src/settings-doc.js");
+    const receipt = (await f.hub.harness.snapshot(SettingsAssistantDoc, ctx))!.actions.find(a => a.view.id === connected.action.id);
+    mo(receipt?.workspaceResult, { clientId: key, enabled: false, verificationLevel: "protocol" });
     is((await f.hub.skills.snapshot()).skills.some((s) => s.id === "agent-configuration"), false);
     devSpy.mockReturnValue([]);
     const chatTraces: TranscriptContext[] = [];

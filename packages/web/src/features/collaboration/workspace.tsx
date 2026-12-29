@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isKuloMainBrainProvider, type KuloSettingsView, type TopicAssistantChange, type TopicSummary, type WorkspaceAgent } from "@kulo/protocol";
+import { isKuloMainBrainProvider, isPlanServiceAgent, type KuloSettingsView, type TopicAssistantChange, type TopicSummary, type WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { translate as t } from "../../kulo-i18n";
 import type { FirstChatSetup } from "../chat/first-chat-ai";
@@ -7,6 +7,7 @@ import type { SidebarSharedProps } from "../projects/project-model";
 import { chatModelPicker } from "../settings/main-brain-provider-options";
 import type { CollaborationContextValue } from "./context";
 import { useWorkspaceEfforts } from "./use-workspace-efforts";
+import { useProposalDiscussions } from "./use-proposal-discussions";
 import { disabledDirect, followedModel, specialistClients, specialistRole } from "./workspace-agents";
 
 const TopicEditor = lazy(() => import("../topics/topic-editor").then(m => ({ default: m.TopicEditor })));
@@ -21,6 +22,7 @@ type Props = Pick<SidebarSharedProps, "topics" | "activeTopicId" | "connected" |
   settings: KuloSettingsView | null;
   onSettingsUpdated: (settings: KuloSettingsView) => void;
   openTopic: CollaborationContextValue["openTopic"];
+  navigate: (dest: { topicId: string; messageId: number }) => void;
 };
 
 export function workspaceComposerSetup(
@@ -37,7 +39,8 @@ export function workspaceComposerSetup(
   }
   if (topic?.assistant?.defaultModel || topic?.assistant?.mainBrain || disabledDirect(topic, workspace.agents)) return {};
   if (!scope || topic.id === "root") return { firstChat };
-  const members = workspace.agents.filter(a => a.enabled !== false && scope.members.includes(a.id));
+  if (scope.kind === "direct" && scope.members[0] === "orchestrator") return { onConfigure: () => workspace.editAgent("kulo") };
+  const members = workspace.agents.filter(a => !isPlanServiceAgent(a) && a.enabled !== false && scope.members.includes(a.id));
   if (scope.legacyAssistant || members.some(a => a.assistant)) return {};
   if (members.some(a => specialistRole(a))) {
     if (followedModel(workspace.agents, settings)) return {};
@@ -93,25 +96,28 @@ export function useWorkspaceCollaboration(p: Props) {
     };
   }, [reload, roster, p.settings?.blocks.presentation.revision, p.settings?.blocks.model.revision, p.settings?.blocks.roles.revision]);
   const active = p.topics.find(topic => topic.id === p.activeTopicId);
-  const disabled = useMemo(() => new Set(agents.filter(a => a.enabled === false).map(a => a.id)), [agents]);
+  const disabled = useMemo(() => new Set(["orchestrator", ...agents.filter(a => isPlanServiceAgent(a) || a.enabled === false).map(a => a.id)]), [agents]);
   const allMembersDisabled = active?.collaboration && active.collaboration.kind !== "direct" &&
     active.collaboration.members.length > 0 && active.collaboration.members.every(id => disabled.has(id));
-  const readonly = allMembersDisabled || disabledDirect(active, agents);
+  const planHistory = active?.collaboration?.kind === "direct" && active.collaboration.members[0] === "orchestrator";
+  const readonly = planHistory || allMembersDisabled || disabledDirect(active, agents);
   const current = useWorkspaceEfforts(p.scope, p.connected && !p.settingsMode && !readonly ? active : undefined, p.settings, roster);
   // Mentions and effort menus share a cached view that can lag behind a toggle.
   const efforts = useMemo(() => {
     const { view } = current;
-    if (!view || !disabled.size) return current;
+    if (!view || !view.members.some(m => disabled.has(m.id))) return current;
     return { ...current, view: { ...view, members: view.members.filter(m => !disabled.has(m.id)) } };
   }, [current, disabled]);
   const openTopic = useRef(p.openTopic);
   openTopic.current = p.openTopic;
+  const discussion = useProposalDiscussions(p, p.settingsMode || readonly ? undefined : active, agents);
   const value = useMemo<CollaborationContextValue>(() => ({
-    agents, efforts, error, loading: p.connected && loading, available: agents.length > 0,
-    reload, openTopic: (id, source) => openTopic.current(id, source), editAgent: (id, tab) => setEditor({ kind: "agent", id, tab }),
+    agents, efforts, discussionAction: discussion.action, error, loading: p.connected && loading, available: agents.length > 0,
+    reload, openTopic: (id, source) => openTopic.current(id, source),
+    editAgent: (id, tab) => setEditor({ kind: "agent", id: id === "orchestrator" ? "kulo" : id, tab }),
     editTopic: (id, parentId) => setEditor({ kind: "topic", id, parentId }),
     editLegacyModel: topic => setEditor({ kind: "model", topic }),
-  }), [agents, efforts, error, p.connected, loading, reload]);
+  }), [agents, efforts, discussion.action, error, p.connected, loading, reload]);
   const onClose = () => setEditor(undefined);
   const dialogs = editor && <Suspense fallback={null}>
     {editor.kind === "model" ?
@@ -125,11 +131,14 @@ export function useWorkspaceCollaboration(p: Props) {
   </Suspense>;
   const historyOnly = active && readonly ? (
     <p role="status" className="break-words py-3 text-center text-sm text-muted">
-      {allMembersDisabled ? t("所有成员均已停用，当前会话只读。", "All members are disabled. This conversation is read-only.")
+      {planHistory ? t("历史会话只读。请在「计划」中管理任务。", "This conversation is read-only. Manage tasks in Plans.")
+        : allMembersDisabled && active.collaboration?.members.includes("orchestrator")
+          ? t("当前会话只读。请先为话题添加可参与对话的成员。", "This conversation is read-only. Add an active participant to the topic first.")
+        : allMembersDisabled ? t("所有成员均已停用，当前会话只读。", "All members are disabled. This conversation is read-only.")
         : t(`${active.title} 已停用，当前会话只读。`, `${active.title} is disabled. This conversation is read-only.`)}
     </p>
   ) : undefined;
-  return { value, dialogs, historyOnly };
+  return { value, dialogs: discussion.dialog ? <>{dialogs}{discussion.dialog}</> : dialogs, historyOnly };
 }
 
 type HistoryMode = "messages" | "file";

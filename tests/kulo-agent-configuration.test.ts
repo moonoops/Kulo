@@ -871,6 +871,8 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
       },
     });
     await sendAndWait(hub, "cap 5");
+    const [card] = await hub.uiCards.snapshot(Number(hub.rootConversation.id));
+    await hub.submitUiAction({ cardId: card!.cardId, revision: card!.revision, actionId: card!.actions[0]!.id, values: {}, commandId: "approve-cap" });
     await hub.memoryRuntime.builtinMemory.setEnabled(false, 1, BG);
     is(hub.getSettingsView().blocks.executor.value.maxConcurrentWorkers, 5);
     hasNone(seenMain[0], ["kulo_settings_read"]);

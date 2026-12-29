@@ -197,7 +197,6 @@
   --kulo-nav-avatar-gap: 10px;
   --kulo-nav-selection: var(--surface-tertiary);
 }
-.kulo-navigation-footer-action { height: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); min-height: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); font-weight: 500; }
 .kulo-navigation-search-trigger {
   height: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); min-height: max(var(--kulo-control-height), var(--kulo-navigation-row-height));
   width: max(var(--kulo-control-height), var(--kulo-navigation-row-height)); min-width: max(var(--kulo-control-height), var(--kulo-navigation-row-height));

@@ -24,6 +24,13 @@ export type KuloUpdateInstallKind =
   | "headless-runtime"
   | "unsupported";
 
+export type KuloMacReleaseHealth = {
+  formatVersion: 1;
+  version: string;
+  archiveSha256: string;
+  inventoryHash: string;
+};
+
 export interface KuloReleaseArtifact {
   target: KuloUpdateTarget;
   platform: KuloReleasePlatform;
@@ -33,6 +40,7 @@ export interface KuloReleaseArtifact {
   size: number;
   sha256: string;
   urls?: string[];
+  macHealth?: KuloMacReleaseHealth;
 }
 
 export interface KuloReleaseFeed {
@@ -176,10 +184,31 @@ export function validateReleaseSignatureEnvelope(raw: unknown): KuloReleaseSigna
   return { formatVersion: 1, keyId: raw.keyId, signature: raw.signature };
 }
 
+export function isReleaseInventoryHash(value: unknown): value is string {
+  return typeof value === "string" && SHA256_RE.test(value);
+}
+
+/** A pre-release trial is evidence for one signed archive. It does not authorize installation. */
+export function isMacReleaseHealth(value: unknown, version: unknown): value is KuloMacReleaseHealth {
+  return isPlainRecord(value) && Object.keys(value).length === 4 &&
+    ["formatVersion", "version", "archiveSha256", "inventoryHash"].every(k => Object.hasOwn(value, k)) &&
+    value.formatVersion === 1 && value.version === version && typeof version === "string" &&
+    !!parseReleaseSemver(version) && !version.startsWith("v") &&
+    typeof value.archiveSha256 === "string" && SHA256_RE.test(value.archiveSha256) && isReleaseInventoryHash(value.inventoryHash);
+}
+
+export function validateMacReleaseHealth(value: unknown, version: string, sha256: string): KuloMacReleaseHealth {
+  if (!isMacReleaseHealth(value, version) || value.archiveSha256 !== sha256) {
+    throw new Error("未找到与此 macOS 更新包匹配的对话验证结果。");
+  }
+  return { formatVersion: 1, version, archiveSha256: sha256, inventoryHash: value.inventoryHash };
+}
+
 export function validateReleaseFeed(raw: unknown, opts: { allowLocalHttp?: boolean } = {}): KuloReleaseFeed {
   if (!isPlainRecord(raw)) throw new Error("更新清单无效。");
   if (raw.formatVersion !== 1) throw new Error("不支持的更新清单版本。");
   if (typeof raw.version !== "string" || !parseReleaseSemver(raw.version)) throw new Error("更新清单版本号无效。");
+  const normalizedVersion = raw.version.trim().replace(/^v/, "");
   if (typeof raw.tag !== "string" || !raw.tag.trim() || raw.tag.length > 120 || /[\x00-\x1f\x7f\\/\s]/.test(raw.tag)) {
     throw new Error("更新清单标签无效。");
   }
@@ -224,6 +253,18 @@ export function validateReleaseFeed(raw: unknown, opts: { allowLocalHttp?: boole
         return u;
       });
     }
+    let macHealth: KuloMacReleaseHealth | undefined;
+    if (item.macHealth !== undefined) {
+      if (
+        item.target !== "darwin-arm64-app-zip" ||
+        item.platform !== "darwin" ||
+        item.arch !== "arm64" ||
+        item.kind !== "app-zip"
+      ) {
+        throw new Error("仅 macOS arm64 更新压缩包允许包含发布健康证明。");
+      }
+      macHealth = validateMacReleaseHealth(item.macHealth, normalizedVersion, item.sha256);
+    }
     return {
       target: item.target as KuloUpdateTarget,
       platform: item.platform as KuloReleasePlatform,
@@ -233,11 +274,12 @@ export function validateReleaseFeed(raw: unknown, opts: { allowLocalHttp?: boole
       size: item.size,
       sha256: item.sha256,
       ...(urls && urls.length > 0 ? { urls } : {}),
+      ...(macHealth ? { macHealth } : {}),
     };
   });
   return {
     formatVersion: 1,
-    version: raw.version.trim().replace(/^v/, ""),
+    version: normalizedVersion,
     tag: raw.tag.trim(),
     publishedAt: raw.publishedAt,
     ...(raw.minDataVersion !== undefined ? { minDataVersion: raw.minDataVersion } : {}),
@@ -307,6 +349,8 @@ const REMOTE_UPDATE_ERROR_CODES = new Set<string>([
 export interface RemoteDeviceUpdateRequest {
   mode: "official" | "peer-bundle";
   expectedVersion?: string;
+  expectedArchiveSha256?: string;
+  expectedMacHealth?: KuloMacReleaseHealth;
   peerBundleSha256?: string;
   depsScriptSha256?: string;
   force?: boolean;
@@ -320,9 +364,23 @@ export interface RemoteDeviceUpdateResult {
   errorCode?: RemoteDeviceUpdateErrorCode;
 }
 
+/** The downloaded release and the installed runtime measured on the same host. */
+export interface HeadlessReleaseReceipt {
+  archiveSha256: string;
+  runtimeSha256: string;
+}
+
+export function isHeadlessReleaseReceipt(v: unknown): v is HeadlessReleaseReceipt {
+  return isPlainRecord(v) && Object.keys(v).length === 2 &&
+    typeof v.archiveSha256 === "string" && SHA256_RE.test(v.archiveSha256) &&
+    typeof v.runtimeSha256 === "string" && SHA256_RE.test(v.runtimeSha256);
+}
+
 export interface RemoteDeviceUpdateStatusReport {
   state: Exclude<DeviceRemoteUpdatePhase, "idle">;
   targetVersion?: string;
+  headlessReceipt?: HeadlessReleaseReceipt;
+  macHealth?: KuloMacReleaseHealth;
   downloadedBytes?: number;
   totalBytes?: number;
   error?: string;
@@ -330,7 +388,7 @@ export interface RemoteDeviceUpdateStatusReport {
 
 const MAX_REMOTE_ERR_LEN = 2000;
 const MAX_REMOTE_VER_LEN = 64;
-const ALLOWED_REQ_KEYS = new Set(["mode", "expectedVersion", "peerBundleSha256", "depsScriptSha256", "force"]);
+const ALLOWED_REQ_KEYS = new Set(["mode", "expectedVersion", "expectedArchiveSha256", "expectedMacHealth", "peerBundleSha256", "depsScriptSha256", "force"]);
 const isOptSemver = (v: unknown) =>
   v === undefined || (typeof v === "string" && v.length > 0 && v.length <= MAX_REMOTE_VER_LEN && parseReleaseSemver(v) !== null);
 const isOptSha256 = (v: unknown) => v === undefined || (typeof v === "string" && SHA256_RE.test(v));
@@ -343,6 +401,9 @@ export function isRemoteDeviceUpdateRequest(v: unknown): v is RemoteDeviceUpdate
   for (const key of Object.keys(v)) if (!ALLOWED_REQ_KEYS.has(key)) return false;
   if (v.mode !== "official" && v.mode !== "peer-bundle") return false;
   if (!isOptSemver(v.expectedVersion)) return false;
+  if (v.expectedArchiveSha256 !== undefined && (v.mode !== "official" || !v.expectedVersion || !isOptSha256(v.expectedArchiveSha256))) return false;
+  if (v.expectedMacHealth !== undefined && (v.mode !== "official" || v.expectedArchiveSha256 !== undefined ||
+      !isMacReleaseHealth(v.expectedMacHealth, v.expectedVersion))) return false;
   if (!isOptSha256(v.peerBundleSha256) || !isOptSha256(v.depsScriptSha256)) return false;
   if (v.force !== undefined && typeof v.force !== "boolean") return false;
   if (v.mode === "official" && (v.peerBundleSha256 !== undefined || v.depsScriptSha256 !== undefined)) return false;
@@ -362,6 +423,9 @@ export function isRemoteDeviceUpdateStatusReport(v: unknown): v is RemoteDeviceU
   if (!isPlainRecord(v)) return false;
   if (typeof v.state !== "string" || !REMOTE_UPDATE_REPORT_PHASES.has(v.state)) return false;
   if (!isOptSemver(v.targetVersion)) return false;
+  if (v.headlessReceipt !== undefined && (v.state !== "restarting" || !v.targetVersion || !isHeadlessReleaseReceipt(v.headlessReceipt))) return false;
+  if (v.macHealth !== undefined && (v.state !== "restarting" || v.headlessReceipt !== undefined ||
+      !isMacReleaseHealth(v.macHealth, v.targetVersion))) return false;
   if (!isOptSafeCount(v.downloadedBytes) || !isOptSafeCount(v.totalBytes)) return false;
   if (!isOptErrStr(v.error)) return false;
   return true;

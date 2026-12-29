@@ -433,6 +433,31 @@ describe("Kulo computer-use tools", () => {
 });
 
 describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => {
+  it("allows reading Kulo and its owner review without sending clicks or text", async () => {
+    let observed: string | undefined = "Kulo";
+    const f = svcFx({ getExecutionTrustMode: () => "trusted", runner: async () => ({
+      ok: true, data: { ...structuredClone(D_SNAP.data), app: observed },
+    }) });
+    const target = { app: "frontmost", ref: "@s123:e1" };
+    const view = await f.snap(target.app);
+    ok(view, { app: "Kulo", tree: { role: "window" } });
+    await f.failD("click", "DESKTOP_READ_ONLY", target);
+    await f.failD("set-value", "DESKTOP_READ_ONLY", { ...target, text: "ok" });
+    called(f.runner, 1);
+    expect(view.data).toMatchObject({ readOnly: true, reason: expect.stringContaining("本人") });
+    observed = "kulo-owner-auth";
+    await f.okD("wait", { app: target.app, text: "review" }, "one", { readOnly: true });
+    await f.failD("type", "DESKTOP_READ_ONLY", { ...target, text: "go" });
+    observed = undefined;
+    await f.okD("snapshot", { app: target.app }, "one", { readOnly: true });
+    await f.failD("click", "DESKTOP_READ_ONLY", target);
+    called(f.runner, 3);
+    observed = TE;
+    await f.okD("snapshot", { app: TE });
+    await f.okD("click", { app: TE, ref: target.ref });
+    called(f.runner, 5);
+  });
+
   it("socket dir, private Mac apps, config, Android & diagnostics", async () => {
     const f = svcFx();
     const ns = createHash("sha256").update(f.svc.rootDir).digest("hex").slice(0, 12);
@@ -1095,7 +1120,7 @@ describe("Env browser & desktop preview", () => {
       return { r: s.runner, s, p: s.sub("desktop", sid) };
     };
     const { r, s, p } = mkD(async (c) =>
-      c.args.includes("snapshot") ? ({ ok: true, data: { window: { id: winId }, tree } }) : c.args.includes("screenshot") ? ({ ok: true, data: wShot(c.args).data }) : ({ ok: true, data: {} }),
+      c.args.includes("snapshot") ? ({ ok: true, data: { app: TE, window: { id: winId }, tree } }) : c.args.includes("screenshot") ? ({ ok: true, data: wShot(c.args).data }) : ({ ok: true, data: {} }),
     );
     called(r, 0);
     const snapRes = await s.snap(TE);
@@ -1119,7 +1144,7 @@ describe("Env browser & desktop preview", () => {
     is(r.mock.calls.length, n + 1);
     let hasWin = false;
     const d1 = mkD(async (c) =>
-      c.args.includes("screenshot") ? dErr("PERM_DENIED") : ({ ok: true, data: { ...(hasWin ? { window: { id: "w-123" } } : {}), tree } }),
+      c.args.includes("screenshot") ? dErr("PERM_DENIED") : ({ ok: true, data: { app: TE, ...(hasWin ? { window: { id: "w-123" } } : {}), tree } }),
     );
     await d1.s.snap(TE);
     eq([d1.p.last(), shots(d1.r).length], [expect.objectContaining({ state: "unavailable", message: "当前应用没有可预览的目标窗口" }), 0]);

@@ -21,19 +21,30 @@ export class DeviceSshJobError extends DeviceConnectionError {
 export interface DeviceSshJobManagerDeps {
   connector: Pick<DeviceSshConnector, "add" | "isAddingConnection" | "remove">;
   inspectSshCredential: (id: string) => { connection?: { id: string; name: string }; boundDevice?: { id: string; name: string }; eligible: boolean; reason?: string };
-  inspectLocalSshHost?: (alias: string) => { boundDevice?: { id: string; name: string }; eligible: boolean; reason?: string };
+  inspectLocalSshHost?: (alias: string, sshSourceDeviceId?: string) => { boundDevice?: { id: string; name: string }; eligible: boolean; reason?: string };
   isEnabled: () => boolean; recordSsh: (r: DeviceSshRecord) => void; removeDevice: (id: string) => void;
   resolveDevice: (id: string) => P.InterconnectedDevice | undefined; toHttpError: (e: unknown) => DeviceConnectionError;
   onJobUpdate?: (job: Job) => void; retentionMs?: number; now?: () => number;
 }
 interface Entry { snap: Job; req: AddReq; key: string; cmdId?: string; ac: AbortController; done: Promise<void> }
 
+// Pairing has already succeeded at this point. An unsaved connection must not leave a paired device behind.
+export function finishSshPairing(
+  record: DeviceSshRecord, connector: Pick<DeviceSshConnector, "remove">,
+  devices: { recordSsh(record: DeviceSshRecord): void; remove(deviceId: string): void }, cancelled = false,
+) {
+  const discard = () => {
+    try { connector.remove(record.deviceId); } finally { devices.remove(record.deviceId); }
+  };
+  if (cancelled) return discard();
+  try { devices.recordSsh(record); } catch (err) { discard(); throw err; }
+}
+
 function jobErr(msg: string, status: number, code: string, d?: { jobId?: string; job?: Job }): never {
   throw new DeviceSshJobError(msg, status, code, d);
 }
 const sameReq = (a: AddReq, b: AddReq) =>
-  (a.connectionId ?? "") === (b.connectionId ?? "") && (a.sshConfigHost ?? "") === (b.sshConfigHost ?? "")
-  && (a.name ?? "") === (b.name ?? "") && (a.rootDir ?? "") === (b.rootDir ?? "");
+  sshTargetKey(a) === sshTargetKey(b) && (a.name ?? "") === (b.name ?? "") && (a.rootDir ?? "") === (b.rootDir ?? "");
 const isTerm = (s: Job["status"]) => s === "succeeded" || s === "failed" || s === "cancelled";
 
 export class DeviceSshJobManager {
@@ -110,16 +121,16 @@ export class DeviceSshJobManager {
       }
       resolvedName ??= check.connection?.name;
     } else if (req.sshConfigHost) {
-      const check = this.#d.inspectLocalSshHost?.(req.sshConfigHost);
+      const check = this.#d.inspectLocalSshHost?.(req.sshConfigHost, req.sshSourceDeviceId);
       if (check && !check.eligible) {
-        if (check.boundDevice) jobErr(check.reason ?? `此本机 SSH 主机已关联设备「${check.boundDevice.name}」，请勿重复添加。`, 409, "device_ssh_local_host_bound");
-        jobErr(check.reason ?? "所选本机 SSH 主机暂不可用。", 400, "device_ssh_local_host_ineligible");
+        if (check.boundDevice) jobErr(check.reason ?? `此 SSH 主机已关联设备「${check.boundDevice.name}」，请勿重复添加。`, 409, "device_ssh_local_host_bound");
+        jobErr(check.reason ?? "所选 SSH 主机暂不可用。", 400, "device_ssh_local_host_ineligible");
       }
       resolvedName ??= req.sshConfigHost;
     }
     const startedAt = this.#now(), jobId = `sshjob-${randomBytes(8).toString("hex")}`, ac = new AbortController();
     const snap: Job = compact({
-      jobId, connectionId: req.connectionId, sshConfigHost: req.sshConfigHost, name: resolvedName, rootDir: req.rootDir,
+      jobId, ...req, name: resolvedName,
       status: "running" as const, stage: "probing" as const, startedAt, updatedAt: startedAt,
     });
     let resolveDone!: () => void;
@@ -142,11 +153,10 @@ export class DeviceSshJobManager {
           this.#emit(snap);
         },
       });
+      finishSshPairing(rec, this.#d.connector, { recordSsh: this.#d.recordSsh, remove: this.#d.removeDevice }, ac.signal.aborted);
       if (ac.signal.aborted) {
-        this.#d.connector.remove(rec.deviceId); this.#d.removeDevice(rec.deviceId);
         finish({ status: "cancelled", error: "设备接入已取消。", errorCode: CX_CODE });
       } else {
-        this.#d.recordSsh(rec);
         const device = this.#d.resolveDevice(rec.deviceId);
         finish({ status: "succeeded", deviceId: rec.deviceId, ...(device && { device }) });
       }

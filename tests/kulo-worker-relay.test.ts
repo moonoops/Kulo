@@ -1,7 +1,15 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { Harness, InboxDoc, LiveDoc, MemoryStorage, createRegistry, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, Harness, InboxDoc, LiveDoc, MemoryStorage, createRegistry, type Tx } from "@earendil-works/pi-durable";
 import type { EnvNodeDescriptor, ExternalAgentRequest, TicketRecord } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { prepareAttachmentPublication } from "../packages/hub/src/attachment-delivery.js";
+import { historyAccess, historyView, updateHistoryBoundary } from "../packages/hub/src/authorized-history-access.js";
+import { publicationWindow } from "../packages/hub/src/authorized-history-facts.js";
+import { asRecord } from "../packages/hub/src/core/validation.js";
+import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { deliveryRelay, reviewSource } from "../packages/hub/src/delivery-observation.js";
+import { sha256 } from "../packages/hub/src/capability-helpers.js";
+import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { BuiltinMemoryDoc, BuiltinMemoryService } from "../packages/hub/src/builtin-memory-service.js";
 import { HubMemoryRuntime, type HubMemoryRuntimeDeps } from "../packages/hub/src/hub-memory-runtime.js";
 import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
@@ -24,7 +32,7 @@ afterEach(async () => { for (const h of open.splice(0)) await h.close(ctx); });
 
 // Run the real phase, including durable submissions and doc transactions. Only the
 // task driver is replaced so the race window is deterministic and needs no timers.
-async function fixture(queueMemory = false) {
+async function fixture(queueMemory = false, onRoot = false) {
   const { models } = createScriptedModels();
   const registry = createRegistry();
   const memory = createMemoryLifecycleExtension({
@@ -35,7 +43,7 @@ async function fixture(queueMemory = false) {
   open.push(h);
   const agent = { model: { provider: "openai", modelId: "test-model" } };
   const root = await h.root(ctx, { agent });
-  const origin = await h.createConversation({ ownership: { kind: "ownerless" }, agent }, ctx);
+  const origin = onRoot ? root : await h.createConversation({ ownership: { kind: "ownerless" }, agent }, ctx);
   const worker = await h.createConversation({ ownership: { kind: "ownerless" }, agent }, ctx);
   const cid = Number(origin.id);
   const seed: TicketRecord = {
@@ -47,11 +55,21 @@ async function fixture(queueMemory = false) {
     externalExecution: { binding: { kind: "codex", envId: "local" }, runId: "run-3" },
     latestReport: { state: "ready", summary: "private result", at: 2, proposedFacts: [{ content: "private fact" }] },
   };
+  if (onRoot) {
+    seed.originTopicId = "root";
+    delete seed.projectId;
+    delete seed.directoryId;
+    delete seed.projectRevision;
+    delete seed.grantRevision;
+  }
   await h.commit(async (tx) => {
     const st = await tx.doc(KuloStateDoc);
     ensureDefaultRootTopic(st);
-    st.topics!.topic = { id: "topic", title: "test", conversationId: cid, projectId: "p", createdAt: 1, updatedAt: 1 };
-    st.conversationToTopic![String(cid)] = "topic";
+    if (onRoot) await updateHistoryBoundary(tx, await tx.doc(BuiltinMemoryDoc), true);
+    else {
+      st.topics!.topic = { id: "topic", title: "test", conversationId: cid, projectId: "p", createdAt: 1, updatedAt: 1 };
+      st.conversationToTopic![String(cid)] = "topic";
+    }
     st.conversationToTicket[String(worker.id)] = seed.id;
     st.tickets.T1 = seed;
     st.slots.holders.push("T1");
@@ -141,8 +159,20 @@ describe("worker relay arrival boundaries", () => {
     expect(f.callbacks.onAcpMainBrainRelay).not.toHaveBeenCalled();
   });
 
-  it.each(["antigravity", "pi"] as const)("queues a real %s runner relay behind a streaming turn without steering it", async kind => {
-    const f = await fixture();
+  it.each([["antigravity", false], ["pi", false], ["pi", true]] as const)("queues a real %s runner relay behind a streaming turn (root %s)", async (kind, onRoot) => {
+    const f = await fixture(false, onRoot);
+    if (onRoot) {
+      const request = await f.origin.submit({ type: "write", entry: {
+        kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text: "检查报告", attachments: [], projectScope: null, createdAt: 100 },
+      } }, ctx);
+      const source = (await request.status(ctx)).entry!;
+      await f.mutate(t => {
+        t.agentAssignment!.sourceEntryId = +source;
+        t.latestReport!.attachments = [new KuloUploadStore(useTempDir()).saveUpload({
+          name: "report.csv", mimeType: "text/csv", bytes: Buffer.from("x,1"), ownerId: `agent:${f.cid}`,
+        })];
+      });
+    }
     const provider = `acp:${kind}` as const, modelId = kind === "pi" ? "test/model" : "model";
     const mainBrain = { provider, modelId, thinkingLevel: "medium" as const };
     await f.mutate(async (ticket, tx) => {
@@ -150,7 +180,8 @@ describe("worker relay arrival boundaries", () => {
       delete (await tx.doc(MainBrainStateDoc)).sessions[String(f.cid)];
       ticket.relayOwnerKey = await workerRelayOwnerKey(tx, f.cid);
     });
-    const env: EnvNodeDescriptor = { id: "local", name: "test", executionKind: "computer", online: true,
+    const env: EnvNodeDescriptor = { id: "local", name: "test", kind: "local", executionKind: "pi-env",
+      online: true, connectedAt: 1, lastSeenAt: 1,
       platform: process.platform, arch: process.arch, rootDir: "/tmp", capabilities: ["external-agents"] };
     const gate = createGate(), prompts: string[] = [], interruptions: string[] = [];
     let active: Extract<ExternalAgentRequest, { operation: "run" }> | undefined;
@@ -177,7 +208,7 @@ describe("worker relay arrival boundaries", () => {
     let followUp: Promise<void> | undefined;
     f.callbacks.onAcpMainBrainRelay.mockImplementation(async relay => { followUp = (await runner.enqueueRelay(relay))?.done; });
     try {
-      const turn = runner.enqueueTurn({ topicId: "topic", conversationId: f.cid, promptText: "foreground" });
+      const turn = runner.enqueueTurn({ topicId: onRoot ? "root" : "topic", conversationId: f.cid, promptText: "foreground" });
       await waitFor(() => runner.getLiveOverlay(f.cid)?.streamingText === "partial", 2000);
       await f.at(0, 100);
       expect(runner.isRelayPending(f.cid, "kulo:relay:T1:3")).toBe(true);
@@ -188,6 +219,23 @@ describe("worker relay arrival boundaries", () => {
       await followUp;
       expect(interruptions).toEqual([]);
       expect(prompts).toEqual([expect.stringContaining("foreground"), expect.stringContaining("private result")]);
+      if (onRoot) {
+        const entries = (await f.origin.entries({}, 50, undefined, ctx)).items;
+        const reply = entries.find(e => AssistantEntry.is(e) && asRecord(e.data)?.wakeRequestId === "kulo:relay:T1:3");
+        expect(reply?.data).toMatchObject({ relayReceipt: {
+          input: sha256(prompts[1]!), model: { provider, model: modelId }, tools: expect.any(String),
+        } });
+        expect(JSON.stringify(reply?.data)).not.toMatch(/private result|report\.csv|inspection/);
+        const page = await f.h.commit(async tx => {
+          const access = await historyAccess(tx, { active: () => true, shared: () => true, redact: text => text });
+          const root = historyView(access, f.cid, "conversation", "search").here;
+          return publicationWindow(tx, access, root, Number.MAX_SAFE_INTEGER, 16);
+        }, ctx);
+        expect(page.conversation_facts).toMatchObject([{ deliveries: [
+          { path: "acp", epoch: 3, adapterInput: "unverified", inspection: "unknown", decision: "unknown", publication: "unverified" },
+        ] }]);
+        expect(JSON.stringify(page)).not.toMatch(/private result|report\.csv|test\/model|relayReceipt/);
+      }
     } finally { gate.resolve(); await runner.close(); }
   });
 
@@ -296,6 +344,49 @@ describe("worker relay arrival boundaries", () => {
 });
 
 describe("worker report settlement and relay", () => {
+  it("preserves each batched file's owner and rejects a receipt under a sibling ticket", async () => {
+    const f = await fixture();
+    const uploads = new KuloUploadStore(useTempDir());
+    const save = (s: string) => uploads.saveUpload({
+      name: "report.csv", mimeType: "text/csv", bytes: Buffer.from(s), ownerId: `agent:${f.cid}`,
+    });
+    const a = save("a,1"), b = save("b,2");
+    const request = await f.origin.submit({ type: "write", entry: {
+      kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text: "请把两份报告作为附件发给我。", attachments: [] },
+    } }, ctx);
+    const sourceEntryId = Number((await request.status(ctx)).entry);
+    await f.add("T2", 1);
+    await f.mutate(async (first, tx) => {
+      const second = (await tx.doc(KuloStateDoc)).tickets.T2!;
+      for (const [t, file] of [[first, a], [second, b]] as const) {
+        t.agentAssignment!.sourceEntryId = sourceEntryId;
+        t.latestReport!.attachments = [file];
+      }
+    });
+    await f.at(0, 100);
+    await f.at(1, 200);
+    await f.at(0, 2100);
+    const relay = (await f.delivered())!.entry!;
+    await f.mutate(async (_, tx) => {
+      const prepare = (ticketId?: string) => prepareAttachmentPublication(
+        tx, uploads, f.cid, b, { path: "", assetId: b.id, ticketId }, +relay,
+      );
+      expect((await prepare())?.receipt).toMatchObject({ sourceEntryId, ticketId: "T2", runEpoch: 3 });
+      await expect(prepare("T1")).rejects.toMatchObject({ code: "attachment_delivery_failed" });
+      const entry = (await tx.entry(relay))!;
+      expect(entry.data).toMatchObject({
+        pendingAssets: [a.id, b.id], combinedMembers: [
+          { ticketId: "T1", memberId: "worker", sourceEntryId, runEpoch: 3, pendingAssets: [a.id] },
+          { ticketId: "T2", memberId: "worker", sourceEntryId, runEpoch: 3, pendingAssets: [b.id] },
+        ],
+      });
+      expect(deliveryRelay(entry)).toMatchObject({ external: true, files: [
+        { id: a.id, ticketId: "T1" }, { id: b.id, ticketId: "T2" },
+      ] });
+      expect(reviewSource(entry, [], 42)).toBeUndefined();
+    });
+  });
+
   const delegate = async (ticket: TicketRecord, tx: Tx) => {
     (await tx.doc(KuloStateDoc)).topics!.topic!.assistant = {
       defaultModel: "", thinkingLevel: "medium", mainBrain: { ...(await tx.doc(KuloSettingsDoc)).model.mainBrain!, clientId: "owner" },

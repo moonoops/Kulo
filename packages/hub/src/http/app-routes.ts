@@ -396,10 +396,14 @@ const router = createHubRouter<Ctx>([
     keys: ["expectedConversationId"], err: () => projErr("invalid_archive_request", "请提供有效的主对话会话 ID。"),
     sameOrigin: { code: "main_archive_origin_required", message: "请在 Kulo 中归档主对话。" },
   }],
-  ["POST", "/api/topics/:topicId/retry", (c) => c.hub.retryTurn(
-    c.params.topicId!, `retry:${Date.now()}`, undefined, undefined,
-    parseOptionalPosInt(c.body.expectedConversationId, () => projErr("invalid_request", "会话代次无效。")),
-  ), { json: "obj" }],
+  ["POST", "/api/topics/:topicId/retry", (c) => {
+    const topicId = c.params.topicId!, expectedConversationId = parseOptionalPosInt(c.body.expectedConversationId, () => projErr("invalid_request", "会话代次无效。"));
+    if (c.body.retryOf !== undefined) return c.hub.deliverClientMessage({
+      type: "chat.retry", topicId, expectedConversationId, requestId: c.body.requestId as string,
+      retryOf: c.body.retryOf as Extract<P.ClientToHubMessage, { type: "chat.retry" }>["retryOf"],
+    }, c.authority.principalId);
+    return c.hub.retryTurn(topicId, `retry:${Date.now()}`, undefined, undefined, expectedConversationId);
+  }, { json: "obj" }],
   ["POST", "/api/topics/:topicId/compact", async (c) => {
     const out = await c.hub.compactTopic(c.params.topicId!);
     return jsonResponse(out.compacted ? 202 : 200, out);

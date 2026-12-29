@@ -38,6 +38,23 @@ export function resolveDesktopRuntimePaths(dataDir: string): DesktopRuntimePaths
   };
 }
 
+// Both the Hub and a paired execution device own these resources. Do not
+// protect their common parent: the ordinary workspace lives alongside them.
+export function desktopManagedPaths({ dataDir, appRoot, sourceRoot, trustedRoot }: DesktopRuntimeOptions) {
+  const { stateDir, portPath } = resolveDesktopRuntimePaths(dataDir);
+  const extraProtectedPaths = ["recovery", "staging", "updates", "customizations", "desktop-status.json"].map(name => join(dataDir, name));
+  extraProtectedPaths.push(stateDir, portPath);
+  const managed = [join(dataDir, "versions")];
+  if (appRoot) managed.push(appRoot);
+  if (sourceRoot) managed.push(sourceRoot);
+  const trusted = trustedRoot ?? appRoot;
+  if (trusted) {
+    const bundle = resolve(trusted, "../../..");
+    managed.push(bundle.endsWith(".app") && trusted === join(bundle, "Contents/Resources/app") ? bundle : trusted);
+  }
+  return { extraProtectedPaths, managedProgramPaths: [...new Set(managed)] };
+}
+
 export function loadDesktopRuntimeOptions(env: NodeJS.ProcessEnv): DesktopRuntimeOptions {
   const opts: DesktopRuntimeOptions = { dataDir: absDir(env.KULO_DESKTOP_DATA_DIR, "开发版数据目录"), webDir: absDir(env.KULO_DESKTOP_WEB_DIR, "界面资源目录") };
   for (const [key, envKey, fn] of OPTIONAL_FIELDS) {

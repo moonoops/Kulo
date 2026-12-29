@@ -1,5 +1,5 @@
 import type { Message } from "@earendil-works/pi-ai";
-import { extractContentText, isMemberWorkResult, isMemoryContextMessageText, MEMORY_CONTEXT_TOOLS, messageUsesTool } from "./builtin-memory-entries.js";
+import { extractContentText, isPrivateStatusResult, isMemoryContextMessageText, MEMORY_CONTEXT_TOOLS, messageUsesTool } from "./builtin-memory-entries.js";
 import { tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import type { PreferenceState } from "./memory-preferences-state.js";
 import { findMatchingForgottenTerm } from "./personality.js";
@@ -86,17 +86,16 @@ export function echoesForgottenPreference(
 // Some providers serialize all system deltas verbatim. A replacement or a
 // null removal affects the final merged section, not copies in older deltas.
 export function stripStaleMemory(messages: readonly Message[], active: boolean, clearedAt?: number | null,
-  forgotten: readonly ForgottenTermEntry[] = []) {
+  forgotten: readonly ForgottenTermEntry[] = [], current = messages.findLastIndex(m => m.role === "user")) {
   const preferences = messages.findLastIndex(m => m.role === "system" && m.sections?.kulo_preferences !== undefined);
   const identity = messages.findLastIndex(m => m.role === "system" && m.sections?.kulo_soul !== undefined);
-  const lastUser = messages.findLastIndex(m => m.role === "user");
   // Lookup results and arguments are private to the request. On a follow-up
   // keep the visible answer, but require a fresh, authorized lookup for raw data.
   // An outer tool can also have nested lookups. Remove the matching pair.
-  const started = messages[lastUser]?.timestamp;
-  const through = started && clearedAt && started <= clearedAt ? messages.length : lastUser;
+  const started = messages[current]?.timestamp;
+  const through = started && clearedAt && started <= clearedAt ? messages.length : current;
   const revoked = forgotten.filter(t => !started || started <= t.addedAt);
-  const question = revoked.length ? extractContentText(messages[lastUser]?.content).join("\n") : "";
+  const question = revoked.length ? extractContentText(messages[current]?.content).join("\n") : "";
   const hiddenCalls = new Map<number, Set<string>>();
   const hiddenResults = new Set<number>();
   // Some clients reuse call IDs in different rounds. Match only adjacent
@@ -106,7 +105,7 @@ export function stripStaleMemory(messages: readonly Message[], active: boolean, 
     const m = messages[i]!;
     if (m.role === "assistant") round = i;
     if (m.role === "user") round = -1;
-    if (m.role !== "toolResult" || (!messageUsesTool(m, MEMORY_CONTEXT_TOOLS) && !(i < lastUser && isMemberWorkResult(m)))) continue;
+    if (m.role !== "toolResult" || (!messageUsesTool(m, MEMORY_CONTEXT_TOOLS) && !(i < current && isPrivateStatusResult(m)))) continue;
     // A user can disable or forget between two requests in one tool loop.
     // Keep a fresh denial so the model knows to stop, and keep unrelated results.
     if (i >= through && (active || (m.isError && !m.nestedCalls?.calls.length))) {
@@ -129,7 +128,7 @@ export function stripStaleMemory(messages: readonly Message[], active: boolean, 
   for (const [i, m] of messages.entries()) {
     // The next tool call may quote the lookup in its intermediate text or
     // reasoning. Keep its invocation and result, and the visible final answer.
-    if (m.role === "user" || (m.role === "assistant" && !m.content.some(p => p.type === "toolCall"))) derived = false;
+    if (i === current || (m.role === "assistant" && !m.content.some(p => p.type === "toolCall"))) derived = false;
     if (m.role === "system" && (m.sections?.kulo_relationship !== undefined || (i < preferences && m.sections?.kulo_preferences) || (i < identity && m.sections?.kulo_soul))) {
       result ??= messages.slice(0, i);
       const sections = { ...m.sections };
@@ -145,7 +144,7 @@ export function stripStaleMemory(messages: readonly Message[], active: boolean, 
       const hidden = hiddenCalls.get(i);
       const content = m.content.filter(p => p.type === "toolCall" && !hidden?.has(p.id));
       if (content.length) result.push({ ...m, content });
-    } else if (!active && i < lastUser && m.role === "user" && typeof m.content === "string" && isMemoryContextMessageText(m.content)) {
+    } else if (!active && i < current && m.role === "user" && typeof m.content === "string" && isMemoryContextMessageText(m.content)) {
       result ??= messages.slice(0, i);
     } else result?.push(m);
   }

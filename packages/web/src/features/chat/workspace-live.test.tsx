@@ -99,4 +99,40 @@ describe("independent group replies", () => {
       expect(validWorkspaceTurns({ ...a, workspaceTurns: [a, { ...b, ...changed }] })).toBe(false);
     }
   });
+
+  it("keeps pending members separate from published replies and confirmed failures across disconnect", async () => {
+    const c = member("C", 11);
+    const failed = { ...b, busy: false, sourceMessageId: undefined,
+      runFailure: { reason: "interrupted", stage: "tool", sourceMessageId: 12 } };
+    await render([a, failed, c], messages, { connected: false });
+    expect(pick('[data-workspace-turn="A-11"]')?.textContent).toContain(a.streamingText);
+    expect(pick('[data-workspace-turn="C-11"]')?.textContent).toContain("C");
+    expect(document.body.textContent?.match(/连接中断，回复状态待核实/g)).toHaveLength(2);
+    expect(pick(".kulo-thinking-indicator")).toBeNull();
+    expect(pick('[data-message-id="12"] [role="alert"]')?.textContent).toContain("执行工具");
+    await render([a, failed, c], [...messages, answer(a, 13)], { connected: false });
+    expect(document.body.textContent?.match(/连接中断，回复状态待核实/g)).toHaveLength(1);
+    await render([failed, c], [...messages, answer(a, 13)]);
+    expect(document.body.textContent).not.toContain("连接中断");
+    expect(pick('[data-workspace-turn="C-11"] .kulo-thinking-indicator')).toBeTruthy();
+  });
+
+  it("links a system notice to the original question only with a valid source id", async () => {
+    const note = { id: 14, role: "system_note" as const, text: "未能发表回复" };
+    await render([], [...messages, { ...note, meta: { sourceMessageId: 11 } }]);
+    await dom.press(all("button").find(btn => btn.textContent === "查看原消息")!);
+    expect(navigate).toHaveBeenCalledWith(11);
+    await render([], [...messages, { ...note, meta: { sourceMessageId: "11" } }]);
+    expect(document.body.textContent).not.toContain("查看原消息");
+  });
+
+  it("validates additive failure context in direct and group frames without limiting future stages", () => {
+    const failure = { reason: "interrupted", stage: "changed", sourceMessageId: 12 };
+    expect(validWorkspaceTurns({ ...a, runFailure: failure })).toBe(true);
+    for (const value of [{ stage: 3 }, { sourceMessageId: 0 }, { sourceMessageId: 1.5 }, { sourceMessageId: 2 ** 53 }]) {
+      const runFailure = { ...failure, ...value } as typeof failure;
+      expect(validWorkspaceTurns({ ...a, runFailure })).toBe(false);
+      expect(validWorkspaceTurns({ ...a, workspaceTurns: [{ ...b, runFailure }] })).toBe(false);
+    }
+  });
 });

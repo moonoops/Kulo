@@ -9,10 +9,12 @@ import { AssistantSorter } from "../packages/hub/src/assistant-engine.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
 import { AssistantDoc, SORTER_BASELINE } from "../packages/hub/src/assistant-state.js";
 import { scoreEvolverCase } from "../packages/hub/src/evolver-scoring.js";
+import { makeEvolverCard, verifiedCandidate } from "../packages/hub/src/evolver-state.js";
 import {
   EvolverDoc, EvolverService, type EvolverAction, type EvolverCard, type EvolverCompletionRequest, type EvolverDeps,
 } from "../packages/hub/src/evolver.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { parseEvolverToolInput } from "../packages/hub/src/tools-evolver.js";
 import { makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
 import { createDeferred, registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
@@ -28,7 +30,7 @@ const answer = (system: string, content: string) => json(system.includes(candida
 const same = (s: string) => s;
 const models = { evolver: "direct/proposer", orchestrator: "direct/small", kulo: "direct/main", bindingKey: "binding-v1" };
 
-async function fixture(onDisk = false) {
+async function fixture(onDisk = false, watch = rule) {
   const db = path.join(useTempDir("kulo-evolver-hub"), "hub.sqlite");
   const open = async () => Harness.open(onDisk ? await openNodeSqliteStorage(db) : new MemoryStorage(),
     { models: createModels(), registry: createRegistry() }, BG);
@@ -51,7 +53,7 @@ async function fixture(onDisk = false) {
         group: { id: "group", conversationId: 3, collaboration: { kind: "topic", members: ["evolver"] } },
       },
     });
-    Object.assign(assistant, { enabled: true, watchRules: [rule], backgroundModel: { mode: "kulo-provider", revision: 1 } });
+    Object.assign(assistant, { enabled: true, watchRules: [watch], backgroundModel: { mode: "kulo-provider", revision: 1 } });
   }, BG);
   const cards: EvolverCard[] = [], calls: EvolverCompletionRequest[] = [], retired: string[] = [];
   const activated: string[] = [], paused: string[] = [], responses: string[] = [];
@@ -74,18 +76,19 @@ async function fixture(onDisk = false) {
   ledger.setOnEventsDeleted(service.eventsDeleted);
   const dispatch = vi.fn();
   const sorter = new AssistantSorter({
-    ledger, redact: same, coalesceWindowMs: 0, getWatchConfig: async () => ({ rules: [rule] }),
+    ledger, redact: same, coalesceWindowMs: 0, getWatchConfig: async () => ({ rules: [watch] }),
     getSorterPolicy: source => service.getSorterPolicy(source),
     ambientModel: { completeZeroToolJson: async (q: any) => {
       q.onModelResolved?.(models.orchestrator);
+      await q.onWireSend?.();
       responses.push(q.systemPrompt);
       return answer(q.systemPrompt, q.userContent);
     } } as never, onNotifyBrain: dispatch,
   });
   registerCleanup(async () => { await sorter.close(); await service.stop(); });
-  const record = async (body: string, group = body) => {
+  const record = async (body: string, group = body, source = appId) => {
     const { inserted } = await ledger.ingestBatch("local", makeConnectorBatch({
-      events: [makeConnectorEvent({ appId, appLabel: "团队", body, threadHint: group })],
+      events: [makeConnectorEvent({ appId: source, appLabel: "团队", body, threadHint: group })],
     }), same);
     sorter.enqueue(inserted);
     await sorter.flushAll();
@@ -106,8 +109,8 @@ async function fixture(onDisk = false) {
     for (const row of [dev, valid, control]) await label(row.digest.id, row !== control);
     return { quiet, control, valid, dev };
   };
-  const experiment = async (maxCalls = 10) => {
-    await service.propose(2, 90, { action: "experiment", appIds, maxCalls });
+  const experiment = async (maxCalls = 10, sourceEntryId = 90) => {
+    await service.propose(2, sourceEntryId, { action: "experiment", appIds, maxCalls });
     const auth = last();
     await decide("authorize", auth);
     await service.drain();
@@ -134,7 +137,185 @@ async function fixture(onDisk = false) {
     experiment, toggle, restart, doc, run, get service() { return service; }, advance: (ms: number) => { delayed += ms; } };
 }
 
+describe("fixed candidate text trials", () => {
+  it("maps candidate_instructions only for experiment tool input", () => {
+    expect(parseEvolverToolInput({ action: "experiment", app_id: appId, candidate_instructions: candidateText }))
+      .toMatchObject({ action: "experiment", appIds, candidateInstructions: candidateText });
+    for (const action of ["schedule", "status", "feedback"] as const) {
+      expect(() => parseEvolverToolInput({ action, candidate_instructions: candidateText })).toThrow();
+    }
+  });
+
+  it("runs a fixed candidate trial without proposer, verifies trace, and adopts/rolls back", async () => {
+    const f = await fixture(true);
+    await f.seed();
+    await f.service.propose(2, 90, { action: "experiment", appIds, maxCalls: 9, candidateInstructions: candidateText });
+    const card = f.last();
+    expect(card.actions).toContain("authorize");
+    expect(card.summary).toContain(candidateText);
+    await f.decide("authorize", card);
+    await f.service.drain();
+    const run = await f.run(card.id);
+    expect(run.phase).toBe("proposed");
+    expect(run.pinnedInstructions).toBe(candidateText);
+    expect(run.candidate!.instructions).toBe(candidateText);
+    expect(run).toMatchObject({ comparison: { baseline: { correct: 1, total: 3 }, candidate: { correct: 3, total: 3 } }, advice: "样本有限，可小范围使用。" });
+    expect(run.samples).toHaveLength(4);
+    expect(f.calls.map(q => q.role)).toEqual([...Array(8).fill("orchestrator"), "kulo"]);
+    expect(f.calls.every(q => q.model === models[q.role] && q.bindingKey === models.bindingKey)).toBe(true);
+    expect(f.calls.slice(0, 8).map(q => (q.systemPrompt.includes(candidateText) ? "B" : "A"))).toEqual(["A", "B", "B", "A", "A", "B", "B", "A"]);
+    expect(new Set([0, 2, 4, 6].map(i => f.calls[i]!.userContent)).size).toBe(4);
+    for (let i = 0; i < 8; i += 2) {
+      expect(f.calls[i]!.userContent).toBe(f.calls[i + 1]!.userContent);
+      expect(f.calls[i]!.userContent).not.toMatch(/"expected"/);
+    }
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(verifiedCandidate(run)).toBe(true);
+    expect(verifiedCandidate({ ...run, pinnedInstructions: "仅通知重要日程变更。" })).toBe(false);
+    expect(verifiedCandidate({ ...run, attempts: run.attempts.slice(1) })).toBe(false);
+    expect(verifiedCandidate({ ...run, pinnedInstructions: undefined })).toBe(false);
+    expect(f.last().actions).toEqual(["adopt", "reject", "defer"]);
+    await f.decide("adopt");
+    await f.restart();
+    expect((await f.service.getSorterPolicy(appId)).instructions).toBe(candidateText);
+    await f.decide("rollback");
+    expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
+    expect(f.calls).toHaveLength(9);
+  });
+
+  it("rejects unsafe candidateInstructions without creating cards", async () => {
+    const f = await fixture();
+    await f.seed();
+    const before = f.cards.length;
+    const unsafe: [string, string][] = [
+      ["empty", ""], ["control", "会议调期\n\u0007应通知。"], ["outer spaces", ` ${candidateText} `],
+      ["URL", "会议调期应通知，见 https://example.com/rules"], ["long", candidateText.repeat(500)], ["unchanged", SORTER_BASELINE.instructions],
+    ];
+    for (const [i, [label, bad]] of unsafe.entries()) {
+      await expect(f.service.propose(2, 90 + i, {
+        action: "experiment", appIds, maxCalls: 9, candidateInstructions: bad,
+      }), label).rejects.toThrow();
+      expect(f.cards, label).toHaveLength(before);
+    }
+    expect(f.calls).toHaveLength(0);
+  });
+});
+
+describe("owner stopping running trials", () => {
+  it.each([1, 2])("keeps the same owner card valid during request %i and discards late answers", async count => {
+    const f = await fixture();
+    await f.seed();
+    const gates = [1, 2].map(() => ({ entered: createDeferred<void>(), release: createDeferred<void>() }));
+    const complete = f.deps.complete;
+    f.deps.complete = async q => {
+      const gate = gates[f.calls.length];
+      const result = await complete(q);
+      if (gate) { gate.entered.resolve(); await gate.release.promise; }
+      return result;
+    };
+    await f.service.propose(2, 90, { action: "experiment", appIds, maxCalls: 10 });
+    const auth = f.last();
+    await f.decide("authorize", auth);
+    try {
+      await Promise.race([gates[0]!.entered.promise, f.service.drain()]);
+      expect(f.calls).toHaveLength(1);
+      const before = f.cards.length;
+      await f.service.propose(2, 122, { action: "status", id: auth.id });
+      expect(f.cards).toHaveLength(before);
+      await f.service.propose(2, 123, { action: "review", id: auth.id });
+      const card = f.last();
+      expect(card).toMatchObject({ id: auth.id, conversationId: 2, actions: ["stop"] });
+      await expect(f.decide("stop", { ...card, conversationId: 3 })).rejects.toThrow();
+      await expect(f.decide("stop", { ...card, proof: "bad" })).rejects.toThrow();
+      expect((await f.run(auth.id)).phase).toBe("running");
+      if (count === 2) {
+        gates[0]!.release.resolve();
+        await Promise.race([gates[1]!.entered.promise, f.service.drain()]);
+      }
+      expect(f.calls).toHaveLength(count);
+      await f.decide("stop", card);
+      expect(f.calls.at(-1)!.signal.aborted).toBe(true);
+      await expect(f.decide("stop", card)).rejects.toThrow();
+      await expect(f.service.propose(2, 90, { action: "experiment", appIds, maxCalls: 10 }))
+        .rejects.toThrow("不重复申请");
+    } finally { for (const gate of gates) gate.release.resolve(); }
+    await f.service.drain();
+    const stopped = await f.run(auth.id);
+    expect(stopped).toMatchObject({ phase: "interrupted", stoppedByOwner: true });
+    expect(stopped.attempts).toHaveLength(count);
+    expect(stopped.attempts.at(-1)?.completedAt).toBeUndefined();
+    expect(stopped.observations).toBeUndefined();
+    expect(f.calls).toHaveLength(count);
+    expect(f.last().actions).toEqual(["stop"]);
+    expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
+  });
+});
+
 describe("Evolver personal sorter review", () => {
+  it("reads pre-alternation receipts in their original order without retrying, re-labelling or adopting", async () => {
+    const f = await fixture();
+    await f.seed();
+    const card = await f.experiment();
+    const current = await f.run(card.id);
+    expect(current.replayOrder).toBe("alternating-v1");
+    expect(verifiedCandidate(current)).toBe(true);
+    const old = structuredClone(current);
+    delete old.replayOrder;
+    expect(verifiedCandidate(old)).toBe(false);
+    for (let i = 1; i < old.samples.length; i += 2) {
+      const n = i * 2 + 1;
+      [old.attempts[n], old.attempts[n + 1]] = [old.attempts[n + 1]!, old.attempts[n]!];
+    }
+    expect(verifiedCandidate(old)).toBe(true);
+    expect(verifiedCandidate({ ...old, replayOrder: "alternating-v1" })).toBe(false);
+    expect(verifiedCandidate({ ...old, attempts: old.attempts.slice(1) })).toBe(false);
+    expect(verifiedCandidate({ ...old, scope: { ...old.scope, maxCalls: old.attempts.length - 1 } })).toBe(false);
+    expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
+    expect(f.calls).toHaveLength(10);
+  });
+
+  it("pauses a sorter schedule on background shutdown while Evolver remains enabled, including after restart", async () => {
+    const f = await fixture(true);
+    await f.seed();
+    await f.service.propose(2, 100, { action: "schedule", appIds, days: 7, maxCalls: 10,
+      schedule: { kind: "weekly", daysOfWeek: [5], hour: 15, minute: 0, timezone: "Asia/Shanghai" } });
+    const schedule = f.last();
+    await f.decide("authorize");
+    await f.service.propose(2, 101, { action: "experiment", appIds, maxCalls: 10 });
+    const pending = f.last();
+    await f.h.commit(async tx => { (await tx.doc(AssistantDoc)).backgroundModel = { mode: "off", revision: 2 }; }, BG);
+    await f.service.changed();
+    expect((await f.h.snapshot(KuloStateDoc, BG))!.workspaceAgents!.evolver!.enabled).toBe(true);
+    expect(f.paused).toEqual([schedule.id]);
+    expect((await f.run(schedule.id)).transitions.at(-1)).toMatchObject({ phase: "paused", reason: expect.stringContaining("重新确认") });
+    expect((await f.run(pending.id)).phase).toBe("stale");
+    await f.restart();
+    await f.h.commit(async tx => { (await tx.doc(AssistantDoc)).backgroundModel = { mode: "kulo-provider", revision: 3 }; }, BG);
+    await f.service.changed();
+    await expect(f.service.periodic(schedule.id, "after-restart")).rejects.toThrow();
+    await expect(f.decide("authorize", pending)).rejects.toThrow();
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it.each(["budget", "advice", "instructions"] as const)("binds the actual %s to the owner decision, including same-revision changes", async change => {
+    const f = await fixture();
+    await f.seed();
+    if (change === "advice") await f.experiment();
+    else await f.service.propose(2, 90, { action: "experiment", appIds, maxCalls: 10,
+      ...(change === "instructions" && { candidateInstructions: "请额外留意日程时间变动。" }) });
+    const card = f.last(), count = f.calls.length;
+    await f.h.commit(async tx => {
+      const run = (await tx.doc(EvolverDoc)).runs[card.id]!;
+      if (change === "budget") run.scope.maxCalls += 2;
+      else if (change === "instructions") run.pinnedInstructions = "请额外留意日程地点变动。";
+      else run.advice = "与用户看到的结论不一样";
+    }, BG);
+    await expect(f.decide(change === "advice" ? "adopt" : "authorize", card)).rejects.toThrow();
+    await f.service.drain();
+    expect(f.calls).toHaveLength(count);
+    expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
+  });
+
   it("uses real sorter history, separate clean prompts, strict user approvals, scoped activation and rollback while off", async () => {
     const f = await fixture(true);
     const { dev } = await f.seed();
@@ -158,7 +339,9 @@ describe("Evolver personal sorter review", () => {
     for (let i = 1; i < 9; i += 2) {
       expect(f.calls[i]!.userContent).toBe(f.calls[i + 1]!.userContent);
       expect(f.calls[i]!.userContent).not.toMatch(/"expected"/);
-      expect(f.calls[i + 1]!.systemPrompt).toContain(candidateText);
+      const candidateFirst = (i - 1) % 4 === 2;
+      expect(f.calls[i + Number(!candidateFirst)]!.systemPrompt).toContain(candidateText);
+      expect(f.calls[i + Number(candidateFirst)]!.systemPrompt).not.toContain(candidateText);
     }
     expect(f.dispatch).not.toHaveBeenCalled();
     expect(await f.ledger.sorterHistory()).toHaveLength(4);
@@ -187,6 +370,16 @@ describe("Evolver personal sorter review", () => {
     await f.toggle(false);
     await f.restart();
     expect(await f.service.getSorterPolicy(appId)).toEqual(active);
+    const check = () => f.service.propose(1, 97, { action: "status", id: auth.id });
+    const readback = await check();
+    expect(readback).toMatchObject({ runs: [{ lastDispatch: {
+      at: after.recognizedAt, policyUsed: true, modelMatches: true, outcome: "pending",
+    } }] });
+    expect(JSON.stringify(readback)).not.toMatch(/"comparison"|"armUsage"|reschedule after approval/);
+    await f.ledger.settleDispatch([after.digest.id], "failed");
+    expect(await check()).toMatchObject({ runs: [{ lastDispatch: { policyUsed: true, outcome: "failed" } }] });
+    await f.ledger.deleteEvents(after.digest.eventIds);
+    expect(await check()).toMatchObject({ runs: [{ current: true, lastDispatch: null }] });
     await expect(f.service.propose(2, 98, { action: "diagnose" })).rejects.toThrow(/关闭/);
     await f.service.propose(1, 99, { action: "rollback", id: auth.id });
     await f.decide("rollback");
@@ -218,6 +411,35 @@ describe("Evolver authorization, failure and lifecycle gates", () => {
     expect(f.calls).toHaveLength(0);
   });
 
+  it("cannot authorize a duplicate from the same turn after the owner rejects the offer", async () => {
+    const f = await fixture();
+    await f.seed();
+    const propose = () => f.service.propose(2, 90, { action: "experiment", appIds, maxCalls: 10 });
+    await propose();
+    const first = f.last();
+    await propose();
+    const second = f.last();
+    expect(second).toEqual(first);
+    // Older stores can already have two separately signed cards for this offer.
+    const legacy = await f.h.commit(async tx => {
+      const { runs } = await tx.doc(EvolverDoc);
+      const copy = { ...runs[first.id]!, id: "evo-prior-copy" };
+      runs[copy.id] = copy;
+      return makeEvolverCard(copy);
+    }, BG);
+    await f.service.propose(2, 90, { action: "experiment", appIds, maxCalls: 8 });
+    const different = f.last();
+    await f.decide("reject", first);
+    await expect(f.decide("authorize", second)).rejects.toThrow();
+    await expect(f.decide("authorize", legacy)).rejects.toThrow();
+    expect((await f.run(different.id)).phase).toBe("authorization");
+    await f.service.drain();
+    expect(f.calls).toHaveLength(0);
+    await expect(propose()).rejects.toThrow("不重复申请");
+    await f.service.propose(2, 91, { action: "experiment", appIds, maxCalls: 10 });
+    expect(f.last().id).not.toBe(first.id);
+  });
+
   it("retains rejection, rejects model-only self approval and forbids recycling a validation group", async () => {
     const f = await fixture();
     await f.seed();
@@ -226,7 +448,9 @@ describe("Evolver authorization, failure and lifecycle gates", () => {
     await f.decide("reject");
     await expect(f.decide("adopt", candidate)).rejects.toThrow();
     expect((await f.run(candidate.id)).phase).toBe("rejected");
-    await f.experiment();
+    await expect(f.experiment()).rejects.toThrow("不重复申请");
+    expect(f.calls).toHaveLength(10);
+    await f.experiment(10, 91);
     expect((await f.run()).phase).toBe("unchanged");
     expect((await f.run()).comparison?.validation).toBe(0);
     expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
@@ -282,7 +506,13 @@ describe("Evolver authorization, failure and lifecycle gates", () => {
       if (change === "label") await f.label(dev.digest.id, false);
       if (change === "revoked") await f.h.commit(async tx => { (await tx.doc(AssistantDoc)).enabled = false; }, BG);
       if (change === "expired") f.advance(86_400_001);
-      await expect(f.decide("adopt", candidate)).rejects.toThrow();
+      const attempt = f.decide("adopt", candidate);
+      if (change === "account") {
+        await expect(attempt).rejects.toThrow(/模型或连接配置与原申请不一致/);
+        const readback = await f.service.propose(2, 55, { action: "status", id: candidate.id });
+        expect(readback).toMatchObject({ runs: [{ phase: "stale", summary: expect.stringContaining("模型或连接配置与原申请不一致") }] });
+        expect(JSON.stringify(readback)).not.toContain("different");
+      } else await expect(attempt).rejects.toThrow();
       expect((await f.run(candidate.id)).phase).toBe("stale");
       expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
     },
@@ -305,6 +535,125 @@ describe("Evolver authorization, failure and lifecycle gates", () => {
       expect(f.calls.length).toBeLessThanOrEqual(2);
       expect(await f.service.getSorterPolicy(appId)).toEqual(SORTER_BASELINE);
     }
+  });
+
+  it("shares a single inference slot between approved trials and resumes a queued source", async () => {
+    const second = "test.other";
+    const f = await fixture(false, { ...rule, apps: [appId, second] });
+    await f.seed();
+    for (const body of ["control", "training reschedule", "validation reschedule"]) {
+      const row = await f.record("other " + body, "other " + body, second);
+      await f.label(row.digest.id, body !== "control");
+    }
+    const first = createDeferred<void>(), release = createDeferred<void>(), complete = f.deps.complete;
+    let entered = 0;
+    f.deps.complete = async q => {
+      if (++entered === 1) { first.resolve(); await release.promise; }
+      return complete(q);
+    };
+    try {
+      await f.service.propose(2, 90, { action: "experiment", appIds });
+      await f.decide("authorize");
+      await Promise.race([first.promise, f.service.drain()]);
+      await f.service.propose(2, 91, { action: "experiment", appIds: [second] });
+      const next = f.last();
+      await f.decide("authorize");
+      await vi.waitFor(async () => expect(await f.service.propose(2, 92, { action: "status", id: next.id }))
+        .toMatchObject({ runs: [{ waitingFor: "other_trial" }] }));
+      expect(entered).toBe(1);
+      expect((await f.run(next.id)).attempts).toHaveLength(0);
+    } finally { release.resolve(); }
+    await f.service.drain();
+    expect(f.calls.filter(q => q.role === "evolver")).toHaveLength(2);
+  });
+
+  it("yields between calls and stops without billing a waiting replay when disabled", async () => {
+    const f = await fixture();
+    await f.seed();
+    const waiting = createDeferred<void>();
+    f.deps.isForegroundBusy = () => {
+      if (!f.calls.length) return false;
+      waiting.resolve();
+      return true;
+    };
+    await f.service.propose(2, 5, { action: "experiment", appIds });
+    const auth = f.last();
+    await f.decide("authorize");
+    await Promise.race([waiting.promise, f.service.drain()]);
+    const live = await f.service.propose(2, 90, { action: "status", id: auth.id });
+    expect(live).toMatchObject({ runs: [{ waitingFor: "foreground", summary: expect.stringContaining("前台") }] });
+    await f.toggle(false);
+    await f.service.drain();
+    const run = await f.run(auth.id);
+    expect(run.phase).toBe("interrupted");
+    expect(f.calls.map(c => c.role)).toEqual(["evolver"]);
+    expect(run.attempts).toHaveLength(1);
+    expect(run.observations).toBeUndefined();
+  });
+
+  it("rechecks the approved destination after waiting without consuming the first call", async () => {
+    const f = await fixture();
+    await f.seed();
+    let busy = true;
+    const waiting = createDeferred<void>();
+    f.deps.isForegroundBusy = () => { waiting.resolve(); return busy; };
+    await f.service.propose(2, 6, { action: "experiment", appIds });
+    const auth = f.last();
+    await f.decide("authorize");
+    await Promise.race([waiting.promise, f.service.drain()]);
+    f.deps.resolveModels = async () => ({ ...models, bindingKey: "changed-while-waiting" });
+    busy = false;
+    await f.service.drain();
+    expect(f.calls).toHaveLength(0);
+    expect((await f.run(auth.id)).attempts).toHaveLength(0);
+    expect((await f.run(auth.id)).phase).toBe("failed");
+  });
+
+  it("rechecks a late foreground interruption during provider setup before transmitting data", async () => {
+    const f = await fixture();
+    await f.seed();
+    let busy = false;
+    const waiting = createDeferred<void>(), transmit = f.deps.complete;
+    f.deps.isForegroundBusy = () => {
+      if (busy) waiting.resolve();
+      return busy;
+    };
+    f.deps.complete = async request => {
+      busy = true;
+      await request.beforeSend?.();
+      return transmit(request);
+    };
+    await f.service.propose(2, 7, { action: "experiment", appIds });
+    const auth = f.last();
+    await f.decide("authorize");
+    await Promise.race([waiting.promise, f.service.drain()]);
+    f.deps.resolveModels = async () => ({ ...models, bindingKey: "different-recipient" });
+    busy = false;
+    await f.service.drain();
+    expect(f.calls).toHaveLength(0);
+    const current = await f.run(auth.id);
+    expect(current.phase).toBe("failed");
+    // Preserve the reservation across failures, without inventing a receipt.
+    expect(current.attempts).toHaveLength(1);
+    expect(current.attempts[0]?.completedAt).toBeUndefined();
+  });
+
+  it("counts foreground wait time against the agreed trial duration", async () => {
+    const f = await fixture();
+    await f.seed();
+    f.deps.isForegroundBusy = () => true;
+    await f.service.propose(2, 8, { action: "experiment", appIds, timeoutSeconds: 5 });
+    const auth = f.last();
+    await f.decide("authorize");
+    await f.service.drain();
+    const current = await f.run(auth.id);
+    expect(current.phase).toBe("interrupted");
+    expect(current.transitions.at(-1)?.reason).toContain("时限");
+    const after = await f.service.propose(2, 90, { action: "status", id: auth.id });
+    expect(after).toMatchObject({ runs: [{ summary: expect.stringContaining("时限") }] });
+    expect(JSON.stringify(after)).not.toContain("waitingFor");
+    expect(current.attempts).toHaveLength(0);
+    expect(f.calls).toHaveLength(0);
   });
 
   it("aborts in-flight generation on disable even when the model never honors AbortSignal", async () => {
@@ -350,6 +699,36 @@ describe("Evolver authorization, failure and lifecycle gates", () => {
     await f.toggle(true);
     await expect(f.decide("authorize", old)).rejects.toThrow();
     expect((await f.run(old.id)).phase).toBe("stale");
+  });
+
+  it("checks a cumulative schedule allowance before new calls, including after restart and missing usage", async () => {
+    const f = await fixture(true);
+    await f.seed();
+    const parsed = parseEvolverToolInput({ action: "schedule", app_id: appId, max_calls: 10, max_total_calls: 11,
+      schedule_kind: "daily", hour: 15, minute: 0, timezone: "Asia/Shanghai" });
+    await f.service.propose(2, 100, parsed);
+    const card = f.last();
+    expect(card.summary).toContain("累计最多 11 次");
+    await f.decide("authorize");
+    const before = f.deps.complete;
+    f.deps.complete = async request => ({ ...await before(request), costUSD: undefined, tokens: undefined });
+    expect((await f.service.periodic(card.id, "day-1")).cost).toBeUndefined();
+    expect(f.calls).toHaveLength(10);
+    await f.restart();
+    for (const [body, notify] of [["more reschedule", true], ["more controls", false]] as const) {
+      await f.label((await f.record(body)).digest.id, notify);
+    }
+    expect((await f.service.periodic(card.id, "day-2")).summary).toContain("累计");
+    expect(f.calls).toHaveLength(10);
+    expect(f.last().summary).not.toContain("$0.0000");
+  });
+
+  it("cannot turn a hard monetary limit into an unbounded model request", async () => {
+    const f = await fixture();
+    await f.seed();
+    await expect(f.service.propose(2, 100, { action: "experiment", appIds, maxCostUSD: 1 })).rejects.toThrow("金额");
+    expect(f.calls).toHaveLength(0);
+    expect(f.last().actions).not.toContain("authorize");
   });
 
   it("registers no periodic activity until approved and runs a stable occurrence only once", async () => {

@@ -650,11 +650,15 @@ describe("Agent Routing Intent, Resolution & Config", () => {
   });
 
   it("adapts opaque call IDs, replays once, validates IDs", async () => {
+    const settings = { blocks: { roles: { revision: 1, value: {} } } } as KuloSettingsView;
     const sCtx: SettingsAssistantContext = {
       module: "workers", active: true, pageGeneration: 1, appearance: "light", hasUnsavedChanges: false, clientId: "win-a",
     };
     const wrap = (service: AgentConfigurationToolsOptions["service"]) => {
-      const ex = createAgentConfigurationToolsExtension({ service, context: async () => sCtx });
+      const ex = createAgentConfigurationToolsExtension({
+        service, context: async () => sCtx,
+        propose: async (_id, _changes, run) => run(settings.blocks.roles.revision, () => {}) as never,
+      });
       return async <T = any>(name: string, args: Record<string, unknown>, callId: string): Promise<T> => {
         const out = await ex.tools!.find((t) => t.name === `kulo_agent_configuration_${name}`)!
           .execute(args as never, { conversationId: 1, callId } as unknown as ToolExecutionApi, ctx);
@@ -678,7 +682,6 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     const harness = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() }, ctx);
     await harness.root(ctx, { agent: { model: { provider: "setup", modelId: "chat" } } });
     registerCleanup(() => harness.close(ctx));
-    const settings = { blocks: { roles: { revision: 1, value: {} } } } as KuloSettingsView;
     const detInfo = { kind: "antigravity" as const, installed: true, executable: "/tmp/agy", authenticated: null, models: [], capabilities: CAPS_ALL };
     const verifyRoundtrip = vi.fn(async () => ({ sessionId: "native-s" }));
     const saveClient = vi.fn<NonNullable<AgentConfigurationOptions["saveClient"]>>(async ({ operationKey, client, commit }) => {
@@ -1026,6 +1029,8 @@ describe("Multi-Device Env Routing Policy", () => {
     await f.idle();
 
     eq((await pr(b.deviceId)).status, 200);
+    await rej(f.hub.deliverClientMessage({ type: "chat.retry", topicId: "root", requestId: "queued-before-patch" }),
+      { status: 409, code: "retry_target_changed" });
     f.inputs.delete("[busy]");
     f.actions.set("[busy]", [{ name: "read", args: { path: "secret.txt" } }, dCall("c-rb")]);
     eq(await f.hub.retryTurn("root", "retry-after-patch"), { retried: true });

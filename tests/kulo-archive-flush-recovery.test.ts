@@ -1,3 +1,4 @@
+import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { BACKGROUND_CONTEXT as bg } from "@earendil-works/chord/context";
 import { UserEntry } from "@earendil-works/pi-durable";
 import { expect, it, vi } from "vitest";
@@ -34,7 +35,7 @@ it("resumes an archive at the original cursor after background off, lost auth an
       const state = await waitForTask("sleeping");
       const pending = await cursor();
       expect(pending).toMatchObject({ lastFlushedEntryId: 0, pendingTargetMaxEntryId: target, pendingTrigger: "archive" });
-      expect(pending.consecutiveFlushFailures).toBeUndefined();
+      expect(pending.consecutiveFlushFailures ?? 0).toBe(send.mock.calls.length);
       if (state.status !== "sleeping") throw Error("archive task did not pause");
       vi.setSystemTime(state.until + 1);
       harness.resume();
@@ -94,4 +95,86 @@ it.each([true, false])("bounds pending archive recovery with built-in memory ena
   } else {
     expect(cursor).toMatchObject({ lastFlushedEntryId: 0, pendingTargetMaxEntryId: target, pendingTrigger: "archive" });
   }
+});
+
+it.each(["assistant_model_request_failed", "assistant_model_output_length"])(
+  "bounds %s for a pending archive across timers and resumes at the same cursor after a configuration change", async code => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { hub } = await createHubFixture({ enableLocalEnv: false });
+      await configureFauxBackground(hub);
+      const { rootConversation, harness, memoryRuntime } = hub;
+      const cid = rootConversation.id;
+      const target = await rootConversation.commit(async tx => {
+        (await tx.doc(BuiltinMemoryDoc)).enabled = true;
+        return +(await tx.appendEntry(UserEntry, cid, {
+          model: [{ role: "user", content: "I prefer a concise answer every Friday.", timestamp: Date.now() }],
+        })).id;
+      }, bg);
+      const send = vi.spyOn(hub.ambientModel, "completeZeroToolJson").mockRejectedValue(Object.assign(Error("private"), { code }));
+      const schedule = () => memoryRuntime.scheduleForArchive(+cid, target, bg);
+      const cursor = async () => (await harness.snapshot(KuloWorkingMemoryDoc, bg))!.cursors[String(cid)]!;
+      const settle = () => waitFor(async () => {
+        const rows = await harness.commit(tx => tx.scanTasks({ conversationId: cid, kind: MEMORY_FLUSH_TASK_NAME, order: "descending" }, 1), bg);
+        const s = rows.items[0]?.state;
+        return s?.status === "terminal" || s?.status === "sleeping" && s.until > Date.now() ? s : undefined;
+      }, 4_000);
+      await Promise.all([schedule(), schedule()]);
+      const cap = code === "assistant_model_output_length" ? 1 : 6;
+      for (let i = 0; i < cap; ++i) {
+        const state = await settle();
+        expect((await cursor()).consecutiveFlushFailures).toBe(i + 1);
+        if (i === cap - 1) {
+          expect(state).toMatchObject({ status: "terminal", outcome: { status: "failed", error: { message: expect.stringContaining("记忆整理已暂停") } } });
+          break;
+        }
+        if (state.status !== "sleeping") throw Error("expected backoff");
+        vi.setSystemTime(state.until + 1);
+        harness.resume();
+      }
+      expect(await cursor()).toMatchObject({ lastFlushedEntryId: 0, pendingTargetMaxEntryId: target });
+      vi.setSystemTime(Date.now() + 3_600_000);
+      await memoryRuntime.memoryFlushExt.recoverPendingArchiveFlushes(bg);
+      harness.resume();
+      await settle();
+      expect(send).toHaveBeenCalledTimes(cap);
+      send.mockResolvedValue('{"items":[]}');
+      await harness.commit(async tx => { (await tx.doc(AssistantDoc)).backgroundModel.revision++; }, bg);
+      await schedule();
+      harness.resume();
+      await waitFor(async () => (await cursor()).lastFlushedEntryId === target || undefined);
+      expect(send).toHaveBeenCalledTimes(cap + 1);
+      expect((await cursor()).consecutiveFlushFailures).toBe(0);
+    } finally { vi.useRealTimers(); }
+  },
+);
+
+it("keeps the exhausted budget across a Hub restart, idle wake and newer archive tail", async () => {
+  const first = await createHubFixture({ enableLocalEnv: false });
+  await configureFauxBackground(first.hub);
+  const { stateDir, identityDir, localEnvRoot } = first, cid = first.hub.rootConversation.id;
+  const append = (hub: typeof first.hub) => hub.rootConversation.commit(async tx => {
+    (await tx.doc(BuiltinMemoryDoc)).enabled = true;
+    return +(await tx.appendEntry(UserEntry, cid, {
+      model: [{ role: "user", content: "Please remember my Friday workshop preference.", timestamp: Date.now() }],
+    })).id;
+  }, bg);
+  const head = await append(first.hub);
+  const mock = vi.spyOn(first.hub.ambientModel, "completeZeroToolJson").mockRejectedValue(
+    Object.assign(new Error("bad input"), { code: "assistant_model_input_length" }));
+  await first.hub.memoryRuntime.scheduleForArchive(+cid, head, bg);
+  await waitFor(async () => (await first.hub.harness.snapshot(KuloWorkingMemoryDoc, bg))?.cursors[cid]?.flushPaused);
+  expect(mock).toHaveBeenCalledOnce();
+  await first.close();
+  const { hub } = await createHubFixture({ enableLocalEnv: false, config: { stateDir, identityDir, localEnvRoot } });
+  const send = vi.spyOn(hub.ambientModel, "completeZeroToolJson").mockResolvedValue('{"items":[]}');
+  const tail = await append(hub), ext = hub.memoryRuntime.memoryFlushExt;
+  const epochs = hub.memoryRuntime.builtinMemory.getCurrentEpochs();
+  expect(await ext.scheduleForArchive(+cid, tail, bg)).toBe("skipped");
+  expect(await ext.scheduleForIdle({ conversationId: +cid, headEntryId: tail, clearEpoch: epochs.clearTargetEpoch, engineEpoch: epochs.engineEpoch }, bg)).toBe(false);
+  expect(await ext.recoverPendingArchiveFlushes(bg)).toBe(0);
+  expect((await hub.harness.snapshot(KuloWorkingMemoryDoc, bg))?.cursors[cid]).toMatchObject({
+    flushPaused: "input_length", lastFlushedEntryId: 0, pendingTargetMaxEntryId: tail,
+  });
+  expect(send).not.toHaveBeenCalled();
 });

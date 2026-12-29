@@ -1886,6 +1886,29 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       JSON.stringify(e.model).includes("health-wake-ack"));
     is((reply?.data as JsonObject | undefined)?.privateHealth, true);});
 
+  it("resolves only an authorized explicit image reply from another device, without turning it into a new upload", async () => {
+    let i = 0;
+    const f = await createMbFx({ enableLocalEnv: true, onAcpTurn(turn) {
+      turn.emitText(`ack-${++i}`);
+      turn.finish("end_turn");
+    } });
+    const second = f.asset("second.png", "image/png", PNG);
+    const first = await f.ask("第二个方案", "ack-1", { attachments: [second], source: MBP });
+    const msg = first.messages.find(m => m.role === "user" && m.text === "第二个方案")!;
+    const replyTo = { messageId: msg.id, role: "user" as const, text: "second.png\n\n第二个方案" };
+    const images = (n: number) => f.acp.seenPromptBlocks[n]!.filter(b => b.type === "image");
+    const later = await f.ask("这个改成蓝色，只分析", "ack-2", { source: IPH, replyTo });
+    expect(images(1)).toMatchObject([{ mimeType: "image/png", data: PNG.toString("base64") }]);
+    expect(later.messages.find(m => m.text === "这个改成蓝色，只分析")?.attachments ?? []).toEqual([]);
+    hasAll(f.p(1), [`#${msg.id}`, "只分析", "引用材料", "second.png"]);
+    noSub(f.p(1), [f.hub.uploads.dir]);
+    await f.ask("不相关", "ack-3", { source: IPH });
+    await f.ask("再看", "ack-4", { source: IPH, replyTo: { ...replyTo, text: "其他文字" } });
+    await f.hub.personality.addForgottenTerm("第二个方案", "user requests removal");
+    await f.ask("再看", "ack-5", { source: IPH, replyTo });
+    expect([images(2), images(3), images(4)]).toEqual([[], [], []]);
+  });
+
   it("forwards attachments & replyTo without disk paths (P1-5) and blocks forgotten terms (P1-2)",
     async () => {
     let blockedRetain: Record<string, unknown> | undefined;

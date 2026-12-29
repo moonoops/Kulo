@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool, UserEntry, type Harness, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, LiveDoc, UserEntry, type Harness, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
+import type { AuthorizedHistory } from "./authorized-history.js";
+import { modelLabel } from "./runtime-observation.js";
+import type { RuntimeRequest } from "./runtime-inspection.js";
 import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
@@ -104,6 +107,8 @@ export interface CloseTicketParams {
 
 type ToolSource = { conversationId: number; callId: string };
 export interface OrchestratorController {
+  conversationFacts?: AuthorizedHistory["conversationFacts"];
+  inspectRuntime?(request: RuntimeRequest, ctx: Context): Promise<unknown>;
   redact?(text: string): string;
   getMemberSettings?(): MemberSettings;
   getMemberWork?(cid: number, taskId: number, context: Context): Promise<unknown[] | undefined>;
@@ -128,7 +133,6 @@ export interface OrchestratorController {
   ): Promise<P.WorkerInspectResult | Record<string, unknown>>;
   askUserForTicket?(params: AskUserForTicketParams, source: ToolSource, context: Context): Promise<Record<string, unknown>>;
   inspectStagedDiff?(ticketId: string, filePath: string | undefined, context: Context): Promise<P.StagedWorkspaceDiffDetail>;
-  applyStagedChanges?(params: ApplyStagedChangesParams, context: Context): Promise<P.StagedWorkspaceApplyResult>;
   applyStagedChangesFromTool?(
     params: ApplyStagedChangesParams, source: ToolSource, context: Context,
   ): Promise<P.StagedWorkspaceApplyResult | Record<string, unknown>>;
@@ -319,8 +323,8 @@ export function createOrchestratorToolsExtension(
   const steerTool = defineTool({
     name: "kulo_steer",
     description:
-      "Send follow-up guidance or a blocker answer to an existing Ticket (auto-steers if running; "
-      + "resumes if blocked/settled and not stopped). Never use to end/cancel a task—call kulo_stop.",
+      "Update existing work or answer a blocker. Pass changed scope and limits, omit unrelated chat. "
+      + "A receipt confirms acceptance only. Blocked or settled work may resume. Check progress with kulo_status. Use kulo_stop to cancel.",
     parameters: toolObj({
       command_id: reqStr("Idempotency key."), ticket_id: reqStr("Ticket ID."),
       text: reqStr("Follow-up direction or blocker answer."),
@@ -360,14 +364,37 @@ export function createOrchestratorToolsExtension(
   const statusTool = defineTool({
     name: "kulo_status", replay: "safe",
     description:
-      "Inspect current time/timezone, compact table tickets (default top 15 non-closed; "
-      + "use kulo_inspect for full details), slots, and execution nodes. Kulo may request action='members' to list eligible members, duties, availability and assignment rules.",
+      "conversation 按本聊原消息查各次尝试的制品、模型和发表(1–20)，environment 查当前运行环境、启动后交付、记忆和工具，members 查成员分工，agenda 查日程。默认返回时间、时区、任务、槽位和节点，详情用 kulo_inspect。",
     parameters: toolObj({
-      action: optEnum(["status", "members", "agenda"] as const),
-      include_closed: optBool("Include closed tickets."),
-      limit: optNum("Max tickets (1-50, default 15)."),
+      action: optEnum(["status", "members", "agenda", "conversation", "environment"] as const),
+      include_closed: optBool("含已结束项"),
+      limit: optNum("任务数 1–50，默认 15"),
     }),
     execute: async (a, api, ctx) => {
+      if (a.action === "environment") {
+        if (!ctl.inspectRuntime || Object.keys(a).length !== 1) return H.toolErrorResult("environment 仅用于当前回合。");
+        const first = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.run?.first;
+        if (!first || !isActiveRootConversation(api.conversationId, (await isMainOrchestratorApi(api, ctx)).state)) {
+          return H.toolErrorResult("当前回合未开放主会话运行环境。");
+        }
+        const agent = await api.agent(ctx);
+        const runtime = await ctl.inspectRuntime({ cid: +api.conversationId, first: +first, path: "builtin",
+          configured: modelLabel(agent.model?.provider, agent.model?.modelId, agent.thinkingLevel),
+          tools: agent.tools.map(t => t.name), deferred: agent.deferred.map(t => t.name) }, ctx);
+        return H.jsonToolResult({ runtime }, { details: { privateContext: true } });
+      }
+      if (a.action === "conversation") {
+        if (Object.keys(a).some(k => k !== "action" && k !== "limit") ||
+          (a.limit !== undefined && (!Number.isSafeInteger(a.limit) || a.limit < 1 || a.limit > 20))) {
+          return H.toolErrorResult("conversation 仅支持 limit（1–20）。");
+        }
+        const first = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.run?.first;
+        if (!first || !ctl.conversationFacts || (await isMainOrchestratorApi(api, ctx)).isSettings) {
+          return H.toolErrorResult("本轮无法核对会话记录。");
+        }
+        const { result, grant } = await ctl.conversationFacts(+api.conversationId, +first, a.limit, ctx);
+        return H.jsonToolResult(result, { details: grant ? { historyWindowKey: grant } : undefined });
+      }
       if (a.action === "agenda") {
         if (typeof ctl.harness?.commit !== "function") return H.toolErrorResult("当前工作区未启用连续性日程查询。");
         const agenda = await queryAuthorizedAgenda(ctl.harness, {
@@ -425,7 +452,7 @@ export function createOrchestratorToolsExtension(
       reason: optStr("Risk summary for mode='ask_user'."),
     },
     ctl.handleExternalAgentPermission || ctl.respondExternalAgentPermission,
-    "Only the Kulo Orchestrator may handle native Agent permission decisions.",
+    "Only Kulo may handle native Agent permission decisions.",
     async (a, api, ctx) => {
       const mode = a.mode ?? "decide";
       if (mode === "decide" && !a.choice_id?.trim()) {
@@ -458,7 +485,7 @@ export function createOrchestratorToolsExtension(
       }), { maxItems: 11, description: "Quick-action buttons." })),
       show_card: optBool("Show interactive card (default true)."),
     },
-    ctl.askUserForTicket, "Only the Kulo Orchestrator may escalate a ticket to the user.",
+    ctl.askUserForTicket, "Only Kulo may escalate a ticket to the user.",
     async (a, api, ctx) => {
       const waitRequestId = a.show_card === false ? `req-wait-${randomUUID()}` : undefined;
       const out = await ctl.askUserForTicket!(compact({
@@ -483,7 +510,7 @@ export function createOrchestratorToolsExtension(
     + "back into the original directory. Omit file_path for summary, or specify file_path for full unified diff. "
     + "关键词：查看暂存改动 代码差异 diff 审查补丁",
     { ticket_id: reqStr("Staged Ticket ID."), file_path: optStr("Optional relative file path.") },
-    ctl.inspectStagedDiff, "Only the Kulo Orchestrator may inspect staged workspace diffs.",
+    ctl.inspectStagedDiff, "Only Kulo may inspect staged workspace diffs.",
     async (a, _api, ctx) => pretty(await ctl.inspectStagedDiff!(a.ticket_id, a.file_path, ctx)),
     "safe",
   );
@@ -496,26 +523,24 @@ export function createOrchestratorToolsExtension(
     {
       command_id: reqStr("Idempotency key."), ticket_id: reqStr("Settled Ticket ID."),
       paths: optStrArr("Subset of relative paths."), allow_conflicts: optBool("Override conflicts."),
-      ask_user: optBool("Request confirmation card first."),
+      ask_user: optBool("Legacy flag. A fresh user confirmation is always required."),
     },
-    ctl.applyStagedChangesFromTool || ctl.applyStagedChanges,
-    "Only the Kulo Orchestrator may apply staged workspace changes.",
+    ctl.applyStagedChangesFromTool,
+    "Only Kulo may apply staged workspace changes.",
     async (a, api, ctx) => {
       const input: ApplyStagedChangesParams = {
         commandId: a.command_id, ticketId: a.ticket_id, paths: a.paths,
         allowConflicts: a.allow_conflicts, askUser: a.ask_user,
         ...originIds(api),
       };
-      return pretty(ctl.applyStagedChangesFromTool
-        ? await ctl.applyStagedChangesFromTool(input, srcOf(api), ctx)
-        : await ctl.applyStagedChanges!(input, ctx));
+      return pretty(await ctl.applyStagedChangesFromTool!(input, srcOf(api), ctx));
     },
   );
 
   const soulReadTool = defMain(
     "kulo_soul_read", "Read Kulo's SOUL.md. Changes require kulo_soul_propose and user review. 关键词 读取灵魂 人设",
     { file: optEnum(["SOUL.md"] as const) },
-    true, "Only the Kulo Orchestrator may read SOUL.md.",
+    true, "Only Kulo may read SOUL.md.",
     async (_a, api, ctx) => {
       const data = await ctl.readIdentityFiles("SOUL.md");
       if ("files" in data || data.file !== "SOUL.md") throw new Error("SOUL.md unavailable");
@@ -527,7 +552,7 @@ export function createOrchestratorToolsExtension(
   const preferencesReadTool = defMain(
     "kulo_proactive_preferences_read", "Read proactive-preferences.md before changing contact preferences. 关键词 主动提醒偏好 少问我 别再问 以后少联系 进度汇报 恢复 退订",
     { file: optEnum([PROACTIVE_PREFERENCES_FILE] as const) },
-    true, "Only the Kulo Orchestrator may read proactive preferences.",
+    true, "Only Kulo may read proactive preferences.",
     async (_a, api, ctx) => {
       const readFloor = () => api.snapshot(WorkContinuityDoc, ctx).then((s) => s?.proactivePreferencesRevision ?? 0);
       const [data, state] = await Promise.all([
@@ -562,7 +587,7 @@ export function createOrchestratorToolsExtension(
     "Propose a complete revised SOUL.md as a reviewable diff without overwriting the active file; "
     + "ask the user to review and confirm in Agents → Kulo → SOUL.md. 关键词：修改 SOUL 人设提案 自我介绍 语气性格",
     { content: reqStr(), summary: reqStr() },
-    true, "Forbidden: only the Kulo Orchestrator may propose identity changes.",
+    true, "Forbidden: only Kulo may propose identity changes.",
     async (a) => H.jsonToolResult({ proposal: await ctl.proposeSoul(a.content, a.summary), requiresUserConfirmation: true }),
   );
 
@@ -641,7 +666,7 @@ export function createOrchestratorToolsExtension(
       face: strEnum(["idle", "thinking", "working", "happy", "waiting", "error", "auto"] as const),
       cue: optStr("Short mood cue (<= 24 chars)."),
     },
-    true, "Forbidden: Only Kulo Orchestrator may update avatar expression.",
+    true, "Forbidden: Only Kulo may update avatar expression.",
     async (a, _api, ctx) => H.jsonToolResult({
       expression: (await ctl.setAgentExpression(a.face as P.AgentFace | "auto", a.cue, ctx)) ?? { face: "auto" },
     }),
@@ -738,7 +763,7 @@ export function createOrchestratorToolsExtension(
       if (a.action === "search" || a.action === "read" || a.action === "write") {
         const main = await isMainOrchestratorApi(api, ctx);
         if (!main.allowed || main.isSettings || !ctl.handleBoardTool) {
-          return H.rawToolResult(H.toolErrorResult("Only the Kulo main chat Orchestrator may manage Task Boards."));
+          return H.rawToolResult(H.toolErrorResult("Only Kulo in the main chat may manage Task Boards."));
         }
         return H.rawToolResult(pretty(await ctl.handleBoardTool(compact({
           action: a.action, query: a.query, includeArchived: a.include_archived, boardId: a.board_id,
@@ -833,7 +858,7 @@ export function createOrchestratorToolsExtension(
       ...(ctl.respondExternalAgentPermission ? [externalPermissionTool] : []),
       ...(ctl.askUserForTicket ? [ticketAskUserTool] : []),
       ...(ctl.inspectStagedDiff ? [inspectStagedDiffTool] : []),
-      ...(ctl.applyStagedChanges ? [applyStagedChangesTool] : []),
+      ...(ctl.applyStagedChangesFromTool ? [applyStagedChangesTool] : []),
       soulReadTool, soulProposalTool, preferencesReadTool, preferencesWriteTool, expressionTool,
       createWebFetchTool({ getSearch, ...ctl.webFetchContext }),
       createWebSearchTool(getSearch), ...memoryForgetTools, ...builtinMemoryTools,

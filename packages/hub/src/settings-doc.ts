@@ -24,7 +24,13 @@ export interface WorkspaceUndoSupport {
 }
 
 export interface StoredSettingsAction {
+  reviewError?: string;
   view: P.SettingsAssistantAction; block?: P.SettingsBlockName; before?: Record<string, unknown>; after?: Record<string, unknown>;
+  review?: {
+    conversationId: number; expiresAt: number; principal?: string; workspaceRef?: string;
+    registration?: import("./model-configuration.js").LocalModelRegisterRequest;
+    skill?: import("./settings-assistant-skills.js").SkillReview;
+  };
   revision?: number; removedProviderId?: string; cleanupPending?: boolean; workspaceOperation?: WorkspaceOperation;
   workspaceResult?: unknown; workspaceUndoOperation?: WorkspaceUndoOperation; workspaceUndoBefore?: WorkspaceUndoBefore;
   workspaceRunPending?: boolean; deviceOperation?: DeviceAssistantOperation;
@@ -45,7 +51,8 @@ export interface SettingsAssistantState {
   sessionCommands?: SettingsSessionCommand[]; deletedConversationIds?: number[]; titleJobs?: Record<string, SettingsTitleJob>;
   observedWorkspace?: { capabilityRevision: number; skillRevision: number; capabilities: Record<string, number>; imageDraftRevision?: number };
   mainObservedRevisions?: Record<string, Partial<Record<P.SettingsBlockName, number>>>;
-  mainActions?: Record<string, P.SettingsAssistantAction>;
+  mainActions?: Record<string, P.SettingsAssistantAction & { reviewError?: string }>;
+  proposalTurns?: Record<string, { first: number; ids: Record<string, string> }>;
 }
 
 export const SettingsAssistantDoc = defineDoc<SettingsAssistantState & JsonObject>({

@@ -7,8 +7,9 @@ import {
   app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage,
   nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray,
 } from "electron";
-import { RecoveryManager, readReleaseIdentity, verifyReleaseIdentity } from "@kulo/recovery";
-import type { KuloDesktopUpdateStatus, RemoteDeviceUpdateResult, RemoteDeviceUpdateStatusReport } from "@kulo/protocol";
+import { RecoveryManager, readReleaseIdentity, verifyInstalledRelease } from "@kulo/recovery";
+import { bindDesktopRuntime, createReleaseFollowup } from "./runtime-health.js";
+import { isMacReleaseHealth, type KuloDesktopUpdateStatus, type RemoteDeviceUpdateResult, type RemoteDeviceUpdateStatusReport } from "@kulo/protocol";
 import { buildRuntimeEnvironment } from "./runtime-config.js";
 import { startNodeService, type NodeService } from "./child-service.js";
 import { chooseDataUnlock } from "./data-unlock.js";
@@ -18,6 +19,7 @@ import * as menu from "./desktop-menu.js";
 import { configureDesktopDirectoryPickerHandlers, createDesktopDirectoryPicker } from "./directory-picker.js";
 import { configureDesktopPreferenceHandlers, createDesktopPreferencesStore, DESKTOP_PREFERENCES_CHANNELS } from "./desktop-preferences.js";
 import { configureDesktopUpdaterHandlers, createDesktopUpdaterController, DESKTOP_UPDATER_CHANNELS } from "./desktop-updater.js";
+import { desktopUpdatePrompt } from "./desktop-update-consent.js";
 import { createDesktopTrayController, loadDesktopTrayIcon } from "./desktop-tray.js";
 import { createDesktopFileActions, type DesktopFileConnection } from "./file-actions.js";
 import { createDesktopNotificationPermission, createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
@@ -29,7 +31,7 @@ import { createBufferedDesktopLogger } from "./desktop-log.js";
 import { createDesktopWindowStateStore } from "./window-state.js";
 
 const execFileAsync = promisify(execFile), STATE_VER = 3, plat = process.platform;
-interface RuntimeReady { url: string; token: string; mcpAppSandboxOrigin?: string }
+interface RuntimeReady { url: string; token: string; mcpAppSandboxOrigin?: string; release?: unknown }
 interface ShellState {
   runtime?: NodeService<RuntimeReady>; devServer?: NodeService<string>; dev?: cfg.DevelopmentMode;
   watcher?: fs.FSWatcher; origin?: string; csp?: string; token?: string; conn?: DesktopFileConnection;
@@ -123,15 +125,14 @@ const updater = createDesktopUpdaterController({
   execPath: process.execPath,
   bundleId: identity.bundleId,
   platform: plat,
+  confirmInstall: async review => {
+    if (st.quitting || st.attached) return false;
+    const answer = await dialog.showMessageBox(desktopUpdatePrompt(review, locale()));
+    return answer.response === 0 && !st.quitting && !st.attached;
+  },
   onStatusChange: (next) => {
     send(DESKTOP_UPDATER_CHANNELS.changed, next);
     remoteUpdateListener?.(next);
-  },
-  onBeforeApply: async () => {
-    if (st.attached && st.attachedPid && st.attachedPid !== process.pid) {
-      try { process.kill(st.attachedPid, "SIGTERM"); } catch { /* host may already be exiting */ }
-      return { hostPid: st.attachedPid };
-    }
   },
   onQuit: () => app.quit(),
   onLog: log,
@@ -329,7 +330,7 @@ async function preparePackagedStateStorage(nodePath: string, appDir: string, man
   let ver: unknown;
   try { ver = (JSON.parse(fs.readFileSync(marker, "utf8")) as { version?: unknown })?.version; } catch { return; }
   if (typeof ver !== "number" || !Number.isSafeInteger(ver) || ver < 1 || ver >= manifest.dataVersion) return;
-  await verifyReleaseIdentity(appDir, manifest);
+  await verifyInstalledRelease(appDir, manifest);
   const env = buildRuntimeEnvironment(process.env, { dataDir, webDir: join(appDir, manifest.webDir) });
   await execFileAsync(nodePath, [join(appDir, manifest.runtimeEntry), "--prepare-state-storage"], { cwd: dataDir, env, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true });
 }
@@ -441,17 +442,18 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
     const v = m as { type?: unknown; url?: unknown; token?: unknown; mcpAppSandboxOrigin?: unknown };
     const url = cfg.localHttpOrigin(v.url), sb = cfg.localHttpOrigin(v.mcpAppSandboxOrigin);
     if (v.type === "ready" && url && typeof v.token === "string" && /^[a-f0-9]{64}$/.test(v.token)) {
-      return { url, token: v.token, ...(sb && sb !== url ? { mcpAppSandboxOrigin: sb } : {}) };
+      return { url, token: v.token, release: (m as RuntimeReady).release, ...(sb && sb !== url ? { mcpAppSandboxOrigin: sb } : {}) };
     }
   }, (c, s) => { log(`Hub 进程退出：${c ?? s}`); if (!st.quitting && !st.booting && st.runtime === service) void recover("后台服务已退出。"); });
   st.runtime = service; createWindow().webContents.setBackgroundThrottling(!mode);
   if (st.attempt && rec() && service.child.pid) await rec()!.trackProcess(st.attempt.attemptId, service.child.pid);
   const ready = await service.ready;
   if (st.quitting) return;
+  const binding = bindDesktopRuntime(st.attempt, service.child.pid, ready.release);
   st.token = ready.token; st.conn = ready;
   const html = fs.readFileSync(join(webDir, "index.html"), "utf8");
   service.child.on("message", (m: unknown) => {
-    const msg = m as { type?: unknown; mcpAppSandboxOrigin?: unknown; requestId?: unknown; expectedVersion?: unknown } | null;
+    const msg = m as { type?: unknown; mcpAppSandboxOrigin?: unknown; requestId?: unknown; expectedVersion?: unknown; expectedMacHealth?: unknown } | null;
     if (msg?.type === "remote-update-request" && typeof msg.requestId === "string" && st.runtime === service && !st.quitting) {
       const requestId = msg.requestId;
       const sendReply = (result: RemoteDeviceUpdateResult) => {
@@ -473,8 +475,13 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
         sendReply({ status: "failed", errorCode: "update_in_progress", error: "此桌面端正在执行更新，请稍候。" });
         return;
       }
-      remoteUpdating = true;
       const expectedVersion = typeof msg.expectedVersion === "string" ? msg.expectedVersion : undefined;
+      const expectedMacHealth = msg.expectedMacHealth;
+      if (expectedMacHealth !== undefined && !isMacReleaseHealth(expectedMacHealth, expectedVersion)) {
+        sendReply({ status: "failed", errorCode: "update_failed", error: "所选 Mac 更新包信息不完整，请重新检查更新。" });
+        return;
+      }
+      remoteUpdating = true;
       sendReply({ status: "accepted", version: app.getVersion(), ...(expectedVersion ? { targetVersion: expectedVersion } : {}) });
       const prevListener = (next: KuloDesktopUpdateStatus) => {
         if (next.state === "checking" || next.state === "downloading" || next.state === "verifying") {
@@ -501,9 +508,14 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
             return;
           }
           if (cur.state === "ready") {
-            sendStatus({ state: "restarting", ...(cur.availableVersion ? { targetVersion: cur.availableVersion } : {}) });
-            await new Promise((r) => setTimeout(r, 250));
-            await updater.applyAndRestart();
+            await updater.applyAndRestart({
+              expectedVersion, expectedMacHealth,
+              stillCurrent: () => st.runtime === service && service.child.connected && !st.quitting,
+              onHandoff: async (targetVersion, macHealth) => {
+                sendStatus({ state: "restarting", targetVersion, macHealth });
+                await new Promise((r) => setTimeout(r, 250));
+              },
+            });
             return;
           }
           if (cur.state === "error") {
@@ -535,9 +547,11 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
     st.devServer = server; uiOrigin = await server.ready;
     if (st.quitting) return;
   }
+  const rolledFrom = st.rolledBackFrom;
+  const rolledBack = Boolean(st.attempt?.recovered || rolledFrom);
   const status = {
     pid: process.pid, mode: mode ? "development" : "installed", hubOrigin: ready.url, rendererOrigin: uiOrigin,
-    ...(st.attempt ? { compositionId: st.attempt.releaseId } : {}),
+    ...(st.attempt ? { compositionId: st.attempt.releaseId } : {}), ...binding, ...(rolledBack && { recovered: true }),
   };
   if (!await mountRendererWindow({
     origin: uiOrigin, html,
@@ -549,8 +563,23 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
     },
   })) return;
   flushPendingBootIntent();
-  const rolledFrom = st.rolledBackFrom;
-  const rolledBack = Boolean(st.attempt?.recovered || rolledFrom);
+  const launch = st.attempt;
+  if (binding && !rolledBack && launch?.previousReleaseId && launch.previousReleaseId !== launch.releaseId && service.child.connected) {
+    const followup = createReleaseFollowup(launch.releaseId);
+    const receive = (m: unknown) => {
+      if (st.runtime !== service || !st.ready || st.quitting) return;
+      const update = followup(m);
+      if (!update) return;
+      const { reset, ...evidence } = update;
+      if (reset) service.child.off("message", receive);
+      try { writeStatus(statusFile, reset ? status : { ...status, ...evidence }); }
+      catch { log("无法保存新版本的回复核验结果。"); }
+    };
+    service.child.on("message", receive);
+    service.child.send({ type: "check-release-delivery", requestId: launch.releaseId }, err => {
+      if (err) log("新版本的回复核验未能启动。");
+    });
+  }
   st.rolledBackFrom = undefined;
   const verTag = st.attempt ? `，版本 ${st.attempt.releaseId}${rolledBack ? "（已自动回退）" : ""}` : "";
   log(`${appName} 已启动（${status.mode}${verTag}）。`);

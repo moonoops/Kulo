@@ -15,10 +15,11 @@ import {
   type AgentRegistrationOptions, type AgentTransportSelector, type AgentTransportTarget,
 } from "./agent-transport.js";
 import { invokeDeviceConnector } from "./connectors/device-connectors.js";
+import { isSshOnboardingTarget, SshOnboardingTunnels } from "./connectors/ssh-onboarding-tunnel.js";
 import type { ComputerUseService } from "./computer-use.js";
 import { ModelCompletionTimeout } from "./model-completion-timeout.js";
 import { type ExternalAgentService, isExternalAgentRequest, type ExternalAgentToolPayload } from "./external-agents.js";
-import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
+import { canonicalExecutionPath, requireManagedWriteProtection, type WorkerSandbox } from "./isolation.js";
 import {
   AbortableTaskMap, after, clearTimer, errMsg, HEX_32_RE, isOpenWs, mainScopeMeta,
   PendingRpcChannel, sendWsJson, tryCall, WsStreamMux, type HubMsg,
@@ -30,6 +31,7 @@ interface AgentStreamMeta { child: ChildProcessWithoutNullStreams; scope: AgentS
 
 export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubRegistrationCallbacks {
   hubUrl: string; spkiSHA256?: string; selectTransport?: AgentTransportSelector; rootDir: string;
+  pairedDevice?: boolean;
   protectedPaths?: string[]; getBlockedEnvNames?: () => Iterable<string>;
   projectGrantFile?: string;
   computerUseService?: ComputerUseService; externalAgentService?: ExternalAgentService;
@@ -52,6 +54,7 @@ export class KuloEnvAgent {
   readonly #tr: AgentTransportDialer;
   readonly #lv: WsLivenessMonitor;
   readonly #previews = new AgentPreviewRelay();
+  readonly #sshTunnels = new SshOnboardingTunnels();
   readonly #root: string;
   readonly #launchProt: string[];
   readonly #v: LocalEnvServices;
@@ -104,6 +107,9 @@ export class KuloEnvAgent {
   }
 
   #prot(kind: "core" | "sandbox", privDir?: string) {
+    if (kind === "core" && (this.#o.updateMode === "headless-runtime" || this.#o.updateMode === "desktop")) {
+      requireManagedWriteProtection();
+    }
     const fallback = path.dirname(path.resolve(this.#o.projectGrantFile ?? path.join(this.#root, ".kulo-env", "project-grants.json")));
     const priv = privDir ?? this.#v?.projects.privateDirectory ?? fallback;
     return kind === "core"
@@ -207,6 +213,9 @@ export class KuloEnvAgent {
     this.#s.retryT = clearTimer(this.#s.retryT);
     void this.#tr.dial(target, this.#hsMs(), (ws) => this.#bindSocket(ws), (err) => this.#retry(err));
   }
+  #canOnboardSsh(): boolean {
+    return process.platform !== "win32" && this.#o.pairedDevice === true && Boolean(this.#o.authToken?.trim()) && isSshOnboardingTarget(this.#tr.target);
+  }
   #bindSocket(ws: WebSocket) {
     const wsUrl = this.#tr.target.wsUrl;
     this.#lv.clear();
@@ -222,7 +231,9 @@ export class KuloEnvAgent {
       this.#s.retryN = 0;
       this.#lv.startWatch(ws);
       this.#lv.armProbeTimeout(ws, "Hub registration timed out");
-      this.#send(ws, buildPiEnvRegistration({ ...this.#o, remoteUpdateCapable: Boolean(this.#o.onRemoteUpdate) }, {
+      const capabilities = (this.#o.capabilities ?? []).filter((c) => c !== P.DEVICE_SSH_ONBOARDING_CAPABILITY);
+      if (this.#canOnboardSsh()) capabilities.push(P.DEVICE_SSH_ONBOARDING_CAPABILITY);
+      this.#send(ws, buildPiEnvRegistration({ ...this.#o, capabilities, remoteUpdateCapable: Boolean(this.#o.onRemoteUpdate) }, {
         rootDir: this.#root, hubInstanceId: this.#s.hubId, activeStreams: this.#m.activeStates(),
         computerCapabilities: this.#v.computer.capabilities(),
       }));
@@ -334,7 +345,9 @@ export class KuloEnvAgent {
         const { requestId, request } = msg, tasks = this.#t.connector;
         if (!this.#s.connOn || typeof requestId !== "string" || requestId.length > 160 || tasks.has(requestId) || !P.isConnectorCallRequest(request)) return;
         const ctrl = tasks.start(requestId, ws, undefined);
-        return void invokeDeviceConnector(svc, request, ctrl.signal).then((result) => {
+        const onboarding = request.driverId === "ssh-onboarding" && this.#canOnboardSsh()
+          ? { tunnels: this.#sshTunnels, target: this.#tr.target, lifetime: sig } : undefined;
+        return void invokeDeviceConnector(svc, request, ctrl.signal, onboarding).then((result) => {
           if (!ctrl.signal.aborted && this.#isLive(ws)) this.#send(ws, { type: "env.connector_call_result", requestId, result });
         }).finally(() => tasks.release(requestId, ctrl));
       }
@@ -356,7 +369,9 @@ export class KuloEnvAgent {
     const reply = (result: P.RemoteDeviceUpdateResult) => {
       if (this.#isLive(ws)) this.#send(ws, { type: "env.remote_update_result", requestId, result });
     };
-    if (!P.isRemoteDeviceUpdateRequest(request)) {
+    if (!P.isRemoteDeviceUpdateRequest(request) ||
+        (request.expectedArchiveSha256 !== undefined && this.#o.updateMode !== "headless-runtime") ||
+        (request.expectedMacHealth !== undefined && (this.#o.updateMode !== "desktop" || process.platform !== "darwin"))) {
       return reply({ status: "failed", errorCode: "update_unsupported", error: "远程升级请求参数无效。" });
     }
     if (!this.#o.onRemoteUpdate) {
@@ -473,15 +488,20 @@ export class KuloEnvAgent {
       });
     });
     child.stderr.setEncoding("utf8").on("data", (text: string) => text.trim() && this.#log(`[pi-env:${streamId}] ${text.trim()}`));
-    const onExit = (code: number | null, err?: Error) => {
-      if (this.#m.streams.get(streamId)?.meta.child !== child || entry.meta.exited) return;
+    let streamError: Error | undefined;
+    child.on("error", (err) => {
+      if (this.#m.streams.get(streamId) !== entry || entry.meta.exited) return;
+      streamError ??= err;
+      this.#log(`[pi-env:${streamId}] ${err.message}`);
+      // A failed signal can also emit error. Only close confirms the writer is gone.
+      if (child.pid !== undefined) void this.#stopStream(streamId);
+    });
+    child.once("close", (code) => {
+      if (this.#m.streams.get(streamId) !== entry) return;
       entry.meta.exited = true;
-      this.#m.release(streamId);
-      if (entry.meta.sandbox) void entry.meta.sandbox.cleanup().then((p) => !p && this.#m.release(streamId, true)).catch(this.#logClean);
-      else this.#m.release(streamId, true);
-      if (this.registered) this.#send(this.#s.ws!, { type: "env.stream_closed", streamId, code, error: err?.message });
-    };
-    child.on("error", (err) => onExit(null, err)).on("close", (code) => onExit(code));
+      void this.#stopStream(streamId);
+      if (this.registered) this.#send(this.#s.ws!, { type: "env.stream_closed", streamId, code: streamError ? null : code, error: streamError?.message });
+    });
   }
 
   async #runTaskRpc<Q, R>(
@@ -534,21 +554,27 @@ export class KuloEnvAgent {
   #stopStream(streamId: number, notifyClosed = false): Promise<boolean> {
     const existing = this.#cl.get(streamId);
     if (existing) return existing;
-    const cleanup = (async () => {
-      this.#m.release(streamId);
-      const entry = this.#m.streams.get(streamId);
-      const child = entry?.meta.child;
-      const alive = () => Boolean(child && child.exitCode === null && child.signalCode === null);
-      if (alive()) child!.kill("SIGTERM");
-      const pending = entry?.meta.sandbox ? await entry.meta.sandbox.cleanup() : false;
-      if (alive()) await Promise.race([new Promise<void>((r) => child!.once("close", () => r())), new Promise<void>((r) => void after(2_500, r))]);
-      const childPending = alive();
-      if (!pending && !childPending) {
-        this.#m.release(streamId, true);
-        if (notifyClosed && this.registered) this.#send(this.#s.ws!, { type: "env.stream_closed", streamId });
+    const entry = this.#m.release(streamId);
+    if (!entry) {
+      if (notifyClosed && this.registered) this.#send(this.#s.ws!, { type: "env.stream_closed", streamId });
+      return Promise.resolve(false);
+    }
+    // Register the shared stop before signalling. A late close resumes cleanup after a timeout.
+    const cleanup = Promise.resolve().then(async () => {
+      const { child, sandbox } = entry.meta;
+      if (!entry.meta.exited && child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      if (!entry.meta.exited) {
+        await new Promise<void>((resolve) => {
+          const finish = () => { clearTimer(timer); child.off("close", finish); resolve(); };
+          const timer = after(2_500, finish);
+          child.once("close", finish);
+        });
       }
-      return pending || childPending;
-    })();
+      if (!entry.meta.exited) return true;
+      if (sandbox && await sandbox.cleanup()) return true;
+      if (this.#m.streams.get(streamId) === entry) this.#m.release(streamId, true);
+      return false;
+    });
     this.#cl.set(streamId, cleanup);
     void cleanup.finally(() => this.#cl.delete(streamId)).catch(this.#logClean);
     return cleanup;

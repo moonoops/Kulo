@@ -91,7 +91,9 @@ describe("KuloComposer member suggestions", () => {
     function Host({ enabled = true, group = true, saving = false, busy = false }) {
       const [draft, setDraft] = useState("");
       return <CollaborationContext.Provider value={{
-        available: true, agents: [], reload: vi.fn(), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(),
+        available: true, agents: [
+          { id: "1", name: "Coder", avatar: "programmer", topicId: "coder", revision: 1, instructions: "", memory: "" },
+        ], reload: vi.fn(), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(),
         efforts: { busy: saving, select: vi.fn(), view: { topicId: "item", groupId: group ? "group" : undefined, revision: "1", members } },
       }}>
         <KuloComposer connected chatEfforts={enabled} busy={busy} onAbort={abort} draftText={draft}
@@ -128,10 +130,33 @@ describe("KuloComposer member suggestions", () => {
     expect(send).not.toHaveBeenCalled();
     expect(dom.q(".kulo-mention-target").textContent).toBe("@Coder (XHigh)");
     await fill(input().value + "@");
-    await dom.click("@王工", '[role="option"]');
+    await dom.click("王工", '[role="option"]');
     expect(dom.qa(".kulo-mention-target").map(n => n.textContent)).toEqual(["@Coder (XHigh)", "@王工 (Low)"]);
     await press("Enter");
     expect(send).toHaveBeenCalledWith("问 @Coder @王工 ");
+  });
+
+  it("shows agent portraits and fallbacks only in the suggestion menu", async () => {
+    const { Host, fill, input } = harness();
+    await dom.mount(<Host />);
+    await fill("@Coder @");
+    const portraits = dom.qa('[role="option"] .kulo-workspace-avatar');
+    expect(portraits).toHaveLength(members.length);
+    expect(portraits[1]?.querySelector("[data-appearance]")?.getAttribute("data-appearance")).toBe("programmer");
+    expect(portraits[2]?.querySelector("[data-appearance]")?.getAttribute("data-appearance")).toBe("gameboy-bot");
+    expect(dom.q(".kulo-mention-layer .kulo-workspace-avatar")).toBeNull();
+    expect(input().value).toBe("@Coder (XHigh) @");
+  });
+
+  it("offers every group member again even after all have been mentioned", async () => {
+    const { Host, fill, press, send } = harness();
+    await dom.mount(<Host />);
+    await fill("@Kulo @Coder @王工 @Café @");
+    expect(dom.qa('[role="option"]').map(n => n.textContent)).toEqual(members.map(m => m.name));
+    await press("Enter");
+    expect(send).not.toHaveBeenCalled();
+    await press("Enter");
+    expect(send).toHaveBeenCalledWith("@Kulo @Coder @王工 @Café @Kulo ");
   });
 
   it("keeps mentions highlighted through IME preedit without sending or changing the native text", async () => {

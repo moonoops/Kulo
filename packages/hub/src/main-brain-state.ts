@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { compact } from "./core/validation.js";
-import { assertSpecialistTurn, type SpecialistTurnScope } from "./main-brain-scope.js";
+import { assertSpecialistTurn, MainBrainScopeError, type SpecialistTurnScope } from "./main-brain-scope.js";
 
 export interface MainBrainConversationWatermarks {
   syncedThroughEntryId?: number;
@@ -75,6 +75,39 @@ export async function forgetMainBrainSession(tx: Pick<D.Tx, "doc">, cid: number,
   for (const [key, binding] of Object.entries(doc.byAssistant ?? {})) {
     if (key.startsWith(`[${cid},`) && (sessionId === undefined || binding.sessionId === sessionId)) delete doc.byAssistant![key];
   }
+}
+
+// Invalidate the previous native session *before* returning the sample to Pi.
+// Losing the Hub during this turn must never restore a reusable review session.
+export function observationAccess(harness: D.Harness, turn: {
+  conversationId: number; resumedSessionId?: string; finished: Promise<void>;
+  output?: { discard(): void };
+  assertScope?: (finishing?: boolean) => Promise<void>;
+  checkObservation?: (tx: D.Tx) => Promise<void>;
+}, expired: () => boolean) {
+  return {
+    observationSignal(): AbortSignal {
+      const stop = new AbortController();
+      if (expired()) stop.abort();
+      else void turn.finished.then(() => stop.abort());
+      return stop.signal;
+    },
+    async bindObservation(check: (tx: D.Tx) => Promise<void>) {
+      if (expired()) throw new MainBrainScopeError("复盘已结束。");
+      turn.checkObservation = check;
+      turn.output?.discard();
+      const prev = turn.assertScope;
+      turn.assertScope = async finishing => {
+        await prev?.(finishing);
+        await harness.commit(check, BG);
+      };
+      await harness.commit(async tx => {
+        if (turn.resumedSessionId) await forgetMainBrainSession(tx, turn.conversationId, turn.resumedSessionId);
+        await check(tx);
+      }, BG);
+      if (expired()) throw new MainBrainScopeError("复盘已结束。");
+    },
+  };
 }
 
 const BINDING_KEYS = [

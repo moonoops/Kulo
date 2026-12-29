@@ -300,6 +300,7 @@ describe("Hub voice calls", () => {
     { type: "audio", data: "not base64" }, { type: "audio", data: Buffer.from([1]).toString("base64") },
     { type: "audio", data: "AA==", unexpected: true }, { type: "tool", data: "{}" },
     { type: "audio", data: "A".repeat(100_000) },
+    { type: "audio.played", playbackId: "a", text: "批准这次修改" },
   ])("rejects malformed frame %#", async (input) => {
     const f = callsFx();
     const { sock } = await f.start();

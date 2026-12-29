@@ -4,13 +4,13 @@ import { Connection, RemoteExecutionEnv } from "@earendil-works/pi-env";
 import * as P from "@kulo/protocol";
 import { prepareLocalWorkerSandbox } from "./agent-stream-spawn.js";
 import {
-  canonicalExecutionPath, createWorkerSandbox,
+  canonicalExecutionPath, createWorkerSandbox, managedWriteProtectionAvailable,
   type WorkerExecutionOptions, type WorkerNetworkPolicy, type WorkerSandbox,
 } from "./isolation.js";
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
 import { errMsg, omitUndefined } from "./rpc-channel.js";
 import type { StagedWorkspaceService } from "./staged-workspace-service.js";
-import { TrustedLocalExecutionEnv } from "./trusted-execution.js";
+import { createTrustedWorkerSession, TrustedDaemonExecutionEnv, TrustedLocalExecutionEnv } from "./trusted-execution.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
 
 export interface WorkerConnectionEntry {
@@ -145,7 +145,9 @@ function cachedRemoteEnv(
   let e = ctx.workerConnections.get(key);
   if (e?.cleaning || e?.retired) e = undefined;
   if (!e) { e = build(); ctx.workerConnections.set(key, e); }
-  return new RemoteExecutionEnv({ connection: e.connection, id: envId, cwd, shellPath: shellFor(platform) });
+  const options = { connection: e.connection, id: envId, cwd, shellPath: shellFor(platform) };
+  return e.executionMode === "trusted" ? new TrustedDaemonExecutionEnv(options, ctx.getBlockedEnvNames)
+    : new RemoteExecutionEnv(options);
 }
 
 export function createBridgeWorkerExecutionEnv(
@@ -178,7 +180,8 @@ export function createBridgeWorkerExecutionEnv(
     throw new Error(`Worker Env '${envId}' has no ready native isolation backend; update or configure the Env before execution`);
   }
   if (options.projectId && ctx.revokedProjects.has(JSON.stringify([envId, options.projectId]))) throw new Error("Execution in this directory has been revoked");
-  const protectedPaths = effectiveMode === "trusted" ? ctx.getCoreProtectedPaths() : ctx.getSandboxProtectedPaths();
+  const protectedPaths = effectiveMode === "sandboxed" ? ctx.getSandboxProtectedPaths()
+    : isLocal ? ctx.localProjects!.coreProtectedPaths() : ctx.getCoreProtectedPaths();
   const prevExecs = [...ctx.workerConnections.values(), ...ctx.retiredWorkerConnections]
     .filter((e) => e.envId === envId && e.cwd === cwd && e.cleaning);
   const { scratchDir, projectId, grantRevision, stagedTaskId, readOnly, executionKey } = options;
@@ -223,7 +226,24 @@ export function createBridgeExecutionEnv(
       hubTrustMode: options?.executionMode ?? ctx.executionTrustMode, descriptor: desc!, isLocal, requireOsIsolation,
     });
     if (!(options?.sandboxed ?? effectiveMode === "sandboxed")) {
-      if (isLocal) return new TrustedLocalExecutionEnv({ cwd, connection: ctx.localConnection!, getBlockedEnvNames: ctx.getBlockedEnvNames, nonInteractiveSudo: true });
+      if (isLocal) {
+        if (!ctx.localProjects) throw new Error("Local project registry unavailable");
+        const protectedPaths = ctx.localProjects.coreProtectedPaths();
+        if (!managedWriteProtectionAvailable()) {
+          return new TrustedLocalExecutionEnv({ cwd, connection: ctx.localConnection!, getBlockedEnvNames: ctx.getBlockedEnvNames, nonInteractiveSudo: true });
+        }
+        // The in-process local file API would act as the Hub itself. Run both
+        // files and shell commands inside the same protected Pi Env instead.
+        const target = canonicalExecutionPath(cwd), priv = ctx.localProjects.privateDirectory;
+        const coreProtectedPaths = [...protectedPaths, priv], blockedEnvNames = [...ctx.getBlockedEnvNames()];
+        const key = JSON.stringify(["trusted-main", target, coreProtectedPaths, blockedEnvNames]);
+        return cachedRemoteEnv(ctx, key, "node:local", target, process.platform, () => {
+          const sandbox = createTrustedWorkerSession({ workspaceDir: target, controlRoot: path.join(priv, "executions"),
+            coreProtectedPaths, blockedEnvNames });
+          return { envId, cwd: target, executionMode: "trusted", isOrchestrator: true, sandbox,
+            connection: new Connection({ command: async () => sandbox.command }) };
+        });
+      }
       const connection = ctx.getWsPeerConnection(envId, effectiveMode);
       if (!connection) throw new Error(`Execution environment '${envId}' has no Pi Env connection`);
       return new RemoteExecutionEnv({ connection, id: `pi-env:${envId}`, cwd });

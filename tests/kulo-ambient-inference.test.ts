@@ -200,13 +200,24 @@ describe("background inference timeouts and diagnostics", () => {
     expect(records().some(r => r.dispatchedAt !== undefined)).toBe(false);
   });
 
-  it("reports a blank answer as invalid, distinct from an unavailable model", async () => {
+  it("records truncation and billable output without accepting a partial JSON response", async () => {
+    const { service, stream, records, onUsage } = testStream();
+    const done = service.completeDedicatedBackgroundJson({ ...query, maxTokens: 5000, throwOnFailure: true });
+    await vi.advanceTimersByTimeAsync(1);
+    const msg = fauxAssistantMessage('{"items":[]}');
+    stream.end({ ...msg, stopReason: "length", usage: { ...msg.usage, totalTokens: 4111, output: 4096 } });
+    await expect(done).rejects.toMatchObject({ code: "assistant_model_output_length" });
+    expect(onUsage).toHaveBeenCalledOnce();
+    expect(records().at(-1)).toMatchObject({ result: "output_length", requestedTokens: 5000, effectiveMaxTokens: 4096, totalTokens: 4111 });
+  });
+
+  it("distinguishes an empty answer from malformed output and an unavailable model", async () => {
     const { service, stream, records } = testStream();
     const done = service.completeDedicatedBackgroundJson({ ...query, throwOnFailure: true });
     await vi.advanceTimersByTimeAsync(1);
     stream.end(fauxAssistantMessage("  "));
     await expect(done).rejects.toMatchObject({ code: "assistant_model_invalid_response" });
-    expect(records().map(r => r.result)).toEqual(["started", "invalid_response"]);
+    expect(records().map(r => r.result)).toEqual(["started", "empty"]);
     expect((await service.status()).running).toBe(true);
   });
 

@@ -93,14 +93,15 @@ const completionImage = H({
 const completionRequest = req({
   binding: H({ kind: E("pi antigravity"), envId: isSafeId, executable: O(absClean(8192)), version: O(C(200)), verifiedAt: I(1) }, true),
   modelId: P.isExactModelId, thinkingLevel: C(64), systemPrompt: noNull(64_000), userContent: noNull(256_000, 0),
-  maxTokens: I(1, 65_536), images: O(L(5, completionImage)), purpose: O(E("kulo_review backstage_review")),
+  maxTokens: I(1, 65_536), reportBudget: O(v => v === true), reportUsage: O(v => v === true),
+  images: O(L(5, completionImage)), purpose: O(E("kulo_review backstage_review")),
 });
 const REQ_SPECS: Record<string, R.Pred> = {
-  model_complete: v => isObj(v) && completionRequest(v) &&
+  model_complete: v => isObj(v) && completionRequest(v) && (!v.reportUsage || !!v.reportBudget) &&
     (!!R.trim(v.userContent) || R.arr(v.images).length > 0) && !!R.trim(v.systemPrompt) &&
     (R.asObj(v.binding).kind === "pi"
       ? P.isPiModelId(v.modelId) && E(P.FALLBACK_EXTERNAL_EFFORTS.pi!)(v.thinkingLevel)
-      : !R.arr(v.images).length && R.trim(v.thinkingLevel) === v.thinkingLevel),
+      : !v.reportBudget && !R.arr(v.images).length && R.trim(v.thinkingLevel) === v.thinkingLevel),
   detect: req({ kind: isKind, executable: OS() }),
   probe: req({ binding: okBinding, modelId: OS(512) }),
   quota: req({ binding: okBinding }),
@@ -195,9 +196,12 @@ const okApplyResp = H({ cleanedUp: B, appliedAdded: PL, appliedModified: PL, app
 export function isExternalAgentResponse(v: unknown): v is P.ExternalAgentResponse {
   if (!isObj(v)) return false;
   if (v.type === "model_completion") return H({
-    type: S(16), modelId: P.isExactModelId, text: noNull(256_000), tokens: O(I(0)), costUSD: O(F(0)),
+    type: S(16), modelId: P.isExactModelId, text: noNull(256_000, 0),
+    failure: O(E(P.PI_COMPLETION_FAILURES)), effectiveMaxTokens: O(I(1, 65_536)), tokens: O(I(0)), costUSD: O(F(0)),
+    completionUsage: O(H({ stop: E("stop length other"), outputTokens: O(I(0)), hasText: B }, true)),
     firstResponseMs: O(I(0, P.MODEL_TIMEOUTS.totalMs)),
-  }, true)(v) && !!R.trim(v.text);
+  }, true)(v) && (v.failure ? v.text === "" : !!R.trim(v.text) &&
+    (!v.completionUsage || (R.asObj(v.completionUsage).stop === "stop" && R.asObj(v.completionUsage).hasText === true)));
   if (v.type === "detection") return okDetection(v.detection) &&
     (R.asObj(v.detection).accountRef === undefined || R.asObj(v.detection).kind === "codex");
   if (v.type === "quota") return okQuotaResp(v);

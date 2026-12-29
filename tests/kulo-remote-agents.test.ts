@@ -14,7 +14,7 @@ import { NodeBridgeWebSocket } from "../packages/bridge-relay/src/adapters/node-
 import { extractAgentDispatchIntent, resolveAgentDispatch } from "../packages/hub/src/agent-routing.js";
 import { MCP_PRESET_CATALOG } from "../packages/hub/src/mcp-presets.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { resumePrecutoverRemote } from "./helpers/precutover.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
@@ -600,6 +600,13 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
     const settledDots = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets?.[dotsTicket.id];
     expect(settledDots?.latestReport?.deliverable).toContain("NH-998811");
     expect(settledDots?.latestReport?.attachments?.length).toBeGreaterThanOrEqual(1);
+    const ready = async () => (await hub.rootConversation.entries({}, 100, undefined, BG)).items
+      .find(e => WorkerRelayEntry.is(e) && e.data.ticketId === dotsTicket.id && e.data.state === "ready");
+    await waitFor(async () => Boolean(await ready()), 3_000);
+    expect((await ready())?.data).toMatchObject({
+      runEpoch: settledDots!.runEpoch, relayKey: settledDots!.finalRelay!.key, deliverableRevision: expect.any(String),
+      pendingAssets: settledDots!.latestReport!.attachments!.map(a => a.id),
+    });
 
     // --- Grok Bot Standard Webhooks (`whsec_`) verification ---
     const grokBinding: P.ExternalAgentBinding = {

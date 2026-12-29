@@ -247,6 +247,16 @@ export function computeDeliverableRevision(
   });
 }
 
+/** Snapshot ownership at submission, before rework can replace latestReport. */
+export function workerRelayMember(t: Readonly<P.TicketRecord>, report: Readonly<P.WorkerReportRecord>, relayKey: string) {
+  return compact({
+    ticketId: t.id, runEpoch: t.runEpoch, relayKey, deliverableRevision: computeDeliverableRevision(t, report),
+    memberId: t.memberExecution?.memberId ?? t.agentAssignment?.agentId,
+    sourceEntryId: t.memberExecution?.sourceEntryId ?? t.agentAssignment?.sourceEntryId,
+    pendingAssets: report.attachments?.map(a => a.id), overflowAssetId: report.overflowAsset?.id,
+  });
+}
+
 export function formatBoundEvidenceRef(
   kind: EvidenceRefKind, ticketId: string, runEpoch: number, planRevision: number, deliverableRevision: string, targetId?: string,
 ): string {

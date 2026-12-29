@@ -82,6 +82,7 @@ async function isPureUserTurn(api: Pick<HookApi, "entries">, context: Context): 
     for (const entry of page.items) {
       if (isNonToolCallAssistantEntry(entry)) return hasUser;
       if (CoordinatorEventEntry.is(entry)) return false;
+      if (VoiceTranscriptEntry.is(entry) && entry.data?.incomplete) continue;
       if (UserEntry.is(entry) || KuloUserEntry.is(entry) || (VoiceTranscriptEntry.is(entry) && entry.data?.role === "user")) {
         hasUser = true;
         continue;

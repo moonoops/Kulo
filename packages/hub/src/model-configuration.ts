@@ -166,6 +166,34 @@ const findDraft = (doc: Readonly<ConfigState> | undefined, cid: string, did?: st
   return did !== undefined ? list.find((e) => e.draft.id === modelIdCheck(did)) : list[0];
 };
 
+// Preview and execution use identical normalization. No discovery or probes
+// happen while a request is waiting for the user.
+export function localModelRegistration(input: LocalModelRegisterRequest) {
+  modelIdCheck(input.commandId);
+  const name = publicText(input.name, "供应商名称", 80);
+  const api: P.CustomProviderApi = input.api ?? "openai-completions";
+  if (api !== "openai-completions" && api !== "openai-responses") {
+    fail(400, "invalid_model_protocol", "本地免密模型直连仅支持 openai-completions 或 openai-responses 协议。");
+  }
+  const baseUrl = endpoint(input.baseUrl, api);
+  if (!supportsKeylessLocalModel(baseUrl, api)) {
+    fail(400, "local_model_endpoint_required", "免密模型直连仅支持本机或私有局域网 OpenAI 兼容地址；公网或需要 API Key 的云端接口请使用模型设置页添加。");
+  }
+  const explicitId = input.providerId?.trim() ? modelIdCheck(input.providerId.trim()) : undefined;
+  if (explicitId === "kulo-gateway") {
+    fail(400, "model_provider_not_custom", "不能修改默认网关连接；请使用自定义供应商 ID。");
+  }
+  const reqIds = input.modelIds !== undefined ? [...new Set(input.modelIds.map((id) => publicText(id, "模型 ID")))] : undefined;
+  if (reqIds && reqIds.length > 64) fail(400, "invalid_model_selection", "单次最多注册 64 个模型。");
+  if (reqIds?.some((id) => !P.isConversationModel({ id }))) {
+    fail(400, "invalid_model_purpose", "本地对话模型注册仅支持对话类模型（图像或语音模型请在对应能力页配置）。");
+  }
+  const setDefaultId = input.setDefaultModelId?.trim() ? publicText(input.setDefaultModelId.trim(), "默认模型 ID") : undefined;
+  const verifyId = input.verifyModelId?.trim() ? publicText(input.verifyModelId.trim(), "测试模型 ID") : undefined;
+  return compact({ commandId: input.commandId, name, api, baseUrl, providerId: explicitId,
+    modelIds: reqIds, setDefaultModelId: setDefaultId, verifyModelId: verifyId });
+}
+
 export class KuloModelConfiguration {
   readonly #o: ModelConfigurationOptions;
   readonly #q = new SerialQueue();
@@ -506,28 +534,13 @@ export class KuloModelConfiguration {
     return ex;
   }
 
-  async registerLocalProvider(input: LocalModelRegisterRequest, signal?: AbortSignal): Promise<LocalModelRegisterResult> {
-    modelIdCheck(input.commandId);
-    const name = publicText(input.name, "供应商名称", 80);
-    const api: P.CustomProviderApi = input.api ?? "openai-completions";
-    if (api !== "openai-completions" && api !== "openai-responses") {
-      fail(400, "invalid_model_protocol", "本地免密模型直连仅支持 openai-completions 或 openai-responses 协议。");
-    }
-    const baseUrl = endpoint(input.baseUrl, api);
-    if (!supportsKeylessLocalModel(baseUrl, api)) {
-      fail(400, "local_model_endpoint_required", "免密模型直连仅支持本机或私有局域网 OpenAI 兼容地址；公网或需要 API Key 的云端接口请使用模型设置页添加。");
-    }
-    const explicitId = input.providerId?.trim() ? modelIdCheck(input.providerId.trim()) : undefined;
-    if (explicitId === "kulo-gateway") {
-      fail(400, "model_provider_not_custom", "不能修改默认网关连接；请使用自定义供应商 ID。");
-    }
-    const reqIds = input.modelIds !== undefined ? [...new Set(input.modelIds.map((id) => publicText(id, "模型 ID")))] : undefined;
-    if (reqIds && reqIds.length > 64) fail(400, "invalid_model_selection", "单次最多注册 64 个模型。");
-    if (reqIds?.some((id) => !P.isConversationModel({ id }))) {
-      fail(400, "invalid_model_purpose", "本地对话模型注册仅支持对话类模型（图像或语音模型请在对应能力页配置）。");
-    }
-    const setDefaultId = input.setDefaultModelId?.trim() ? publicText(input.setDefaultModelId.trim(), "默认模型 ID") : undefined;
-    const verifyId = input.verifyModelId?.trim() ? publicText(input.verifyModelId.trim(), "测试模型 ID") : undefined;
+  async registerLocalProvider(input: LocalModelRegisterRequest, signal?: AbortSignal, expectedRevision?: number): Promise<LocalModelRegisterResult> {
+    const { name, api, baseUrl, providerId: explicitId, modelIds: reqIds, setDefaultModelId: setDefaultId, verifyModelId: verifyId } = localModelRegistration(input);
+    const requireRevision = (revision: number) => {
+      if (expectedRevision !== undefined && revision !== expectedRevision)
+        fail(409, "settings_changed", "模型设置已发生变化，请重新发起注册。");
+    };
+    requireRevision(this.#o.settings().blocks.model.revision);
     await assertResolvedLocalModelEndpoint(baseUrl, this.#o.lookupDns);
     signal?.throwIfAborted();
 
@@ -584,6 +597,7 @@ export class KuloModelConfiguration {
 
     return this.#q.run(async () => {
       const liveBlock = this.#o.settings().blocks.model;
+      requireRevision(liveBlock.revision);
       const liveEx = this.#resolveLocal(liveBlock.value.customProviders, explicitId, api, origin, true);
       const providerId = liveEx?.id ?? `api-${randomUUID()}`;
       const hasKey = liveEx ? Boolean(await this.#o.hasSavedProviderKey?.(providerId, baseUrl)) : false;

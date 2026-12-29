@@ -43,6 +43,7 @@ const catalog = (envId: string) => ({ devices: [desktop, laptop], scannedAt: 1, 
 ] });
 async function open(routes: Record<string, unknown> = {}, initial = makeSettings(), agent = member, second = laptop) {
   const calls = mockHttp({ "GET /api/providers": { providers: [] }, "GET /api/devices": { currentDeviceId: "local" },
+    "GET /api/assistant/background-model": { backgroundModel: { mode: "off", revision: 1, running: false } },
     "GET /api/soul?lang=zh-CN": { file: "SOUL.md", content: "# SOUL.md", exists: false, configured: true, version: "preset" },
     "GET /api/personality": { revision: 1, settings: { recentWorkEnabled: true }, soulProposal: null },
     [scan]: ({ envId }: { envId: string }) => catalog(envId), [save]: member, ...routes });
@@ -56,7 +57,7 @@ async function open(routes: Record<string, unknown> = {}, initial = makeSettings
   }
   await mount(<Editor />);
   expect(calls.some(c => c.key === scan)).toBe(false);
-  await click("选择模型");
+  await click(agent.id === "kulo" ? "选择主模型" : "选择模型");
   return { calls, onClose, changed };
 }
 const panel = () => q('[role="dialog"][aria-label="选择模型"]');

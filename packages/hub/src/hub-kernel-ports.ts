@@ -5,6 +5,7 @@ import { buildCoreStateProtectedPaths } from "@kulo/env";
 import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { chatRoutingData } from "./chat-submissions.js";
+import { FAILOVER_TRUST_GUARD_FILE } from "./cluster-sync-extras.js";
 import { DEFAULT_COMPACTION_CONFIG, type KuloHubConfig } from "./config.js";
 import type { PriorUserDeviceTurn } from "./env-routing-policy.js";
 import { resolveEffectiveIdentityDir, type KuloDurableSettings as DurSet } from "./settings.js";
@@ -67,12 +68,12 @@ export class LiveSettingsStore {
   getCoreProtectedPaths() {
     return buildCoreStateProtectedPaths({
       stateDir: this.c.stateDir, identityDir: this.getIdentityDir(),
-      extraProtectedPaths: [...(this.c.extraProtectedPaths ?? []), this.dir],
+      extraProtectedPaths: [...(this.c.extraProtectedPaths ?? []), ...(this.c.managedProgramPaths ?? []), this.dir],
     });
   }
 }
 
-const gFile = (d: string) => path.join(d, "failover-trust-guard.json");
+const gFile = (d: string) => path.join(d, FAILOVER_TRUST_GUARD_FILE);
 export const hasFailoverTrustGuard = (d: string) => fs.existsSync(gFile(d));
 export function clearFailoverTrustGuard(d: string) { try { fs.rmSync(gFile(d), { force: true }); } catch {} }
 

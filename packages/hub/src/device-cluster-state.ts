@@ -48,7 +48,7 @@ function isValidDevice(d: StoredDevice) {
     (d.standby === undefined || typeof d.standby === "boolean") &&
     (d.syncToken === undefined || (isStr(d.syncToken) && !/\s/.test(d.syncToken))) &&
     isOptKey(d.standbyPublicKey) && isOptKey(d.identityPublicKey) && validMobileTransport(d) &&
-    (d.listenPort === undefined || H.isPort(d.listenPort)) && (d.ssh === undefined || H.isValidStoredDeviceSshRecord(d.ssh)) &&
+    (d.listenPort === undefined || H.isPort(d.listenPort)) && (d.ssh === undefined || (H.isValidStoredDeviceSshRecord(d.ssh) && d.ssh.deviceId === d.id)) &&
     (d.kuloVersion === undefined || (typeof d.kuloVersion === "string" && d.kuloVersion.length <= 64 && P.parseReleaseSemver(d.kuloVersion) !== null)) &&
     (d.updateMode === undefined || P.isDeviceUpdateMode(d.updateMode)) &&
     (rec === undefined || (!!rec && /^[a-f0-9]{64}$/.test(rec.proofHash) && typeof rec.hubUrl === "string" && Number.isSafeInteger(rec.expiresAt)));
@@ -80,12 +80,22 @@ export function readStoredPublicAccess(v: unknown): P.NodePublicAccessConfig {
   return r.config;
 }
 
+// The wire format omits the Hub source. Persist its physical node ID once clustered
+// so a promoted standby cannot resolve the same alias against its own ~/.ssh.
+export function deviceStateForStorage(s: DeviceState): DeviceState {
+  const local = s.localNodeId;
+  if (!local) return s;
+  return { ...s, devices: s.devices.map(d => d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && d.ssh.sshSourceDeviceId === undefined
+    ? { ...d, ssh: { ...d.ssh, sshSourceDeviceId: local } } : d) };
+}
+
 export function loadOrInitDeviceState(file: string, legacyEnabled: boolean): DeviceState {
   if (!fs.existsSync(file)) return { version: 1, hubId: randomUUID(), enabled: legacyEnabled, devices: [] };
   const s = JSON.parse(fs.readFileSync(file, "utf8")) as DeviceState;
   if (!validateStoredDeviceState(s)) throw new Error(CORRUPT);
   if (s.localPublicAccess !== undefined) s.localPublicAccess = readStoredPublicAccess(s.localPublicAccess);
   for (const d of s.devices) {
+    if (s.localNodeId && d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && d.ssh.sshSourceDeviceId === s.localNodeId) delete d.ssh.sshSourceDeviceId;
     if (d.publicAccess !== undefined) d.publicAccess = readStoredPublicAccess(d.publicAccess);
     if (d.mobile && !d.mobile.platform) d.mobile = { ...d.mobile, platform: P.resolveMobileDeviceKind(d.info?.platform) };
   }
@@ -183,7 +193,7 @@ export function buildClusterDeviceViews(
         lastSeenAt: latestObservation(pres?.lastSeenAt, env?.lastSeenAt, d.lastSeenAt),
         error: d.error || undefined,
         sshConnectionId: d.ssh && isCredentialDeviceSshRecord(d.ssh) ? d.ssh.connectionId : undefined,
-        sshConfigHost: d.ssh && isLocalConfigDeviceSshRecord(d.ssh) ? d.ssh.sshConfigHost : undefined,
+        ...(d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && { sshConfigHost: d.ssh.sshConfigHost, sshSourceDeviceId: d.ssh.sshSourceDeviceId }),
         clusterRole: sb ? "standby" : "peer", isPreferredPrimary: d.id === preferredId,
         warmStandbyCapable: Boolean(!d.mobile && d.kind !== "ssh" && (env?.capabilities.includes(P.WARM_STANDBY_CAPABILITY) || d.standbyPublicKey)),
         publicRelayCapable: !d.mobile && relayCap(env), publicAccess: d.publicAccess && { ...d.publicAccess },

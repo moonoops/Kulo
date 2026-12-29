@@ -515,7 +515,7 @@ export function useWorkbenchShortcuts(params: {
         p.onAbortGeneration();
         return true;
       }
-      if (hasBlockingOverlay(document)) return false;
+      if (hasBlockingOverlay(document, cmd === "save-active" ? { allowSelector: '[data-kulo-overlay="user-memory"]' } : undefined)) return false;
       if (cmd === "new-topic") p.runGuarded(() => void p.onCreateTopic());
       else if (cmd === "open-settings") (p.settingsMode ? p.onExitSettings : p.onEnterSettings)();
       else if (cmd === "open-main-chat") p.onOpenChatTopic(p.topics.find((tp) => tp.master)?.id ?? "root");

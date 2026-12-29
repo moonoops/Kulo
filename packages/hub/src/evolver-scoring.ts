@@ -63,6 +63,11 @@ export type Comparison = {
   improved: string[]; regressed: string[]; unlabelledChanges: string[];
   eligible: boolean; reason: string;
 };
+/** Only aggregate counts may leave the evaluator for model discussion. */
+export function comparisonSummary({ improved, regressed, unlabelledChanges, ...summary }: Comparison) {
+  return { ...summary, improved: improved.length, regressed: regressed.length, unlabelledChanges: unlabelledChanges.length };
+}
+
 const score = (): Score => ({ total: 0, correct: 0, missed: 0, falseAlerts: 0, wrongRecipients: 0, invalid: 0 });
 
 function measure(total: Score, row: CaseObservation, answer: ReplayAnswer) {

@@ -10,7 +10,7 @@ import {
 } from "@kulo/protocol";
 import { check, defined, hex, isSafePort, runCancellable } from "./computer-browser-host.js";
 import {
-  buildHostMaintenanceSandboxProfile, canonicalDefaultProtectedPaths, canonicalExecutionPath,
+  buildHostMaintenanceSandboxProfile, canonicalDefaultProtectedPaths, canonicalExecutionPath, protectAgentWrites,
   createMacSandboxCleanupCommand, defaultProtectedPaths, hasWorkerBasicOrFullIsolation, isApplicationPrivatePath,
   macSandboxCleanupAvailable, nativeProtectedPaths, workerExecutionPath, workerIsolationCapabilities, workerProxyEnvironment,
 } from "./isolation.js";
@@ -260,7 +260,7 @@ export class HostActionService {
     const psArgs = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", p.command];
     if (p.trusted) {
       return {
-        wrapped: supervisedCommand(isWin ? [ps, ...psArgs] : ["/bin/bash", "-c", p.command], p.controlDir, undefined, { childStdin: "null", windowsJobObject: isWin }),
+        wrapped: supervisedCommand(protectAgentWrites(isWin ? [ps, ...psArgs] : ["/bin/bash", "-c", p.command], p.allProtected), p.controlDir, undefined, { childStdin: "null", windowsJobObject: isWin }),
         env: buildTrustedHostEnv({ sourceEnv: process.env, nonInteractiveSudo: true, blockedEnvNames: this.#opts.getBlockedEnvNames?.() }),
       };
     }

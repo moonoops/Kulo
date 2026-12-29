@@ -8,14 +8,15 @@ import { supportsNativeWebSearch } from "./model-native-tools.js";
 import { isNonPublicUrl } from "./net-policy.js";
 import * as PC from "./provider-connections.js";
 import {
-  assignNestedField, commitSettingsDoc, makeSettingsActionView, mutateSettingsAction, readNestedField,
+  commitSettingsDoc, makeSettingsActionView, mutateSettingsAction,
   saveSettingsConversation, snapSettingsDoc, type SettingsAssistantHost,
 } from "./settings-client-context.js";
 import {
   parseSettingsTopicConversationId, type DeviceAssistantOperation, type SettingsAssistantState,
   type StoredSettingsAction, type WorkspaceOperation, type WorkspaceUndoOperation, type WorkspaceUndoSupport,
 } from "./settings-doc.js";
-import { applySettingsBlockUpdate, KuloSettingsDoc, sanitizeCustomModelList, type KuloDurableSettings } from "./settings.js";
+import { KuloSettingsDoc, sanitizeCustomModelList, type KuloDurableSettings } from "./settings.js";
+import { applyReviewedSettings, checkReview, completeSettingsChange } from "./settings-assistant-approval.js";
 import { KuloStateDoc } from "./state.js";
 import type { HubDeviceController } from "./tools-devices.js";
 
@@ -75,7 +76,7 @@ export function applySessionTransition(
   const leaveActive = () => {
     if (s.conversationId === null) return;
     for (const a of s.actions) {
-      if (a.view.kind !== "settings" && a.view.status === "pending") {
+      if ((a.review || a.view.kind !== "settings") && a.view.status === "pending") {
         Object.assign(a.view, { status: "failed", canUndo: false, error: "已切换设置对话，请重新发起操作。" });
       }
     }
@@ -103,6 +104,7 @@ export function applySessionTransition(
   } else {
     s.deletedConversationIds = [...new Set([...(s.deletedConversationIds ?? []), id])];
     delete s.conversations![String(id)];
+    delete s.proposalTurns?.[String(id)];
     s.archivedConversationIds = s.archivedConversationIds.filter((c) => c !== id);
     const title = s.titleJobs?.[String(id)];
     if (title) {
@@ -169,9 +171,9 @@ export function buildRemoveConnectionAction(doc: KuloDurableSettings, providerId
   if (!p) throw new Error("只能移除已添加的自定义连接；订阅与凭证请在原设置页管理。");
   const clearDef = doc.model.defaultProvider === providerId;
   return {
-    view: makeSettingsActionView(commandId, `移除 ${p.name}`, [
-      `移除连接 ${p.name} 及其保存的认证`, ...(clearDef ? ["同时清除默认模型选择"] : []),
-    ], { requiresConfirmation: true }),
+    view: makeSettingsActionView(commandId, "移除模型连接", [
+      `移除连接 ${providerId} 及其保存的认证`, p.name, ...(clearDef ? ["同时清除默认模型选择"] : []),
+    ], { requiresConfirmation: true, description: `当前 Hub · 模型设置 v${doc.revisions.model} · 15 分钟内确认有效` }),
     block: "model", revision: doc.revisions.model, removedProviderId: providerId,
     before: { customProviders: cp(doc.model.customProviders), ...(clearDef ? { defaultProvider: doc.model.defaultProvider, defaultModel: doc.model.defaultModel } : {}) },
     after: { customProviders: doc.model.customProviders!.filter((e) => e.id !== providerId), ...(clearDef ? { defaultProvider: "", defaultModel: "" } : {}) },
@@ -385,6 +387,7 @@ export function applyCalibrationUpdatesToModelConfig(
 export interface ActionRuntime {
   host: SettingsAssistantHost; closed: () => boolean; emit: () => Promise<void>;
   client: (cid: string) => P.SettingsAssistantContext | undefined;
+  principal: (cid: string) => string | undefined;
   resolveMainClient: (convId?: number) => Promise<P.SettingsAssistantContext | undefined>;
   capabilityContext: () => Promise<P.SettingsAssistantContext>;
   assertWritable: (block: P.SettingsBlockName, cid: string) => void;
@@ -401,7 +404,10 @@ export async function readSettingsSection(
     const revs = Object.fromEntries(blocks.map((b) => [b, s.blocks[b].revision])) as Partial<Record<P.SettingsBlockName, number>>;
     await commitSettingsDoc(rt.host.harness, (state) => rt.recordRevs(state, fromMain, callerConvId, revs));
   }
-  const models = async () => ({ settings: s.blocks.model, providers: await rt.host.providers() });
+  const models = async () => ({
+    note: "全局默认值与各 Agent 的模型选择分别保存。Kulo 的主模型在它的 Agent 编辑器里选。主对话可用 kulo_status(action='environment') 查当前配置，用 action='conversation' 查具体请求。",
+    settings: s.blocks.model, providers: await rt.host.providers(),
+  });
   const workers = { executor: s.blocks.executor };
   const identity = { presentation: s.blocks.presentation, identity: s.blocks.identity };
   const machines = () => ({ ...rt.host.deviceController?.()?.view(ctx?.clientId), machines: rt.host.envs() });
@@ -428,7 +434,7 @@ export async function readSettingsSection(
       }
       return { connections: [] };
     }
-    case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Use Orchestrator or the ongoing tasks page to manage schedules, subscriptions and check-ins." } : { unavailable: true };
+    case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Use Plans to manage schedules, subscriptions and check-ins." } : { unavailable: true };
     case "archives": {
       const topics = (await rt.host.harness.snapshot(KuloStateDoc, BG))?.topics ?? {};
       return { conversations: Object.values(topics).filter((t) => t.archived && !t.deletedAt && !t.master && t.id !== "root") };
@@ -472,7 +478,7 @@ export async function runWorkspaceAction(
   };
   const prior = findAct(await snapSettingsDoc(h), cmdId);
   checkOwner(prior);
-  if (prior && !prior.workspaceRunPending) return actionResultOf(prior);
+  if (prior && (!prior.workspaceRunPending || (prior.review && prior.view.status !== "submitted"))) return actionResultOf(prior);
   let action = prior ? cp(prior.view) : makeSettingsActionView(cmdId, title, changes, { requiresConfirmation: Boolean(op), clientId: cid });
   const undoBefore = prior?.workspaceUndoBefore ?? undo?.before;
   if (!prior) {
@@ -491,7 +497,11 @@ export async function runWorkspaceAction(
     inverse = undo && undoBefore ? await undo.complete(cp(undoBefore), value) : undefined;
     if (inverse) inverse.commandId = `undo:${cmdId}`;
   } catch (err) {
-    await mutateSettingsAction(h, rt.emit, cmdId, (i) => void (i.workspaceRunPending && Object.assign(i.view, { status: "failed", canUndo: false, error: "操作未完成，可重试原请求。" })));
+    await mutateSettingsAction(h, rt.emit, cmdId, i => {
+      if (!i.workspaceRunPending) return;
+      if (i.review) i.workspaceRunPending = false;
+      Object.assign(i.view, { status: "failed", canUndo: false, error: "操作未完成，请核对当前配置后重新发起。" });
+    });
     throw err;
   }
   action = { ...action, status: "applied", canUndo: Boolean(inverse) };
@@ -589,6 +599,7 @@ export async function executeSettingsDecision(
   if (ws?.deviceOperation) return decideDeviceAction(rt, actionId, decision, clientId, ws);
   if (ws?.workspaceUndoOperation || ws?.workspaceOperation) {
     if (ws.view.clientId !== clientId || !rt.client(clientId)) throw new Error(OTHER_BROWSER);
+    if (ws.review?.principal && ws.review.principal !== rt.principal(clientId)) throw new Error(OTHER_BROWSER);
     const applyWs = (op: WorkspaceOperation | WorkspaceUndoOperation) => {
       if (!rt.host.applyWorkspaceOperation) throw new Error("能力管理不可用。");
       return rt.host.applyWorkspaceOperation(op);
@@ -601,18 +612,21 @@ export async function executeSettingsDecision(
     if (ws.view.status !== "pending") return;
     if (decision === "reject") return mutateSettingsAction(h, rt.emit, actionId, (f) => void (f.view.status === "pending" && (f.view.status = "rejected")));
     if (decision === "confirm") {
+      checkReview(ws, (await snapSettingsDoc(h))?.conversationId ?? null, rt.principal(clientId));
       const res = await applyWs(ws.workspaceOperation!);
       return mutateSettingsAction(h, rt.emit, actionId, (f) => Object.assign(f, { workspaceResult: cp(res) }) && void (f.view.status = "applied"));
     }
     return;
   }
   let applied: KuloDurableSettings | undefined;
+  let registration: StoredSettingsAction | undefined;
   let cleanupPid: string | undefined;
   await commitSettingsDoc(h, async (state, tx) => {
     const action = findAct(state, actionId);
     if (!action) throw new Error("操作不存在。");
     const view = action.view;
-    if (view.kind !== "settings" && view.clientId && view.clientId !== clientId) throw new Error(OTHER_BROWSER);
+    if (view.clientId && view.clientId !== clientId) throw new Error(OTHER_BROWSER);
+    if (action.review?.principal && action.review.principal !== rt.principal(clientId)) throw new Error(OTHER_BROWSER);
     if (decision === "confirm" && action.cleanupPending && action.removedProviderId) return void (cleanupPid = action.removedProviderId);
     if (decision === "reject" && action.cleanupPending) throw new Error("连接已移除，请重试确认以完成认证清理。");
     if (view.kind !== "settings") {
@@ -633,17 +647,19 @@ export async function executeSettingsDecision(
     // A card saved by the previous release may still be dismissed or read.
     // Confirmation and undo both write settings, even without a new tool call.
     if (action.block === "roles") throw new Error(legacyRoleMessage);
+    if (confirm) checkReview(action, state.conversationId, rt.principal(clientId));
     rt.assertWritable(action.block!, clientId);
     const doc = await tx.doc(KuloSettingsDoc);
     const block = action.block!;
     if (confirm && doc.revisions[block] !== action.revision) throw new Error("设置已发生变化，请重新发起操作。");
-    const [expected, changes] = undo ? [action.after!, action.before!] : [action.before!, action.after!];
-    for (const [k, v] of Object.entries(expected)) {
-      if (!same(readNestedField(doc[block], k) ?? null, v)) throw new Error("相关设置已被修改，无法覆盖；请重新发起操作。");
+    if (action.review?.registration) {
+      if (!confirm) throw new Error("请在模型设置中管理连接。");
+      view.status = "submitted";
+      registration = cp(action);
+      return;
     }
-    const next = cp(doc[block]) as unknown as Record<string, unknown>;
-    for (const [k, v] of Object.entries(changes)) assignNestedField(next, k, v === null ? undefined : v);
-    applySettingsBlockUpdate(doc, block, doc.revisions[block], next);
+    applyReviewedSettings(doc, action, undo);
+    state.observedRevisions[block] = doc.revisions[block];
     view.status = undo ? "undone" : "applied";
     view.canUndo = !undo && !action.removedProviderId;
     if (action.removedProviderId && !undo) {
@@ -653,6 +669,11 @@ export async function executeSettingsDecision(
     applied = cp(doc) as KuloDurableSettings;
   });
   if (applied) await rt.host.applied(applied);
+  if (registration) {
+    try { await completeSettingsChange(rt.host, registration); }
+    finally { await rt.emit(); }
+    return;
+  }
   if (cleanupPid) {
     try {
       await rt.host.removeProviderAuth(cleanupPid);

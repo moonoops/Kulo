@@ -25,6 +25,7 @@ const agents: WorkspaceAgent[] = [
   { ...profile, id: "kulo", name: "Kulo", topicId: "root", systemRole: "kulo" },
   { ...profile, id: "orchestrator", name: "调度", topicId: "plan", systemRole: "orchestrator", avatar: "owl" },
   { ...profile, id: "ordinary", name: "Orchestrator", topicId: "ordinary-chat" },
+  { ...profile, id: "legacy-plan", name: "旧版计划", topicId: "legacy-chat", systemRole: "orchestrator" },
   { ...profile, id: "evolver", name: "Evolver", topicId: "review", systemRole: "evolver" },
   { ...profile, id: "neon", name: "Neon", topicId: "neon-chat", enabled: false },
 ];
@@ -109,6 +110,19 @@ describe("topic participants", () => {
     expect(calls[0]?.body).toMatchObject({ members: ["kulo", "ordinary"] });
   });
 
+  it("excludes the reserved ID when an older server does not identify its role", async () => {
+    const previous = agents[1]!;
+    agents[1] = { ...previous, systemRole: undefined };
+    try {
+      await open({ activeTopicId: previous.topicId });
+      expect(named("移除 Kulo")).toBeTruthy();
+      await click("添加成员");
+      expect(qa('[role="menuitem"]').map(el => el.textContent)).toEqual(["Orchestrator", "Evolver"]);
+    } finally {
+      agents[1] = previous;
+    }
+  });
+
   it.each([["plan", "Kulo"], ["ordinary-chat", "Orchestrator"], ["review", "Evolver"], ["neon-chat", "Kulo"]])(
     "defaults to an eligible direct chat member when starting from %s", async (activeTopicId, name) => {
       await open({ activeTopicId });
@@ -153,7 +167,7 @@ describe("topic participants", () => {
     expect(named("移除 Kulo")).toBeTruthy();
   });
 
-  it("inherits available chat members while preserving existing items and coordinator-only groups", async () => {
+  it("keeps existing items, inheriting only the parent's chat participants for new items", async () => {
     await open({ parentId: group.id });
     expect(named("移除 Kulo")).toBeTruthy();
     expect(find("移除 调度", "button")).toBeUndefined();
@@ -161,8 +175,12 @@ describe("topic participants", () => {
     await open({ id: item.id });
     expect(named("移除 调度")).toBeTruthy();
     await dom.unmount();
-    await open({ parentId: solo.id });
-    expect(named("移除 调度")).toBeTruthy();
+    const calls = await open({ parentId: solo.id });
+    expect(find("移除 调度", "button")).toBeUndefined();
     expect(find("移除 Kulo", "button")).toBeUndefined();
+    expect(document.body.textContent).toContain("请先为所属话题添加一位可参与对话的成员");
+    await dom.fill("事项名称", "Review");
+    expect(find("创建", "button")?.hasAttribute("disabled")).toBe(true);
+    expect(calls).toHaveLength(0);
   });
 });

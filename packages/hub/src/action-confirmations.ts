@@ -157,8 +157,9 @@ const mapChoiceButtons = (
   kind: c.action === "stop" ? "cancel" : "submit", variant: c.tone ?? (idx === 0 ? "primary" : "secondary"),
 }));
 
-export const customizationValidateFingerprint = (sessionId: string, revision: number, changedFiles: readonly string[]): string =>
-  hashConfirmationValue(["customization_validate", sessionId, revision, [...changedFiles].sort()]);
+export const customizationValidateFingerprint = (sessionId: string, revision: number, changedFiles: readonly string[],
+  scope?: import("./customization-review.js").CustomizationScope, evolverBinding?: string): string =>
+  canonicalFingerprint(["customization_validate", sessionId, revision, [...changedFiles].sort(), scope, ...(evolverBinding ? [evolverBinding] : [])]);
 export const externalPermissionFingerprint = (ticketId: string, runEpoch: number, permission: Readonly<ExternalAgentPermission>, runId: string): string =>
   canonicalFingerprint(["external_permission", ticketId, runEpoch, runId, permission]);
 export const stagedApplyFingerprint = (i: {
@@ -187,9 +188,15 @@ export function buildHostActionConfirmCard(i: { envName: string; summary: string
   const title = clip(`在 ${i.envName} 执行本机操作`, 120), description = clip(i.reason?.trim() ? `${i.summary}（${i.reason.trim()}）` : i.summary, 240);
   return buildConfirmCard({ title, description, fallbackText: clip(`${title}：${description}`, 400), buttons: BINARY_BUTTONS(), body: { commands: codeEl(clip(i.cwd ? `${i.envName} · ${i.cwd}` : i.envName, 120), i.commands.join("\n")) } });
 }
-export function buildCustomizationConfirmCard(summary: string, changedFiles: readonly string[]) {
-  const preview = changedFiles.slice(0, 20).join("\n") + (changedFiles.length > 20 ? `\n… +${changedFiles.length - 20}` : "");
-  return buildConfirmCard({ title: "确认界面源码定制", description: clip(summary || "构建并准备在下次启动时替换桌面 Web 界面。", 240), fallbackText: `确认构建并应用界面定制：${summary}`, body: { files: codeEl(`变更文件（${changedFiles.length}）`, preview || "(无文件列表)") }, buttons: BINARY_BUTTONS() });
+export function buildCustomizationConfirmCard(summary: string, changedFiles: readonly string[], review?: { scope: import("./customization-review.js").CustomizationScope; diff: string }) {
+  const artifact = review?.scope.artifact, undo = review?.scope.withdrawal;
+  const title = undo ? "撤回这次界面改动" : artifact ? "下次启动应用已验证的界面" : "仅构建和验证界面副本";
+  const detail = undo ? (undo.currentId === undo.previousId ? "取消下次启动的改动，保留当前界面。" : "下次启动切回修改前的界面，当前对话不会中断。")
+    : artifact ? `不会立即重启。制品 ${artifact.hash}\n检查通过：${artifact.checks.join("、")}` : "本次不会替换运行版本。验证通过后另行确认生效。";
+  const where = review ? `需在运行 Kulo 的电脑上确认${undo ? "" : ` · 基线 ${review.scope.baseReleaseId}`} · 15 分钟内有效\n` : "";
+  return buildConfirmCard({ title, description: clip(summary, 240), fallbackText: title, manual: false,
+    body: { target: textEl(where + detail), files: codeEl(`变更文件（${changedFiles.length}）`, review?.diff ?? changedFiles.join("\n")) },
+    buttons: BINARY_BUTTONS(undo ? "确认撤回" : artifact ? "安排生效" : "仅验证") });
 }
 export function buildExternalPermissionCard(permissionTitle: string, choices: ReadonlyArray<{ id: string; label: string }>, reason?: string) {
   return buildConfirmCard({ title: "外部智能体权限请求", description: reason?.trim() ? clip(reason, 240) : undefined, fallbackText: clip(permissionTitle, 400), body: { prompt: textEl(clip(permissionTitle, 4000)) }, buttons: mapChoiceButtons(choices), actionsLayout: "stack" });
@@ -275,7 +282,8 @@ export class ActiveComputerHandoffTracker {
 }
 
 export type ActionConfirmationPayload =
-  | { kind: "customization_validate"; sessionId: string; revision: number; summary: string; changedFiles: string[] }
+  | { kind: "settings_update"; proposal: import("./settings-doc.js").StoredSettingsAction }
+  | { kind: "customization_validate"; sessionId: string; sourceEntryId?: number; revision: number; summary: string; changedFiles: string[]; scope?: import("./customization-review.js").CustomizationScope }
   | { kind: "external_permission"; ticketId: string; runEpoch: number; permissionId: string; title: string; choices: ExternalAgentPermission["choices"] }
   | { kind: "staged_apply"; expectedDigest?: string; ticketId: string; runEpoch: number; commandId: string; paths?: string[]; allowConflicts: boolean; sensitivePaths: string[]; conflictFiles: string[] }
   | { kind: "host_action"; envId: string; envName: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number; ticketId?: string; runEpoch?: number; requestId?: string; executionMode?: ExecutionTrustMode }

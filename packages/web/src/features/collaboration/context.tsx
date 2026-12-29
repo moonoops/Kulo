@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { TopicSummary, WorkspaceAgent, WorkspaceEffortView } from "@kulo/protocol";
+import type { ChatDisplayItem, TopicSummary, WorkspaceAgent, WorkspaceEffortView } from "@kulo/protocol";
 
 export interface ChatEfforts {
   view?: WorkspaceEffortView;
@@ -10,6 +10,7 @@ export interface ChatEfforts {
 export interface CollaborationContextValue {
   agents: WorkspaceAgent[];
   efforts?: ChatEfforts;
+  discussionAction?: (item: ChatDisplayItem) => { label: string; open: (selection?: string) => void } | undefined;
   available: boolean;
   loading?: boolean;
   error?: string;

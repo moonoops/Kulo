@@ -219,7 +219,7 @@ export async function configureBackstageInTx(
     if (budget.localOnly === true) {
       const safeBg = safeBackground(settings, asst?.backgroundModel);
       const localOk = Boolean(isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim() && asst?.backgroundModel.consent !== "declined");
-      if (!localOk) throw new KuloHttpError(409, "backstage_model_ungranted", "当前要求仅使用本地模型不计费，但本机后台模型未启用或不可用，无法开启主动模式。");
+      if (!localOk) throw new KuloHttpError(409, "backstage_model_ungranted", "当前要求仅使用本地模型不计费，但本机潜意识模型未启用或不可用，无法开启主动模式。");
     } else if (choice.mainBrain) {
       const mb = choice.mainBrain, sub = subscriptionGrant;
       if (!sub || sub.consent !== "granted" || !sub.bindingKey || sub.providerId !== mb.provider || sub.modelId !== mb.modelId || sub.clientId !== mb.clientId) {
@@ -231,7 +231,7 @@ export async function configureBackstageInTx(
         throw new KuloHttpError(409, direct.reason, "幕后直连模型端点或授权绑定已变更，请重新完成授权。");
       }
       if (!direct.authorized && !direct.localAmbientConfigured) {
-        throw new KuloHttpError(409, "backstage_model_ungranted", "后台模型已关闭且未授予幕后推理费用权限，无法开启潜意识主动模式。");
+        throw new KuloHttpError(409, "backstage_model_ungranted", "潜意识模型已关闭且未授予幕后推理费用权限，无法开启潜意识主动模式。");
       }
     }
   }

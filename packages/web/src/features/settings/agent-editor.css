@@ -1,6 +1,16 @@
 .kulo-ui .kulo-agent-editor.modal__dialog {
-  height: min(516px, calc(100dvh - 40px));
+  --kulo-agent-editor-height: min(516px, 100dvh - 40px);
+  height: var(--kulo-agent-editor-height);
   max-height: calc(100dvh - 40px);
+}
+.kulo-ui .kulo-agent-editor.modal__dialog:has(.kulo-agent-model-grid) {
+  height: max-content;
+  min-height: var(--kulo-agent-editor-height);
+}
+@container kulo-form (min-width: 400px) {
+  .kulo-agent-editor .kulo-agent-model-grid {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
 }
 .kulo-agent-editor .tabs__panel > .kulo-form-field,
 .kulo-agent-editor .kulo-agent-document {

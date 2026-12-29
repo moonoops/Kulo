@@ -5,8 +5,10 @@ import type { AssistantLedger } from "./assistant-ledger.js";
 import { AssistantDoc } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import type { HubRuntime } from "./core/hub-runtime.js";
+import { SourceTrials } from "./source-trials.js";
 import { EvolverService } from "./evolver.js";
 import type { RecurringHost } from "./recurring-plan.js";
+import type { ConfirmDecision } from "./settings-owner.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { SpecialistCards, type Decision, type Choice } from "./specialist-cards.js";
 import { SpecialistRequests } from "./specialist-requests.js";
@@ -19,19 +21,28 @@ export class SpecialistServices {
   readonly cards: SpecialistCards;
   readonly requests: SpecialistRequests;
   readonly evolver: EvolverService;
+  readonly trials: SourceTrials;
   readonly recurring: RecurringHost;
   #closed = false;
   #offering?: Promise<void>;
 
   constructor(private readonly hub: HubRuntime, harness: Harness, ambient: AmbientModelService, ledger: AssistantLedger,
-    private readonly redact: (s: string) => string) {
+    private readonly redact: (s: string) => string, confirm: ConfirmDecision | undefined) {
     const models = new SpecialistModels(harness, ambient);
     this.requests = new SpecialistRequests(hub, redact);
-    this.cards = new SpecialistCards(harness, () => hub.uiCards, (d, cid, action) => this.#decide(d, cid, action), redact);
+    this.cards = new SpecialistCards(harness, () => hub.uiCards, (d, cid, action) => this.#decide(d, cid, action), redact, confirm);
+    const isForegroundBusy = () => hub.voiceCalls.hasActiveCalls() || hub._rt.topics.inspectBusyTopics().length > 0 ||
+      Boolean(hub._rt.mainBrain?.runner.hasBusyConversations());
+    this.trials = new SourceTrials(hub, this.cards, isForegroundBusy);
     this.evolver = new EvolverService({
+      isForegroundBusy,
       getHarness: () => harness, ledger, resolveModels: models.resolveModels, complete: models.complete,
       getOrchestratorVersion: models.getOrchestratorVersion, redact,
-      publish: this.cards.publish, removeCards: this.cards.removeCards,
+      observe: (cid, first, days, signal, includeDeliveryReplies) =>
+        hub.memoryRuntime.builtinMemory.history.observeForEvolver(cid, first, days,
+          (d, to) => this.cards.confirmObservation(cid, d, to, signal), includeDeliveryReplies),
+      reviewFailures: cid => this.cards.reviewFailures(cid),
+      publish: this.cards.publish, removeCards: this.cards.removeCards, reconcileCards: () => this.cards.reconcile(),
       schedule: async p => {
         await hub.ongoingTasks.createApproved({
           requestId: p.id, evolverId: p.id, version: p.version, sourceEntryId: p.sourceEntryId, topicId: p.topicId,
@@ -61,6 +72,12 @@ export class SpecialistServices {
       await Promise.all([this.evolver.eventsDeleted(ids), hub.assistantCoordinator.forgetEvents(ids)]);
     });
     collaboration.onSystemAgentUpdate = updateBackground;
+    collaboration.checkSubconsciousGrant = async selection => {
+      if (hub.ambientModel.deploying) throw new KuloHttpError(409, "background_model_changed", "本地模型正在部署，请等待完成或先取消部署。");
+      if (!selection) return;
+      if (selection.mainBrain) hub.ambientModel.requireInstalled(selection.mainBrain);
+      else await hub.ambientModel.requireDirect(selection.defaultProvider!, selection.defaultModel);
+    };
     collaboration.onSystemAgentChange = async (id, _old, _next, effortOnly) => {
       if (id === "orchestrator" && !effortOnly) await hub.ambientModel.bindingChanged();
       await this.bindingChanged();
@@ -83,9 +100,14 @@ export class SpecialistServices {
   }
   async bindingChanged() {
     if (this.#closed) return;
+    await this.trials.bindingChanged();
     await this.evolver.changed();
     await this.cards.reconcile();
     if (!this.hub._rt.recovering && (await this.hub.ambientModel.status()).running) {
+      if (!this.hub.memoryRuntime.builtinMemory.replicaPaused) {
+        void this.hub.memoryRuntime.memoryFlushExt.recoverPendingArchiveFlushes(BG)
+          .catch(e => console.error("[Kulo memory]", this.redact(String(e))));
+      }
       void this.hub.assistantSorter.recoverUndigested().catch(e => console.error("[Kulo sorter]", this.redact(String(e))));
     }
   }
@@ -95,6 +117,8 @@ export class SpecialistServices {
   }
   async close() {
     this.#closed = true;
+    this.cards.cancelObservations();
+    await this.trials.close();
     await this.evolver.stop();
     await this.#offering;
   }
@@ -113,14 +137,15 @@ export class SpecialistServices {
     if (!offer) return;
     const m = await this.hub.ambientModel.requireDirect(offer.provider, offer.model);
     if (this.#closed) return;
-    await this.cards.show(st.topics.root.conversationId, { kind: "background", offer }, "允许 Orchestrator 在后台处理？",
+    await this.cards.show(st.topics.root.conversationId, { kind: "background", offer }, "允许 Kulo 使用潜意识模型在后台处理？",
       [`使用 ${offer.provider} / ${offer.model}（${new URL(m.baseUrl).origin}）处理已授权的对话片段与来源事件，可能产生费用。`,
-        "用于标题、记忆提取、群内选人和消息分拣。不会读取调度员私聊或调用工具。拒绝后可在 Agent 设置中开启。"].join("\n"));
+        "用于生成标题、整理记忆、协调群聊和分拣消息。潜意识模型不能调用工具。以后可在 Kulo 设置中更改授权。"].join("\n"));
   }
 
   async #decide(d: Decision, cid: number, action: Choice) {
     const hub = this.hub;
     if (this.#closed || hub._rt.closed || hub.isHandoverBarrierActive) throw new KuloHttpError(409, "hub_closing", "当前主机无法接受新操作。");
+    if (d.kind === "source_trial") return this.trials.decide(d, cid, action);
     if (d.kind === "background") {
       await hub.harness.commit(async tx => {
         if ((await tx.doc(KuloStateDoc)).topics?.root?.conversationId !== cid) throw new KuloHttpError(409, "topic_changed", "主会话已变更。");
@@ -131,12 +156,12 @@ export class SpecialistServices {
       return action === "approve" ? "已允许后台处理" : "保持关闭";
     }
     if (d.kind === "evolver" && action !== "approve") {
-      const out = await this.evolver.decide({ id: d.id, revision: d.revision, conversationId: cid, action });
+      const out = await this.evolver.decide({ id: d.id, revision: d.revision, proof: d.proof, conversationId: cid, action });
       await this.cards.reconcile();
       if (out.phase === "stale") return "授权已失效，未执行";
-      return { authorize: "已授权", adopt: "已采纳", reject: "已拒绝", rollback: "已回退", defer: "已暂缓" }[action];
+      return { authorize: "已授权", adopt: "已采纳", reject: "已拒绝", rollback: "已回退", defer: "已暂缓", stop: "已停止本次试验" }[action];
     }
-    if (action !== "approve" || d.kind === "evolver") return "已拒绝";
+    if (action !== "approve" || d.kind === "evolver" || d.kind === "observation") return "已拒绝";
     return approveService(hub, d, cid);
   }
 }

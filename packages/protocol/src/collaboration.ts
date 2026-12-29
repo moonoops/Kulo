@@ -1,5 +1,10 @@
 import type { ThinkingEffort, TopicAssistant, TopicSummary } from "./domain.js";
 
+/** For public rosters only. Hub permissions use the stored identity, never a display name. */
+export function isPlanServiceAgent(agent: Pick<WorkspaceAgent, "id" | "systemRole">) {
+  return agent.id === "orchestrator" || agent.systemRole === "orchestrator";
+}
+
 /** Public identity captured with an answer so renames cannot change attribution. */
 export interface WorkspaceAuthor {
   id: string;
@@ -51,6 +56,54 @@ export interface WorkspaceAgent extends WorkspaceAuthor {
   memory: string;
 }
 
+/** These versions all describe the same owner-visible draft. They are not consent. */
+interface SubconsciousRevisions {
+  memberRevision: number;
+  backgroundRevision: number;
+  modelRevision: number;
+  rolesRevision: number;
+}
+
+export interface SubconsciousModelView extends SubconsciousRevisions {
+  primaryRevision: number;
+  assistant: TopicAssistant | null;
+  thinkingLevelOverride?: ThinkingEffort;
+  consent: "granted" | "declined" | "pending" | "stale";
+  managed?: boolean;
+}
+
+export interface SubconsciousModelInput extends SubconsciousRevisions {
+  /** An explicit null follows the saved primary, even when currently unavailable. */
+  assistant: TopicAssistant | null;
+  thinkingLevelOverride?: ThinkingEffort | null;
+  /** Omission cannot grant permission. */
+  consent?: "grant" | "pause";
+}
+
+/** Selection only. The Hub separately validates the installation, consent and availability.
+ * Never use a direct fallback from the gateway when the saved primary is external. */
+export function resolveSubconsciousModel(
+  primary: TopicAssistant | undefined,
+  selection: { assistant?: TopicAssistant | null; thinkingLevelOverride?: ThinkingEffort | null },
+): TopicAssistant | undefined {
+  const choice = selection.assistant ?? primary;
+  if (!choice) return;
+  const mb = choice.mainBrain;
+  const level = (!selection.assistant && selection.thinkingLevelOverride) || mb?.thinkingLevel || choice.thinkingLevel;
+  if (mb) {
+    if (mb.provider !== "acp:pi" || !mb.clientId || !mb.modelId) return;
+    return { defaultModel: "", thinkingLevel: level, mainBrain: { ...mb, thinkingLevel: level } };
+  }
+  if (!choice.defaultModel?.trim() || choice.defaultProvider?.startsWith("acp:")) return;
+  return { ...choice, thinkingLevel: level };
+}
+
+export interface KuloSubconsciousEdit {
+  id: "kulo";
+  revision: number;
+  subconsciousModel: SubconsciousModelInput;
+}
+
 export interface WorkspaceAgentInput {
   id?: string;
   revision?: number;
@@ -66,6 +119,8 @@ export interface WorkspaceAgentInput {
   expectedModelRevision?: number;
   /** External clients share the roles revision. Pin it when granting Pi background access. */
   expectedRolesRevision?: number;
+  /** Only id=kulo. Omission leaves the selection unchanged. */
+  subconsciousModel?: SubconsciousModelInput;
   /** Required for ordinary profile edits. Status changes may omit both documents. */
   instructions?: string;
   memory?: string;
@@ -124,6 +179,24 @@ export interface CollaborationTopicInput {
   note?: string;
   adminId?: string | null;
   directories?: CollaborationDirectory[];
+}
+
+/** Returned only through the desktop owner's discussion endpoint. */
+export interface ProposalExcerpt {
+  topicId: string; messageId: number; excerpt: string;
+  targetTopicId?: string; newTitle?: string; shareId?: string;
+}
+export interface ProposalPreview {
+  id: string; text: string; destination: string; members: string[];
+  version: number; expiresAt: number; returning: boolean;
+}
+export interface ProposalReceipt {
+  id: string; topicId: string; messageId: number; version: number; created?: boolean;
+}
+export interface ProposalLink {
+  id: string; topicId: string; messageId: number; version: number;
+  status: "active" | "superseded" | "withdrawn" | "unavailable";
+  sourceTopicId?: string; sourceMessageId?: number;
 }
 
 const blank = (s: string) => s.replace(/[^\n]/g, " ");

@@ -418,7 +418,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     const blockCode = authCheck.errorCode ?? "backstage_model_ungranted";
     const preserveCode = blockCode === "backstage_shadow_mode" || blockCode === "backstage_local_only_unavailable" || blockCode === "backstage_direct_binding_drifted";
     const blockReason = preserveCode ? blockCode : "backstage_model_ungranted";
-    const blockMsg = authCheck.message ?? "后台模型未就绪或未获幕后推理授权";
+    const blockMsg = authCheck.message ?? "潜意识模型未就绪或未获幕后推理授权";
     if (priorTask?.status === "in_flight" || baseOwed === "owed") return settleBlockedTask(blockReason, blockMsg, blockReason, blockCode);
     return fin("blocked", "record", baseOwed, blockReason, blockMsg, { outcomeReason: blockReason, errorCode: blockCode, retryable: false });
   }

@@ -1,7 +1,8 @@
 import path from "node:path";
 import fs from "node:fs";
 import { fork } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { randomBytes } from "node:crypto";
 import { redactDiagnosticText } from "@kulo/recovery";
 
 const ENV_KEYS = [
@@ -23,7 +24,17 @@ export async function probeCustomizationPayload(
     || !inside(payloadRoot, path.resolve(payloadRoot, opts.webDir))
     || inside(payloadRoot, dataDir) || inside(dataDir, payloadRoot)
   ) throw new Error("候选运行验证路径无效。");
-  const child = fork(path.join(payloadRoot, opts.runtimeEntry), [], {
+  const scratch = fs.mkdtempSync(path.join(dataDir, "desktop-"));
+  try {
+    await checkDesktop(payloadRoot, scratch, opts);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function checkDesktop(payloadRoot: string, dataDir: string, opts: { runtimeEntry: string; webDir: string; timeoutMs?: number }) {
+  const entry = pathToFileURL(path.join(payloadRoot, opts.runtimeEntry)).href;
+  const child = fork(fileURLToPath(import.meta.url), ["--probe-runtime", entry], {
     cwd: dataDir, execArgv: [], stdio: ["ignore", "ignore", "pipe", "ipc"],
     env: {
       ...Object.fromEntries(ENV_KEYS.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])),
@@ -52,6 +63,7 @@ export async function probeCustomizationPayload(
     child.on("message", (raw: unknown) => {
       if (settled || !raw || typeof raw !== "object") return;
       const m = raw as { type?: unknown; url?: unknown; token?: unknown; message?: unknown };
+      if (m.type === "data-unlock") return failEvent("候选后台请求解锁，已停止空目录验证。")();
       if (m.type === "error") {
         const detail = typeof m.message === "string" ? redactDiagnosticText(m.message.slice(0, 16 * 1024)).slice(0, 2000) : "";
         done();
@@ -112,6 +124,21 @@ export async function probeCustomizationPayload(
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , payloadRoot, runtimeEntry, webDir, dataDir] = process.argv;
-  if (!payloadRoot || !runtimeEntry || !webDir || !dataDir) throw new Error("缺少候选验证参数。");
-  await probeCustomizationPayload({ payloadRoot, runtimeEntry, webDir, dataDir });
+  if (process.send && payloadRoot === "--probe-runtime" && runtimeEntry) {
+    // Only this disposable child supplies a store. Normal desktop startup
+    // still uses the system key store and its interactive unlock flow.
+    const { runDesktopRuntime } = await import(runtimeEntry);
+    const keys = new Map<string, Buffer>();
+    await runDesktopRuntime({ keyStore: {
+      async getOrCreateKey(namespace: string, create = true) {
+        if (create && !keys.has(namespace)) keys.set(namespace, randomBytes(32));
+        const key = keys.get(namespace);
+        if (!key) throw new Error("临时验证密钥不存在。");
+        return Buffer.from(key);
+      },
+    } });
+  } else {
+    if (!payloadRoot || !runtimeEntry || !webDir || !dataDir) throw new Error("缺少候选验证参数。");
+    await probeCustomizationPayload({ payloadRoot, runtimeEntry, webDir, dataDir });
+  }
 }

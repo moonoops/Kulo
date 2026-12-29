@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Spinner, Table } from "@heroui/react";
-import type { EnvNodeDescriptor, KuloSettingsView, WorkspaceAgent } from "@kulo/protocol";
+import { isPlanServiceAgent, type EnvNodeDescriptor, type KuloSettingsView, type WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { KuloApiError } from "../../kulo-api";
 import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
@@ -23,12 +23,11 @@ import "./agents-module.css";
 
 function agentRank(agent: WorkspaceAgent) {
   if (agent.id === "kulo") return 0;
-  if (agent.systemRole === "orchestrator") return 1;
-  return agent.systemRole === "evolver" ? 2 : 3;
+  return agent.systemRole === "evolver" ? 1 : 2;
 }
 
 function canToggleAgent(agent: WorkspaceAgent) {
-  return agent.id !== "kulo" && agent.id !== "orchestrator";
+  return agent.id !== "kulo" && !isPlanServiceAgent(agent);
 }
 
 export function AgentsModule({
@@ -49,7 +48,7 @@ export function AgentsModule({
   }, [entryIntent?.id, agents, editAgent, onIntentHandled]);
   const orderedAgents = useMemo(() => {
     const names = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
-    return [...agents].sort((a, b) => agentRank(a) - agentRank(b) || names.compare(a.name, b.name));
+    return agents.filter(a => !isPlanServiceAgent(a)).sort((a, b) => agentRank(a) - agentRank(b) || names.compare(a.name, b.name));
   }, [agents, locale]);
   const { providers, loading: loadingModels } = useProviderCatalog(settings);
   const toggle = useKeyedAction(t("未能更改启用状态，请重试。", "Could not change the Agent status. Try again."));
@@ -73,16 +72,16 @@ export function AgentsModule({
   return (
     <>
       <SettingsSection title="Agent"
-        status={loading && !agents.length && <Spinner size="sm" aria-label={t("加载中", "Loading")} />}
+        status={loading && !orderedAgents.length && <Spinner size="sm" aria-label={t("加载中", "Loading")} />}
         action={(
-          <Button variant="secondary" size="sm" isDisabled={!connected || !agents.length} onPress={() => editAgent()}>
+          <Button variant="secondary" size="sm" isDisabled={!connected || !orderedAgents.length} onPress={() => editAgent()}>
             <KuloIcon name="add" size={16} />{t("新建 Agent", "New Agent")}
           </Button>
         )}>
         {error && <StatusAlert status="danger" action={
           <Button variant="ghost" size="sm" isDisabled={loading || !connected} onPress={() => void reload()}>{t("重试", "Retry")}</Button>
         }>{error}</StatusAlert>}
-        {agents.length > 0 && (
+        {orderedAgents.length > 0 && (
           <SettingsTable ariaLabel="Agent" busy={loading || changing} contentClassName="kulo-agents-table" columns={<TableCols cols={[
             ["name", t("名称", "Name"), "primary", true], ["model", t("模型", "Model"), "model"],
             ["enabled", t("启用", "Enable"), "toggle"], ["actions", t("操作", "Actions"), "actions"],

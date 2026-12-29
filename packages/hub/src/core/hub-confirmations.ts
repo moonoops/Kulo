@@ -14,7 +14,8 @@ import { MAX_INLINE_TEXT_BYTES } from "../uploads.js";
 import { chatProjectScope } from "../chat-project-scope.js";
 import { submitAutomaticChatInputWithMeta } from "../chat-control.js";
 import { isHomeAssistantPreDispatchError, sanitizeServiceData } from "../connectors/home-assistant.js";
-import type { CustomizationCaller, KuloCustomizationService } from "../customization.js";
+import { applyCustomizationCard, checkCustomizationCard, ensureCard } from "./hub-confirmation-cards.js";
+export { customizationToolsHost } from "./hub-confirmation-cards.js";
 import { buildHostActionResultDraft } from "../hub-host-actions.js";
 import { canAnswerWorkerPermission } from "../scheduler-relay.js";
 import { submitStagedDecisionInTx } from "../staged-review.js";
@@ -43,13 +44,11 @@ const BG = BACKGROUND_CONTEXT;
 const MANUAL_TOOLS: Record<string, readonly string[]> = {
   host_action: ["kulo_host_action_decide"], external_permission: ["kulo_external_permission"],
   ticket_decision: ["kulo_ticket_ask_user"], staged_apply: ["kulo_apply_staged_changes"],
-  customization_validate: ["kulo_customization"],
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 const isAcpMainBrain = (rt: HubRuntime) => P.isMainBrainProviderId(rt._rt.settingsStore.get().model?.mainBrain?.provider);
 const warnSkip = (label: string, err: unknown) => console.warn(`[KuloConfirmation] ${label}`, err instanceof Error ? err.message : String(err));
-const injectTools = (rt: HubRuntime, cid: number, tools: string[]) => rt.harness.commit((tx) => injectEventToolsInTx(tx, cid, tools), BG);
 
 const runHa = async (work: () => Promise<unknown>, fallbackError: string) => {
   try {
@@ -145,26 +144,6 @@ export async function executeAssistantPendingAction(rt: HubRuntime, action: P.As
   }
 }
 
-async function ensureCard(
-  rt: HubRuntime,
-  opts: {
-    cid: number; callId: string; kind: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["kind"];
-    fp: string; built: { input: P.UiCardInput; logicalIds: readonly string[] };
-    payload: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["payload"];
-    ticketId?: string; topicId?: string; supersedeTicketWait?: boolean;
-    preBindInTx?: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["preBindInTx"];
-    bindInTx?: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["bindInTx"];
-  },
-  ctx: Context = BG,
-) {
-  const topicId = opts.topicId ?? (await rt.harness.snapshot(KuloStateDoc, ctx))?.conversationToTopic?.[String(opts.cid)];
-  return (await rt.actionConfirmations.ensurePendingCard({
-    conversationId: opts.cid,
-    ...compact({ topicId, ticketId: opts.ticketId, supersedeTicketWait: opts.supersedeTicketWait, preBindInTx: opts.preBindInTx, bindInTx: opts.bindInTx }),
-    callId: opts.callId, kind: opts.kind, fingerprint: opts.fp, cardInput: opts.built.input, logicalIds: opts.built.logicalIds, payload: opts.payload,
-  }, ctx)).confirmation;
-}
-
 export async function waitBriefly(work: Promise<unknown>, ms: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -175,25 +154,6 @@ export async function waitBriefly(work: Promise<unknown>, ms: number): Promise<v
   } finally {
     if (timer) clearTimeout(timer);
   }
-}
-
-export async function confirmCustomizationValidate(
-  rt: HubRuntime, sid: string, api: { conversationId: unknown; callId: string },
-  caller: CustomizationCaller, service: KuloCustomizationService,
-) {
-  if (!caller.canModify) return undefined;
-  const s = (await service.status(caller)).session;
-  if (!s || s.id !== sid || s.status === "pending" || !s.changedFiles?.length) return undefined;
-  const cid = Number(api.conversationId), fp = AC.customizationValidateFingerprint(s.id, s.revision, s.changedFiles);
-  if ((await rt.actionConfirmations.lookup(cid, "customization_validate", fp))?.status === "approved") return undefined;
-  const c = await ensureCard(rt, {
-    cid, callId: api.callId, kind: "customization_validate", fp, built: AC.buildCustomizationConfirmCard(s.summary, s.changedFiles),
-    payload: { kind: "customization_validate", sessionId: s.id, revision: s.revision, summary: s.summary, changedFiles: [...s.changedFiles] },
-  });
-  return {
-    status: "awaiting_user_confirmation", cardId: c.cardId, sessionId: s.id, revision: s.revision, changedFiles: s.changedFiles,
-    message: "界面源码定制需要用户在聊天卡片中点击确认后才会执行构建与下次启动替换。已展示确认卡片，请简短告知用户并结束当前轮次。",
-  };
 }
 
 export async function handleExternalAgentPermission(
@@ -361,10 +321,10 @@ const isPreDispatchTicketRejection = (err: unknown): boolean =>
   && (err.status === 403 || err.status === 404 || err.status === 409)
   && (err as { code?: unknown }).code !== "request_intent_conflict";
 
-export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Promise<P.UiActionReceipt> {
+export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput, approverPrincipalId?: string): Promise<P.UiActionReceipt> {
   const card = await rt.uiCards.get(input.cardId);
   if (!card) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
-  if (card.cardId.startsWith("uic_service_")) return rt._rt.specialists.cards.submit(input, card);
+  if (card.cardId.startsWith("uic_service_")) return rt._rt.specialists.cards.submit(input, card, approverPrincipalId);
   const modelCfg = rt._rt.settingsStore.get().model;
   if (!isNativeInputCard(input.cardId) && !modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
@@ -394,6 +354,8 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   if (isNativeInputCard(input.cardId)) return submitNativeInput(rt.uiCards, card, input);
   if (!directStop) {
     const logical = request ? request.actionMap[input.actionId] : undefined;
+    if (request?.kind === "customization_validate" && card.status === "ready" && logical === "confirm")
+      await checkCustomizationCard(rt, request, cid);
     if (request && logical === "manual") {
       const p = request.payload, ticketId = "ticketId" in p ? p.ticketId : undefined, tools = MANUAL_TOOLS[p.kind] ?? [];
       const runManual = async () => {
@@ -505,20 +467,42 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
       }
     }
     let resolvedInTx: AC.PendingActionConfirmation | undefined;
-    return rt.uiCards.submit(input, { conversationId: cid }, {
+    let applySettings: (() => Promise<void>) | undefined;
+    const owner = request?.kind === "settings_update" && logical === "confirm" &&
+      await rt.uiCards.canSubmitPreflight(input, { conversationId: cid }) === "ready"
+      ? await rt.settingsAssistant.reviewMainSettings(cid, request) : undefined;
+    const receipt = await rt.uiCards.submit(input, { conversationId: cid }, {
       beforeConversationSubmit: async (tx, ctx) => {
         if (request?.payload.kind === "staged_apply") {
           const stagedOut = await submitStagedDecisionInTx(tx, request, ctx.card.cardId, ctx.action.id);
           if (stagedOut) return stagedOut;
         }
         if (request) {
-          resolvedInTx = await rt.actionConfirmations.resolveFromUiSubmitInTx(tx, ctx.card.cardId, ctx.action.id, ctx.values);
-          if (resolvedInTx?.payload.kind === "customization_validate" && resolvedInTx.status === "approved") {
-            await injectEventToolsInTx(tx, cid, ["kulo_customization"]);
+          const declined = owner?.approved === false;
+          const choice = declined ? ctx.card.actions.find(a => a.kind === "cancel")?.id : ctx.action.id;
+          if (!choice) throw new UiCardError("settings_request_expired", "设置请求已失效，请重新发起。", 409);
+          resolvedInTx = await rt.actionConfirmations.resolveFromUiSubmitInTx(tx, ctx.card.cardId, choice, ctx.values);
+          if (request.kind === "settings_update") {
+            if (!resolvedInTx) throw new UiCardError("settings_request_expired", "设置请求已失效，请重新发起。", 409);
+            applySettings = await rt.settingsAssistant.decideMainSettings(tx, cid, resolvedInTx, owner);
+            if (declined) return { settledLocally: true, cancelled: true, resultSummary: "本机已取消，未修改设置" };
+            return { settledLocally: true, resultSummary: !applySettings ? "已拒绝" :
+              request.payload.kind === "settings_update" && !request.payload.proposal.block ? "已确认 Skill 修改" :
+                request.payload.kind === "settings_update" && request.payload.proposal.review?.registration ? "已确认注册申请" : "已修改设置" };
+          }
+          if (request.kind === "customization_validate") {
+            if (!resolvedInTx || resolvedInTx.payload.kind !== "customization_validate")
+              throw new UiCardError("customization_review_expired", "界面定制请求已失效。", 409);
+            return { settledLocally: true, resultSummary: resolvedInTx.status === "denied" ? "已拒绝" :
+              "已请求本机确认，尚未执行" };
           }
         }
       },
       afterSubmitBeforeAcpTurn: async (receipt) => {
+        if (request?.kind === "settings_update") {
+          if (applySettings && resolvedInTx) await runDispatched(rt, resolvedInTx.id, "Settings completion", "设置更新结果待核对", applySettings);
+          return;
+        }
         if (request?.payload.kind === "staged_apply" && receipt.status === "cancelled") {
           if (!receipt.deduplicated) await Promise.resolve(rt._broadcastTickets(BG)).catch(() => {});
           return;
@@ -526,6 +510,11 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
         await applyResolvedConfirmation(rt, receipt, cid, request, resolvedInTx);
       },
     });
+    if (request?.kind === "customization_validate" && receipt.status === "submitted") {
+      const latest = await rt.uiCards.get(receipt.cardId);
+      if (latest) return { ...receipt, revision: latest.revision, card: latest };
+    }
+    return receipt;
   }
   const { ticketId, reason } = directStop;
   return rt._rt.delivery.queueTicket(ticketId, async () => {
@@ -674,8 +663,8 @@ async function applyResolvedConfirmation(
     await runDispatched(rt, res.id, "Staged apply execution skipped", "应用暂存更改失败",
       () => rt.applyStagedChanges({ expectedRunEpoch: p.runEpoch, expectedDigest: p.expectedDigest, commandId: p.commandId, ticketId: p.ticketId, paths: p.paths, allowConflicts: p.allowConflicts, originConversationId: cid }),
       (e) => ((e as { code?: unknown })?.code === "staged_conflict" || (e as { code?: unknown })?.code === "env_offline" ? "failed_pre_dispatch" : "unknown"));
-  } else if (p.kind === "customization_validate" && !resolvedInTx) {
-    await injectTools(rt, cid, ["kulo_customization"]);
+  } else if (p.kind === "customization_validate" && resolvedInTx?.selectedChoiceId === "confirm") {
+    await applyCustomizationCard(rt, res, cid, receipt.cardId);
   }
 }
 
@@ -701,6 +690,8 @@ export async function reconcileDispatchedConfirmations(rt: HubRuntime, ctx: Cont
             }
           }
         }
+      } else if (p.kind === "customization_validate" && rec.cardId) {
+        await rt.uiCards.finishConfirmation(rec.cardId, "操作期间服务重启，结果待核对，未自动重试。");
       } else if (p.kind === "staged_apply" || p.kind === "external_permission") {
         await rt.steerTicket({
           ticketId: p.ticketId, commandId: cmdId, internalResume: true,

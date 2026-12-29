@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { parseArgs, promisify } from "node:util";
+import { restoreMacApplication } from "./mac-rescue.js";
 import { RecoveryManager } from "./manager.js";
+import { inspectRuntime } from "./runtime-inspection.js";
 import {
   fail, HASH_RE, isPlainFile, isStr, readJson, recoverCustomizationExecutions,
   RecoveryError, redact, sha256, withReadFd,
 } from "./manifest.js";
 
 const runExec = promisify(execFile), BIN = "macos-worker-cleanup";
-const HELP = "kulo-rescue <inspect|versions|rollback|export|gc|safe-mode|cleanup> --data-dir <dir> [--json]\n";
+const HELP = "kulo-rescue <inspect|versions|rollback|export|gc|safe-mode|cleanup|restore-app> --data-dir <dir> [--json]\nrestore-app --backup <path> [--apply]\n";
 const META_KEYS = new Set(["formatVersion", "file", "sha256"]), SCOPE_RE = /^[a-z0-9.-]{24,160}$/;
-const STR_OPTS = ["data-dir", "release", "output", "shell-version"] as const;
+const STR_OPTS = ["data-dir", "release", "output", "shell-version", "backup"] as const;
 const CLI_OPTS = {
   help: { type: "boolean" as const, short: "h" }, json: { type: "boolean" as const }, apply: { type: "boolean" as const },
   ...Object.fromEntries(STR_OPTS.map((k) => [k, { type: "string" as const }])),
@@ -52,7 +54,7 @@ export async function runRecoveryCli(args: readonly string[]): Promise<{ exitCod
     catch { return fail("invalid_arguments", "参数无效。"); }
     const v = parsed.values;
     if (v.help) return { exitCode: 0, output: HELP };
-    const [dataDirOpt, releaseOpt, outputOpt, shellVer] = STR_OPTS.map((k) => {
+    const [dataDirOpt, releaseOpt, outputOpt, shellVer, backupOpt] = STR_OPTS.map((k) => {
       const val = v[k];
       if (typeof val === "string" && (!val || val.startsWith("--"))) fail("invalid_arguments", "参数不完整。");
       return typeof val === "string" ? val : undefined;
@@ -71,7 +73,11 @@ export async function runRecoveryCli(args: readonly string[]): Promise<{ exitCod
     const insp = await mgr.inspect();
     let exitCode = 0;
     const cmds: Record<string, () => Promise<unknown>> = {
-      inspect: async () => insp,
+      "restore-app": async () => {
+        if (!backupOpt || !dataDirOpt || shellVer || releaseOpt || outputOpt) fail("invalid_arguments", "请明确提供备份路径和数据目录。");
+        return restoreMacApplication(dataDir, backupOpt, v.apply === true);
+      },
+      inspect: async () => ({ ...insp, runtime: await inspectRuntime(dataDir, insp) }),
       versions: async () => ({
         current: insp.current?.id ?? null, pending: insp.pending?.id ?? null,
         history: insp.history.map((r) => r.id), releases: insp.releases, warnings: insp.warnings,
@@ -99,7 +105,7 @@ export async function runRecoveryCli(args: readonly string[]): Promise<{ exitCod
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const res = await runRecoveryCli(process.argv.slice(2));
   (res.exitCode ? process.stderr : process.stdout).write(res.output);
   process.exitCode = res.exitCode;

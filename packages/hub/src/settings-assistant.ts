@@ -2,14 +2,19 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { AgentDoc, defineExtension, section, type Conversation, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
+import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { defineJsonTool, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
-import type { LocalModelRegisterRequest } from "./model-configuration.js";
+import { localModelRegistration, type LocalModelRegisterRequest } from "./model-configuration.js";
 import { buildSettingsAssistantPrompt } from "./prompts/surfaces.js";
 import { clonePlain as cp } from "./provider-connections.js";
 import { SETTINGS_ASSISTANT_MAX_TURNS } from "./run-health-policy.js";
 import * as ACT from "./settings-assistant-actions.js";
+import { settingsFingerprint, type SettingsDecision } from "./settings-owner.js";
+import { checkReview, decideMainSettings, mainSettingsKey, reviewMainSettings, reviewSettingsChange, SETTINGS_APPROVAL_MS, settingsProposalId, showMainSettingsCard } from "./settings-assistant-approval.js";
+import { PendingWorkspaceReviews, type WorkspaceProposal } from "./settings-assistant-workspace.js";
+import { bindSkillReview, type SkillReviewInput } from "./settings-assistant-skills.js";
 import * as CX from "./settings-client-context.js";
 import {
   isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted, parseSettingsTopicConversationId,
@@ -55,6 +60,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
   readonly #clients = new Map<string, ClientSlot>();
   readonly #topicClients = new Map<string, string>();
   readonly #q = new SerialQueue();
+  readonly #workspaceReviews = new PendingWorkspaceReviews();
   readonly #titles: CX.SettingsTitleRunner;
   #conv: Conversation | null = null;
   #obs: CX.SettingsConversationObservation | null = null;
@@ -73,6 +79,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
   #rt = (): ACT.ActionRuntime => ({
     host: this.#h, closed: () => this.#closed, emit: () => this.#emit(),
     client: (cid) => this.#clients.get(cid)?.ctx, resolveMainClient: (id) => this.#resolveMainChatClient(id),
+    principal: cid => this.#clients.get(cid)?.principal,
     capabilityContext: () => this.capabilityContext(), assertWritable: (b, cid) => this.#assertWritable(b, cid),
     recordRevs: (s, m, id, e) => this.#recordRevs(s, m, id, e),
   });
@@ -85,6 +92,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
   updateContext(context: P.SettingsAssistantContext, auth?: { isLocalDisplay?: boolean; principalId?: string }) {
     const next = CX.validateSettingsContextInput(context);
     const prev = this.#clients.get(next.clientId);
+    if (prev?.principal && auth?.principalId && prev.principal !== auth.principalId) this.#workspaceReviews.revoke(next.clientId);
     this.#clients.set(next.clientId, {
       ctx: next, local: auth?.isLocalDisplay !== undefined ? auth.isLocalDisplay : prev?.local, principal: auth?.principalId ?? prev?.principal,
     });
@@ -92,11 +100,14 @@ export class SettingsAssistant implements DeviceAssistantHost {
   noteTopicClient = (tid: string, cid: string) => void (tid && cid && this.#clients.has(cid) && this.#topicClients.set(tid, cid));
   forgetContext(cid: string) {
     this.#clients.delete(cid);
+    this.#workspaceReviews.revoke(cid);
     for (const [t, c] of this.#topicClients) if (c === cid) this.#topicClients.delete(t);
   }
   refreshIfConversation = async (convId: number) => void (!this.#closed && Number(this.#conv?.id) === convId && await this.#emit());
   async close() {
     this.#closed = true;
+    this.#h.owner?.close();
+    this.#workspaceReviews.clear();
     this.#obs?.detach();
     this.#obs = null;
     await this.#titles.close();
@@ -307,6 +318,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
         await assertIdle(t);
       }
       const titleConvId = await this.#commitDoc((s) => ACT.applySessionTransition(s, kind, id!, topic!, exp, reqId));
+      if (active && (kind !== "select" || cur?.conversationId !== id)) this.#workspaceReviews.clear();
       if (kind === "delete") this.#titles.cancel(id!, titleConvId);
       await (active ? this.#watchSelected() : this.#emit());
     });
@@ -443,6 +455,41 @@ export class SettingsAssistant implements DeviceAssistantHost {
     const ctx = await this.capabilityContext();
     return this.#q.run(() => ACT.runWorkspaceAction(this.#rt(), ctx.clientId, cmdId, title, changes, run, op, undo));
   }
+  proposeWorkspace(input: WorkspaceProposal) {
+    return this.#q.run(async () => this.#workspaceReviews.propose(this.#rt(), await this.capabilityContext(), input, this.#redact));
+  }
+  async proposeMainSkillChange(conversationId: number, input: SkillReviewInput) {
+    if (!this.#h.skills || !await this.#isMainChat(conversationId)) throw new Error("请在主对话中申请管理 Skill。");
+    const prior = await this.#existingAction(mainSettingsKey(conversationId, input.commandId), true);
+    if (prior) return { status: prior.status === "pending" ? "awaiting_user_confirmation" : prior.status };
+    const { title, changes, change } = await bindSkillReview(this.#h.harness, this.#h.skills, input);
+    const view = CX.makeSettingsActionView(input.commandId, title, changes.map(this.#redact), {
+      fromMainChat: true, requiresConfirmation: true,
+      description: `当前 Hub · Skill 目录 v${change.expectedRevision} · 15 分钟内确认有效`,
+    });
+    const { card } = await showMainSettingsCard(this.#h, {
+      view, revision: change.expectedRevision, review: { conversationId, expiresAt: Date.now() + SETTINGS_APPROVAL_MS, skill: change },
+    });
+    if (!card) throw new Error("未能展示 Skill 确认卡，请在设置页操作。");
+    return { status: "awaiting_user_confirmation", cardId: card.cardId };
+  }
+  proposeAgentConnection(
+    id: string, changes: string[], run: (revision: number, checkAuthority: () => void) => Promise<unknown>, conversationId: number,
+    target: object,
+  ) {
+    return this.#q.run(async () => {
+      const context = await this.configurationContext("workers", conversationId);
+      const revision = this.#h.settings().blocks.roles.revision;
+      return this.#workspaceReviews.propose(this.#rt(), context, {
+        commandId: id, operation: { connection: target }, title: "连接外部 Agent", changes, revision,
+        run: async checkAuthority => {
+          await this.configurationContext("workers", conversationId);
+          if (this.#h.settings().blocks.roles.revision !== revision) throw new Error("连接设置已更新，请重新发起操作。");
+          return run(revision, checkAuthority);
+        },
+      }, this.#redact);
+    });
+  }
   proposeAppearanceCustomization(input: P.AppearanceCustomization, cmdId: string) {
     return this.#once(cmdId, async () => {
       const cust = P.validateAppearanceCustomization(input);
@@ -487,7 +534,12 @@ export class SettingsAssistant implements DeviceAssistantHost {
     } else Object.assign(doc.observedRevisions, entries);
   }
   async #isMainChat(callerConvId?: number) {
-    if (callerConvId === undefined || isActiveSettingsConversation(callerConvId, await this.#snap())) return false;
+    if (callerConvId === undefined) return false;
+    const doc = await this.#snap();
+    if (isActiveSettingsConversation(callerConvId, doc)) {
+      if (doc?.conversationId !== callerConvId) throw new Error("设置对话已切换，请重新发起操作。");
+      return false;
+    }
     const s = await this.#h.harness.snapshot(KuloStateDoc, BG);
     if (!isOrchestratorConversation(callerConvId as ConversationId, s)) throw new Error("只有主模型或设置会话可以访问全局设置。");
     if (s?.topics?.[s.conversationToTopic?.[String(callerConvId)] ?? "root"]?.deletedAt) throw new Error("会话已删除。");
@@ -496,6 +548,16 @@ export class SettingsAssistant implements DeviceAssistantHost {
   async read(sectionName = "current", callerConvId?: number) {
     const fromMain = await this.#isMainChat(callerConvId);
     return ACT.readSettingsSection(this.#rt(), sectionName, fromMain, fromMain ? undefined : await this.#turn(), callerConvId);
+  }
+  async readAction(id: string, cid: number) {
+    const main = await this.#isMainChat(cid), snap = await this.#snap();
+    const record = main ? snap?.mainActions?.[mainSettingsKey(cid, id)]
+      : snap?.conversationId === cid ? snap.actions.find(a => a.view.id === id) : undefined;
+    if (!record) return { status: "unavailable" };
+    const view = "view" in record ? ACT.resolveDeviceActionView(record, this.#h.deviceController?.()) : record;
+    if (view.kind !== "settings") return { status: "unavailable" };
+    const error = view.status === "pending" ? record.reviewError : view.status === "failed" ? view.error : undefined;
+    return compact({ status: view.status, error: error && this.#redact(error) });
   }
   async promptContext(context?: P.SettingsAssistantContext) {
     const active = context ?? (await this.#turn());
@@ -508,52 +570,69 @@ export class SettingsAssistant implements DeviceAssistantHost {
     const ctx = await this.#turn();
     return { promptContext: await this.promptContext(ctx), module: ctx.module };
   };
-  async #commitBlock(
+  reviewMainSettings(cid: number, request: Parameters<typeof reviewMainSettings>[2]) {
+    return reviewMainSettings(this.#h, cid, request);
+  }
+  decideMainSettings(tx: CX.SettingsTx, cid: number, request: Parameters<typeof decideMainSettings>[3], owner?: SettingsDecision) {
+    return decideMainSettings(this.#h, tx, cid, request, block => this.#assertWritable(block), owner);
+  }
+  async #proposeBlock(
     block: P.SettingsBlockName, cmdId: string, fromMain: boolean, callerConvId: number | undefined, cid: string | undefined,
-    mutate: (s: SettingsAssistantState, doc: KuloDurableSettings) => { expectedRev: number; next: unknown; keys: string[]; title: string; changes?: string[]; noop?: P.SettingsAssistantAction },
+    mutate: (s: SettingsAssistantState, doc: KuloDurableSettings) => { expectedRev: number; next?: unknown; keys: string[]; title?: string; changes?: string[]; noop?: P.SettingsAssistantAction; registration?: LocalModelRegisterRequest },
   ): Promise<P.SettingsAssistantAction> {
-    let applied: KuloDurableSettings | undefined;
+    let proposal: StoredAction | undefined;
     const view = await this.#commitDoc(async (s, tx) => {
-      const dup = fromMain ? s.mainActions?.[cmdId] : s.actions.find((a) => a.view.id === cmdId)?.view;
-      if (dup) return cp(dup);
-      if (!fromMain) this.#assertWritable(block, cid);
+      const source = fromMain ? callerConvId : s.conversationId;
+      if (!source || (callerConvId !== undefined && source !== callerConvId)
+          || (!fromMain && (!cid || s.turnContext?.clientId !== cid))) throw new Error("设置对话已切换，请重新发起操作。");
+      this.#assertWritable(block, cid);
       const doc = await tx.doc(KuloSettingsDoc);
       const res = mutate(s, doc);
       if (res.noop) return res.noop;
       const before = Object.fromEntries(res.keys.map((k) => [k, CX.readNestedField(doc[block], k) ?? null]));
-      applySettingsBlockUpdate(doc, block, res.expectedRev, res.next);
-      this.#recordRevs(s, fromMain, callerConvId, { [block]: doc.revisions[block] });
-      const after = Object.fromEntries(res.keys.map((k) => [k, CX.readNestedField(doc[block], k) ?? null]));
+      const preview = cp(doc);
+      if (!res.registration) applySettingsBlockUpdate(preview, block, res.expectedRev, res.next);
+      const after = Object.fromEntries(res.keys.map((k) => [k, CX.readNestedField(preview[block], k) ?? null]));
+      const id = await settingsProposalId(tx, source, cmdId, { block, after,
+        registration: res.registration && { ...res.registration, commandId: undefined } });
+      const dup = fromMain ? s.mainActions?.[mainSettingsKey(source, id)] : s.actions.find(a => a.view.id === id)?.view;
+      if (dup) return cp(dup);
+      const changes = (res.changes ?? res.keys.map((k) => ACT.formatSettingsChangeLine(block, doc.roles, k, before[k], after[k])));
+      if (res.changes && after.thinkingLevel !== before.thinkingLevel) {
+        changes.push(ACT.formatSettingsChangeLine(block, doc.roles, "thinkingLevel", before.thinkingLevel, after.thinkingLevel));
+      }
+      if (changes.some(c => c.length > 300)) throw new Error("修改明细过长，请在设置页逐项检查后保存。");
+      const target = block === "model" ? "模型设置" : block === "executor" ? "执行设置" : "显示设置";
       const actionView = CX.makeSettingsActionView(
-        cmdId, res.title, res.changes ?? res.keys.map((k) => ACT.formatSettingsChangeLine(block, doc.roles, k, before[k], after[k])),
-        { status: "applied", canUndo: !fromMain },
+        cmdId, res.title ?? `修改${target}`, changes.map(c => this.#redact(c)),
+        { requiresConfirmation: true, clientId: cid, fromMainChat: fromMain || undefined,
+          description: `当前 Hub · ${target} v${res.expectedRev} · 15 分钟内确认有效` },
       );
-      if (fromMain) {
-        s.mainActions ??= {};
-        s.mainActions[cmdId] = actionView;
-      } else s.actions.push({ view: actionView, block, before, after, revision: doc.revisions[block] });
-      applied = cp(doc) as KuloDurableSettings;
+      proposal = cp({ view: actionView, block, before, after, revision: res.expectedRev,
+        review: compact({ conversationId: source, expiresAt: Date.now() + SETTINGS_APPROVAL_MS,
+          principal: cid ? this.#clients.get(cid)?.principal : undefined, registration: res.registration }) });
+      if (!fromMain) s.actions.push(proposal);
       return cp(actionView);
     });
-    if (applied) await this.#h.applied(applied);
+    if (fromMain && proposal) await showMainSettingsCard(this.#h, proposal);
     if (!fromMain) await this.#emit();
     return view;
   }
-  async update(block: P.SettingsBlockName, rawChanges: string, title: string, cmdId: string, callerConvId?: number) {
+  async update(block: P.SettingsBlockName, rawChanges: string, _title: string, cmdId: string, callerConvId?: number) {
     const fromMain = await this.#isMainChat(callerConvId);
-    return this.#once(cmdId, async () => {
+    return this.#once(fromMain ? mainSettingsKey(callerConvId!, cmdId) : cmdId, async () => {
       const changes = ACT.parseSettingsUpdateChanges(block, rawChanges);
       const ctx = fromMain ? undefined : await this.#turn();
       this.#assertWritable(block, ctx?.clientId);
       return this.#q.run(async () => {
         const ms = this.#h.settings().blocks.model;
         if (block === "model") ACT.validateSettingsModelChange(changes, ms.value, await this.#h.providers());
-        return this.#commitBlock(block, cmdId, fromMain, callerConvId, ctx?.clientId, (s, doc) => {
+        return this.#proposeBlock(block, cmdId, fromMain, callerConvId, ctx?.clientId, (s, doc) => {
           const expectedRev = fromMain ? s.mainObservedRevisions?.[String(callerConvId)]?.[block] : s.observedRevisions[block];
           if (expectedRev === undefined) throw new Error("请先读取相关设置再修改。");
           const next = cp(doc[block]) as unknown as Record<string, unknown>;
           for (const [k, v] of Object.entries(changes)) CX.assignNestedField(next, k, v);
-          return { expectedRev, next, keys: Object.keys(changes), title };
+          return { expectedRev, next, keys: Object.keys(changes) };
         });
       });
     }, fromMain);
@@ -562,9 +641,13 @@ export class SettingsAssistant implements DeviceAssistantHost {
     return this.#once(cmdId, async () => {
       const ctx = await this.#turn();
       this.#assertWritable("model", ctx.clientId);
-      return this.#commitAction(cmdId, async (_s, tx) => {
+      return this.#commitAction(cmdId, async (s, tx) => {
         this.#assertWritable("model", ctx.clientId);
-        return ACT.buildRemoveConnectionAction(await tx.doc(KuloSettingsDoc), providerId, cmdId);
+        const principal = this.#clients.get(ctx.clientId)?.principal;
+        if (!principal || !s.conversationId || s.turnContext?.clientId !== ctx.clientId) throw new Error("请重新发起移除连接。");
+        const proposal = ACT.buildRemoveConnectionAction(await tx.doc(KuloSettingsDoc), providerId, cmdId);
+        proposal.review = { principal, conversationId: s.conversationId, expiresAt: Date.now() + SETTINGS_APPROVAL_MS };
+        return proposal;
       });
     });
   }
@@ -577,13 +660,13 @@ export class SettingsAssistant implements DeviceAssistantHost {
       resolve: this.#h.resolveModelMetadata, refresh: this.#h.refreshModelMetadata, redact: this.#redact,
     });
   }
-  calibrateModels(rawUpdates: string, title: string | undefined, cmdId: string) {
+  calibrateModels(rawUpdates: string, _title: string | undefined, cmdId: string) {
     return this.#once(cmdId, async () => {
       const ctx = await this.#turn();
       this.#assertWritable("model", ctx.clientId);
       const updates = ACT.parseModelCalibrationUpdates(rawUpdates, this.#redact);
       const catalog = await this.#h.providers();
-      return this.#q.run(() => this.#commitBlock("model", cmdId, false, undefined, ctx.clientId, (s, doc) => {
+      return this.#q.run(() => this.#proposeBlock("model", cmdId, false, undefined, ctx.clientId, (s, doc) => {
         const expectedRev = s.observedRevisions.model;
         if (expectedRev === undefined) throw new Error("请先读取模型配置或查询模型目录后再执行校准。");
         if (doc.revisions.model !== expectedRev) throw new Error("模型设置已被其他操作修改，请重新读取后再校准。");
@@ -591,14 +674,14 @@ export class SettingsAssistant implements DeviceAssistantHost {
         const { touchedKeys, changes, changedProviders, changedModels } = ACT.applyCalibrationUpdatesToModelConfig(next, updates, catalog, this.#h.isOfficialNativeSearchAllowed);
         if (!changes.length) {
           return {
-            expectedRev, next, keys: [], title: "",
-            noop: CX.makeSettingsActionView(cmdId, title?.trim() || "模型配置无需调整", ["所选模型的当前参数已与目标配置一致，无需修改。"], { status: "applied" }),
+            expectedRev, next, keys: [],
+            noop: CX.makeSettingsActionView(cmdId, "模型配置无需调整", ["所选模型的当前参数已与目标配置一致，无需修改。"], { status: "applied" }),
           };
         }
         return {
           expectedRev, next, keys: [...touchedKeys],
-          title: title?.trim() || `已校准模型配置（${changedProviders.size} 个连接 · ${changedModels} 个模型）`,
-          changes: changes.map((l) => this.#redact(l).slice(0, 300)),
+          title: `校准模型配置（${changedProviders.size} 个连接 · ${changedModels} 个模型）`,
+          changes,
         };
       }));
     });
@@ -607,13 +690,21 @@ export class SettingsAssistant implements DeviceAssistantHost {
     if (!this.#h.registerLocalModel) throw new Error("当前环境不支持本地模型直连注册。");
     for (const { ctx: c } of this.#clients.values())
       if (c.active && c.module === "models" && c.hasUnsavedChanges) throw new Error("模型设置页有尚未保存的修改，请先保存或放弃修改后再注册本地模型。");
-    const reg = await this.#h.registerLocalModel(input, signal);
+    signal?.throwIfAborted();
     const fromMain = await this.#isMainChat(callerConvId);
-    await this.#commitDoc((s) => {
-      s.observedRevisions.model = reg.settingsRevision;
-      if (fromMain) this.#recordRevs(s, true, callerConvId, { model: reg.settingsRevision });
-    });
-    return reg;
+    const cid = fromMain ? undefined : (await this.#turn()).clientId;
+    const reg = localModelRegistration(input);
+    return this.#q.run(() => this.#proposeBlock("model", input.commandId, fromMain, callerConvId, cid, (_s, doc) => ({
+      expectedRev: doc.revisions.model, registration: reg, title: "注册本地模型连接", keys: [],
+      changes: [
+        `${reg.name} · ${reg.api} · ${reg.baseUrl}`,
+        reg.providerId ? `更新连接 ${reg.providerId}` : "按地址更新或新增本地连接",
+        ...(reg.modelIds?.length ? reg.modelIds.map(id => `模型 ${id}`) : ["添加该地址发现的对话模型"]),
+        reg.verifyModelId ? `连接测试 ${reg.verifyModelId}` : "检查模型列表，无法发现时测试首个指定模型",
+        ...(reg.setDefaultModelId ? [`设为默认模型 ${reg.setDefaultModelId}`] :
+          !doc.model.defaultModel && !doc.model.mainBrain ? ["首个对话模型将设为默认模型"] : []),
+      ],
+    })));
   }
   async clientAction(
     kind: "appearance" | "navigate", values: Pick<P.SettingsAssistantAction, "appearance" | "module" | "intent">, cmdId: string, callerConvId?: number,
@@ -640,12 +731,53 @@ export class SettingsAssistant implements DeviceAssistantHost {
       return { view: ACT.buildClientActionView(kind, values, cmdId, target.clientId, fromMain, prevApp) };
     });
   }
-  async decide(actionId: string, decision: P.SettingsAssistantDecision, clientId: string, error?: string, expectedTopicId?: string | null) {
+  async decide(actionId: string, decision: P.SettingsAssistantDecision, clientId: string, error?: string, expectedTopicId?: string | null, principal?: string) {
     if (!["confirm", "reject", "undo", "client-applied", "client-failed"].includes(decision)) throw new Error("无效的操作决定。");
-    await this.#q.run(async () => {
+    const read = async () => {
       const snap = await this.#snap();
+      const client = this.#clients.get(clientId);
+      if (principal !== undefined && client?.principal !== principal)
+        throw new Error("设置窗口的登录身份已变化，请回到原窗口操作。");
       if (expectedTopicId !== undefined && decision !== "client-applied" && decision !== "client-failed") assertExpectedTopic(snap, expectedTopicId);
-      await ACT.executeSettingsDecision(this.#rt(), snap?.actions.find((i) => i.view.id === actionId), actionId, decision, clientId, error);
+      const action = snap?.actions.find(i => i.view.id === actionId);
+      const view = action?.view;
+      if (this.#h.owner && action && view?.kind === "settings" &&
+          ((decision === "confirm" && (view.status === "pending" || (view.clientOperation && view.status === "submitted")))
+            || (decision === "undo" && view.status === "applied" && view.canUndo))) {
+        if (this.#closed || !client || view.historical || (view.clientId && view.clientId !== clientId)
+          || (action.review?.principal && action.review.principal !== client.principal))
+          throw new Error("请回到原设置窗口核对这次操作。");
+        if (action.review && decision === "confirm" && !action.cleanupPending)
+          checkReview(action, snap!.conversationId, client.principal);
+        return { action, review: true, conversationId: snap!.conversationId };
+      }
+      return { action, review: false };
+    };
+    const initial = this.#h.owner ? await read() : undefined;
+    const owner = initial?.review && initial.action && initial.conversationId != null
+      ? await reviewSettingsChange(this.#h, initial.action, initial.conversationId, decision === "undo") : undefined;
+    await this.#q.run(async () => {
+      const { action, review, conversationId } = await read();
+      const clientWillContinue = decision === "confirm" && action?.view.clientOperation;
+      if (review) {
+        if (!action || !owner || owner.fingerprint !== settingsFingerprint(action) || conversationId !== initial?.conversationId)
+          throw new Error("操作已变化，请在原设置窗口重新核对。");
+        if (!owner.approved) {
+          if (decision === "undo" || action.cleanupPending) return;
+          decision = "reject";
+        }
+      }
+      if (action?.review?.workspaceRef && action.view.status === "pending")
+        return this.#workspaceReviews.decide(this.#rt(), action, decision, clientId);
+      await ACT.executeSettingsDecision(this.#rt(), action, actionId, decision, clientId, error);
+      // A successful acknowledgement lets the client proceed with its own
+      // device transition. Dismissed and stale requests must not grant it.
+      if (clientWillContinue) {
+        const status = (await this.#snap())?.actions.find(a => a.view.id === actionId)?.view.status;
+        if (decision === "reject" || status === "rejected")
+          throw new KuloHttpError(409, "settings_owner_cancelled", "已取消切换设备。");
+        if (status !== "submitted") throw new Error("操作已失效，未授权切换设备。");
+      }
     });
   }
 }

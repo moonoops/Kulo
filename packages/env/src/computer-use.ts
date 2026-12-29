@@ -33,7 +33,19 @@ type BrowserSession = {
   world: string; refs: Set<string>; cleanupRequired: boolean; previewReady?: boolean; launchedOnce?: boolean; unexpectedRestarts: number;
   usingSysChrome?: boolean; profileDir?: string; autoConnect?: boolean; profileMode?: "persistent" | "ephemeral" | "auto_connect";
 };
-type DesktopSession = { app: string; windowId?: string; refs: Set<string> };
+type DesktopSession = { app: string; windowId?: string; refs: Set<string>; readOnlyReason?: string };
+
+// Only the owner may operate Kulo's own control surfaces. Bind this to
+// the observed application, never to a window title or a button's text.
+const OWNER_APPS = new Set(["kulo", "io.kulo.desktop", "kulo-owner-auth", "io.kulo.owner-auth"]);
+function desktopReadOnlyReason(requested: string, observed: unknown) {
+  if (typeof observed !== "string" || !observed.trim()) return "桌面快照没有标明实际应用，只能查看。";
+  const owner = [requested, observed].some(app => {
+    const name = app.trim().toLowerCase().split(/[\\/]/).filter(Boolean).at(-1);
+    return name && OWNER_APPS.has(name.replace(/\.(app|exe)$/, ""));
+  });
+  return owner ? "Kulo 和本人确认窗口只能查看。可提交变更建议，由本人核对并决定。" : undefined;
+}
 
 const BLOCKED_APPS = new Set(["messages", "信息", "消息", "com.apple.mobilesms", "com.apple.ichat", "mail", "邮件", "com.apple.mail"]);
 function isBlockedMacosDesktopApp(rawApp: string): boolean {
@@ -466,6 +478,7 @@ export class ComputerUseService {
     }
     if ("text" in req && Buffer.byteLength(req.text) > 10_000) return this.#err(req, "INVALID_INPUT", "Desktop text exceeds 10,000 bytes");
     const isSnap = action === "snapshot" || action === "wait", s = this.#d.get(sessionId);
+    if (!isSnap && s?.app === req.app && s.readOnlyReason) return this.#err(req, "DESKTOP_READ_ONLY", s.readOnlyReason);
     if (!isSnap && (!s || s.app !== req.app || !("ref" in req) || !s.refs.has(req.ref))) return this.#err(req, "REF_NOT_AUTHORIZED", "Take a fresh snapshot first");
     if (isSnap && !s && this.#d.size >= 16) return this.#err(req, "SESSION_LIMIT", "Close a desktop session first");
     let args: string[], input: string | undefined;
@@ -489,9 +502,12 @@ export class ComputerUseService {
       return native.failure;
     }
     if (isSnap) {
-      const id = asRecord(asRecord(native.data)?.window)?.id;
+      const snapshot = asRecord(native.data), readOnlyReason = desktopReadOnlyReason(req.app, snapshot?.app);
+      const id = asRecord(snapshot?.window)?.id;
       const windowId = typeof id === "string" && id.length > 0 && id.length <= 256 && !/[\x00-\x1f]/.test(id) ? id : undefined;
-      this.#d.set(sessionId, { app: req.app, ...defined({ windowId }), refs: desktopRefs(native.data) });
+      this.#d.set(sessionId, { app: req.app, ...defined({ windowId, readOnlyReason }),
+        refs: readOnlyReason ? new Set<string>() : desktopRefs(snapshot) });
+      if (readOnlyReason) native.data = { ...snapshot, readOnly: true, reason: readOnlyReason };
     }
     this.#pv.changed({ tool: "desktop", sessionId });
     return this.#ok(req, isSnap ? native.data : { actionAccepted: true, observationRequired: true });

@@ -336,6 +336,9 @@ importers:
       '@kulo/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@kulo/recovery':
+        specifier: workspace:*
+        version: link:../recovery
       agent-browser:
         specifier: 0.45.1
         version: 0.45.1

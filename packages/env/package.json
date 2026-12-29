@@ -22,6 +22,7 @@
     "@earendil-works/pi-durable": "1.12.0",
     "@earendil-works/pi-env": "1.12.0",
     "@kulo/protocol": "workspace:*",
+    "@kulo/recovery": "workspace:*",
     "agent-browser": "0.45.1",
     "agent-desktop": "1.4.1",
     "undici": "8.14.1",

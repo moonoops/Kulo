@@ -245,6 +245,7 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     const f3 = await initFx("v1");
     const db = j(f3.dataDir, "hub/kulo.sqlite");
     writeFile(db, "keep-db");
+    writeStateVer(f3.dataDir, 3);
     const bad = await f3.pl("v2");
     await f3.sched(bad);
     const badL = await f3.mgr.prepareLaunch();

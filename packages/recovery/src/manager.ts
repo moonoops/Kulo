@@ -10,12 +10,15 @@ import {
   alive, asObj, atomicJson, clearWindowsReadonlyTreeSync, dataDirectory, errMsg, fail, HASH_RE, HOST_DEFAULTS,
   inside, isPlainDir, isPlainFile, isStr, IS_WIN, operationLock, prefixedUuid, privateDirectory, readJson, readText,
   redact, RELEASE_IDENTITY_FILE, RELEASE_MANIFEST_FILE, releaseId, releaseIdentity, safeInt, sha256, UUID_RE,
-  validateReleaseIdentity, validateReleaseManifest, verifyRelease, verifyReleaseIdentity, withReadFd, writeReleaseManifest,
+  validateReleaseIdentity, validateReleaseManifest, verifyInstalledRelease, verifyRelease, verifyReleaseIdentity, withReadFd, writeReleaseManifest,
   type RecoveryManagerOptions,
 } from "./manifest.js";
+import { withRuntimeStopped } from "./offline.js";
+import { recoveryDiagnostics } from "./diagnostics.js";
+import { allowsLaunch, compatibleDesktopStorage, inspectDataFormat, repairAdvice } from "./data-format.js";
 
-type Stored = Omit<RelRec, "manifest"> & { identityHash: string; readyAt?: number; normalLaunches?: number; usedMs?: number };
-interface Catalog {
+type Stored = Omit<RelRec, "manifest"> & { identityHash: string; undoBaseId?: string; readyAt?: number; normalLaunches?: number; usedMs?: number };
+interface Catalog extends Pick<RecoveryInspection, "lastDesktopReplacement"> {
   formatVersion: 1; revision: number; current?: string; pending?: string; baseline?: string; stable?: string;
   history: string[]; releases: Record<string, Stored>; session?: Session; transaction?: Tx;
 }
@@ -25,7 +28,7 @@ type HostSpec = Pick<Manifest, keyof typeof HOST_DEFAULTS>;
 
 const DEFAULT_BUDGET = 4 * 1024 ** 3, LOG_LIMIT = 8 * 1024 ** 2;
 const HOST_KEYS = Object.keys(HOST_DEFAULTS) as Array<keyof HostSpec>;
-const OPT_INTS = ["readyAt", "normalLaunches", "usedMs", "startupInterruptions"] as const;
+const OPT_INTS = ["readyAt", "normalLaunches", "usedMs", "startupInterruptions", "withdrawnAt"] as const;
 const STAT_FIELDS = ["real", "dev", "ino", "size", "mtimeNs", "mode"] as const;
 const STATUSES = new Set(["baseline", "staged", "ready", "failed"]), PHASES = new Set(["prepared", "activating", "committed", "reverted"]);
 const uniq = (ids: Array<string | undefined>): string[] => [...new Set(ids.filter((x): x is string => Boolean(x)))];
@@ -34,6 +37,15 @@ const chmodUnix = (p: string, mode: number) => (IS_WIN ? Promise.resolve() : fsp
 async function statEntry(file: string): Promise<Verified | null> {
   const [st, real] = await Promise.all([fsp.lstat(file, { bigint: true }), fsp.realpath(file)]);
   return isPlainFile(st) ? { file, real, dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, mode: IS_WIN ? 0 : Number(st.mode) & 0o111 } : null;
+}
+
+type DesktopBaseline = { id: string; currentRoot: string; next: Pick<Identity, "id" | "inventoryHash"> };
+
+// The updater must agree with the version the launcher will select after a bundle swap.
+function baselineConflict(cat: Catalog, nextId: string): string | undefined {
+  if (cat.pending) return "已有待启动版本，请先处理这次切换再更新。";
+  if (cat.current && cat.releases[cat.current]?.managed) return "当前使用独立版本。更新前请先用救援工具的安全模式切回基础版本。";
+  if (cat.releases[nextId]?.status === "failed") return "这个版本曾启动失败，已隔离。请先检查恢复记录。";
 }
 
 export class RecoveryManager {
@@ -78,12 +90,13 @@ export class RecoveryManager {
       releaseId(id);
       const r = asObj(rawRec);
       if (r.id !== id || !isStr(r.root) || !isAbsolute(r.root) || resolve(r.root) !== r.root ||
-          typeof r.managed !== "boolean" || !STATUSES.has(String(r.status)) || !isStr(r.identityHash, HASH_RE)) bad();
+          typeof r.managed !== "boolean" || typeof r.status !== "string" || !STATUSES.has(r.status) || !isStr(r.identityHash, HASH_RE)) bad();
       if (r.managed && r.root !== this.#pay(id)) fail("unsafe_release_root", "受管版本根目录无效。");
       const s: Stored = {
         id, root: r.root, managed: r.managed, registeredAt: safeInt(r.registeredAt),
         status: r.status as Stored["status"], bytes: safeInt(r.bytes), identityHash: r.identityHash,
       };
+      if (r.undoBaseId !== undefined) s.undoBaseId = releaseId(r.undoBaseId);
       for (const k of OPT_INTS) if (r[k] !== undefined) s[k] = safeInt(r[k]);
       releases[id] = s;
     }
@@ -93,6 +106,13 @@ export class RecoveryManager {
       baseline: ref(v.baseline), stable: ref(v.stable), history: v.history.map((id) => ref(id)!), releases,
     };
     if (new Set(cat.history).size !== cat.history.length) bad();
+    // An absent or damaged observation must never prevent startup or rescue.
+    if (v.lastDesktopReplacement && typeof v.lastDesktopReplacement === "object") {
+      const { at, previous, target } = v.lastDesktopReplacement as Record<string, unknown>;
+      if (typeof at === "number" && Number.isSafeInteger(at) && at > 0 && isStr(previous, HASH_RE) && isStr(target, HASH_RE)) {
+        cat.lastDesktopReplacement = { at, previous, target };
+      }
+    }
     if (v.session !== undefined) {
       const s = asObj(v.session);
       if (!prefixedUuid(s.attemptId, "attempt_") || !Array.isArray(s.childPids) || s.childPids.length > 16) bad();
@@ -215,17 +235,18 @@ export class RecoveryManager {
     if (manifest.id !== id) fail("release_digest_mismatch", "版本身份不一致。");
     return { ...structuredClone(rec), manifest };
   }
-  #dataVersion(): number {
-    const f = join(this.dataDir, "hub", "state-version.json");
-    return fs.existsSync(f) ? safeInt(asObj(readJson(f, 4096)).version, 1) : this.#host.dataVersion;
+  #assertKnownDataVersion(): void {
+    const format = inspectDataFormat(this.dataDir, this.#host.dataVersion);
+    if (!allowsLaunch(format)) fail("incompatible_release", repairAdvice(format));
   }
-  #compatible(m: Manifest | Identity): boolean {
-    const dv = this.#dataVersion();
-    return HOST_KEYS.every((k) => m[k] === this.#host[k]) && m.dataVersion === dv && dv >= m.minDataVersion && dv <= m.maxDataVersion;
+  #compatible(m: Manifest | Identity, cat?: Catalog): boolean {
+    if (cat?.current && cat.current !== m.id &&
+        this.#record(cat, cat.current).manifest.storageFormat !== m.storageFormat) return false;
+    return HOST_KEYS.every((k) => m[k] === this.#host[k]) && m.minDataVersion <= m.dataVersion && m.dataVersion <= m.maxDataVersion;
   }
   #assertCandidate(cat: Catalog, m: Manifest | Identity, status?: Stored["status"]): void {
     if (status === "failed") fail("quarantined_release", "此候选已隔离。");
-    if (!this.#compatible(m)) fail("incompatible_release", "候选版本不兼容。");
+    if (!this.#compatible(m, cat)) fail("incompatible_release", "候选版本的运行环境或存储格式不兼容。");
     const seen = new Set([m.id]);
     for (let base = m.baseReleaseId; base; base = this.#record(cat, base).manifest.baseReleaseId) {
       if (seen.has(base)) fail("invalid_base_dependency", "源码基线循环依赖。");
@@ -242,6 +263,16 @@ export class RecoveryManager {
       if (typeof pid !== "number" || !Number.isSafeInteger(pid)) fail("invalid_runtime_status", "桌面状态无效。");
       this.#assertInactive([pid], "Kulo 桌面仍在运行。");
     }
+  }
+  #offline<T>(action: (cat: Catalog) => Promise<T>): Promise<T> {
+    return this.#mutate(async (cat) => {
+      this.#assertOffline(cat);
+      return withRuntimeStopped(this.dataDir, () => action(cat));
+    });
+  }
+  async #verifyCopy(rec: RelRec): Promise<void> {
+    if (rec.managed && !this.#owned(dirname(rec.root), rec.id)) fail("missing_release", "受管制品已丢失。");
+    await verifyInstalledRelease(rec.root, rec.manifest);
   }
   #newTx(cat: Catalog, from: string | undefined, target: string, phase: Tx["phase"], done = false): void {
     const now = this.#now();
@@ -260,13 +291,14 @@ export class RecoveryManager {
     return uniq([hist[0], ok(cat.stable) ? cat.stable : undefined, ...hist]).slice(0, 2);
   }
   async #fallback(cat: Catalog, failed?: string): Promise<RelRec | null> {
+    if (!allowsLaunch(inspectDataFormat(this.dataDir, this.#host.dataVersion))) return null;
     for (const id of uniq([cat.transaction?.from, cat.current, ...cat.history, cat.stable, cat.baseline])) {
       const st = cat.releases[id];
-      if (id === failed || !st || st.status === "failed" || (st.startupInterruptions ?? 0) >= 2) continue;
+      if (id === failed || !st || st.withdrawnAt !== undefined || st.status === "failed" || st.status === "staged" || (st.startupInterruptions ?? 0) >= 2) continue;
       try {
         const rec = this.#record(cat, id);
-        if (!this.#compatible(rec.manifest)) continue;
-        await verifyReleaseIdentity(rec.root, rec.manifest);
+        if (!this.#compatible(rec.manifest, cat)) continue;
+        await this.#verifyCopy(rec);
         return rec;
       } catch (e) { st.status = "failed"; this.#event("fallback-unavailable", id, errMsg(e)); }
     }
@@ -287,6 +319,7 @@ export class RecoveryManager {
     const entries = (await Promise.all(m.entryFiles.map((e) => statEntry(join(canon, e.path))))).filter((e): e is Verified => e !== null);
     if (entries.length === m.entryFiles.length) this.#verified = { root: canon, hash: m.inventoryHash, entries };
     return this.#mutate(async (cat) => {
+      this.#assertKnownDataVersion();
       if (!this.#compatible(m)) fail("incompatible_release", "基础版本不兼容。");
       const old = cat.baseline;
       if (old === m.id && cat.releases[m.id]?.root === canon) return this.#record(cat, m.id);
@@ -296,9 +329,8 @@ export class RecoveryManager {
         cat.releases[m.id] = { id: m.id, root: canon, managed: false, registeredAt: this.#now(), status: "baseline", bytes: 0, identityHash: this.#saveIdentity(m) };
       } else if (!cat.releases[m.id]!.managed) cat.releases[m.id]!.root = canon;
       cat.baseline = m.id;
-      const curRec = cat.current ? cat.releases[cat.current] : undefined;
       if (!cat.current) cat.current = cat.stable = m.id;
-      else if (old !== m.id && cat.current !== m.id && !curRec?.managed && !cat.pending && cat.releases[m.id]?.status !== "failed") cat.pending = m.id;
+      else if (old !== m.id && cat.current !== m.id && !baselineConflict(cat, m.id)) cat.pending = m.id;
       this.#write(cat);
       return this.#record(cat, m.id);
     });
@@ -312,8 +344,14 @@ export class RecoveryManager {
     await verifyRelease(src, m);
     return this.#mutate(async (cat) => {
       if (opts.expectedBaseId !== undefined && releaseId(opts.expectedBaseId) !== (cat.pending ?? cat.current)) fail("base_release_changed", "当前或待应用版本已变化。");
+      this.#assertKnownDataVersion();
       this.#assertCandidate(cat, m, cat.releases[m.id]?.status);
-      if (cat.releases[m.id]) { if (opts.schedule) { cat.pending = m.id; this.#write(cat); } return this.#record(cat, m.id); }
+      const select = () => {
+        if (m.kind === "custom" && opts.expectedBaseId && opts.expectedBaseId !== m.id)
+          cat.releases[m.id]!.undoBaseId = opts.expectedBaseId;
+        cat.pending = m.id;
+      };
+      if (cat.releases[m.id]) { if (opts.schedule) { select(); this.#write(cat); } return this.#record(cat, m.id); }
       const bytes = m.files.reduce((s, f) => s + f.size, 0), over = () => usedBytes(cat) + bytes > this.#budget;
       if (over()) await this.#gcLocked(cat, false, m.baseReleaseId ? [m.baseReleaseId] : []);
       if (over()) fail("storage_budget_exceeded", "恢复空间不足。");
@@ -341,7 +379,7 @@ export class RecoveryManager {
         const identityHash = this.#saveIdentity(releaseIdentity(m));
         await fsp.rename(stage, final);
         cat.releases[m.id] = { id: m.id, root: this.#pay(m.id), managed: true, registeredAt: this.#now(), status: "staged", bytes, identityHash };
-        if (opts.schedule) cat.pending = m.id;
+        if (opts.schedule) select();
         this.#write(cat, "release-staged", m.id);
         return this.#record(cat, m.id);
       } finally { const loaded = this.#read(); if (!loaded.warnings.length) await this.#resumeIntents(loaded.catalog); }
@@ -349,13 +387,49 @@ export class RecoveryManager {
   }
 
   schedule(id: string): Promise<void> {
-    return this.#mutate((cat) => { const rec = this.#record(cat, id); this.#assertCandidate(cat, rec.manifest, rec.status); cat.pending = id; this.#write(cat); });
+    return this.#mutate((cat) => {
+      this.#assertKnownDataVersion();
+      const rec = this.#record(cat, id);
+      this.#assertCandidate(cat, rec.manifest, rec.status);
+      cat.pending = id;
+      this.#write(cat);
+    });
+  }
+
+  // Change only the next launch. The running Hub and its session remain authoritative until stopped.
+  withdrawCustomization(expected: {
+    currentId: string; releaseId: string; inventoryHash: string; previousId: string; previousInventoryHash: string;
+  }): Promise<void> {
+    const { currentId, releaseId, inventoryHash, previousId, previousInventoryHash } = expected;
+    return this.#mutate(async cat => {
+      this.#assertKnownDataVersion();
+      if (!cat.current || currentId !== cat.current || releaseId !== (cat.pending ?? cat.current) ||
+          (cat.session && (cat.session.releaseId !== currentId || !cat.session.readyAt))) {
+        fail("base_release_changed", "启动选择已变化，请重新核对要撤回的界面。");
+      }
+      const selected = this.#record(cat, releaseId), previous = this.#record(cat, previousId);
+      const base = cat.releases[selected.id]!.undoBaseId;
+      if (selected.id === previous.id || (base && base !== previous.id) || !selected.managed || selected.manifest.kind !== "custom" ||
+          selected.manifest.inventoryHash !== inventoryHash || previous.manifest.inventoryHash !== previousInventoryHash ||
+          selected.withdrawnAt !== undefined || previous.withdrawnAt !== undefined) {
+        fail("base_release_changed", "界面或恢复版本与确认时不一致，未撤回。");
+      }
+      this.#assertCandidate(cat, previous.manifest, previous.status);
+      await this.#verifyCopy(previous);
+      cat.releases[selected.id]!.withdrawnAt = this.#now();
+      if (previous.id === cat.current) delete cat.pending;
+      else cat.pending = previous.id;
+      this.#write(cat, "customization-withdrawn", selected.id);
+    });
   }
 
   async prepareLaunch(): Promise<RecoveryLaunch> {
     return this.#mutate(async (cat) => {
       if (!cat.current) fail("not_initialized", "尚未登记基础版本。");
       if (cat.session) this.#assertInactive([cat.session.pid, ...cat.session.childPids]);
+      // A shared storage failure cannot be attributed to any particular build.
+      // Stop before counting startup attempts, replacing a session or quarantining a release.
+      this.#assertKnownDataVersion();
       let recovered = false;
       const tryFallback = async (badId: string, clearPending: boolean): Promise<RelRec | null> => {
         const fb = await this.#fallback(cat, badId);
@@ -380,14 +454,37 @@ export class RecoveryManager {
       let rec: RelRec;
       try {
         rec = this.#record(cat, target);
-        if (!this.#compatible(rec.manifest) || rec.status === "failed") fail("incompatible_release", "目标版本不兼容。");
-        if (!await this.#cacheValid(rec, cached)) await verifyReleaseIdentity(rec.root, rec.manifest);
+        if (!this.#compatible(rec.manifest, cat) || rec.status === "failed") fail("incompatible_release", "目标版本不兼容。");
+        if (rec.managed || target !== cat.current) {
+          await this.#verifyCopy(rec);
+        }
+        else if (!await this.#cacheValid(rec, cached)) await verifyReleaseIdentity(rec.root, rec.manifest);
       } catch (e) {
         cat.releases[target]!.status = "failed";
         const fb = await tryFallback(target, true);
         if (!fb) { this.#write(cat); throw e; }
         rec = fb;
       }
+      if (rec.managed && rec.id !== cat.current) {
+        // Never switch to a managed candidate if the previous runtime or its source base
+        // disappeared after the user chose the candidate. Keep the previous selection.
+        try {
+          this.#assertCandidate(cat, rec.manifest, rec.status);
+          for (const id of uniq([cat.current, rec.manifest.baseReleaseId])) {
+            const prior = this.#record(cat, id);
+            if (prior.status === "failed" || !this.#compatible(prior.manifest, cat) || prior.root === rec.root) {
+              fail("no_compatible_release", "原版本不可用。");
+            }
+            try { await this.#verifyCopy(prior); }
+            catch (e) { cat.releases[id]!.status = "failed"; throw e; }
+          }
+        } catch (e) {
+          delete cat.pending;
+          this.#write(cat, "activation-blocked", rec.id, errMsg(e));
+          fail("no_compatible_release", "无法验证原版本的完整可用副本，已停止切换。请先修复或重新安装兼容版本。");
+        }
+      }
+      this.#assertKnownDataVersion();
       const attemptId = "attempt_" + randomUUID(), previous = cat.current;
       cat.session = { attemptId, releaseId: rec.id, pid: process.pid, childPids: [], startedAt: this.#now() };
       this.#newTx(cat, previous, rec.id, "activating");
@@ -412,6 +509,7 @@ export class RecoveryManager {
       const before = cat.current, rec = cat.releases[s.releaseId]!;
       s.readyAt = rec.readyAt = this.#now();
       rec.normalLaunches = (rec.normalLaunches ?? 0) + 1; rec.startupInterruptions = 0;
+      delete rec.withdrawnAt;
       rec.status = rec.id === cat.baseline ? "baseline" : "ready";
       cat.current = rec.id;
       if (cat.pending === rec.id) delete cat.pending;
@@ -446,30 +544,142 @@ export class RecoveryManager {
       delete cat.session; this.#write(cat);
     });
   }
-  rollback(id?: string): Promise<RelRec> {
-    return this.#mutate(async (cat) => {
-      this.#assertOffline(cat);
+  // The next launch replaces the transaction. Keep the withdrawal with
+  // each displaced managed release until it is explicitly selected again.
+  #restoreSelection(cat: Catalog, target: string) {
+    const previous = cat.current;
+    for (const id of uniq([previous, cat.pending])) {
+      const rec = cat.releases[id]!;
+      if (id !== target && rec.managed) rec.withdrawnAt = this.#now();
+    }
+    const selected = cat.releases[target]!;
+    delete selected.withdrawnAt;
+    selected.startupInterruptions = 0;
+    cat.current = target;
+    delete cat.pending; delete cat.session;
+    this.#newTx(cat, previous, target, "committed", true);
+    cat.history = this.#selectHistory(cat, target, previous);
+  }
+  async rollback(id?: string): Promise<RelRec> {
+    // Reject invalid data before opening even the runtime reservation databases.
+    this.#assertKnownDataVersion();
+    return this.#offline(async (cat) => {
+      this.#assertKnownDataVersion();
       const target = id ? this.#record(cat, id) : await this.#fallback(cat, cat.current);
-      if (!target) return fail("no_compatible_release", "无兼容恢复版本。");
-      if (target.status === "failed" || !this.#compatible(target.manifest)) fail("incompatible_release", "目标版本不兼容或已隔离。");
-      await verifyReleaseIdentity(target.root, target.manifest);
-      const prev = cat.current;
-      cat.releases[target.id]!.startupInterruptions = 0; cat.current = target.id;
-      delete cat.pending; delete cat.session;
-      this.#newTx(cat, prev, target.id, "committed", true);
-      cat.history = this.#selectHistory(cat, target.id, prev);
+      if (!target) return fail("no_compatible_release", "没有可用的兼容恢复版本。请保留当前数据，用副本验证兼容版本后再安装。");
+      if (target.status === "failed" || target.status === "staged" || !this.#compatible(target.manifest, cat)) {
+        fail("incompatible_release", "目标版本未成功启动、不兼容或已隔离。");
+      }
+      if (id) await this.#verifyCopy(target);
+      this.#assertKnownDataVersion();
+      this.#restoreSelection(cat, target.id);
       this.#write(cat, "offline-rollback", target.id);
-      return target;
+      return this.#record(cat, target.id);
     });
   }
   relocateRelease(id: string, newRoot: string): Promise<void> {
-    return this.#mutate(async (cat) => {
-      this.#assertOffline(cat);
+    return this.#offline(async (cat) => {
       const rec = this.#record(cat, id);
       if (rec.managed) fail("managed_release", "受管制品不能迁出。");
       const root = await fsp.realpath(newRoot);
-      await verifyReleaseIdentity(root, rec.manifest);
+      await verifyInstalledRelease(root, rec.manifest);
       cat.releases[id]!.root = root; this.#write(cat);
+    });
+  }
+
+  #desktopBaseline(cat: Catalog, opts: DesktopBaseline): RelRec {
+    this.#assertKnownDataVersion();
+    const conflict = baselineConflict(cat, opts.next.id);
+    if (conflict) fail("base_release_changed", conflict);
+    if (cat.baseline !== opts.id || cat.current !== opts.id) {
+      fail("base_release_changed", "当前运行版本与要替换的应用不一致。请先核对启动版本。");
+    }
+    const current = this.#record(cat, opts.id);
+    if (current.managed || current.root !== opts.currentRoot || current.status === "failed" ||
+        !cat.releases[opts.id]?.readyAt || (current.startupInterruptions ?? 0) >= 2 ||
+        !fs.existsSync(join(this.dataDir, "hub/state-version.json")) || !this.#compatible(current.manifest)) {
+      fail("incompatible_release", "未能确认旧版已成功启动并兼容现有数据，已停止替换。");
+    }
+    return current;
+  }
+
+  assertDesktopBaseline(opts: DesktopBaseline): void {
+    const { catalog, warnings } = this.#read();
+    if (warnings.length) fail("catalog_recovery_required", "恢复索引损坏，不能修改版本。");
+    this.#desktopBaseline(catalog, opts);
+  }
+
+  preserveDesktopBaseline(opts: DesktopBaseline & {
+    backupRoot: string;
+    replace: () => Promise<() => Promise<void>>;
+  }): Promise<void> {
+    return this.#offline(async cat => {
+      const current = this.#desktopBaseline(cat, opts);
+      await this.#verifyCopy(current);
+      const undo = await opts.replace();
+      try {
+        await verifyInstalledRelease(opts.backupRoot, current.manifest);
+        cat.releases[opts.id]!.root = opts.backupRoot;
+        cat.lastDesktopReplacement = { at: this.#now(), previous: current.manifest.inventoryHash, target: opts.next.inventoryHash };
+        this.#write(cat, "desktop-preserved", opts.id);
+      } catch (e) { await undo(); throw e; }
+    });
+  }
+
+  /** Keep the same offline reservation through the file move and the catalog commit. */
+  async restoreDesktopBaseline(opts: {
+    id: string; backupRoot: string; destination: string; quarantine: string;
+    apply: boolean; sameReplacement: boolean; missingDestination: boolean;
+    install: () => Promise<() => Promise<void>>;
+  }): Promise<void> {
+    const check = async (cat: Catalog) => {
+      this.#assertKnownDataVersion();
+      const record = this.#record(cat, opts.id);
+      // A replacement may already have changed storage before reaching ready.
+      // Check the registered desktop as well as the last successful selection.
+      if (!cat.current) fail("incompatible_release", "当前运行版本记录缺失。请保留数据，在副本上验证兼容版本。");
+      const txTarget = cat.transaction?.target;
+      const launching = txTarget && cat.releases[txTarget] ? txTarget : undefined;
+      for (const id of uniq([cat.baseline, cat.current, cat.session?.releaseId, launching])) {
+        if (id !== record.id && !compatibleDesktopStorage(record.manifest, this.#record(cat, id).manifest)) {
+          fail("incompatible_release", "无法确认备份兼容当前存储格式，已保留应用和数据。请用最后写入数据的版本在副本上验证恢复。");
+        }
+      }
+      // Separate shell installations can share the same runtime id. Only the backup
+      // tied to this exact replacement can recover its pre-existing, ready payload.
+      const samePayload = opts.sameReplacement && record.root === opts.destination;
+      const interrupted = opts.missingDestination && record.root === opts.destination;
+      if (record.managed || (record.root !== opts.backupRoot && !samePayload && !interrupted) || !cat.releases[opts.id]?.readyAt ||
+          (!samePayload && (record.status === "failed" || (record.startupInterruptions ?? 0) >= 2)) ||
+          !fs.existsSync(join(this.dataDir, "hub/state-version.json")) ||
+          !this.#compatible(record.manifest)) {
+        fail("incompatible_release", "找不到已成功启动且兼容现有数据的应用备份。请保留数据，安装兼容版本。");
+      }
+      await verifyInstalledRelease(opts.backupRoot, record.manifest);
+      return record;
+    };
+    if (!opts.apply) {
+      const { catalog, warnings } = this.#read();
+      if (warnings.length) fail("catalog_recovery_required", "恢复索引损坏，不能修改版本。");
+      await check(catalog);
+      return;
+    }
+    return this.#offline(async cat => {
+      const target = await check(cat);
+      const undo = await opts.install();
+      try {
+        await verifyInstalledRelease(opts.destination, target.manifest);
+        for (const record of Object.values(cat.releases)) {
+          if (!record.managed && record.root === opts.destination && record.id !== target.id) {
+            record.status = "failed";
+            record.root = opts.quarantine;
+          }
+        }
+        Object.assign(cat.releases[target.id]!, { root: opts.destination, status: "baseline" });
+        cat.baseline = cat.stable = target.id;
+        this.#restoreSelection(cat, target.id);
+        this.#write(cat, "desktop-restored", target.id);
+      } catch (e) { await undo(); throw e; }
     });
   }
 
@@ -479,18 +689,20 @@ export class RecoveryManager {
       try { releases.push(this.#record(cat, id)); } catch (e) { warnings.push(`无法读取版本 ${id}：${redact(errMsg(e))}`); }
     }
     const hostDv = this.#host.dataVersion;
-    let diskDv: number | undefined;
-    try { diskDv = this.#dataVersion(); } catch (e) { warnings.push(`无法核对磁盘格式：${redact(errMsg(e))}`); }
+    const dataFormat = inspectDataFormat(this.dataDir, hostDv);
+    if (!allowsLaunch(dataFormat)) warnings.push(repairAdvice(dataFormat));
+    const diskDv = dataFormat.diskVersion;
     for (const r of releases) {
-      if (r.manifest.dataVersion !== hostDv || r.manifest.dataVersion !== diskDv) {
+      if (r.manifest.dataVersion !== hostDv || (diskDv !== undefined && r.manifest.dataVersion !== diskDv)) {
         warnings.push(`版本 ${r.id} 的数据写入格式为 ${r.manifest.dataVersion}，当前宿主为 ${hostDv}、磁盘为 ${diskDv ?? "无法确认"}，不能应用。`);
       }
     }
     const get = (id?: string) => releases.find((r) => r.id === id) ?? null;
     return {
-      formatVersion: 1, initialized: Boolean(cat.current), current: get(cat.current), pending: get(cat.pending), baseline: get(cat.baseline),
+      formatVersion: 1, dataFormat, initialized: Boolean(cat.current), current: get(cat.current), pending: get(cat.pending), baseline: get(cat.baseline),
       history: cat.history.map(get).filter((r): r is RelRec => r !== null), releases,
       session: cat.session ? structuredClone(cat.session) : null, transaction: cat.transaction ? structuredClone(cat.transaction) : null, warnings,
+      ...(!warnings.length && cat.lastDesktopReplacement && { lastDesktopReplacement: cat.lastDesktopReplacement }),
       protectedReleaseIds: [...this.#protected(cat, warnings)],
       storage: { managedBytes: releases.reduce((s, r) => s + (r.managed ? r.bytes : 0), 0), budgetBytes: this.#budget },
     };
@@ -498,6 +710,12 @@ export class RecoveryManager {
   #protected(cat: Catalog, warnings?: string[], extra: readonly string[] = []): Set<string> {
     const tx = cat.transaction && !["committed", "reverted"].includes(cat.transaction.phase) ? [cat.transaction.from, cat.transaction.target] : [];
     const roots = new Set(uniq([cat.current, cat.pending, cat.baseline, cat.stable, ...cat.history, cat.session?.releaseId, ...extra, ...tx]));
+    // A queued draft may replace another queued draft that never entered launch history.
+    // Retain one step back for each selection, not the entire chain of drafts.
+    for (const id of uniq([cat.current, cat.pending])) {
+      const prior = cat.releases[id]?.undoBaseId;
+      if (prior && cat.releases[prior]) roots.add(prior);
+    }
     const queue = [...roots], seen = new Set<string>();
     for (const id of queue) {
       if (seen.has(id)) continue;
@@ -518,7 +736,7 @@ export class RecoveryManager {
     return [...this.#protected(loaded.catalog)];
   }
   withOfflineMaintenance<T>(action: (protectedRecords: RelRec[]) => Promise<T>): Promise<T> {
-    return this.#mutate(async (cat) => { this.#assertOffline(cat); return action([...this.#protected(cat)].map((id) => this.#record(cat, id))); });
+    return this.#offline(cat => action([...this.#protected(cat)].map((id) => this.#record(cat, id))));
   }
 
   async #gcLocked(cat: Catalog, dryRun: boolean, extra: readonly string[] = []): Promise<{ removed: string[]; reclaimedBytes: number }> {
@@ -559,7 +777,7 @@ export class RecoveryManager {
       if (st.size > sz) lines.shift();
       return lines.filter(Boolean).slice(-100).map((l) => { try { return JSON.parse(l); } catch { return { detail: "[truncated diagnostic event]" }; } });
     }) : [];
-    const diag = JSON.parse(JSON.stringify({ formatVersion: 1, exportedAt: this.#now(), dataDir: this.dataDir, inspection, events }, (_k, v) => (typeof v === "string" ? redact(v) : v))) as Record<string, unknown>;
+    const diag = recoveryDiagnostics(inspection, events, this.#now());
     if (dest) {
       if (!isAbsolute(dest) || inside(join(this.dataDir, "hub"), dest) || inside(this.versionsDir, dest)) fail("unsafe_export_target", "导出路径无效。");
       const fd = fs.openSync(resolve(dest), "wx", 0o600);
@@ -569,6 +787,8 @@ export class RecoveryManager {
   }
   async repairInstructions(): Promise<string> {
     const st = await this.inspect();
-    return [`Kulo 本地修复信息 (${this.dataDir}, current=${st.current?.id ?? "none"})`, `Run: kulo-rescue inspect --data-dir ${JSON.stringify(this.dataDir)} --json`, ...st.warnings].join("\n");
+    const standalone = join(this.recoveryDir, "rescue/kulo-rescue");
+    const launcher = fs.existsSync(standalone) ? JSON.stringify(standalone) : "kulo-rescue";
+    return [`Kulo 本地修复信息 (${this.dataDir}, current=${st.current?.id ?? "none"})`, `Run: ${launcher} inspect --data-dir ${JSON.stringify(this.dataDir)} --json`, ...st.warnings].join("\n");
   }
 }

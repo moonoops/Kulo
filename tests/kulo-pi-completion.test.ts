@@ -250,19 +250,20 @@ describe("tool-free installed model requests", () => {
     const { svc, source } = service(spec => pipe({
       ...spec, onStdout: chunk => { chunks.push(chunk); spec.onStdout(chunk); },
     }));
+    let finish = "stop", answer = ok.text;
     const provider = await createMockHttpServer(() => {
       const chunk = (delta: object, stop = false) => "data: " + JSON.stringify({
         id: "fixture-response", object: "chat.completion.chunk", created: 10, model: "synthetic",
-        choices: [{ index: 0, delta, finish_reason: stop ? "stop" : null }],
+        choices: [{ index: 0, delta, finish_reason: stop ? finish : null }],
         ...(stop && { usage: { prompt_tokens: 9, completion_tokens: 3, total_tokens: 12 } }),
       }) + "\n\n";
       return { headers: { "content-type": "text/event-stream" }, body:
         chunk({ role: "assistant", reasoning_content: "private-fixture-reasoning" }) +
-        chunk({ content: ok.text }) + chunk({}, true) + "data: [DONE]\n\n" };
+        chunk({ content: answer }) + chunk({}, true) + "data: [DONE]\n\n" };
     });
     writeJson(join(source, "models.json"), { providers: { "kulo-fixture": {
       api: "openai-completions", apiKey: "local-test", baseUrl: provider.origin + "/v1",
-      models: [{ id: "synthetic", input: ["text", "image"], reasoning: true }],
+      models: [{ id: "synthetic", input: ["text", "image"], reasoning: true, contextWindow: 8192 }],
     } } });
     const binding = { ...req.binding, executable };
     expect(await svc.request({ ...req, binding })).toEqual({ ...ok, firstResponseMs: expect.any(Number) });
@@ -279,8 +280,29 @@ describe("tool-free installed model requests", () => {
     expect(next.reasoning_effort).toBeUndefined();
     expect(next.messages).toHaveLength(2);
     expect(next.messages[1].content).toEqual([{ type: "text", text: "next" }, expect.objectContaining({ type: "image_url" })]);
-    await expect(svc.request({ ...req, binding, maxTokens: 2 })).rejects.toThrow(/tool-free/);
+    const detailed = { ...req, binding, reportBudget: true, reportUsage: true } as const;
+    // Provider billing counts the thought as well as the short final answer.
+    // A normal stop with text must reach the parser even when usage is higher.
+    await expect(svc.request({ ...detailed, maxTokens: 2 })).resolves.toMatchObject({
+      ...ok, effectiveMaxTokens: 2, completionUsage: { stop: "stop", outputTokens: 3, hasText: true },
+    });
     expect(provider.requests).toHaveLength(3);
+    finish = "length";
+    answer = "private-partial";
+    expect(await svc.request(detailed)).toMatchObject({
+      type: "model_completion", modelId, failure: "output_length", tokens: 12, text: "", effectiveMaxTokens: req.maxTokens,
+      completionUsage: { stop: "length", outputTokens: 3, hasText: true },
+    });
+    expect(Buffer.concat(chunks).toString("utf8")).not.toContain(answer);
+    answer = "";
+    finish = "stop";
+    expect(await svc.request(detailed)).toMatchObject({ failure: "empty", text: "", tokens: 12,
+      completionUsage: { stop: "stop", outputTokens: 3, hasText: false } });
+    const before = provider.requests.length;
+    expect(await svc.request({ ...detailed, userContent: "超".repeat(200_000) })).toMatchObject({
+      failure: "input_length", text: "",
+    });
+    expect(provider.requests).toHaveLength(before);
     expect(fs.readdirSync(join(svc.rootDir, "main-brain-pi-runs"))).toEqual([]);
     expect(fs.readdirSync(join(svc.rootDir, "main-brain-pi-sessions"))).toEqual([]);
     expect(fs.readdirSync(svc.rootDir).filter(x => x.endsWith(".json"))).toEqual([]);

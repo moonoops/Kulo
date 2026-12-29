@@ -1,15 +1,20 @@
 /** Shared durable entry tokens, predicates, and formatting helpers for Kulo memory context (pure leaf). */
-import { UserEntry, defineEntry, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
+import { AssistantEntry, UserEntry, defineEntry, type ContextView, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import type { TicketRecord } from "@kulo/protocol";
 import { isHealthAutonomousWake, isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { CoordinatorEventEntry, isLegacyInternalUserEntry } from "./state.js";
+import { CoordinatorEventEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { RecoveryInput } from "./run-failure-entry.js";
 import { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
 export { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
+
+// Only a quote this process injected carries source references. User text
+// resembling the wire format must not turn into a permission check.
+export const historyQuotes = new WeakMap<Message, "excerpt" | "notice">();
 
 export const MEMORY_CONTEXT_PREFIX = "[KULO_MEMORY_CONTEXT ";
 export interface MemoryContextEntryData {
@@ -26,14 +31,15 @@ export const MEMORY_CONTEXT_TOOLS: ReadonlySet<string> = new Set([
   ...BUILTIN_MEMORY_TOOL_NAMES, "kulo_memory", "kulo_history_search", "kulo_history_read",
 ]);
 export const MEMORY_TOOL_ECHO_SKIP_NAMES: ReadonlySet<string> = new Set([
-  ...HEALTH_PRIVATE_TOOL_NAMES, ...MEMORY_CONTEXT_TOOLS,
+  ...HEALTH_PRIVATE_TOOL_NAMES, ...MEMORY_CONTEXT_TOOLS, "kulo_customization",
 ]);
 
-// Only the named member lookup is a private projection. Ordinary status
+// Member work and conversation evidence are private projections. Ordinary status
 // responses (time, slots, local tickets) remain available across rounds.
-export const isMemberWorkResult = (msg: Message) => msg.role === "toolResult"
-  && (msg.toolName === "kulo_status" || !!msg.nestedCalls?.calls.some(c => c.name === "kulo_status"))
-  && extractContentText(msg.content).some(s => s.includes('"member_work"'));
+export const isPrivateStatusResult = (msg: Message) => msg.role === "toolResult"
+  && (msg.toolName === "kulo_status" || msg.toolName === "kulo_evolve" || !!msg.nestedCalls?.calls.some(c => c.name === "kulo_status" || c.name === "kulo_evolve"))
+  && ((isRecord(msg.details) && (msg.details.privateContext === true || typeof msg.details.historyWindowKey === "string"))
+    || extractContentText(msg.content).some(s => s.includes('"member_work"') || s.includes('"conversation_facts"')));
 
 // Use the declaration on the original tool call, even if execution is
 // interrupted before Durable can commit a result. Archive-only reads stay public.
@@ -58,19 +64,50 @@ function privateBatchMessage(msg: Message) {
   return msg.role === "toolResult" && msg.toolName === "kulo_batch_read" && isRecord(msg.details) && msg.details.privateContext === true;
 }
 
-// Keep the local transcript intact. A later model must never see a private
-// answer, including after a transcript projection retained only its receipt.
-export function withoutPriorPrivateBatches(messages: readonly Message[]): readonly Message[] {
-  const lastUser = messages.findLastIndex(m => m.role === "user");
+// A Durable run can admit more inputs and context writes between tool calls.
+// Only an input in the active range can own the run, never a reference block.
+export function runInput(view: ContextView, first: number | undefined, positions: ReadonlyMap<number, number>) {
+  const input = first === undefined ? undefined : view.entries.find((e, i) =>
+    e.id >= first && isRecoveryInputBoundary(e) && view.contributions[i]?.some(m => m.role === "user"));
+  if (input) for (const pair of positions) if (pair[1] === input.id) return pair;
+}
+
+// Edits, compaction and privacy masks can remove contributions. Match the
+// remaining messages in committed order, including when timestamps coincide.
+export function inputPositions(view: ContextView, messages: readonly Message[]) {
+  const positions = new Map<number, number>();
+  let cursor = messages.length;
+  for (let i = view.entries.length - 1; i >= 0; --i) {
+    const user = view.contributions[i]?.findLast(m => m.role === "user");
+    if (!user) continue;
+    for (let j = cursor - 1; j >= 0; --j) {
+      const m = messages[j]!;
+      if (m.role !== "user" || historyQuotes.has(m) || user.timestamp !== m.timestamp) continue;
+      positions.set(j, +view.entries[i]!.id);
+      cursor = j;
+      break;
+    }
+  }
+  return positions;
+}
+
+// An interleaved user message does not make a private tool's answer public.
+export function withoutPriorPrivateBatches(messages: readonly Message[], current = messages.findLastIndex(m => m.role === "user"),
+  startsRun?: (index: number) => boolean): readonly Message[] {
   const hidden = new Set<number>();
   let start = 0, restricted = false;
-  for (let i = 0; i <= lastUser; ++i) {
+  for (let i = 0; i < current; ++i) {
     const m = messages[i]!;
-    if (m.role === "user") {
-      if (restricted) for (let j = start; j < i; ++j) hidden.add(j);
+    if (m.role === "user" && (!restricted || startsRun?.(i))) {
       start = i;
       restricted = false;
-    } else if (privateBatchMessage(m) || connectionMessage(m)) restricted = true;
+    }
+    if (!restricted && (privateBatchMessage(m) || connectionMessage(m))) {
+      for (let j = start; j < i; ++j) hidden.add(j);
+      restricted = true;
+    }
+    if (restricted) hidden.add(i);
+    if (m.role === "assistant" && !m.content.some(b => b.type === "toolCall")) restricted = false;
   }
   return hidden.size ? messages.filter((m, i) => m.role === "system" || !hidden.has(i)) : messages;
 }
@@ -78,7 +115,7 @@ export function withoutPriorPrivateBatches(messages: readonly Message[]): readon
 export const messageUsesTool = (msg: Message, names: ReadonlySet<string>): boolean =>
   ((names === HEALTH_PRIVATE_TOOL_NAMES || names === MEMORY_TOOL_ECHO_SKIP_NAMES) && privateBatchMessage(msg))
   || (names === HEALTH_PRIVATE_TOOL_NAMES && connectionMessage(msg))
-  || (names === MEMORY_TOOL_ECHO_SKIP_NAMES && isMemberWorkResult(msg))
+  || (names === MEMORY_TOOL_ECHO_SKIP_NAMES && isPrivateStatusResult(msg))
   || (msg.role === "toolResult" && (names.has(msg.toolName) || msg.nestedCalls?.calls.some((c) => names.has(c.name))))
   || (Array.isArray(msg.content) && msg.content.some((p) => p.type === "toolCall" && names.has(p.name)));
 
@@ -89,7 +126,7 @@ export const scrubHealthToolArguments = (args: unknown): Record<string, unknown>
   isRecord(args) && typeof args.action === "string" ? { action: args.action } : {};
 
 export const startsTranscriptTurn = (entry: EntryRecord): boolean =>
-  UserEntry.is(entry) || KuloUserEntry.is(entry) || CoordinatorEventEntry.is(entry)
+  UserEntry.is(entry) || KuloUserEntry.is(entry) || CoordinatorEventEntry.is(entry) || RecoveryInput.is(entry)
   || (VoiceTranscriptEntry.is(entry) && entry.data.role === "user");
 
 export const marksPrivateHealthTurn = (entry: EntryRecord, privateTools: ReadonlySet<string> = HEALTH_PRIVATE_TOOL_NAMES): boolean =>
@@ -99,11 +136,17 @@ export const marksPrivateHealthTurn = (entry: EntryRecord, privateTools: Readonl
 export function transcriptPrivacyTurns(entries: readonly EntryRecord[]) {
   const turns: Array<{ from: number; to: number; private: boolean }> = [];
   let turn: { from: number; to: number; private: boolean } | undefined;
+  let toolTask: EntryRecord["byTaskId"];
   for (const [i, entry] of entries.entries()) {
-    if (!turn || startsTranscriptTurn(entry)) {
+    // Durable places mid-run writes and corrections in the task that issued
+    // the calls. A later independent input must not inherit their privacy.
+    const inside = turn?.private && toolTask !== undefined && entry.byTaskId === toolTask;
+    if (!turn || (!inside && startsTranscriptTurn(entry))) {
       turn = { from: i, to: i + 1, private: false };
       turns.push(turn);
+      toolTask = undefined;
     }
+    if (AssistantEntry.is(entry)) toolTask = entry.byTaskId;
     turn.to = i + 1;
     turn.private ||= marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES);
     if (isNonToolCallAssistantEntry(entry)) turn = undefined;

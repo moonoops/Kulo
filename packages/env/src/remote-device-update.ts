@@ -1,13 +1,16 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, openSync, closeSync } from "node:fs";
+import { existsSync } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   KULO_VERSION,
+  isHeadlessReleaseReceipt,
+  parseReleaseSemver,
   type DeviceUpdateMode,
+  type HeadlessReleaseReceipt,
   type RemoteDeviceUpdateRequest,
   type RemoteDeviceUpdateStatusReport,
 } from "@kulo/protocol";
@@ -19,7 +22,8 @@ import {
   loadReleaseUpdateTrust,
   resolveHostUpdateTarget,
 } from "./release-updater.js";
-import { installHeadlessRuntimeRelease } from "./release-apply.js";
+import { launchHeadlessRestarter } from "./headless-restart.js";
+import { installHeadlessRuntimeRelease, readHeadlessLaunch } from "./release-apply.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_PEER_BUNDLE_BYTES = 32 * 1024 * 1024;
@@ -254,44 +258,38 @@ export async function applyPeerBundleUpdate(opts: ApplyPeerBundleUpdateOptions):
   }
 }
 
-export function restartHeadlessProcess(opts: {
+interface HeadlessRestartOptions {
   installRoot: string;
   argv?: readonly string[];
   parentPid?: number;
   logPath?: string;
-}): void {
+  signal?: AbortSignal;
+}
+
+async function requestHeadlessRestart(opts: HeadlessRestartOptions, target: Awaited<ReturnType<typeof readHeadlessLaunch>>) {
+  const parentPid = opts.parentPid ?? process.pid;
   if (process.platform === "linux" && process.env.INVOCATION_ID) {
-    const child = spawn("systemctl", ["--user", "restart", "kulo-host.service"], {
-      detached: true,
-      stdio: "ignore",
+    // INVOCATION_ID can also belong to an unrelated unit. Do not restart another host.
+    const service = "kulo-host.service";
+    const command = (args: string[]) => execFileAsync("systemctl", ["--user", ...args, service], { timeout: 10_000 });
+    const owner = await command(["show", "--property=MainPID", "--value"]).catch(cause => {
+      throw new Error("无法核对 Kulo 服务的进程，未提交重启。", { cause });
     });
-    child.on("error", () => {});
-    child.unref();
+    if (owner.stdout.trim() !== String(parentPid)) throw new Error("当前进程不属于待重启的 Kulo 服务。");
+    opts.signal?.throwIfAborted();
+    await command(["--no-block", "restart"]).catch(cause => {
+      throw new Error("未收到服务管理器的重启确认，请核对设备运行状态。", { cause });
+    });
     return;
   }
-  const currentRoot = path.join(opts.installRoot, "current");
-  const kuloBin = path.join(currentRoot, "bin", "kulo");
-  const fallbackEntry = path.join(currentRoot, "app", "packages", "cli", "dist", "bin.js");
-  const useBin = existsSync(kuloBin);
-  const cmd = useBin ? kuloBin : process.execPath;
-  const rawArgs = opts.argv ? [...opts.argv] : process.argv.slice(2);
-  const args = useBin ? rawArgs : [fallbackEntry, ...rawArgs];
-  const logPath = opts.logPath ?? path.join(opts.installRoot, "restart.log");
-  if (!existsSync(logPath)) {
-    try {
-      const fd = openSync(logPath, "a", 0o600);
-      closeSync(fd);
-    } catch {
-      // ignore; detached restarter will reopen or fall back
-    }
-  }
-  const payload = JSON.stringify({ parentPid: opts.parentPid ?? process.pid, cmd, args, logPath });
-  const child = spawn(process.execPath, ["-e", DETACHED_RESTARTER_SCRIPT, payload], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  child.unref();
+  await launchHeadlessRestarter({
+    ...target, parentPid, argv: opts.argv ?? process.argv.slice(2),
+    logPath: opts.logPath ? path.resolve(opts.logPath) : path.resolve(opts.installRoot, "restart.log"),
+  }, opts.signal);
+}
+
+export async function restartHeadlessProcess(opts: HeadlessRestartOptions): Promise<void> {
+  await requestHeadlessRestart(opts, await readHeadlessLaunch(opts.installRoot));
 }
 
 export interface ApplyHeadlessRuntimeRemoteUpdateOptions {
@@ -300,20 +298,34 @@ export interface ApplyHeadlessRuntimeRemoteUpdateOptions {
   dataDir: string;
   currentVersion?: string;
   currentDataVersion?: number;
+  expectedVersion?: string;
+  expectedArchiveSha256?: string;
+  runningReceipt?: HeadlessReleaseReceipt;
   allowLocalHttp?: boolean;
   fetch?: typeof fetch;
   signal?: AbortSignal;
   onStatus?: (status: RemoteDeviceUpdateStatusReport) => void;
   closeRuntime: () => Promise<void>;
-  restart?: () => void;
+  restart?: () => void | Promise<void>;
   exit?: (code: number) => void;
   flushDelayMs?: number;
 }
 
 export async function applyHeadlessRuntimeRemoteUpdate(
   opts: ApplyHeadlessRuntimeRemoteUpdateOptions,
-): Promise<{ status: "up-to-date" | "restarted"; version: string }> {
+): Promise<{ status: "up-to-date" | "restarting"; version: string }> {
   const currentVersion = opts.currentVersion ?? KULO_VERSION;
+  let expectedVersion: string | undefined;
+  if (opts.expectedVersion !== undefined) {
+    if (typeof opts.expectedVersion !== "string" || !parseReleaseSemver(opts.expectedVersion)) {
+      throw new Error("请求的目标版本号无效。");
+    }
+    expectedVersion = opts.expectedVersion.replace(/^v/, "");
+  }
+  const expectedArchive = opts.expectedArchiveSha256;
+  if (expectedArchive !== undefined && (!expectedVersion || typeof expectedArchive !== "string" || !SHA256_RE.test(expectedArchive))) {
+    throw new Error("请求的无头更新包摘要无效或缺少目标版本。");
+  }
   const trust = await loadReleaseUpdateTrust(opts.appRoot, { allowLocalHttp: opts.allowLocalHttp });
   if (!trust) throw new Error("此主机未配置在线更新信任信息。");
   const target = resolveHostUpdateTarget({ mode: "headless-runtime" });
@@ -321,7 +333,7 @@ export async function applyHeadlessRuntimeRemoteUpdate(
     throw new Error("当前系统架构暂不支持无头运行时在线更新。");
   }
 
-  opts.onStatus?.({ state: "checking" });
+  opts.onStatus?.({ state: "checking", ...(expectedVersion ? { targetVersion: expectedVersion } : {}) });
   const check = await checkForReleaseUpdate({
     currentVersion,
     currentDataVersion: opts.currentDataVersion,
@@ -333,7 +345,18 @@ export async function applyHeadlessRuntimeRemoteUpdate(
     signal: opts.signal,
     allowLocalHttp: opts.allowLocalHttp,
   });
+  if (expectedVersion && check.feed.version !== expectedVersion) {
+    throw new Error(`当前发布源版本（v${check.feed.version}）与请求的目标版本（v${expectedVersion}）不一致，请重新检查更新后再试。`);
+  }
+  if (expectedArchive && expectedArchive !== check.artifact?.sha256) {
+    throw new Error("发布源中的无头更新包已变化，请重新核对所选版本。");
+  }
   if (check.upToDate) {
+    const sameVersion = currentVersion.replace(/^v/, "") === check.feed.version;
+    if ((expectedVersion && !sameVersion) || (sameVersion && (!isHeadlessReleaseReceipt(opts.runningReceipt) ||
+        opts.runningReceipt.archiveSha256 !== check.artifact?.sha256))) {
+      throw new Error("无法确认当前进程运行的就是所选更新包。已保留现状，请核对安装记录。");
+    }
     opts.onStatus?.({ state: "up-to-date", targetVersion: currentVersion });
     return { status: "up-to-date", version: currentVersion };
   }
@@ -364,18 +387,24 @@ export async function applyHeadlessRuntimeRemoteUpdate(
   });
 
   opts.onStatus?.({ state: "verifying", targetVersion, downloadedBytes: check.artifact.size, totalBytes: check.artifact.size });
+  opts.signal?.throwIfAborted();
   await installHeadlessRuntimeRelease({
     archivePath: dl.archivePath,
+    expectedArchive: dl.artifact,
     version: dl.version,
     installRoot: opts.installRoot,
+  }, async selected => {
+    opts.onStatus?.({ state: "restarting", targetVersion: dl.version, headlessReceipt: selected.receipt });
+    const delay = opts.flushDelayMs ?? 150;
+    if (delay > 0) await sleep(delay);
+    opts.signal?.throwIfAborted();
+    const target = await readHeadlessLaunch(opts.installRoot, selected);
+    opts.signal?.throwIfAborted();
+    if (opts.restart) await opts.restart();
+    else await requestHeadlessRestart(opts, target);
   });
 
-  opts.onStatus?.({ state: "restarting", targetVersion: dl.version });
-  const delay = opts.flushDelayMs ?? 150;
-  if (delay > 0) await sleep(delay);
-
-  (opts.restart ?? (() => restartHeadlessProcess({ installRoot: opts.installRoot })))();
   await opts.closeRuntime();
   (opts.exit ?? ((code: number) => process.exit(code)))(0);
-  return { status: "restarted", version: dl.version };
+  return { status: "restarting", version: dl.version };
 }

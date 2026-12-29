@@ -53,6 +53,7 @@ export interface HubCapabilityAssemblyDeps {
   memoryRuntime: HubMemoryRuntime;
   personality: KuloPersonality;
   skills: KuloSkills;
+  proposeSkill?: import("../capability-kernel.js").CapabilityKernelDeps["proposeSkill"];
   search: KuloSearch;
   uploads: KuloUploadStore;
   uiCards: KuloUiCards;
@@ -64,6 +65,7 @@ export interface HubCapabilityAssemblyDeps {
   getAndroidHubId: () => string;
   canNotify?: () => Promise<boolean>;
   prepareDeviceAlert?: import("../device-alert.js").PrepareDeviceAlert;
+  customizationEnabled?: boolean;
   permitsAlert?: () => boolean;
   getMainBrainPosture?: () => P.MainBrainPosture | undefined;
   redact: (text: string) => string;
@@ -506,7 +508,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         return { stagedAssets: [] };
       },
     },
-    skills: d.skills, search: d.search,
+    skills: d.skills, proposeSkill: d.proposeSkill, search: d.search,
     allowPrivateWebFetch: (ctx) => d.settingsStore.getExecutionTrustMode() === "trusted" && ctx.executionMode !== "sandboxed",
     readLivingSummary: (inp, ctx) => livingSummary.readForScope(inp, summaryGuard(ctx, false)),
     writeLivingSummary: async (inp, ctx) => {
@@ -789,7 +791,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
         browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled, androidOnline: flags.androidAvailable,
-        memoryEnabled: d.memoryRuntime.builtinMemory.isEffectiveActive(),
+        memoryEnabled: d.memoryRuntime.builtinMemory.isEffectiveActive(), customizationEnabled: d.customizationEnabled,
         hasConnections: true, allowCollab: false, hasSkills: true,
       },
     }).enabledMcpTools;

@@ -267,6 +267,34 @@ it("does not accept a memory reset in the middle of a private Agent's reply", as
   expect((await hub.getTopicView(agent.topicId)).messages.some(m => m.text === "米果屋")).toBe(true);
 });
 
+it("edits and withdraws handwritten preferences while automatic memory is disabled without restoring stale defaults", async () => {
+  const requests: string[] = [];
+  const { hub } = await createHubFixture({ orchestrator: ctx => {
+    requests.push(JSON.stringify(ctx.messages));
+    return "明白。";
+  } });
+  const ws = hub.collaboration, memory = hub.memoryRuntime.builtinMemory;
+  const old = "清单标题使用回形针图标", next = "清单标题改用蓝色圆点";
+  const initial = await ws.savePreferences({ text: old, revision: (await ws.getPreferences()).revision });
+  await sendAndWait(hub, "写一份今日的清单");
+  expect(requests.at(-1)).toContain(old);
+  const off = await memory.setEnabled(false, memory.buildStateView().revision);
+  const edited = await ws.savePreferences({ text: next, revision: initial.revision });
+  await sendAndWait(hub, "再写一份明天的");
+  expect(requests.at(-1)).toContain(next);
+  expect(requests.at(-1)).not.toContain(old);
+  expect(memory.isEffectiveActive()).toBe(false);
+  await ws.savePreferences({ text: "", revision: edited.revision });
+  await sendAndWait(hub, "写一份周末的");
+  await memory.setEnabled(true, off.revision);
+  await sendAndWait(hub, "再写一份下周的");
+  for (const outbound of requests.slice(-2)) {
+    expect(outbound).not.toContain(old);
+    expect(outbound).not.toContain(next);
+  }
+  expect((await ws.getPreferences()).text).toBe("");
+});
+
 it("respects disable, re-enable and clear for direct Agent notes while keeping shared instructions and transcripts", async () => {
   const note = "向日葵色";
   let sent = "", answer = note;

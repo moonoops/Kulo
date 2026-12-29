@@ -73,9 +73,10 @@ export function deviceName(raw: unknown, fallback?: string): string {
 
 export function isValidStoredDeviceSshRecord(v: unknown): v is StoredDeviceSshRecord {
   if (!isRecord(v)) return false;
-  const { deviceId, remotePort, remoteNodePath, remoteShell, name, rootDir, target } = v;
+  const { deviceId, remotePort, remoteNodePath, remoteShell, name, rootDir, target, sshSourceDeviceId } = v;
   if (typeof deviceId !== "string" || !NODE_ID_RE.test(deviceId) || !isPort(remotePort) || !isSafePath(remoteNodePath) || !remoteNodePath) return false;
   if (remoteShell !== undefined && !["cmd", "powershell", "git-bash"].includes(remoteShell as string)) return false;
+  if (sshSourceDeviceId !== undefined && (sshSourceDeviceId === deviceId || target !== undefined)) return false;
   if (isCredentialDeviceSshRecord(v)) return (name === undefined || isDeviceName(name)) && (rootDir === undefined || isSafePath(rootDir));
   if (isLocalConfigDeviceSshRecord(v)) {
     const rh = v.resolvedHost;

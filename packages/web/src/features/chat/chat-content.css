@@ -2,6 +2,13 @@
 .kulo-chat-content { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; gap: var(--kulo-space-3); width: 100%; color: var(--foreground); }
 .kulo-chat-content[data-role="user"] { align-items: flex-end; gap: var(--kulo-space-2); }
 .kulo-chat-content[data-role="user"] > .kulo-chat-content-presence { display: flex; flex-direction: column; align-items: flex-end; }
+.kulo-chat-content[data-role="user"] > .kulo-chat-content-presence:has(> .kulo-chat-send-failure) {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--kulo-space-1);
+}
+.kulo-chat-send-failure { display: inline-flex; flex: none; }
 .kulo-chat-content-presence { min-width: 0; max-width: 100%; width: 100%; overflow: visible; }
 .kulo-chat-content-presence[data-exiting] { overflow: clip; }
 .kulo-chat-truncate, .kulo-chat-citation-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

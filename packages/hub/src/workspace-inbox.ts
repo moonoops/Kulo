@@ -2,6 +2,8 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { modelTimedOut } from "./ambient-inference.js";
+import type { InferenceReceipt } from "./background-observation.js";
+import { groupLink, groupOutcome } from "./conversation-links.js";
 import { canonicalFingerprint as fingerprint } from "./capability-helpers.js";
 import * as CAD from "./chat-attachment-deliveries.js";
 import { activeMember } from "./workspace-run-state.js";
@@ -30,18 +32,20 @@ type Hooks = {
   validate(member: Route["members"][number]): Promise<boolean>;
   submit(c: Cache, draft: ChatDraft): Promise<unknown>;
 };
-type Job = { input: GroupInput; controller: AbortController; cache: Cache };
+type Job = { input: GroupInput; controller: AbortController; cache: Cache; routing?: InferenceReceipt };
 
 function failureMessage(error: unknown) {
   const code = asRecord(error)?.code;
   switch (code) {
     case "workspace_mention_required": return "暂时无法判断该由谁回复，请用 @ 点名希望回复的成员。";
-    case "assistant_model_disabled": return "后台模型已关闭，无法自动分配回复。请开启后台模型或用 @ 点名。";
+    case "assistant_model_disabled": return "潜意识模型已关闭，无法自动分配回复。请开启潜意识模型或用 @ 点名。";
     case "assistant_model_unavailable":
     case "ambient_cloud_fallback_disallowed":
-    case "assistant_model_thinking_configuration": return "后台模型不可用，无法自动分配回复。请检查模型设置或用 @ 点名。";
-    case "assistant_model_invalid_response": return "后台模型返回了无效的成员信息，请重新发送或用 @ 点名。";
-    case "assistant_model_request_failed": return "后台模型请求失败，请重新发送或用 @ 点名。";
+    case "assistant_model_thinking_configuration": return "潜意识模型不可用，无法自动分配回复。请检查模型设置或用 @ 点名。";
+    case "assistant_model_input_length": return "消息超过潜意识模型的输入上限，请缩短内容或用 @ 点名。";
+    case "assistant_model_output_length": return "潜意识模型的选人结果被截断，请用 @ 点名需要回复的成员。";
+    case "assistant_model_invalid_response": return "潜意识模型返回了无效的成员信息，请重新发送或用 @ 点名。";
+    case "assistant_model_request_failed": return "潜意识模型请求失败，请重新发送或用 @ 点名。";
     case "topic_assistant_unavailable":
     case "model_not_selected": return "成员的模型不可用，请检查 Agent 设置后重新发送。";
     case "workspace_agent_disabled":
@@ -50,17 +54,18 @@ function failureMessage(error: unknown) {
     case "target_device_busy":
     case "attachment_forbidden": return "群成员、模型或授权已变更，请核对后重新发送。";
   }
-  if (modelTimedOut(error)) return "后台模型分拣超时，请重新发送或用 @ 点名。";
+  if (modelTimedOut(error)) return "潜意识模型分拣超时，请重新发送或用 @ 点名。";
   return "未能安排成员回复，请稍后重新发送。";
 }
 
-function shift(st: State, cid: number, id: number, selected?: string) {
+async function consumeInput(tx: D.Tx, st: State, job: Job) {
+  const { conversationId: cid, entryId, selected: [member] } = job.input;
   const q = st.workspaceInbox?.[String(cid)];
-  const idx = q?.findIndex(i => i.entryId === id && (!selected || i.selected.includes(selected)));
-  if (!q || idx === undefined || idx < 0) return false;
+  const idx = q?.findIndex(i => i.entryId === entryId && (!member || i.selected.includes(member)));
+  if (!q || idx === undefined || idx < 0) throw assistantConflict();
   q.splice(idx, 1);
   if (!q.length) delete st.workspaceInbox![String(cid)];
-  return true;
+  if (job.routing) (await groupLink(tx, cid, entryId)).routing = job.routing;
 }
 
 export class WorkspaceInbox {
@@ -152,7 +157,7 @@ export class WorkspaceInbox {
     if (!job || job.controller.signal.aborted || job.input.entryId !== d.workspaceReceivedId) throw assistantConflict();
     if (busy) throw new ProjectError(409, "workspace_busy", "已有成员正在回复。");
     await this.#check(tx, st, d, job.input.binding, job.input.efforts);
-    if (!shift(st, cid, job.input.entryId, job.input.selected[0])) throw assistantConflict();
+    await consumeInput(tx, st, job);
   }
 
   overlay(cid: number, live: P.LiveStreamState): P.LiveStreamState {
@@ -218,7 +223,8 @@ export class WorkspaceInbox {
         if (!st.workspaceInbox?.[String(cid)]?.some(i => i.entryId === entryId)) throw assistantConflict();
         await this.#check(tx, st, draft, input.binding, input.efforts);
       }, BG);
-      const { recipients, request } = await routeWorkspaceMessage(route, plan, this.#d.completeBackgroundJson, signal, input.requestId, beforeSend);
+      const { recipients, request } = await routeWorkspaceMessage(route, plan, this.#d.completeBackgroundJson, signal,
+        input.requestId, beforeSend, receipt => { job.routing = receipt; });
       for (const member of recipients) {
         signal.throwIfAborted();
         await this.#hooks.validate(member);
@@ -241,7 +247,7 @@ export class WorkspaceInbox {
       if (signal.aborted || this.#closed) return;
       if (asRecord(error)?.code !== "workspace_busy") {
         await delivery.queueChat(topicId, async () => {
-          if (!signal.aborted) await this.#settle(job, failureMessage(error), BG);
+          if (!signal.aborted) await this.#settle(job, failureMessage(error), BG, undefined, "routing_failed");
         });
       }
     } finally {
@@ -253,12 +259,15 @@ export class WorkspaceInbox {
     }
   }
 
-  async #settle(job: Job, text: string, ctx: Context, intent?: DR.DeliveryIntent) {
+  async #settle(job: Job, text: string, ctx: Context, intent?: DR.DeliveryIntent, reason = "aborted") {
     const { input: { topicId, conversationId: cid, entryId }, cache } = job;
     await this.#d.harness.commit(async tx => {
       if (intent && await tx.submissionByRequest(cache.conversation.id, intent.id)) DR.legacyDeliveryConflict();
       const st = await tx.doc(S.KuloStateDoc);
-      if (!shift(st, cid, entryId, job.input.selected[0])) throw assistantConflict();
+      await consumeInput(tx, st, job);
+      for (const member of job.input.selected.length ? job.input.selected : [undefined]) {
+        await groupOutcome(tx, cid, entryId, member, undefined, reason);
+      }
       await tx.appendEntry(cache.conversation.id, { kind: WORKSPACE_INTERRUPTED, data: { text, createdAt: Date.now(), workspaceReceivedId: entryId } });
       await DR.writeDeliveryReceipt(tx, intent, { topicId, conversationId: cid });
     }, ctx);
@@ -287,6 +296,9 @@ export class WorkspaceInbox {
       await harness.commit(async tx => {
         const st = await tx.doc(S.KuloStateDoc);
         for (const [cid, items] of Object.entries(st.workspaceInbox ?? {})) {
+          for (const item of items) for (const member of item.selected.length ? item.selected : [undefined]) {
+            await groupOutcome(tx, +cid, item.entryId, member, undefined, "routing_paused");
+          }
           if (items.length) await tx.appendEntry(Number(cid) as D.ConversationId, {
             kind: WORKSPACE_INTERRUPTED, data: { text: "恢复后已暂停自动分拣，请确认后重新发送。", createdAt: Date.now() },
           });

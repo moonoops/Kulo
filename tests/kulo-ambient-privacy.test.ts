@@ -209,7 +209,7 @@ describe("background model selection, caps and health consent boundaries", () =>
     expect(send).not.toHaveBeenCalled();
 
     auth.mockResolvedValue(undefined);
-    expect(await service.status()).toMatchObject({ running: false, error: expect.stringContaining("已选后台模型不可用") });
+    expect(await service.status()).toMatchObject({ running: false, error: expect.stringContaining("已选潜意识模型不可用") });
     await expect(service.completeZeroToolJson(request)).rejects.toMatchObject({ code: "assistant_model_unavailable" });
     await expect(service.completeDedicatedBackgroundJson(request)).resolves.toBeUndefined();
     await expect(service.completeZeroToolMultimodalJson(media)).rejects.toMatchObject({ code: "assistant_model_unavailable" });

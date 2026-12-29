@@ -206,6 +206,7 @@ export async function runUpdateCli(args: readonly string[]): Promise<number> {
     target: dl.target,
     installKind: resolved.installKind,
     archivePath: dl.archivePath,
+    expectedArchive: dl.artifact,
     currentAppPath: mode.kind === "desktop-installed" ? mode.bundlePath : undefined,
     expectedTeamId: trust.macTeamId,
   });
@@ -215,6 +216,7 @@ export async function runUpdateCli(args: readonly string[]): Promise<number> {
       archivePath: prepared.archivePath,
       version: prepared.version,
       installRoot: mode.installRoot,
+      expectedArchive: { sha256: prepared.archiveSha256, size: prepared.archiveSize },
     });
     console.log(`已安装新版本至 ${installed.versionDir}，已切换 current 软链。`);
     let serviceActive = false;
@@ -245,12 +247,15 @@ export async function runUpdateCli(args: readonly string[]): Promise<number> {
     installKind: prepared.installKind,
     version: prepared.version,
     archivePath: prepared.archivePath,
+    archiveSha256: prepared.archiveSha256,
+    archiveSize: prepared.archiveSize,
     extractedAppPath: prepared.extractedAppPath,
     targetPath: mode.bundlePath,
     dataDir,
     nodePath: process.execPath,
     parentPid: process.pid,
     expectedTeamId: trust.macTeamId,
+    macReplacementPin: prepared.macReplacementPin,
     runnerRoot: path.join(dataDir, "updates", "runner"),
   });
   console.log(`已启动更新器，正在升级至 v${prepared.version}…`);

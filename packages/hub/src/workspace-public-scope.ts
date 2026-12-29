@@ -34,24 +34,17 @@ export function restricted(e: D.EntryRecord) {
 }
 const idOf = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 const publicId = (e: D.EntryRecord) => {
-  const id = asRecord(e.data)?.workspaceReceivedId;
-  return idOf(id) ? id : +e.id;
+  const data = asRecord(e.data);
+  if (KuloUserEntry.is(e)) return data?.workspaceReceivedId ?? +e.id;
+  if (e.kind === WORKSPACE_REPLY) return data?.workspaceReceivedId ?? data?.sourceEntryId;
+  if (WorkerRelayEntry.is(e)) return data?.workspaceSourceEntryId;
 };
 
-// Resolve only public entries in this group, inside the transaction which
-// admits the next turn or watch. Stored cursors and excerpts are not grants.
-export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: number, reader: string) {
-  const topic = st.topics?.[st.conversationToTopic?.[cid] ?? ""], group = topic?.collaboration;
-  if (!topic || topic.conversationId !== cid || topic.deletedAt != null || topic.archived || topic.archivedFromRoot
-    || topic.id === "root" || !group || group.kind === "direct" || group.enabled === false) return;
-  const parent = group.parentId ? st.topics?.[group.parentId] : undefined;
-  const member = (id: string) => group.members.includes(id) && (group.kind !== "item" ||
-    parent && parent.deletedAt == null && !parent.archived && (parent.collaboration?.members ?? ["kulo"]).includes(id))
-    ? workspaceMember(st, id) : undefined;
-  if (!member(reader)) return;
-  const projects = await tx.doc(KuloProjectsDoc);
-  if (group.directories?.length) workspaceDirectories(group.directories, projects);
-  const project = projectScope(topic, projects);
+// The owner may select a published passage in a direct chat. Apply the
+// same source revocations and privacy masks without granting the group a
+// history reader for that conversation.
+export async function workspaceTextGuard(tx: D.Tx, topic: P.TopicSummary, project: string | null) {
+  const cid = topic.conversationId;
   const memory = await tx.doc(BuiltinMemoryDoc);
   if (memory.unverifiedReplica || memory.pendingRevokeAll) return;
   const grant = memory.historyConsent?.grants[cid];
@@ -70,6 +63,26 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
       && (data?.memoryScope === undefined || data.memoryScope === stamp)
       && (data?.apiMemoryScope === undefined || data.apiMemoryScope === stamp);
   };
+  return { allowed, textAllowed, forgotten };
+}
+
+// Resolve only public entries in this group, inside the transaction which
+// admits the next turn or watch. Stored cursors and excerpts are not grants.
+export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: number, reader: string) {
+  const topic = st.topics?.[st.conversationToTopic?.[cid] ?? ""], group = topic?.collaboration;
+  if (!topic || topic.conversationId !== cid || topic.deletedAt != null || topic.archived || topic.archivedFromRoot
+    || topic.id === "root" || !group || group.kind === "direct" || group.enabled === false) return;
+  const parent = group.parentId ? st.topics?.[group.parentId] : undefined;
+  const member = (id: string) => group.members.includes(id) && (group.kind !== "item" ||
+    parent && parent.deletedAt == null && !parent.archived && (parent.collaboration?.members ?? ["kulo"]).includes(id))
+    ? workspaceMember(st, id) : undefined;
+  if (!member(reader)) return;
+  const projects = await tx.doc(KuloProjectsDoc);
+  if (group.directories?.length) workspaceDirectories(group.directories, projects);
+  const project = projectScope(topic, projects);
+  const guard = await workspaceTextGuard(tx, topic, project);
+  if (!guard) return;
+  const { allowed, textAllowed, forgotten } = guard;
   const entries = (await tx.scanEntries({ conversationId: cid as D.ConversationId, order: "descending" }, 80)).items.slice().reverse();
   const cache = new Map<number, D.EntryRecord>(entries.map(e => [+e.id, e]));
   async function load(id: number) {
@@ -90,8 +103,7 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
     for (const turn of transcriptPrivacyTurns(primary)) {
       const first = primary[turn.from]!, last = primary[turn.to - 1]!, part = primary.slice(turn.from, turn.to);
       const author = readWorkspaceAuthor(first.data);
-      const id = KuloUserEntry.is(first) ? publicId(first) : first.kind === WORKSPACE_REPLY ? asRecord(first.data)?.sourceEntryId
-        : WorkerRelayEntry.is(first) ? asRecord(first.data)?.workspaceSourceEntryId : undefined;
+      const id = publicId(first);
       if (!idOf(id)) continue;
       if (turn.private || !part.every(allowed)) { hidden.add(id); continue; }
       if (author && (first.kind === WORKSPACE_REPLY || (KuloUserEntry.is(first) && id < +first.id))) {

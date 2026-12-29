@@ -62,7 +62,7 @@ export interface ExternalDriverContext {
   clarification?(request: ExternalAgentClarification): Promise<ExternalAgentAnswer[] | undefined>;
   complete(state: "completed" | "failed" | "cancelled" | "uncertain", error?: string): void;
   permission(id: string, title: string, choices: Array<{ id: string; label: string; kind?: string }>, toolName?: string, detail?: AcpPermissionDetail): Promise<string>;
-  controlRoot?: string; projectId?: string; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
+  controlRoot?: string; projectId?: string; coreProtectedPaths?: readonly string[]; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
   assertWorkspace?: (target?: string) => void;
   registerCleanup?: (cleanup: () => Promise<boolean>) => void;
   noLocalClient?: boolean; requireHttpMcp?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
@@ -218,7 +218,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
         ctx.assertWorkspace?.(cwd);
         const managed = managedNativeProcess({
           executable: p.command as string, args: (p.args ?? []) as string[],
-          cwd, env, controlRoot: ctx.controlRoot!, projectId: ctx.projectId,
+          cwd, env, controlRoot: ctx.controlRoot!, projectId: ctx.projectId, coreProtectedPaths: ctx.coreProtectedPaths,
         });
         const term: Term = { ...managed, output: Buffer.alloc(0), limit, truncated: false, exited: Promise.resolve({ exitCode: null, signal: null }) };
         const append = (d: Buffer) => {

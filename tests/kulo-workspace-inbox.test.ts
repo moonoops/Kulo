@@ -5,7 +5,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { AmbientModelService } from "../packages/hub/src/ambient-model-service.js";
-import { configureFauxBackground, createHubFixture } from "./helpers/hub-harness.js";
+import { groupLink } from "../packages/hub/src/conversation-links.js";
+import { groupContext } from "../packages/hub/src/workspace-publication.js";
+import { configureFauxBackground, createHubFixture, lastUserText } from "./helpers/hub-harness.js";
 import { connectHubWs } from "./helpers/net-ws-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
 
@@ -21,6 +23,37 @@ async function group() {
 }
 
 describe("durable group inbox", () => {
+  it("routes an unmentioned group check to both members once, linked to the same visible message", async () => {
+    const { hub, agent, message, view, router, scripted, topic } = await group();
+    const m = message("我改好了，看看大家能听到不");
+    router.mockResolvedValue('{"all":true}');
+    scripted!.setHandlers({ orchestrator: ["我收到了", "我这边也能看到"] });
+    const ack = await hub.deliverClientMessage(m);
+    expect(ack.delivery).toBe("accepted");
+    expect(await hub.deliverClientMessage(m)).toMatchObject({ ...ack, deduplicated: true });
+    const rows = await waitFor(async () => {
+      const v = await view();
+      return !v.live.busy && v.messages.length > 1 && v.messages;
+    });
+    expect(rows).toMatchObject([
+      { role: "user", text: m.content, requestId: m.requestId },
+      { role: "assistant", author: { id: "kulo" }, text: "我收到了", workspaceSourceMessageId: rows[0]!.id },
+      { role: "assistant", author: { id: agent.id }, text: "我这边也能看到", workspaceSourceMessageId: rows[0]!.id },
+    ]);
+    expect(rows[0]?.workspaceMentions).toBeUndefined();
+    const calls = scripted!.calls.filter(c => c.role === "orchestrator");
+    expect(calls).toHaveLength(2);
+    for (const { ctx } of calls) expect(lastUserText(ctx)).toContain(m.content);
+    expect(router).toHaveBeenCalledOnce();
+    expect(JSON.parse(router.mock.calls[0]![0].userContent).message).toBe(m.content.normalize("NFKC"));
+    const st = await hub.harness.snapshot(KuloStateDoc, BG);
+    expect(st?.workspaceReplies?.[topic.conversationId]).toMatchObject({ cursor: 1, remaining: [] });
+    expect(Object.keys(st!.tickets)).toHaveLength(0);
+    const context = await hub.harness.commit(async tx =>
+      groupContext(tx, await tx.doc(KuloStateDoc), topic.conversationId, "kulo", null, s => s), BG);
+    expect(context.match(/"in_reply_to":\d+/g)).toEqual(Array(2).fill('"in_reply_to":' + rows[0]!.id));
+  });
+
   it("accepts and echoes before inference, replays one receipt, and orders later mentions", async () => {
     const { hub, topic, agent, message, view, router } = await group();
     const started = createGate(), release = createGate();
@@ -87,11 +120,15 @@ describe("durable group inbox", () => {
     expect(rows.filter(m => m.role === "system_note")).toMatchObject([{ text: expect.stringContaining("已停止") }]);
   });
 
-  it("distinguishes an undecided answer, invalid member and stalled inference, never echoing a raw error", async () => {
+  it("reports routing failures and budget limits separately, never echoing a raw error", async () => {
     const { hub, message, view, router } = await group();
-    router.mockResolvedValueOnce('{"id":null}').mockResolvedValueOnce('{"id":"unknown"}')
-      .mockRejectedValueOnce(Object.assign(new Error("private-provider-error"), { code: "idle_timeout" }));
-    for (const [index, pattern] of [/无法判断/, /无效的成员/, /分拣超时/].entries()) {
+    router.mockResolvedValueOnce('{"ids":null}').mockResolvedValueOnce('{"ids":["kulo","unknown"]}')
+      .mockResolvedValueOnce('{"all":true,"ids":["unknown"]}').mockResolvedValueOnce('{"ids":[]}')
+      .mockRejectedValueOnce(Object.assign(new Error("private-provider-error"), { code: "idle_timeout" }))
+      .mockRejectedValueOnce(Object.assign(new Error("private-provider-error"), { code: "assistant_model_input_length" }))
+      .mockRejectedValueOnce(Object.assign(new Error("private-provider-error"), { code: "assistant_model_output_length" }));
+    const patterns = [/无法判断/, /无效的成员/, /无效的成员/, /无效的成员/, /分拣超时/, /潜意识模型的输入上限/, /选人结果被截断/];
+    for (const [index, pattern] of patterns.entries()) {
       const m = message("帮忙看看" + index);
       const ack = await hub.deliverClientMessage(m);
       expect(ack.delivery).toBe("accepted");
@@ -100,9 +137,9 @@ describe("durable group inbox", () => {
       expect(await hub.deliverClientMessage(m)).toMatchObject({ ...ack, deduplicated: true });
     }
     const rows = (await view()).messages;
-    expect(rows.map(m => m.role)).toEqual(["user", "system_note", "user", "system_note", "user", "system_note"]);
+    expect(rows.map(m => m.role)).toEqual(patterns.flatMap(() => ["user", "system_note"]));
     expect(JSON.stringify(rows)).not.toContain("private-provider-error");
-    expect(router).toHaveBeenCalledTimes(3);
+    expect(router).toHaveBeenCalledTimes(patterns.length);
   });
 
   it("logs one real scripted background request after a delay longer than the old 3.5 second cutoff", async () => {
@@ -128,12 +165,15 @@ describe("durable group inbox", () => {
     expect(events[1].durationMs).toBeGreaterThan(3500);
     expect(events[1].requestFingerprint).toBeTruthy();
     expect(events[1].id).toEqual(events[0].id);
+    const source = (await hub.getTopicView(topic.id, BG)).messages[0]!.id;
+    const routing = await hub.harness.commit(async tx => ({ ...(await groupLink(tx, topic.conversationId, source)).routing }), BG);
+    expect(routing).toMatchObject({ result: "ok", dispatched: true });
   });
 
   it("binds uploads on acceptance, rejects unauthorized references, and expires a changed grant before execution", async () => {
     const { hub, topic, agent, message, view, router } = await group();
     const release = createGate();
-    router.mockImplementation(async () => { await release.promise; return JSON.stringify({ id: agent.id }); });
+    router.mockImplementation(async () => { await release.promise; return '{"all":true}'; });
     const asset = hub.uploads.saveUpload({ name: "a.txt", ownerId: "owner", bytes: Buffer.from("only the recipient sees this") });
     const m = { ...message("谁来看看附件"), attachments: [asset] };
     await expect(hub.deliverClientMessage(m, "stranger")).rejects.toMatchObject({ code: "attachment_forbidden" });
@@ -155,8 +195,8 @@ describe("durable group inbox", () => {
     expect((await view()).messages.some(m => m.role === "assistant")).toBe(false);
   });
 
-  it("recovers a pending receipt after restart and admits exactly one model turn", async () => {
-    const { hub, topic, message, router, close, stateDir, identityDir, localEnvRoot } = await group();
+  it.each([1, 2])("recovers a pending receipt after restart and admits each of %i selected members once", async count => {
+    const { hub, topic, agent, message, router, close, stateDir, identityDir, localEnvRoot } = await group();
     const m = message("重启时仍在分拣");
     const release = createGate();
     router.mockImplementation(async () => { await release.promise; return '{"id":"kulo"}'; });
@@ -165,13 +205,15 @@ describe("durable group inbox", () => {
     await close();
     release.resolve();
     expect(signal.aborted).toBe(true);
-    const recovered = vi.spyOn(AmbientModelService.prototype, "completeDedicatedBackgroundJson").mockResolvedValue('{"id":"kulo"}');
+    const recipients = count === 1 ? ["kulo"] : [agent.id, "kulo"];
+    const decision = count === 1 ? { id: "kulo" } : { ids: [...recipients, agent.id] };
+    const recovered = vi.spyOn(AmbientModelService.prototype, "completeDedicatedBackgroundJson").mockResolvedValue(JSON.stringify(decision));
     try {
       const next = await createHubFixture({ fallback: "ok", config: { stateDir, identityDir, localEnvRoot } });
       const view = () => next.hub.getTopicView(topic.id, BG);
-      await waitFor(async () => (await view()).messages.at(-1)?.role === "assistant", 4000);
+      await waitFor(async () => (await view()).messages.length === count + 1, 4000);
       expect(await next.hub.deliverClientMessage(m)).toMatchObject({ ...ack, deduplicated: true });
-      expect((await view()).messages.map(m => m.role)).toEqual(["user", "assistant"]);
+      expect((await view()).messages.map(m => m.author?.id)).toEqual([undefined, ...recipients]);
       expect(recovered.mock.calls.filter(([p]) => p.diagnosticPurpose === "group_routing")).toHaveLength(1);
       expect((await next.hub.harness.snapshot(KuloStateDoc, BG))?.workspaceInbox?.[String(topic.conversationId)]).toBeUndefined();
     } finally { recovered.mockRestore(); }
@@ -214,13 +256,26 @@ describe("durable group inbox", () => {
     await hub.deliverClientMessage(message("谁来接着说"));
     await waitFor(async () => (await view()).messages.at(-1)?.role === "system_note");
     const result = await view();
-    expect(result.messages.at(-1)?.text).toContain("后台模型已关闭");
+    expect(result.messages.at(-1)?.text).toContain("潜意识模型已关闭");
     expect(result.live.workspaceTurnId).toBeUndefined();
     const events = readFileSync(join(stateDir, "background-inference.jsonl"), "utf8").trim().split("\n")
       .map(line => JSON.parse(line)).filter(e => e.purpose === "group_routing");
     expect(events.map(e => e.result)).toEqual(["started", "disabled"]);
     expect(events[1].dispatchedAt).toBeUndefined();
+    const source = result.messages.at(-2)!.id;
+    const routing = await hub.harness.commit(async tx => ({ ...(await groupLink(tx, topic.conversationId, source)).routing }), BG);
+    expect(routing).toEqual({ result: "disabled", dispatched: false });
     await expect(hub.deliverClientMessage({ type: "chat.retry", topicId: topic.id, requestId: randomUUID(), expectedWorkspaceTurnId: turn }))
       .rejects.toMatchObject({ code: "workspace_turn_changed" });
   });
+});
+
+it("keeps a late qualification in the automatic routing request and delivers the chosen member's reply", async () => {
+  const { hub, message, router, view } = await group();
+  const content = "请大家读这段日程材料。".repeat(80) + "末段更正：只请第一位回答，不让第二位回答。";
+  router.mockResolvedValue(JSON.stringify({ ids: ["kulo"] }));
+  await hub.deliverClientMessage(message(content));
+  const last = await waitFor(async () => (await view()).messages[1]);
+  expect(last).toMatchObject({ role: "assistant", text: "ok" });
+  expect(JSON.parse(router.mock.calls[0]![0].userContent).message).toBe(content.normalize("NFKC"));
 });

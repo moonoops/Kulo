@@ -65,9 +65,10 @@ export class ProjectDirectoryRegistry {
     const current = this.#state.grants[grant.projectId];
     return Boolean(current && !current.revoked && current.revision === grant.revision && current.directoryId === grant.directoryId);
   }
+  coreProtectedPaths(): readonly string[] { return this.#getCore?.() ?? []; }
   protectedPaths(): string[] {
     return this.#getTrust?.() === "trusted"
-      ? [this.privateDirectory, ...(this.#getCore?.() ?? [])].map(canon)
+      ? [this.privateDirectory, ...this.coreProtectedPaths()].map(canon)
       : [...canonicalDefaultProtectedPaths(), ...[this.privateDirectory, ...this.#getProt()].map(canon)];
   }
   #activeGrants = () => Object.values(this.#state.grants).filter((g) => !g.revoked);

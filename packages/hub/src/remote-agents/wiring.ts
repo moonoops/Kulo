@@ -12,6 +12,7 @@ import * as S from "../state.js";
 import { cloneDurable, isTicketClosed } from "../ticket-card-view.js";
 import * as TD from "../ticket-dispatch.js";
 import type { KuloUploadStore } from "../uploads.js";
+import { workerRelayMember } from "../work-verification.js";
 import { RemoteAgentService, type ParkedRemoteSettlementInput } from "./service.js";
 import type { RemoteAgentSecretResolver } from "./types.js";
 
@@ -115,7 +116,7 @@ export function createHubRemoteAgentsService(opts: WireHubRemoteAgentsOptions): 
           requestId: `kulo:remote-relay:${t.id}:${t.runEpoch}:${key}`,
           entryKind: S.WorkerRelayEntry.kind,
           entryData: {
-            ticketId: t.id,
+            ...workerRelayMember(t, report, key),
             title: t.title,
             role: t.role,
             state: report.state,
@@ -149,17 +150,24 @@ export function createHubRemoteAgentsService(opts: WireHubRemoteAgentsOptions): 
       dispatchPersonalBridgeSyntheticRequest(req, { bridge, oauth, publicBaseUrl: () => publicBaseUrl, redact }),
     onPersonalBotsChanged: opts.onPersonalBotsChanged,
     onParkedSettlement: settleParkedTicket,
-    onArtifactsMaterialized: async (taskId, assets) => {
-      if (!assets.length) return;
-      await opts.harness.commit(async (tx) => {
-        const st = await tx.doc(S.KuloStateDoc);
-        if (!st.tickets[taskId]) return;
-        st.workerArtifacts ??= {};
-        const merged = new Map<string, P.ChatAttachment>((st.workerArtifacts[taskId] ?? []).map((a) => [a.id, a]));
-        for (const asset of assets) merged.set(asset.id, cloneDurable(asset));
-        st.workerArtifacts[taskId] = [...merged.values()];
-      }, BG);
-    },
+    stageRunArtifacts: ({ taskId, runId, runEpoch, kind }, save) => opts.harness.commit(async tx => {
+      const st = await tx.doc(S.KuloStateDoc), t = st.tickets[taskId];
+      // A parked ticket may advance its epoch while retaining the very same
+      // external run. A requeue replaces that run and cannot inherit its files.
+      if (!t || t.externalExecution?.runId !== runId || t.externalExecution.binding.kind !== kind ||
+          !(t.status === "running" ? t.runEpoch === runEpoch : t.status === "waiting" && t.runEpoch >= runEpoch)) return [];
+      const assets = save();
+      if (!assets.length) return [];
+      const owner = `remote-agent:${kind}`;
+      opts.uploads.bindAttachments(assets, `ticket:${taskId}`, owner);
+      opts.uploads.bindAttachments(assets, `conversation:${t.workerConversationId}`, owner);
+      if (t.originConversationId !== undefined) opts.uploads.bindAttachments(assets, `conversation:${t.originConversationId}`, owner);
+      st.workerArtifacts ??= {};
+      const merged = new Map((st.workerArtifacts[taskId] ?? []).map(a => [a.id, a]));
+      for (const asset of assets) merged.set(asset.id, cloneDurable(asset));
+      st.workerArtifacts[taskId] = [...merged.values()];
+      return assets;
+    }, BG),
     getTicketSummaryMeta: async (taskId) => {
       const tk = (await opts.harness.snapshot(S.KuloStateDoc, BG))?.tickets?.[taskId];
       if (!tk) return undefined;
@@ -169,8 +177,6 @@ export function createHubRemoteAgentsService(opts: WireHubRemoteAgentsOptions): 
         scope: tk.scope,
         acceptance: tk.acceptance,
         contextSummary: tk.contextSummary,
-        workerConversationId: tk.workerConversationId,
-        originConversationId: tk.originConversationId,
       });
     },
     baseFetch: opts.baseFetch,

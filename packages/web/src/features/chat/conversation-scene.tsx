@@ -1,11 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { Alert, Button, Chip, Disclosure, Skeleton, toast, Tooltip } from "@heroui/react";
+import { Alert, Button, Chip, Disclosure, Dropdown, Label, Skeleton, toast, Tooltip } from "@heroui/react";
 import { previewText, getMessageParts, isLegacyRelayDisplayText, type ChatDisplayItem, type FriendlyErrorDescriptor } from "@kulo/protocol";
 import { useFocusVisible } from "react-aria";
 import { translate as t, useI18n } from "../../kulo-i18n";
+import { ConfirmDialog } from "../../components/confirm-dialog";
+import { useKeyedAction } from "../../lib/async-hooks";
 import { KuloIcon } from "../../kulo-icon";
 import { getReducedContentMotion, listenAll, useClipboardCopy, useReducedContentMotion } from "./message-motion";
 import { chatDeliveryLabel, legacyInvitationCode, type ChatViewItem, type PendingSubmissionBackup, type SubmissionState } from "./reliable-outbox";
+import { ReplySourceAction } from "./reply-status";
 import "./chat-ui.css";
 import "./conversation-outline.css";
 
@@ -37,27 +40,70 @@ export function useDeliveryStatusClock(entries: readonly { state?: SubmissionSta
   return now;
 }
 
-export function UserDeliveryStatus(p: {
-  item: ChatViewItem; status?: string; backup?: PendingSubmissionBackup;
-  outboxReady: boolean; editing: boolean; isLastPaused: boolean; resumingPaused: boolean; liveBusy: boolean;
-  onRetry: (b: PendingSubmissionBackup) => void; onEdit: (b: PendingSubmissionBackup) => void; onResumePaused: () => void;
+export function FailedMessageActions(p: {
+  item: ChatViewItem; status: string; backup?: PendingSubmissionBackup; outboxReady: boolean; editing: boolean;
+  onRetry: (b: PendingSubmissionBackup) => void | Promise<unknown>; onEdit: (b: PendingSubmissionBackup) => void;
+  onDelete?: (b: PendingSubmissionBackup) => Promise<void>;
 }) {
-  if (!p.status) return null;
-  const { state, errorCode } = p.item.clientSubmission ?? {};
-  const name = p.item.text.trim().slice(0, 24) || p.item.attachments?.[0]?.name || t("附件消息", "Attachment message");
-  const canRetry = Boolean(p.backup && state === "failed" && errorCode !== "request_intent_conflict" && errorCode !== legacyInvitationCode);
+  const { t } = useI18n();
+  const [confirm, setConfirm] = useState(false);
+  const { run, busy, error, setError } = useKeyedAction();
+  const { backup, onDelete } = p;
+  const icon = <KuloIcon name="error" size={20} strokeWidth={2} className="size-5 text-danger" />;
+  if (!backup) return <span className="kulo-chat-send-failure" title={p.status} role="img" aria-label={p.status}>{icon}</span>;
+  const preview = p.item.text.trim() || p.item.attachments?.[0]?.name || t("附件消息", "Attachment message");
+  const name = preview.slice(0, 24);
+  const label = t(`发送失败：${name}`, `Sending failed: ${name}`);
+  const canRetry = backup.errorCode !== "request_intent_conflict" && backup.errorCode !== legacyInvitationCode;
+  const resend = t("重发", "Resend"), edit = t("编辑", "Edit"), remove = t("删除", "Delete");
+  return (
+    <span className="kulo-chat-send-failure">
+      <span role="alert" className="sr-only">{p.status}</span>
+      <Dropdown>
+        <Button isIconOnly size="sm" variant="ghost" isDisabled={!!busy} aria-label={label}>{icon}</Button>
+        <Dropdown.Popover placement="bottom end" className="max-w-64">
+          <div className="break-words px-3 py-2 text-xs text-muted">{backup.error || p.status}</div>
+          <Dropdown.Menu className="kulo-navigation-menu" aria-label={label} onAction={key => {
+            if (key === "retry") void run("retry", async () => p.onRetry(backup), { onError: msg => toast.danger(msg) });
+            if (key === "edit") p.onEdit(backup);
+            if (key === "delete") setConfirm(true);
+          }}>
+            {canRetry && <Dropdown.Item id="retry" textValue={resend} isDisabled={!p.outboxReady || p.editing} className="kulo-navigation-menu-item">
+              <KuloIcon name="refresh" size={16} /><Label className="kulo-navigation-menu-label">{resend}</Label>
+            </Dropdown.Item>}
+            <Dropdown.Item id="edit" textValue={edit} className="kulo-navigation-menu-item">
+              <KuloIcon name="edit" size={16} /><Label className="kulo-navigation-menu-label">{edit}</Label>
+            </Dropdown.Item>
+            {onDelete && <Dropdown.Item id="delete" textValue={remove} className="kulo-navigation-menu-item text-danger">
+              <KuloIcon name="delete" size={16} /><Label className="kulo-navigation-menu-label">{remove}</Label>
+            </Dropdown.Item>}
+          </Dropdown.Menu>
+        </Dropdown.Popover>
+      </Dropdown>
+      {confirm && onDelete && <ConfirmDialog open title={t("删除这条未发送的消息？", "Delete this unsent message?")}
+        description={<><p className="truncate">{preview}</p>{error && <span role="alert" className="text-danger">{error}</span>}</>}
+        confirmLabel={remove} isPending={busy === "delete"} isKeyboardDismissDisabled={false}
+        onCancel={() => { setError(undefined); setConfirm(false); }}
+        onConfirm={() => void run("delete", () => onDelete(backup), { onSuccess: () => setConfirm(false) })} />}
+    </span>
+  );
+}
+
+export function UserDeliveryStatus(p: {
+  item: ChatViewItem; status: string; outboxReady: boolean; isLastPaused: boolean;
+  resumingPaused: boolean; liveBusy: boolean; onResumePaused: () => void;
+}) {
   return (
     <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
-      <span className={state === "failed" ? "min-w-0 max-w-full break-words text-danger" : undefined} role={state === "failed" ? "alert" : "status"}>{p.status}</span>
-      {canRetry && p.backup && <Button size="sm" variant="ghost" isDisabled={!p.outboxReady || p.editing} aria-label={t(`重试发送：${name}`, `Retry sending: ${name}`)} onPress={() => p.onRetry(p.backup!)}>{t("重试发送", "Retry sending")}</Button>}
-      {p.backup && state === "failed" && <Button size="sm" variant="ghost" aria-label={t(`编辑未发送的消息：${name}`, `Edit unsent message: ${name}`)} onPress={() => p.onEdit(p.backup!)}>{t("编辑", "Edit")}</Button>}
+      <span role="status">{p.status}</span>
       {p.item.delivery === "paused" && p.isLastPaused && <Button size="sm" variant="secondary" isPending={p.resumingPaused} isDisabled={!p.outboxReady || p.liveBusy || p.resumingPaused} onPress={p.onResumePaused}>{t("继续处理", "Resume")}</Button>}
     </div>
   );
 }
 
-export function KuloTurnErrorCard({ descriptor, modelId, retrying, onRetry, onOpenModelSettings, onDismiss }: {
+export function KuloTurnErrorCard({ descriptor, modelId, retrying, onRetry, onOpenModelSettings, onDismiss, connected = true, sourceMessageId, onNavigateReply, notice }: {
   descriptor: FriendlyErrorDescriptor; modelId?: string; retrying: boolean;
+  connected?: boolean; sourceMessageId?: number; onNavigateReply?: (id: number) => void; notice?: ChatDisplayItem;
   onRetry: () => void; onOpenModelSettings?: () => void; onDismiss: () => void;
 }) {
   useI18n();
@@ -75,11 +121,12 @@ export function KuloTurnErrorCard({ descriptor, modelId, retrying, onRetry, onOp
           <Alert.Description>{descriptor.hint}</Alert.Description>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {descriptor.retryable && (
-              <Button size="sm" variant="secondary" isPending={retrying} isDisabled={retrying} onPress={onRetry}>
+              <Button size="sm" variant="secondary" isPending={retrying} isDisabled={!connected || retrying} onPress={onRetry}>
                 <KuloIcon name="refresh" size={16} />{retrying ? t("正在重试…", "Retrying…") : descriptor.kind === "turn_limit" ? t("继续生成", "Continue generating") : t("重试", "Retry")}
               </Button>
             )}
             {descriptor.suggestModelSettings && onOpenModelSettings && <Button size="sm" variant="tertiary" onPress={onOpenModelSettings}>{t("前往模型设置", "Open model settings")}</Button>}
+            <ReplySourceAction notice={notice} sourceMessageId={sourceMessageId ?? notice?.meta?.sourceMessageId} onNavigateReply={onNavigateReply} />
             <Button size="sm" variant="ghost" onPress={onDismiss}>{t("关闭", "Close")}</Button>
           </div>
           {descriptor.rawDetail && (

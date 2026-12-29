@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
-import { isFactoryRoleText, isKuloMainBrainProvider } from "@kulo/protocol";
+import { isFactoryRoleText, isKuloMainBrainProvider, isPlanServiceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { isCatAppearance } from "../../components/cat-catalog";
 import { saveCatPreferences, useCatPreferences } from "../../components/cat-preferences";
@@ -16,7 +16,7 @@ import { AgentModelField } from "./agent-model-field";
 import { KuloSoulTab, useKuloSoul } from "./agent-soul-editor";
 import { TabStrip } from "./model-selection-fields";
 import { distinctLabels } from "./option-labels";
-import { OrchestratorModelConfirmation, useOrchestratorModel } from "./orchestrator-model";
+import { SubconsciousModelConfirmation, useSubconsciousModel } from "./subconscious-model";
 import { useSettingsPending } from "./settings-save-activity";
 import { WorkspaceAvatarPicker } from "./workspace-avatar";
 import "./agent-editor.css";
@@ -55,15 +55,16 @@ function agentDraft(agent?: P.WorkspaceAgent, existing: P.WorkspaceAgent[] = [])
   };
 }
 
-export function AgentEditor({ id, initialTab, settings, envs, topics, connected, onSettingsUpdated, onCreated, onClose }: AgentEditorProps) {
+export function AgentEditor({ id: requestedId, initialTab, settings, envs, topics, connected, onSettingsUpdated, onCreated, onClose }: AgentEditorProps) {
   const { t } = useI18n();
   const { agents, editTopic } = useCollaboration();
   const cat = useCatPreferences();
+  const id = requestedId && isPlanServiceAgent(agents.find(a => a.id === requestedId) ?? { id: requestedId }) ? "kulo" : requestedId;
   const current = agents.find(agent => agent.id === id);
   const [role, setRole] = useState(() => specialistRole(current));
   const [base, setBase] = useState(() => agentDraft(current, agents));
   const [draft, setDraft] = useState(base);
-  const [confirm, setConfirm] = useState<"delete" | "reload" | "model" | "grant" | "revoke">();
+  const [confirm, setConfirm] = useState<"delete" | "reload" | "model" | "grant" | "pause">();
   const [imported, setImported] = useState<string>();
   const [replacement, setReplacement] = useState<LegacyDraft>();
   const [blocked, setBlocked] = useState<P.TopicSummary>();
@@ -71,26 +72,26 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
   const [pendingRefresh, setPendingRefresh] = useState(false);
   const action = useKeyedAction(t("操作失败，请重试。", "Action failed. Please retry."));
   const selected = draft.assistant ?? followedModel(agents, settings);
-  const managed = useOrchestratorModel({ enabled: role === "orchestrator", connected, revision: current?.revision, settings, selected, envs });
   const isKulo = id === "kulo";
   const soul = useKuloSoul(isKulo, connected, settings?.blocks.identity.directoryRevision ?? 0);
-  const busy = Boolean(action.busy) || managed.busy || soul.busy;
+  const subconscious = useSubconsciousModel({ enabled: isKulo, connected, revision: base.revision, settings, envs,
+    primary: draft.assistant, original: base.assistant });
+  const busy = Boolean(action.busy) || subconscious.busy || soul.busy;
   useSettingsPending(busy);
   const agentDirty = JSON.stringify(draft) !== JSON.stringify(base);
-  const dirty = agentDirty || (isKulo && soul.dirty);
+  const dirty = agentDirty || (isKulo && (soul.dirty || subconscious.dirty));
   const name = draft.name.trim();
   const normalized = normalize(name);
-  const duplicate = name && agents.some((a) => a.id !== id && normalize(a.name) === normalized);
+  const duplicate = name && agents.find((a) => a.id !== id && normalize(a.name) === normalized);
   const reserved = normalized.startsWith("@") || ["all", "所有人", "全体成员", "全员"].includes(normalized);
   const missing = Boolean(id && !base.id);
-  const title = role === "orchestrator" ? t("Orchestrator · 调度", "Orchestrator · Scheduling")
-    : role === "evolver" ? t("Evolver · 复盘", "Evolver · Review")
+  const title = role === "evolver" ? t("Evolver · 复盘", "Evolver · Review")
     : id ? t("Agent 设置", "Agent settings") : t("新建 Agent", "New Agent");
   const choices = id ? [] : customRoles(settings);
   const labels = distinctLabels(choices, role => role.label, role => role.id);
   const needsModel = Boolean((imported && !draft.assistant)
     || (isKulo && draft.assistant?.mainBrain && !isKuloMainBrainProvider(draft.assistant.mainBrain.provider)));
-  const editingPermission = confirm === "grant" || confirm === "revoke";
+  const editingPermission = confirm === "grant" || confirm === "pause" || confirm === "model";
   const brain = draft.assistant?.mainBrain;
   const previousBrain = base.assistant?.mainBrain;
   const modelChanged = draft.assistant?.defaultModel !== base.assistant?.defaultModel
@@ -98,12 +99,13 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
     || brain?.provider !== previousBrain?.provider || brain?.clientId !== previousBrain?.clientId || brain?.modelId !== previousBrain?.modelId;
   const bindingChanged = modelChanged || draft.assistant?.thinkingLevel !== base.assistant?.thinkingLevel;
   const overrideChanged = !draft.assistant && draft.thinkingLevelOverride !== base.thinkingLevelOverride;
-  const needsPermission = role === "orchestrator" && (modelChanged || editingPermission);
   const soulBlocked = isKulo && soul.dirty && (soul.tooLarge || soul.conflict || soul.loading || !soul.read);
-  const canSave = !busy && connected && !missing && !stale && !soulBlocked && Boolean(name) && !duplicate && !reserved && !needsModel
-    && (!id || dirty || editingPermission) && (!needsPermission || managed.ready)
-    && !(role === "orchestrator" && modelChanged && draft.assistant && !managed.source);
+  const onlySubconscious = isKulo && !agentDirty && !soul.dirty && (subconscious.dirty || editingPermission);
+  const canSave = !busy && !pendingRefresh && connected && !missing && !stale && !soulBlocked
+    && (onlySubconscious || Boolean(name) && !duplicate && !reserved && !needsModel)
+    && (!id || dirty || editingPermission) && (!isKulo || (!subconscious.blocked && (!editingPermission || subconscious.ready)));
   const update = (patch: Partial<P.WorkspaceAgentInput>) => {
+    if (isKulo && "assistant" in patch) subconscious.freeze();
     setDraft((cur) => ({ ...cur, ...patch }));
     if (!stale) action.setError(undefined);
   };
@@ -129,7 +131,7 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
   function failure(message: string, cause: unknown) {
     setConfirm(undefined);
     const code = cause instanceof KuloApiError ? cause.code : undefined;
-    if (code === "collaboration_changed") {
+    if (code === "collaboration_changed" || code === "specialist_binding_changed" || code === "settings_changed" || code === "subconscious_model_changed") {
       setStale(true);
       action.setError(t("其他窗口已修改这个 Agent。你的草稿已保留。", "This Agent changed elsewhere. Your draft is preserved."));
     } else if (code === "agent_name_in_use") action.setError(t("名称已使用。", "This name is already in use."));
@@ -140,7 +142,7 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
 
   function reload() {
     void action.run("reload", async () => {
-      if (role) onSettingsUpdated(await kuloRest.getSettings());
+      if (role || isKulo) onSettingsUpdated(await kuloRest.getSettings());
       const [list] = await Promise.all([
         collaborationApi.listAgents(),
         ...(isKulo ? [soul.reload()] : []),
@@ -148,7 +150,7 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
       const next = list.find((a) => a.id === id);
       if (!next) throw new Error(t("找不到这个 Agent。", "Agent not found."));
       return next;
-    }, { onSuccess: (next) => { applySnapshot(next); setConfirm(undefined); }, onError: failure });
+    }, { onSuccess: (next) => { applySnapshot(next); if (isKulo) subconscious.reset(); setConfirm(undefined); }, onError: failure });
   }
   async function refreshKulo() {
     const next = await kuloRest.getSettings();
@@ -158,24 +160,31 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
       throw new Error(t("头像偏好无法保存。", "Unable to save the avatar preference."));
     }
   }
-  function save(allowBackgroundInference?: boolean, expectedModelRevision?: number, expectedRolesRevision?: number) {
+  function save(consent?: "grant" | "pause") {
     if (!canSave) return;
-    if (role === "orchestrator" && modelChanged && allowBackgroundInference === undefined) return setConfirm("model");
+    if (isKulo && subconscious.needsDecision && !consent) {
+      subconscious.freeze();
+      return setConfirm("model");
+    }
+    const subconsciousModel = isKulo ? subconscious.input(consent) : undefined;
+    if (consent && !subconsciousModel) return;
     setConfirm(undefined);
     void action.run("save", async () => {
       let saved = current;
-      if (!id || agentDirty || editingPermission) {
-        saved = await collaborationApi.saveAgent(role ? {
+      if (!id || agentDirty || subconsciousModel) {
+        const change: P.WorkspaceAgentInput | P.KuloSubconsciousEdit = role ? {
           id, revision: base.revision, name, avatar: draft.avatar,
           ...(bindingChanged && { assistant: draft.assistant }),
           ...(overrideChanged && { thinkingLevelOverride: draft.thinkingLevelOverride ?? null }),
-          ...((bindingChanged || overrideChanged || allowBackgroundInference) && { expectedModelRevision: expectedModelRevision ?? settings?.blocks.model.revision }),
-          ...(brain && (bindingChanged || allowBackgroundInference) && { expectedRolesRevision: expectedRolesRevision ?? settings?.blocks.roles.revision }),
-          ...(allowBackgroundInference !== undefined && { allowBackgroundInference }),
-        } : { ...draft, name });
+          ...((bindingChanged || overrideChanged) && { expectedModelRevision: settings?.blocks.model.revision }),
+          ...(brain && bindingChanged && { expectedRolesRevision: settings?.blocks.roles.revision }),
+        } : subconsciousModel && !agentDirty && base.revision !== undefined ? { id: "kulo", revision: base.revision, subconsciousModel }
+          : { ...draft, name, ...(subconsciousModel && { subconsciousModel }) };
+        saved = await collaborationApi.saveAgent(change);
         if (isKulo) {
           applySnapshot(saved);
           setPendingRefresh(true);
+          if (subconsciousModel || bindingChanged) subconscious.reset();
           await refreshKulo();
           setPendingRefresh(false);
         }
@@ -216,20 +225,16 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
         size={64} disabled={busy || !connected} settings={settings}
         onChange={(avatar) => update({ avatar: avatar ?? null })} />
       <FormField label={t("名称", "Name")} value={draft.name} isReadOnly={busy} maxLength={80}
-        errorMessage={duplicate ? t("名称已使用", "This name is already in use")
+        errorMessage={duplicate && isPlanServiceAgent(duplicate) ? t("名称已保留", "This name is reserved") : duplicate ? t("名称已使用", "This name is already in use")
           : reserved ? t("请更换 Agent 名称", "Choose a different Agent name") : undefined}
         autoFocus={!id} onChange={(name) => update({ name })} />
-      <AgentModelField primary={isKulo} settings={settings} envs={envs} value={role ? selected : draft.assistant} disabled={busy || !connected} specialist={!!role}
+      <AgentModelField primary={isKulo} purpose={isKulo ? "primary" : undefined} settings={settings} envs={envs} value={role ? selected : draft.assistant} disabled={busy || !connected} specialist={!!role}
         onSettingsUpdated={onSettingsUpdated}
         following={!!role && !draft.assistant} override={draft.thinkingLevelOverride}
         initialChoice={!id && draft.assistant === base.assistant}
         onChange={(assistant, thinkingLevelOverride) => update({ assistant, thinkingLevelOverride })} />
-      {managed.status}
-      {!dirty && managed.permission &&
-        <Button size="sm" variant="ghost" className="self-start" isDisabled={busy || !connected || stale}
-          onPress={() => setConfirm(managed.permission)}>
-          {managed.permission === "grant" ? t("允许后台推理", "Allow background inference") : t("暂停后台推理", "Pause background inference")}
-        </Button>}
+      {subconscious.fields({ disabled: busy || stale, otherDirty: agentDirty || soul.dirty, onConfirm: setConfirm,
+        onReload: () => dirty ? setConfirm("reload") : reload(), onSettingsUpdated })}
       {choices.length > 0 && (
         <div className="w-full">
           <FoldSection title={t("从旧角色导入", "Import from a previous role")}>
@@ -264,7 +269,10 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
         </>}>
         {pendingRefresh && !busy ? (
           <StatusAlert status="warning" action={<Button size="sm" variant="ghost" isDisabled={!connected}
-            onPress={() => void action.run("refresh", refreshKulo, { onSuccess: onClose })}>{t("重试", "Retry")}</Button>}>
+            onPress={() => void action.run("refresh", refreshKulo, { onSuccess: () => {
+              setPendingRefresh(false);
+              if (!soul.dirty) onClose();
+            } })}>{t("重试", "Retry")}</Button>}>
             {t("已保存 Agent，但未能同步本机设置。", "Agent saved, but local settings could not be synced.")}
           </StatusAlert>
         ) : (
@@ -294,8 +302,8 @@ export function AgentEditor({ id, initialTab, settings, envs, topics, connected,
           </>
         )}
       </AppModal>
-      {(confirm === "model" || editingPermission) && <OrchestratorModelConfirmation model={selected} mode={confirm}
-        settings={settings} source={managed.source} legacy={managed.legacy} disabled={!canSave} onCancel={() => setConfirm(undefined)} onSave={save} />}
+      {editingPermission && <SubconsciousModelConfirmation {...subconscious.confirmation} mode={confirm}
+        disabled={!canSave} onCancel={() => setConfirm(undefined)} onSave={save} />}
       {replacement && <ConfirmDialog open status="warning" isConfirmDisabled={busy || !connected}
         title={t("替换当前草稿？", "Replace the current draft?")}
         description={t("将替换名称和 AGENT.md，并清空模型选择。", "This replaces the name and AGENT.md and clears the selected model.")}

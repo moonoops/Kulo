@@ -14,10 +14,9 @@ export type HomeCollection = "schedules" | "archives";
 // The Hub and settings assistant keep their original module IDs.
 export const SETTINGS_PAGES = {
   appearance: ["general", "appearance", "通用", "General", "外观 主题 语言 字体 对话样式 气泡 气泡底色 我的资料 头像 约定称呼 用户名 通知 打扰方式 免打扰时段 免打扰强度 智能 绝不打扰 notifications quiet hours do not disturb 后台运行 已完成任务显示时长 恢复接收新任务 任务消息 任务栏 completed tasks resume", "sliders"],
-  profile: ["general", "identity", "用户偏好", "User preferences", "个人偏好 USER.md", "psychology"],
-  memory: ["general", "identity", "数据与记忆", "Data & memory", "备份 恢复 加密 密钥 backup restore key 长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排 话题归档 自动归档非活跃话题 未活动超过 auto-archive", "memory"],
+  memory: ["general", "identity", "数据与记忆", "Data & memory", "备份 恢复 加密 密钥 backup restore key 长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排 话题归档 自动归档非活跃话题 未活动超过 auto-archive 用户全局偏好 用户偏好 个人偏好 用户记忆 USER.md Global user preferences User memory", "memory"],
   models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent 客户端 AI 应用 Codex Antigravity agy Pi AI Claude API 提供商 OAuth 账号", "token"],
-  roles: ["ai", "workers", "Agents 管理", "Manage Agents", "智能体 Orchestrator Evolver SOUL.md 灵魂 助理身份 Assistant identity AGENT.md MEMORY.md 个人助理 第三方 Agent 第三方 Personal Agent Personal Bots GPT Dots Grokbot Grok Bot Meta Muse Gemini Agent Spark 个人智能体 高级网络选项 HTTPS 安全中继 network relay", "team"],
+  roles: ["ai", "workers", "Agents 管理", "Manage Agents", "智能体 主模型 Main model 潜意识模型 Subconscious model Orchestrator 调度员 后台模型 后台处理模型 Background model Evolver SOUL.md 灵魂 助理身份 Assistant identity AGENT.md MEMORY.md 个人助理 第三方 Agent 第三方 Personal Agent Personal Bots GPT Dots Grokbot Grok Bot Meta Muse Gemini Agent Spark 个人智能体 高级网络选项 HTTPS 安全中继 network relay", "team"],
   capabilities: ["ai", "capabilities", "工具技能", "Tools & skills", "已连接工具 工具参数 自定义技能 Skills 图像 语音 通话 视频通话 Live 搜索 电脑操控", "tools"],
   connections: ["system", "connections", "连接与凭据", "Connections & credentials", "服务与凭据 Services & credentials 连接器 我的连接 授权凭据 应用 飞书 GitHub Figma Telegram Apple 健康 信息 邮件 Spark Mail Home Assistant 通知 Apple Health SSH API CLI MCP Composio", "key"],
   machines: ["system", "machines", "设备互联", "Devices", "服务与设备 配对 电脑 手机 主备", "devices"],
@@ -34,7 +33,9 @@ const LEGACY_PAGE_ALIASES: Readonly<Record<string, SettingsPage>> = {
   apps: "models",
   personalBots: "roles",
   api: "models",
-  background: "models",
+  background: "roles",
+  orchestrator: "roles",
+  profile: "memory",
   history: "memory",
   service: "memory",
   toolOptions: "capabilities",

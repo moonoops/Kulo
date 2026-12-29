@@ -26,7 +26,10 @@ export function lazyProjectEnvironment(id: string, cwd: string, resolve: () => P
   });
 }
 
-type ProjectErrDetails = { ticketIds?: string[]; activeTickets?: string[]; projectId?: string };
+type ProjectErrDetails = {
+  ticketIds?: string[]; activeTickets?: string[]; projectId?: string;
+  guidance?: import("./env-routing-policy.js").DeviceMismatchGuidance;
+};
 export class ProjectError extends KuloHttpError {
   declare readonly details?: ProjectErrDetails;
   constructor(status: number, code: string, message: string, details?: ProjectErrDetails) {

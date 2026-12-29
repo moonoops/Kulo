@@ -8,7 +8,7 @@ import {
   KULO_VERSION, isClusterTopology, isValidSpkiSha256,
   type ClusterConflictBackupNotice, type ClusterLocalStatusView, type ClusterSyncAvailableNotification,
   type ClusterSyncStatus, type ClusterTopology, type DeviceChatInvitation, type DeviceInterconnectionView,
-  type DevicePeerConfig, type DeviceUpdateMode, type RemoteDeviceUpdateRequest,
+  type DevicePeerConfig, type DeviceUpdateMode, type HeadlessReleaseReceipt, type RemoteDeviceUpdateRequest,
   type RemoteDeviceUpdateResult, type RemoteDeviceUpdateStatusReport,
 } from "@kulo/protocol";
 import { KuloEnvAgent } from "./agent.js";
@@ -80,6 +80,8 @@ export interface StartDevicePeerOptions {
   failoverProbeIntervalMs?: number; failoverOfflineThresholdMs?: number; failoverMinFailedRounds?: number;
   resumeGraceMs?: number; proxyConnectTimeoutMs?: number; onLog?: (message: string) => void;
   updateMode?: DeviceUpdateMode;
+  headlessReceipt?: HeadlessReleaseReceipt;
+  macInventoryHash?: string;
   onRemoteUpdate?: (
     request: RemoteDeviceUpdateRequest,
     ctx: {
@@ -505,7 +507,7 @@ async function listenDevicePeer(
 
   const protectedPaths = [...new Set([path.dirname(cfgPath), ...(opts.protectedPaths ?? []).map((e) => path.resolve(e))])];
   agent = new KuloEnvAgent({
-    hubUrl: envWs(), spkiSHA256: st.act.spkiSHA256,
+    hubUrl: envWs(), spkiSHA256: st.act.spkiSHA256, pairedDevice: true,
     getMobileSpkiSHA256: () => (st.lastRegPin = getStPin() ?? opts.getMobileSpkiSHA256?.() ?? opts.mobileSpkiSHA256),
     selectTransport: async (signal) => {
       await prepareStTls();
@@ -577,6 +579,8 @@ async function listenDevicePeer(
     },
     onConnectionStateChange: (reg) => (reg ? clusterCtrl.resetFail() : sec.cancel()),
     ...(opts.updateMode !== undefined && { updateMode: opts.updateMode }),
+    ...(opts.headlessReceipt && { headlessReceipt: opts.headlessReceipt }),
+    ...(opts.macInventoryHash && { macInventoryHash: opts.macInventoryHash }),
     ...(opts.onRemoteUpdate && {
       onRemoteUpdate: (request, ctx) => opts.onRemoteUpdate!(request, {
         ...ctx, hubOrigin: st.hub.origin, clientToken: st.cfg.clientToken,

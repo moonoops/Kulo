@@ -403,7 +403,7 @@ export class KuloAgentConfiguration {
   }
 
   async quickConnect(
-    input: P.ExternalAgentQuickConnectRequest & { clientId: string }, guard?: Guard, opts?: { allowCustomAcpCommand?: boolean },
+    input: P.ExternalAgentQuickConnectRequest & { clientId: string }, guard?: Guard, opts?: { allowCustomAcpCommand?: boolean; expectedRevision?: number },
   ): Promise<P.ExternalAgentQuickConnectResult> {
     if (!isRecord(input)) fail(400, "invalid_agent_configuration", "智能体连接参数无效。");
     if (Object.keys(input).some((k) => !QUICK_CONNECT_KEYS.has(k))) fail(400, "invalid_agent_configuration_field", MSG_NO_SECRET_FIELD);
@@ -468,7 +468,7 @@ export class KuloAgentConfiguration {
         if (prev?.state !== "complete") await this.#remember(key, fp, "complete", recoveredKey);
         return cp(result);
       }
-      if (liveRevision !== revision) staleConnection();
+      if (liveRevision !== revision || (opts?.expectedRevision !== undefined && opts.expectedRevision !== revision)) staleConnection();
       const device = this.#device(envId);
       const item = catalogOf(ck);
       const expectedRevision = revision;

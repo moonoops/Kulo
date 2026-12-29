@@ -13,7 +13,8 @@ import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
 import { saveFixtureMember } from "./helpers/fixture-member.js";
-import { allToolResultsText, allUserText, collectContextTools, createHubFixture, reportTurn, sendAndWait, toolResults, toolTurn, waitForTicketStatus } from "./helpers/hub-harness.js";
+import { allToolResultsText, allUserText, collectContextTools, createHubFixture, reportTurn, sendAndWait,
+  toolResults, toolResultText, toolTurn, waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createGate, useTempDir, waitFor } from "./helpers/temp-env.js";
 
@@ -50,6 +51,54 @@ async function fixture() {
 }
 
 describe("controlled connection access", () => {
+  it("separates ordinary chat and time queries, receipt-only projections and hidden connector turns", async () => {
+    const { hub, scripted, hidden, execute } = await fixture();
+    let report = "", page = "", connectorRead = false, saved = false;
+    const statusKinds: boolean[] = [];
+    const status = (answer: string) => (ctx: TranscriptContext) => {
+      const value = JSON.parse(toolResultText(toolResults(ctx, "kulo_status").at(-1)));
+      statusKinds.push(Object.hasOwn(value, "member_work"));
+      return answer;
+    };
+    scripted!.setHandlers({ orchestrator: [
+      "公开回复甲",
+      toolTurn("kulo_status"), status("公开回复乙"),
+      toolTurn("kulo_status"), status("成员进度回显"),
+      toolTurn("kulo_memory_retain", { content: "整理旅程时先列出交通方式", scope: "global" }),
+      ctx => { saved = allToolResultsText(ctx, "kulo_memory_retain").includes("saved"); return "记忆回显丙"; },
+      toolTurn("kulo_history_read", { recent: 2 }), "历史回显丁",
+      toolTurn("tool_search", { query: "kulo_connections", limit: 3 }), toolTurn("kulo_connections"),
+      toolTurn("kulo_connection_use", { connection_id: hidden.id, operation: "http", path: "/items" }),
+      ctx => { connectorRead = allToolResultsText(ctx, "kulo_connection_use").includes("payload-QR971"); return "私密回显戊"; },
+      toolTurn("kulo_status", { action: "conversation", limit: 10 }),
+      ctx => {
+        report = toolResultText(toolResults(ctx, "kulo_status").at(-1));
+        return toolTurn("kulo_history_read", { recent: 15 });
+      },
+      ctx => { page = toolResultText(toolResults(ctx, "kulo_history_read").at(-1)); return "核对完毕"; },
+    ] });
+    for (const text of ["介绍路线", "看看时间。", "看一下运行状态", "整理旅程时先列出交通方式", "核对前文", "读取私密连接戊"]) {
+      await sendAndWait(hub, text);
+    }
+    expect(statusKinds).toEqual([false, true]);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(connectorRead).toBe(true);
+    expect(saved).toBe(true);
+    await waitForTopicSettled(hub);
+    await hub.memoryRuntime.builtinMemory.history.drain();
+    await sendAndWait(hub, "核对刚才的发表和引用情况");
+    for (const result of [report, page]) {
+      expect(result).not.toMatch(/私密连接戊|私密回显戊|payload-QR971|记忆回显丙|历史回显丁|成员进度回显/);
+      expect(result).not.toContain(hidden.id);
+      expect(JSON.parse(result).conversation_facts).toMatchObject([true, true, false, false, false].map(readable => ({
+        status: "published", attempts: [{ publications: [{ kind: "text", readable }] }],
+      })));
+    }
+    expect(report).not.toMatch(/公开回复|介绍路线/);
+    expect(page).toContain("公开回复甲");
+    expect(page).toContain("公开回复乙");
+  });
+
   it("delivers only the material Kulo chose for a DSH task after a private Feishu read", async () => {
     const { hub, scripted } = await createHubFixture({ enableLocalEnv: true, fallback: "已完成", config: { roles: {}, externalClients: {} } });
     const member = await saveFixtureMember(hub, "DSH", "dsh"), cm = hub.connectionManager;

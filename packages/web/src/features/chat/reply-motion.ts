@@ -25,7 +25,7 @@ function unchanged(prev: LiveStreamState | undefined, live: LiveStreamState) {
 }
 
 /** A message snapshot can arrive before its corresponding live stream has cleared. */
-export function useReplyMotion(topic: string, last: ChatDisplayItem | undefined, live: LiveStreamState | undefined) {
+export function useReplyMotion(topic: string, last: ChatDisplayItem | undefined, live: LiveStreamState | undefined, echo = last) {
   const waitRef = useRef<HTMLDivElement>(null);
   const previous = useRef<Frame | undefined>(undefined);
   const prev = previous.current?.topic === topic ? previous.current : undefined;
@@ -35,9 +35,11 @@ export function useReplyMotion(topic: string, last: ChatDisplayItem | undefined,
   const committed = Boolean(updated && from && sameReply(from, last) && (!from.streamingText ||
     last.text.includes(from.streamingText) || (from.responseId !== undefined && from.responseId === last.responseId)));
   const consumed = committed ? from : prev?.last?.id === last?.id ? prev?.consumed : undefined;
-  const echoed = live?.streamingText && last?.role === "assistant" && sameReply(live, last)
-    && (committed || live.responseId !== undefined && live.responseId === last.responseId)
-    && (last.text === live.streamingText || last.text.endsWith("\n\n" + live.streamingText));
+  // An interruption notice can arrive in the same window as the published segment.
+  // Match that segment by identity without moving the live row above the notice.
+  const echoed = live?.streamingText && echo?.role === "assistant" && sameReply(live, echo)
+    && (committed || live.responseId !== undefined && live.responseId === echo.responseId)
+    && (echo.text === live.streamingText || echo.text.endsWith("\n\n" + live.streamingText));
   const stale = live && !live.retrying && !live.activeTools.length && (echoed || unchanged(consumed, live));
   const visible = stale ? undefined : live;
   const continuing = visible && from && sameReply(from, visible)

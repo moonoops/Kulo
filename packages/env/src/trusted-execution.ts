@@ -4,8 +4,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import type { Context } from "@earendil-works/chord/context";
 import type { ExecutionError, Result, ShellExecOptions, ShellExecResult } from "@earendil-works/pi-durable/env";
-import { LocalExecutionEnv, localDaemon, type LocalExecutionEnvOptions } from "@earendil-works/pi-env";
-import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
+import { LocalExecutionEnv, RemoteExecutionEnv, localDaemon, type LocalExecutionEnvOptions, type RemoteExecutionEnvOptions } from "@earendil-works/pi-env";
+import { canonicalExecutionPath, protectAgentWrites, type WorkerSandbox } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir, safeChmodSync } from "./platform-fs.js";
 import { errMsg, omitUndefined } from "./rpc-channel.js";
 import { cleanSupervisedExecution, processFingerprint, supervisedCommand, type SupervisorEnvPolicy } from "./worker-supervisor.js";
@@ -197,6 +197,16 @@ export class TrustedLocalExecutionEnv extends LocalExecutionEnv {
   }
 }
 
+// The supervisor filters inherited variables at launch. Values supplied on
+// individual tool calls arrive later, over the daemon connection.
+export class TrustedDaemonExecutionEnv extends RemoteExecutionEnv {
+  constructor(options: RemoteExecutionEnvOptions, private blocked: () => Iterable<string>) { super(options); }
+  override exec(command: string | readonly string[], options: ShellExecOptions | undefined, context: Context) {
+    const filtered = options?.env ? { ...options, env: stripBlockedEnv(options.env, this.blocked()) } : options;
+    return super.exec(command, filtered, context);
+  }
+}
+
 export function buildCoreStateProtectedPaths(opts: {
   stateDir?: string; identityDir?: string; extraProtectedPaths?: readonly string[]; controlDirs?: readonly string[];
 }): string[] {
@@ -241,7 +251,8 @@ export function createTrustedWorkerSession(options: TrustedWorkerSessionOptions)
     extraPath: augmentedNativePath(process.env.PATH ?? "", cachedLoginShellPath ?? []),
     nonInteractiveSudo: true, stripDesktopSsh: Boolean(process.env.KULO_DESKTOP_DATA_DIR), realHome: os.homedir(), realTmpDir: os.tmpdir(),
   };
-  const command = supervisedCommand([localDaemon()], controlDir, undefined, { envPolicy, windowsJobObject: process.platform === "win32" });
+  const daemon = protectAgentWrites([localDaemon()], [...(options.coreProtectedPaths ?? []), controlRoot]);
+  const command = supervisedCommand(daemon, controlDir, undefined, { envPolicy, windowsJobObject: process.platform === "win32" });
   let cleanupPromise: Promise<boolean> | undefined;
   const cleanup = () => (cleanupPromise ??= cleanSupervisedExecution(controlDir).then((pending) => {
     if (!pending) fs.rmSync(controlDir, { recursive: true, force: true });

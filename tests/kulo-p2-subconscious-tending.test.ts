@@ -1549,7 +1549,8 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const sparkObs1A = getObservedConnectorEpoch(h1A, asst1A, "spark");
     expect(sparkObs1A).toBe("p0:o1");
 
-    const nowA = 50_000;
+    // Exercise connector revocation in the daytime of the fixture's local quiet-hours policy.
+    const nowA = new Date(2026, 11, 28, 12).getTime();
     const recA = await h1A.commit(async (tx) => {
       const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
       const pub = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
@@ -1594,7 +1595,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     observeAssistantConnectorEpochs(h1B, await h1B.snapshot(AssistantDoc, BG));
     expect(getObservedConnectorEpoch(h1B, await h1B.snapshot(AssistantDoc, BG), "spark")).toBe("p0:o0");
 
-    const nowB = 80_000;
+    const nowB = nowA + 30_000;
     const recB = await h1B.commit(async (tx) => {
       const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
       const pub = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {

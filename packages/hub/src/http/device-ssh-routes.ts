@@ -5,7 +5,9 @@ import { KuloHttpError } from "../core/errors.js";
 import { compact, isRecord } from "../core/validation.js";
 import { DeviceConnectionError } from "../device-helpers.js";
 import { DeviceSshConnector } from "../device-ssh.js";
-import { DeviceSshJobError, DeviceSshJobManager } from "../device-ssh-jobs.js";
+import type { DeviceSshHostDeps } from "../device-ssh-credentials.js";
+import { PeerSshOnboarding, sshSourceId } from "../device-ssh-source.js";
+import { DeviceSshJobError, DeviceSshJobManager, finishSshPairing } from "../device-ssh-jobs.js";
 import type { DeviceInterconnectionManager } from "../devices.js";
 import {
   LocalSshHostTrustStore, discoverLocalSshHosts, toPublicLocalSshHost,
@@ -14,9 +16,12 @@ import {
 import { createHubRouter, decodeUriParam, errMsg, jsonResponse, noStore, runHubRouter, type HubHttpRouteContext } from "./context.js";
 
 export interface LocalSshHostsController {
-  list: (signal?: AbortSignal) => Promise<{ sshSupported: boolean; hosts: P.LocalSshConfigHost[] }>;
-  scan: (alias: string, signal?: AbortSignal) => Promise<LocalSshScanResult>;
-  trust: (alias: string, fingerprint: string) => LocalSshScanResult;
+  list: (signal?: AbortSignal, sourceId?: string) => Promise<{
+    sshSupported: boolean; hosts: P.LocalSshConfigHost[]; sshSourceDeviceId?: string;
+    unsupportedReason?: P.DeviceSshConfigHostsResponse["unsupportedReason"];
+  }>;
+  scan: (alias: string, signal?: AbortSignal, sourceId?: string) => Promise<LocalSshScanResult>;
+  trust: (alias: string, fingerprint: string, sourceId?: string, signal?: AbortSignal) => LocalSshScanResult | Promise<LocalSshScanResult>;
 }
 
 export interface DeviceSshRuntime {
@@ -84,16 +89,21 @@ const cancelJob = (c: SshJobCtx & { match?: RegExpExecArray }) =>
 
 const sshJobRouter = createHubRouter<SshJobCtx>([
   ["GET", "/api/devices/ssh/local-hosts", async (c) => {
-    c.assertDeviceManageControl("请通过受信任的 Kulo 客户端读取本机 SSH 主机配置。");
+    c.assertDeviceManageControl("请通过受信任的 Kulo 客户端读取 SSH 主机配置。");
     if (!c.localSshHosts) return { sshSupported: process.platform !== "win32", hosts: [] };
-    try { return await c.localSshHosts.list(c.signal); } catch (error) { return sshJobErrorEnvelope(error); }
+    try {
+      const ids = c.parsedUrl.searchParams.getAll("sshSourceDeviceId");
+      if (ids.length > 1) throw new KuloHttpError(400, "device_ssh_invalid_source", "请只选择一台 SSH 来源设备。");
+      return await c.localSshHosts.list(c.signal, sshSourceId(ids[0]));
+    } catch (error) { return sshJobErrorEnvelope(error); }
   }],
   ["POST", "/api/devices/ssh/local-hosts/scan", async (c) => {
     c.assertDeviceManageControl("请通过受信任的 Kulo 客户端核对 SSH 主机指纹。");
     if (!c.localSshHosts) return jsonResponse(503, { error: "本机 SSH 配置扫描暂不可用。", code: "device_ssh_local_unavailable" });
     const body = await c.readJsonBody(c.req);
     const alias = isRecord(body) && typeof body.alias === "string" ? body.alias.trim() : "";
-    try { return await c.localSshHosts.scan(alias, c.signal); } catch (error) { return sshJobErrorEnvelope(error); }
+    try { return await c.localSshHosts.scan(alias, c.signal, sshSourceId(isRecord(body) ? body.sshSourceDeviceId : undefined)); }
+    catch (error) { return sshJobErrorEnvelope(error); }
   }],
   ["POST", "/api/devices/ssh/local-hosts/trust", async (c) => {
     c.assertDeviceManageControl("请通过受信任的 Kulo 客户端信任 SSH 主机指纹。");
@@ -101,7 +111,8 @@ const sshJobRouter = createHubRouter<SshJobCtx>([
     const body = await c.readJsonBody(c.req);
     const alias = isRecord(body) && typeof body.alias === "string" ? body.alias.trim() : "";
     const fingerprint = isRecord(body) && typeof body.fingerprint === "string" ? body.fingerprint.trim() : "";
-    try { return c.localSshHosts.trust(alias, fingerprint); } catch (error) { return sshJobErrorEnvelope(error); }
+    try { return await c.localSshHosts.trust(alias, fingerprint, sshSourceId(isRecord(body) ? body.sshSourceDeviceId : undefined), c.signal); }
+    catch (error) { return sshJobErrorEnvelope(error); }
   }],
   ["GET", "/api/devices/ssh/jobs", (c) => {
     c.assertDeviceManageControl("请通过受信任的 Kulo 客户端查看 SSH 装配任务。");
@@ -134,19 +145,32 @@ export async function handleDeviceSshJobRoutes(
 
 export function createDeviceSshRuntime(deps: {
   stateDir?: string; discoveryOpts?: LocalSshDiscoveryOptions;
+  envManager?: DeviceSshHostDeps["em"]; isServing?: () => boolean;
   connections: KuloConnections; devices: DeviceInterconnectionManager; hubPort: () => number;
   ensureEnabled: () => Promise<void>; onJobUpdate?: (job: P.DeviceSshOnboardingJob) => void;
 }): DeviceSshRuntime {
   const { connections, devices, hubPort, ensureEnabled, onJobUpdate, stateDir, discoveryOpts } = deps;
   const localTrust = stateDir ? new LocalSshHostTrustStore(stateDir, discoveryOpts) : undefined;
+  const peerSsh = deps.envManager && new PeerSshOnboarding({
+    em: deps.envManager,
+    isClusterDeviceOnline: (id) => devices.isActivePairedPrincipal(id) && !devices.isMobilePrincipal(id),
+    listSshRecords: () => connections.listSshConnectionRecords(),
+    assertHubOpen: () => {
+      if (deps.isServing?.() === false) throw new KuloHttpError(409, "device_ssh_closed", "主机正在切换或关闭。");
+    },
+  });
+  const requirePeer = () => {
+    if (!peerSsh) throw new DeviceConnectionError("当前主机不支持跨设备 SSH 接入。", 409, "connection_device_unsupported");
+    return peerSsh;
+  };
   const connector = new DeviceSshConnector({
-    hubPort,
+    hubPort, peerSsh,
     credentials: {
       resolveVerified: (id) => connections.resolveSshForDevice(id, { requireVerified: true }),
       resolveForRestore: (id) => connections.resolveSshForDevice(id, { requireVerified: false }),
     },
     findBoundDevice: (id) => devices.findSshDevicesByConnectionId(id)[0],
-    findBoundLocalHost: (alias) => devices.findSshDevicesByLocalHost?.(alias)?.[0],
+    findBoundLocalHost: (alias, sourceId) => devices.findSshDevicesByLocalHost?.(alias, sourceId)?.[0],
     getLocalKnownHostsPath: () => localTrust?.knownHostsPathIfPresent(),
     localSshConfigPath: discoveryOpts?.sshConfigPath,
     localHomeDir: discoveryOpts?.homeDir,
@@ -174,20 +198,31 @@ export function createDeviceSshRuntime(deps: {
     if (connection.status !== "verified" || !connection.hostFingerprint) return { connection, eligible: false, reason: "该 SSH 凭据尚未验证通过，请先在「连接与凭据」完成指纹确认与连接测试。" };
     return { connection, eligible: true };
   };
-  const inspectLocalSshHost = (alias: string) => {
-    const boundDevice = devices.findSshDevicesByLocalHost?.(alias)?.[0];
-    if (boundDevice) return { boundDevice, eligible: false, reason: `该本机 SSH 主机已关联设备「${boundDevice.name}」，无需重复添加。` };
+  const inspectLocalSshHost = (alias: string, sourceId?: string) => {
+    const boundDevice = devices.findSshDevicesByLocalHost?.(alias, sourceId)?.[0];
+    if (boundDevice) return { boundDevice, eligible: false, reason: `该 SSH 主机已关联设备「${boundDevice.name}」，无需重复添加。` };
+    if (sourceId !== undefined) {
+      requirePeer().target(sourceId, alias);
+      return { eligible: true };
+    }
     if ((discoveryOpts?.platform ?? process.platform) === "win32") return { eligible: false, reason: "当前系统暂不支持通过本机 ~/.ssh/config 接入。" };
     return { eligible: true };
   };
   const localHosts: LocalSshHostsController = {
-    list: async (signal) => {
+    list: async (signal, sourceId) => {
+      if (sourceId !== undefined) {
+        const { sshSupported, unsupportedReason, hosts } = await requirePeer().list(sourceId, signal);
+        return compact({ sshSourceDeviceId: sourceId, sshSupported, unsupportedReason, hosts: hosts.map((h) => {
+          const bound = devices.findSshDevicesByLocalHost(h.alias, sourceId)[0];
+          return compact({ ...h, alreadyDeviceId: bound?.id, alreadyDeviceName: bound?.name });
+        }) });
+      }
       const sshSupported = (discoveryOpts?.platform ?? process.platform) !== "win32";
       if (!sshSupported) return { sshSupported: false, hosts: [] };
       const discovered = await discoverLocalSshHosts({ ...discoveryOpts, signal });
       const sshConns = connections.listSshConnectionRecords?.() ?? [];
       const hosts = discovered.map((h) => {
-        const matchedConn = sshConns.find((c) => c.host === h.hostname && (c.port ?? 22) === h.port && (!h.user || c.username === h.user));
+        const matchedConn = sshConns.find((c) => !c.sshDeviceId && c.host === h.hostname && (c.port ?? 22) === h.port && (!h.user || c.username === h.user));
         const bound = devices.findSshDevicesByLocalHost?.(h.alias)?.[0]
           ?? (matchedConn ? devices.findSshDevicesByConnectionId(matchedConn.id)[0] : undefined);
         return compact({
@@ -199,11 +234,13 @@ export function createDeviceSshRuntime(deps: {
       });
       return { sshSupported: true, hosts };
     },
-    scan: async (alias, signal) => {
+    scan: async (alias, signal, sourceId) => {
+      if (sourceId !== undefined) return requirePeer().scan(sourceId, alias, signal);
       if (!localTrust) throw new DeviceConnectionError("本机 SSH 配置扫描暂不可用。", 503, "device_ssh_local_unavailable");
       return localTrust.scan(alias, signal);
     },
-    trust: (alias, fingerprint) => {
+    trust: (alias, fingerprint, sourceId, signal) => {
+      if (sourceId !== undefined) return requirePeer().trust(sourceId, alias, fingerprint, signal);
       if (!localTrust) throw new DeviceConnectionError("本机 SSH 指纹信任暂不可用。", 503, "device_ssh_local_unavailable");
       return localTrust.trust(alias, fingerprint);
     },
@@ -213,7 +250,7 @@ export function createDeviceSshRuntime(deps: {
     try {
       if (!devices.enabled) await ensureEnabled();
       const record = await connector.add(request);
-      devices.recordSsh(record);
+      finishSshPairing(record, connector, devices);
       return resolveDevice(record.deviceId);
     } catch (error) {
       throw toDeviceSshHttpError(error);

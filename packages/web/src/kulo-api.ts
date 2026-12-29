@@ -69,7 +69,7 @@ const emptyTopicChat = (topicId: string, loaded: boolean) => ({
   recentMessages: [] as P.ChatDisplayItem[], live: EMPTY_LIVE,
 });
 const initHubState = () => ({
-  connected: false, subscriptionsReady: false, deliveryScope: undefined as string | undefined,
+  connected: false, subscriptionsReady: false, targetedRetry: false, deliveryScope: undefined as string | undefined,
   outboxReady: false, outboxRecords: [] as readonly ReliableOutboxRecord[], snapshotError: null as string | null,
   topicErrors: {} as Record<string, string>, globalError: null as string | null,
   showProcess: readStored<boolean>("kulo:show-process", false),
@@ -90,7 +90,7 @@ export type HubState = ReturnType<typeof initHubState>;
 export type PatchHubState = (u: Partial<HubState> | ((prev: HubState) => HubState)) => void;
 
 const createRuntime = (topic: string) => ({
-  ws: null as WebSocket | null, ready: null as WebSocket | null, topic,
+  ws: null as WebSocket | null, ready: null as WebSocket | null, targetedRetry: false, topic,
   thread: undefined as P.ThreadProjection | undefined,
   conv: undefined as number | undefined, rootConv: undefined as number | undefined,
   selVer: 0, changing: false, seenIds: new Set<number>(),
@@ -129,7 +129,13 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
     r.pendingLive = null;
     if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(p.frameId);
   };
+  // A previous Hub may silently ignore retryOf and instead retry the latest question.
+  // Require support from this exact socket, including after reconnects or failover.
+  const matchesRetry = (msg: P.ClientToHubMessage) => msg.type !== "chat.retry" || !("retryOf" in msg) ||
+    (!!msg.retryOf && !!msg.requestId && !!msg.expectedConversationId && msg.expectedWorkspaceTurnId === undefined &&
+      r.ws === r.ready && r.targetedRetry && !r.changing && r.topic === msg.topicId && r.conv === msg.expectedConversationId);
   const sendWs = (msg: P.ClientToHubMessage): boolean => {
+    if (!matchesRetry(msg)) return false;
     if (!r.ws || r.ws !== r.ready || r.ws.readyState !== WebSocket.OPEN) return false;
     try {
       r.ws.send(JSON.stringify(msg));
@@ -137,6 +143,9 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
     } catch { return false; }
   };
   const transmitAck = (msg: P.ClientToHubMessage, timeoutMs = 15_000): Promise<KuloWsAckResult> => {
+    if (!matchesRetry(msg)) {
+      return Promise.reject(new KuloWsDisconnectedError(t("当前连接无法继续这条回复。请刷新对话后重试。", "This connection cannot resume the reply. Refresh the conversation and try again.")));
+    }
     if (!r.ws || r.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new KuloWsDisconnectedError(t("当前与中枢连接未就绪", "The Hub connection is not ready")));
     }
@@ -326,7 +335,7 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
         return ob.retry(id);
       },
       removeAcceptedWs: async (records: ReliableOutboxRecord[], scope: string) => void (scope === r.outboxScope && await r.outbox?.consumeEchoes(records)),
-      discardFailedWs: async (id: string, scope?: string) => void (await outboxFor(scope)?.remove(id)),
+      discardFailedWs: async (id: string, scope?: string, sequence?: number) => void (await outboxFor(scope)?.remove(id, sequence)),
       setTopics: field("topics"), setProjects: field("projects"), setSettings: field("settings"),
       setSettingsAssistantError: field("settingsAssistantError"), setInspectedTicket: field("inspectedTicket"),
       setShowProcess: (showProcess: boolean) => {
@@ -433,11 +442,11 @@ export function useKuloHubConnection() {
       if (r.pendingLive) ops.patch({ live: r.pendingLive.live });
       ops.cancelLive();
       const ws = r.ws;
-      Object.assign(r, { ws: null, ready: null });
+      Object.assign(r, { ws: null, ready: null, targetedRetry: false });
       lc.sock = undefined;
       clearTimeout(lc.opening);
       closeSocket(ws);
-      ops.patch({ connected: false, subscriptionsReady: false, conversationLoaded: false, ticketsLoaded: false, settingsAssistantLoaded: false });
+      ops.patch({ connected: false, subscriptionsReady: false, targetedRetry: false, conversationLoaded: false, ticketsLoaded: false, settingsAssistantLoaded: false });
       r.outbox?.setConnected(false);
       rejectAllPending(reason);
       scheduleReconnect();
@@ -535,7 +544,7 @@ export function useKuloHubConnection() {
       () => rejectAllPending(t("组件已卸载", "The component was unmounted")),
       () => {
         const ws = r.ws;
-        Object.assign(r, { ws: null, ready: null });
+        Object.assign(r, { ws: null, ready: null, targetedRetry: false });
         closeSocket(ws);
       },
     ];

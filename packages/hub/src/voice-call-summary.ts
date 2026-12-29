@@ -11,7 +11,7 @@ import { buildVoiceBrief, type VoiceBriefInput } from "./voice-brief.js";
 import {
   VoiceCallClusterTracker, VoiceCallSummaryEntry, formatVoiceCallSummaryText, type VoiceCallSummaryData,
 } from "./voice-call-projection.js";
-import { VoiceTranscriptEntry, type VoiceTranscriptData } from "./voice-transcripts.js";
+import { VoiceTranscriptEntry, voiceTranscriptEvidence, type VoiceTranscriptData } from "./voice-transcripts.js";
 export { persistVoiceFact } from "./voice-facts.js";
 export { VoiceCallSummaryEntry, formatVoiceCallSummaryText, type VoiceCallSummaryData };
 
@@ -38,7 +38,7 @@ const cleanId = (v: string, redact: (t: string) => string, max: number) =>
 
 export function buildVoiceCallSummaryData(
   input: {
-    callId: string; callGroupId?: string; durationMs: number; turnCount: number;
+    callId: string; callGroupId?: string; durationMs: number; turnCount: number; playback?: VoiceCallSummaryInput["playback"];
     delegatedTicketIds?: readonly string[]; startedAt: number; endedAt: number;
   } & VoiceBriefInput,
   redact: (text: string) => string,
@@ -52,6 +52,7 @@ export function buildVoiceCallSummaryData(
     callId: cleanId(input.callId, redact, 240) || "voice_call",
     ...(callGroupId ? { callGroupId } : {}),
     durationMs: clampInt(input.durationMs),
+    ...(input.playback ? { playback: input.playback } : {}),
     turnCount: clampInt(input.turnCount), delegatedTicketIds, startedAt, endedAt: Math.max(startedAt, clampInt(input.endedAt)),
     ...buildVoiceBrief(input, redact),
   };
@@ -77,7 +78,8 @@ export async function persistVoiceTranscript(
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<boolean> {
   const { target, event: ev, callId } = deps;
-  const text = deps.redact(redactSecrets(ev.role === "user" ? await deps.processUserText(ev.text) : deps.redact(ev.text))).trim();
+  if (!ev.final) return false;
+  const text = deps.redact(redactSecrets(ev.role === "user" && !ev.incomplete ? await deps.processUserText(ev.text) : deps.redact(ev.text))).trim();
   if (!text) return false;
   const createdAt = Date.now();
   const cleanGroupId = typeof deps.callGroupId === "string" ? cleanId(deps.callGroupId, deps.redact, 240) : "";
@@ -87,12 +89,13 @@ export async function persistVoiceTranscript(
   });
   const medium = deps.video ? "视频通话" : "语音通话";
   const speaker = ev.role === "user" ? "用户" : "Kulo";
+  const evidence = voiceTranscriptEvidence(ev.role);
   await target.conversation.submit({
     type: "write",
     entry: {
       kind: VoiceTranscriptEntry.kind,
       data: compact({ ...data, projectScope: deps.projectScope }) as VoiceTranscriptData & JsonObject,
-      model: [{ role: "user", content: `[KULO_VOICE_CONTEXT: ${formatLocalIsoTimestamp(createdAt).iso} ${speaker}在${medium}中说]\n${text}`, timestamp: createdAt }],
+      model: ev.incomplete ? [] : [{ role: "user", content: `[KULO_VOICE_CONTEXT: ${formatLocalIsoTimestamp(createdAt).iso} ${speaker}在${medium}中说（${evidence}）]\n${text}`, timestamp: createdAt }],
     },
     ...(ev.id ? { requestId: `voice-transcript:${callId}:${ev.role}:${ev.id}` } : {}),
   }, ctx);

@@ -1,3 +1,4 @@
+import { closeGroupQueue, reserveExternal, retryInputs, submissionRequest } from "./conversation-links.js";
 import { replayChatReceipt, canonicalReply, deriveTitle } from "./chat-input-payload.js";
 import { ConversationInputWindow, inputScope, collectInputInTx, discardInputInTx, speechVisibility } from "./conversation-input-window.js";
 import { invalidateSpeechInTx } from "./speech-publication.js";
@@ -5,14 +6,16 @@ import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/c
 import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { isRealUserEntry } from "./builtin-memory-entries.js";
+import { currentFailureTarget, recordRetry, recoveryContext, retryOriginal } from "./conversation-recovery.js";
+import { blockPastRecovery } from "./conversation-recovery-proof.js";
+import { assertRetryGrant } from "./chat-retry-guard.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import * as CAD from "./chat-attachment-deliveries.js";
 import { injectEventToolsInTx, wantsChatAttachment } from "./tool-surface.js";
 import { extractDraftText, normalizePausedAutomaticDraft } from "./chat-control.js";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { isolateVoiceInput, type VoiceReplyRoute } from "./voice-delivery.js";
-import type { ChatMessageSource } from "./chat-submissions.js";
+import { replyContext, type ChatMessageSource } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { asRecord, compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
@@ -92,11 +95,7 @@ export const userDisplayEntry = (
   kind: KuloUserEntry.kind,
   data: compact({ kuloContentVersion: 1, text, attachments: clone(attachments), replyTo: replyTo ? clone(replyTo) : undefined, ...receipt }) as unknown as D.JsonObject,
 });
-export function replyContext(text: string, r?: Reply): string {
-  if (!r) return text;
-  const h = r.excerpt ? `【引用消息片段：${r.role} #${r.messageId}】` : `【回复消息：${r.role} #${r.messageId}】`;
-  return `${h}\n${r.text.split("\n").map((l) => `> ${l}`).join("\n")}\n\n${text}`;
-}
+export { replyContext };
 const agentIntentCtx = (i: Intent) => `[KULO_AGENT_ASSIGNMENT]\n${JSON.stringify(i)}\n${AGENT_NOTE}`;
 function assertTopic(st: Readonly<S.KuloDurableState> | undefined, tid: string, o: { allowArchived?: boolean; archivedMsg?: string; expectedCid?: number; sfx?: string } = {}) {
   const t = st?.topics?.[tid];
@@ -545,7 +544,7 @@ export class HubChatPipeline {
     const mb = this.#isMb(assistant);
     const scope = inputScope(d, assistant);
     if (d.topicId === "root") await this.inputWindow.before(scope);
-    const { group, all, hasTitle, subId, due } = await this.#tx(async (tx) => {
+    const { group, all, hasTitle, subId, due, handoffs } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       await CAD.assertChatDraft(tx, d);
       const queued = await this.#isBusyTx(tx, cid, mb || !!d.workspaceAuthor);
@@ -585,7 +584,7 @@ export class HubChatPipeline {
         await CAD.bindChatAttachments(tx, up, d, d.attachmentIds, d.principalId, d);
         if (pKey) await CAD.removePendingChatAttachments(tx, pKey);
       }
-      const req = d.requestId && !d.workspaceReceivedId ? { requestId: d.requestId } : {};
+      const req = submissionRequest(entry.data, d.workspaceReceivedId ? undefined : d.requestId);
       const captureMemory = await prepareWorkspaceMemoryInTx(tx, st, {
         cid, text: d.content, authorId: d.workspaceAuthor?.id, redact: this.#red,
         excluded: !!(d.voiceDelegation || d.replyTo || d.attachmentIds.length || d.remaining?.length || d.requestId?.startsWith("kulo:") || d.assignment?.changes.length || greetingOnly(d.content)),
@@ -595,6 +594,7 @@ export class HubChatPipeline {
       const subId = await conv.admit(tx, mb || collect
         ? { type: "write", ...req, entry: { ...entry, model: [{ role: "user", content: prep.content, timestamp: d.receivedAt }] } }
         : { type: "input", ...req, content: prep.content, entry, whenBusy: isolate ? "followUp" : d.whenBusy });
+      const handoffs = mb && !collect && !d.voiceDelegation ? await reserveExternal(tx, cid, [+subId]) : undefined;
       const due = collect ? await collectInputInTx(tx, d, collect, mb, subId) : undefined;
       if (d.assignment) recordWorkspaceAssignment(st, cid, Number(subId), d.assignment);
       await captureMemory(Number(subId));
@@ -611,7 +611,7 @@ export class HubChatPipeline {
       await DR.writeDeliveryReceipt(tx, d.receipt, {
         topicId: c.topicId, conversationId: cid, submissionId: Number(subId), delivery: queued ? "queued" : "accepted",
       }, "complete", d.attachmentIds.length ? { attachmentsBound: true } : {});
-      return { group: !!t?.collaboration && t.collaboration.kind !== "direct", all: S.listSortedTopics(st), hasTitle: st.topicTitles?.[c.topicId]?.status === "pending", subId, due };
+      return { group: !!t?.collaboration && t.collaboration.kind !== "direct", all: S.listSortedTopics(st), hasTitle: st.topicTitles?.[c.topicId]?.status === "pending", subId, due, handoffs };
     }, ctx);
     if (due) this.inputWindow.arm(due);
     topics.emitTopics(all);
@@ -623,7 +623,7 @@ export class HubChatPipeline {
     if (mb && br && !due) {
       const rec = await sub.status(ctx);
       br.enqueueTurn(compact({
-        expectedAssistantRevision: d.assistantRevision, voiceReply: d.voiceReply,
+        handoffs, expectedAssistantRevision: d.assistantRevision, voiceReply: d.voiceReply, hasReply: replyTo ? true : undefined,
         topicId: c.topicId, conversationId: cid, expectedProjectScope: d.projectScope ?? null, inputEntryId: rec.status === "done" ? Number(rec.entry) : undefined,
         promptText: [...base, ip].filter(Boolean).join("\n\n"), attachmentIds: d.attachmentIds.length ? d.attachmentIds : undefined,
         requestId: d.requestId, whenBusy: d.whenBusy, receivedAt: d.receivedAt, source: d.source, sourceDeviceId: d.source?.deviceId,
@@ -692,7 +692,8 @@ export class HubChatPipeline {
         );
         const entry = {
           kind: WORKSPACE_REPLY,
-          data: { workspaceAuthor: author, cursor, sourceEntryId: Number(source.id), projectScope: project } as unknown as D.JsonObject,
+          data: compact({ workspaceAuthor: author, cursor, sourceEntryId: Number(source.id),
+            workspaceReceivedId: source.data.workspaceReceivedId, projectScope: project }) as unknown as D.JsonObject,
         };
         const nextSub = await conv.admit(tx, mb ? { type: "write", requestId, entry } : { type: "input", requestId, content, entry });
         await handover?.();
@@ -700,15 +701,16 @@ export class HubChatPipeline {
         active.remaining.shift();
         active.remainingEfforts?.shift();
         active.cursor = cursor;
-        registerWorkspaceRun(st, cid, +source.id, +nextSub);
-        return { mb, requestId, promptText, attachmentIds, sentAt, project, inputEntryId: Number(source.id), revision: active.revision };
+        registerWorkspaceRun(st, cid, Number(source.data.workspaceReceivedId ?? source.id), +nextSub);
+        const handoffs = mb ? await reserveExternal(tx, cid, [+nextSub]) : undefined;
+        return { mb, handoffs, requestId, promptText, attachmentIds, sentAt, project, inputEntryId: Number(source.id), revision: active.revision };
       }, ctx);
       if (!next) return;
       if ("interrupted" in next) return this.#cancelWaiting(tid, cid, batch, ctx);
       this.#d.runtimeGates.resumeIfNotRecovering();
       if (next.mb) {
         this.#brain()!.enqueueTurn({
-          topicId: tid, conversationId: cid, inputEntryId: next.inputEntryId, expectedProjectScope: next.project,
+          topicId: tid, conversationId: cid, handoffs: next.handoffs, inputEntryId: next.inputEntryId, expectedProjectScope: next.project,
           expectedAssistantRevision: next.revision, promptText: next.promptText, attachmentIds: next.attachmentIds,
           receivedAt: next.sentAt, requestId: next.requestId, whenBusy: "followUp",
         });
@@ -728,6 +730,7 @@ export class HubChatPipeline {
       if (!active?.remaining.length || pending.sourceSubmissionId !== active.sourceSubmissionId || pending.cursor !== active.cursor
         || !t || t.conversationId !== cid || t.deletedAt != null || await this.#isBusyTx(tx, cid)) return;
       const names = active.remaining.map(id => id === "kulo" ? this.#d.settingsStore.getAgentName() : st.workspaceAgents?.[id]?.name).filter(Boolean);
+      await closeGroupQueue(tx, cid, active.sourceSubmissionId, active.remaining, "handoff_interrupted");
       active.remaining = [];
       delete active.remainingEfforts;
       await tx.appendEntry(cid as ConvId, {
@@ -749,10 +752,12 @@ export class HubChatPipeline {
       const st = await tx.doc(S.KuloStateDoc);
       const topic = assertTopic(st, tid, { allowArchived: true, expectedCid: expCid, sfx: "旧停止指令已忽略。" });
       await this.#assertTurn(tx, topic, intent);
-      await invalidateSpeechInTx(tx, cid); await discardInputInTx(tx, cid);
+      await blockPastRecovery(tx, conv.id);
+      await invalidateSpeechInTx(tx, cid); await discardInputInTx(tx, cid, "aborted");
       const run = st.workspaceRuns?.[String(cid)];
       if (run) run.stopped = true;
       const batch = st.workspaceReplies?.[String(cid)];
+      if (batch?.remaining.length) await closeGroupQueue(tx, cid, batch.sourceSubmissionId, batch.remaining, "aborted");
       if (batch) { batch.remaining = []; delete batch.remainingEfforts; }
       const act = (await tx.doc(D.LiveDoc, conv.id)).run?.taskId;
       st.pausedChats ??= {};
@@ -789,8 +794,7 @@ export class HubChatPipeline {
   }
   async #retry(tid: string, reqId: string | undefined, ctx: Ctx, intent?: DR.DeliveryIntent, expCid?: number, client = false) {
     const c = await this.#watchExpected(tid, ctx, expCid, "旧重试指令已忽略。");
-    const conv = c.conversation;
-    const cid = Number(conv.id);
+    const conv = c.conversation, cid = Number(conv.id);
     if (await this.members.control(c, intent, ctx, true)) return { retried: true };
     const checkRetry = async (tx: D.Tx) => {
       const st = await tx.doc(S.KuloStateDoc);
@@ -801,49 +805,40 @@ export class HubChatPipeline {
       if (!client && t.collaboration && (await workspaceAnchor(tx, conv.id))?.kind === WORKSPACE_INTERRUPTED) throw assistantConflict();
       if (client) await this.#assertTurn(tx, t, intent);
       await invalidateSpeechInTx(tx, cid); await discardInputInTx(tx, cid);
-      const current = await chatProjectScope(tx, t);
-      if (t.collaboration) {
-        if (t.collaboration.directories?.length) workspaceDirectories(t.collaboration.directories, await tx.doc(KuloProjectsDoc));
-        const active = st.workspaceReplies?.[String(cid)];
-        // Legacy root turns can predate the first direct-chat effort edit.
-        const author = active?.author ?? (t.id === "root" && t.collaboration.kind === "direct" ? { id: "kulo" } : undefined);
-        const current = this.#route(st, t)?.members.find(m => m.id === author?.id);
-        if (!author || !current || !t.assistant || (active && active.revision !== (t.assistantRevision ?? 0))) throw assistantConflict();
-        const agent = workspaceAtEffort(current, { ...author, thinkingLevel: t.assistant.thinkingLevel });
-        if (!DR.sameDeliveryValue(t.assistant, agent.assistant)) throw assistantConflict();
-        await this.#validateModel(agent.assistant, agent.id);
-      } else assertAssistantAllowed(await resolveConversationAssistant(tx, cid));
-      for (let cursor: D.Cursor | undefined; ; ) {
-        const page = await tx.scanEntries({ conversationId: conv.id, order: "descending" }, 32, cursor);
-        const user = page.items.find(isRealUserEntry);
-        const metadata = asRecord(user?.data);
-        if (user && (metadata?.assistantRevision ?? 0) !== (t.assistantRevision ?? 0)) throw assistantConflict();
-        const prior = metadata?.projectScope;
-        if (prior !== undefined && prior !== current) fail(409, "project_binding_changed", "目录授权已变更，请确认后重新发送。");
-        if (user || !page.next || !page.items.length) break;
-        cursor = page.next;
-      }
+      await assertRetryGrant(tx, st, t, () => this.#route(st, t), (a, id) => this.#validateModel(a, id));
     };
-    const recordRetry = async (tx: D.Tx, retried: boolean) => {
-      const run = (await tx.doc(S.KuloStateDoc)).workspaceRuns?.[String(cid)];
-      if (retried && run?.failed) delete run.failed;
-      await DR.writeDeliveryReceipt(tx, intent, { topicId: tid, conversationId: cid }, "complete", { retried });
-      return { retried, source: retried && run?.sourceEntryId };
-    };
+    if (intent?.retryOf) {
+      const result = await this.#tx(tx => retryOriginal(tx, conv, tid, intent, expCid,
+        () => checkRetry(tx), () => this.#isBusyTx(tx, cid), this.#red), ctx);
+      if (result.retried) this.#d.runtimeGates.resumeIfNotRecovering();
+      return result;
+    }
     if (this.#isMb(await this.#tx(tx => resolveConversationAssistant(tx, cid), ctx))) {
-      await this.#tx(checkRetry, ctx);
-      const retried = await this.#brain()!.retryConversation(tid, cid, ctx);
-      const { source } = await this.#tx(tx => recordRetry(tx, retried), ctx);
+      let source: number | false | undefined;
+      const retried = await this.#brain()!.retryConversation(tid, cid, ctx, async tx => {
+        await checkRetry(tx); source = (await recordRetry(tx, cid, tid, intent, true)).source;
+      });
+      if (!retried) await this.#tx(async tx => { await checkRetry(tx); await recordRetry(tx, cid, tid, intent, false); }, ctx);
       if (source) this.members.retryPrimary(tid, cid, source);
       return { retried };
     }
     const { retried, source } = await this.#tx(async (tx) => {
+      const target = await currentFailureTarget(tx, conv.id);
+      if (target && (client || !intent)) return retryOriginal(tx, conv, tid, intent, cid,
+        () => checkRetry(tx), () => this.#isBusyTx(tx, cid), this.#red, target);
       await checkRetry(tx);
+      // A fresh Hub retry uses the operator's current device selection.
+      // Queued client commands above must still match the original device.
+      if (target) await recoveryContext(tx, conv.id, { ...target, through: Number(await tx.latestEntryId(conv.id)) }, this.#red, true);
       const pr = reqId ? await tx.submissionByRequest(conv.id, reqId) : undefined;
       if (pr && pr.type !== "continue") throw codeErr(MSG_RC, "request_intent_conflict", 409);
       const busy = !pr && Boolean((await tx.doc(D.LiveDoc, conv.id)).run);
-      if (!pr && !busy) await conv.admit(tx, compact({ type: "continue" as const, requestId: reqId }));
-      return recordRetry(tx, !busy);
+      if (!pr && !busy) {
+        const next = await retryInputs(tx, conv, reqId);
+        const run = (await tx.doc(S.KuloStateDoc)).workspaceRuns?.[String(cid)];
+        if (run?.failed) run.submissionId = +next;
+      }
+      return recordRetry(tx, cid, tid, intent, !busy);
     }, ctx);
     if (retried) {
       if (source) this.members.retryPrimary(tid, cid, source);

@@ -4,16 +4,17 @@ import {
 } from "react";
 import { toast } from "@heroui/react";
 import {
-  threadPageItems, parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
+  threadPageItems, matchesReplyFailure, parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
   type KuloLanguage, type LiveStreamState, type SideQuestionView, type TopicAssistantChange, type TopicSummary,
   type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
 import { currentThreadPage, errMsg, KuloApiError, kuloRest, readStored, writeStored } from "../../kulo-api";
 import { useTopicAttachments } from "../../kulo-composer";
-import { describeLocalizedKuloError } from "../../kulo-error";
+import { describeLocalizedKuloError, describeReplyFailure } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
 import { mergeLocatedMessages, visibleMessageId, type ConversationDestination } from "../chat/conversation-files-button";
 import { mergeResponseMessages } from "../chat/conversation-message-row";
+import type { RetryOf } from "../chat/reply-status";
 import { visibleSpeechIds } from "../chat/speech-segments";
 import { consolidateVoiceCallSummaries } from "../chat/voice-call-summary";
 import { buildConversationTurns, useDeliveryStatusClock } from "../chat/conversation-scene";
@@ -22,7 +23,7 @@ import { listenAll, useLiveResponseEntryMotion, useMessageEntryMotion } from "..
 import { checkChatTarget, composerProjectBinding, type CheckChatTarget } from "../chat/project-delivery";
 import {
   consumedOutboxReceipts, mergeChatSubmissions, newDeliveryId, outboxSubmissions,
-  restoreDraftAttachments, splitChatTimeline, submissionKey, type PendingSubmissionBackup,
+  restoreDraftAttachments, splitChatTimeline, submissionKey, type PendingSubmissionBackup, type ReliableOutboxRecord,
 } from "../chat/reliable-outbox";
 import { useTargetDeviceSelection } from "../chat/target-device-menu";
 import { computeChatScrollState, useChatAutoScroll } from "../chat/use-chat-autoscroll";
@@ -30,7 +31,7 @@ import { useChatDeviceJoin } from "../chat/use-chat-submission";
 import { cardAdjustmentDraft } from "../genui/card-value-summary";
 import { hasBlockingOverlay } from "../shortcuts/shortcuts";
 import { composerDraftKey, conversationTaskOwner, isConversationUpdate, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
-import { TopicDraftStore } from "../topics/topic-drafts";
+import { conversationViewKey, TopicDraftStore } from "../topics/topic-drafts";
 import type { WorkspaceDraft } from "../chat/workspace-draft";
 import { singleWorkspaceReply, type WorkspaceControl } from "../chat/workspace-live";
 import { focusRef, type HubConnection, type ShellNavState } from "./use-workbench-state";
@@ -182,6 +183,45 @@ export function focusComposerIfUnblocked(composerRef: RefObject<HTMLTextAreaElem
 interface NavState { win?: ConversationMessageWindow; loading: boolean; locating: boolean; jump?: ConversationDestination; createdId?: string }
 const toastErr = (zh: string, en: string) => (e: unknown) => void toast.danger(errMsg(e, zh, en));
 
+function useDeletedTopicCleanup(hub: HubConnection) {
+  const { deliveryScope: scope, topics, outboxRecords, discardFailedWs } = hub;
+  const ready = hub.connected && hub.subscriptionsReady && hub.topicsLoaded && !hub.snapshotError;
+  const checks = useMemo(() => new Map<string, Promise<boolean>>(), [scope, ready]);
+  useEffect(() => {
+    if (!ready || !scope) return;
+    if (!outboxRecords.length) return checks.clear();
+    const byId = new Map(topics.map(t => [t.id, t]));
+    const missing = new Map<string, ReliableOutboxRecord[]>();
+    for (const record of outboxRecords) {
+      if (record.scope !== scope || record.state !== "failed" || record.envelope.type !== "chat.send") continue;
+      const id = record.envelope.topicId, topic = byId.get(id);
+      if (id === "root" || (topic && !topic.deletedAt)) continue;
+      if (topic?.deletedAt) checks.set(id, Promise.resolve(true));
+      const records = missing.get(id);
+      if (records) records.push(record);
+      else missing.set(id, [record]);
+    }
+    for (const id of checks.keys()) if (!missing.has(id)) checks.delete(id);
+    let cancelled = false;
+    for (const [id, records] of missing) {
+      // Restricted projects also disappear from the list. Probe before the
+      // first message so only a Hub tombstone authorizes removal.
+      const check = checks.get(id) ?? kuloRest.getTopicHistory(id, 1).then(
+        () => false, e => e instanceof KuloApiError && e.status === 404 && e.code === "topic_deleted",
+      );
+      checks.set(id, check);
+      void check.then(deleted => {
+        if (!deleted || cancelled) return;
+        for (const r of records) {
+          void discardFailedWs(r.id, r.scope, r.sequence).catch(toastErr("清除未发送的消息失败", "Could not remove the unsent message"));
+        }
+      });
+    }
+    return () => { cancelled = true; };
+  }, [ready, scope, topics, outboxRecords, discardFailedWs, checks]);
+  return (id: string) => checks.set(id, Promise.resolve(true));
+}
+
 export function useConversationState(
   hub: HubConnection,
   sh: ShellNavState & {
@@ -192,6 +232,9 @@ export function useConversationState(
   ws: { module: string; onTopicArchived?: (id: string) => void; bumpEpoch: () => void; runGuarded: (action: () => void, onCancelled?: () => void) => void },
 ) {
   const { connected, deliveryScope: scope, topics: persistedTopics, setTopics, projects, outboxRecords: outbox } = hub;
+  // A reopened socket can still be showing the last live frame from before the disconnect.
+  const replyReady = connected && hub.subscriptionsReady && hub.conversationLoaded;
+  const markDeleted = useDeletedTopicCleanup(hub);
   const { settingsMode: mode, settingsDirty: dirty, projectedTicketId: pid, composerRef, chatScrollRef: scrollRef, returnChatScrollRef: retRef, setActionError, leaveToChat } = sh;
   const [nav, setNav] = useState<NavState>({ loading: false, locating: false });
   const [dismissed, setDismissed] = useState<string[]>(() => readStored("kulo:dismissed-failures", []));
@@ -256,6 +299,16 @@ export function useConversationState(
     return sc && sc !== rt.current.firstScope ? `scope:${sc}:${resolved}` : resolved;
   }, [scope, topicDrafts]);
   const pendingSubs = useMemo(() => outboxSubmissions(outbox), [outbox]);
+  useEffect(() => {
+    // A failed message can be removed in this window or another one. Keep
+    // the user's current draft, but stop trying to replace a missing record.
+    if (!scope || !hub.outboxReady) return;
+    for (const [key, edit] of editSubRef.current) {
+      if (edit.scope === scope && !outbox.some(r => r.scope === scope && r.id === edit.id && r.sequence === edit.sequence && r.state === "failed")) {
+        editSubRef.current.delete(key);
+      }
+    }
+  }, [outbox, scope, hub.outboxReady]);
   const messages = useMemo(() => mergeChatSubmissions(serverMsgs, viewingHistory ? [] : pendingSubs, activeId, convId), [serverMsgs, pendingSubs, activeId, convId, viewingHistory]);
   const timeline = useMemo(() => splitChatTimeline(messages), [messages]);
   const respMsgs = useMemo(() => consolidateVoiceCallSummaries(mergeResponseMessages(timeline.transcript)), [timeline.transcript]);
@@ -304,10 +357,10 @@ export function useConversationState(
     editRevRef.current++;
     if (val) rt.current.draftBindings.set(k, rt.current.binding);
     else if (!rt.current.hasAttachments) rt.current.draftBindings.delete(k);
-    if (!val && !rt.current.hasAttachments) editSubRef.current.delete(k);
+    const endedEdit = !val && !rt.current.hasAttachments && editSubRef.current.delete(k);
     if (force) return setDrafts((c) => ({ ...c, [k]: val }));
     rt.current.drafts = { ...rt.current.drafts, [k]: val };
-    if (inviteDraft(val, k, rt.current.canJoin) !== rt.current.joinDraft) setDraftRev((v) => v + 1);
+    if (endedEdit || inviteDraft(val, k, rt.current.canJoin) !== rt.current.joinDraft) setDraftRev((v) => v + 1);
   };
   const getCurrentDraft = useCallback(() => rt.current.drafts[rt.current.draftKey] ?? "", []);
   const setCurrentDraft = useCallback((v: string | ((cur: string) => string)) => {
@@ -403,21 +456,25 @@ export function useConversationState(
   const lastMsgId = messages.at(-1)?.id ?? 0;
   const runFailure = useMemo(() => {
     if (live.workspaceTurns || live.busy || !live.runFailure) return null;
-    const desc = describeLocalizedKuloError({
-      reason: live.runFailure.reason, detail: live.runFailure.detail,
+    const desc = describeReplyFailure({
+      ...live.runFailure,
       modelId: sh.currentModelId, provider: live.runFailure.provider ?? sh.currentProviderId,
     });
     if (desc.isUserAbort) return null;
     const key = `${activeId}:${live.runFailure.taskId ?? `${lastMsgId}:${live.runFailure.reason}:${(live.runFailure.detail ?? "").slice(0, 120)}`}`;
-    return dismissed.includes(key) ? null : { key, desc };
-  }, [live.workspaceTurns, live.busy, live.runFailure, sh.currentModelId, sh.currentProviderId, activeId, lastMsgId, dismissed, sh.language]);
+    if (dismissed.includes(key)) return null;
+    const error = live.runFailure;
+    const notice = respMsgs.findLast(item => matchesReplyFailure(item, error));
+    return { key, desc, sourceMessageId: error.sourceMessageId, notice };
+  }, [live.workspaceTurns, live.busy, live.runFailure, sh.currentModelId, sh.currentProviderId, activeId, lastMsgId, respMsgs, dismissed, sh.language]);
 
   const lastTaskUpdate = useMemo(() => hub.tickets.reduce((last, tk) =>
     conversationTaskOwner(tk) === activeId && isConversationUpdate(tk) ? Math.max(last, tk.updatedAt) : last, 0),
   [hub.tickets, activeId]);
+  const streamKey = conversationViewKey(activeId, topicDrafts.draftTopicId(activeId), convId);
   useChatAutoScroll(
-    { scrollRef, nearBottomRef, enabled: !mode && !pid, skipRef: skipAnchorRef, scrollingToLatestRef: scrollLatestRef },
-    [messages.length, live.busy, viewingHistory ? undefined : live.workspaceTurns, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory,
+    { scrollRef, streamKey, nearBottomRef, enabled: !mode && !pid, skipRef: skipAnchorRef, scrollingToLatestRef: scrollLatestRef },
+    [messages.length, lastMsgId, live.busy, viewingHistory ? undefined : live.workspaceTurns, live.streamingText, Boolean(live.streamingThinking), live.activeTools.length, live.retrying?.attempt, runFailure?.key, activeId, viewingHistory,
       activeId === "root" ? hub.assistantItems : undefined, lastTaskUpdate],
   );
   useEffect(() => {
@@ -457,9 +514,6 @@ export function useConversationState(
     if (count > 0) toast(t("主对话已开启新对话，未发出的消息已放回输入框。", "Main chat started fresh. Your unsent message is back in the composer."));
   }, [outbox, scopedKey, hub.discardFailedWs, setDrafts, atts.restoreAttachments]);
 
-  const orphanSub = topics.length
-    ? pendingSubs.find((i) => i.envelope.type === "chat.send" && i.state === "failed" && !topics.some((tp) => tp.id === i.topicId && !tp.deletedAt))
-    : undefined;
   const rawErr = sh.actionError || hub.lastError;
   const topError = rawErr ? { source: "action" as const, desc: describeLocalizedKuloError({ rawMessage: rawErr, modelId: sh.currentModelId }) } : null;
 
@@ -520,10 +574,21 @@ export function useConversationState(
     void req.then(() => requestAnimationFrame(() => void (node && (node.scrollTop = prevT + node.scrollHeight - prevH))))
       .catch(toastErr("加载历史失败", "Could not load history"));
   };
-  const recoverSub = (sub: PendingSubmissionBackup, key = scopedKey(sub.draftKey, sub.outboxScope)) => {
+  const isEditingSubmission = useCallback((sub: PendingSubmissionBackup) => {
+    const edit = editSubRef.current.get(scopedKey(sub.draftKey, sub.outboxScope));
+    return edit?.id === submissionKey(sub) && edit.sequence === sub.localSequence && edit.scope === sub.outboxScope;
+  }, [scopedKey]);
+  const onDeleteSubmission = useCallback(async (sub: PendingSubmissionBackup) => {
+    if (sub.envelope.type !== "chat.send" || sub.state !== "failed" || !sub.localSequence || !sub.outboxScope || sub.outboxScope !== rt.current.scope) {
+      throw new Error(t("这条未发送的消息已变更，请重新选择。", "This unsent message changed. Select it again."));
+    }
+    await hub.discardFailedWs(submissionKey(sub), sub.outboxScope, sub.localSequence);
+  }, [hub.discardFailedWs]);
+  const recoverSub = (sub: PendingSubmissionBackup) => {
     if (sub.state !== "failed" || !sub.outboxScope || !sub.localSequence || sub.outboxScope !== scope) return;
+    const key = scopedKey(sub.draftKey, sub.outboxScope);
     const id = submissionKey(sub);
-    if (editSubRef.current.get(key)?.id === id) return composerRef.current?.focus();
+    if (isEditingSubmission(sub)) return focusRef(composerRef);
     const workspace = sub.envelope.type === "chat.send" ? {
       workspaceMentions: sub.envelope.workspaceMentions, expectedWorkspaceRevision: sub.envelope.expectedWorkspaceRevision,
     } : undefined;
@@ -611,13 +676,15 @@ export function useConversationState(
     try {
       if (topicDrafts.isLocal(id)) return topicDrafts.discard(id);
       await kuloRest.deleteTopic(id, stopTasks);
-      setTopics((c) => c.filter((tp) => tp.id !== id));
-      if (id === activeId) selectTopic("root");
-      toast.success(t("话题已删除", "Topic deleted"));
     } catch (e) {
       toast.danger(errMsg(e, "删除话题失败", "Could not delete the topic"));
       throw e;
     }
+    if (scope !== rt.current.scope) return;
+    markDeleted(id);
+    setTopics((c) => c.filter((tp) => tp.id !== id));
+    if (id === activeId) selectTopic("root");
+    toast.success(t("话题已删除", "Topic deleted"));
   };
   const sole = singleWorkspaceReply(live);
   const turnTarget = {
@@ -627,7 +694,7 @@ export function useConversationState(
   };
   const onWorkspaceControl: WorkspaceControl = async (type, expectedWorkspaceTurnId) => {
     const turn = live.workspaceTurns?.find(t => t.workspaceTurnId === expectedWorkspaceTurnId);
-    if (!turn || !convId || !connected || !hub.subscriptionsReady ||
+    if (!turn || !convId || !replyReady ||
       (type === "chat.retry" ? turn.busy || !turn.runFailure : !turn.busy && !turn.waitingFor)) {
       throw new Error(t("当前回复已更改，请刷新对话后重试。", "This reply changed. Refresh the conversation and try again."));
     }
@@ -635,19 +702,24 @@ export function useConversationState(
     if (scope !== rt.current.scope) throw new Error(t("中枢身份已更改。", "The Hub identity changed."));
     await hub.sendWsWithAck({ type, topicId: activeId, expectedConversationId: convId, expectedWorkspaceTurnId });
   };
-  const retryTurn = async () => {
-    if (retryingTurn || live.busy || live.workspaceTurns) return;
+  const retryTurn = async (retryOf?: RetryOf) => {
+    if (!replyReady || retryingTurn || live.busy || live.workspaceTurns) return;
+    if (retryOf && (!hub.targetedRetry || !convId || live.workspaceTurnId)) return;
     setRetryingTurn(true);
     setActionError(null);
     hub.clearError();
     try {
       await targetDevice.waitForPendingTargetDevice(activeId);
-      await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...turnTarget });
+      if (retryOf) {
+        if (scope !== rt.current.scope) throw new Error(t("中枢身份已更改。", "The Hub identity changed."));
+        checkTarget(activeId);
+        await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, expectedConversationId: convId, requestId: newDeliveryId("web"), retryOf });
+      } else await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...turnTarget });
     }
     catch (e) { setActionError(errMsg(e, "重试请求失败", "Could not retry the request")); }
     finally { setRetryingTurn(false); }
   };
-  const abort = live.workspaceTurns && (!sole || !convId || !connected || !hub.subscriptionsReady || viewingHistory) ? undefined : () => {
+  const abort = !replyReady || (live.workspaceTurns && (!sole || !convId || viewingHistory)) ? undefined : () => {
     void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...turnTarget }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
     focusComposerIfUnblocked(composerRef);
   };
@@ -663,10 +735,10 @@ export function useConversationState(
   const clearWindow = useCallback(() => setNav((c) => ({ ...c, win: undefined })), []);
 
   return {
-    localTopics, convId, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
+    localTopics, convId, streamKey, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
     // A new topic can show its empty layout before the first snapshot. Read receipts still wait for the Hub.
     sceneReady: entryReady || viewingHistory || messages.length > 0 || nav.createdId === activeId,
-    messages, turns, orphanSub, setCurrentDraft, scopedKey, targetDevice, sideQuestion, showToBottom,
+    messages, turns, setCurrentDraft, targetDevice, sideQuestion, showToBottom,
     chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, toLatest,
     loadEarlier, recoverSub, openTopic, navigate, openFromNotify, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
     submissionSlice: {
@@ -699,10 +771,13 @@ export function useConversationState(
       onCancelAttachment: (id: string) => atts.cancelAttachment(draftKey, id),
     },
     msgListProps: {
+      isEditingSubmission, onDeleteSubmission,
       responseMessages: respMsgs, pendingMessages: timeline.pending, pendingSubmissions: pendingSubs, activeTopicId: activeId,
-      agentName: sh.agentName, connected, deliveryScope: scope, showProcess: hub.showProcess, viewingHistory, live,
+      agentName: sh.agentName, connected: replyReady, deliveryScope: scope, showProcess: hub.showProcess, viewingHistory, live,
       outboxReady: hub.outboxReady, deliveryStatusNow: statusNow, lastPausedMessageId: live.workspaceTurns?.length ? undefined : lastPausedId,
       onWorkspaceControl,
+      visibleFailureNoticeId: runFailure?.notice?.id,
+      onResumeReply: hub.targetedRetry && convId && !live.workspaceTurns && !live.workspaceTurnId && !retryingTurn ? retryTurn : undefined,
       animateMessageEntry: animMsg, animateLiveEntry: animLive, onReply: replyTo, onSideQuestion: sideQuestion.openFromSelection, onAdjustCard: adjustCard,
     },
   };

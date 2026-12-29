@@ -53,7 +53,7 @@ export interface EnvManagerOptions {
   projectGrantFile?: string; computerUseService?: ComputerUseService;
   authToken?: string; envTokens?: Record<string, string>; workerEnvIds?: string[];
   workerNetwork?: WorkerNetworkPolicy; getProtectedPaths?: () => string[];
-  getCoreProtectedPaths?: () => string[]; getBlockedEnvNames?: () => Iterable<string>;
+  managedInstallation?: boolean; getCoreProtectedPaths?: () => string[]; getBlockedEnvNames?: () => Iterable<string>;
   initialExecutionTrustMode?: P.ExecutionTrustMode; streamResumeGraceMs?: number;
   pingIntervalMs?: number; maxMissedPings?: number; hubId?: string;
   localNotificationsDbPath?: string; localUpdateMode?: P.DeviceUpdateMode;
@@ -309,7 +309,7 @@ export class EnvManager {
       const local = createLocalEnvServices({
         envId: s.localEnvId, envName: localName, rootDir, projectGrantFile: this.#o.projectGrantFile,
         getProtectedPaths: () => this.#protPaths(this.#o.getProtectedPaths),
-        getCoreProtectedPaths: () => this.#protPaths(this.#o.getCoreProtectedPaths),
+        getCoreProtectedPaths: () => this.#protPaths(this.#o.getCoreProtectedPaths), managedInstallation: this.#o.managedInstallation,
         getExecutionTrustMode: () => s.executionTrustMode, getBlockedEnvNames: () => this.#o.getBlockedEnvNames?.() ?? [],
         computerUseService: this.#o.computerUseService,
         computerConfig: this.#compCfg, toolHandler: s.extTool, mainBrainToolHandler: s.mainTool,
@@ -479,7 +479,8 @@ export class EnvManager {
     if (!isExternalAgentRequest(request)) throw new Error("Invalid external agent control request");
     const completion = request.operation === "model_complete";
     if ((!completion || !this.isLocalEnv(id)) && JSON.stringify(request).length > 300_000) {
-      throw new Error(completion ? "Remote inference input exceeds the device transfer limit" : "Invalid external agent control request");
+      if (completion) throw Object.assign(new Error("Remote inference input exceeds the device transfer limit"), { code: "assistant_model_input_length" });
+      throw new Error("Invalid external agent control request");
     }
     const bound = "binding" in request;
     if (bound && request.binding.envId !== id) throw new Error("External agent binding belongs to another device");

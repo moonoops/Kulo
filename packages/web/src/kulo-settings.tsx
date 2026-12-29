@@ -1,5 +1,5 @@
 /** Kulo Settings Board & Right Settings Assistant Rail (HeroUI v3). */
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Button, Spinner } from "@heroui/react";
 import type { CapabilitiesWorkspaceSnapshot, ClusterFailoverCandidate, ClusterLocalStatusView, ConnectionWorkspaceSnapshot, EnvNodeDescriptor, KuloSettingsView, ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 import { StatusAlert } from "./components/ui-primitives";
@@ -8,13 +8,14 @@ import type { CapabilityAssistantRequest, CapabilityTarget } from "./features/se
 import type { CapabilityView } from "./features/settings/capability-views";
 import type { ConnectionPrepare } from "./features/settings/connections-module";
 import { ScheduledTasksModule, type ScheduledTaskActions } from "./features/settings/scheduled-tasks-module";
-import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./features/settings/settings-assistant-actions";
+import type { SettingsAssistantEntryIntent } from "./features/settings/settings-assistant-actions";
 import { SETTINGS_MODULES, type SettingsModuleId } from "./features/settings/settings-helpers";
 import type { PersonalBotsController } from "./features/personal-bots/use-personal-bots";
 import type { SettingsPage } from "./features/settings/settings-pages";
 import type { SystemPermissionEntry } from "./features/system-permissions/system-permissions";
 import type { AssistantWorkspaceView } from "./kulo-api";
 import { translate as t, useI18n } from "./kulo-i18n";
+import { useDirtyEffect } from "./lib/async-hooks";
 
 export { KuloSettingsRail } from "./features/settings/settings-rail";
 export { SETTINGS_MODULES, type SettingsModuleId };
@@ -27,7 +28,6 @@ const SystemPermissionsModule = lazy(() => import("./features/settings/system-pe
 const ModelsModule = lazy(() => import("./features/settings/models-module").then((m) => ({ default: m.ModelsModule })));
 const CapabilitiesModule = lazy(() => import("./features/settings/capabilities-module").then((m) => ({ default: m.CapabilitiesModule })));
 const ConnectionsModule = lazy(() => import("./features/settings/connections-module").then((m) => ({ default: m.ConnectionsModule })));
-const UserPreferencesModule = lazy(() => import("./features/settings/user-preferences-module").then((m) => ({ default: m.UserPreferencesModule })));
 const BuiltinMemorySection = lazy(() => import("./features/settings/builtin-memory-section").then((m) => ({ default: m.BuiltinMemorySection })));
 const DataProtectionSection = lazy(() => import("./features/settings/data-protection-section").then((m) => ({ default: m.DataProtectionSection })));
 
@@ -63,6 +63,20 @@ const EAGER_MODULES = new Set<SettingsModuleId>(["schedules", "archives"]);
 const NOOP = () => {};
 const ASYNC_NOOP = async () => {};
 
+function DataMemorySettings({ connected, settings, topics, onOpenModels, onSettingsUpdated, onDirtyChange }:
+  Pick<KuloSettingsBoardProps, "topics" | "onOpenModels" | "onSettingsUpdated" | "onDirtyChange"> & {
+    connected: boolean; settings: KuloSettingsView;
+  }) {
+  const [archiveDirty, setArchiveDirty] = useState(false);
+  const [userDirty, setUserDirty] = useState(false);
+  useDirtyEffect(archiveDirty || userDirty, onDirtyChange);
+  return <>
+    <DataProtectionSection connected={connected} />
+    <ExecutorPreferences page="memory" connected={connected} settings={settings} onSettingsUpdated={onSettingsUpdated} onDirtyChange={setArchiveDirty} />
+    <BuiltinMemorySection connected={connected} settings={settings} topics={topics} onOpenModels={onOpenModels} onDirtyChange={setUserDirty} />
+  </>;
+}
+
 export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
   useI18n();
   const { module, settings, envs, connected = true, projects = [], suppressHubOfflineAlert = false } = p;
@@ -70,14 +84,6 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
   const openModels = p.onOpenModels ?? (p.onSelectSettingsPage ? () => {
     p.onSelectSettingsPage!("models");
   } : p.onNavigateSettings ? () => { void p.onNavigateSettings!({ id: crypto.randomUUID(), module: "models" }).catch(NOOP); } : undefined);
-  const openSshCredentials = p.onNavigateSettings ? (action: "create" | "verify", sshPrefill?: SshCredentialPrefill) => {
-    void p.onNavigateSettings!({
-      id: crypto.randomUUID(), module: "connections", tab: "credential",
-      ...(action === "create" ? { intent: "add-ssh-credential" as const } : {}),
-      ...(sshPrefill ? { sshPrefill } : {}),
-    }).catch(NOOP);
-  } : undefined;
-
   const { page } = p;
   useEffect(() => {
     if (page !== "memory" || p.entryIntent?.intent !== "configure-memory") return;
@@ -109,19 +115,12 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
       <AgentsModule {...intent} connected={connected} settings={settings} envs={envs}
         personalBots={p.personalBots} onOpenPersonalBot={p.onOpenPersonalBot} />
     ),
-    identity: () => {
-      if (!settings) return null;
-      if (page === "profile") return <UserPreferencesModule {...hubCommon} settings={settings} />;
-      return <>
-        <DataProtectionSection connected={connected} />
-        <ExecutorPreferences page="memory" settings={settings} {...hubCommon} />
-        <BuiltinMemorySection connected={connected} settings={settings} topics={p.topics} onOpenModels={openModels} />
-      </>;
-    },
+    identity: () => settings && <DataMemorySettings {...hubCommon} settings={settings} topics={p.topics} onOpenModels={openModels} />,
     machines: () => (
       <MachinesModule {...intent} envs={envs} onRoleChanged={p.onSnapshotRefresh} clusterStatus={p.clusterStatus} suppressHubOfflineAlert={suppressHubOfflineAlert}
         onPromoteCandidate={p.onPromoteCandidate} onRequestHandover={p.onRequestHandover} connections={p.connections ?? null}
-        connectionsLoading={Boolean(p.connectionsLoading)} onOpenSshCredentials={openSshCredentials} />
+        connected={connected} connectionsLoading={Boolean(p.connectionsLoading)} connectionsError={p.connectionsError}
+        onConnectionsRefresh={p.onConnectionsRefresh} />
     ),
     permissions: () => <>
       <SystemPermissionsModule envs={envs} connected={connected} entry={p.permissionEntry} onEntryHandled={p.onPermissionEntryHandled} />

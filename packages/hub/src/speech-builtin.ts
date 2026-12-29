@@ -32,7 +32,7 @@ export function builtinSpeech(getHost: () => SpeechHost) {
       answer.content = [{ type: "text", text: candidate.text }];
       const draft = candidate.draft;
       if (!draft) return;
-      Object.assign(answer, { speech: draft.speech });
+      Object.assign(answer, { speech: draft.speech, speechCount: draft.tail.length + 1 });
       const task = Number(api.taskId);
       take(task);
       const timer = setTimeout(() => take(task), 15_000);

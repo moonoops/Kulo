@@ -1,3 +1,7 @@
+import { externalRetry } from "./main-brain-retry.js";
+import { beginExternal, endExternal, externalRecallInput, prepareExternalPublication } from "./conversation-links.js";
+import { externalObservation } from "./runtime-observation.js";
+import { externalReviewReceipt } from "./delivery-observation.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
@@ -13,13 +17,13 @@ import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  absorbMeta, after, cancelRemoteExternalRun, computeNextConsumedPublications, computeNextSyncedEntryId,
+  absorbMeta, after, prepareExternalPrompt, queuedHandoffs, turnInputs, isAutoTurnItem, cancelRemoteExternalRun, closeExternalTurn, computeNextConsumedPublications, computeNextSyncedEntryId,
   createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
   canReuseMainBrainSession, mainBrainRestoreContext, scanMainBrainDeltaEntries,
-  type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainSettingsSlice,
+  type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainPromptSource, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
-import { voiceRouteForEntry, voiceReplyInstructions, voiceSummaryAnswer } from "./voice-delivery.js";
+import { voiceRouteForEntry, voiceSummaryAnswer } from "./voice-delivery.js";
 import { visibleWorkspaceText } from "./workspace-memory-replay.js";
 import * as DS from "./main-brain-delta-sync.js";
 import {
@@ -38,16 +42,14 @@ import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 export { pickRunnerFallbackPermissionChoice } from "./main-brain-routing.js";
 export type { MainBrainAuthorizedTurn, MainBrainEnqueueInput, MainBrainSettingsSlice, MainBrainToolScope } from "./main-brain-acp-helpers.js";
 import { externalChatTools } from "./workspace-context.js";
-import { isParallelWorkspaceEntry } from "./workspace-memory-replay.js";
 import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
 import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
-import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeDetachedAnswer } from "./main-brain-state.js";
+import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeDetachedAnswer, observationAccess } from "./main-brain-state.js";
 import { authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, memoryScopedHistory } from "./native-memory-scope.js";
-import { assertQueuedProject, assertRelayAccess, entryProjectScope, ExpiredRelayError, isTicketWake, relayIsCurrent, ticketDependencies, unverifiedLegacyRelay, visibleTurnEntries } from "./main-brain-relay.js";
-import { formatMainBrainUserPrompt, usesOutOfBandStaticSoulChannel } from "./prompts/main-brain-acp.js";
-import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "./state.js";
-import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
+import { assertQueuedProject, assertRelayAccess, ExpiredRelayError, isTicketWake, relayIsCurrent, ticketDependencies, visibleTurnEntries } from "./main-brain-relay.js";
+import { usesOutOfBandStaticSoulChannel } from "./prompts/main-brain-acp.js";
+import { ContentPublicationEntry } from "./ui-cards.js";
 
 export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-delta-sync.js";
 
@@ -55,17 +57,15 @@ const assertOngoing = (tx: D.Tx, cid: number, requestId?: string) =>
   assertOngoingWakeCurrent(tx, cid, requestId).catch(() => { throw new ExpiredRelayError(); });
 const memoryChanged = () => new MainBrainScopeError("记忆权限已变更，请重新发送。");
 async function assertTurnAuthority(tx: D.Tx, turn: ActiveTurn) {
+  await turn.checkObservation?.(tx);
   if (authorityEpoch(await contextAuthorityStampInTx(tx, turn.conversationId), turn.nativeGrant) !== turn.authorityEpoch) throw memoryChanged();
 }
-const isAutoTurnItem = (q: Pick<QueuedTurn, "relayRequestId" | "requestId" | "promptText">): boolean =>
-  Boolean(q.relayRequestId || q.requestId?.startsWith("kulo:") || q.promptText.trimStart().startsWith('{"type":"kulo.ui.action"'));
 export { MainBrainStateDoc };
 type IdentityDocuments = Array<{ file: string; text: string }>;
-export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
-  memberConnectionScope?: () => string;
+export interface MainBrainRunnerDeps extends MainBrainPromptSource, Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
+  memberConnectionScope?: () => string; runtimeArtifact?: string;
   openOutputs?: (turn: ActiveTurn, clearEpoch: number, projectId?: string) => ActiveTurn["output"];
   uiCards?: import("./ui-cards.js").KuloUiCards;
-  harness: D.Harness;
   envManager: Pick<EnvManager, "requestExternalAgent" | "getEnvDescriptor" | "listEnvs" | "localEnvId">
     & Partial<Pick<EnvManager, "onExternalAgentStreamDelta">>;
   getSettings: () => MainBrainSettingsSlice; ambientModel?: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
@@ -73,9 +73,8 @@ export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLi
   getTopicMeta?: (topicId: string, conversationId: number) => Promise<MainBrainTopicMeta | undefined>;
   getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
   updateLivingSummary?: (input: LivingSummaryTurnInput) => Promise<void>;
-  uploads?: DS.MainBrainUploadReader; onLiveChange: (topicId: string, convId: number) => void;
+  onLiveChange: (topicId: string, convId: number) => void;
   onConversationIdle?: (topicId: string, convId: number) => void;
-  materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number, assertActive?: () => Promise<void>, caps?: MainBrainEffectiveCapabilityHints) => Promise<P.ExternalAgentInputAttachment[]>;
   /** Optional hub-side handler for any main-brain permission that parked in `waiting` (e.g. older remote env). */
   resolvePermission?: (input: {
     envId: string; runId: string; conversationId: number; topicId: string;
@@ -83,12 +82,11 @@ export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLi
   }) => Promise<string | undefined>;
   redact?: (t: string) => string; pollIntervalMs?: number; pushPollIntervalMs?: number;
   /** Optional bounded per-turn context (e.g. `<recalled_memory>`); must self-bound time/size and resolve `undefined` when not applicable. */
-  getTurnContext?: (input: { conversationId: number; topicId: string; inputEntryIds: readonly number[] }) => Promise<string | undefined>;
+  getTurnContext?: (input: import("./recall-observation.js").MainBrainTurnContextInput) => Promise<string | undefined>;
 }
-type RunnerDeps = MainBrainRunnerDeps;
 
 export class MainBrainAcpRunner {
-  readonly #d: RunnerDeps;
+  readonly #d: MainBrainRunnerDeps;
   readonly #queues = new Map<number, QueuedTurn[]>();
   readonly #draining = new Set<number>();
   readonly #active = new Map<number, ActiveTurn>();
@@ -96,11 +94,12 @@ export class MainBrainAcpRunner {
   readonly #epochs = new Map<number, number>();
   #closed = false;
 
-  constructor(deps: RunnerDeps) { this.#d = deps; this.#overlays = new MainBrainLiveUpdates(deps.onLiveChange); }
+  constructor(deps: MainBrainRunnerDeps) { this.#d = deps; this.#overlays = new MainBrainLiveUpdates(deps.onLiveChange); }
   static isActiveForSettings(s: { model?: Pick<P.ModelGatewayConfig, "mainBrain"> } | undefined) { return P.isMainBrainProviderId(s?.model?.mainBrain?.provider); }
   isActiveForSettings(s = this.#d.getSettings()) { return MainBrainAcpRunner.isActiveForSettings(s); }
   revalidateOutputs() { for (const a of this.#active.values()) a.output?.revalidate(); }
   isBusy(cid: number) { return this.#active.has(cid) || this.#draining.has(cid) || Boolean(this.#queues.get(cid)?.length); }
+  hasBusyConversations() { return this.#active.size > 0 || this.#draining.size > 0 || [...this.#queues.values()].some(q => q.length > 0); }
   getProjectionRun(cid: number) { return { turnId: this.#overlays.get(cid)?.responseId, cancelled: this.#active.get(cid)?.cancelled }; }
   getLiveOverlay(cid: number): DS.MainBrainLiveOverlay | undefined {
     const o = this.#overlays.get(cid);
@@ -116,6 +115,7 @@ export class MainBrainAcpRunner {
     const inputId = a.inputEntryIds.at(-1);
     return {
       markBackgroundDispatch: () => { if (!expired() && !a.isWake) a.dispatchedInput = inputId; },
+      ...(a.scopedTools?.includes("kulo_evolve") && observationAccess(this.#d.harness, a, expired)),
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
       batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
       androidCalls: a.androidCalls ??= new Map(),
@@ -128,7 +128,7 @@ export class MainBrainAcpRunner {
   }
   enqueueTurn(input: MainBrainEnqueueInput): { turnId: string; done: Promise<void> } {
     const turnId = input.requestId?.trim() || randomUUID();
-    if (this.#closed) return { turnId, done: Promise.resolve() };
+    if (this.#closed) return { turnId, done: endExternal(this.#d.harness, input, "handoff_interrupted").then(() => {}) };
     const cid = input.conversationId;
     const { promise: done, resolve: resolveDone } = deferred();
     const item: QueuedTurn = { ...input, receivedAt: input.receivedAt ?? Date.now(), whenBusy: input.whenBusy ?? "steer", turnId, resolveDone };
@@ -165,15 +165,21 @@ export class MainBrainAcpRunner {
     const index = onlyRelay ? q?.findIndex((item) => item.relayRequestId === onlyRelay) ?? -1 : 0;
     const hadQ = Boolean(q?.length && index >= 0);
     const tid = a?.topicId ?? q?.[0]?.topicId;
+    const cancelled = hadQ ? q!.splice(index, onlyRelay ? 1 : q!.length) : [];
     if (hadQ) {
-      q!.splice(index, onlyRelay ? 1 : q!.length).forEach(resolveAll);
       if (!q!.length) this.#queues.delete(cid);
     }
     if (a) {
       a.cancelled = true;
       a.output?.discard();
       if (onlyRelay) this.#queue(cid, [...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0)], true);
-      else drainSteers(a);
+      else cancelled.push(...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0));
+    }
+    try {
+      const handoffs = [...queuedHandoffs(cancelled), ...(a?.handoffs ?? [])];
+      await endExternal(this.#d.harness, { conversationId: cid, handoffs }, this.#closed ? "external_result_unknown" : "aborted");
+    } finally { cancelled.forEach(resolveAll); }
+    if (a) {
       if (a.runId && a.envId) {
         a.cancelling ??= this.#cancelRemote(a.envId, a.runId, a);
         a.wakePoll?.();
@@ -206,40 +212,14 @@ export class MainBrainAcpRunner {
       promptText: relay.promptText, requestId: relay.requestId, whenBusy: "followUp" as const, receivedAt: relay.receivedAt,
     }));
   }
-  async retryConversation(topicId: string, cid: number, ctx: Context = BG): Promise<boolean> {
+  async retryConversation(topicId: string, cid: number, ctx: Context = BG, onAdmit?: (tx: D.Tx) => Promise<void>): Promise<boolean> {
     const conv = this.#closed || this.isBusy(cid) ? undefined : await this.#conv(cid, ctx);
     if (!conv) return false;
-    let sawAssistant = false;
-    for (const entry of (await conv.entries({ order: "descending" }, 20, undefined, ctx)).items) {
-      if (isParallelWorkspaceEntry(entry)) continue;
-      if (D.AssistantEntry.is(entry)) { sawAssistant = true; continue; }
-      if (!sawAssistant && CoordinatorEventEntry.is(entry) && (entry.data?.sourceEntryKind === WorkerRelayEntry.kind || Boolean(entry.data?.eventKind))) {
-        if (unverifiedLegacyRelay(entry) || !await relayIsCurrent(this.#d.harness, cid, entry.data.requestId)) return false;
-        const ext = DS.extractMainBrainEntryPlainText(entry, { uploads: this.#d.uploads, redact: this.#redact });
-        if (ext?.text) {
-          this.#overlays.delete(cid);
-          this.enqueueTurn(compact({
-            topicId, conversationId: cid, inputEntryId: Number(entry.id), voiceReply: voiceRouteForEntry(entry), promptText: ext.text,
-            whenBusy: "followUp" as const, receivedAt: typeof entry.data.at === "number" ? entry.data.at : typeof entry.data.createdAt === "number" ? entry.data.createdAt : undefined,
-            requestId: `retry-${randomUUID()}`, relayRequestId: entry.data.requestId ?? "internal",
-          }));
-          return true;
-        }
-      }
-      if (!KuloUserEntry.is(entry) && !D.UserEntry.is(entry) && entry.kind !== "kulo.voice.delegation") continue;
-      const ext = DS.extractMainBrainEntryPlainText(entry, { uploads: this.#d.uploads, redact: this.#redact });
-      if (!ext || (!ext.retryPromptText && !ext.attachmentIds?.length && !ext.text)) continue;
-      this.#overlays.delete(cid);
-      const voiceReply = voiceRouteForEntry(entry);
-      this.enqueueTurn(compact({
-        topicId, conversationId: cid, inputEntryId: Number(entry.id), voiceReply,
-        promptText: [ext.retryPromptText ?? ext.text, voiceReply && voiceReplyInstructions(voiceReply.delivery)].filter(Boolean).join("\n"),
-        expectedProjectScope: entryProjectScope(entry), attachmentIds: ext.attachmentIds?.length ? ext.attachmentIds : undefined,
-        receivedAt: ext.createdAt, source: ext.source, sourceDeviceId: ext.source?.deviceId, requestId: `retry-${randomUUID()}`,
-      }));
-      return true;
-    }
-    return false;
+    const next = await externalRetry(this.#d.harness, conv, topicId, ctx, { uploads: this.#d.uploads, redact: this.#redact, onAdmit });
+    if (!next) return false;
+    this.#overlays.delete(cid);
+    this.enqueueTurn(next);
+    return true;
   }
   async close() {
     this.#closed = true;
@@ -289,30 +269,32 @@ export class MainBrainAcpRunner {
   }
   async #prep(
     envId: string, cid: number, envs: readonly P.EnvNodeDescriptor[],
-    item: Pick<MainBrainEnqueueInput, "promptText" | "receivedAt" | "source" | "sourceDeviceId" | "attachments" | "attachmentIds">, caps?: MainBrainEffectiveCapabilityHints,
+    item: MainBrainEnqueueInput, caps?: MainBrainEffectiveCapabilityHints,
   ) {
-    const atts = item.attachments?.length ? [...item.attachments]
-      : item.attachmentIds?.length && this.#d.materializeImageAttachments ? await this.#d.materializeImageAttachments(envId, cid, item.attachmentIds, this.#nextEpoch(cid), this.#active.get(cid)?.assertScope, caps) : [];
-    const matIds = new Set(atts.map((a) => a.id).filter((id): id is string => Boolean(id)));
-    const attachmentContext = item.attachmentIds?.length
-      ? DS.buildMainBrainAttachmentPromptContext({ uploads: this.#d.uploads, attachmentIds: item.attachmentIds, materializedImageIds: matIds, materializedAttachments: atts, redact: this.#redact }) : "";
-    return { atts, prompt: formatMainBrainUserPrompt(item.promptText, { receivedAt: item.receivedAt, source: item.source, sourceDeviceId: item.sourceDeviceId, envs, attachmentContext, redact: this.#redact }) };
+    return prepareExternalPrompt(this.#d, envId, cid, envs, item, () => this.#nextEpoch(cid), this.#redact, this.#active.get(cid)?.assertScope, caps);
   }
   async #steer(a: ActiveTurn, item: QueuedTurn) {
-    if (a.cancelled || this.#closed) return resolveAll(item);
-    const addedId = absorbMeta(a, item);
+    const discard = async () => {
+      try { await endExternal(this.#d.harness, item, this.#closed ? "handoff_interrupted" : "aborted"); }
+      finally { resolveAll(item); }
+    };
+    if (a.cancelled || this.#closed) return discard();
+    const undoMeta = absorbMeta(a, item);
     try {
       assertQueuedProject(item.expectedProjectScope, a.projectScope);
       await a.assertScope?.();
       const { atts, prompt } = await this.#prep(a.envId, a.conversationId, this.#d.envManager.listEnvs(), item, a.capabilityHints);
-      if (a.cancelled || this.#closed) return resolveAll(item);
+      if (a.cancelled || this.#closed) return discard();
       await a.assertScope?.();
+      await beginExternal(this.#d.harness, item);
+      if (a.cancelled || this.#closed) return discard();
       await this.#req(a.envId, compact({ operation: "steer" as const, runId: a.runId, prompt, attachments: atts.length ? atts : undefined }));
+      if (a.cancelled || this.#closed) return discard();
+      a.handoffs!.push(...(item.handoffs ?? []));
       a.doneResolvers.push(item.resolveDone);
     } catch {
-      const i = addedId !== undefined ? a.inputEntryIds.indexOf(addedId) : -1;
-      if (i >= 0) a.inputEntryIds.splice(i, 1);
-      if (a.cancelled || this.#closed) return resolveAll(item);
+      undoMeta();
+      if (a.cancelled || this.#closed) return discard();
       a.deferredSteers.push(item);
     }
   }
@@ -333,7 +315,7 @@ export class MainBrainAcpRunner {
     });
     if (!active) throw memoryChanged();
     const prior = active.topicId === "root" && !active.detached ? undefined : prev;
-    await saveMainBrainBinding(this.#d.harness, cid, prior, next, active.detached, active, tx => assertTurnAuthority(tx, active), suppressReuse);
+    await saveMainBrainBinding(this.#d.harness, cid, prior, next, active.detached, active, tx => assertTurnAuthority(tx, active), suppressReuse || !!active.checkObservation);
   }
   async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind) {
     const fb = await DS.generateMainBrainFallback({
@@ -345,8 +327,7 @@ export class MainBrainAcpRunner {
       redact: this.#redact,
     });
     const provider = clientKind ? P.mainBrainProviderId(clientKind) : settings.model.mainBrain?.provider;
-    const rawErr = this.#redact(error instanceof Error ? error.message : String(error ?? "unknown error")).replace(/\s+/g, " ").trim().slice(0, 400);
-    console.warn(`[KuloMainBrain] Turn failed (conv=${item.conversationId}, client=${failedClientId ?? clientKind ?? "unknown"}, category=${fb.category}): ${rawErr}`);
+    console.warn(`[KuloMainBrain] Turn failed (conv=${item.conversationId}, provider=${clientKind ?? "unknown"}, category=${fb.category})`);
     this.#overlay(item.topicId, item.conversationId, {
       busy: false, responseId: item.turnId, runFailure: compact({ reason: fb.reason, message: fb.message, provider, at: Date.now() }),
     }, true);
@@ -366,9 +347,9 @@ export class MainBrainAcpRunner {
     const conv = trimmed ? await this.#conv(cid) : undefined;
     if (!conv) return;
     const data = compact({
-      projectScope: a.projectScope ?? null, memoryScope: a.memoryScope, authorityEpoch: a.authorityEpoch, privateHealth: a.privateHealth || undefined,
+      projectScope: a.projectScope ?? null, memoryScope: a.memoryScope, authorityEpoch: a.authorityEpoch, privateHealth: a.privateHealth || undefined, dispatchOnly: a.dispatchOnly,
       detachedReview: a.detached || undefined, relayRequestIds: a.relayIds.size ? [...a.relayIds] : undefined,
-      wakeRequestId: a.relayRequestId, voiceReply: a.voiceReply ?? null, speech: draft?.speech,
+      wakeRequestId: a.relayRequestId, relayReceipt: a.relayReceipt, voiceReply: a.voiceReply ?? null, speech: draft?.speech, speechCount: draft ? draft.tail.length + 1 : undefined,
     });
     const admittedSubId = await this.#d.harness.commit(async (tx) => {
       await assertSpecialistTurn(tx, a);
@@ -386,7 +367,9 @@ export class MainBrainAcpRunner {
         await writeDetachedAnswer(tx, cid, requestId, entry);
         return undefined;
       }
-      return conv.admit(tx, { type: "write", requestId, entry });
+      if (this.#closed || this.#active.get(cid)?.cancelled) throw new MainBrainScopeError("本轮回复已结束。");
+      const settle = await prepareExternalPublication(tx, a);
+      return settle(await conv.admit(tx, { type: "write", requestId, entry }));
     }, BG);
     if (!a.detached && admittedSubId !== undefined && (draft || consumeAttachTokens?.length || consumeMailboxTokens?.length)) {
       const sub = await this.#d.harness.submission(admittedSubId, BG).catch(() => undefined);
@@ -402,28 +385,32 @@ export class MainBrainAcpRunner {
     }
   }
   #commitCarried(item: QueuedTurn, a: ActiveTurn) {
-    return item.carriedText && item.carriedUsage ? this.#commitAssistant(a, item.carriedText, `${item.turnId}:carried`, item.carriedUsage).catch(() => {}) : undefined;
+    if (!item.carriedText || !item.carriedUsage) return;
+    return this.#commitAssistant({ ...a, inputEntryIds: item.carriedInputEntryIds ?? [], handoffs: item.carriedHandoffs },
+      item.carriedText, `${item.turnId}:carried`, item.carriedUsage).catch(() => console.warn("[KuloMainBrain] Prior response was not committed"));
   }
   async #executeTurn(item: QueuedTurn) {
     const { topicId: tid, conversationId: cid } = item, { envManager: envMgr, harness } = this.#d;
     const origCoalesced = item.coalescedItems ? [...item.coalescedItems] : [];
     const absorbedSteers: QueuedTurn[] = [];
     const items = [item, ...origCoalesced];
-    const entryIds = [...new Set([...(item.carriedInputEntryIds ?? []), ...items.map((s) => s.inputEntryId)].filter((id): id is number => Boolean(id && id > 0)))];
+    const entryIds = turnInputs(items);
     const { promise: finished, resolve: resolveFinished } = deferred();
     const a: ActiveTurn = {
       voiceReply: item.voiceReply, turnId: item.turnId, turnToken: randomUUID().replace(/-/g, ""), topicId: tid, conversationId: cid, envId: "", runId: "",
-      inputEntryIds: entryIds, sourceDeviceId: [...items].reverse().map((s) => s.source?.deviceId ?? s.sourceDeviceId).find(Boolean),
+      handoffs: queuedHandoffs([item]), inputEntryIds: entryIds, sourceDeviceId: [...items].reverse().map((s) => s.source?.deviceId ?? s.sourceDeviceId).find(Boolean),
       privateHealth: Boolean(item.carriedPrivateHealth), cancelled: false, dispatched: false, committing: false,
       relayIds: new Set(), relayRequestId: item.relayRequestId, isWake: Boolean(item.relayRequestId), preLaunchSteers: [], steerChain: Promise.resolve(), deferredSteers: [],
       doneResolvers: [...(item.carriedDoneResolvers ?? []), ...items.map((s) => s.resolveDone)], finished, resolveFinished,
     };
     this.#active.set(cid, a);
     let handedOff = false, submitted = false, hadRunText = false, turnPrepared = false, prevSessionId: string | undefined;
+    let unverifiedEffects = false, failed = false;
     let selectedId: string | undefined, selectedKind: P.ExternalAgentKind | undefined, unsubDelta: (() => void) | undefined;
     const settings = this.#d.getSettings(), stopped = () => a.cancelled || this.#closed;
     let mb = settings.model.mainBrain;
     try {
+      await beginExternal(harness, a);
       const route = await routeMainTurn(this.#d, cid, item.relayRequestId);
       if (items.some(s => s.expectedAssistantRevision !== undefined && s.expectedAssistantRevision !== route.revision)) {
         throw new MainBrainScopeError("话题的 AI 已变更，本次内容未发送。");
@@ -434,7 +421,7 @@ export class MainBrainAcpRunner {
       a.detached = route.detached;
       a.assistantRevision = route.revision;
       const requestedKind = mb ? P.parseMainBrainProviderId(mb.provider) : undefined;
-      if (!mb || !requestedKind) return this.#clearOverlay(tid, cid);
+      if (!mb || !requestedKind) { failed = true; return this.#clearOverlay(tid, cid); }
       selectedKind = requestedKind;
       const scope = await readMainBrainScope(this.#d, tid, cid);
       const { topicMeta, projects, project, projectScope } = scope;
@@ -461,6 +448,7 @@ export class MainBrainAcpRunner {
       if (mb.clientId && !client && (settings.model.mainBrain?.clientId || route.revision || route.detached)) throw new MainBrainScopeError("所选 AI 不可用，请检查设备连接或重新选择 AI。");
       if (project && !client) throw new MainBrainScopeError("目录所在设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
       if (!client) {
+        failed = true;
         await this.#commitCarried(item, a);
         const msg = requestedKind === "antigravity"
           ? "no_online_antigravity: 没有在线的 Antigravity 客户端"
@@ -513,7 +501,7 @@ export class MainBrainAcpRunner {
       const effPrevSynced = sameClient ? prev?.syncedThroughEntryId : wmSource?.syncedThroughEntryId;
       const effPrevPubThrough = sameClient ? prev?.consumedPublicationThroughEntryId : wmSource?.consumedPublicationThroughEntryId;
       const effPrevPubRefs = sameClient ? (prev?.consumedPublicationRefs ?? []) : (wmSource?.consumedPublicationRefs ?? []);
-      prevSessionId = sameClient ? prev?.sessionId : undefined;
+      a.resumedSessionId = prevSessionId = sameClient ? prev?.sessionId : undefined;
       a.envId = client.envId; a.capabilityHints = applyPiNativeMediaPatchCapabilities(client.kind, mb.modelId, client.capabilityHints);
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
       const getLivingSummaryFn = this.#d.getLivingSummary ?? settings.getLivingSummary;
@@ -588,7 +576,7 @@ export class MainBrainAcpRunner {
       const [convCtx, prefs, turnContext, ...prepped] = await Promise.all([
         loadDelta(),
         !a.detached && !profile.scoped ? this.#d.getPreferences?.(topicMeta?.projectId, query) : undefined,
-        !a.detached && !profile.scoped ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
+        !a.detached && !profile.scoped ? this.#d.getTurnContext?.(externalRecallInput(a)).catch(() => undefined) : undefined,
         ...items.map((s) => this.#prep(client.envId, cid, envs, s, a.capabilityHints)),
       ]);
       if (stopped()) return;
@@ -599,8 +587,10 @@ export class MainBrainAcpRunner {
       while (a.preLaunchSteers.length && !stopped()) {
         const s = a.preLaunchSteers.shift()!;
         absorbMeta(a, s);
+        a.handoffs!.push(...(s.handoffs ?? []));
         absorbedSteers.push(s);
         a.doneResolvers.push(s.resolveDone);
+        await beginExternal(harness, s);
         steerTexts.push(s.promptText);
         assertQueuedProject(s.expectedProjectScope, projectScope);
         const p = await this.#prep(client.envId, cid, envs, s, a.capabilityHints);
@@ -658,7 +648,11 @@ export class MainBrainAcpRunner {
       }
       const feedback = turnNatural && !a.privateHealth && !a.relayIds.size && promptCtx.speech && enabledMcpTools.includes("kulo_schedule")
         ? feedbackGuide(steerTexts.at(-1) ?? items.at(-1)?.promptText ?? "", "acp") : undefined;
-      const startRes = await this.#req(client.envId, compact({
+      a.modelObservation = externalObservation(mb.provider, mb.modelId, mb.thinkingLevel, this.#d.runtimeArtifact);
+      // A missing launch receipt cannot distinguish a lost request from a
+      // lost acknowledgement. Require the remote result before replaying.
+      unverifiedEffects = true;
+      const launch = compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
         runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, restore.prompt, feedback, ...promptParts].filter(Boolean).join("\n\n"),
         ...workspace, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
@@ -674,7 +668,8 @@ export class MainBrainAcpRunner {
           staticPrompt, ...(sessionSeed ? { sessionSeed } : {}), ...(contextDelta ? { contextDelta } : {}),
           reanchorInstructions: reanchor,
         }),
-      }));
+      });
+      const startRes = await this.#req(client.envId, launch);
       if (startRes.type !== "run") throw new Error("Unexpected external agent response for main brain");
       a.dispatched = true;
       if (stopped()) await this.#cancelRemote(client.envId, a.runId, a);
@@ -745,6 +740,8 @@ export class MainBrainAcpRunner {
         }
       }
       const run = stream.run;
+      unverifiedEffects = run.state === "uncertain" || run.events.some(e => e.type === "tool");
+      a.committing = true;
       submitted = submitted || stream.submitted;
       let sp: Promise<void> | undefined;
       while (a.steerChain !== sp) await (sp = a.steerChain);
@@ -810,24 +807,29 @@ export class MainBrainAcpRunner {
       const raw = this.#redact(run.text).trim();
       const declared = declaresSpeech(raw);
       const safe = !declared ? raw : a.deferredSteers.length ? "" : item.carriedText ? parseSpeech(raw, false).first : raw;
-      let combined = joinCarried(safe).trim() || (a.deferredSteers.length ? ""
-        : DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1)));
+      let combined = joinCarried(safe).trim();
+      if (!combined && !a.deferredSteers.length) {
+        combined = DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1));
+        a.dispatchOnly = true;
+      }
       const sessionId = run.sessionId || prevSessionId;
       const ownRun = run.id === a.runId && run.runEpoch === a.runEpoch && run.taskId === `main-brain-conv-${cid}`;
+      if (ownRun && run.confirmedModelId) a.modelObservation.clientConfirmed = run.confirmedModelId === mb.modelId ? "matched" : "different";
       const usage = DS.mainBrainReplyUsage(client, envMgr.getEnvDescriptor(client.envId)?.name, mb.modelId, ownRun ? run.tokenUsage : undefined, item.carriedUsage, ownRun ? run.contextUsage : undefined);
+      if (a.checkObservation && a.deferredSteers.length) this.#queue(cid, a.deferredSteers.splice(0), true);
       if (a.deferredSteers.length) {
         await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks, declared);
         await syncOutOfOrderInputs(sessionId);
         const [first, ...rest] = a.deferredSteers.splice(0);
         const q = this.#queue(cid, [compact({
-          ...first!, carriedText: combined, carriedUsage: usage, carriedInputEntryIds: [...a.inputEntryIds],
+          ...first!, carriedText: combined, carriedUsage: usage, carriedInputEntryIds: [...a.inputEntryIds], carriedHandoffs: a.handoffs,
           carriedScope: { authorityEpoch: a.authorityEpoch, memory: a.memoryScope, project: a.projectScope, relayIds: [...a.relayIds] },
           carriedPrivateHealth: a.privateHealth, carriedDoneResolvers: [...a.doneResolvers], coalescedItems: rest.length ? rest : undefined,
         })], true);
         handedOff = true;
         return this.#overlay(tid, cid, { busy: true, responseId: item.turnId, streamingText: combined, queuedCount: Math.max(0, q.length - 1) }, true);
       }
-      a.committing = true; unsubDelta?.(); unsubDelta = undefined;
+      unsubDelta?.(); unsubDelta = undefined;
       combined = await checkedNativeAnswer(this.#d, a, combined);
       const answer = declared && declaresSpeech(combined)
         ? await prepareSpeech(this.#speechHost(a), cid, a.inputEntryIds, combined, tid === "root" && !!turnNatural
@@ -835,6 +837,7 @@ export class MainBrainAcpRunner {
           && !pendingAttach.block && !pendingMailbox.block && !run.events.some(e => e.type === "tool") && !run.permissions.length)
         : { text: combined };
       combined = answer.text;
+      if (ownRun && !item.carriedUsage && !item.carriedText) a.relayReceipt = externalReviewReceipt(a, launch);
       await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens, answer.draft);
       if (combined && !a.privateHealth && !stopped()) await a.output?.finish();
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks, declared);
@@ -854,6 +857,7 @@ export class MainBrainAcpRunner {
       else this.#overlay(tid, cid, { busy: true, responseId: nextQ.turnId, queuedCount: Math.max(0, this.#qLen(cid) - 1) }, true);
     } catch (error) {
       if (!stopped()) {
+        failed = true;
         if (error instanceof MainBrainScopeError || error instanceof KuloHttpError) {
           if (a.dispatched && !a.cancelling) a.cancelling = this.#cancelRemote(a.envId, a.runId, a);
           if (a.deferredSteers.length) this.#queue(cid, a.deferredSteers.splice(0), true);
@@ -863,9 +867,8 @@ export class MainBrainAcpRunner {
           if (error instanceof ExpiredRelayError && item.relayRequestId) return this.#clearOverlay(tid, cid);
           return this.#overlay(tid, cid, { busy: false, responseId: item.turnId, runFailure: { message: this.#redact(error.message), at: Date.now() } }, true);
         }
-        if (turnPrepared && !item.forceNewSession && prevSessionId && !submitted && !hadRunText && DS.isStaleMainBrainSessionError(error)) {
-          const rawErr = this.#redact(error instanceof Error ? error.message : String(error ?? "unknown error")).replace(/\s+/g, " ").trim().slice(0, 200);
-          console.warn(`[KuloMainBrain] Stale session for conv=${cid}; retrying with fresh session (${rawErr})`);
+        if (turnPrepared && !unverifiedEffects && !item.forceNewSession && prevSessionId && !submitted && !hadRunText && DS.isStaleMainBrainSessionError(error)) {
+          console.warn(`[KuloMainBrain] Stale session for conv=${cid}; retrying with fresh session`);
           const extra = [...origCoalesced, ...absorbedSteers, ...a.deferredSteers.splice(0)];
           this.#queue(cid, [compact({ ...item, forceNewSession: true, coalescedItems: extra.length ? extra : undefined })], true);
           handedOff = true;
@@ -881,6 +884,11 @@ export class MainBrainAcpRunner {
       a.wakePoll = undefined;
       if (this.#active.get(cid) === a) this.#active.delete(cid);
       if (!handedOff) {
+        const notice = await closeExternalTurn(harness, a, this.#closed, unverifiedEffects, failed);
+        const overlay = this.#overlays.get(cid);
+        if (notice && overlay?.responseId === a.turnId && overlay.runFailure) {
+          this.#overlay(tid, cid, { ...overlay, runFailure: { ...overlay.runFailure, ...notice } }, true);
+        }
         if (this.#overlays.get(cid)?.busy && (!this.#qLen(cid) || this.#closed)) this.#clearOverlay(tid, cid);
         a.doneResolvers.forEach((r) => r());
         drainSteers(a);

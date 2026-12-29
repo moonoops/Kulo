@@ -39,6 +39,7 @@ export const EXTERNAL_AGENT_NODE_CAPABILITIES = [
   "external-agents", P.EXTERNAL_AGENT_QUOTA_CAPABILITY, P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, P.EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
   P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY, P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
   P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY, P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, P.BACKSTAGE_REVIEW_COMPLETION_CAPABILITY,
+  P.PI_COMPLETION_BUDGET_CAPABILITY, P.PI_COMPLETION_USAGE_CAPABILITY,
 ] as const;
 export type ExternalAgentToolPayload = ExternalAgentMcpInvocation | MainBrainMcpInvocation;
 export type ExternalAgentToolHandler = (inv: ExternalAgentToolPayload & { envId: string }) => Promise<unknown>;
@@ -240,9 +241,10 @@ export class ExternalAgentService {
   }
 
   #bindingEnv(v: P.ExternalAgentBinding): void { if (v.envId !== this.#o.envId) throw new Error("Binding belongs to another device"); }
+  #protectedFiles() { return [this.#reg.filePath, ...this.#reg.coreProtectedPaths()]; }
   #pipeFactory(kind: P.ExternalAgentKind, projectId?: string, trustMode?: P.ExecutionTrustMode, blocked?: Iterable<string>): R.ExternalAgentPipeFactory {
     return this.#o.pipeFactory ?? D.createExternalPipeFactory({
-      controlRoot: this.#ctl, projectId, kind, trustMode: trustMode ?? this.#o.getExecutionTrustMode?.() ?? "sandboxed",
+      controlRoot: this.#ctl, coreProtectedPaths: this.#protectedFiles(), projectId, kind, trustMode: trustMode ?? this.#o.getExecutionTrustMode?.() ?? "sandboxed",
       blockedEnvNames: blocked ?? this.#o.getBlockedEnvNames?.(),
     });
   }
@@ -466,7 +468,7 @@ export class ExternalAgentService {
       ? "Read-only mode: inspect and analyze only; never modify files or perform write operations." : "";
     return {
       binding, executable: stored.executable, cwd: stored.executionCwd ?? stored.cwd,
-      workspaceMode: stored.workspaceMode, scratchNotesDir: stored.scratchNotesDir, controlRoot: this.#ctl,
+      workspaceMode: stored.workspaceMode, scratchNotesDir: stored.scratchNotesDir, controlRoot: this.#ctl, coreProtectedPaths: this.#protectedFiles(),
       projectId, assertWorkspace, readOnly, trustMode, blockedEnvNames, prompt: [req.prompt, roNote].filter(Boolean).join("\n\n"),
       ...(workerExtraArgs?.length ? { extraArgs: workerExtraArgs } : {}),
       developerInstructions: mergedDevInstructions, attachments, inputsDir: path.join(this.#reg.scratchRoot, S.safeSeg(req.taskId), "inputs"),

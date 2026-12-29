@@ -98,3 +98,14 @@ it("leaves Find alone outside conversations and behind unrelated overlays", asyn
   expect(await press("f")).toBe(false);
   expect(dom.q(".kulo-history")).toBeNull();
 });
+
+it("keeps the settings save shortcut in the user memory editor but blocks it during confirmation", async () => {
+  const editor = <div role="dialog" data-kulo-overlay="user-memory" />;
+  await dom.mount(<><Workbench settingsMode />{editor}</>);
+  expect(await press("s")).toBe(true);
+  expect(await press("k")).toBe(false);
+  await dom.mount(<><Workbench settingsMode />{editor}<div role="alertdialog" /></>);
+  expect(await press("s")).toBe(false);
+  await dom.mount(<><Workbench settingsMode /><div role="dialog" /></>);
+  expect(await press("s")).toBe(false);
+});

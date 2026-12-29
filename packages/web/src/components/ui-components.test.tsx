@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
@@ -145,11 +146,64 @@ it("clips the cat, its paper and its trigger to a matching circle with space for
   expect(css("./cat-picker.css")).toMatch(/\.kulo-cat-picker-gallery\s*\{[^}]*padding:\s*var\(--kulo-space-1\);[^}]*scroll-padding:/);
 });
 
+// Hub and Env serve these public paths as immutable for a year.
+function versionedImage(path: string) {
+  const bytes = readFileSync(new URL(`../../public${path}`, import.meta.url));
+  return `${path}?v=${createHash("sha256").update(bytes).digest("hex").slice(0, 10)}`;
+}
+
+it("refreshes cached app icons and the avatar fallback when the artwork changes", () => {
+  const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
+  for (const path of ["/favicon-32.png", "/kulo-icon.png", "/apple-touch-icon.png"]) {
+    expect(html).toContain(`href="${versionedImage(path)}"`);
+  }
+  const css = readFileSync(new URL("./cat-avatar.css", import.meta.url), "utf8");
+  expect(css).toContain(`url("${versionedImage("/kulo-icon.png")}")`);
+});
+
+it("uses the icon portrait by default and keeps explicit cat choices independent of activity", () => {
+  const sunglasses = versionedImage("/mascots/cat/sunglasses.webp");
+  ok(render(<CatAvatar />), ['data-appearance="sunglasses"', `src="${sunglasses}"`]);
+  ok(render(<CatAvatar state="working" />), ['src="/mascots/cat/programmer.webp"']);
+  ok(render(<CatAvatar state="listening" />), ['src="/mascots/cat/headphones.webp"']);
+  for (const { id } of PICKER_CATS) {
+    const src = id === "sunglasses" ? sunglasses : `/mascots/cat/${id}.webp`;
+    ok(render(<CatAvatar appearance={id} state="working" animated={false} />),
+      [`data-appearance="${id}"`, `src="${src}"`, 'data-animated="false"'],
+      ["kulo-cat-avatar-sprite", "actions-"]);
+  }
+});
+
+it("filters cached cat choices without losing saved appearances or the Hub's order", () => {
+  const catalog = {
+    version: "old", defaultUserAvatar: "marmot", legacyAliases: {},
+    avatars: [{
+      id: "marmot", style: "animal", labelZh: "土拨鼠", labelEn: "Marmot",
+      url: "/api/avatars/assets/marmot/abcdef123456", sha256: "abcdef123456".padEnd(64, "0"), bytes: 2048,
+    }],
+  };
+  const retired = ["hoodie", "reading", "writing", "sleep-curled"];
+  const picker = (pickerCatIds: string[]) =>
+    applyServerAvatarCatalog({ ...catalog, pickerCatIds }).pickerCats.map((a) => a.id);
+  try {
+    const ids = PICKER_CATS.map((a) => a.id);
+    eq(picker(["sunglasses", "programmer", "headphones", "hat-scarf", ...retired]), ids);
+    eq(picker(["hoodie", "reading", "headphones", "beanie"]), ["beanie", "headphones"]);
+    eq(picker(["writing", "unknown"]), ids);
+    for (const id of retired) {
+      eq(prefs.parseCatPreferences({ appearance: id }), p(id));
+      ok(render(<CatAvatar appearance={id} />), [`data-appearance="${id}"`, "kulo-cat-avatar-sprite"]);
+    }
+  } finally {
+    resetAvatarCatalogForTests();
+  }
+});
+
 it("cat avatar crops, image picker & device identity", () => {
   const DA = (id: string) => `data-appearance="${id}"`;
   const AF = 'data-animated="false"';
   const av = (pr: Parameters<typeof CatAvatar>[0] = {}) => render(<CatAvatar animated={false} {...pr} />);
-  for (const a of CATS) {
+  for (const a of CATS.filter((a) => !PICKER_CATS.includes(a))) {
     const html = av({ appearance: a.id });
     ok(html, [DA(a.id), AF, `/mascots/cat/actions-${a.sheet}.webp`], ["marmot", "<canvas"]);
     if (a.sheet < 5) {
@@ -171,7 +225,7 @@ it("cat avatar crops, image picker & device identity", () => {
       ok(html, ["width:86%;height:86%;left:7%;top:7%"]);
     }
   }
-  ok(av({ appearance: "hat-scarf", state: "working" }), [DA("hat-scarf"), 'data-frame="2"']);
+  ok(av({ appearance: "beret", state: "working" }), [DA("beret"), 'data-frame="2"']);
   ok(render(<CatAvatar state="listening" />), [DA("headphones"), 'aria-hidden="true"']);
   expect(av()).not.toMatch(/kulo-cat-avatar" style=/);
   const [, top, sz] = crop("sunglasses");

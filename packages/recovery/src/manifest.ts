@@ -169,6 +169,10 @@ export function acquireCustomizationOperationLock(dataDir: string): () => void {
   return operationLock(root, alive);
 }
 
+export function acquireReleaseOperationLock(installDir: string): () => void {
+  return operationLock(installDir, alive);
+}
+
 /** Pure Node entry for a trusted rescue caller; recorded commands are never executed. */
 export async function recoverCustomizationExecutions(opts: {
   dataDir: string; cleanup: (scope: CustomizationExecutionScope) => Promise<void>; operationLockHeld?: boolean;
@@ -222,11 +226,12 @@ const isForbidden = (rel: string) => rel.split("/").some((s) => { const t = s.to
 const mNum = (v: unknown, min = 0) => safeInt(v, min, M_ERR, "清单数值无效。");
 const hashStr = (v: unknown) => (isStr(v, HASH_RE) ? v : badManifest("摘要无效。"));
 const safeName = (v: unknown) => (isStr(v, NAME_RE) && redact(v) === v ? v : badManifest("身份字段无效。"));
+const storageFormat = (v: unknown): "protected-sqlite-v1" => (v === "protected-sqlite-v1" ? v : badManifest("存储格式无效。"));
 const entryFilesOf = (m: Manifest) => m.files.filter((e) => e.path === m.runtimeEntry || e.path === m.webDir + "/index.html");
 const MANIFEST_SPEC: Record<string, [(v: unknown) => unknown, boolean?]> = {
   version: [safeName], platform: [safeName], arch: [safeName], shellVersion: [safeName],
   nodeMajor: [(v) => mNum(v, 22)], protocolVersion: [(v) => mNum(v, 1)], dataVersion: [(v) => mNum(v, 1)],
-  minDataVersion: [(v) => mNum(v, 1)], maxDataVersion: [(v) => mNum(v, 1)],
+  minDataVersion: [(v) => mNum(v, 1)], maxDataVersion: [(v) => mNum(v, 1)], storageFormat: [storageFormat, true],
   runtimeEntry: [relativePath], webDir: [relativePath], artifactHash: [hashStr],
   sourceCommit: [safeName, true], sourceTreeHash: [hashStr, true], baseReleaseId: [releaseId, true], customizationRevision: [safeName, true],
 };
@@ -287,7 +292,7 @@ export function validateReleaseManifest(input: unknown): Manifest {
   return { ...body, id };
 }
 
-async function fileDigest(file: string): Promise<{ size: number; sha256: string; executable: boolean }> {
+export async function fileDigest(file: string): Promise<{ size: number; sha256: string; executable: boolean }> {
   const h = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const a = await h.stat();
@@ -395,4 +400,14 @@ export async function verifyRelease(root: string, input: Manifest, opts: { full?
   if (opts.full !== false) {
     if (JSON.stringify(await tree(resolve(root))) !== JSON.stringify(m.files)) fail("release_digest_mismatch", "版本文件与清单不一致。");
   } else await verifyEntries(root, entryFilesOf(m));
+}
+
+/** At a version boundary, check the complete installed tree against the identity pinned at registration. */
+export async function verifyInstalledRelease(root: string, expected: Identity): Promise<void> {
+  const pinned = canonical(validateReleaseIdentity(expected));
+  const manifest = readReleaseManifest(root);
+  if (canonical(readReleaseIdentity(root)) !== pinned || canonical(releaseIdentity(manifest)) !== pinned) {
+    fail("release_digest_mismatch", "本地版本清单与登记的版本身份不一致。");
+  }
+  await verifyRelease(root, manifest);
 }

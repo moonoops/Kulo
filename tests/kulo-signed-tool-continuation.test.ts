@@ -76,9 +76,10 @@ it("continues signed tool calls on the already filtered transcript after a priva
   expect(captures).toHaveLength(6);
   for (const i of [4, 5, 6]) {
     const body = JSON.stringify(input(i));
-    expect(body).not.toMatch(/OldExcerpt|call_2|OpaqueThought[23]/);
+    expect(body).not.toMatch(/OldExcerpt|call_2|OpaqueThought[123]/);
+    expect(body).toContain("第一轮普通对话");
+    expect(body).toContain("Done 1");
     expect(body).toContain("Done 3");
-    expect(body).toContain("OpaqueThought1");
     expect(body).toContain("CurrentExcerpt");
     if (i !== 4) expect(input(i).slice(0, input(i - 1).length)).toEqual(input(i - 1));
   }
@@ -133,7 +134,8 @@ it.each([false, true])("checks the cited source again in a batched turn (revoked
   expect(captures.at(-1)!.requestJson).not.toMatch(/浅蓝信封|OpaqueThought1/);
 });
 
-it.each([false, true])("keeps a reset at the same user message across tools and later turns (history quote: %s)", async quote => {
+it.each([[false, false], [false, true], [true, false], [true, true]])(
+  "cuts history only on actual revocation (%s) through tools and later turns (history quote: %s)", async (revoke, quote) => {
   const { hub, captures } = await transportFixture(i => {
     if (i === 1) return respond(i, "kulo_history_read", reasoning(i), { recent: 3 });
     if (i === 3) return respond(i, "tool_search", reasoning(i), { query: "kulo_status" });
@@ -154,6 +156,7 @@ it.each([false, true])("keeps a reset at the same user message across tools and 
   };
   expect(await send("查看最近三条历史消息")).toBe("done");
   expect(captures).toHaveLength(2);
+  if (revoke) await hub.personality.addForgottenTerm("最近三条历史消息");
   await memory.store.retain({
     callerRole: "router", bank: "private", scopeKind: "global", source: "tool", sourceId: "north-hall",
     evidenceLevel: "user_decision", category: "fact", content: "北岸展厅的展览安排编号是 NorthHall-574。",
@@ -161,19 +164,23 @@ it.each([false, true])("keeps a reset at the same user message across tools and 
   const status = await send("请检查北岸展厅的展览安排和工具状态");
   const view = await cv.context(BG);
   const user = view.entries.find(KuloUserEntry.is)!;
-  expect(view.head).toMatchObject({ kind: "kulo.topic.handover", head: user.id, data: { revoked: true } });
+  if (revoke) expect(view.head).toMatchObject({ kind: "kulo.topic.handover", head: user.id, data: { revoked: true } });
+  else expect(view.head).toBeUndefined();
   expect(JSON.stringify(view.contributions)).toContain("NorthHall-574");
-  expect(captures[2]!.requestJson).toContain("请检查北岸展厅");
-  expect(captures[2]!.requestJson).not.toMatch(/TemporaryExcerpt|NorthHall-574|OpaqueThought[12]/);
   expect((await hub.getTopicView("root")).live.runFailure?.detail).toBeUndefined();
   expect(status).toBe("done");
   expect(captures).toHaveLength(5);
   expect(await send("继续核对下一项")).toBe("done");
-  expect((await cv.context(BG)).head?.id).toBe(view.head!.id);
+  expect((await cv.context(BG)).head?.id).toBe(view.head?.id);
   const inputs = captures.slice(2).map(c => JSON.parse(c.requestJson!).input);
-  for (const input of inputs) {
-    expect(JSON.stringify(input)).toContain("请检查北岸展厅");
-    expect(JSON.stringify(input)).not.toMatch(/TemporaryExcerpt|NorthHall-574|OpaqueThought[12]|查看最近三条/);
+  for (const [i, input] of inputs.entries()) {
+    const body = JSON.stringify(input);
+    expect(body).toContain("请检查北岸展厅");
+    expect(body).not.toMatch(/call_1|OpaqueThought[12]/);
+    expect(body.includes("TemporaryExcerpt")).toBe(!revoke && quote && i < 3);
+    for (const visible of ["NorthHall-574", "查看最近三条历史消息", "Done 2"]) {
+      expect(body.includes(visible)).toBe(!revoke);
+    }
   }
   for (const i of [1, 2]) expect(inputs[i].slice(0, inputs[i - 1].length)).toEqual(inputs[i - 1]);
   expect(JSON.stringify(inputs.at(-1))).toContain("Done 5");
@@ -289,5 +296,6 @@ it("rejects an edit to the projected prefix during a signed tool round even with
   expect((await sendAndWait(hub, "请记住会议在周二")).status).toBe("unanswered");
   expect(tool).toHaveBeenCalledOnce();
   expect((await hub.getTopicView("root")).live.runFailure?.detail).toBe(CONTEXT_AUTHORITY_CHANGED);
+  expect((await hub.getTopicView("root")).live.runFailure?.stage).toBe("context");
   expect(captures).toHaveLength(1);
 });

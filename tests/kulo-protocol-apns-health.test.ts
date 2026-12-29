@@ -286,6 +286,7 @@ describe("HealthKit v1/v2 wire contracts, check-ins, and execution boundaries", 
 
     expect(P.MOBILE_HUB_CAPABILITIES).toEqual([
       P.APNS_PUSH_CAPABILITY, P.CLIENT_PRESENCE_CAPABILITY, P.APPLE_HEALTH_CAPABILITY, P.PUSH_RELAY_CAPABILITY, P.CLOUD_P2P_CAPABILITY,
+      P.TARGETED_RETRY_CAPABILITY,
     ]);
     type HubSnapshot = Extract<P.HubToClientMessage, { type: "hub.snapshot" }>;
     type Adv = {
@@ -295,7 +296,7 @@ describe("HealthKit v1/v2 wire contracts, check-ins, and execution boundaries", 
     expectTypeOf<Pick<P.MainSessionNotificationEvent, "privateContext">>().toEqualTypeOf<{ privateContext?: boolean }>();
     expectTypeOf<Pick<P.MobileConnectionMetadata, keyof Adv>>().toEqualTypeOf<Adv>();
     expectTypeOf<Pick<HubSnapshot, keyof Adv>>().toEqualTypeOf<Adv>();
-    expectTypeOf<P.MobileHubCapability>().toEqualTypeOf<"push-v1" | "presence-v1" | "apple-health-v1" | "push-relay-v1" | "cloud-p2p-v1">();
+    expectTypeOf<P.MobileHubCapability>().toEqualTypeOf<"push-v1" | "presence-v1" | "apple-health-v1" | "push-relay-v1" | "cloud-p2p-v1" | "targeted-retry-v1">();
     expectTypeOf<P.ClientPresenceState>().toEqualTypeOf<"foreground" | "background">();
     expectTypeOf<Extract<P.ClientToHubMessage, { type: "client.presence" }>>().toEqualTypeOf<P.ClientPresenceMessage>();
     type HealthFields = "appleHealth" | "appleHealthSnapshot" | "health" | "devices" | "otherActiveDevices"

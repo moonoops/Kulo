@@ -12,6 +12,7 @@ import {
 } from "../packages/hub/src/core/protected-sqlite.js";
 import { SqliteDb } from "../packages/hub/src/core/sqlite-db.js";
 import { prepareStateStorage } from "../packages/hub/src/state-storage.js";
+import { KULO_STATE_VERSION } from "../packages/hub/src/state.js";
 import { AppleHealthStore } from "../packages/hub/src/connectors/apple-health-store.js";
 import { AppleHealthImportManager, visitHealthImportRows } from "../packages/hub/src/connectors/apple-health-import.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
@@ -34,6 +35,44 @@ function opaque(file: string) {
 }
 
 describe("Hub encrypted SQLite storage", () => {
+  it("checks a newer document committed only to the legacy WAL without checkpointing it", async () => {
+    const { dir, file } = fixture();
+    const main = file("kulo.sqlite");
+    const child = spawnSync(process.execPath, ["-e", `
+      const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+      db.exec("CREATE TABLE documents (id INTEGER, kind TEXT); CREATE TABLE document_revisions (document_id INTEGER, version INTEGER);" +
+        "INSERT INTO documents VALUES(1, 'kulo.state'); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+      db.prepare("INSERT INTO document_revisions VALUES(1, ?)").run(Number(process.argv[2]));
+      process.exit(0);
+    `, main, String(KULO_STATE_VERSION + 1)]);
+    expect(child.status).toBe(0);
+    const original = fs.readFileSync(main), log = fs.readFileSync(main + "-wal");
+    expect(log.length).toBeGreaterThan(32);
+    await expect(prepareStateStorage(dir)).rejects.toThrow("newer version");
+    expect(fs.readFileSync(main).equals(original)).toBe(true);
+    expect(fs.readFileSync(main + "-wal").equals(log)).toBe(true);
+    expect(fs.existsSync(file("state-version.json"))).toBe(false);
+  });
+
+  it.each(["legacy", "protected"])("checks a newer %s document before migrating any database, even with an old marker", async kind => {
+    const { dir, file } = fixture();
+    const main = file("kulo.sqlite"), memory = file("memory.sqlite"), marker = file("state-version.json");
+    const db = kind === "legacy" ? new DatabaseSync(main) : openDatabase(main);
+    try {
+      db.exec("CREATE TABLE documents (id INTEGER, kind TEXT); CREATE TABLE document_revisions (document_id INTEGER, version INTEGER);" +
+        "INSERT INTO documents VALUES(1, 'kulo.state');");
+      db.prepare("INSERT INTO document_revisions VALUES(1, ?)").run(KULO_STATE_VERSION + 1);
+    } finally { db.close(); }
+    const notes = new DatabaseSync(memory);
+    try { notes.exec("CREATE TABLE notes (id INTEGER)"); } finally { notes.close(); }
+    fs.writeFileSync(marker, JSON.stringify({ version: KULO_STATE_VERSION, preparedAt: 1 }));
+    const snapshot = () => [main, memory, marker].map(name => fs.readFileSync(name));
+    const before = snapshot();
+    await expect(prepareStateStorage(dir)).rejects.toThrow("newer version");
+    expect(snapshot().every((buf, i) => buf.equals(before[i]!))).toBe(true);
+    expect(fs.readdirSync(dir).sort()).toEqual(["kulo.sqlite", "memory.sqlite", "state-version.json"]);
+  });
+
   it("encrypts committed WAL frames, preserves transactions, snapshots a live reader and rejects a different key", async () => {
     const { file, key, dir, release } = fixture();
     const src = file("kulo.sqlite");

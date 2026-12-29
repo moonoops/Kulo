@@ -6,7 +6,7 @@ import { defineExtension, section, type ConversationId, type EntryRecord, type E
 import { FileError } from "@earendil-works/pi-durable/env";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
-import { createKuloCodingTools, type EnvManager } from "@kulo/env";
+import { createKuloCodingTools, managedWriteProtectionAvailable, type EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { createTopicHandoverExtension } from "../topic-api-handover.js";
 import { voiceFactContext } from "../voice-facts.js";
@@ -20,6 +20,7 @@ import type { KuloConnections } from "../connections.js";
 import { createContextCompactionController } from "../context-compaction.js";
 import { createCredentialRedactionExtension } from "../credential-redaction.js";
 import { createDiagramPublisher } from "../asset-publication.js";
+import { reviewBuildProbe } from "../delivery-observation.js";
 import * as ER from "../env-routing-policy.js";
 import { createHubHealthExtensions } from "../health-wiring.js";
 import { createEvolverExtension } from "../tools-evolver.js";
@@ -51,6 +52,7 @@ import { KuloSettingsDoc } from "../settings.js";
 import { isAssistantAvailable } from "../topic-assistant.js";
 import { detectReactWorkspace, SkillRuntimeError } from "../skill-runtime.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveTicketExecutionScope, type KuloDurableState } from "../state.js";
+import { inspectRuntime } from "../runtime-inspection.js";
 import { createFailureRecoveryTask } from "../task-recovery.js";
 import type { TicketBoardProjection } from "../ticket-inspection.js";
 import { createSettingsTierExtension, type OrchestratorExtensionParts } from "../tool-surface.js";
@@ -87,6 +89,8 @@ const EMPTY_MEDIA = {
 export interface KuloHubInitOptions {
   /** Only installed by the local evaluation host. Never accepted over HTTP. */
   materialSelector?: import("../evaluation-materials.js").MaterialSelector;
+  /** Embedded hosts without execution nodes may omit the Env listener. This does not isolate the process. */
+  startEnvBridge?: boolean;
   dataProtection?: true | import("../data-protection.js").DataProtectionOptions;
   voiceAsr?: VoiceAsrEngine; voiceOpenLive?: KuloVoiceCallsOptions["openLive"];
   config?: KuloHubConfigOverrides; storage?: Storage; models?: Models; providerId?: string;
@@ -226,6 +230,7 @@ export async function resolveHubOrchestratorSkillTarget(
 
 export async function assertHubChatReadTarget(
   rt: HubRuntime, cid: number, tid: number, environment: string | undefined, ctx: Context, topic?: { targetDeviceId?: string },
+  operation?: "bash" | "read" | "write" | "edit",
 ): Promise<void> {
   const inputs = await rt._rt.turnContext.currentControlInputs(cid, ctx, tid), em = rt.envManager;
   const envs = em.listEnvs(), localEnvId = em.localEnvId;
@@ -240,10 +245,11 @@ export async function assertHubChatReadTarget(
   const priorUserTurns = !pre.explicitTarget && pre.envTargetId
     ? await rt._rt.turnContext.recentPriorUserTurns(cid, ctx, tid, new Set(inputs.map((e) => e.id)), 12) : undefined;
   const verified = ER.verifyChatReadTargetEnv({
-    ...pre, priorUserTurns, envs, localEnvId, isLocalEnv: (id) => em.isLocalEnv(id),
+    ...pre, operation, priorUserTurns, envs, localEnvId, isLocalEnv: (id) => em.isLocalEnv(id),
     hasLocalEnv: Boolean(em.getEnvDescriptor(localEnvId)), environment,
   });
-  if (!verified.ok) throw new ProjectError(409, verified.code, verified.message);
+  if (!verified.ok) throw new ProjectError(409, verified.code, verified.message,
+    verified.guidance && { guidance: verified.guidance });
 }
 
 const voiceErr = (exp?: number) => new VoiceError(
@@ -286,10 +292,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const orchestratorGuardExt = createOrchestratorCodingGuardExtension({
     getHarness: () => h().harness,
     stateDir: config.stateDir, mainWorkspaceDir, defaultIdentityDir: config.identityDir,
-    extraProtectedPaths: config.extraProtectedPaths,
+    extraProtectedPaths: managedWriteProtectionAvailable() ? config.extraProtectedPaths
+      : [...(config.extraProtectedPaths ?? []), ...(config.managedProgramPaths ?? [])],
     getLiveIdentityDir: liveIdDir,
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), envManager: em, redact,
-    assertChatReadTarget: (cid, tid, envId, ctx, topic) => assertHubChatReadTarget(h(), cid, tid, envId, ctx, topic),
+    assertChatReadTarget: (cid, tid, envId, ctx, topic, op) => assertHubChatReadTarget(h(), cid, tid, envId, ctx, topic, op),
     getProject: (pid, ctx) => pr().get(pid, ctx),
   });
   const connections = lazyProxy<ConnectionToolController>(() => hr().connectionsBridge);
@@ -355,7 +362,9 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onChanged: (ctx) => h()._broadcastTickets(ctx),
   });
   const servicesExt = createSpecialistExtension(() => hr().specialists.requests);
+  const memberRequests: import("../member-observation.js").MemberRequests = new WeakMap();
   const memberExecutionExt = createMemberExecutionExtension({
+    requests: memberRequests,
     uploads, connections, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
     connectionScopeCurrent: tk => !tk.connectionIds?.length || liveTicketConnections(cm, tk).length === tk.connectionIds.length,
     harness: () => h().harness, publishAsset: contentExt.publishAsset, redact, notifyTickets,
@@ -450,12 +459,16 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
 
   const orchMethods = new Set<PropertyKey>([
     "dispatchTicket", "dispatchTicketForModel", "steerTicket", "stopTicket", "closeTicket", "inspectWorker",
-    "respondExternalAgentPermission", "inspectStagedDiff", "applyStagedChanges", "getBoardSnapshot",
+    "respondExternalAgentPermission", "inspectStagedDiff", "getBoardSnapshot",
     "readIdentityFiles", "proposeSoul", "setAgentExpression",
   ]);
   const controllerProxy = lazyProxy<OrchestratorController>(() => h() as unknown as OrchestratorController, {
     redact,
     getMemberSettings: () => ss.get(),
+    conversationFacts: (cid, first, limit, ctx) => bm().history.conversationFacts(cid, first, limit, ctx),
+    inspectRuntime: (req, ctx) => inspectRuntime({ harness: h().harness, localEnvId: em.localEnvId, customization: config.customization,
+      inspectUpdate: hr().deviceController?.inspectUpdate,
+      environments: em.listEnvs(), defaultExecutionMode: em.getExecutionTrustMode(), memoryActive: bm().isEffectiveActive(), background: () => h().ambientModel.status() }, req, ctx),
     getMemberWork: async (cid, tid, ctx) => {
       if (cid !== Number(h().rootConversation.id)) return;
       const inputs = await hr().turnContext.currentControlInputs(cid, ctx, tid);
@@ -494,7 +507,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   }, orchMethods);
 
   const turns = createTurnContext({
-    harness: () => h().harness, redact, mcpAuthority: () => cm.mcpAuthority(),
+    memberRequests, reviewBuild: reviewBuildProbe(config.customization), runtimeArtifact: config.customization?.runtimeArtifact,
+    harness: () => h().harness, uploads, redact, mcpAuthority: () => cm.mcpAuthority(),
     getCompactionConfig: () => ss.getCompactionConfig(),
     wireRatio: (cid, model) => gh()?._rt.contextGuard?.wireRatio(cid, model) ?? 1,
     memoryActive: () => bm().isEffectiveActive(), sharedMemoryActive: () => bm().isSharedEffectiveActive(),
@@ -537,10 +551,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const globalSettingsExt = createGlobalSettingsToolsExtension(sa);
   const settingsAssistantExt = SA.createSettingsAssistantExtension(sa);
   const deviceToolsExt = createDeviceToolsExtension(sa);
-  const customizationExt = config.customization ? createCustomizationToolsExtension({
-    service: () => h().customizationService(), caller: (api) => h()._customizationCaller(api.conversationId),
-    confirmValidate: (sid, api, caller, svc) => C.confirmCustomizationValidate(h(), sid, api, caller, svc),
-  }) : undefined;
+  const customizationExt = config.customization ? createCustomizationToolsExtension(C.customizationToolsHost(h)) : undefined;
   const appearanceCustomizationExt = createAppearanceCustomizationToolsExtension({
     read: () => sa().readAppearanceCustomization(), propose: (c, cid) => sa().proposeAppearanceCustomization(c, cid),
   });
@@ -550,6 +561,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const agentConfigurationExt = createAgentConfigurationToolsExtension({
     service: lazyProxy(() => h().agentConfiguration), context: (cid) => sa().configurationContext("workers", cid),
+    propose: (...args) => sa().proposeAgentConnection(...args),
   });
 
   const filterCaps = (caps: readonly string[]) => caps.filter((c) =>

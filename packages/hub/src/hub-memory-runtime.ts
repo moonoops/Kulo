@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { CompactionEntry, GenerationTask, defineExtension, hook, type ConversationId, type Extension, type Harness } from "@earendil-works/pi-durable";
+import { CompactionEntry, GenerationTask, LiveDoc, defineExtension, hook, type ConversationId, type Extension, type Harness } from "@earendil-works/pi-durable";
 import type { BuiltinMemoryStateView, MainArchiveFlushStatus, MemoryBank } from "@kulo/protocol";
-import { formatMemoryDate } from "./builtin-memory-entries.js";
+import { formatMemoryDate, inputPositions, runInput } from "./builtin-memory-entries.js";
 import { BuiltinMemoryService, type BuiltinMemoryServiceDeps } from "./builtin-memory-service.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { abortConversationSafely } from "./conversation-abort.js";
@@ -136,14 +136,24 @@ export class HubMemoryRuntime {
     const preferenceHook = hook(GenerationTask, {
       beforeRequest: async ({ messages }, api, ctx) => {
         if (messages.length < 2) return;
-        const [personal, memory] = await Promise.all([api.snapshot(PersonalityDoc, ctx), api.snapshot(BuiltinMemoryDoc, ctx)]);
+        const [personal, memory, live] = await Promise.all([
+          api.snapshot(PersonalityDoc, ctx), api.snapshot(BuiltinMemoryDoc, ctx), api.snapshot(LiveDoc, api.conversationId, ctx),
+        ]);
         const needsScope = personal?.forgottenPreferences?.length || memory?.preferences?.entries.some(e => e.previous.length);
         const state = needsScope ? await api.snapshot(KuloStateDoc, ctx) : undefined, cid = Number(api.conversationId);
         const topic = usesMemberMemory(state, cid) ? undefined : workspaceTopic(state, cid);
         const terms = topic ? (personal?.forgottenPreferences ?? []).filter(t => t.projectId === (topic.projectId ?? null)) : [];
         const active = memory?.enabled !== false && this.builtinMemory.isEffectiveActive();
-        const masked = withoutRevokedMessages(messages, memory?.preferences, cid);
-        const cleaned = stripStaleMemory(masked ?? messages, active, memory?.clearedAt, [...(personal?.forgottenTerms ?? []), ...terms]) ?? masked;
+        let start = messages.findLastIndex(m => m.role === "user");
+        if (live?.run?.first && (live.run.turns || live.run.inputs.length > 1)) {
+          const cv = await this.#deps.getHarness().conversation(api.conversationId, ctx);
+          const view = await cv?.context(ctx);
+          if (view) start = runInput(view, live.run.first, inputPositions(view, messages))?.[0] ?? start;
+        }
+        const masked = withoutRevokedMessages(messages, memory?.preferences, cid, start);
+        const current = masked && start >= 0 ? masked.indexOf(messages[start]!) : start;
+        const cleaned = stripStaleMemory(masked ?? messages, active, memory?.clearedAt,
+          [...(personal?.forgottenTerms ?? []), ...terms], current < 0 ? messages.length : current) ?? masked;
         if (!topic) return cleaned && { messages: cleaned };
         const filtered = withoutForgottenPreferences(cleaned ?? messages, terms,
           oldPreferenceValues(memory?.preferences, state, cid)) ?? cleaned;

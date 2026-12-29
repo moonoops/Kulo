@@ -20,6 +20,7 @@ export async function callDeviceConnector(
   if (!P.isConnectorCallRequest(request)) return failed("invalid_request", "连接器请求格式无效");
   if (s.closed || signal?.aborted) return failed("cancelled", "连接器调用已取消。");
   if (s.isLocalEnv(id)) {
+    if (request.driverId === "ssh-onboarding") return failed("invalid_request", "仅支持由已配对的远程电脑发起 SSH 接入。");
     if (!s.localDescriptor || !local) return failed("env_unavailable", "本机执行环境未启用");
     const timeout = AbortSignal.timeout(timeoutMs);
     return invokeDeviceConnector(local, request, signal ? AbortSignal.any([signal, timeout]) : timeout);
@@ -28,7 +29,12 @@ export async function callDeviceConnector(
   if (!peer || peer.state !== "online" || !isOpenWs(peer.ws) || peer.descriptor.executionKind !== "pi-env" ||
       !s.remoteOn || s.revoked.has(id) || !s.leases.acceptsActive(id, peer.lease)) return failed("env_offline", "设备当前不在线。");
   const caps = peer.descriptor.capabilities;
-  if (request.driverId === "ssh-config") {
+  if (request.driverId === "ssh-onboarding") {
+    if (!caps.includes(P.DEVICE_SSH_ONBOARDING_CAPABILITY) || !caps.includes(P.DEVICE_SSH_CONFIG_CAPABILITY)
+      || !caps.includes(P.DEVICE_CONNECTORS_CAPABILITY)) {
+      return failed("connection_device_unsupported", "请更新设备上的 Kulo，并通过安全连接互联后重试。");
+    }
+  } else if (request.driverId === "ssh-config") {
     if (!caps.includes(P.DEVICE_SSH_CONFIG_CAPABILITY)) return failed("ssh_config_unsupported", "请更新设备上的 Kulo 以使用该设备的 ~/.ssh 配置。");
   } else {
     const legacySpark = request.driverId === "spark-mail" && (request.action === "status" || request.action === "create_draft" || !request.params?.expectedAccountFingerprint);

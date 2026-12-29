@@ -1690,7 +1690,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(seenWaitMs).toBe(24_000);
   });
 
-  it("17. kulo_skill management actions preserve receiver `this` binding for KuloSkills private `#serial` field", async () => {
+  it("17. kulo_skill cannot call management directly without a trusted review host", async () => {
     const calls: Array<{ action: string; id?: string; source?: string }> = [];
     class PrivateFieldSkills {
       #serial = async <T>(work: () => Promise<T>): Promise<T> => work();
@@ -1719,14 +1719,11 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       },
     });
     const base = { scopeKind: "main" as const, allowSubagents: false as const, envId: "local", runId: "r1", taskId: "t1", runEpoch: 1, cwd: "/tmp", conversationId: 1, turnToken: "tok" };
-    const imported = await dispatcher({ ...base, name: "kulo_skill", args: { action: "import", source: "https://example.com/skill.md" } }) as { revision: number };
-    expect(imported.revision).toBe(2);
-    const enabled = await dispatcher({ ...base, name: "kulo_skill", args: { action: "enable", id: "humanizer" } }) as { revision: number };
-    expect(enabled.revision).toBe(2);
-    expect(calls).toEqual([
-      { action: "import", id: undefined, source: "https://example.com/skill.md" },
-      { action: "enable", id: "humanizer", source: undefined },
-    ]);
+    for (const action of ["import", "enable", "disable", "update", "rollback", "remove"]) {
+      const result = await dispatcher({ ...base, name: "kulo_skill", args: { action, id: "humanizer", source: "https://example.com/skill.md" } });
+      expect(result).toMatchObject({ status: "manual_review_required" });
+    }
+    expect(calls).toHaveLength(0);
   });
 
   it("18. createMainBrainWiring wires built-in auto-recall into MainBrainAcpRunner turns when built-in memory is active", async () => {

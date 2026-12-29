@@ -31,6 +31,7 @@ interface Props {
   settings: KuloSettingsView; envs: EnvNodeDescriptor[]; picker: Picker; selectedKey: string | null;
   onSettingsUpdated: (view: KuloSettingsView) => void; onClose: () => void; onSelect: (key: string) => void;
   disabled: boolean; specialist?: boolean; loading: boolean; catalogError: boolean; refresh: () => Promise<void>;
+  followPrimary?: { disabled: boolean };
 }
 interface Source {
   id: string; label: string; accountLabel?: string; kind?: ExternalAgentKind; client?: ExternalClientConnection;
@@ -96,7 +97,7 @@ export function AgentModelPicker(p: Props) {
     ?? external.find(s => s.state === "ready") ?? (browsing === "" ? external[0] : direct[0] ?? external[0]);
   const offline = device?.online === false;
   const activeOffline = offline && !!active?.kind;
-  const follow = t("跟随 Kulo", "Follow Kulo");
+  const follow = p.followPrimary ? t("跟随主模型", "Follow primary model") : t("跟随 Kulo", "Follow Kulo");
   const rescan = () => { action.setError(undefined); dev.rescan(); };
   function browse(id: string) {
     if (locked) return;
@@ -178,7 +179,7 @@ export function AgentModelPicker(p: Props) {
                 onChange={id => { if (id !== dev.selectedId) { dev.pick(id); setBrowsing(""); action.setError(undefined); } }} />
             </div>
             <div className="scrollbar min-h-0 overflow-y-auto overscroll-contain px-2 pb-2">
-              {specialist && <Button variant="ghost" fullWidth className="mt-2 justify-start px-2 font-normal" isDisabled={locked}
+              {specialist && <Button variant="ghost" fullWidth className="mt-2 justify-start px-2 font-normal" isDisabled={locked || p.followPrimary?.disabled}
                 onPress={() => p.onSelect("follow")}><KuloIcon name="history" size={16} />{follow}
                 {p.selectedKey === "follow" && <KuloIcon name="check" size={16} className="ms-auto" />}</Button>}
               <div className="flex min-h-10 items-center justify-between gap-2 ps-2">

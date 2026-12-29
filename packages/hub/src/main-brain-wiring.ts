@@ -40,6 +40,8 @@ import { materializeImages, type MainBrainUploadReader } from "./main-brain-atta
 import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMemoryDeps } from "./main-brain-memory-bridge.js";
 import { mainBrainTopic, resolveMainBrainScope } from "./main-brain-scope.js";
 import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
+import { inspectRuntime } from "./runtime-inspection.js";
+import { modelLabel } from "./runtime-observation.js";
 import {
   createGuardedMainBrainScheduleDeps, dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
@@ -52,6 +54,7 @@ import { isAutomaticSystemInputEntry, isLegacyAutonomousUserEntry, KuloStateDoc,
 import { accessTopic, type EvolverInput } from "./evolver-state.js";
 import { isRealUserEntry } from "./builtin-memory-entries.js";
 import { parseEvolverToolInput } from "./tools-evolver.js";
+import { runCustomizationRequest, type CustomizationToolsHost } from "./customization-request.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";
 import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from "./ticket-dispatch-service.js";
 import { workspaceDispatchOptions, type DispatchTicketModelOutcome, type SteerTicketParams } from "./tools-router.js";
@@ -67,8 +70,10 @@ const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface MainBrainMcpDispatchDeps {
+  conversationHistory?: Pick<BuiltinMemoryService["history"], "conversationFacts" | "validateReferences" | "assertObservation">;
   watch?(turn: MainBrainAuthorizedTurn, args: unknown): Promise<unknown>;
-  evolve?: (cid: number, sourceEntryId: number, input: EvolverInput) => Promise<unknown>;
+  evolve?: (cid: number, sourceEntryId: number, input: EvolverInput, signal?: AbortSignal) => Promise<unknown>;
+  webDraft?: (cid: number, sourceEntryId: number, callId: string, args: Record<string, unknown>) => Promise<unknown>;
   service?: (cid: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
   privateConnectionChat?(cid: number): Promise<boolean>;
   authorizeToolCall(scope: MainBrainToolScope): MainBrainAuthorizedTurn | undefined | Promise<MainBrainAuthorizedTurn | undefined>;
@@ -95,7 +100,7 @@ export interface MainBrainMcpDispatchDeps {
     input: { requestId: string; decision: "approve" | "deny" | "ask_user"; reason?: string },
     source: { conversationId: number; callId: string }, ctx?: Context,
   ): Promise<unknown>;
-  getEnvironment?(convId: number, topicId: string, ctx?: Context): Promise<unknown>;
+  getEnvironment?(convId: number, topicId: string, ctx?: Context, turn?: MainBrainAuthorizedTurn): Promise<unknown>;
   getMembers?(convId: number, ctx?: Context): Promise<unknown>;
   getMemberWork?(turn: MainBrainAuthorizedTurn, taskId?: string): Promise<unknown[] | undefined>;
   messages?: MainBrainMessagesDeps;
@@ -274,6 +279,16 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         });
       }
       case "kulo_tasks": {
+        if (isRecord(inv.args) && inv.args.action === "conversation") {
+          const args = argsObj(inv.args, ["action", "limit"]);
+          const limit = optInt(args.limit, "limit", 1, 20);
+          const history = deps.conversationHistory;
+          if (turn.relayRequestId || !history) fail("workspace_scope_denied", "本轮无法核对会话记录。");
+          const { result, grant } = await history.conversationFacts(turn.conversationId, Math.min(...turn.inputEntryIds), limit);
+          await turn.assertScope?.();
+          if (grant) await history.validateReferences(turn.conversationId, new Set(), BACKGROUND_CONTEXT, new Set([grant]));
+          return result;
+        }
         const a = argsObj(inv.args, [
           "action", "task_id", "reason", "text", "interrupt", "file_path", "paths", "allow_conflicts",
           "ask_user", "command_id", "permission_id", "run_epoch", "mode", "choice_id", "request_id", "decision", "member_id",
@@ -307,7 +322,10 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (a.task_id !== undefined) await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
         if (a.action === "environment") {
           if (!deps.getEnvironment) fail("main_brain_tool_unavailable", "实时环境查询暂不可用。");
-          return await deps.getEnvironment(turn.conversationId, turn.topicId, BACKGROUND_CONTEXT);
+          if (Object.keys(a).length !== 1) badArg("environment 仅用于当前回合。");
+          const environment = await deps.getEnvironment(turn.conversationId, turn.topicId, BACKGROUND_CONTEXT, turn);
+          await turn.assertScope?.();
+          return environment;
         }
         if (a.action === "inspect") {
           if (!deps.inspectWorker) fail("main_brain_tool_unavailable", "任务详情查询暂不可用。");
@@ -409,14 +427,33 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         }
         return await deps.service(turn.conversationId, source, inv.args);
       }
+      case "kulo_customization":
       case "kulo_evolve": {
         const source = turn.inputEntryIds.at(-1);
         if (!source || turn.relayRequestId || !turn.scopedTools || turn.topicId === "root"
-            || turn.assistant?.mainBrain?.provider !== "acp:pi" || !deps.evolve) {
-          fail("workspace_scope_denied", "请在 Evolver 直聊中发起复盘。");
+            || turn.assistant?.mainBrain?.provider !== "acp:pi") {
+          fail("workspace_scope_denied", "请在 Evolver 直聊中发起操作。");
         }
-        const result = await deps.evolve(turn.conversationId, source, parseEvolverToolInput(inv.args));
+        if (inv.name === "kulo_customization") {
+          if (!deps.webDraft) fail("workspace_scope_denied", "当前环境不支持界面定制。");
+          const draft = await deps.webDraft(turn.conversationId, source, callId(), argsObj(inv.args, ["action", "request"]));
+          await turn.assertScope?.();
+          return draft;
+        }
+        if (!deps.evolve) fail("workspace_scope_denied", "本轮无法复盘。");
+        const input = parseEvolverToolInput(inv.args);
+        if (input.action === "observe" && !turn.bindObservation) fail("workspace_scope_denied", "本轮无法复盘。");
+        const result = await deps.evolve(turn.conversationId, source, input, input.action === "observe" ? turn.observationSignal?.() : undefined);
         await turn.assertScope?.();
+        if (input.action === "observe") {
+          const history = deps.conversationHistory;
+          if (!isRecord(result) || !isRecord(result.result) || !history) fail("workspace_scope_denied", "本轮无法复盘。");
+          if (result.result.status === "not_authorized") return result.result;
+          const grant = result.grant;
+          if (typeof grant !== "string" || !grant.startsWith("observe:")) fail("workspace_scope_denied", "本次复盘授权失效。");
+          await turn.bindObservation!(tx => history.assertObservation(tx, turn.conversationId, grant));
+          return result.result;
+        }
         return result;
       }
       case "kulo_schedule": {
@@ -449,6 +486,9 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
 export interface MainBrainWiring { runner: MainBrainAcpRunner; close(): Promise<void>; }
 
 export function createMainBrainWiring(d: {
+  inspectUpdate?: import("./tools-devices.js").HubDeviceController["inspectUpdate"];
+  customization?: import("./config.js").KuloCustomizationConfig;
+  customizationTools?: CustomizationToolsHost;
   memberConnectionScope?: () => string;
   archive?: ArchiveRuntime & { redact(text: string): string };
   service?: MainBrainMcpDispatchDeps["service"];
@@ -458,7 +498,7 @@ export function createMainBrainWiring(d: {
   ambientModel: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   memory: {
     builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool" | "retainFromTool">
-      & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck" | "history">>;
+      & Partial<Pick<BuiltinMemoryService, "setExternalBusyCheck" | "history" | "isSharedEffectiveActive">>;
     getForgottenTerms: (projectId?: string, source?: "personal" | "relationship") => Promise<ForgottenTermEntry[]>;
   };
   history: Pick<KuloConversationHistory, "search">; uploads: MainBrainUploadReader; projects: Pick<KuloProjects, "list">;
@@ -498,7 +538,7 @@ export function createMainBrainWiring(d: {
     return p;
   };
   const runner = new MainBrainAcpRunner({
-    ...d,
+    ...d, runtimeArtifact: d.customization?.runtimeArtifact,
     openOutputs(a, clearEpoch, projectId) {
       const archive = d.archive;
       if (!archive || !a.runEpoch || !a.authorityEpoch || !a.inputEntryIds.length) return;
@@ -552,6 +592,7 @@ export function createMainBrainWiring(d: {
       });
     },
     getTopicMeta: async (tid, cid) => mainBrainTopic(await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), tid, cid),
+    replyHistory: { active: d.memory.builtinMemory.isEffectiveActive, shared: d.memory.builtinMemory.isSharedEffectiveActive ?? (() => false), redact: d.redact },
     materializeImageAttachments: (e, c, ids, ep, check, caps) => materializeImages(d.envManager, d.uploads, e, c, ids, ep, check, caps),
     getTurnContext: async input => (await Promise.all([
       recall(input), voiceFactContext({ harness: d.harness, conversationId: input.conversationId, redact: d.redact }),
@@ -564,6 +605,17 @@ export function createMainBrainWiring(d: {
   });
   const guardedSchedule = createGuardedMainBrainScheduleDeps(d.harness, d.schedule);
 
+  async function assertEvolverSource(cid: number, source: number) {
+    const authorized = await d.harness.commit(async tx => {
+      const state = await tx.doc(KuloStateDoc);
+      const topicId = accessTopic(state, cid);
+      const entry = await tx.entry(source as EntryId);
+      return topicId && topicId !== "root" && state.workspaceAgents?.evolver?.assistant?.mainBrain?.provider === "acp:pi"
+        && entry && entry.conversationId === cid && isRealUserEntry(entry)
+        && !(isRecord(entry.data) && typeof entry.data.text === "string" && entry.data.text.startsWith('{"type":"kulo.ui.action"'));
+    }, BACKGROUND_CONTEXT);
+    if (!authorized) fail("workspace_scope_denied", "请在当前用户对话中发起操作。");
+  }
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({
     authorizeToolCall: (s) => runner.authorizeToolCall(s),
     watch: (turn, raw) => d.harness.commit(tx => workspaceWatchInTx(tx, turn.conversationId, turn, raw, d.redact), BACKGROUND_CONTEXT),
@@ -579,17 +631,13 @@ export function createMainBrainWiring(d: {
     messages: d.messages,
     schedule: guardedSchedule,
     service: d.service,
-    evolve: d.evolve && (async (cid, source, input) => {
-      const authorized = await d.harness.commit(async tx => {
-        const state = await tx.doc(KuloStateDoc);
-        const topicId = accessTopic(state, cid);
-        const entry = await tx.entry(source as EntryId);
-        return topicId && topicId !== "root" && state.workspaceAgents?.evolver?.assistant?.mainBrain?.provider === "acp:pi"
-          && entry && entry.conversationId === cid && isRealUserEntry(entry)
-          && !(isRecord(entry.data) && typeof entry.data.text === "string" && entry.data.text.startsWith('{"type":"kulo.ui.action"'));
-      }, BACKGROUND_CONTEXT);
-      if (!authorized) fail("workspace_scope_denied", "请在当前用户对话中发起复盘。");
-      return d.evolve!(cid, source, input);
+    webDraft: d.customizationTools && (async (conversationId, source, callId, args) => {
+      await assertEvolverSource(conversationId, source);
+      return runCustomizationRequest(d.customizationTools!, { conversationId, callId }, args, async () => source);
+    }),
+    evolve: d.evolve && (async (cid, source, input, signal) => {
+      await assertEvolverSource(cid, source);
+      return d.evolve!(cid, source, input, signal);
     }),
     capabilities: d.capabilities,
     assertTaskAccess: async (turn, id) => {
@@ -684,7 +732,7 @@ export function createMainBrainWiring(d: {
       if (!options) fail("workspace_scope_denied", "仅 Kulo 可以查看分工和候选成员。当前成员请自行办理。");
       return options;
     },
-    getEnvironment: async (convId, topicId, ctx = BACKGROUND_CONTEXT) => {
+    getEnvironment: async (convId, topicId, ctx = BACKGROUND_CONTEXT, turn) => {
       const settings = d.getSettings();
       const [state, projects] = await Promise.all([
         d.harness.snapshot(KuloStateDoc, ctx),
@@ -694,7 +742,7 @@ export function createMainBrainWiring(d: {
       const topic = scope.topicMeta;
       const getSummary = d.getLivingSummary ?? settings.getLivingSummary;
       const livingSummary = getSummary ? await getSummary(topic?.projectId ?? undefined).catch(() => undefined) : undefined;
-      return buildMainBrainEnvironmentView({
+      const environment = buildMainBrainEnvironmentView({
         language: settings.presentation?.language,
         envs: d.envManager.listEnvs(),
         localEnvId: d.envManager.localEnvId,
@@ -704,8 +752,20 @@ export function createMainBrainWiring(d: {
         livingSummary,
         redact: d.redact,
       });
+      if (!turn || turn.relayRequestId || turn.detached || topicId !== "root") return environment;
+      const mb = turn.assistant?.mainBrain ?? settings.model.mainBrain;
+      const runtime = await inspectRuntime({ harness: d.harness, localEnvId: d.envManager.localEnvId, customization: d.customization,
+        inspectUpdate: d.inspectUpdate,
+        environments: d.envManager.listEnvs(), defaultExecutionMode: d.envManager.getExecutionTrustMode(),
+        memoryActive: d.memory.builtinMemory.isEffectiveActive(),
+        background: () => d.ambientModel.status() }, {
+        cid: convId, path: "acp", first: Math.min(...turn.inputEntryIds), tools: turn.enabledTools ?? [],
+        configured: mb && modelLabel(mb.provider, mb.modelId, mb.thinkingLevel),
+      }, ctx);
+      return { ...environment, runtime };
     },
     ...memoryBridge,
+    conversationHistory: d.memory.builtinMemory.history,
     redact: d.redact,
   }));
 

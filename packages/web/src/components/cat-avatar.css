@@ -8,7 +8,7 @@
 .kulo-cat-avatar[data-animated="true"][data-state="listening"] .kulo-cat-avatar-image,
 .kulo-cat-avatar[data-animated="true"][data-state="speaking"] .kulo-cat-avatar-image { animation: kulo-mascot-listen 2s ease-in-out infinite; }
 .kulo-cat-avatar[data-animated="true"][data-reacting="true"] .kulo-cat-avatar-image { animation: kulo-mascot-react 520ms cubic-bezier(0.22, 1, 0.36, 1) 1; }
-.kulo-cat-avatar[data-asset-state="error"] { background-image: url("/kulo-icon.png"); }
+.kulo-cat-avatar[data-asset-state="error"] { background-image: url("/kulo-icon.png?v=eefe933b99"); }
 .kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-sprite,
 .kulo-cat-avatar[data-asset-state="error"] .kulo-cat-avatar-image { visibility: hidden; }
 @keyframes kulo-mascot-breathe {

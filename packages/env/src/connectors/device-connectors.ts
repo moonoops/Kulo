@@ -5,7 +5,7 @@ import { failed, fingerprint, object, resolveCli, text } from "./cli-runner.js";
 import { discoverGitHub, invokeGitHub } from "./github-cli.js";
 import { discoverLark, invokeLark } from "./lark-cli.js";
 import { invokeNative, nativeApplicationsAvailable } from "./native-applications.js";
-import { invokeSshConfigConnector } from "./ssh-config.js";
+import { invokeSshConfigConnector, type SshOnboardingContext } from "./ssh-config.js";
 
 export function connectorConfigForDevice(cfg: ConnectorSourceConfig, id: string, capabilities?: readonly string[]): ConnectorSourceConfig {
   const sourceId = cfg.deviceEpochs && Object.hasOwn(cfg.deviceEpochs, id) ? cfg.deviceEpochs[id] : undefined;
@@ -38,16 +38,23 @@ async function discover(svc: LocalEnvServices, filter?: DeviceConnectorCandidate
 }
 
 const active = new WeakMap<LocalEnvServices, number>();
-export async function invokeDeviceConnector(svc: LocalEnvServices, request: ConnectorCallRequest, signal?: AbortSignal): Promise<ConnectorCallResult> {
-  if ((active.get(svc) ?? 0) >= 16) return failed("connector_busy", "设备暂时繁忙，请稍后重试。");
-  active.set(svc, (active.get(svc) ?? 0) + 1);
+export async function invokeDeviceConnector(
+  svc: LocalEnvServices, request: ConnectorCallRequest, signal?: AbortSignal, onboarding?: SshOnboardingContext,
+): Promise<ConnectorCallResult> {
+  // Waiters are bounded by the tunnel registry and must not starve short-lived connector calls.
+  const monitor = request.driverId === "ssh-onboarding" && (request.action === "wait" || request.action === "close");
+  if (!monitor) {
+    if ((active.get(svc) ?? 0) >= 16) return failed("connector_busy", "设备暂时繁忙，请稍后重试。");
+    active.set(svc, (active.get(svc) ?? 0) + 1);
+  }
   try {
     signal?.throwIfAborted();
     switch (request.driverId) {
       case "device": return { ok: true, data: await discover(svc, request.driverIds, signal) };
       case "spark-mail": return await svc.sparkConnector.invoke(request, signal);
       case "mail": case "messages": return await invokeNative(svc.projects.privateDirectory, request, signal);
-      case "ssh-config": return await invokeSshConfigConnector(svc.projects.privateDirectory, request, signal);
+      case "ssh-config": case "ssh-onboarding":
+        return await invokeSshConfigConnector(svc.projects.privateDirectory, request, signal, undefined, onboarding);
       case "gh": case "lark-cli": {
         const run = resolveCli(request.driverId, signal);
         if (!run) return failed("cli_missing", "未检测到已绑定的命令行程序。");
@@ -56,5 +63,5 @@ export async function invokeDeviceConnector(svc: LocalEnvServices, request: Conn
     }
   } catch {
     return signal?.aborted ? failed("timeout", "连接器调用已取消。") : failed("internal_error", "连接器执行失败。");
-  } finally { active.set(svc, (active.get(svc) ?? 1) - 1); }
+  } finally { if (!monitor) active.set(svc, (active.get(svc) ?? 1) - 1); }
 }

@@ -48,7 +48,7 @@ export function claudeServiceTierOptions(tier?: string): Pick<Options, "settings
 }
 
 async function openClaudeQuery(cfg: {
-  cwd: string; controlRoot?: string; projectId?: string; registerCleanup?: (c: () => Promise<boolean>) => void;
+  cwd: string; controlRoot?: string; projectId?: string; coreProtectedPaths?: readonly string[]; registerCleanup?: (c: () => Promise<boolean>) => void;
   assertWorkspace?: ExternalDriverContext["assertWorkspace"];
   options: Options; buildMessage: () => SDKUserMessage; queryFn?: ClaudeQueryFn;
 }) {
@@ -66,7 +66,7 @@ async function openClaudeQuery(cfg: {
   const spawnClaudeCodeProcess: Options["spawnClaudeCodeProcess"] = (spec) => {
     if (!cfg.controlRoot) throw new Error("Claude process supervision unavailable");
     cfg.assertWorkspace?.();
-    const m = managedNativeProcess({ executable: spec.command, args: spec.args, cwd: cfg.cwd, env: spec.env, controlRoot: cfg.controlRoot, projectId: cfg.projectId });
+    const m = managedNativeProcess({ executable: spec.command, args: spec.args, cwd: cfg.cwd, env: spec.env, controlRoot: cfg.controlRoot, projectId: cfg.projectId, coreProtectedPaths: cfg.coreProtectedPaths });
     st.child = m.child;
     st.cleanup = m.cleanup;
     const onAbort = () => st.child?.kill();
@@ -175,7 +175,7 @@ export async function connectClaude(
   claudeServiceTierOptions(serviceTier);
   const st = { started: false, cancelReq: false, closed: false, imgs: [] as ResolvedExternalImage[] };
   const q = await openClaudeQuery({
-    cwd: ctx.cwd, controlRoot: ctx.controlRoot, projectId: ctx.projectId, registerCleanup: ctx.registerCleanup, assertWorkspace: ctx.assertWorkspace,
+    cwd: ctx.cwd, controlRoot: ctx.controlRoot, projectId: ctx.projectId, coreProtectedPaths: ctx.coreProtectedPaths, registerCleanup: ctx.registerCleanup, assertWorkspace: ctx.assertWorkspace,
     options: nativeClaudeOptions(ctx), queryFn,
     buildMessage: () => ({
       type: "user", parent_tool_use_id: null, session_id: ctx.sessionId ?? "",

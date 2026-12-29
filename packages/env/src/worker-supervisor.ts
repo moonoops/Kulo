@@ -61,13 +61,29 @@ async function pollUntil<T>(ms: number, check: () => T | undefined): Promise<T |
   return undefined;
 }
 
+// ps formats lstart in its caller's time zone. Env and the standalone supervisor
+// intentionally have different environments, so normalize only the ps invocation.
+function darwinStart(pid: number, env: NodeJS.ProcessEnv, liveOnly: boolean): string | undefined {
+  try {
+    const row = execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat=,lstart="], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env,
+    }).trim().match(/^(\S+)\s+(.+)$/);
+    return !row || (liveOnly && row[1]!.startsWith("Z")) ? undefined : row[2];
+  } catch (err) { return handleLookupErr(err); }
+}
+
+function darwinFingerprint(pid: number, liveOnly = false): string | undefined {
+  const start = darwinStart(pid, { TZ: "UTC", LC_ALL: "C" }, liveOnly);
+  return start && `utc:${start}`;
+}
+
 export function processFingerprint(pid: number): string | undefined {
   if (pid === process.pid && cachedSelfFpReady) return cachedSelfFp;
   let value: string | undefined;
   try {
     const p = process.platform;
     if (p === "linux") { const s = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); value = s.slice(s.lastIndexOf(")") + 2).split(/\s+/)[19]; }
-    else if (p === "darwin") value = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+    else if (p === "darwin") value = darwinFingerprint(pid);
     else if (p === "win32") {
       value = execFileSync(psExe(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
         `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`],
@@ -127,7 +143,12 @@ async function workerSupervisor(): Promise<void> {
   }
   const fp = (pid: number) => {
     if (process.platform === "linux") { const s = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); return s.slice(s.lastIndexOf(")") + 2).split(/\s+/)[19]; }
-    if (process.platform === "darwin") return cp.execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (process.platform === "darwin") {
+      const start = cp.execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { TZ: "UTC", LC_ALL: "C" },
+      }).trim();
+      return start && `utc:${start}`;
+    }
     return cp.execFileSync(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
       `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim();
   };
@@ -233,14 +254,18 @@ export function supervisedCommand(
 export const standaloneFunctionSource = (body: () => Promise<void>): string =>
   `const __name = (value) => value; const __vite_ssr_dynamic_import__ = (specifier) => import(specifier); (${body.toString()})()`;
 
-function darwinSupAlive(pid: number, expected: string): boolean {
-  try {
-    const m = execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat=,lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().match(/^(\S+)\s+(.+)$/);
-    return Boolean(m && m[2] === expected && !m[1]!.startsWith("Z"));
-  } catch (err) { return Boolean(handleLookupErr(err)); }
+function matchesIdentity(pid: number, expected: string | undefined, liveOnly = false): boolean {
+  if (!expected || typeof expected !== "string") return false;
+  if (process.platform !== "darwin") return processFingerprint(pid) === expected;
+  if (expected.startsWith("utc:")) return (liveOnly ? darwinFingerprint(pid, true) : processFingerprint(pid)) === expected;
+  // Untagged receipts were written with either the isolated worker's host
+  // defaults or the original Env's locale. Never reinterpret tagged identities.
+  if (darwinStart(pid, { LANG: "en_US.UTF-8" }, liveOnly) === expected) return true;
+  const { TZ, LANG, LC_TIME, LC_ALL } = process.env;
+  return darwinStart(pid, { TZ, LANG, LC_TIME, LC_ALL }, liveOnly) === expected;
 }
 
-const sameOwner = (pid: number, id?: string) => !id || processFingerprint(pid) === id;
+const sameOwner = (pid: number, id?: string) => !id || matchesIdentity(pid, id);
 
 export async function cleanSupervisedExecution(controlDir: string): Promise<boolean> {
   const stateFile = path.join(controlDir, "execution.json");
@@ -258,9 +283,7 @@ export async function cleanSupervisedExecution(controlDir: string): Promise<bool
     const c = state.sandboxCleanup;
     if (c.length !== 4 || c[0] !== path.join(fs.realpathSync(controlDir), "macos-worker-cleanup") ||
         c[1] !== "--cleanup" || c.some((v) => typeof v !== "string")) throw new Error("Invalid sandbox cleanup receipt");
-    const supActive = () => Boolean(state.supervisorPid && state.supervisorIdentity &&
-      (process.platform === "darwin" ? darwinSupAlive(state.supervisorPid, state.supervisorIdentity)
-        : processFingerprint(state.supervisorPid) === state.supervisorIdentity));
+    const supActive = () => Boolean(state.supervisorPid && matchesIdentity(state.supervisorPid, state.supervisorIdentity, true));
     if (supActive()) signalProc(state.supervisorPid!, "SIGTERM");
     if (!fs.existsSync(c[0]!)) return true;
     const failed = await new Promise<boolean>((resolve, reject) => {
@@ -284,7 +307,7 @@ export async function cleanSupervisedExecution(controlDir: string): Promise<bool
     if (present === undefined) return pendingExit(-state.childPid);
   }
   if (state.supervisorPid && Number.isSafeInteger(state.supervisorPid) && state.supervisorPid > 0) {
-    if (!state.supervisorIdentity || processFingerprint(state.supervisorPid) !== state.supervisorIdentity) {
+    if (!matchesIdentity(state.supervisorPid, state.supervisorIdentity)) {
       if (!state.childPid || !Number.isSafeInteger(state.childPid) || state.childPid < 1) return true;
       const target = win32 ? state.childPid : -state.childPid;
       for (const sig of ["SIGTERM", "SIGKILL"] as const) {
@@ -294,7 +317,7 @@ export async function cleanSupervisedExecution(controlDir: string): Promise<bool
         if (!state.childIdentity) return true;
         const actual = processFingerprint(state.childPid);
         if (!win32 && !actual) break; // The leader exited. Only observe the remaining group.
-        if (actual !== state.childIdentity) return true;
+        if (!actual || (actual !== state.childIdentity && !matchesIdentity(state.childPid, state.childIdentity))) return true;
         if (!signalExecution(target, sig)) break;
         if (sig === "SIGTERM") await wait(500);
       }
@@ -307,7 +330,7 @@ export async function cleanSupervisedExecution(controlDir: string): Promise<bool
       return state.state === "stopped" ? false : state.state === "cleanup_pending" ? true : undefined;
     });
     if (first !== undefined) return first;
-    if (processFingerprint(state.supervisorPid) === state.supervisorIdentity) signalProc(state.supervisorPid, "SIGKILL");
+    if (matchesIdentity(state.supervisorPid, state.supervisorIdentity)) signalProc(state.supervisorPid, "SIGKILL");
     if (!win32 && state.childPid && Number.isSafeInteger(state.childPid) && state.childPid > 0 && sameOwner(state.childPid, state.childIdentity)) {
       signalProc(-state.childPid, "SIGKILL");
     }
@@ -337,10 +360,9 @@ function recordedExecutions(controlRoot: string): Array<{ directory: string; sco
 }
 
 export function hasOrphanedExecution(controlRoot: string, workspaceDir: string): boolean {
-  const id = processFingerprint(process.pid);
   return recordedExecutions(controlRoot).some(({ directory, scope }) => {
     if (scope.workspaceDir !== workspaceDir) return false;
-    if (scope.ownerPid !== process.pid || (scope.ownerIdentity && scope.ownerIdentity !== id)) return true;
+    if (scope.ownerPid !== process.pid || !sameOwner(process.pid, scope.ownerIdentity)) return true;
     const f = path.join(directory, "execution.json");
     return fs.existsSync(f) && readJson<ExecState>(f).state === "cleanup_pending";
   });

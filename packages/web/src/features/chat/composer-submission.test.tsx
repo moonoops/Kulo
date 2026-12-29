@@ -1,13 +1,15 @@
 import { act, useRef, useState } from "react";
-import { formatSideQuestionInsertDraft, type ChatAttachment, type ClientToHubMessage, type LiveStreamState, type ProjectView, type TopicSummary } from "@kulo/protocol";
+import { formatSideQuestionInsertDraft, type ChatAttachment, type ChatDisplayItem, type ClientToHubMessage, type LiveStreamState, type ProjectView, type TopicSummary } from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
-import { makeSettings, makeTopic } from "../../../test/helpers/fixtures";
-import { kuloRest } from "../../kulo-api";
+import { makeSettings, makeTopic, noop } from "../../../test/helpers/fixtures";
+import { KuloApiError, kuloRest } from "../../kulo-api";
 import { KuloComposer, type DraftAttachment } from "../../kulo-composer";
 import { setLanguage } from "../../kulo-i18n";
 import { useConversationState } from "../shell/use-conversation-state";
 import type { HubConnection } from "../shell/use-workbench-state";
+import { ConversationMessageList } from "./conversation-message-row";
+import { KuloTurnErrorCard } from "./conversation-scene";
 import type { PendingSubmissionBackup, ReliableOutboxRecord } from "./reliable-outbox";
 import { useChatSubmission } from "./use-chat-submission";
 
@@ -15,6 +17,16 @@ const dom = createDomHarness();
 
 function makeImageAttachment(id = "img-1", name = "shot.png"): ChatAttachment {
   return { id, name, mimeType: "image/png", size: 128, kind: "image", url: `/api/uploads/${id}` };
+}
+
+function failedGroupSend(sequence: number, text = "朋友们好啊"): ReliableOutboxRecord {
+  const id = `group-${sequence}`;
+  return {
+    id, sequence, scope: "scope-1", createdAt: Date.now(), state: "failed", attempt: 1, nextAttemptAt: 0,
+    errorCode: "workspace_mention_required", error: "请用 @ 点名希望回复的成员。",
+    envelope: { type: "chat.send", requestId: id, topicId: "team", content: text, expectedWorkspaceRevision: 7,
+      replyTo: { messageId: 12, role: "user", text: "群里的消息" }, attachments: [makeImageAttachment()] },
+  };
 }
 
 function makeFakeImageFile(name = "shot.png"): File {
@@ -26,6 +38,7 @@ function makeFakeImageFile(name = "shot.png"): File {
 describe("KuloComposer + useConversationState + useChatSubmission wiring", () => {
   beforeAll(async () => {
     await dom.setup();
+    vi.stubGlobal("Image", class extends EventTarget {});
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:test-preview"), revokeObjectURL: vi.fn() }));
   });
 
@@ -39,6 +52,9 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
   async function mountWorkbench(opts: {
     initialOutbox?: ReliableOutboxRecord[];
+    topicsLoaded?: boolean;
+    renderMessages?: boolean;
+    targetedRetry?: boolean;
     loadingSettings?: boolean;
     member?: string;
     live?: LiveStreamState;
@@ -57,12 +73,17 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     let actionError: string | null = null;
     let convApi!: ReturnType<typeof useConversationState>;
     let setConversationLoaded!: (loaded: boolean) => void;
+    let setConnection!: (state: { connected: boolean; subscriptionsReady: boolean }) => void;
+    let setLive!: (next: LiveStreamState) => void;
+    let setMessages!: (rows: ChatDisplayItem[]) => void;
+    const assistantItems: never[] = [];
     let subApi!: ReturnType<typeof useChatSubmission>;
     let setMembership!: (id: string) => void;
-    let setOutboxExternal!: (next: ReliableOutboxRecord[]) => void;
+    let setOutboxExternal!: React.Dispatch<React.SetStateAction<ReliableOutboxRecord[]>>;
     let setProjectExternal!: (next: ProjectView) => void;
 
     const clearError = vi.fn();
+    const retryQueuedWs = vi.fn();
     const sendWsWithAck = vi.fn(async (_input: ClientToHubMessage) => ({}));
     const waitForQueuedAck = vi.fn(async () => ({}));
     const enqueueWs = vi.fn(async (envelope: ClientToHubMessage, metadata?: unknown) => {
@@ -79,8 +100,9 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         nextAttemptAt: 0,
       } as ReliableOutboxRecord;
     });
-    const discardFailedWs = vi.fn(async (id: string) => {
+    const discardFailedWs = vi.fn(async (id: string, scope?: string, sequence?: number) => {
       discarded.push(id);
+      setOutboxExternal(rows => rows.filter(r => r.id !== id || r.scope !== scope || (sequence !== undefined && r.sequence !== sequence)));
     });
 
     function Harness() {
@@ -88,6 +110,12 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       const [topics, setTopics] = useState<TopicSummary[]>(opts.project || opts.member ? [rootTopic, activeTopic] : [rootTopic]);
       const [activeTopicId, selectTopic] = useState(activeTopic.id);
       const [conversationLoaded, setLoaded] = useState(true);
+      const [connection, updateConnection] = useState({ connected: true, subscriptionsReady: true });
+      const [live, updateLive] = useState<LiveStreamState>(opts.live ?? { busy: false, activeTools: [], queuedCount: 0 });
+      setConnection = updateConnection;
+      setLive = updateLive;
+      const [messages, setRows] = useState<ChatDisplayItem[]>([]);
+      setMessages = setRows;
       setConversationLoaded = setLoaded;
       setMembership = id => setTopics([rootTopic, team(id, 2)]);
       const [activeProject, setProject] = useState(opts.project);
@@ -102,7 +130,8 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       const projectedTicketRef = useRef<string | undefined>(undefined);
 
       const hub = {
-        connected: true,
+        ...connection,
+        targetedRetry: opts.targetedRetry === true,
         settings: opts.loadingSettings ? null : makeSettings(),
         outboxReady: true,
         deliveryScope: "scope-1",
@@ -110,21 +139,20 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         topics,
         setTopics,
         projects: activeProject ? [activeProject] : [],
-        messages: [],
-        assistantItems: [], tickets: [],
+        messages, assistantItems, tickets: [],
         newMessageIds: new Set<number>(),
         conversationLoaded,
         canLoadHistory: false,
         historyLoading: false,
         showProcess: false,
-        live: opts.live ?? { busy: false, activeTools: [], queuedCount: 0 },
-        subscriptionsReady: true,
+        live,
+        topicsLoaded: opts.topicsLoaded ?? true,
         lastError: null,
         outboxRecords,
         clearError,
         selectTopic,
         enqueueWs,
-        retryQueuedWs: vi.fn(),
+        retryQueuedWs,
         waitForQueuedAck,
         removeAcceptedWs: vi.fn(async () => {}),
         discardFailedWs,
@@ -174,7 +202,17 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       convApi = conv;
       subApi = sub;
 
-      return (
+      return <>
+        <div ref={chatScrollRef} className="mc-chat-scroll" onScroll={conv.onScroll}>
+          <div key={conv.streamKey} className="kulo-conversation-stream">
+            {opts.renderMessages && <ConversationMessageList {...conv.msgListProps} topic={conv.submissionSlice.activeTopic}
+              onPreviewImage={noop} onNavigateReply={noop} onResumePaused={noop}
+              onEditSubmission={conv.recoverSub} onRetrySubmission={sub.dispatchSubmissionWithAck} />}
+            {opts.renderMessages && conv.runFailure && <KuloTurnErrorCard descriptor={conv.runFailure.desc}
+              notice={conv.runFailure.notice} sourceMessageId={conv.runFailure.sourceMessageId} onNavigateReply={noop}
+              onRetry={() => void conv.retryTurn()} retrying={conv.retryingTurn} onDismiss={() => conv.dismissFailure()} />}
+          </div>
+        </div>
         <KuloComposer
           {...conv.composerProps}
           onDraftTextChange={sub.onDraftTextChange}
@@ -185,7 +223,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
           conversationKey="topic:root:1"
           onSubmit={() => void sub.submitMessage()}
         />
-      );
+      </>;
     }
 
     await dom.mount(<Harness />);
@@ -238,8 +276,10 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
     return {
       enqueued,
+      retryQueuedWs,
       sendWsWithAck,
       discarded,
+      discardFailedWs,
       textarea,
       typeText,
       pressEnter,
@@ -247,7 +287,10 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       getShellRenders: () => shellRenders,
       getActionError: () => actionError,
       getConv: () => convApi,
+      setMessages: (rows: ChatDisplayItem[]) => act(() => setMessages(rows)),
       setLoaded: (loaded: boolean) => act(() => setConversationLoaded(loaded)),
+      setConnection: (connected: boolean, subscriptionsReady: boolean) => act(() => setConnection({ connected, subscriptionsReady })),
+      setLive: (next: LiveStreamState) => act(() => setLive(next)),
       getSub: () => subApi,
       setProject: (next: ProjectView) => act(() => setProjectExternal(next)),
       replaceMember: (id: string) => act(() => setMembership(id)),
@@ -259,6 +302,217 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       },
     };
   }
+
+  const target = { sourceMessageId: 11, failureTaskId: 9 };
+  const interrupted: ChatDisplayItem[] = [
+    { id: 11, role: "user", text: "请核实第一件事" },
+    { id: 12, role: "system_note", text: "回复中断", meta: { ...target, retryable: true } },
+    { id: 13, role: "user", text: "再核实第二件事" },
+    { id: 14, role: "assistant", text: "第二件事已完成" },
+  ];
+  it("continues only the indicated earlier reply, retaining later answers and surfacing rejection", async () => {
+    const h = await mountWorkbench({ renderMessages: true, targetedRetry: true });
+    await h.setMessages(interrupted);
+    const offered = () => document.body.textContent?.includes("继续回答");
+    expect(offered()).toBe(true);
+    await h.setConnection(false, false);
+    expect(offered()).toBe(false);
+    await h.setConnection(true, false);
+    expect(offered()).toBe(false);
+    await h.setConnection(true, true);
+    await h.setLive({ busy: true, activeTools: [], queuedCount: 0 });
+    expect(offered()).toBe(false);
+    await h.setLive({ busy: false, activeTools: [], queuedCount: 0 });
+    h.sendWsWithAck.mockRejectedValueOnce(new Error("原授权已撤销"));
+    await dom.press(dom.named("继续回答"));
+    expect(h.sendWsWithAck.mock.calls.map(([msg]) => msg)).toEqual([{
+      type: "chat.retry", topicId: "root", expectedConversationId: 1, retryOf: target, requestId: expect.any(String),
+    }]);
+    expect(h.getActionError()).toContain("原授权已撤销");
+    expect(h.enqueued).toEqual([]);
+    expect(document.body.textContent).toContain("第二件事已完成");
+    await h.setMessages(interrupted.slice(1));
+    expect(offered()).toBe(false);
+    for (const meta of [target, { ...target, retryable: 1 }, { ...target, retryable: true, failureTaskId: "9" },
+      { ...target, retryable: true, sourceMessageId: 14 }, { ...target, retryable: true, failureTaskId: 1.5 }]) {
+      await h.setMessages(interrupted.map(item => item.role === "system_note" ? { ...item, meta } : item));
+      expect(offered()).toBe(false);
+    }
+  });
+  it("hides earlier recovery on a legacy Hub even if the local page still contains the note", async () => {
+    const h = await mountWorkbench({ renderMessages: true });
+    await h.setMessages(interrupted);
+    expect(document.body.textContent).toContain("查看原消息");
+    expect(document.body.textContent).not.toContain("继续回答");
+  });
+  it("copies only the confirmed failure facts on demand, even if no model or Hub is reachable", async () => {
+    const h = await mountWorkbench({ renderMessages: true });
+    await h.setConnection(false, false);
+    await h.setMessages([{ id: 12, role: "system_note", text: "私人原话", meta: { ...target,
+      failureStage: "model_stream", timeoutCategory: "idle_timeout", hubVersion: "0.1.14", account: "私人账号" } }]);
+    expect(dom.clipboardWrites).toEqual([]);
+    await dom.press(dom.named("复制排查说明"));
+    expect(dom.clipboardWrites).toHaveLength(1);
+    const copy = dom.clipboardWrites[0]!;
+    for (const expected of ["# Kulo", "0.1.14", "模型输出", "停流超时", "根因未知", "合成复现", "反例"]) {
+      expect(copy).toContain(expected);
+    }
+    expect(copy).not.toMatch(/私人|failureTaskId|sourceMessageId/);
+    expect(h.enqueued).toEqual([]);
+    expect(h.sendWsWithAck).not.toHaveBeenCalled();
+  });
+  it.each(["async", "sync"])("keeps only the sanitized handoff selectable if copying is denied (%s)", async mode => {
+    const h = await mountWorkbench({ renderMessages: true });
+    const note = { id: 12, role: "system_note" as const, text: "私人原话" };
+    await h.setMessages([{ ...note, meta: { sourceMessageId: 11 } }]);
+    expect(document.body.textContent).not.toContain("复制排查说明");
+    await h.setMessages([{ ...note, meta: { ...target, failureStage: "私人路径", hubVersion: "0.1.14+私人标记" } }]);
+    const write = vi.spyOn(navigator.clipboard, "writeText");
+    if (mode === "async") write.mockRejectedValueOnce(new Error("denied"));
+    else write.mockImplementationOnce(() => { throw new Error("denied"); });
+    await dom.press(dom.named("复制排查说明"));
+    const copy = dom.q('[role="status"] pre')?.textContent;
+    expect(copy).toContain("Hub 版本未知");
+    expect(copy).not.toContain("私人");
+    expect(dom.clipboardWrites).toEqual([]);
+  });
+  it("offers one retry while the latest failure is visible and keeps the note actionable after dismissal", async () => {
+    const h = await mountWorkbench({ renderMessages: true, targetedRetry: true });
+    await h.setMessages(interrupted.slice(0, 2));
+    await h.setLive({ busy: false, activeTools: [], queuedCount: 0,
+      runFailure: { taskId: target.failureTaskId, sourceMessageId: target.sourceMessageId, reason: "interrupted" } });
+    expect(h.getConv().runFailure?.desc.retryable).toBe(true);
+    expect(document.body.textContent).not.toContain("继续回答");
+    expect(document.body.textContent).not.toContain("回复中断");
+    expect(document.body.textContent?.match(/查看原消息/g)).toHaveLength(1);
+    expect(document.body.textContent?.match(/复制排查说明/g)).toHaveLength(1);
+    await dom.press(dom.named("复制排查说明"));
+    expect(dom.clipboardWrites[0]).toContain("根因未知");
+    await dom.press(dom.named("关闭"));
+    expect(document.body.textContent).toContain("继续回答");
+    expect(document.body.textContent?.match(/回复中断/g)).toHaveLength(1);
+    expect(document.body.textContent?.match(/复制排查说明/g)).toHaveLength(1);
+  });
+  it("joins an external error to the exact persisted notice, never another attempt on the same input", async () => {
+    const h = await mountWorkbench({ renderMessages: true });
+    const meta = { sourceMessageId: 11, failureStage: "external", path: "acp" };
+    await h.setMessages([interrupted[0]!, { id: 12, role: "system_note", text: "第一次中断", meta },
+      { id: 13, role: "system_note", text: "第二次中断", meta }]);
+    const live = { busy: false, activeTools: [], queuedCount: 0 };
+    const error = { reason: "interrupted", sourceMessageId: 11 };
+    await h.setLive({ ...live, runFailure: error });
+    expect(document.body.textContent).toContain("第一次中断");
+    expect(document.body.textContent).toContain("第二次中断");
+    await h.setLive({ ...live, runFailure: { ...error, noticeId: 13 } });
+    expect(document.body.textContent).toContain("第一次中断");
+    expect(document.body.textContent).not.toContain("第二次中断");
+    expect(document.body.textContent?.match(/复制排查说明/g)).toHaveLength(2);
+  });
+  it("attributes a resumed answer only to its visible original question across history windows", async () => {
+    const h = await mountWorkbench({ renderMessages: true, targetedRetry: true });
+    const reply = { id: 15, role: "assistant" as const, text: "第一件事已核实", workspaceSourceMessageId: 11 };
+    const quote = () => dom.q('[data-message-id="15"] [data-source-message-id="11"]');
+    await h.setMessages([...interrupted, reply]);
+    expect(quote()?.textContent).toContain("请核实第一件事");
+    await h.setMessages([...interrupted.slice(1), reply]);
+    expect(quote()).toBeNull();
+  });
+
+  it("retains partial text without guessing the outcome until the conversation and subscription recover", async () => {
+    const idle = { busy: false, activeTools: [], queuedCount: 0 };
+    const busy = { ...idle, busy: true, responseId: 4 };
+    const h = await mountWorkbench({ renderMessages: true, live: busy });
+    const note = "连接中断，回复状态待核实";
+    expect(dom.q(".kulo-thinking-indicator")).toBeTruthy();
+    await h.setConnection(false, false);
+    expect(dom.q(".kulo-thinking-indicator")).toBeNull();
+    expect(h.getConv().abort).toBeUndefined();
+    expect(document.body.textContent).toContain(note);
+    await h.setLive({ ...busy, streamingText: "先核对" });
+    await h.setConnection(true, false);
+    expect(document.body.textContent).toContain(note);
+    expect(document.body.textContent).toContain("先核对");
+    await h.setLoaded(false);
+    await h.setConnection(true, true);
+    expect(document.body.textContent).toContain(note);
+    await h.setLoaded(true);
+    expect(document.body.textContent).not.toContain(note);
+    await h.setConnection(false, false);
+    await h.setMessages([{ id: 2, role: "assistant", text: "先核对预算", responseId: 4 }]);
+    await h.setLive(idle);
+    await h.setConnection(true, true);
+    expect(document.body.textContent).not.toContain(note);
+    expect(document.body.textContent?.match(/先核对/g)).toHaveLength(1);
+    expect(h.getConv().runFailure).toBeNull();
+    expect(h.sendWsWithAck).not.toHaveBeenCalled();
+  });
+  it("keeps a published segment exactly once if the interruption note arrives before live clears", async () => {
+    const busy = { busy: true, responseId: 42, streamingText: "已核实第一项", queuedCount: 0, activeTools: [] };
+    const h = await mountWorkbench({ renderMessages: true, live: busy });
+    const rows: ChatDisplayItem[] = [
+      { id: 11, role: "user", text: "请核实两项" },
+      { id: 12, role: "assistant", text: "已核实第一项", responseId: 42 },
+      { id: 13, role: "system_note", text: "回复中断", meta: target },
+    ];
+    await h.setMessages(rows);
+    await h.setConnection(false, false);
+    expect(document.body.textContent?.match(/已核实第一项/g)).toHaveLength(1);
+    expect(document.body.textContent?.match(/回复中断/g)).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("回复状态待核实");
+    await h.setLive({ ...busy, responseId: 43 });
+    expect(document.body.textContent).toContain("回复状态待核实");
+    await h.setLive({ busy: false, activeTools: [], queuedCount: 0, runFailure: { reason: "interrupted", taskId: 9, sourceMessageId: 11 } });
+    await h.setConnection(true, true);
+    expect(document.body.textContent?.match(/已核实第一项/g)).toHaveLength(1);
+    expect(document.body.textContent).toContain("回复生成意外中断");
+    expect(document.body.textContent).not.toContain("回复中断");
+    expect(h.sendWsWithAck).not.toHaveBeenCalled();
+  });
+
+  it("follows a second send while busy when the message window stays the same length", async () => {
+    const h = await mountWorkbench({ live: { busy: true, activeTools: [], queuedCount: 0 } });
+    const first: ChatDisplayItem = { id: 2, role: "user", text: "第一条" };
+    await h.setMessages([{ id: 1, role: "assistant", text: "历史" }, first]);
+    const scroll = document.querySelector<HTMLElement>(".mc-chat-scroll")!;
+    let top = 200;
+    Object.defineProperties(scroll, {
+      scrollHeight: { value: 1200 }, clientHeight: { value: 400 },
+      scrollTop: { get: () => top, set: (v: number) => { top = Math.min(v, 800); } },
+    });
+    await act(async () => h.getConv().onScroll());
+    await h.typeText("补充一句");
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({ type: "chat.send", content: "补充一句" });
+    await h.setMessages([first, { id: -3, role: "user", text: "补充一句", delivery: "queued" }]);
+    expect(scroll.scrollTop).toBe(800);
+  });
+
+  it("follows delayed message growth until the reader scrolls up", async () => {
+    const observers = new Map<Element, () => void>();
+    vi.spyOn(globalThis, "ResizeObserver").mockImplementation(class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(el: Element) { observers.set(el, () => this.callback([], this)); }
+      unobserve(el: Element) { observers.delete(el); }
+      disconnect() { observers.clear(); }
+    });
+    const h = await mountWorkbench({ live: { busy: true, activeTools: [], queuedCount: 0 } });
+    const scroll = document.querySelector<HTMLElement>(".mc-chat-scroll")!;
+    const resize = observers.get(scroll.firstElementChild!)!;
+    let height = 1200, top = 800;
+    Object.defineProperties(scroll, {
+      scrollHeight: { get: () => height }, clientHeight: { value: 400 },
+      scrollTop: { get: () => top, set: (v: number) => { top = Math.min(v, height - 400); } },
+    });
+    resize();
+    height += 24;
+    resize();
+    expect(scroll.scrollTop).toBe(824);
+    scroll.scrollTop = 200;
+    await act(async () => h.getConv().onScroll());
+    height += 80;
+    resize();
+    expect(scroll.scrollTop).toBe(200);
+  });
 
   it("centers a newly created conversation while awaiting its first snapshot only", async () => {
     const h = await mountWorkbench({ member: "coder" });
@@ -565,6 +819,118 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     expect(h.enqueued).toHaveLength(0);
   });
 
+  it("opens one failure menu beside the message, retries the same request, edits and confirms deletion", async () => {
+    const h = await mountWorkbench({ member: "neon", initialOutbox: [failedGroupSend(1)], renderMessages: true });
+    const label = "发送失败：朋友们好啊";
+    const trigger = dom.named(label);
+    expect(trigger.closest(".kulo-chat-content-presence")?.querySelector(".kulo-chat-user-text")).toBeTruthy();
+    expect(document.querySelectorAll(".kulo-chat-send-failure")).toHaveLength(1);
+    expect(document.querySelector(".kulo-bubble-delivery")).toBeNull();
+    await dom.click(label);
+    expect(dom.q('[data-slot="dropdown-popover"]').textContent).toContain("请用 @ 点名");
+    await dom.click("重发", '[role="menuitem"]');
+    expect(h.retryQueuedWs).toHaveBeenCalledExactlyOnceWith("group-1", "scope-1");
+    expect(h.enqueued).toHaveLength(0);
+    await dom.click(label);
+    await dom.click("编辑", '[role="menuitem"]');
+    expect(h.textarea().value).toBe("朋友们好啊");
+    await dom.click(label);
+    await dom.click("删除", '[role="menuitem"]');
+    expect(h.discarded).toEqual([]);
+    await dom.click("删除", "button", dom.q('[role="alertdialog"]'));
+    expect(h.discarded).toEqual(["group-1"]);
+    expect(document.querySelector(".kulo-chat-send-failure")).toBeNull();
+  });
+
+  it("keeps edit and delete on an attachment-only failure that cannot be replayed", async () => {
+    const record = { ...failedGroupSend(1, ""), errorCode: "request_intent_conflict" };
+    await mountWorkbench({ member: "neon", initialOutbox: [record], renderMessages: true });
+    await dom.click("发送失败：shot.png");
+    expect(dom.qa('[role="menuitem"]').map(el => el.textContent)).toEqual(["编辑", "删除"]);
+  });
+
+  it("clears only failed chat sends from an explicitly deleted group after the Hub confirms", async () => {
+    const h = await mountWorkbench({ member: "neon", initialOutbox: [
+      failedGroupSend(1), failedGroupSend(2), { ...failedGroupSend(3), state: "queued" }, { ...failedGroupSend(4), state: "sending" },
+      { ...failedGroupSend(5), envelope: { type: "chat.send", topicId: "root", requestId: "group-5", content: "保留" } },
+      { ...failedGroupSend(6), envelope: { type: "ticket.steer", ticketId: "t", commandId: "group-6", text: "任务" }, metadata: { topicId: "team" } },
+    ] });
+    const remove = vi.spyOn(kuloRest, "deleteTopic").mockRejectedValueOnce(new Error("删除失败"));
+    await act(async () => { await expect(h.getConv().deleteTopic("team")).rejects.toThrow("删除失败"); });
+    expect(h.discarded).toEqual([]);
+    remove.mockResolvedValueOnce({ deleted: "team", topics: [] });
+    await act(async () => { await h.getConv().deleteTopic("team"); });
+    expect(h.discarded).toEqual(["group-1", "group-2"]);
+    expect(h.textarea().value).toBe("");
+  });
+
+  it("cleans up previous and remote deletions once per missing topic without touching another chat's draft", async () => {
+    const history = vi.spyOn(kuloRest, "getTopicHistory").mockRejectedValue(new KuloApiError(404, "已删除", "topic_deleted"));
+    const h = await mountWorkbench();
+    await h.typeText("已有草稿");
+    await h.setOutbox([failedGroupSend(1), failedGroupSend(2), { ...failedGroupSend(3), scope: "other" }]);
+    expect(history).toHaveBeenCalledExactlyOnceWith("team", 1);
+    expect(h.discarded).toEqual(["group-1", "group-2"]);
+    expect(h.getConv().msgListProps.pendingSubmissions.map(r => r.outboxScope)).toEqual(["other"]);
+    expect(h.textarea().value).toBe("已有草稿");
+    expect(h.getConv().composerProps.attachments).toEqual([]);
+    expect(h.getConv().composerProps.replyTo).toBeUndefined();
+    expect(h.enqueued).toHaveLength(0);
+  });
+
+  it.each([
+    new KuloApiError(404, "未找到", "topic_not_found"),
+    new KuloApiError(403, "受限", "project_access_denied"),
+    new Error("连接失败"),
+  ])("keeps failures when the Hub cannot confirm a deletion (%s)", async error => {
+    const history = vi.spyOn(kuloRest, "getTopicHistory").mockRejectedValue(error);
+    const h = await mountWorkbench({ initialOutbox: [failedGroupSend(1)] });
+    await h.setOutbox([failedGroupSend(1), failedGroupSend(2)]);
+    expect(history).toHaveBeenCalledTimes(1);
+    expect(h.discarded).toEqual([]);
+    expect(h.getConv().topError).toBeNull();
+    expect(h.getConv().messages).toHaveLength(0);
+  });
+
+  it("ignores stale confirmation if a group is visible again", async () => {
+    let reject!: (e: Error) => void;
+    const history = vi.spyOn(kuloRest, "getTopicHistory").mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+    const h = await mountWorkbench({ initialOutbox: [failedGroupSend(1)] });
+    await h.replaceMember("neon");
+    await act(async () => reject(new KuloApiError(404, "已删除", "topic_deleted")));
+    expect(h.discarded).toEqual([]);
+    expect(history).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not probe failures before receiving the topic list", async () => {
+    const history = vi.spyOn(kuloRest, "getTopicHistory");
+    const h = await mountWorkbench({ initialOutbox: [failedGroupSend(1)], topicsLoaded: false });
+    expect(history).not.toHaveBeenCalled();
+    expect(h.discarded).toEqual([]);
+  });
+
+  it("removes just the selected failure and unlinks its edit without losing the draft", async () => {
+    const h = await mountWorkbench({ member: "neon", initialOutbox: [failedGroupSend(1), failedGroupSend(2, "另一条")] });
+    const [one, two] = h.getConv().msgListProps.pendingSubmissions;
+    await act(async () => { h.getConv().recoverSub(one!); });
+    expect(h.getConv().msgListProps.isEditingSubmission(one!)).toBe(true);
+    expect(h.getConv().msgListProps.isEditingSubmission(two!)).toBe(false);
+    expect(h.getConv().composerProps.attachments).toHaveLength(1);
+    expect(h.getConv().composerProps.replyTo?.messageId).toBe(12);
+    await h.typeText("修改过的草稿");
+    h.discardFailedWs.mockRejectedValueOnce(new Error("写入失败"));
+    await act(async () => { await expect(h.getConv().msgListProps.onDeleteSubmission(one!)).rejects.toThrow("写入失败"); });
+    expect(h.getConv().msgListProps.isEditingSubmission(one!)).toBe(true);
+    await act(async () => { await h.getConv().msgListProps.onDeleteSubmission(one!); });
+    expect(h.discardFailedWs).toHaveBeenCalledWith("group-1", "scope-1", 1);
+    expect(h.getConv().msgListProps.isEditingSubmission(one!)).toBe(false);
+    expect(h.getConv().msgListProps.pendingSubmissions.map(s => s.rawUserText)).toEqual(["另一条"]);
+    expect(h.textarea().value).toBe("修改过的草稿");
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({ type: "chat.send", topicId: "team", content: "修改过的草稿" });
+    expect(h.enqueued[0]?.metadata).not.toHaveProperty("replacesFailed");
+  });
+
   it("keeps editingSubmissionRef while attachments remain and clears it only when both text and attachments are cleared", async () => {
     const h = await mountWorkbench();
     const img = makeImageAttachment("img-rec", "rec.png");
@@ -596,6 +962,30 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       h.getConv().composerProps.onRemoveAttachment("draft-rec-1");
     });
     expect(h.getConv().submissionSlice.editingSubmissionRef.current.has("topic:root")).toBe(false);
+  });
+
+  it("opens one unrestricted picker directly and queues mixed attachments together", async () => {
+    const enqueue = vi.fn();
+    await dom.mount(
+      <KuloComposer draftText="" onDraftTextChange={noop} connected attachments={[]}
+        onEnqueueFiles={enqueue} onRemoveAttachment={noop} onSubmit={noop} />,
+    );
+    const inputs = dom.qa<HTMLInputElement>('input[type="file"]');
+    expect(inputs).toHaveLength(1);
+    const picker = inputs[0]!;
+    expect(picker.multiple).toBe(true);
+    expect(picker.hasAttribute("accept")).toBe(false);
+    const open = vi.spyOn(picker, "click");
+    await dom.click("添加附件");
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(enqueue).not.toHaveBeenCalled();
+
+    const files = [makeFakeImageFile(), new File(["clip"], "clip.mp4"), new File(["doc"], "note.pdf")];
+    Object.defineProperty(picker, "files", { value: files });
+    picker.value = "shot.png";
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(enqueue.mock.calls).toEqual([[files]]);
+    expect(picker.value).toBe("");
   });
 
   it("guards Escape reply cancellation against IME composition keyCode 229", async () => {

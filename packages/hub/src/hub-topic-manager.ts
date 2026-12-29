@@ -1,4 +1,5 @@
 import { closeWorkspaceGroup } from "./workspace-watch.js";
+import { watchWithFailureRecovery } from "./run-failure-stage.js";
 import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -629,7 +630,7 @@ export class HubTopicManager {
     const cid = Number(conv.id);
     const cur = await this.#matchOrDrop(id, cid);
     if (cur) return cur;
-    const watch = await conv.watch(ctx, { min: 80, max: 160 });
+    const watch = await watchWithFailureRecovery(this.#d.harness, conv, ctx);
     try {
       await repairHistoricalChatAttachments(this.#d.harness, this.#d.uploads, queuedChatEntries(watch.value).entries, cid, ctx);
       await this.#hyd(watch.value.entries, cid);

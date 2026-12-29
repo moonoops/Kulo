@@ -74,7 +74,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
   it("produces GenUI-valid confirmation cards and binds decision/customization fingerprints", () => {
     const defIds = ["confirm", "cancel", "manual"];
     for (const [built, ids] of [
-      [buildCustomizationConfirmCard("spacing", [APP]), defIds],
+      [buildCustomizationConfirmCard("spacing", [APP]), ["confirm", "cancel"]],
       [buildExternalPermissionCard("Run test?", [{ id: "allow-once", label: "Allow" }, { id: "deny", label: "Deny" }], "ext"), ["allow-once", "deny", "manual"]],
       [buildStagedApplyConfirmCard({ ticketId: "T-0001", sensitivePaths: [`${WF}/ci.yml`], conflictFiles: ["src/index.ts"], allowConflicts: true }), defIds],
       [buildHostActionConfirmCard({ envName: "Mac", summary: "Uninstall", commands: ["brew uninstall demo-pkg", "rm -rf ~/.demo-pkg"], cwd: "/Users/d", reason: "Deletes data" }), defIds],
@@ -182,14 +182,15 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
         permissions: [{ id: "perm-2", title: "git push?", choices }], nextSequence: 2,
       },
     });
-    const valSpy = vi.fn(async () => ({ id: "cs-1", status: "pending", result: "ok" }));
+    const valSpy = vi.fn(async () => ({ id: "cs-1", status: "validated" }));
+    const scope = { operation: "validate", sourceDigest: "source", baseReleaseId: "r1", baseHash: "old" };
     vi.spyOn(h, "customizationService").mockResolvedValue({
-      status: vi.fn(async () => ({
-        currentVersion: "0.1.0", currentReleaseId: "r1", pendingReleaseId: null, hasPendingUpdate: false,
-        sourceCustomizationAvailable: true, officialUpdatesAvailable: false,
-        session: { id: "cs-1", summary: "css", status: "prepared", revision: 2, changedFiles: ["packages/web/src/kulo.css"] },
+      review: vi.fn(async () => ({
+        id: "cs-1", summary: "css", status: "prepared", revision: 2,
+        changedFiles: ["packages/web/src/kulo.css"], diff: "-old\n+new",
+        scope: valSpy.mock.calls.length ? { ...scope, operation: "apply", artifact: { hash: "built", checks: ["test"] } } : scope,
       })),
-      validateAndStage: valSpy, close: vi.fn(async () => {}),
+      executeReview: valSpy, close: vi.fn(async () => {}),
     } as never);
     await seedKuloTicket(h, "local", "T-EXT1", {
       title: "Codex", workspaceDir: fx.localEnvRoot, workerConversationId: 999,
@@ -215,10 +216,28 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     mo(await h.uiCards.get(pCard.cardId), CHAT_DONE);
 
     await sendAndWait(h, "custom direct");
-    expect(valSpy).toHaveBeenCalledTimes(1);
+    expect(valSpy).not.toHaveBeenCalled();
+    expect(st.last).toContain(AWAIT);
     st.customAsk = true;
     await sendAndWait(h, "custom ask");
-    eq([valSpy.mock.calls.length, st.last.includes(AWAIT)], [1, true]);
+    eq([valSpy.mock.calls.length, st.last.includes(AWAIT)], [0, true]);
+    const cards = (await rootCards(h)).filter(c => c.status === "ready");
+    expect(cards).toHaveLength(1);
+    const first = cards[0]!;
+    expect(JSON.stringify(first)).toContain("+new");
+    scope.sourceDigest = "changed";
+    await expect(clickCard(h, first.cardId, "仅验证", "changed")).rejects.toMatchObject({ code: "customization_review_changed" });
+    expect(valSpy).not.toHaveBeenCalled();
+    scope.sourceDigest = "source";
+    await clickCard(h, first.cardId, "仅验证", "approve-build");
+    expect(valSpy).toHaveBeenCalledTimes(1);
+    const stage = (await rootCards(h)).find(c => c.status === "ready")!;
+    expect(stage.cardId).not.toBe(first.cardId);
+    expect(JSON.stringify(stage)).toContain("built");
+    await clickCard(h, stage.cardId, "拒绝", "reject-stage");
+    await sendAndWait(h, "custom ask");
+    expect(valSpy).toHaveBeenCalledTimes(1);
+    expect((await rootCards(h)).filter(c => c.status === "ready")).toHaveLength(0);
   });
 
   it("enforces coordinator-first blocked judgment, kulo_ticket_ask_user, atomic stop & P0-1/2/4", async () => {

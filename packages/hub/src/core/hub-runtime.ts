@@ -5,7 +5,8 @@ import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { Conversation, Extension, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { workspaceToolConfig } from "../workspace-context.js";
+import { isScopedWorkspace, workspaceToolConfig } from "../workspace-context.js";
+import { evolverDraftBinding } from "../evolver-state.js";
 import { workspaceSpeakerEnabled } from "../workspace-system-agents.js";
 import { evaluateTicketAgentBlock } from "../agent-routing.js";
 import { AssistantDoc, ensureAssistantState, hasMutedAssistantApp, muteAssistantAppInDoc, unmuteAssistantAppInDoc } from "../assistant-state.js";
@@ -13,8 +14,7 @@ import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
 import { HubDeviceConnections } from "../hub-device-connections.js";
-import { createDesktopCustomizationService } from "../customization.js";
-import type { KuloCustomizationService } from "../customization.js";
+import { createDesktopCustomizationService, type CustomizationCaller, type KuloCustomizationService } from "../customization.js";
 import type { DeliveryIntent } from "../delivery-receipts.js";
 import type { createHubAppleHealthService } from "../health-wiring.js";
 import type { MessageSubmissionOptions } from "../hub-chat-pipeline.js";
@@ -201,7 +201,7 @@ export class HubRuntime {
     }
     return (r.customizationInstance = svc);
   }
-  submitUiAction(inp: P.UiActionInput, _opts?: { approverPrincipalId?: string }) { return submitUiAction(this, inp); }
+  submitUiAction(inp: P.UiActionInput, opts?: { approverPrincipalId?: string }) { return submitUiAction(this, inp, opts?.approverPrincipalId); }
   transcribeVoiceAsset(assetId: string, opts: ChatVoiceTarget, c = BG): Promise<P.ChatAttachment> {
     return transcribeHubVoiceAsset(this, assetId, opts, c);
   }
@@ -216,7 +216,8 @@ export class HubRuntime {
     ]);
     return {
       revision: snap?.revision ?? 1, enabled: Boolean(snap?.enabled), sources: this.envManager.getConnectorStatuses(),
-      mutedApps: snap?.mutedApps ? [...snap.mutedApps] : [], backgroundModel, advice: this.ambientModel.advise(),
+      mutedApps: snap?.mutedApps ? [...snap.mutedApps] : [],
+      backgroundModel: (await this._rt.topics.collaboration.backgroundSettings(backgroundModel, c)).backgroundModel, advice: this.ambientModel.advise(),
       digestCount24h, spark, homeAssistant, lark,
     };
   }
@@ -345,11 +346,17 @@ export class HubRuntime {
     return { snapshot: await this.getAssistantWorkspace(c) };
   }
 
-  async _customizationCaller(conversationId: unknown) {
+  async _customizationCaller(conversationId: unknown): Promise<CustomizationCaller> {
     const id = Number(conversationId);
     if (!Number.isSafeInteger(id) || id < 0) throw new Error("无法确认当前定制请求的会话。");
     const st = await this.harness.snapshot(S.KuloStateDoc, BG);
     const topic = st?.topics?.[st.conversationToTopic?.[String(id)] ?? ""];
+    if (isScopedWorkspace(st, id)) {
+      const draft = st && evolverDraftBinding(st, id);
+      if (!draft) return { id: `conversation:${id}`, canModify: false };
+      return { id: `conversation:${id}`, canModify: !!this.config.customization, evolverBinding: draft.binding,
+        resolveTrial: trialId => this._rt.specialists.trials.completed(id, trialId) };
+    }
     const main = S.isOrchestratorConversation(id, st) && (!topic || (!topic.deletedAt && !topic.archived));
     const sa = main ? undefined : await this.harness.snapshot(SettingsAssistantDoc, BG);
     return { id: `conversation:${id}`, canModify: Boolean(this.config.customization && (main || (sa?.conversationId === id && !sa.deletedConversationIds?.includes(id)))) };

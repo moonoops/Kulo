@@ -4,7 +4,7 @@ import { eq, makeProvider, makeProviderModel, makeSettings, mo, noop } from "../
 import { deferred } from "../../../test/helpers/react-harness";
 import { has, ssr } from "../../../test/helpers/ssr-harness";
 import * as aml from "./api-model-list";
-import { ManagedModelControls } from "./orchestrator-model";
+import { ManagedModelControls } from "./subconscious-model";
 import {
   MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, MAIN_BRAIN_SUPPORTED_KINDS,
   buildAntigravityMainBrainGroup, buildMainBrainProviderGroups, buildMainModelChangePatch,

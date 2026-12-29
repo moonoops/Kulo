@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import { Button, Label } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { SelectField, StatusAlert } from "../../components/ui-primitives";
@@ -34,7 +34,18 @@ export function agentModelSelection(
   }
 }
 
-export function AgentModelField({ settings, envs, value, onChange, onSettingsUpdated, disabled, initialChoice, primary, specialist, following, override }: {
+export function agentModelOptions(
+  settings: P.KuloSettingsView, envs: P.EnvNodeDescriptor[], value: P.TopicAssistant | null | undefined,
+  providers: P.ProviderCatalogItem[], specialist?: boolean, primary?: boolean,
+) {
+  const model = { ...settings.blocks.model.value, ...value, defaultModel: value?.defaultModel ?? "",
+    mainBrain: value?.mainBrain, defaultProvider: value?.defaultProvider };
+  return chatModelPicker(model, buildProviderModelGroups(model, providers), specialist ? specialistClients(settings) : settings.externalClients,
+    envs, primary ? "kulo" : "member");
+}
+
+export function AgentModelField({ settings, envs, value, onChange, onSettingsUpdated, disabled, initialChoice, primary, specialist, following, override,
+  purpose, action, managedLabel, canFollow }: {
   settings: P.KuloSettingsView | null;
   envs: P.EnvNodeDescriptor[];
   value?: P.TopicAssistant | null;
@@ -46,29 +57,34 @@ export function AgentModelField({ settings, envs, value, onChange, onSettingsUpd
   specialist?: boolean;
   following?: boolean;
   override?: P.ThinkingEffort | null;
+  purpose?: "primary" | "subconscious";
+  action?: ReactNode;
+  managedLabel?: string;
+  canFollow?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const triggerId = useId();
   const { t, language } = useI18n();
   const { providers, loading, error, refresh } = useProviderCatalog(settings);
-  const picker = useMemo(() => {
-    if (!settings) return;
-    const base = settings.blocks.model.value;
-    const model = { ...base, ...value, defaultModel: value?.defaultModel ?? "", mainBrain: value?.mainBrain, defaultProvider: value?.defaultProvider };
-    return chatModelPicker(model, buildProviderModelGroups(model, providers), specialist ? specialistClients(settings) : settings.externalClients, envs, primary ? "kulo" : "member");
-  }, [settings, value, providers, envs, language, specialist, primary]);
+  const picker = useMemo(() => settings && agentModelOptions(settings, envs, value, providers, specialist, primary),
+    [settings, value, providers, envs, language, specialist, primary]);
   const currentModel = picker?.active.modelId ?? value?.mainBrain?.modelId ?? value?.defaultModel;
   const model = picker?.selected?.models.find((m) => m.id === currentModel);
   const unselected = !value || (initialChoice && settings && !loading && !error && !model);
-  const selectedKey = following ? "follow" : unselected ? null : model && picker ? choiceId(picker.providerId, picker.active.modelId) : "missing";
+  const subconscious = purpose === "subconscious";
+  const selectedKey = managedLabel ? null : following && (!subconscious || value) ? "follow" : unselected ? null
+    : model && picker ? choiceId(picker.providerId, picker.active.modelId) : "missing";
   const unavailable = [picker?.missing ?? (value?.mainBrain && settings ? t("型号已失效", "Model unavailable")
     : loading ? t("正在加载", "Loading") : t("不可用", "Unavailable")), currentModel].filter(Boolean).join(" · ");
   const source = picker?.selected;
-  const currentLabel = model && source && [source.label, source.accountLabel,
-    distinctLabels(source.models, m => m.name || m.id, m => m.id).get(model.id)].filter(Boolean).join(" · ");
-  const empty = t("未选择", "Not selected");
-  const follow = t("跟随 Kulo", "Follow Kulo");
-  const label = selectedKey === "follow" ? follow : selectedKey === null ? empty : currentLabel ?? unavailable;
+  const modelName = model && source && distinctLabels(source.models, m => m.name || m.id, m => m.id).get(model.id);
+  const currentLabel = modelName && source && [source.label, source.accountLabel, modelName].filter(Boolean).join(" · ");
+  const field = subconscious ? t("潜意识模型", "Subconscious model") : purpose ? t("主模型", "Primary model") : t("模型", "Model");
+  const trigger = subconscious ? t("选择潜意识模型", "Choose subconscious model") : purpose ? t("选择主模型", "Choose primary model") : t("选择模型", "Choose model");
+  const empty = subconscious ? trigger : t("未选择", "Not selected");
+  const follow = subconscious ? t("跟随主模型", "Follow primary model") : t("跟随 Kulo", "Follow Kulo");
+  const preview = subconscious ? [follow, currentLabel ?? unavailable].join(" · ") : follow;
+  const label = managedLabel ?? (selectedKey === "follow" ? preview : selectedKey === null ? empty : currentLabel ?? unavailable);
   const efforts = model ? modelEffortOptions(model) : [];
   const level = following ? override ?? inheritEffort : picker?.active.thinkingLevel;
   const inherited = following && model && value ? clampModelEffort(value.thinkingLevel, model) : undefined;
@@ -77,6 +93,8 @@ export function AgentModelField({ settings, envs, value, onChange, onSettingsUpd
     ? [{ value: inheritEffort, label: inheritedLabel ? `${follow} · ${inheritedLabel}` : follow }, ...efforts]
     : efforts;
   const selectedLevel = level && options.some(o => o.value === level) ? level : null;
+  const effortLabel = subconscious ? t("潜意识模型思考强度", "Subconscious model thinking effort") : t("主模型思考强度", "Primary model thinking effort");
+  const showEffort = model && !managedLabel && (!subconscious || efforts.length > 1 || selectedLevel === null || !!override);
   const changeEffort = (next: P.ThinkingEffort) => {
     if (next === level) return;
     if (following) return onChange(null, next === inheritEffort ? undefined : next);
@@ -84,17 +102,23 @@ export function AgentModelField({ settings, envs, value, onChange, onSettingsUpd
     if (value && patch) onChange({ ...value, ...patch, thinkingLevel: next });
   };
 
-  return (
-    <>
+  const fields = <>
       <div className="kulo-form-field">
-        <Label htmlFor={triggerId}>{t("模型", "Model")}</Label>
-        <Button id={triggerId} variant="secondary" className="min-w-0 justify-between px-3 font-normal" fullWidth
-          aria-label={t("选择模型", "Choose model")} aria-description={label} aria-haspopup="dialog" aria-expanded={open}
-          isDisabled={disabled || !settings} onPress={() => setOpen(true)}>
-          <span className="min-w-0 truncate text-start">{label}</span><KuloIcon name="chevron-down" size={16} />
-        </Button>
+        <Label htmlFor={triggerId}>{field}</Label>
+        <div className="kulo-field-action-row">
+          <Button id={triggerId} variant="secondary" className="min-w-0 flex-1 justify-between px-3 font-normal" fullWidth
+            aria-label={trigger} aria-describedby={triggerId + "-model"} aria-haspopup="dialog" aria-expanded={open}
+            isDisabled={disabled || !settings} onPress={() => setOpen(true)}>
+            <span className="min-w-0 truncate text-start">
+              {subconscious && selectedKey === "follow" && modelName ? `${follow} · ${modelName}` : label}
+            </span><KuloIcon name="chevron-down" size={16} />
+          </Button>
+          <span id={triggerId + "-model"} className="sr-only">{label}</span>
+          {action}
+        </div>
         {open && settings && picker && <AgentModelPicker settings={settings} envs={envs} picker={picker} selectedKey={selectedKey}
           onSettingsUpdated={onSettingsUpdated} specialist={specialist} disabled={disabled} onClose={() => setOpen(false)}
+          followPrimary={subconscious ? { disabled: !canFollow } : undefined}
           loading={loading} catalogError={!!error} refresh={refresh} onSelect={key => {
             setOpen(false);
             if (key === selectedKey) return;
@@ -103,12 +127,17 @@ export function AgentModelField({ settings, envs, value, onChange, onSettingsUpd
             if (next) onChange(next);
           }} />}
       </div>
-      {model && (
-        <SelectField label={t("默认思考强度", "Default thinking effort")} options={options} value={selectedLevel}
+      {showEffort && (
+        <SelectField label={purpose ? <span aria-hidden="true">{t("思考强度", "Thinking effort")}</span> : t("默认思考强度", "Default thinking effort")}
+          ariaLabel={purpose ? effortLabel : undefined} options={options} value={selectedLevel}
           placeholder={t("不可用", "Unavailable")} isDisabled={disabled || !options.some(o => o.value !== selectedLevel)}
           onChange={changeEffort} />
       )}
-      {error && !open && (
+    </>;
+  return (
+    <>
+      {purpose && showEffort ? <div className="kulo-form-grid kulo-agent-model-grid w-full">{fields}</div> : fields}
+      {error && !open && !subconscious && (
         <StatusAlert status="danger" action={<Button variant="ghost" size="sm" onPress={() => void refresh()}>{t("重试", "Retry")}</Button>}>
           {t("加载模型连接失败。", "Could not load model connections.")}
         </StatusAlert>

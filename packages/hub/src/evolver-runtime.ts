@@ -1,12 +1,14 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { redactSecrets, redactSensitiveText } from "@kulo/protocol";
 import type { SorterHistoryEntry } from "./assistant-ledger.js";
 import { AssistantDoc, plainJson, SORTER_BASELINE, type AssistantDurableState } from "./assistant-state.js";
 import { isKuloHttpError } from "./core/errors.js";
+import { SerialQueue } from "./core/json-store.js";
 import { preferenceVersion, verifySamples } from "./evolver-cases.js";
 import { runExperiment, type Inference } from "./evolver-experiment.js";
 import {
-  accessTopic, activeRun, bindingVersion, disabled, enabled, error, EvolverDoc, sameModels, samePolicy, stale, transition,
+  accessTopic, activeRun, bindingVersion, decisionProof, disabled, enabled, error, EvolverDoc, sameModels, samePolicy, stale, transition,
   type Attempt, type EvolverDeps, type EvolverModels, type EvolverRun, type EvolverState,
 } from "./evolver-state.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
@@ -19,6 +21,21 @@ export const getRun = (doc: EvolverState, id: string) => {
   return run;
 };
 
+// Reuse the durable call journal. A running sibling has first claim on the
+// rest of its authorized comparison, even while waiting for its next receipt.
+export function remainingScheduledCalls(doc: EvolverState, scheduleId: string, currentId?: string) {
+  const cap = getRun(doc, scheduleId).scope.maxTotalCalls;
+  if (cap === undefined) return Infinity;
+  if (!Number.isSafeInteger(cap) || cap < 4) throw stale();
+  let remaining = cap;
+  for (const run of Object.values(doc.runs)) {
+    if (run.scheduleId !== scheduleId) continue;
+    remaining -= run.phase === "running" && run.id !== currentId ?
+      Math.max(run.attempts.length, run.samples.length * 2 + 2) : run.attempts.length;
+  }
+  return remaining;
+}
+
 export function verifyRun(run: EvolverRun, snapshot: Snapshot, proof: Evidence, now: number) {
   const { doc, state, assistant } = snapshot;
   if (!enabled(state)) throw disabled();
@@ -27,10 +44,11 @@ export function verifyRun(run: EvolverRun, snapshot: Snapshot, proof: Evidence, 
     (active?.id === run.previousId && samePolicy(run.baseline, active?.candidate ?? SORTER_BASELINE));
   if (accessTopic(state, run.conversationId) !== run.topicId || run.binding !== bindingVersion(state) ||
     run.preferenceVersion !== preferenceVersion(assistant, run.scope.appId, now) ||
-    (run.models && (!proof.models || !sameModels(run.models, proof.models))) ||
     (run.scheduleId && doc.runs[run.scheduleId]?.phase !== "scheduled") ||
     !samePolicy(run.vendor, SORTER_BASELINE) || !signedBaseline) throw stale();
   if (run.phase !== "scheduled" && now >= run.expiresAt) throw stale();
+  if (run.models && (!proof.models || !sameModels(run.models, proof.models)))
+    throw error("模型或连接配置与原申请不一致，本次授权已失效。");
   return verifySamples(run, proof.rows, doc, assistant, now);
 }
 
@@ -57,9 +75,12 @@ async function abortable<T>(job: Promise<T>, signal: AbortSignal): Promise<T> {
 
 export class EvolverRuntime {
   constructor(readonly host: EvolverDeps) {}
+  readonly #calls = new SerialQueue();
+  readonly #waiting = new Map<string, "foreground" | "other_trial">();
   readonly controllers = new Map<string, AbortController>();
   closed = false;
   now = () => this.host.now?.() ?? Date.now();
+  waitingFor(id: string) { return this.#waiting.get(id); }
 
   commit<T>(fn: (snapshot: Snapshot) => T): Promise<T> {
     return this.host.getHarness().commit(async tx => {
@@ -82,32 +103,79 @@ export class EvolverRuntime {
     const rows = run.samples.length ? await this.host.ledger.sorterHistory({
       digestIds: run.samples.map(ref => ref.digestId), appIds: [run.scope.appId], limit: run.samples.length,
     }) : [];
-    const models = run.models && await this.host.resolveModels();
+    const models = run.models && await this.host.resolveModels(run.pinnedInstructions !== undefined);
     return { rows, models };
+  }
+
+  #assertRunning(current: EvolverRun, authorized: EvolverRun) {
+    if (this.closed || current.phase !== "running" || decisionProof(current) !== decisionProof(authorized)) throw stale();
+  }
+
+  // Wait outside the Harness transaction. Foreground work never waits for
+  // this queue, and waiting does not extend a trial's wall-clock deadline.
+  async #waitForIdle(id: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!this.host.isForegroundBusy?.()) return;
+    this.#waiting.set(id, "foreground");
+    try { do { await delay(250, undefined, { signal }); } while (this.host.isForegroundBusy()); }
+    finally { this.#waiting.delete(id); }
+  }
+
+  #enqueue(run: EvolverRun, request: Inference, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (this.#calls.pending) this.#waiting.set(run.id, "other_trial");
+    return abortable(this.#calls.run(() => {
+      this.#waiting.delete(run.id);
+      return this.#invoke(run, request, signal);
+    }), signal);
   }
 
   // Authorizations and charges are recorded before an outbound request. An
   // unacknowledged call stays in the budget even if it timed out or crashed.
-  async #invoke(run: EvolverRun, request: Inference, signal: AbortSignal) {
-    signal.throwIfAborted();
+  async #reserve(run: EvolverRun, request: Inference, signal: AbortSignal) {
+    await this.#waitForIdle(run.id, signal);
     const { role, policyVersion, digestId } = request, model = run.models![role];
+    if (!model || (run.pinnedInstructions !== undefined && role === "evolver")) throw stale();
     const proof = await abortable(this.evidence(run), signal);
-    const index = await this.commit(snapshot => {
+    return this.commit(snapshot => {
       const current = getRun(snapshot.doc, run.id);
       signal.throwIfAborted();
-      if (this.closed || current.phase !== "running" || current.revision !== run.revision) throw stale();
+      this.#assertRunning(current, run);
       verifyRun(current, snapshot, proof, this.now());
+      if (this.host.isForegroundBusy?.()) return;
       if (current.attempts.length >= current.scope.maxCalls) throw error("已达到本轮调用上限。");
+      if (current.scheduleId && remainingScheduledCalls(snapshot.doc, current.scheduleId, current.id) <= 0) {
+        throw error("周期复盘已达到累计调用上限。");
+      }
       const attempt: Attempt = { role, model, at: this.now() };
       if (policyVersion) attempt.policyVersion = policyVersion;
       if (digestId) attempt.digestId = digestId;
       current.attempts.push(attempt);
       return current.attempts.length - 1;
     });
+  }
+
+  async #invoke(run: EvolverRun, request: Inference, signal: AbortSignal) {
+    const role = request.role, model = run.models![role];
+    if (!model) throw stale();
+    let index: number | undefined;
+    do { index = await this.#reserve(run, request, signal); } while (index === undefined);
     signal.throwIfAborted();
     const userContent = this.host.redact(redactSensitiveText(redactSecrets(request.userContent)));
     const reply = await abortable(this.host.complete({
-      role, model, bindingKey: run.models!.bindingKey, signal,
+      role, model, bindingKey: run.models!.bindingKey, signal, pinnedTrial: run.pinnedInstructions !== undefined,
+      beforeSend: async () => {
+        // A conversation can start during provider setup or between retries.
+        while (this.host.isForegroundBusy?.()) {
+          await this.#waitForIdle(run.id, signal);
+          const proof = await abortable(this.evidence(run), signal);
+          const snapshot = await this.read();
+          const current = getRun(snapshot.doc, run.id);
+          this.#assertRunning(current, run);
+          verifyRun(current, snapshot, proof, this.now());
+        }
+        signal.throwIfAborted();
+      },
       systemPrompt: request.systemPrompt, userContent, maxTokens: request.maxTokens,
     }), signal);
     const actualModel = reply.model === model ? model : this.host.redact(reply.model).slice(0, 200);
@@ -132,12 +200,13 @@ export class EvolverRuntime {
     try {
       const proof = await abortable(this.evidence(run), signal);
       const cases = verifyRun(run, await this.read(), proof, this.now());
-      const result = await runExperiment(run.baseline, cases, q => this.#invoke(run, q, signal), this.host.redact);
+      const result = await runExperiment(run.baseline, cases, q => this.#enqueue(run, q, signal), this.host.redact,
+        run.replayOrder, run.pinnedInstructions);
       const finalProof = await abortable(this.evidence(run), signal);
       return await this.commit(snapshot => {
         const current = getRun(snapshot.doc, run.id);
         signal.throwIfAborted();
-        if (this.closed || current.phase !== "running" || current.revision !== run.revision) throw stale();
+        this.#assertRunning(current, run);
         verifyRun(current, snapshot, finalProof, this.now());
         const { reason, ...report } = result;
         Object.assign(current, plainJson(report));
@@ -150,13 +219,16 @@ export class EvolverRuntime {
         if (current.phase === "running") {
           const interrupted = signal.aborted || this.closed || !enabled(state);
           const reason = deadline.aborted ? "达到本轮时限，已停止。" :
-            interrupted ? "已中断，已发出的请求可能产生费用。" :
+            interrupted ? (current.attempts.length ? "已中断，已发出的请求可能产生费用。" : "已中断，尚未发出模型请求。") :
             isKuloHttpError(failure) && failure.code === "evolver_conflict" ? failure.message :
             "模型暂不可用或没有返回有效的分拣结果，本轮已停止。";
           transition(current, interrupted ? "interrupted" : "failed", this.now(), reason);
         }
         return plainJson(current);
       });
-    } finally { this.controllers.delete(run.id); }
+    } finally {
+      this.#waiting.delete(run.id);
+      this.controllers.delete(run.id);
+    }
   }
 }

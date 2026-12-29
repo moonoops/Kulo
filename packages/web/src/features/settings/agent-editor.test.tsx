@@ -10,13 +10,13 @@ import { chatModelPicker } from "./main-brain-provider-options";
 const dom = createDomHarness();
 const { mount, mockHttp, click, qa, q, field, fill, find, named, press } = dom;
 let AgentEditor: typeof import("./agent-editor").AgentEditor;
-let UserPreferencesModule: typeof import("./user-preferences-module").UserPreferencesModule;
+let BuiltinMemorySection: typeof import("./builtin-memory-section").BuiltinMemorySection;
 
 beforeAll(async () => {
   await dom.setup();
   vi.stubGlobal("Image", window.Image);
   ({ AgentEditor } = await import("./agent-editor"));
-  ({ UserPreferencesModule } = await import("./user-preferences-module"));
+  ({ BuiltinMemorySection } = await import("./builtin-memory-section"));
 });
 afterEach(async () => {
   await dom.cleanup();
@@ -342,14 +342,26 @@ describe("Agent settings", () => {
   });
 });
 
+const memoryOff = { enabled: false, revision: 1, clearTargetEpoch: 2, appliedClearEpoch: 2, engineEpoch: 1, clearedAt: null };
+
 describe("USER.md", () => {
-  it("loads and saves user preferences independently of identity settings", async () => {
+  afterEach(async () => {
+    // Let AppModal restore focus before the test document is removed.
+    await new Promise(requestAnimationFrame);
+  });
+
+  it("loads global user preferences only from the last memory row and saves it even when built-in memory is off", async () => {
     const calls = mockHttp({
       ["GET " + preferences]: prefs,
       ["PUT " + preferences]: { text: "简短回答", revision: 6 },
     });
     const dirty = vi.fn();
-    await mount(<UserPreferencesModule settings={makeSettings()} onSettingsUpdated={vi.fn()} onDirtyChange={dirty} />);
+    await mount(<BuiltinMemorySection initialState={memoryOff} onDirtyChange={dirty} />);
+    expect(calls).toHaveLength(0);
+    expect(textarea()).toBeNull();
+    expect(named("编辑用户全局偏好").closest(".kulo-settings-row")).toBe(q('[aria-label="记忆选项"]').lastElementChild);
+    await click("编辑用户全局偏好");
+    expect(q('[role="dialog"]').textContent).toContain("用户全局偏好（USER.md）");
     expect(textarea().value).toBe(prefs.text);
     expect(textarea().getAttribute("maxLength")).toBe("16000");
     await writeNote("简短回答");
@@ -357,12 +369,32 @@ describe("USER.md", () => {
     await click("保存");
     expect(calls[1].body).toEqual({ revision: 5, text: "简短回答" });
     expect(dirty).toHaveBeenLastCalledWith(false);
+    expect(q('[role="dialog"]')).toBeNull();
+  });
+
+  it("confirms dismissal of a draft and reads the latest version on reopen", async () => {
+    let latest = prefs;
+    const calls = mockHttp({ ["GET " + preferences]: () => latest });
+    await mount(<BuiltinMemorySection initialState={memoryOff} />);
+    await click("编辑用户全局偏好");
+    await writeNote("草稿");
+    await click("取消");
+    await click("继续编辑");
+    expect(textarea().value).toBe("草稿");
+    await click("关闭");
+    await click("放弃更改");
+    expect(textarea()).toBeNull();
+    latest = { revision: 6, text: "" };
+    await click("编辑用户全局偏好");
+    expect(textarea().value).toBe("");
+    expect(calls.map(call => call.method)).toEqual(["GET", "GET"]);
   });
 
   it("preserves a stale preference draft until explicit reload", async () => {
     let latest = prefs;
     mockHttp({ ["GET " + preferences]: () => latest, ["PUT " + preferences]: changed });
-    await mount(<UserPreferencesModule settings={makeSettings()} onSettingsUpdated={vi.fn()} />);
+    await mount(<BuiltinMemorySection initialState={memoryOff} />);
+    await click("编辑用户全局偏好");
     await writeNote("旧草稿");
     latest = { revision: 6, text: "刚保存的内容" };
     await click("保存");
@@ -370,21 +402,48 @@ describe("USER.md", () => {
     await click("重新加载");
     await click("取消", "button", q('[role="alertdialog"]'));
     expect(textarea().value).toBe("旧草稿");
+    const focus = vi.spyOn(textarea(), "focus");
     await click("重新加载");
     await click("重新加载", "button", q('[role="alertdialog"]'));
     expect(textarea().value).toBe(latest.text);
+    expect(focus).toHaveBeenCalled();
+  });
+
+  it("retries a failed read and keeps unsaved edits across disconnects and failed writes", async () => {
+    let readable = false, writable = false;
+    const calls = mockHttp({
+      ["GET " + preferences]: () => readable ? prefs : Response.json({ error: "无权读取" }, { status: 403 }),
+      ["PUT " + preferences]: () => writable ? { revision: 6, text: "新草稿" } : Response.json({ error: "写入失败" }, { status: 500 }),
+    });
+    const render = (connected: boolean) => mount(<BuiltinMemorySection connected={connected} initialState={memoryOff} />);
+    await render(true);
+    await click("编辑用户全局偏好");
+    expect(textarea()).toBeNull();
+    expect(q('[role="dialog"]').textContent).toContain("无权读取");
+    readable = true;
+    await click("重新加载");
+    await writeNote("新草稿");
+    await render(false);
+    expect(named("保存").hasAttribute("disabled")).toBe(true);
+    await render(true);
+    expect(textarea().value).toBe("新草稿");
+    await click("保存");
+    expect(q('[role="dialog"]').textContent).toContain("写入失败");
+    expect(textarea().value).toBe("新草稿");
+    writable = true;
+    await click("保存");
+    expect(calls.map(call => call.method)).toEqual(["GET", "GET", "PUT", "PUT"]);
+    expect(q('[role="dialog"]')).toBeNull();
   });
 });
 
 it("clears memories only after confirmation and refreshes agent revisions", async () => {
-  const { BuiltinMemorySection } = await import("./builtin-memory-section");
-  const state = { enabled: false, revision: 1, clearTargetEpoch: 2, appliedClearEpoch: 2, engineEpoch: 1, clearedAt: null };
-  const calls = mockHttp({ "POST /api/builtin-memory/clear": { ...state, revision: 2, clearTargetEpoch: 3 } });
+  const calls = mockHttp({ "POST /api/builtin-memory/clear": { ...memoryOff, revision: 2, clearTargetEpoch: 3 } });
   const reload = vi.fn();
   await mount(
     <CollaborationContext.Provider value={{ agents: [agent],
       available: true, editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(), reload }}>
-      <BuiltinMemorySection initialState={state} />
+      <BuiltinMemorySection initialState={memoryOff} />
     </CollaborationContext.Provider>,
   );
   await click("清除记忆");
@@ -448,6 +507,7 @@ describe("Kulo SOUL.md tab", () => {
     const backupId = "SOUL.md.20260101.bak";
     const calls = mockHttp({
       "GET /api/providers": { providers: [] },
+      "GET /api/assistant/background-model": { backgroundModel: { mode: "off", revision: 1, running: false } },
       "GET /api/soul?lang=zh-CN": {
         file: "SOUL.md", content: "current", exists: true, configured: true, version, lastBackup: { backupId },
       },
@@ -480,6 +540,7 @@ describe("Kulo SOUL.md tab", () => {
     };
     const calls = mockHttp({
       "GET /api/providers": { providers: [] },
+      "GET /api/assistant/background-model": { backgroundModel: { mode: "off", revision: 1, running: false } },
       "GET /api/soul?lang=zh-CN": {
         file: "SOUL.md", content: initialSoul, exists: true, configured: true,
         version: { directoryRevision: 1, sha256: "abc" }, lastBackup: null,

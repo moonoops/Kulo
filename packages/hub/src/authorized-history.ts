@@ -4,6 +4,9 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { LiveDoc, type ConversationId, type EntryId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { currentText, readPage } from "./authorized-history-turns.js";
+import { factsHint, historyTime, historyZone, publicationWindow } from "./authorized-history-facts.js";
+import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
+import { workspaceTopic } from "./workspace-topic.js";
 import {
   authorizedTurn, choices, conflict, denied, historyAccess, historyView, invalid, signature, sourceBinding, updateHistoryBoundary,
   type AuthorizedText, type HistoryAccess, type HistoryAccessDeps, type HistorySourceAccess,
@@ -12,9 +15,11 @@ import { AuthorizedHistoryIndex, type HistoryCandidate, type PendingHistoryChunk
 import { extractRawUserQuery, MemoryContextEntry } from "./builtin-memory-entries.js";
 import { noRequestedQuote, quoteContext, requestedQuoteNote, requestedQuoteSources, requestedQuoteSubject } from "./authorized-history-request.js";
 import { SerialQueue } from "./core/json-store.js";
+import { currentReviewGrant, readObservation, reviewOrigin, type ConfirmObservation, type ObservationDecision } from "./evolver-observation.js";
 import { compact } from "./core/validation.js";
 import { asksAboutHistory, hasSemanticRecallCue, historyQuery, isOnlyQuestion, naturalHistorySearch } from "./history-relevance.js";
 import { declinesHistory, historyQuestions, questionMatch } from "./history-questions.js";
+import type { HistoryOmission } from "./recall-observation.js";
 import { HistorySearchCoverage, promoteUnseen, restoreSearchOrder } from "./history-search-coverage.js";
 import { firstMatchOffset, historyExcerptLength, normalizeHistory, pickBestWindowTurn, queryTokensForWindow, rareHistoryTerms, sliceSpeakerSafeExcerpt } from "./history-ranking.js";
 import type { RawRagHistoryCandidateInput } from "./rawrag-service.js";
@@ -247,7 +252,7 @@ export class AuthorizedHistory {
   }
   /** One-turn evidence only. Never copy an excerpt into durable preferences or chat history. */
   async evidence(caller: number, target: number, raw: string, expired: () => boolean, ctx: Context = BG,
-    visibleEntryIds?: ReadonlySet<number>) {
+    visibleEntryIds?: ReadonlySet<number>, omit?: (reason: HistoryOmission) => void) {
     if (expired() || !this.#d.active() || this.#d.paused?.() || raw.length > 4096 || declinesHistory(raw)) return;
     const requested = requestedQuoteSubject(raw);
     const questions = !requested && !this.#error ? historyQuestions(raw) : undefined;
@@ -260,7 +265,8 @@ export class AuthorizedHistory {
     if (!precheck && !query && !useRawRag) return;
     const prep = await this.#tx(async (tx, access) => {
       const here = access.allowed.get(caller);
-      if (!here || here.topic.archived || access.consent?.disabled || expired()) return;
+      if (!here || here.topic.archived || access.consent?.disabled) { omit?.("withheld"); return; }
+      if (expired()) return;
       const input = await tx.entry(target as EntryId);
       if (!input || !authorizedTurn(access, here, [input]).some(s => s.role === "user") || expired()) return;
       if (requested && (here.topic.id !== "root" || extractRawUserQuery(input) !== raw)) return;
@@ -298,11 +304,12 @@ export class AuthorizedHistory {
     if ((!hits.length && !requested && !questions) || expired()) return;
     return this.#tx(async (tx, access) => {
       const here = access.allowed.get(caller);
-      if (!here || here.topic.archived || access.consent?.disabled || expired()) return;
+      if (!here || here.topic.archived || access.consent?.disabled) { omit?.("withheld"); return; }
+      if (expired()) return;
       const scope: P.MemoryHistoryScope = questions ? "conversation" : here.scope === null ? "personal" : "project";
-      if (scope !== prep.scope) return;
+      if (scope !== prep.scope) { omit?.("withheld"); return; }
       const view = historyView(access, caller, scope, prep.purpose);
-      if (view.key !== prep.key) return;
+      if (view.key !== prep.key) { omit?.("withheld"); return; }
       if (questions) {
         const input = await tx.entry(target as EntryId);
         if (!input || extractRawUserQuery(input) !== raw || !authorizedTurn(access, here, [input]).some(s => s.role === "user")) return;
@@ -358,7 +365,11 @@ export class AuthorizedHistory {
       }
       if (expired() || !this.#d.active() || this.#d.paused?.()) return;
       const english = !/\p{Script=Han}/u.test(raw);
-      if (!collected.length) return requested ? noRequestedQuote(english) : undefined;
+      if (!collected.length) {
+        if (!requested) return;
+        omit?.("notice");
+        return noRequestedQuote(english);
+      }
       if (requested) {
         const groups = [...new Set(collected.map(c => c.hit.cid))];
         collected.sort((a, b) => groups.indexOf(a.hit.cid) - groups.indexOf(b.hit.cid) || a.item.createdAt - b.item.createdAt || a.item.id - b.item.id);
@@ -401,12 +412,31 @@ export class AuthorizedHistory {
       return frame + end;
     }, ctx);
   }
+  /** Caller and boundary come from the active tool run. Never accept a target conversation or entry from the model. */
+  async conversationFacts(caller: number, before: number, limit = 8, ctx: Context = BG) {
+    if (!uint(caller, 1) || !uint(before, 1) || !uint(limit, 1, 20)) invalid();
+    return this.#tx(async (tx, access) => {
+      const topic = workspaceTopic(access.state, caller), start = await tx.entry(before as EntryId);
+      const publicId = access.state.workspaceLanes?.[caller]?.groupCid ?? caller;
+      if (!topic || topic.deletedAt != null || topic.archived || topic.conversationId !== publicId ||
+        !start || start.conversationId !== caller || !isNaturalForegroundUserTurnEntries([start]) || access.memory.unverifiedReplica) denied();
+      if (!access.active || access.consent?.disabled) return {
+        result: { timeZone: historyZone(), current: "running", factCoverage: { window: "current_only" },
+          hint: "历史读取关闭。只能确认当前请求正在处理，未查询此前记录。" },
+      };
+      const { here, run, key } = historyView(access, caller, "conversation", "search");
+      const window = await publicationWindow(tx, access, here, run ? Math.min(before, run.sourceEntryId) : before, limit);
+      if (!this.isActive()) denied();
+      return { result: { ...window, hint: factsHint }, grant: key };
+    }, ctx);
+  }
   /** The caller supplies the authenticated turn boundary. Never infer one from a model argument. */
-  async recent(caller: number, beforeEntryId: number, limit = 8, ctx: Context = BG): Promise<P.MemoryHistoryResult> {
+  async recent(caller: number, beforeEntryId: number, limit = 8, ctx: Context = BG, bind?: (key: string) => void):
+    Promise<P.MemoryHistoryResult & Awaited<ReturnType<typeof publicationWindow>>> {
     if (!uint(caller, 1) || !uint(beforeEntryId, 1) || !uint(limit, 1, 20)) invalid();
     return this.#tx(async (tx, access) => {
       const scope = "conversation" as const;
-      const { here, readers, run } = historyView(access, caller, scope, "search");
+      const { here, readers, run, key } = historyView(access, caller, scope, "search");
       // The lane input was written later than the public message. The caller
       // must not see the current request or later group turns in this recap.
       if (run) beforeEntryId = Math.min(beforeEntryId, run.sourceEntryId);
@@ -419,6 +449,7 @@ export class AuthorizedHistory {
       if (pending) this.schedule(here.cid);
       const excluded = Number((!here.selected && here.grant.through > here.grant.floor) || !!here.grant.gaps?.length);
       const matches: P.MemoryHistoryMatch[] = [];
+      const refs = new Map<number, string>();
       const binding = quoteOnlyPolicy(policy(access, here, here, scope, readers[0]!));
       for (const hit of hits.reverse()) {
         ctx.abortSignal?.throwIfAborted();
@@ -426,14 +457,18 @@ export class AuthorizedHistory {
         if (!item || item.end >= beforeEntryId) continue;
         const { excerpt, offset } = sliceSpeakerSafeExcerpt(item.text, 0, 600, false, true);
         const ref = this.#index.link(hit, here.cid, scope, binding, offset);
-        matches.push(compact({ ref, citation: citation(ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
+        refs.set(item.id, ref);
+        matches.push(compact({ ref, citation: citation(ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt), localTime: historyTime(item.createdAt),
           offset, excerpt, totalLength: item.text.length, source: provenance(access, here, item) }));
       }
+      const window = await publicationWindow(tx, access, here, beforeEntryId, limit, refs);
       if (!this.isActive()) denied();
+      bind?.(key);
       return {
+        ...window,
         matches, coverage: { scope, eligible: 1, indexed: pending ? 0 : 1, pending, excluded },
-        hint: "仅当前会话本轮之前可读的近期消息，按时间正序。原话仅供参考，区分发言人，按需用 ref 读全文。"
-          + (pending ? "部分消息尚未索引，说明缺口，本轮勿重查。" : "") + (excluded ? "部分记录未授权。" : ""),
+        hint: "matches 按可引用消息计，按时间正序。原话仅供参考，区分发言人，按需用 ref 读全文。" + factsHint
+          + (pending ? "部分消息尚未索引，仅影响原话覆盖，本轮勿重查。" : "") + (excluded ? "部分记录未授权。" : ""),
       };
     }, ctx);
   }
@@ -817,8 +852,26 @@ export class AuthorizedHistory {
     const item = await currentText(tx, access, source, link) ?? denied();
     return { link, source, item, withContext };
   }
-  validateReferences(caller: number, refs: ReadonlySet<string>, ctx: Context) {
+  async observeForEvolver(caller: number, first: number, days: number, confirm: ConfirmObservation, includeDeliveryReplies = false) {
+    if (!uint(first, 1) || !uint(days, 1, 365) || typeof includeDeliveryReplies !== "boolean" || !this.isActive()) denied();
+    const { grant, destination } = await this.#tx((tx, access) => reviewOrigin(tx, access, caller, first, includeDeliveryReplies));
+    const until = Date.now();
+    const d: ObservationDecision = { kind: "observation", sourceEntryId: first, grant, days, until, expiresAt: until + 120_000 };
+    if (includeDeliveryReplies) d.includeDeliveryReplies = true;
+    if (!await confirm(d, destination)) return { result: { status: "not_authorized", hint: "未获许可，没有查询。不要重复申请。" } };
+    if (!this.isActive()) denied();
+    return this.#tx((tx, access) => readObservation(tx, access, caller, d));
+  }
+  async assertObservation(tx: Tx, caller: number, grant: string) {
+    if (!this.isActive() || !grant.startsWith("observe:") || await currentReviewGrant(tx, await historyAccess(tx, this.#d), caller, grant) !== grant) denied();
+  }
+  validateReferences(caller: number, refs: ReadonlySet<string>, ctx: Context, grants?: ReadonlySet<string>) {
     return this.#tx(async (tx, access) => {
+      for (const key of grants ?? []) {
+        const current = key.startsWith("observe:") ? await currentReviewGrant(tx, access, caller, key)
+          : historyView(access, caller, "conversation", "search").key;
+        if (key !== current || !this.isActive()) denied();
+      }
       for (const ref of refs) await this.#authorizedLink(tx, access, ref, caller);
     }, ctx);
   }

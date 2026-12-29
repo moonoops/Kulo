@@ -16,7 +16,7 @@ export type {
 export const KULO_VERSION = "0.2.0";
 
 export type ActionConfirmationKind =
-  | "customization_validate" | "external_permission" | "staged_apply"
+  | "customization_validate" | "settings_update" | "external_permission" | "staged_apply"
   | "host_action" | "ticket_decision" | "computer_handoff";
 
 export type BuiltinThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -97,6 +97,8 @@ export interface EnvNodeDescriptor extends DeviceTransport {
   listenPort?: number; publicIps?: string[]; mobileSpkiSHA256?: string;
   standbyPublicKey?: string; identityPublicKey?: string; clusterEpoch?: number;
   kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
+  headlessReceipt?: import("./release-updates.js").HeadlessReleaseReceipt;
+  macInventoryHash?: string;
 }
 
 export interface ChatAttachment {
@@ -128,7 +130,7 @@ export interface ChatDisplayItem {
   author?: import("./collaboration.js").WorkspaceAuthor;
   /** Execution that published this group reply. Stable across stream promotion. */
   workspaceTurnId?: string;
-  /** Original user message in the public discussion, never an internal execution id. */
+  /** Visible user message for a discussion reply or a resumed direct reply. */
   workspaceSourceMessageId?: number;
   workspaceMentions?: Array<{ id: string; name: string; start: number; end: number }>;
   id: number; responseId?: number; requestId?: string; submissionId?: number;
@@ -143,7 +145,9 @@ export interface ChatDisplayItem {
     id: string; name: string; argsSummary: string; actionSummary?: string; actionMeta?: ToolActionMeta;
     result?: { text: string; isError: boolean; createdAt?: number; truncated?: boolean };
   }>;
-  dispatch?: DispatchCardMeta; meta?: Record<string, unknown>;
+  dispatch?: DispatchCardMeta;
+  /** Hub failure notes use the structured fields in ReplyFailureMeta. */
+  meta?: Record<string, unknown>;
 }
 
 export interface LiveStreamState {
@@ -157,7 +161,10 @@ export interface LiveStreamState {
   busy: boolean; responseId?: number; streamingText?: string; streamingThinking?: string;
   activeTools: Array<{ callId: string; name: string; outputTail?: string; actionMeta?: ToolActionMeta }>;
   queuedCount: number; retrying?: { attempt: number; at: number };
-  runFailure?: { taskId?: number; reason: string; detail?: string; provider?: string };
+  runFailure?: {
+    taskId?: number; reason: string; detail?: string; provider?: string;
+    stage?: string; sourceMessageId?: number; noticeId?: number;
+  };
   context?: LiveContextState;
 }
 
@@ -200,6 +207,20 @@ export const normalizeKuloLanguage = (value: unknown): KuloLanguage | undefined 
 
 export const KULO_AVATAR_UPLOAD_RE = /^\/api\/uploads\/(att_[a-z0-9_]{6,48})$/;
 export const KULO_AVATAR_PRESET_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const KULO_PICKER_CAT_IDS = ["sunglasses", "programmer", "headphones", "hat-scarf", "beanie"] as const;
+
+/** Normalize only the offered choices. A saved hoodie or retired pose keeps its original ID. */
+export function normalizeKuloPickerCatIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [...KULO_PICKER_CAT_IDS];
+  const remaining = new Set<string>(KULO_PICKER_CAT_IDS);
+  const picked: string[] = [];
+  for (const raw of value) {
+    const id = raw === "hoodie" ? "beanie" : raw;
+    if (typeof id === "string" && remaining.delete(id)) picked.push(id);
+  }
+  return picked.length ? picked : [...KULO_PICKER_CAT_IDS];
+}
+
 export const MAX_KULO_CUSTOM_AVATARS = 8;
 export const isKuloUploadedAvatarUrl = (value: unknown): value is string =>
   typeof value === "string" && KULO_AVATAR_UPLOAD_RE.test(value);

@@ -9,6 +9,17 @@ const DEFAULT_MAC_TEAM_ID = "6R3VSV5MYW";
 
 const SEMVER_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
+// Publishing runs without installed dependencies. Keep the signed fields in sync with validateMacReleaseHealth.
+function validateMacHealth(value, version, sha256) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 4 ||
+      !["formatVersion", "version", "archiveSha256", "inventoryHash"].every(k => Object.hasOwn(value, k)) ||
+      value.formatVersion !== 1 || value.version !== version || value.archiveSha256 !== sha256 ||
+      typeof value.inventoryHash !== "string" || !/^[0-9a-f]{64}$/.test(value.inventoryHash)) {
+    throw new Error("未找到与此 macOS 更新包匹配的对话验证结果，已停止生成更新清单。");
+  }
+  return { formatVersion: 1, version, archiveSha256: sha256, inventoryHash: value.inventoryHash };
+}
+
 export function compareTagSemver(a, b) {
   const ma = SEMVER_RE.exec(String(a ?? "").trim());
   const mb = SEMVER_RE.exec(String(b ?? "").trim());
@@ -36,7 +47,8 @@ export function compareTagSemver(a, b) {
 }
 
 export function classifyReleaseArtifact(name) {
-  if (/^Kulo-[^-]+-darwin-arm64\.zip$/.test(name)) {
+  const macZip = /^Kulo-(.+)-darwin-arm64\.zip$/.exec(name);
+  if (macZip && SEMVER_RE.test(macZip[1])) {
     return { target: "darwin-arm64-app-zip", platform: "darwin", arch: "arm64", kind: "app-zip" };
   }
   if (/^Kulo-[^-]+-darwin-arm64\.dmg$/.test(name)) {
@@ -66,7 +78,7 @@ export function classifyReleaseArtifact(name) {
   return null;
 }
 
-export function buildReleaseFeed({ dir, tag, repo = DEFAULT_REPO, r2PublicUrl, minDataVersion, notes, publishedAt }) {
+export function buildReleaseFeed({ dir, tag, repo = DEFAULT_REPO, r2PublicUrl, minDataVersion, notes, publishedAt, macHealth }) {
   const version = String(tag).trim().replace(/^v/, "");
   if (!SEMVER_RE.test(version)) throw new Error(`无效的发布版本标签：${tag}`);
   const r2Base = r2PublicUrl ? String(r2PublicUrl).replace(/\/+$/, "") : "";
@@ -76,6 +88,8 @@ export function buildReleaseFeed({ dir, tag, repo = DEFAULT_REPO, r2PublicUrl, m
     .filter((f) => !f.endsWith(".sha256") && f !== "latest.json" && f !== "latest.json.sig" && f !== "runtime-catalog.json" && f !== "runtime-catalog.json.sig")
     .sort();
 
+  const expectedMacZipName = `Kulo-${version}-darwin-arm64.zip`;
+  let matchedMacZip = false;
   const artifacts = [];
   const legacyEntries = [];
   for (const name of names) {
@@ -90,7 +104,17 @@ export function buildReleaseFeed({ dir, tag, repo = DEFAULT_REPO, r2PublicUrl, m
     const urls = [];
     if (r2Base) urls.push(`${r2Base}/releases/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`);
     urls.push(`${ghBase}/${encodeURIComponent(name)}`);
-    artifacts.push({ ...meta, name, size: bytes.byteLength, sha256, urls });
+    const artifact = { ...meta, name, size: bytes.byteLength, sha256, urls };
+    if (meta.kind === "app-zip") {
+      if (name !== expectedMacZipName) throw new Error("macOS 更新包文件名与发布版本不匹配。");
+      artifact.macHealth = validateMacHealth(macHealth, version, sha256);
+      matchedMacZip = true;
+    }
+    artifacts.push(artifact);
+  }
+
+  if (macHealth !== undefined && !matchedMacZip) {
+    throw new Error("提供了 macOS 发布健康证明，但未找到对应的 darwin-arm64 更新压缩包。");
   }
 
   const nowIso = publishedAt ?? new Date().toISOString();
@@ -174,10 +198,17 @@ if (isDirect) {
     const keyId = (parseArg(argv, "--key-id") ?? process.env.KULO_RELEASE_KEY_ID ?? "default").trim();
     const privKey = process.env.KULO_RELEASE_SIGNING_KEY?.trim();
     if (!tag) throw new Error("缺少 --tag 或 RELEASE_TAG。");
+    let macHealth;
+    const raw = process.env.KULO_MAC_HEALTH?.trim();
+    if (raw) {
+      try { macHealth = JSON.parse(raw); }
+      catch { throw new Error("macOS 更新包的对话验证结果格式无效。"); }
+    }
     fs.mkdirSync(dir, { recursive: true });
     const { feed, catalog } = buildReleaseFeed({
       dir, tag, repo, r2PublicUrl: r2PublicUrl || undefined,
       minDataVersion: minDataVersion ? Number(minDataVersion) : undefined,
+      macHealth,
     });
     const feedText = JSON.stringify(feed, null, 2) + "\n";
     const catalogText = JSON.stringify(catalog, null, 2) + "\n";

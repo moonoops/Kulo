@@ -15,6 +15,7 @@ export interface DeliveryIntent {
   id: string; key: string; fingerprint: string; action: ReliableClientMessage["type"] | "ticket.resume_override";
   topicId?: string; legacyKey: string; legacyFingerprint: string; replayed?: boolean;
   expectedWorkspaceTurnId?: string;
+  retryOf?: Extract<ReliableClientMessage, { type: "chat.retry" }>["retryOf"];
 }
 export type DeliveryReceiptIdentity = Pick<DeliveryIntent, "key" | "fingerprint" | "action">;
 export type DeliveryReceipt = JsonObject & {
@@ -66,6 +67,7 @@ export function clientDeliveryIntent(m: ReliableClientMessage, principalId = "lo
     id, key: deliveryReceiptKey(id), fingerprint: sha(canonical({ principalId, payload: pay })), action: m.type,
     ...(isChat ? { topicId: m.topicId || "root" } : {}),
     ...((m.type === "chat.abort" || m.type === "chat.retry") && m.expectedWorkspaceTurnId ? { expectedWorkspaceTurnId: m.expectedWorkspaceTurnId } : {}),
+    ...(m.type === "chat.retry" && m.retryOf ? { retryOf: { ...m.retryOf } } : {}),
     legacyKey: sha(JSON.stringify([principalId, id])), legacyFingerprint: sha(canonical(pay)),
   };
 }
@@ -98,6 +100,13 @@ export function validateReliableClientMessage(m: ReliableClientMessage): void {
           Number.isSafeInteger(x.start) && Number.isSafeInteger(x.end) && x.start >= 0 && x.end > x.start && x.end <= m.content?.length))) inv();
   }
   if ("expectedWorkspaceTurnId" in m && m.expectedWorkspaceTurnId !== undefined && (!validId(m.expectedWorkspaceTurnId) || !validId(m.requestId))) inv();
+  if (m.type === "chat.retry" && m.retryOf !== undefined) {
+    const target = m.retryOf;
+    if (!isRecord(target) || !validId(m.requestId) || !m.expectedConversationId || m.expectedWorkspaceTurnId !== undefined
+      || !Number.isSafeInteger(target.sourceMessageId) || target.sourceMessageId < 1
+      || !Number.isSafeInteger(target.failureTaskId) || target.failureTaskId < 1
+      || Object.keys(target).some(key => key !== "sourceMessageId" && key !== "failureTaskId")) inv();
+  }
   if ("ticketId" in m && !validId(m.ticketId)) inv();
   if ("attachments" in m && m.attachments !== undefined && (!Array.isArray(m.attachments) || m.attachments.length > 16)) inv();
   if (m.type === "chat.send" || m.type === "ticket.steer") assertValidReplyReference(m.replyTo);

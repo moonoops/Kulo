@@ -16,15 +16,22 @@ import { isExternalAgentRequest } from "../packages/env/src/external-agents.js";
 import { createCodexHubFixture } from "./helpers/acp-harness.js";
 import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { allToolResultsText, collectContextTools, createHubFixture, extractSystemText, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
-import { waitFor } from "./helpers/temp-env.js";
+import { useTempDir, waitFor } from "./helpers/temp-env.js";
+
+const owner = vi.hoisted(() => vi.fn(async (_review: { diff: string; scope: { operation: string; sourceDigest: string } }) => true));
+vi.mock("../packages/hub/src/customization-owner.js", () => ({ desktopReviewOwner: () => owner }));
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 type Hub = HubFixture["hub"];
 const models = [{ id: "test-model" }, { id: "member-api" }];
 const assistant = { defaultModel: "member-api", defaultProvider: "openai", thinkingLevel: "off" as const };
-async function fixture() {
+async function fixture(host?: "desktop" | "headless") {
   const fx = await createHubFixture({
-    config: { model: { subscriptionModels: { openai: models } } }, scripted: { models }, respond: () => "done",
+    config: {
+      ...(host === "desktop" ? { customization: { trustedRoot: useTempDir(), appRoot: useTempDir(), dataDir: useTempDir(), nodePath: process.execPath } } : {}),
+      ...(host === "headless" ? { managedProgramPaths: [useTempDir()] } : {}),
+      model: { subscriptionModels: { openai: models } },
+    }, scripted: { models }, respond: () => "done",
   });
   const { hub } = fx;
   vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
@@ -254,21 +261,58 @@ describe("specialist request scope and decisions", () => {
 });
 
 describe("background access and intake", () => {
+  it("keeps a headless offer off without independent owner verification and still allows rejection", async () => {
+    const { hub, scripted } = await fixture("headless");
+    await expect(hub.ambientModel.completeZeroToolJson(background)).rejects.toThrow();
+    const card = await vi.waitFor(() => ready(hub, hub.rootConversation.id, "后台"));
+    await expect(hub.submitUiAction(command(card))).rejects.toMatchObject({ code: "decision_owner_unavailable" });
+    await hub.submitUiAction(command(card, "拒绝"));
+    expect((await hub.harness.snapshot(AssistantDoc, BG))?.backgroundModel).toMatchObject({ mode: "off", consent: "declined" });
+    expect(scripted.calls).toHaveLength(0);
+  });
+
+  it("keeps a desktop background offer off after cancellation and honors rejection during identity review", async () => {
+    owner.mockReset();
+    const { hub, scripted } = await fixture("desktop");
+    const ask = () => hub.ambientModel.completeZeroToolJson(background);
+    await expect(ask()).rejects.toThrow();
+    const card = await vi.waitFor(() => ready(hub, hub.rootConversation.id, "后台"));
+    owner.mockResolvedValueOnce(false);
+    await expect(hub.submitUiAction(command(card))).rejects.toMatchObject({ code: "decision_owner_cancelled" });
+    expect(owner.mock.calls[0]![0]).toMatchObject({ scope: { operation: "background" }, diff: expect.stringContaining("openai") });
+    await expect(ask()).rejects.toThrow();
+    owner.mockImplementationOnce(async () => {
+      await hub.submitUiAction(command(card, "拒绝"));
+      return true;
+    });
+    await expect(hub.submitUiAction(command(card))).rejects.toMatchObject({ code: "ui_revision_conflict" });
+    expect((await hub.harness.snapshot(AssistantDoc, BG))?.backgroundModel).toMatchObject({ mode: "off", consent: "declined" });
+    expect(owner).toHaveBeenCalledTimes(2);
+    expect(scripted.calls).toHaveLength(0);
+  });
   it("invalidates the old offer across restore and requires a fresh decision before any model call", async () => {
-    const { hub, scripted } = await fixture();
+    owner.mockReset();
+    const { hub, scripted } = await fixture("desktop");
     const cid = hub.rootConversation.id;
     const ask = async () => {
       await expect(hub.ambientModel.completeZeroToolJson(background)).rejects.toThrow();
       return vi.waitFor(() => ready(hub, cid, "后台"), { timeout: 3000 });
     };
     const before = await ask();
+    expect(before.title).toContain("潜意识模型");
+    expect(JSON.stringify(before)).not.toContain("Orchestrator");
     await hub._rt.specialists.cards.invalidateGrants();
     await expect(hub.submitUiAction(command(before))).rejects.toThrow();
     const after = await ask();
     expect(after.cardId).not.toEqual(before.cardId);
     const scope = () => hub.harness.commit(restorationScope, BG);
     const off = await scope();
-    await hub.submitUiAction(command(after));
+    expect(owner).not.toHaveBeenCalled();
+    const fresh = command(after);
+    await hub.submitUiAction(fresh);
+    await hub.submitUiAction(fresh);
+    expect(owner).toHaveBeenCalledTimes(1);
+    expect(owner.mock.calls[0]![0].diff).toContain("test-model");
     expect(await scope()).not.toEqual(off);
     expect(scripted.calls).toHaveLength(0);
     expect(await hub.ambientModel.completeZeroToolJson(background)).toBe("done");
@@ -280,7 +324,7 @@ describe("background access and intake", () => {
     await hub.harness.commit(async tx => {
       const doc = await tx.doc(AssistantDoc);
       await storeBackground(tx, { mode: "kulo-provider", providerId: "kulo-gateway", modelId: "demo",
-        revision: doc.backgroundModel.revision + 1 });
+        revision: doc.backgroundModel.revision + 1 }, selection => hub.collaboration.pinLegacyBackground(tx, selection));
     }, BG);
     const cfg = (await hub.harness.snapshot(KuloSettingsDoc, BG))!;
     const saved = (await hub.harness.snapshot(AssistantDoc, BG))!.backgroundModel;

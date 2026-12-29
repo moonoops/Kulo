@@ -384,6 +384,13 @@ export async function checkForReleaseUpdate(opts: {
       incompatibleReason: `v${feed.version} 暂未提供 ${opts.target} 安装包。`,
     };
   }
+  if (opts.installKind === "mac-bundle" && !artifact.macHealth) {
+    return {
+      upToDate: false, currentVersion: opts.currentVersion, target: opts.target, installKind: opts.installKind,
+      feedUrl, feed, artifact,
+      incompatibleReason: "此 macOS 版本缺少更新前的对话验证结果，已保留当前版本。",
+    };
+  }
   return {
     upToDate: false,
     currentVersion: opts.currentVersion,

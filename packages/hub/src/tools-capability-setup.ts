@@ -6,21 +6,22 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { arr, num, oneOf, opt, str, type Properties } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import type { KuloCapabilities } from "./capabilities.js";
-import { assertAllowedKeys, kset, parseSafeJsonObject, safeInt, vals } from "./capability-helpers.js";
+import { assertAllowedKeys, kset, parseSafeJsonObject, validateImageRoutingRules, validateImageRoutingShape, vals } from "./capability-helpers.js";
 import { DEFAULT_CONTEXT_WINDOW } from "./config.js";
 import {
   defineJsonTool, jsonToolResult, optBool, optNum, optStr, optStrArr,
-  rawToolResult, reqStr, safeJsonParse, strEnum, toolErrorResult, toolObj,
+  rawToolResult, reqStr, strEnum, toolErrorResult, toolObj,
 } from "./core/tool-helpers.js";
 import { isRecord } from "./core/validation.js";
-import { CustomizationError } from "./customization-source.js";
-import type { CustomizationCaller, KuloCustomizationService } from "./customization.js";
+import { runCustomizationRequest, type CustomizationToolsHost } from "./customization-request.js";
+import { specialistSource } from "./specialist-source.js";
 import { writeExecutionFile } from "./execution-files.js";
-import type { KuloImageConfiguration } from "./image-configuration.js";
+import { validateImageDraft, type KuloImageConfiguration } from "./image-configuration.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { ProjectError, type ProjectHistoryMatch, type ProjectPatch, type RemoveProjectResult } from "./projects.js";
 import { APPEARANCE_CUSTOMIZATION_GUIDE } from "./prompts/surfaces.js";
 import { SettingsAssistantDoc, type SettingsAssistant, type WorkspaceUndoSupport } from "./settings-assistant.js";
+import { applySkillReview, bindSkillReview } from "./settings-assistant-skills.js";
 import { isMainOrchestratorApi, settingsTopicId } from "./settings-doc.js";
 import { SkillError, type KuloSkills, type SkillRuntimeContext } from "./skills.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
@@ -31,11 +32,6 @@ interface SetupHost {
   projects: { list(): Promise<P.ProjectView[]> }; envManager: { listEnvs(): P.EnvNodeDescriptor[] };
   getCapabilitiesSnapshot(clientId?: string): Promise<P.CapabilitiesWorkspaceSnapshot>;
   listProviders(): Promise<P.ProviderCatalogItem[]>;
-}
-export interface CustomizationToolsHost {
-  service: () => KuloCustomizationService | Promise<KuloCustomizationService>;
-  caller: (api: { conversationId: unknown; callId: string }) => CustomizationCaller | Promise<CustomizationCaller>;
-  confirmValidate?: (sessionId: string, api: { conversationId: unknown; callId: string }, caller: CustomizationCaller, service: KuloCustomizationService) => Promise<Record<string, unknown> | undefined>;
 }
 export interface AppearanceCustomizationHost {
   read: () => Promise<P.AppearanceCustomization | null>;
@@ -89,6 +85,12 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
     throw new Error("请先读取能力与技能目录再修改。");
   })();
   const act = (...args: Parameters<SettingsAssistant["workspaceAction"]>) => get().settingsAssistant.workspaceAction(...args);
+  const propose = (commandId: string, operation: object, title: string, changes: string[], revision: number,
+    run: (checkAuthority: () => void) => Promise<unknown>, undo?: WorkspaceUndoSupport) =>
+    get().settingsAssistant.proposeWorkspace({ commandId, operation, title, changes, revision, run, undo });
+  const configLines = (config: object) => Object.entries(config)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key} · ${JSON.stringify(value)}`);
 
   const makeUndo = async (
     kind: "capability" | "skill", id: string, expRev: number, cmdId: string,
@@ -176,35 +178,52 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
           await readCatalog(),
         )),
       tool("kulo_capability_configure",
-        "Add/update media capability (`config` JSON; never raw keys; pass same-origin `credentialProviderId` or `null`).", { config: reqStr() },
+        "Propose media capability settings for user review (`config` JSON; never raw keys; use same-origin `credentialProviderId` or `null`).", { config: reqStr() },
         async ({ config }, api) => {
           await ctx();
           const val = parseSafeJsonObject(config, 48_000, () => failErr("配置无效或过长。"), false);
           assertAllowedKeys(val, CFG_KEYS, () => failErr("配置字段无效；凭证必须使用专用输入。"));
+          validateImageDraft(val);
           const prev = await obs(), id = typeof val.id === "string" ? val.id : undefined;
           if (id && prev.capabilities[id] === undefined) throw new Error("请先读取目标能力。");
           const undo = id ? await makeUndo("capability", id, prev.capabilities[id]!, api.callId) : undefined;
           const expectedRevision = undo?.before.kind === "capability" ? undo.before.capability.revision : id ? prev.capabilities[id] : undefined;
-          return act(api.callId, id ? "更新能力" : "添加能力", [String(val.name ?? "能力")], async () => {
+          return propose(api.callId, { configure: val }, id ? "更新能力" : "添加能力", configLines(val), prev.capabilityRevision, async checkAuthority => {
             const client = await ctx(), h = get();
+            if ((await h.capabilities.snapshot()).revision !== prev.capabilityRevision) throw new Error("能力目录已更新，请重新读取。");
+            checkAuthority();
             const draft = await h.imageConfiguration.updateDraft({
               clientId: client.clientId, expectedRevision: prev.imageDraftRevision ?? 0,
               config: { ...val, ...(id ? { expectedRevision } : {}) } as unknown as P.ImageCapabilityConfiguration,
             });
+            checkAuthority();
             return h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision: draft.revision, commandId: api.callId });
-          }, undefined, undo);
+          }, undo);
         }),
       tool("kulo_image_models_discover", "Discover candidate image models from reusable API connections. 关键词：探测图像模型 发现画图模型列表",
         { provider_ids: optStrArr() },
         async ({ provider_ids }, api, c) => withCtrl(api, c, ["kulo_image_models_import"], await get().imageConfiguration.discover((await ctx()).clientId, provider_ids)), true),
-      tool("kulo_image_models_import", "Import selected candidate image models. 关键词：导入生图模型 添加选中图片模型",
+      tool("kulo_image_models_import", "Propose importing selected image models. 关键词：导入生图模型 添加选中图片模型",
         { discovery_id: reqStr(), candidate_ids: arr(str()), allow_task_generation: optBool() },
         async ({ discovery_id, candidate_ids, allow_task_generation }, api) => {
-          const client = await ctx();
-          return act(api.callId, "添加图像模型", candidate_ids, () => get().imageConfiguration.importModels({
-            clientId: client.clientId, discoveryId: discovery_id, candidateIds: candidate_ids,
-            commandId: api.callId, allowTaskGeneration: allow_task_generation,
-          }));
+          const client = await ctx(), h = get(), ids = [...candidate_ids] as string[];
+          const { discovery } = await h.imageConfiguration.workspace(client.clientId);
+          if (!discovery || discovery.id !== discovery_id) throw new Error("候选模型已变化，请重新选择。");
+          const changes = ids.map(id => {
+            const c = discovery.candidates.find(item => item.id === id);
+            if (!c) throw new Error("候选模型不可用。");
+            return `${c.providerId} · ${c.baseUrl} · ${c.modelId} · ${c.adapter}`;
+          });
+          changes.push(allow_task_generation === false ? "仅手动使用" : "允许任务调用");
+          const revision = (await h.capabilities.snapshot()).revision;
+          return propose(api.callId, { discovery_id, ids, allow_task_generation }, "添加图像模型", changes, revision, async checkAuthority => {
+            if ((await h.capabilities.snapshot()).revision !== revision) throw new Error("能力目录已更新，请重新读取。");
+            checkAuthority();
+            return h.imageConfiguration.importModels({
+              clientId: client.clientId, discoveryId: discovery_id, candidateIds: ids,
+              commandId: api.callId, allowTaskGeneration: allow_task_generation,
+            });
+          });
         }, true),
       tool("kulo_image_draft", "Update, save, or discard shared UI image configuration draft.",
         { action: strEnum(["update", "save", "discard"]), config: optStr(), expected_revision: optNum() },
@@ -220,15 +239,20 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
             return draft;
           }
           if (action === "discard") return (await h.imageConfiguration.discardDraft(client.clientId, expectedRevision), { discarded: true });
-          return act(api.callId, "保存图像配置", [], () => h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision, commandId: api.callId }));
+          const { draft } = await h.imageConfiguration.workspace(client.clientId);
+          if (!draft || draft.revision !== expectedRevision) throw new Error("图像配置草稿已更新，请重新读取。");
+          return propose(api.callId, { save: draft.config }, "保存图像配置", configLines(draft.config), expectedRevision,
+            () => h.imageConfiguration.saveDraft({ clientId: client.clientId, expectedRevision, commandId: api.callId }));
         }),
       tool("kulo_image_routing", "Configure automatic multi-model image routing rules. 关键词：图像路由规则 多模型选型偏好", { settings: reqStr() },
         async ({ settings }, api) => {
           await ctx();
           if (settings.length > 16_000) throw new Error("图像调用规则过长。");
-          const view = await obs();
-          return act(api.callId, "修改图像调用规则", [], () => get().capabilities.configureRouting({
-            settings: JSON.parse(settings) as P.ImageRoutingSettings,
+          const view = await obs(), routing = parseSafeJsonObject(settings, 16_000, () => failErr("图像调用规则无效。"), false) as unknown as P.ImageRoutingSettings;
+          validateImageRoutingShape(routing, failErr);
+          validateImageRoutingRules(routing.rules, id => Object.hasOwn(view.capabilities, id), failErr, failErr);
+          return propose(api.callId, { routing }, "修改图像调用规则", configLines(routing), view.capabilityRevision, () => get().capabilities.configureRouting({
+            settings: routing,
             expectedRevision: view.capabilityRevision, commandId: api.callId,
           }));
         }, true),
@@ -239,58 +263,34 @@ export function createCapabilitySetupExtension(get: () => SetupHost) {
           if (rev === undefined) throw new Error("请先读取目标能力。");
           const undo = action === "enable" || action === "disable" ? await makeUndo("capability", id, rev, api.callId) : undefined;
           const expectedRevision = undo?.before.kind === "capability" ? undo.before.capability.revision : rev;
-          return act(
-            api.callId, LABELS[action as keyof typeof LABELS], [id],
-            () => action === "check" ? get().capabilities.check(id, client.clientId) : get().capabilities.setEnabled(id, action === "enable", expectedRevision, api.callId),
-            action === "remove" ? { kind: "capability-remove", id, expectedRevision: rev, commandId: api.callId } : undefined,
-            undo,
-          );
+          if (action === "check") return act(api.callId, LABELS.check, [id], () => get().capabilities.check(id, client.clientId));
+          const target = (await get().capabilities.snapshot()).capabilities.find(c => c.id === id);
+          if (!target || target.revision !== expectedRevision) throw new Error("能力已更新，请重新读取。");
+          return propose(api.callId, { capability: id, action }, LABELS[action as keyof typeof LABELS], [`${target.name} · ${target.modelId} · ${id}`], expectedRevision,
+            () => action === "remove" ? get().capabilities.remove(id, expectedRevision, api.callId)
+              : get().capabilities.setEnabled(id, action === "enable", expectedRevision, api.callId), undo);
         }, true),
       tool("kulo_capability_input", "Request in-chat `secret` capability input. 关键词：输入能力密钥",
         { id: reqStr(), kind: strEnum(["secret"]) },
         async ({ id, kind }) => get().capabilities.requestInput(id, kind, (await ctx()).clientId), true),
-      tool("kulo_skill_manage", "Manage Skills (`import`, `enable`, `disable`, `update`, `rollback`, `remove`). 关键词：导入管理技能 启用停用删除Skill",
+      tool("kulo_skill_manage", "Propose a Skill change for user approval. Import and update require manual review in Settings. 关键词：导入管理技能 启用停用删除Skill",
         { action: strEnum(["import", "enable", "disable", "update", "rollback", "remove"]), id: optStr(), source: optStr(), audiences: opt(arr(oneOf(["settings", "chat", "worker"]))) },
         async (args, api) => {
           await ctx();
+          if (args.action === "import" || args.action === "update")
+            return { status: "manual_review_required", message: "此来源的内容尚未固定。请在能力与技能设置中手动核对版本并导入或更新。" };
           const view = await obs();
           const undo = (args.action === "enable" || args.action === "disable") && args.id && args.audiences === undefined
             ? await makeUndo("skill", args.id, view.skillRevision, api.callId) : undefined;
           const expectedRevision = undo?.before.kind === "skill" ? undo.before.catalogRevision : view.skillRevision;
-          return act(
-            api.callId, "管理 Skill", [args.action, args.id ?? "导入 Skill"],
-            () => get().skills.manage({ ...args, audiences: args.audiences as P.SkillAudience[] | undefined, expectedRevision, commandId: api.callId }),
-            args.action === "remove" && args.id ? { kind: "skill-remove", id: args.id, expectedRevision: view.skillRevision, commandId: api.callId } : undefined,
-            undo,
-          );
+          const { change, title, changes } = await bindSkillReview(get().harness, get().skills, {
+            id: args.id, action: args.action, audiences: args.audiences, expectedRevision, commandId: api.callId,
+          });
+          return propose(api.callId, { skill: { ...change, commandId: undefined } }, title, changes, expectedRevision,
+            () => applySkillReview(get().harness, get().skills, change), undo);
         }, true),
     ],
   });
-}
-
-const CUST_ACTIONS = ["status", "prepare", "read", "write", "validate", "cancel"] as const;
-const CUST_FIELDS: Record<(typeof CUST_ACTIONS)[number], { req: string[]; opt?: string[] }> = {
-  status: { req: [] }, prepare: { req: ["summary"] }, read: { req: ["session_id", "path"] },
-  write: { req: ["session_id", "path", "content", "expected_revision"] }, validate: { req: ["session_id"], opt: ["ask_user"] }, cancel: { req: ["session_id"] },
-};
-function badCust(msg: string): never {
-  throw new CustomizationError("invalid_customization_request", msg, 400);
-}
-function parseCustReq(action: (typeof CUST_ACTIONS)[number], raw?: string): Record<string, unknown> {
-  if (!Object.hasOwn(CUST_FIELDS, action) || (raw !== undefined && (typeof raw !== "string" || Buffer.byteLength(raw) > 2 * 1024 * 1024))) badCust("定制请求无效或过大。");
-  const spec = CUST_FIELDS[action], val = assertAllowedKeys(
-    safeJsonParse<unknown>(raw ?? "{}", () => badCust("定制参数必须是 JSON 对象。")),
-    new Set([...spec.req, ...(spec.opt ?? [])]), () => badCust("定制参数包含无效字段。"),
-  );
-  for (const f of spec.req) {
-    if (f === "content" && action === "write") {
-      if (val[f] !== null && typeof val[f] !== "string") badCust("源码内容必须是文本，删除时使用 null。");
-    } else if (f === "expected_revision") {
-      if (!safeInt(val[f], 1)) badCust("候选 revision 无效。");
-    } else if (typeof val[f] !== "string" || !(val[f] as string).length) badCust("定制请求缺少必要字段。");
-  }
-  if (val.ask_user !== undefined && typeof val.ask_user !== "boolean") badCust("ask_user 必须是布尔值。");
-  return val;
 }
 
 export const createCustomizationToolsExtension = (host: CustomizationToolsHost) => defineExtension({
@@ -299,28 +299,25 @@ export const createCustomizationToolsExtension = (host: CustomizationToolsHost) 
     defineTool({
       name: "kulo_customization", deferred: true,
       description:
-        "Managed Web UI self-customization (`packages/web/{src,public,test}`). Read before writing, "
-        + "then `validate` to stage for next launch (`ask_user: true` only when confirmation is needed). "
-        + "`request` JSON: `prepare{summary}`, `read{session_id,path}`, `write{session_id,path,content,expected_revision}`, "
-        + "`validate{session_id,ask_user?}`/`cancel{session_id}`. 关键词：客户端自改 桌面端界面源码定制 构建预览验证",
-      parameters: toolObj({ action: strEnum(CUST_ACTIONS), request: optStr() }),
-      execute: async ({ action, request }, api) => {
-        const v = parseCustReq(action, request), caller = await host.caller(api), svc = await host.service(), sid = v.session_id as string;
-        return jsonToolResult(
-          action === "status" ? await svc.status(caller)
-            : action === "prepare" ? await svc.prepare({ summary: v.summary as string, commandId: `customization:${api.callId}` }, caller)
-              : action === "read" ? await svc.read(sid, v.path as string, caller)
-                : action === "write" ? await svc.write(sid, v.path as string, v.content as string | null, v.expected_revision as number, caller)
-                  : action === "cancel" ? await svc.cancel(sid, caller)
-                    : (v.ask_user === true ? await host.confirmValidate?.(sid, api, caller, svc) : undefined) ?? await svc.validateAndStage(sid, caller),
-        );
+        P.CUSTOMIZATION_TOOL_DESCRIPTION + " 关键词：客户端自改 源码提案 桌面端界面定制 构建预览验证",
+      parameters: toolObj({ action: strEnum(P.WEB_CUSTOMIZATION_ACTIONS), request: optStr() }),
+      execute: async (args, api, ctx) => {
+        const result = await runCustomizationRequest(host, api, args,
+          () => api.commit(tx => specialistSource(tx, api.conversationId, api.taskId), ctx));
+        const status = "status" in result ? result.status : undefined;
+        return jsonToolResult(result, { isError: status === "expired" || status === "confirmation_unavailable" });
       },
     }),
     defineJsonTool({
       name: "kulo_official_update", deferred: true, replay: "safe",
-      description: "Stage an official Kulo release update from the host's configured trusted source while preserving validated customizations. 关键词：检查官方更新 升级软件版本 安装新版本",
+      description: "Read the current and pending Kulo version and update availability. Installation is manual. 关键词：检查官方更新 升级软件版本 安装新版本",
       parameters: toolObj({}),
-      execute: async (_a, api) => (await host.service()).installOfficial(undefined, await host.caller(api)),
+      execute: async (_a, api) => {
+        const { currentVersion, currentReleaseId, pendingReleaseId, officialUpdatesAvailable } =
+          await (await host.service()).status(await host.caller(api));
+        return { currentVersion, currentReleaseId, pendingReleaseId, officialUpdatesAvailable, status: "manual_update_required",
+          message: "未下载或安装更新。请在主机上核对官方发布的版本和安装包，再由本人安装。" };
+      },
     }),
   ],
 });

@@ -47,6 +47,17 @@ export const UiCardsDoc = defineDoc<UiCardsState & JsonObject>({
   initial: () => ({ namespace: randomUUID(), cards: {}, operations: {}, receipts: {} }) as UiCardsState & JsonObject,
   checkpointWhen: (_v, _o, i) => i.deltasSinceBase >= 32,
 });
+type CardSettlement = { status: "submitted" | "cancelled"; resultSummary: string; committedState?: P.UiValues };
+
+export async function settleUiCardInTx(tx: Tx, id: string, result: CardSettlement): Promise<Card | undefined> {
+  const doc = await tx.doc(UiCardsDoc), cur = doc.cards[id];
+  if (!cur || (cur.status !== "ready" && cur.status !== "failed")) return cur ? clone(cur) : undefined;
+  const cs = result.committedState ? P.validateUiValues(P.getUiSpecFields(cur.spec), result.committedState, false) : clone(cur.committedState);
+  const card: Card = { ...clone(cur), revision: cur.revision + 1, status: result.status, committedState: cs, resultSummary: result.resultSummary };
+  doc.cards[id] = clone(card);
+  return clone(card);
+}
+
 export class UiCardError extends Error {
   override readonly name = "UiCardError";
   readonly card?: Card;
@@ -117,7 +128,10 @@ function normalize(i: P.UiCardInput, id: string): Pick<Card, "title" | "spec" | 
 export interface UiSubmitOptions {
   localDecision?: true;
   directStop?: true;
-  beforeConversationSubmit?: (tx: Tx, c: { card: Card; action: P.UiActionDefinition; values: P.UiValues }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject; settledLocally?: true } | void>;
+  beforeConversationSubmit?: (tx: Tx, c: { card: Card; action: P.UiActionDefinition; values: P.UiValues }) => Promise<{
+    resultSummary?: string; systemEffect?: JsonObject; settledLocally?: true; cancelled?: true;
+    declineAttempt?: { code: string; message: string; status: number };
+  } | void>;
   afterSubmitBeforeAcpTurn?: (receipt: P.UiActionReceipt) => Promise<void>;
   commitRunner?: (work: (tx: Tx) => Promise<UiSubmitOutcome>) => Promise<UiSubmitOutcome>;
 }
@@ -217,9 +231,9 @@ export class KuloUiCards {
   async hasCommandReceipt(cid: number, commandId: string): Promise<boolean> {
     return Boolean((await this.#snap())?.receipts[`command_${hash([cid, commandId])}`]);
   }
-  async canSubmitPreflight(raw: P.UiActionInput, actor: { conversationId: number }): Promise<"ready" | "fallback"> {
+  async canSubmitPreflight(raw: P.UiActionInput, actor: { conversationId: number; localDecision?: true }): Promise<"ready" | "fallback"> {
     const p = P.UiActionInputSchema.safeParse(raw);
-    if (!p.success || isServiceCard(p.data.cardId) || isNativeInputCard(p.data.cardId)) return "fallback";
+    if (!p.success || isServiceCard(p.data.cardId) !== !!actor.localDecision || isNativeInputCard(p.data.cardId)) return "fallback";
     const { cardId, commandId, revision, actionId, values } = p.data, cid = actor.conversationId;
     const doc = await this.#snap(), cur = doc?.cards[cardId];
     if (!cur || cur.originConversationId !== cid || doc?.receipts[`command_${hash([cid, commandId])}`]) return "fallback";
@@ -231,13 +245,8 @@ export class KuloUiCards {
     if (!card) return;
     await Promise.resolve(this.#h.onChange?.(clone(card))).catch(() => {});
   }
-  async settleInTx(tx: Tx, id: string, r: { status: "submitted" | "cancelled"; resultSummary: string; committedState?: P.UiValues }): Promise<Card | undefined> {
-    const doc = await tx.doc(UiCardsDoc), cur = doc.cards[id];
-    if (!cur || (cur.status !== "ready" && cur.status !== "failed")) return cur ? clone(cur) : undefined;
-    const cs = r.committedState ? P.validateUiValues(P.getUiSpecFields(cur.spec), r.committedState, false) : clone(cur.committedState);
-    const card: Card = { ...clone(cur), revision: cur.revision + 1, status: r.status, committedState: cs, resultSummary: r.resultSummary };
-    doc.cards[id] = clone(card);
-    return clone(card);
+  settleInTx(tx: Tx, id: string, result: CardSettlement) {
+    return settleUiCardInTx(tx, id, result);
   }
   async submit(raw: P.UiActionInput, actor: { conversationId: number }, opts?: UiSubmitOptions): Promise<P.UiActionReceipt> {
     const p = P.UiActionInputSchema.safeParse(raw);
@@ -285,6 +294,10 @@ export class KuloUiCards {
         committedState: clone(cancel ? cur.committedState : vr.data), resultSummary: cancel ? "已取消" : "已提交给 Agent",
       };
       const hk = await opts?.beforeConversationSubmit?.(tx, { card: clone(card), action: clone(act), values: clone(vr.data) });
+      // Remember this attempt without consuming the card. Replaying the
+      // same command cannot reopen an owner prompt or authorize a change.
+      if (hk?.declineAttempt) return rej(hk.declineAttempt.code, hk.declineAttempt.message, hk.declineAttempt.status);
+      if (hk?.settledLocally && hk.cancelled) card.status = "cancelled";
       if (hk?.resultSummary) card.resultSummary = hk.resultSummary;
       const receipt: P.UiActionReceipt = { commandId, cardId, revision: card.revision, status: card.status, card: clone(card) };
       doc.cards[cardId] = clone(card);
@@ -338,6 +351,17 @@ export class KuloUiCards {
   async hasPublishedOperation(s: Src, vis: "chat" | "review" = "chat") {
     checkSource(s);
     return Boolean((await this.#snap())?.operations[vis === "review" ? `review:${srcKey(s)}` : srcKey(s)]);
+  }
+
+  finishConfirmation(id: string, summary: string) {
+    return this.#commitCard(async (_tx, doc, mark) => {
+      const card = doc.cards[id];
+      if (!card || !id.startsWith("uic_confirm_") || card.status !== "submitted") return;
+      card.resultSummary = summary;
+      card.revision++;
+      mark();
+      return clone(card);
+    });
   }
 
   finishDecision(id: string, summary: string, failed: boolean) {

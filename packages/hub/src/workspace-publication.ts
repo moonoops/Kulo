@@ -1,3 +1,4 @@
+import { groupOutcome, submissionLink } from "./conversation-links.js";
 import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { GROUP_CONTEXT_PREFIX, isRealUserEntry, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry, messageUsesTool } from "./builtin-memory-entries.js";
@@ -107,14 +108,21 @@ export async function publishRun(
   if (!source || source.conversationId !== r.groupCid || input?.conversationId !== cid) return;
   const group = r.groupCid as D.ConversationId;
   const since = input.entry ?? source.id;
+  let expected = input.answer;
+  const external = input.type === "write" ? (await submissionLink(tx, cid, +input.id)).outcomes.at(-1) : undefined;
+  if (external) {
+    const answer = external?.answerSubmission && await tx.submission(external.answerSubmission as D.SubmissionId);
+    if (answer && answer.type === "write" && answer.status === "done" && answer.conversationId === cid) expected = answer.entry;
+  }
   let reply: D.EntryRecord | undefined, hidden = false;
   // A long run may put sensitive tool calls several pages before its answer.
   // Ignore unrelated public contributions while tracing this run.
   for (let cursor: D.Cursor | undefined; ;) {
-    const page = await tx.scanEntries({ conversationId: cid as D.ConversationId, minEntryId: since, order: "descending" }, 128, cursor);
+    if (!expected || expected <= since) break;
+    const page = await tx.scanEntries({ conversationId: cid as D.ConversationId, minEntryId: since, maxEntryId: expected, order: "descending" }, 128, cursor);
     for (const e of page.items) {
       if (asRecord(e.data)?.workspaceParallel || asRecord(e.data)?.memberUpdate || WorkspaceReceived.is(e)) continue;
-      if (!reply && publishedText(e)) reply = e;
+      if (e.id === expected && !asRecord(e.data)?.dispatchOnly && publishedText(e)) reply = e;
       if (restricted(e) || MemoryContextEntry.is(e) || e.model?.some(m => messageUsesTool(m, MEMORY_TOOL_ECHO_SKIP_NAMES))) hidden = true;
     }
     if (!page.next || !page.items.length || (hidden && reply)) break;
@@ -130,7 +138,7 @@ export async function publishRun(
     const row = await tx.appendEntry(group, { kind: D.AssistantEntry.kind, data: compact({
       workspaceAuthor: author, workspaceParallel: true, workspaceSourceEntryId: r.sourceEntryId, workspaceTurnId: turn,
       workspaceText: redact(text), createdAt: Date.now(), projectScope: asRecord(source.data)?.projectScope ?? null,
-      excludeFromMemory: hidden || undefined,
+      excludeFromMemory: hidden || undefined, workspacePartial: reply?.model?.[0]?.role === "assistant" && reply.model[0].stopReason === "length" || undefined,
     }) as unknown as D.JsonObject });
     cursor = row.id;
   }
@@ -140,6 +148,9 @@ export async function publishRun(
       workspaceSourceEntryId: r.sourceEntryId, reason: problem, createdAt: Date.now(),
     } })).id;
   }
+  const failure = external?.reason ?? (failed ? "member_failed" : "no_publication");
+  await groupOutcome(tx, +group, r.sourceEntryId, author.id, cursor ? +cursor : undefined,
+    text ? undefined : r.stopped ? "aborted" : failure, external);
   if (cursor) recordWorkspaceChange(st, +group, r.memberId, r.sourceEntryId, +cursor, !waits && !open);
 }
 

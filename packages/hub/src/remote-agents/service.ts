@@ -84,8 +84,10 @@ export interface RemoteAgentServiceOptions {
   onPersonalBotsChanged?: (accountId?: string) => void;
   onInboundBotMessage?: (event: { accountId: string; botName: string; title?: string; text: string; at: number }) => void;
   onParkedSettlement?: (input: ParkedRemoteSettlementInput) => Promise<void> | void;
-  onArtifactsMaterialized?: (taskId: string, assets: readonly P.ChatAttachment[]) => Promise<void> | void;
-  getTicketSummaryMeta?: (taskId: string) => Promise<{ title: string; goal: string; scope: string; acceptance?: string; contextSummary?: string; workerConversationId?: number; originConversationId?: number } | undefined>;
+  stageRunArtifacts: (
+    run: Pick<RemoteAgentRunRecord, "taskId" | "runId" | "runEpoch" | "kind">, save: () => P.ChatAttachment[],
+  ) => Promise<P.ChatAttachment[]>;
+  getTicketSummaryMeta?: (taskId: string) => Promise<{ title: string; goal: string; scope: string; acceptance?: string; contextSummary?: string } | undefined>;
   baseFetch?: typeof fetch;
   allowPrivateNetwork?: boolean;
   now?: () => number;
@@ -428,8 +430,11 @@ export class RemoteAgentService {
     artifacts: readonly RemoteAgentArtifactInput[] | undefined,
   ): Promise<P.ChatAttachment[]> {
     if (!artifacts?.length) return [];
+    return this.#o.stageRunArtifacts(record, () => this.#saveArtifacts(record, artifacts));
+  }
+
+  #saveArtifacts(record: Readonly<RemoteAgentRunRecord>, artifacts: readonly RemoteAgentArtifactInput[]) {
     const saved: P.ChatAttachment[] = [];
-    const meta = await this.#o.getTicketSummaryMeta?.(record.taskId);
     for (const [idx, item] of artifacts.entries()) {
       let bytes: Buffer | undefined;
       let mimeType = item.mimeType || "text/plain";
@@ -449,17 +454,7 @@ export class RemoteAgentService {
         ownerId: `remote-agent:${record.kind}`,
         idempotencyKey: `remote-art:${record.runId}:${idx}:${item.name}`,
       });
-      this.#o.uploads.bindAttachments([asset], `ticket:${record.taskId}`, `remote-agent:${record.kind}`);
-      if (meta?.workerConversationId !== undefined) {
-        this.#o.uploads.bindAttachments([asset], `conversation:${meta.workerConversationId}`, `remote-agent:${record.kind}`);
-      }
-      if (meta?.originConversationId !== undefined) {
-        this.#o.uploads.bindAttachments([asset], `conversation:${meta.originConversationId}`, `remote-agent:${record.kind}`);
-      }
       saved.push(asset);
-    }
-    if (saved.length && this.#o.onArtifactsMaterialized) {
-      await this.#o.onArtifactsMaterialized(record.taskId, saved);
     }
     return saved;
   }

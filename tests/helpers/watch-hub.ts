@@ -9,6 +9,7 @@ import { startKuloHubServer, type KuloHubServer } from "@kulo/hub";
 import type { MobileInvitation, MobileInvitationData, MobilePairingProfile } from "@kulo/protocol";
 import { HUB_TEST_ADMIN_TOKEN } from "./hub-auth.js";
 import { openTestHub } from "./secure-hub.js";
+import type { KuloHubInitOptions } from "../../packages/hub/src/hub.js";
 
 const connector = fileURLToPath(new URL(
   `../../packages/hub/native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url,
@@ -33,7 +34,9 @@ function invitation(qr: MobileInvitation): MobileInvitationData {
 }
 
 /** A real paired iPhone and a separately authenticated Watch, behind the bundled TLS connector. */
-export async function openWatchTestHub({ enableLocalEnv = false, replies = [] as readonly string[] } = {}) {
+export async function openWatchTestHub({ enableLocalEnv = false, replies = [], voiceOpenLive }: {
+  enableLocalEnv?: boolean; replies?: readonly string[]; voiceOpenLive?: KuloHubInitOptions["voiceOpenLive"];
+} = {}) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-watch-"));
   const provider = fauxProvider({ provider: "openai", models: [{ id: "watch-test" }] });
   provider.setResponses(Array.from({ length: 8 }, (_, i) => () => fauxAssistantMessage([fauxText(replies[i] ?? "Received")])));
@@ -47,7 +50,7 @@ export async function openWatchTestHub({ enableLocalEnv = false, replies = [] as
     }
   };
   try {
-    hub = await openTestHub({ models, providerId: "openai", config: {
+    hub = await openTestHub({ models, providerId: "openai", voiceOpenLive, config: {
       stateDir, identityDir: path.join(stateDir, "identity"), authToken: HUB_TEST_ADMIN_TOKEN, envTokens: {}, enableLocalEnv, localEnvRoot: path.join(stateDir, "workspace"),
       workerEnvIds: enableLocalEnv ? ["local"] : [],
       memory: { enabled: false }, model: { defaultProvider: "openai", defaultModel: "watch-test", thinkingLevel: "off" },
@@ -82,7 +85,7 @@ export async function openWatchTestHub({ enableLocalEnv = false, replies = [] as
     const pairAndroid = async () => pair(invitation(await json<MobileInvitation>(
       await admin("/api/mobile/invitations", "POST"), 201,
     )), "android", "Test Android");
-    return { hub, server, phone, watch, origin, admin, request, pairAndroid, close };
+    return { hub, server, phone, watch, origin, admin, request, pairAndroid, provider, close };
   } catch (error) {
     await close();
     throw error;

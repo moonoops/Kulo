@@ -64,7 +64,7 @@ export {
 export {
   buildWorkerSandboxProfile, canonicalExecutionPath,
   createMacSandboxCleanupCommand, defaultProtectedPaths,
-  isApplicationPrivatePath,
+  isApplicationPrivatePath, managedWriteProtectionAvailable,
 } from "./isolation.js";
 export {
   claimKuloRuntime, discoverKuloRuntime, discoverLocalInstance,
@@ -107,8 +107,8 @@ export {
   type DetectedRuntimeInstall,
 } from "./remote-device-update.js";
 export {
-  installHeadlessRuntimeRelease, parseCodesignInfo,
-  prepareAndVerifyDownloadedArtifact, spawnDetachedDesktopUpdater,
+  installHeadlessRuntimeRelease, readRunningHeadlessReceipt, parseCodesignInfo,
+  prepareAndVerifyDownloadedArtifact, verifyPreparedDesktopUpdate, spawnDetachedDesktopUpdater,
   type DetachedDesktopUpdateJob, type PreparedUpdateArtifact,
 } from "./release-apply.js";
 export { PublicIngressManager } from "./public-ingress.js";

@@ -1,3 +1,8 @@
+import { UserEntry } from "@earendil-works/pi-durable";
+import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { memoryCheckpoint } from "../packages/hub/src/background-observation.js";
+import { BuiltinMemoryDoc } from "../packages/hub/src/builtin-memory-service.js";
+import { KuloWorkingMemoryDoc } from "../packages/hub/src/working-memory.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,8 +17,9 @@ import { MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { applyExternalClientUpdate, KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { SpecialistModels } from "../packages/hub/src/specialist-models.js";
-import { ZERO_TOOL_THINKING_HEADROOM_TOKENS } from "../packages/hub/src/zero-tool-thinking.js";
-import { createHubFixture, sendAndWait, waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { thinkingBudgetForLevel } from "@earendil-works/pi-ai/api/simple-options";
+import { createHubFixture, sendAndWait, toolResults, toolResultText, toolTurn, waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { stubEnv, useTempDir, waitFor, writeJson } from "./helpers/temp-env.js";
@@ -175,6 +181,24 @@ describe("installed Agent routing", () => {
     await waitForTopicSettled(next.hub, group.id);
     const groupChat = provider.requests.map(r => JSON.parse(r.text)).find(r => JSON.stringify(r.messages).includes(text));
     expect(groupChat).toMatchObject({ model: "demo", reasoning_effort: "low" });
+
+    // Exercise the combined editor through the installed client too. Compare
+    // the actual provider body, independent of the saved UI projection.
+    const { api: editor } = await next.startHttpServer();
+    for (const [override, effort] of [["medium", "medium"], [null, "high"]] as const) {
+      const snapshot = await editor.get<{ subconsciousModel: P.SubconsciousModelView }>("/api/assistant/background-model");
+      const { primaryRevision, memberRevision, modelRevision, rolesRevision, backgroundRevision } = snapshot.data.subconsciousModel;
+      const result = await editor.post("/api/collaboration/agents", {
+        id: "kulo", revision: primaryRevision, subconsciousModel: { assistant: null, thinkingLevelOverride: override,
+          memberRevision, modelRevision, rolesRevision, backgroundRevision },
+      });
+      expect(result.status).toBe(200);
+      const marker = randomUUID();
+      expect(await next.hub.ambientModel.completeZeroToolJson({ ...query, userContent: marker })).toBe("fixture answer");
+      const wire = provider.requests.map(r => JSON.parse(r.text)).filter(r => r.messages.some((m: {content: unknown}) => m.content === marker));
+      expect(wire).toMatchObject([{ model: "demo", reasoning_effort: effort }]);
+      expect(wire[0].tools).toBeUndefined();
+    }
   }, 45_000);
 
   it("denies a verified DSH on all primary write paths and still routes direct and delegated member requests to it", async () => {
@@ -341,10 +365,10 @@ describe("installed Agent routing", () => {
       const req = await ask(id);
       expect(req).toMatchObject({ binding: { kind: "pi", envId: c.envId }, modelId: "catalog/model/a",
         thinkingLevel: "low", mainBrain: { posture: "isolated_brain" } });
-      expect(req.mainBrain?.staticPrompt).toContain("Your fixed role is " + (id === "orchestrator" ? "Orchestrator" : "Evolver"));
+      expect(req.mainBrain?.staticPrompt).toContain(id === "orchestrator" ? "Kulo's built-in plan management service" : "Your fixed role is Evolver");
       expect(req.mainBrain?.enabledMcpTools).not.toContain("kulo_dispatch");
     }
-    const group = await hub.collaboration.saveTopic({ title: "Team", members: ["orchestrator", "evolver"] });
+    const group = await legacyPlanTopic(hub, "Team", ["orchestrator", "evolver"]);
     const req = await ask(group.id, "@Evolver 你好");
     expect(req.binding.envId).toBe(other.envId);
     for (const name of ["kulo_dispatch", "kulo_service", "kulo_schedule", "kulo_evolve"]) {
@@ -369,7 +393,7 @@ describe("installed Agent routing", () => {
     await expect(hub.ambientModel.completeZeroToolJson({ ...query, allowCloudFallback: false })).rejects.toThrow();
     expect(calls).toHaveLength(0);
     expect(await hub.ambientModel.completeZeroToolJson(query)).toBe("reply");
-    expect(calls[0]).toMatchObject({ ...query, maxTokens: query.maxTokens + ZERO_TOOL_THINKING_HEADROOM_TOKENS,
+    expect(calls[0]).toMatchObject({ ...query, maxTokens: query.maxTokens + thinkingBudgetForLevel("medium"),
       binding: { kind: "pi", verifiedAt: 11 }, thinkingLevel: "medium" });
     const revision = (await hub.ambientModel.status()).revision;
     await save("orchestrator", choice(pi, "high"));
@@ -500,4 +524,84 @@ describe("installed Agent routing", () => {
     expect(calls.at(-1)?.userContent).not.toContain("changed");
     expect(JSON.stringify((await card("采纳")).spec)).toContain("样本少，先观察。");
   });
+});
+
+it("does not advance memory on truncated Pi reasoning, and commits once after an explicit effort correction", async () => {
+  const summary = "I store all my ceramic tools in the blue shed.";
+  let entryId = 0;
+  const { hub, connect, save, send, stateDir, scripted } = await fixture(() => JSON.stringify({
+    items: [{ category: "fact", scope: "global", summary, anchorEntryId: entryId }],
+  }));
+  const c = { ...pi, models: [{ ...pi.models[0]!, efforts: ["minimal", "xhigh"] }] };
+  await connect(c);
+  await save("orchestrator", choice(c, "xhigh"), true);
+  const { harness, rootConversation, memoryRuntime } = hub, cid = rootConversation.id;
+  entryId = await rootConversation.commit(async tx => {
+    (await tx.doc(BuiltinMemoryDoc)).enabled = true;
+    return +(await tx.appendEntry(UserEntry, cid, {
+      model: [{ role: "user", content: summary, timestamp: Date.now() }],
+    })).id;
+  }, BG);
+  const wm = () => harness.snapshot(KuloWorkingMemoryDoc, BG);
+  const recover = () => memoryRuntime.memoryFlushExt.recoverPendingArchiveFlushes(BG);
+  send.mockResolvedValueOnce({ type: "model_completion", modelId: c.models[0]!.id, text: "", failure: "output_length",
+    effectiveMaxTokens: 4096, tokens: 4280, costUSD: 0 });
+  await memoryRuntime.scheduleForArchive(+cid, entryId, BG);
+  await waitFor(async () => (await wm())?.cursors[cid]?.flushPaused === "output_length" || undefined);
+  expect((await wm())?.cursors[cid]).toMatchObject({ lastFlushedEntryId: 0, pendingTargetMaxEntryId: entryId });
+  expect(await recover()).toBe(0);
+  const calls = () => send.mock.calls.map(([, q]) => q).filter(q => q.operation === "model_complete");
+  expect(calls()).toHaveLength(1);
+  const planned = 2048 + thinkingBudgetForLevel("xhigh");
+  expect(planned).toBeGreaterThan(4096);
+  expect(calls()[0]).toMatchObject({ maxTokens: planned, thinkingLevel: "xhigh", reportBudget: true, reportUsage: true });
+  await save("orchestrator", choice(c, "minimal"), true);
+  await recover();
+  harness.resume();
+  await waitFor(async () => (await wm())?.cursors[cid]?.lastFlushedEntryId === entryId || undefined);
+  expect(calls()).toHaveLength(2);
+  expect(calls()[1]).toMatchObject({ maxTokens: 2048 + thinkingBudgetForLevel("minimal"), thinkingLevel: "minimal", userContent: calls()[0]!.userContent });
+  expect((await wm())?.buckets.global).toMatchObject([{ summary }]);
+  const rows = readFileSync(join(stateDir, "background-inference.jsonl"), "utf8").trim().split("\n")
+    .map(s => JSON.parse(s)).filter(r => r.purpose === "memory_flush" && r.result !== "started");
+  expect(rows).toMatchObject([
+    { requestedTokens: 2048, budgetTokens: planned, effectiveMaxTokens: 4096, totalTokens: 4280, result: "output_length" },
+    { result: "ok", totalTokens: 29 },
+  ]);
+  expect(JSON.stringify(rows)).not.toContain(summary);
+  // The owner can inspect both outcomes after recovery. A provider response
+  // and an actual working-memory commit are separate evidence.
+  const truncated = { outcome: "not_committed", inference: { result: "output_length", effort: "xhigh",
+    requestedTokens: 2048, budgetTokens: planned, effectiveMaxTokens: 4096, totalTokens: 4280 } };
+  const recorded = { outcome: "committed", inserted: 1, inference: { result: "ok", effort: "minimal", totalTokens: 29 } };
+  const checkpoint = memoryCheckpoint((await wm())?.cursors[cid], { memory: (await harness.snapshot(BuiltinMemoryDoc, BG))!, cid: +cid });
+  expect(checkpoint).toMatchObject({ recent: [truncated, recorded] });
+  expect(checkpoint).not.toHaveProperty("paused");
+  expect(checkpoint?.recent?.map(r => r.inference.provider)).toEqual(["acp:pi", "acp:pi"]);
+  expect(JSON.stringify(checkpoint)).not.toMatch(/ceramic|catalog|private|anchorEntryId|fingerprint|requestId/i);
+
+  // A different role receives just this projection, only after one approval.
+  const reviewer = await save("evolver", choice(other));
+  const topic = (await hub.listTopics()).find(t => t.id === reviewer.topicId)!;
+  const source = await harness.commit(async tx => +(await tx.appendEntry(KuloUserEntry, topic.conversationId as typeof cid,
+    { data: { text: "检查记忆整理", attachments: [], kuloContentVersion: 1 } })).id, BG);
+  const job = hub._rt.specialists.evolver.propose(topic.conversationId, source, { action: "observe", days: 7 });
+  const card = await waitFor(async () => (await hub.uiCards.snapshot(topic.conversationId))
+    .find(c => c.status === "ready" && c.title?.includes("复盘主对话")));
+  expect(JSON.stringify(card)).toContain("记忆整理");
+  await hub.submitUiAction({ cardId: card.cardId, actionId: card.actions.find(a => a.label === "确认")!.id,
+    commandId: randomUUID(), revision: card.revision, values: {} });
+  const reviewed = await job;
+  expect(reviewed).toMatchObject({ result: { memoryMaintenance: checkpoint } });
+  expect(JSON.stringify(reviewed)).not.toMatch(/ceramic|catalog|requestFingerprint|lastFlushed|anchorEntryId/);
+  expect(calls()).toHaveLength(2);
+
+  let environment = "";
+  scripted!.setHandlers({ orchestrator: [
+    toolTurn("kulo_status", { action: "environment" }),
+    ctx => { environment = toolResultText(toolResults(ctx, "kulo_status").at(-1)); return "检查完成"; },
+  ] });
+  await sendAndWait(hub, "刚才记忆整理恢复了吗？", { requestId: randomUUID() });
+  expect(JSON.parse(environment).runtime.memoryMaintenance).toEqual(checkpoint);
+  expect(JSON.stringify(JSON.parse(environment).runtime.memoryMaintenance)).not.toMatch(/ceramic|requestFingerprint|catalog|private/);
 });

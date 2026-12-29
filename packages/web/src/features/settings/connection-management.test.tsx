@@ -67,6 +67,8 @@ describe("connection catalog", () => {
     await click("添加连接");
     await click("连接 飞书 · Home · main · MacBook");
     expect(dialog().textContent).toContain("持续同步这个账号的消息和日历");
+    expect(dialog().textContent).toContain("仅 Kulo 主 Agent 和内置计划管理服务可直接使用");
+    expect(dialog().textContent).not.toContain("Orchestrator");
     expect(switches(dialog())).toHaveLength(1);
     expect(switches(dialog())[0]!.checked).toBeFalsy();
     await click("取消");

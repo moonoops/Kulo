@@ -147,9 +147,17 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
 
     await sendAndWait(fx.hub, "reg");
     const reg = results.find((r) => r.name === "kulo_local_model_register");
-    const parsed = JSON.parse(reg!.text);
+    const proposal = JSON.parse(reg!.text);
     eq([offered, reg?.isError, results.find((r) => r.name === "kulo_settings_update")?.isError], [true, false, false]);
     eq(fx.hub.connectionManager.redact(SYN_KEY), SYN_KEY);
+    match(proposal, { status: "pending", requiresConfirmation: true });
+    expect(fx.hub.discoverProviderModels).not.toHaveBeenCalled();
+    const card = (await fx.hub.uiCards.snapshot(Number(fx.hub.rootConversation.id))).find(c => c.title === proposal.title)!;
+    expect(JSON.stringify(card)).toContain(baseUrl);
+    const run = vi.spyOn(fx.hub.modelConfiguration, "registerLocalProvider");
+    await fx.hub.submitUiAction({ cardId: card.cardId, revision: card.revision, actionId: card.actions[0]!.id, values: {}, commandId: "approve-local" });
+    expect(run).toHaveBeenCalledOnce();
+    const parsed = await run.mock.results[0]!.value;
     match(parsed, { name: "LocalStation", authMode: "none", modelIds: ["inkling-4bit"], discoveredCount: 1, verification: { modelId: "inkling-4bit", ok: true } });
 
     const mc = fx.hub.modelConfiguration;

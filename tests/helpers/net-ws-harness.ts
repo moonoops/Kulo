@@ -2,7 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import type net from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
-import { EnvManager, KuloEnvAgent } from "@kulo/env";
+import { createPinnedWebSocket, EnvManager, KuloEnvAgent } from "@kulo/env";
 import type { ClientToHubMessage, HubToClientMessage, HubToEnvControlMessage } from "@kulo/protocol";
 import { HUB_TEST_ADMIN_TOKEN } from "./hub-auth.js";
 import { autoCleanup, registerCleanup } from "./temp-env.js";
@@ -29,6 +29,7 @@ export type MockHttpRoutes = MockHttpHandler | Record<string, MockHttpHandler | 
 export interface WsClientOptions {
   headers?: Record<string, string>;
   token?: string;
+  expectedSpkiSHA256?: string;
   openTimeoutMs?: number;
   autoCleanup?: boolean;
 }
@@ -189,7 +190,7 @@ export async function connectWsClient<TIn = Record<string, unknown>, TOut = unkn
 ) {
   const isOpts = Boolean(
     headersOrOpts && (
-      "headers" in headersOrOpts || "token" in headersOrOpts
+      "headers" in headersOrOpts || "token" in headersOrOpts || "expectedSpkiSHA256" in headersOrOpts
       || "openTimeoutMs" in headersOrOpts || "autoCleanup" in headersOrOpts
     ),
   );
@@ -199,7 +200,9 @@ export async function connectWsClient<TIn = Record<string, unknown>, TOut = unkn
     ...opts.headers,
   };
   const wsUrl = url.startsWith("http") ? url.replace(/^http/, "ws") : url;
-  const ws = new WebSocket(wsUrl, Object.keys(headers).length ? { headers } : undefined);
+  const ws = opts.expectedSpkiSHA256 !== undefined
+    ? createPinnedWebSocket(wsUrl, { expectedSpkiSHA256: opts.expectedSpkiSHA256, headers, timeoutMs: opts.openTimeoutMs ?? 15_000 })
+    : new WebSocket(wsUrl, Object.keys(headers).length ? { headers } : undefined);
   const messages: TIn[] = [];
   const listeners = new Set<() => void>();
   let cursor = 0;
@@ -279,10 +282,11 @@ export async function connectWsClient<TIn = Record<string, unknown>, TOut = unkn
 export async function connectHubWs(
   url: string,
   token: string | undefined = HUB_TEST_ADMIN_TOKEN,
+  expectedSpkiSHA256?: string,
 ) {
   const client = await connectWsClient<HubToClientMessage, ClientToHubMessage>(
     url,
-    token ? { token } : undefined,
+    { token, expectedSpkiSHA256 },
   );
   const waitType = <T extends HubToClientMessage["type"]>(
     type: T,
@@ -319,9 +323,9 @@ export function wsUpgradeStatus(url: string, headers: Record<string, string> = {
 
 export async function createEnvWsHost(
   envTokens: Record<string, string>,
-  opts: { capabilities?: string[] } = {},
+  opts: { capabilities?: string[]; workerEnvIds?: string[] } = {},
 ) {
-  const manager = new EnvManager({ enableLocal: false, envTokens });
+  const manager = new EnvManager({ enableLocal: false, envTokens, workerEnvIds: opts.workerEnvIds });
   await manager.start();
   registerCleanup(() => manager.close());
   const server = http.createServer();

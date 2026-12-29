@@ -3,16 +3,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KuloHub, KuloHubServer } from "@kulo/hub";
 import {
-  KULO_VERSION,
   type DevicePeerConfig,
   type DeviceUpdateMode,
+  type KuloMacReleaseHealth,
   type RemoteDeviceUpdateResult,
   type RemoteDeviceUpdateStatusReport,
 } from "@kulo/protocol";
 import { createDataUnlockChannel } from "./data-unlock.js";
+import { desktopRuntimeIdentity } from "./runtime-health.js";
 import {
   buildRuntimeEnvironment, loadDesktopRuntimeOptions, prepareDesktopRuntime,
-  readDesktopRuntimePort, resolveDesktopRuntimePaths, saveDesktopRuntimePort,
+  desktopManagedPaths, readDesktopRuntimePort, resolveDesktopRuntimePaths, saveDesktopRuntimePort,
 } from "./runtime-config.js";
 
 interface Closable { close(): Promise<unknown>; probeConnection?(): void }
@@ -60,15 +61,18 @@ export async function runDesktopRuntime(optionsOverride: {
     process.send!(request, error => { if (error) unlock.cancel(); });
   });
   let restarting: Promise<void> | undefined;
+  let deliveryCheck: AbortController | undefined, verifiedRelease: string | undefined;
   const updateMode: DeviceUpdateMode = options.appRoot ? "desktop" : "git-checkout";
   const remoteUpdateWaiters = new Map<string, (res: RemoteDeviceUpdateResult) => void>();
   let activeRemoteUpdateStatus: ((status: RemoteDeviceUpdateStatusReport) => void) | undefined;
-  const requestDesktopShellUpdate = (expectedVersion?: string, onStatus?: (st: RemoteDeviceUpdateStatusReport) => void): Promise<RemoteDeviceUpdateResult> => {
+  const requestDesktopShellUpdate = (
+    onStatus: (st: RemoteDeviceUpdateStatusReport) => void, expectedVersion?: string, expectedMacHealth?: KuloMacReleaseHealth,
+  ): Promise<RemoteDeviceUpdateResult> => {
     if (!process.connected || !process.send) {
       return Promise.resolve({ status: "failed", errorCode: "update_unsupported", error: "桌面主进程连接不可用。" });
     }
     const requestId = randomUUID();
-    if (onStatus) activeRemoteUpdateStatus = onStatus;
+    activeRemoteUpdateStatus = onStatus;
     return new Promise<RemoteDeviceUpdateResult>((resolveReq) => {
       const timer = setTimeout(() => {
         if (!remoteUpdateWaiters.delete(requestId)) return;
@@ -80,7 +84,7 @@ export async function runDesktopRuntime(optionsOverride: {
         if (result.status !== "accepted" && activeRemoteUpdateStatus === onStatus) activeRemoteUpdateStatus = undefined;
         resolveReq(result);
       });
-      process.send!({ type: "remote-update-request", requestId, expectedVersion }, (err) => {
+      process.send!({ type: "remote-update-request", requestId, expectedVersion, expectedMacHealth }, (err) => {
         if (!err || !remoteUpdateWaiters.delete(requestId)) return;
         clearTimeout(timer);
         if (activeRemoteUpdateStatus === onStatus) activeRemoteUpdateStatus = undefined;
@@ -114,6 +118,20 @@ export async function runDesktopRuntime(optionsOverride: {
     const msg = m && typeof m === "object" ? (m as { type?: unknown; requestId?: unknown; result?: unknown; status?: unknown }) : undefined;
     const type = msg?.type;
     if (type === "shutdown") void stop(0);
+    else if (type === "check-release-delivery" && !stopping && !restarting && !deliveryCheck && hub &&
+      verifiedRelease && msg?.requestId === verifiedRelease) {
+      const active = hub;
+      deliveryCheck = new AbortController();
+      const signal = AbortSignal.any([deliveryCheck.signal, AbortSignal.timeout(15 * 60_000)]);
+      const send = (type: "release-delivery" | "release-retry-delivery") => (result: unknown) => {
+        if (process.connected && !stopping && hub === active && !signal.aborted) {
+          process.send?.({ type, requestId: verifiedRelease, result }, () => {});
+        }
+      };
+      void import("@kulo/hub").then(({ readDesktopRootDelivery }) =>
+        readDesktopRootDelivery(active, signal, send("release-delivery"), send("release-retry-delivery")))
+        .catch(() => console.warn("无法核实新版本的回复。"));
+    }
     else if (type === "system-resume" && !stopping) resources.server?.probeConnection?.();
     else if (type === "remote-update-reply" && typeof msg?.requestId === "string") {
       const waiter = remoteUpdateWaiters.get(msg.requestId);
@@ -133,6 +151,10 @@ export async function runDesktopRuntime(optionsOverride: {
   process.once("uncaughtException", fatal);
   process.once("unhandledRejection", fatal);
   const closeActive = async () => {
+    if (deliveryCheck && !deliveryCheck.signal.aborted) {
+      deliveryCheck.abort();
+      if (process.connected) process.send?.({ type: "release-delivery-reset", requestId: verifiedRelease }, () => {});
+    }
     const { server, hub: h } = resources;
     resources.server = undefined; resources.hub = undefined; hub = undefined;
     await closeAll([() => server?.close(), () => h?.close()], "Kulo 后台服务切换模式时未能关闭旧服务。");
@@ -141,6 +163,8 @@ export async function runDesktopRuntime(optionsOverride: {
     resources.server = srv; port = srv.port; saveDesktopRuntimePort(paths, port); return srv;
   };
   try {
+    const release = await desktopRuntimeIdentity(options.appRoot, fileURLToPath(import.meta.url), options.webDir);
+    const macInventoryHash = process.platform === "darwin" ? release?.inventoryHash : undefined;
     const [
       { claimKuloRuntime, DeviceRoleTransitions, PublicIngressManager, readPeerConfig, startDevicePeer },
       { createStandbyHostBridge, getClusterProtectedPaths, recoverInterruptedClusterTransition, resolveClusterPaths, runPreStartFence },
@@ -151,7 +175,8 @@ export async function runDesktopRuntime(optionsOverride: {
     const publicIngress = new PublicIngressManager({ stateDir, onLog });
     resources.publicIngress = publicIngress;
     const clusterPaths = resolveClusterPaths(dataDir, { hubStateDir: stateDir, peerConfigPath });
-    const sharedProt = [join(dataDir, "chromium"), ...getClusterProtectedPaths(clusterPaths)];
+    const { extraProtectedPaths: privatePaths, managedProgramPaths } = desktopManagedPaths(options);
+    const sharedProt = [join(dataDir, "chromium"), ...privatePaths, ...getClusterProtectedPaths(clusterPaths)];
     await recoverInterruptedClusterTransition(clusterPaths);
     const startPeer = async (cfg: DevicePeerConfig) => {
       if (stopping || restarting) throw new Error("Kulo 正在关闭或恢复数据。");
@@ -159,14 +184,14 @@ export async function runDesktopRuntime(optionsOverride: {
       await closeActive(); peer = cfg; sandbox = undefined;
       return bind(await startDevicePeer(cfg, {
         runtimeOwner: owner, publicIngress, port, configPath: peerConfigPath, authToken: token, webDistDir: options.webDir,
-        protectedPaths: [stateDir, ...sharedProt], roleTransitions: roles, standbyHost: createStandbyHostBridge({ paths: clusterPaths }), onLog,
-        updateMode,
+        protectedPaths: [...sharedProt, ...managedProgramPaths], roleTransitions: roles, standbyHost: createStandbyHostBridge({ paths: clusterPaths }), onLog,
+        updateMode, macInventoryHash,
         ...(updateMode === "desktop" ? {
           onRemoteUpdate: async (req, ctx) => {
             if (req.mode !== "official") {
               return { status: "failed", errorCode: "update_unsupported", error: "桌面端仅支持使用官方签名发布源升级。" };
             }
-            return requestDesktopShellUpdate(req.expectedVersion, ctx.reportStatus);
+            return requestDesktopShellUpdate(ctx.reportStatus, req.expectedVersion, req.expectedMacHealth);
           },
         } : {}),
       }));
@@ -181,9 +206,9 @@ export async function runDesktopRuntime(optionsOverride: {
         unlock: async failed => stopping ? undefined : unlock.unlock(failed, readDataKeyFile),
       }, config: {
         stateDir, identityDir, localEnvRoot: workspaceDir, authToken: token, host: "127.0.0.1", port,
-        envTokens: {}, workerEnvIds: [], enableLocalEnv: true, extraProtectedPaths,
+        envTokens: {}, workerEnvIds: [], enableLocalEnv: true, extraProtectedPaths, managedProgramPaths,
         ...(options.appRoot ? { customization: {
-          dataDir, appRoot: options.appRoot, nodePath: process.execPath,
+          dataDir, appRoot: options.appRoot, nodePath: process.execPath, runtimeArtifact: release?.artifact, macInventoryHash,
           shellVersion: options.shellVersion, sourceRoot: options.sourceRoot, trustedRoot: options.trustedRoot ?? options.appRoot,
         } } : {}),
       } });
@@ -200,8 +225,7 @@ export async function runDesktopRuntime(optionsOverride: {
           localUpdateMode: updateMode,
           ...(options.appRoot ? { updateTrustDir: options.trustedRoot ?? options.appRoot } : {}),
           ...(updateMode === "desktop" ? {
-            onLocalDesktopUpdate: (onStatus: (st: RemoteDeviceUpdateStatusReport) => void) =>
-              requestDesktopShellUpdate(KULO_VERSION, onStatus),
+            onLocalDesktopUpdate: requestDesktopShellUpdate,
           } : {}),
           dataRestart: {
             close: async () => {
@@ -235,8 +259,9 @@ export async function runDesktopRuntime(optionsOverride: {
     const peerCfg = initial ?? (fence?.action === "start_peer" ? fence.peerConfig : undefined);
     const readyUrl = peerCfg ? (await startPeer(peerCfg)).url : await startHub();
     if (stopping) return;
+    verifiedRelease = hub ? release?.id : undefined;
     await new Promise<void>((res, rej) => {
-      process.send!({ type: "ready", url: readyUrl, token, ...(sandbox ? { mcpAppSandboxOrigin: sandbox } : {}) }, (e) => (e ? rej(e) : res()));
+      process.send!({ type: "ready", url: readyUrl, token, release, ...(sandbox ? { mcpAppSandboxOrigin: sandbox } : {}) }, (e) => (e ? rej(e) : res()));
     });
   } catch (e) {
     if (!stopping) { sendErr(safeMsg(e)); startupDone(); await stop(1); }

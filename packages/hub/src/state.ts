@@ -3,6 +3,7 @@ import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { kset, safeInt, vals } from "./capability-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
+import { RecoveryInput } from "./run-failure-entry.js";
 import { cloneDurable as clone, hasPendingWorkspaceApply as hasApply } from "./ticket-card-view.js";
 
 export { hasPendingWorkspaceApply, listSortedTicketCards, toTicketCardView } from "./ticket-card-view.js";
@@ -46,9 +47,16 @@ export type KuloDurableState = {
   slots: { holders: string[]; writeHolders?: string[] };
 };
 export interface TicketExecutionScope { ticket: T; subagent?: P.SubagentRecord; isSubagent: boolean; role: string; readOnly: boolean }
-export type WorkerRelayEntryData = {
-  ticketId: string; title: string; role: string; state: P.WorkerReportState; summary: string;
-  deliverable: string | null; pendingAssets?: string[]; question: string | null; sources?: P.WebSource[]; searchSuggestions?: string[];
+// Optional for historical entries. The top-level pendingAssets is the union
+// for a batch, never evidence that its primary member produced every file.
+type WorkerRelayMember = {
+  ticketId: string; runEpoch?: number; relayKey?: string; deliverableRevision?: string;
+  memberId?: string; sourceEntryId?: number; pendingAssets?: string[]; overflowAssetId?: string;
+};
+export type WorkerRelayEntryData = WorkerRelayMember & {
+  combinedMembers?: WorkerRelayMember[];
+  title: string; role: string; state: P.WorkerReportState; summary: string;
+  deliverable: string | null; question: string | null; sources?: P.WebSource[]; searchSuggestions?: string[];
 };
 export type WorkerWatchdogEntryData = { ticketId: string; title: string; role: string; reason: "stalled" | "long_running"; idleSec: number; runningSec: number; runEpoch: number };
 export type WorkerRecoveryEntryData = { ticketId: string; rootTicketId: string; startedAt: number; attempt: number; runEpoch: number };
@@ -75,7 +83,7 @@ export const CoordinatorEventEntry = D.defineEntry<CoordinatorEventEntryData>("k
 const ROOT = +D.ROOT_CONVERSATION_ID;
 const UNF = kset("queued running pausing waiting blocked");
 const INT_K = new Set([WorkerRelayEntry.kind, WorkerRecoveryEntry.kind, WorkerWatchdogEntry.kind, MediaRelayEntry.kind, CoordinatorEventEntry.kind]);
-const REC_K = new Set([...INT_K, D.UserEntry.kind, "kulo.user", "kulo.voice.delegation"]);
+const REC_K = new Set([...INT_K, D.UserEntry.kind, "kulo.user", "kulo.voice.delegation", RecoveryInput.kind]);
 
 export const ownRecordValue = <T>(rec: Readonly<Record<string, T>> | undefined, key: string | undefined): T | undefined =>
   rec && key && Object.hasOwn(rec, key) ? rec[key] : undefined;

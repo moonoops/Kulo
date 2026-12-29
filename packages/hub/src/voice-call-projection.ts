@@ -4,7 +4,7 @@ import {
 } from "@earendil-works/pi-durable";
 import {
   isInternalCoordinatorPromptText, isSilentCoordinatorReplyText,
-  type ChatDisplayItem, type VoiceCallSummaryView, type VoiceCallUsage,
+  type ChatDisplayItem, type VoiceCallSummaryView, type VoiceCallUsage, type VoicePlaybackReport,
 } from "@kulo/protocol";
 import { MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
@@ -27,6 +27,7 @@ export interface VoiceCallSummaryData extends VoiceBrief {
   callId: string;
   callGroupId?: string;
   durationMs: number;
+  playback?: VoicePlaybackReport;
   turnCount: number;
   hasActivity?: true;
   delegatedTicketIds: string[];
@@ -36,6 +37,25 @@ export interface VoiceCallSummaryData extends VoiceBrief {
 }
 
 export const VoiceCallSummaryEntry = defineEntry<VoiceCallSummaryData & JsonObject>("kulo.voice.summary");
+
+// One note per call, alongside the last complete assistant transcript already in context.
+// Do not generate another user message or associate individual words with PCM packets.
+export function voicePlaybackNotes(entries: readonly EntryRecord[]) {
+  const last = new Map<string, number>();
+  const notes = new Map<number, string>();
+  for (const entry of entries) {
+    if (VoiceTranscriptEntry.is(entry) && !entry.data.incomplete && entry.data.role === "assistant") {
+      last.set(entry.data.callId, +entry.id);
+    } else if (VoiceCallSummaryEntry.is(entry) && entry.data.playback) {
+      const id = last.get(entry.data.callId);
+      if (id === undefined) continue;
+      const { rangesMs, outputMs } = entry.data.playback;
+      const ranges = rangesMs.map(([start, end]) => `${start}–${end}`).join("、");
+      notes.set(id, `[本次通话输出音轨共 ${outputMs} 毫秒，设备回报已播区间为 ${ranges} 毫秒。其余未知，无法逐字对应，不代表用户听到或同意。]`);
+    }
+  }
+  return notes;
+}
 
 export interface ConsolidateVoiceCallOptions {
   scopes?: ReadonlyMap<number, string | null>;

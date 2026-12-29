@@ -76,12 +76,12 @@ it("edits a following specialist's private default without pinning a model, othe
   await expect(ws.saveAgent({ ...main, assistant: reasoning })).rejects.toMatchObject({ status: 409 });
   expect(await ask(planner!.topicId)).toBe("low");
   await update(planner!.topicId, "medium", planner!.id);
-  const group = await ws.saveTopic({ title: "Planning", members: [planner!.id] });
-  expect(await ask(group.id)).toBe("medium");
+  const group = await ws.saveTopic({ title: "Review", members: [reviewer!.id] });
+  expect(await ask(group.id)).toBe("low");
   await update("root", "high", "kulo");
   expect(await ask(reviewer!.topicId)).toBe("high");
   expect(await ask(planner!.topicId)).toBe("medium");
-  await update(group.id, "low", planner!.id);
+  await update(group.id, "low", reviewer!.id);
   expect(await ask(group.id)).toBe("low");
   const saved = (await ws.listAgents())[1]!;
   expect(saved.assistant).toBeUndefined();

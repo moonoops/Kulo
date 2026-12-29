@@ -15,7 +15,7 @@ import { RecoveryManager, createReleaseManifest, validateReleaseManifest, verify
 import { APPEARANCE_COLOR_TOKENS, DEFAULT_APPEARANCE_CUSTOMIZATION, appearanceContrast,
   appearanceCustomizationVariables as appVars, appearanceFontStack,
   validateAppearanceCustomization as valApp } from "../packages/protocol/src/appearance";
-import { KuloCustomizationService } from "../packages/hub/src/customization.js";
+import { KuloCustomizationService, type KuloCustomizationOptions } from "../packages/hub/src/customization.js";
 import { bundledPnpm } from "../packages/hub/src/pnpm-toolchain.js";
 import { prepareWebCustomizationPayload as prepPay } from "../packages/hub/src/customization-payload.js";
 import { probeCustomizationPayload } from "../packages/hub/src/customization-probe.js";
@@ -25,6 +25,7 @@ import { cleanupLocalCustomizationExecutions, createCustomizationSourceArchive a
 import { customizationSignatureData as sigData, fetchSignedCustomizationUpdate as fetchUpd,
   readSignedCustomizationUpdate as readUpd } from "../packages/hub/src/customization-updates.js";
 import { createCustomizationToolsExtension } from "../packages/hub/src/tools-capability-setup.js";
+import { withTrackedDesktop } from "./helpers/tracked-desktop.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
 import { createGate, readJson, registerCleanup, useTempDir, waitFor, writeFile, writeJson,
   writeTree } from "./helpers/temp-env.js";
@@ -34,8 +35,9 @@ const [S, P] = [JSON.stringify, JSON.parse];
 const caller = { id: "conversation:1", canModify: true };
 const CUSTOM = "packages/web/src/custom.ts";
 const WEB_CHECKS = ["typecheck", "build", "build:web", "runtime:base-reused", "test", "candidate-test-plan:web-v1",
-  "frontend-regression", "host-native:not-rerun"];
-const WEB_TEST_ARGS = ["packages/web", "tests/kulo-heroui-guard.test.ts", "tests/kulo-typography.test.ts",
+  "frontend-regression", "host-native:not-rerun", "dev-proxy:not-rerun"];
+const WEB_TEST_ARGS = ["packages/web", "--exclude=packages/web/test/voice-dev-proxy.test.ts",
+  "tests/kulo-heroui-guard.test.ts", "tests/kulo-typography.test.ts",
   "tests/kulo-form-layout.test.ts", "tests/kulo-input-appearance.test.ts", "tests/kulo-tab-layout.test.ts",
   "tests/kulo-control-appearance.test.ts", "tests/kulo-popover-layout.test.ts", "tests/kulo-focus-appearance.test.ts",
   "tests/kulo-navigation-motion.test.ts", "--maxWorkers=4"];
@@ -71,7 +73,10 @@ const sOps = (svc: KuloCustomizationService) => ({
   prep: (id: string) => svc.prepare({ summary: id, commandId: id }, caller),
   read: (sid: string, f: string) => svc.read(sid, f, caller),
   write: (sid: string, f: string, c: string, rev: number) => svc.write(sid, f, c, rev, caller),
-  val: (sid: string) => svc.validateAndStage(sid, caller),
+  val: async (sid: string) => {
+    await svc.executeReview(sid, caller, (await svc.review(sid, caller)).scope);
+    return svc.executeReview(sid, caller, (await svc.review(sid, caller)).scope);
+  },
   inst: (name?: string) => svc.installOfficial(name, caller),
   stat: (who = caller) => svc.status(who),
   canc: (sid: string) => svc.cancel(sid, caller),
@@ -90,7 +95,10 @@ const commitAll = (root: string, msg: string) => {
 };
 
 const runtimeJs = (label: string) =>
-  `import http from 'node:http';const s=http.createServer((q,r)=>{if(q.url==='/api/settings'){r.setHeader('Content-Type','application/json');r.end(JSON.stringify({blocks:{fixture:{}},label:${S(label)}}));}else if(q.url==='/app.js'){r.setHeader('Content-Type','application/javascript');r.end('document.getElementById("root").textContent="ready"');}else{r.setHeader('Content-Type','text/html');r.end('<div id="root"></div><script type="module" src="/app.js"></script>');}});s.listen(0,'127.0.0.1',()=>process.send({type:'ready',url:'http://127.0.0.1:'+s.address().port,token:'a'.repeat(64)}));process.on('message',m=>{if(m.type==='shutdown')s.close(()=>process.exit(0));});`;
+  `import http from 'node:http';export async function runDesktopRuntime({keyStore}){
+    const key=await keyStore.getOrCreateKey('probe');
+    if(key.length!==32 || !key.equals(await keyStore.getOrCreateKey('probe',false))) throw Error('probe key unavailable');
+    const s=http.createServer((q,r)=>{if(q.url==='/api/settings'){r.setHeader('Content-Type','application/json');r.end(JSON.stringify({blocks:{fixture:{}},label:${S(label)}}));}else if(q.url==='/app.js'){r.setHeader('Content-Type','application/javascript');r.end('document.getElementById("root").textContent="ready"');}else{r.setHeader('Content-Type','text/html');r.end('<div id="root"></div><script type="module" src="/app.js"></script>');}});s.listen(0,'127.0.0.1',()=>process.send({type:'ready',url:'http://127.0.0.1:'+s.address().port,token:'a'.repeat(64)}));process.on('message',m=>{if(m.type==='shutdown')s.close(()=>process.exit(0));});}`;
 const writePayload = (root: string, label: string) => writeTree(root, {
   "package.json": '{"type":"module","name":"kulo-payload"}', "dist/runtime.js": runtimeJs(label),
   "web/dist/index.html": '<div id="root"></div><script type="module" src="/app.js"></script>',
@@ -102,7 +110,7 @@ async function startHttp(handler: http.RequestListener) {
   return { srv, url: `http://127.0.0.1:${await listenServer(srv, 0, "127.0.0.1")}/latest.json` };
 }
 
-async function flowFx(opts: { dirty?: boolean } = {}) {
+async function flowFx(opts: { dirty?: boolean; authorizeReview?: KuloCustomizationOptions["authorizeReview"] } = {}) {
   const root = useTempDir("k-cf-");
   const [dataDir, base, srcDir, inbox] = ["data", "base", "src", "upd"].map((d) => j(root, d)) as [string, string, string,
     string];
@@ -136,19 +144,20 @@ async function flowFx(opts: { dirty?: boolean } = {}) {
   const trustedKeys = { fixture: keys.publicKey.export({ format: "pem", type: "spki" }).toString() };
   fs.mkdirSync(inbox);
   const svc = new KuloCustomizationService({ dataDir, source, recovery, runner, shellVersion: "0.1.0",
+    authorizeReview: opts.authorizeReview ?? (async () => true),
     trustedUpdateKeys: trustedKeys, updateInboxRoot: inbox });
   registerCleanup(() => svc.close());
   return { root, dataDir, source, recovery, runner, svc, keys, trustedKeys, inbox, ...sOps(svc) };
 }
 type FlowFx = Awaited<ReturnType<typeof flowFx>>;
 
-const mkSvc = (cfg: ConstructorParameters<typeof KuloCustomizationService>[0]) => {
-  const s = new KuloCustomizationService(cfg);
+const mkSvc = (cfg: Omit<KuloCustomizationOptions, "authorizeReview">) => {
+  const s = new KuloCustomizationService({ authorizeReview: async () => true, ...cfg });
   registerCleanup(() => s.close());
   return { svc: s, ...sOps(s) };
 };
 async function signedUpd(f: FlowFx, name: string,
-  opts: { sourceCommit?: string; label?: string; sourceArchive?: boolean; dataVersion?: number } = {}) {
+  opts: { sourceCommit?: string; label?: string; sourceArchive?: boolean; dataVersion?: number; storageFormat?: "protected-sqlite-v1" } = {}) {
   const [root, output] = [j(f.inbox, name), j(f.inbox, name, "payload")];
   writePayload(output, opts.label ?? "official");
   const src = opts.sourceArchive ? await makeArchive(f.source.directory, j(output, "kulo-source.json.gz"),
@@ -157,6 +166,7 @@ async function signedUpd(f: FlowFx, name: string,
   const dv = opts.dataVersion ? { dataVersion: opts.dataVersion, minDataVersion: 2,
     maxDataVersion: opts.dataVersion } : {};
   const manifest = await createReleaseManifest(output, { kind: "official", version: "0.2.0",
+    ...(opts.storageFormat && { storageFormat: opts.storageFormat }),
     sourceCommit: opts.sourceCommit, sourceTreeHash: src?.treeHash, shellVersion: "0.1.0", ...dv });
   const envelope = { formatVersion: 1, keyId: "fixture", manifest, signature: sign(null, sigData(manifest),
     f.keys.privateKey).toString("base64") };
@@ -181,6 +191,19 @@ async function activate(rec: RecoveryManager, stop = true) {
 }
 
 describe("self-customization & official update flow", () => {
+  it("starts each desktop probe with fresh state and no system key store", async () => {
+    const root = useTempDir("kulo-probe-"), payloadRoot = j(root, "payload"), dataDir = j(root, "data");
+    writePayload(payloadRoot, "web");
+    writeFile(j(dataDir, "sentinel"), "unrelated");
+    const entry = j(payloadRoot, "dist/runtime.js");
+    writeFile(entry, `import fs from "node:fs";
+      if (fs.readdirSync(process.env.KULO_DESKTOP_DATA_DIR).length) throw Error("shared state");
+      fs.writeFileSync("test-state", "probe");\n` + rd(entry));
+    for (let i = 0; i < 2; i++) await probeCustomizationPayload({ payloadRoot, runtimeEntry: "dist/runtime.js",
+      webDir: "web/dist", dataDir, timeoutMs: 5000 });
+    eq(fs.readdirSync(dataDir), ["sentinel"]);
+  });
+
   it("runs lazy tool entry, preserves dirty source, validates payloads", async () => {
     const f = await flowFx({ dirty: true });
     writeTree(f.source.directory, { "integrations/local/.venv/large": "x", ".env": "x" });
@@ -204,7 +227,17 @@ describe("self-customization & official update flow", () => {
     const w1 = await inv("write", { session_id: s.id, path: r.path, content: "export const value = 'custom';\n",
       expected_revision: r.revision });
     await f.write(s.id, "packages/web/src/new-feature.ts", "export const feature = true;\n", w1.revision);
-    mo(await inv("validate", { session_id: s.id }), { status: "pending", result: "准备完成，下次打开时生效。" });
+    mo(await inv("validate", { session_id: s.id }), { status: "confirmation_unavailable" });
+    expect(f.runner.build).not.toHaveBeenCalled();
+    const review = await f.svc.review(s.id, caller);
+    expect(review.diff).toContain("export const value = 'custom';");
+    mo(await f.svc.executeReview(s.id, caller, review.scope), { status: "validated" });
+    expect(await pendingOf(f.recovery)).toBeFalsy();
+    const stage = await f.svc.review(s.id, caller);
+    expect(stage.scope.artifact?.hash).toBeTruthy();
+    await failCode(f.svc.executeReview(s.id, caller, review.scope), "customization_review_changed");
+    expect(await pendingOf(f.recovery)).toBeFalsy();
+    mo(await f.svc.executeReview(s.id, caller, stage.scope), { status: "pending", result: "准备完成，下次打开时生效。" });
 
     const st = await f.recovery.inspect();
     eq([st.current?.manifest.kind, st.pending?.manifest.kind], ["official", "custom"]);
@@ -221,14 +254,365 @@ describe("self-customization & official update flow", () => {
 
     svcFn.mockClear();
     for (const [a, q] of [
-      ["unknown", undefined], ["prepare", "[]"], ["prepare", { summary: "bad", caller: { canModify: true } }],
+      ["unknown", undefined], ["status", { session_id: null }], ["status", { session_id: "" }], ["prepare", "[]"], ["prepare", { summary: "bad", caller: { canModify: true } }],
       ["write", { session_id: s.id, path: "x", content: "x", expected_revision: 1, workspace: "/etc" }], ["status",
         " ".repeat(2 * 1024 * 1024 + 1)],
     ] as const) await failCode(inv(a, q), "invalid_customization_request");
     expect(svcFn).not.toHaveBeenCalled();
   });
 
-  it("derives pending/active/failed/inactive across restarts without leaks", async () => {
+  it("binds a completed trial to its exact Web edits, fresh validation and separate consent", async () => {
+    const seen: string[] = [];
+    const f = await flowFx({ authorizeReview: async ({ diff, scope }) => {
+      expect(diff).toContain("候选  通过 2，失败 1");
+      expect(diff).toContain("+export const value = 'returned';");
+      seen.push(scope.operation);
+      return true;
+    } });
+    const original = rd(j(f.source.directory!, CUSTOM)), trialId = randomUUID();
+    const proposal = { format: "kulo-source-v1" as const, edits: [
+      { path: CUSTOM, before: sha256(original), find: "original", replace: "returned" },
+    ] };
+    const actor = { ...caller, evolverBinding: "evolver", resolveTrial: async () =>
+      ({ digest: sha256(S(proposal)), proposal, summary: "候选  通过 2，失败 1" }) };
+    const input = { commandId: "from-trial", summary: "带回修订", trialId };
+    const { id } = await f.svc.prepare(input, actor);
+    mo(await f.svc.status(actor, id), { session: { status: "prepared", trialId, changedFiles: [CUSTOM] } });
+    expect(f.runner.build).not.toHaveBeenCalled();
+    const validation = await f.svc.review(id, actor);
+    eq(validation.scope.operation, "validate");
+    await f.svc.executeReview(id, actor, validation.scope);
+    eq(await pendingOf(f.recovery), null);
+    const apply = await f.svc.review(id, actor);
+    eq(apply.scope.operation, "apply");
+    await expect(f.svc.executeReview(id, actor, validation.scope)).rejects.toThrow();
+    await f.svc.executeReview(id, actor, apply.scope);
+    eq(seen, ["validate", "apply"]);
+    eq((await pendingOf(f.recovery))?.manifest.artifactHash, apply.scope.artifact!.hash);
+    eq(rd(j(f.source.directory!, CUSTOM)), original);
+  });
+
+  it("leaves no partial Web draft on a stale or mixed proposal and forgets trial attribution on manual edits", async () => {
+    const f = await flowFx();
+    const original = rd(j(f.source.directory!, CUSTOM));
+    const edit = { path: CUSTOM, before: sha256(original), find: "original", replace: "returned" };
+    const edits = [edit, { ...edit, path: "packages/hub/src/settings.ts" }];
+    const actor = { ...caller, evolverBinding: "evolver", resolveTrial: async () =>
+      ({ digest: sha256(S(edits)), proposal: { format: "kulo-source-v1" as const, edits }, summary: "checked" }) };
+    const input = { commandId: "mixed", summary: "修改", trialId: randomUUID() };
+    await expect(f.svc.prepare(input, actor)).rejects.toThrow();
+    edits.splice(0, 2, { ...edit, before: sha256("old") });
+    await expect(f.svc.prepare(input, actor)).rejects.toThrow();
+    expect((await f.svc.status(actor)).session).toBeUndefined();
+    edits[0] = edit;
+    const { id, revision } = await f.svc.prepare(input, actor);
+    edits[0] = { ...edit, replace: "different" };
+    await expect(f.svc.review(id, actor)).rejects.toThrow();
+    edits[0] = edit;
+    await f.svc.write(id, CUSTOM, "export const value='another';\n", revision, actor);
+    expect((await f.svc.status(actor, id)).session?.trialId).toBeUndefined();
+    expect((await f.svc.review(id, actor)).diff).not.toContain("checked");
+    expect(f.runner.build).not.toHaveBeenCalled();
+    eq(await pendingOf(f.recovery), null);
+  });
+
+  it("starts the next Evolver review from the last applied change and carries both edits forward", async () => {
+    const f = await flowFx();
+    const first = "export const value = 'first';\n", second = first.replace("first", "second");
+    const other = "packages/web/src/kept.ts";
+    const s = await f.prep("first");
+    const w = await f.write(s.id, CUSTOM, first, s.revision);
+    await f.write(s.id, other, "export const keep = true;\n", w.revision);
+    await f.val(s.id);
+    const v1 = await activate(f.recovery);
+    const actor = { ...caller, evolverBinding: "evolver" };
+    const inspect = await f.prep("inspect");
+    const src = await f.svc.proposalSource(inspect.id, actor);
+    mo(await src.inspect({ path: CUSTOM }), { content: first });
+    eq(inspect.changedFiles, []);
+    await failCode(f.svc.review(inspect.id, actor), "customization_unchanged");
+    const proposal = await src.propose([{ path: CUSTOM, find: "first", replace: "second" }]);
+    eq(proposal.edits[0]!.before, sha256(first));
+    const reviewer = { ...actor, resolveTrial: async () => ({ proposal, digest: sha256(S(proposal)), summary: "checked" }) };
+    const draft = await f.svc.prepare({ commandId: "next", summary: "next", trialId: randomUUID() }, reviewer);
+    eq(draft.changedFiles, [CUSTOM]);
+    for (const op of ["validate", "apply"]) {
+      const { diff, scope, changedFiles } = await f.svc.review(draft.id, reviewer);
+      eq([scope.operation, changedFiles], [op, [CUSTOM]]);
+      expect(diff).toContain("-" + first + "+" + second);
+      expect(diff).not.toMatch(/original|kept\.ts/);
+      await f.svc.executeReview(draft.id, reviewer, scope);
+    }
+    const v2 = await activate(f.recovery);
+    await signedUpd(f, "upgrade", { sourceArchive: true });
+    mo(await f.inst("upgrade"), { status: "pending" });
+    const upgraded = (await pendingOf(f.recovery))!;
+    expect(rd(j(upgraded.root, "web/dist/app.js"))).toContain("second");
+    await f.recovery.rollback(v2.releaseId);
+    eq((await activate(f.recovery)).releaseId, v2.releaseId);
+    const third = await f.prep("third");
+    eq((await f.read(third.id, CUSTOM)).content, second);
+    eq((await f.read(third.id, other)).content, "export const keep = true;\n");
+    await f.canc(third.id);
+    await f.recovery.rollback(v1.releaseId);
+    eq((await activate(f.recovery)).releaseId, v1.releaseId);
+    eq((await f.read((await f.prep("after-rollback")).id, CUSTOM)).content, first);
+  });
+
+  it("drops a reverted local edit from future upgrades", async () => {
+    const f = await flowFx();
+    const original = rd(j(f.source.directory, CUSTOM));
+    await stageEdit(f, "edit", original.replace("original", "mine"));
+    await activate(f.recovery);
+    await stageEdit(f, "restore", original);
+    expect((await pendingOf(f.recovery))!.manifest.customizationRevision).toBeUndefined();
+    await activate(f.recovery);
+    await signedUpd(f, "clean");
+    mo(await f.inst("clean"), { status: "pending" });
+    eq((await pendingOf(f.recovery))!.manifest.kind, "official");
+    expect(f.runner.build).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a reviewed Web build inactive when the owner cancels at the host", async () => {
+    const authorizeReview = vi.fn<NonNullable<KuloCustomizationOptions["authorizeReview"]>>()
+      .mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const f = await flowFx({ authorizeReview });
+    const { id } = await prepEdit(f, "local-owner");
+    const build = await f.svc.review(id, caller);
+    await f.svc.executeReview(id, caller, build.scope);
+    const apply = await f.svc.review(id, caller);
+    await failCode(f.svc.executeReview(id, caller, apply.scope), "customization_owner_cancelled");
+    eq(authorizeReview.mock.calls.map(([r]) => r.scope), [build.scope, apply.scope]);
+    eq(authorizeReview.mock.calls[1]![0].diff, build.diff);
+    eq(await pendingOf(f.recovery), null);
+    eq((await f.stat()).session?.status, "validated");
+  });
+
+  it("does not build after a local refusal or an edit while the owner is reading the diff", async () => {
+    const authorizeReview = vi.fn<KuloCustomizationOptions["authorizeReview"]>().mockResolvedValueOnce(false);
+    const f = await flowFx({ authorizeReview });
+    const { id } = await prepEdit(f, "review-source");
+    const { scope, diff } = await f.svc.review(id, caller);
+    await failCode(f.svc.executeReview(id, caller, scope), "customization_owner_cancelled");
+    eq(authorizeReview.mock.calls[0]![0], { scope, diff });
+    authorizeReview.mockImplementationOnce(async () => {
+      fs.appendFileSync(j(f.dataDir, "staging/customization", id, "source", CUSTOM), "// subsequent edit\n");
+      return true;
+    });
+    await failCode(f.svc.executeReview(id, caller, scope), "customization_review_changed");
+    expect(f.runner.build).not.toHaveBeenCalled();
+    eq(await pendingOf(f.recovery), null);
+    eq(rd(j(f.source.directory, CUSTOM)), "export const value = 'original';\n");
+  });
+
+  it("rejects source or payload changes between independent review steps", async () => {
+    const f = await flowFx();
+    const s = await f.prep("two-reviews");
+    const edited = await f.write(s.id, CUSTOM, "export const value = 'first';\n", s.revision);
+    const review = await f.svc.review(s.id, caller);
+    await f.write(s.id, CUSTOM, "export const value = 'second';\n", edited.revision);
+    await failCode(f.svc.executeReview(s.id, caller, review.scope), "customization_review_changed");
+    expect(f.runner.build).not.toHaveBeenCalled();
+    const current = await f.svc.review(s.id, caller);
+    await f.svc.executeReview(s.id, caller, current.scope);
+    const stage = await f.svc.review(s.id, caller);
+    const file = j(f.dataDir, "staging/customization", s.id, "payload", "dist/runtime.js");
+    const payload = rd(file);
+    fs.appendFileSync(file, "\n// changed");
+    await expect(f.svc.executeReview(s.id, caller, stage.scope)).rejects.toThrow();
+    expect(await pendingOf(f.recovery)).toBeFalsy();
+    fs.writeFileSync(file, payload);
+    const base = (await f.recovery.inspect()).baseline!;
+    fs.appendFileSync(j(base.root, "web/dist/app.js"), "\n// baseline changed");
+    await expect(f.svc.executeReview(s.id, caller, stage.scope)).rejects.toThrow();
+    expect(await pendingOf(f.recovery)).toBeFalsy();
+  });
+
+  it("reads back the approved artifact by session after a fresh draft without replaying work", async () => {
+    const f = await flowFx();
+    const { session, staged } = await stageEdit(f, "first", "export const value='approved';\n");
+    const approved = (await f.recovery.inspect()).pending!;
+    const next = await f.prep("next");
+    const tool = (who: typeof caller) => createCustomizationToolsExtension({ service: () => f.svc, caller: () => who })
+      .tools!.find(t => t.name === "kulo_customization")!;
+    const lookup = async (who = caller) => {
+      const out = await tool(who).execute({ action: "status", request: S({ session_id: session.id }) } as never,
+        { callId: "readback", conversationId: 1 } as unknown as ToolExecutionApi, ctx);
+      return P((out.output![0] as { text: string }).text);
+    };
+    mo(await f.stat(), { session: { id: next.id } });
+    const artifact = approved.manifest.artifactHash.slice(0, 16);
+    mo(await lookup(), { session: { id: session.id, applicationState: "pending", releaseId: staged.releaseId, artifact } });
+    await failCode(lookup({ id: "conversation:other", canModify: false }), "customization_session_missing");
+    await withTrackedDesktop(f.dataDir, "0.1.0", async record => {
+      record({ delivery: { status: "published", publicationCount: 1 }, retryDelivery: { status: "failed" } });
+      const running = await lookup();
+      mo(running, { session: { id: session.id, applicationState: "active", artifact } });
+      expect(S(running)).not.toMatch(/publicationCount|retryDelivery|inventoryHash|runtimePid|attemptId/);
+      expect(S(running)).not.toContain(f.dataDir);
+      // An unrelated reply or a stale launch receipt cannot prove this proposal worked.
+      record({ attemptId: "previous" });
+      mo(await lookup(), { session: { applicationState: "unverified" } });
+      record({});
+      fs.chmodSync(j(approved.root, "web/dist/app.js"), 0o644);
+      fs.appendFileSync(j(approved.root, "web/dist/app.js"), "\n// changed after launch");
+      mo(await lookup(), { session: { applicationState: "unverified" } });
+    });
+    expect(f.runner.build).toHaveBeenCalledOnce();
+    expect(f.runner.probe).toHaveBeenCalledOnce();
+    mo(await f.stat(), { session: { id: next.id } });
+  }, 20_000);
+
+  it.each(["pending", "active"])("withdraws only the selected %s Web change after separate owner review", async phase => {
+    const authorize = vi.fn<KuloCustomizationOptions["authorizeReview"]>().mockResolvedValue(true);
+    const f = await flowFx({ authorizeReview: authorize });
+    const { id } = await prepEdit(f, "restore", "export const value = 'approved';\n");
+    const baseline = (await f.recovery.inspect()).current!;
+    await f.val(id);
+    const next = (await pendingOf(f.recovery))!;
+    const active = phase === "active";
+    const live = active ? await f.recovery.prepareLaunch() : undefined;
+    if (live) await f.recovery.markReady(live.attemptId);
+    const review = () => f.svc.review(id, caller, "withdraw");
+    await failCode(f.svc.review(id, { ...caller, id: "other" }, "withdraw"), "customization_session_missing");
+    await failCode(f.svc.review(id, caller), "customization_not_ready");
+    const { scope, diff } = await review();
+    mo(scope, { operation: "withdraw", baseReleaseId: next.id, artifact: { releaseId: baseline.id } });
+    expect(diff).toContain("-export const value = 'approved';");
+    expect(diff).toContain("+export const value = 'original';");
+    const before = await f.recovery.inspect();
+    authorize.mockResolvedValueOnce(false);
+    await failCode(f.svc.executeReview(id, caller, scope), "customization_owner_cancelled");
+    eq(await f.recovery.inspect(), before);
+    const accepted = await f.svc.executeReview(id, caller, scope);
+    expect(accepted.result).toContain(active ? "下次启动" : "已撤回");
+    const after = await f.recovery.inspect();
+    eq(after.current?.id, active ? next.id : baseline.id);
+    eq(after.pending?.id, active ? baseline.id : undefined);
+    eq(after.session, before.session);
+    expect(after.releases.find(r => r.id === next.id)?.withdrawnAt).toBeDefined();
+    await expect(f.svc.executeReview(id, caller, scope)).rejects.toThrow();
+    eq(authorize.mock.calls.map(([r]) => r.scope.operation), ["validate", "apply", "withdraw", "withdraw"]);
+    if (live) {
+      mo(await f.svc.status(caller, id), { session: { withdrawalPending: true } });
+      await f.recovery.markStopped(live.attemptId);
+    }
+    const reloaded = await f.recovery.prepareLaunch();
+    eq(reloaded.releaseId, baseline.id);
+    await f.recovery.markReady(reloaded.attemptId);
+    await f.recovery.markStopped(reloaded.attemptId);
+    mo(await f.svc.status(caller, id), { session: { applicationState: "reverted" } });
+  }, 20_000);
+
+  it("restores the prior queued Web change without resurrecting a stale decision or touching other files", async () => {
+    const f = await flowFx(), s1 = await f.prep("first-edit");
+    const other = "packages/web/src/kept.ts";
+    const w = await f.write(s1.id, other, "export const keep = 'mine';\n", s1.revision);
+    await f.write(s1.id, CUSTOM, "export const value = 'first';\n", w.revision);
+    await f.val(s1.id);
+    const first = await pendingOf(f.recovery);
+    const s2 = await prepEdit(f, "second-edit", "export const value = 'second';\n");
+    await f.val(s2.id);
+    const second = await pendingOf(f.recovery);
+    const cleanup = await f.recovery.gc();
+    expect(cleanup.removed).not.toContain(first!.id);
+    await failCode(f.svc.review(s1.id, caller, "withdraw"), "customization_review_changed");
+    const { scope, diff, changedFiles } = await f.svc.review(s2.id, caller, "withdraw");
+    eq(changedFiles, [CUSTOM]);
+    expect(diff).toContain("-export const value = 'second';\n+export const value = 'first';");
+    expect(diff).not.toMatch(/kept\.ts|original/);
+    const step = scope.withdrawal!;
+    await f.svc.executeReview(s2.id, caller, scope);
+    eq((await pendingOf(f.recovery))?.id, first!.id);
+    await failCode(f.recovery.withdrawCustomization(step), "base_release_changed");
+    eq((await activate(f.recovery)).releaseId, first!.id);
+    const view = await f.prep("read-returned");
+    expect((await f.read(view.id, other)).content).toContain("mine");
+    expect((await f.read(view.id, CUSTOM)).content).toContain("first");
+    mo(await f.svc.status(caller, s2.id), { session: { id: s2.id, releaseId: second!.id, applicationState: "reverted" } });
+  }, 20_000);
+
+  it("checks the selection and the full restoration copy again inside the withdrawal commit", async () => {
+    const f = await flowFx(), s = await prepEdit(f, "stale-withdraw");
+    await f.val(s.id);
+    const old = (await f.recovery.inspect()).current!;
+    const { scope } = await f.svc.review(s.id, caller, "withdraw");
+    const { output, manifest } = await signedUpd(f, "new-selection");
+    const choose = async () => { await f.recovery.stageRelease(output, manifest, { schedule: true }); };
+    await failCode(f.svc.executeReview(s.id, caller, scope, choose), "base_release_changed");
+    eq((await pendingOf(f.recovery))?.id, manifest.id);
+    await f.recovery.schedule(scope.baseReleaseId);
+    const before = await f.recovery.inspect();
+    const damage = async () => { writeFile(j(old.root, "web/dist/app.js"), "changed"); };
+    await expect(f.svc.executeReview(s.id, caller, scope, damage)).rejects.toThrow();
+    eq(await f.recovery.inspect(), before);
+  }, 20_000);
+
+  it.each(["before", "after"])("keeps the approved identity if a handoff stops %s the recovery commit", async at => {
+    const f = await flowFx(), session = await prepEdit(f, "handoff", "export const value = 'approved';\n");
+    const { id } = session;
+    await f.svc.executeReview(id, caller, (await f.svc.review(id, caller)).scope);
+    const approved = (await f.svc.review(id, caller)).scope;
+    const expected = approved.artifact!.releaseId;
+    const commit = f.recovery.stageRelease.bind(f.recovery);
+    const handoff = vi.spyOn(f.recovery, "stageRelease").mockImplementationOnce(async (...args) => {
+      if (at === "after") await commit(...args);
+      throw new Error("lost handoff response");
+    });
+    await expect(f.svc.executeReview(id, caller, approved)).rejects.toThrow("lost handoff response");
+    await f.svc.close();
+
+    const recovery = new RecoveryManager(f.dataDir, { shellVersion: "0.1.0" });
+    const rest = mkSvc({ dataDir: f.dataDir, recovery, runner: f.runner, source: f.source });
+    const lookup = () => rest.svc.status(caller, id);
+    mo(await lookup(), { session: { id, releaseId: expected, status: "submitted",
+      applicationState: at === "after" ? "pending" : "unverified" } });
+    await failCode(rest.svc.executeReview(id, caller, approved), "customization_not_ready");
+    eq((await pendingOf(recovery))?.id, at === "after" ? expected : undefined);
+    if (at === "after") {
+      await withTrackedDesktop(f.dataDir, "0.1.0", async record => {
+        record({});
+        mo(await lookup(), { session: { applicationState: "active", artifact: approved.artifact!.hash.slice(0, 16) } });
+      });
+    }
+    expect(handoff).toHaveBeenCalledOnce();
+    expect(f.runner.build).toHaveBeenCalledOnce();
+    expect(f.runner.probe).toHaveBeenCalledOnce();
+  });
+
+  it.each(["pending", "running"])("remembers explicit withdrawal of a %s release across another launch", async phase => {
+    const f = await flowFx();
+    const original = (await activate(f.recovery)).releaseId;
+    const { session, staged } = await stageEdit(f, "withdraw", "export const value = 'revised';\n");
+    if (phase === "running") eq((await activate(f.recovery)).releaseId, staged.releaseId);
+    await f.svc.close();
+    await f.recovery.rollback(original);
+    const recovery = new RecoveryManager(f.dataDir, { shellVersion: "0.1.0" });
+    eq((await activate(recovery)).releaseId, original);
+    const rest = mkSvc({ dataDir: f.dataDir, recovery });
+    mo(await rest.svc.status(caller, session.id), { currentReleaseId: original, pendingReleaseId: null,
+      session: { id: session.id, releaseId: staged.releaseId, applicationState: "reverted" } });
+    if (phase === "running") {
+      // A new manual selection is valid; a normal start must not silently undo withdrawal.
+      await recovery.rollback(staged.releaseId);
+      eq((await activate(recovery)).releaseId, staged.releaseId);
+      mo(await rest.svc.status(caller, session.id), { session: { applicationState: "not_running" } });
+    }
+  });
+
+  it("does not automatically reapply a withdrawn customization if the restored program fails", async () => {
+    const f = await flowFx();
+    const original = (await activate(f.recovery)).releaseId;
+    const { staged } = await stageEdit(f, "fallback", "export const value = 'withdrawn';\n");
+    eq((await activate(f.recovery)).releaseId, staged.releaseId);
+    await f.recovery.rollback(original);
+    const next = await f.recovery.prepareLaunch();
+    eq(next.releaseId, original);
+    const fallback = await f.recovery.markFailed(next.attemptId, new Error("restored program unavailable"));
+    expect(fallback?.id).not.toBe(staged.releaseId);
+  });
+
+  it("distinguishes selected, stopped and reverted versions across restarts without leaks", async () => {
     const f = await flowFx();
     const base = (await f.recovery.inspect()).baseline!;
     const { session, staged } = await stageEdit(f, "app-state", "export const value='app';\n");
@@ -248,14 +632,14 @@ describe("self-customization & official update flow", () => {
     });
     const before = snap();
     mo(await rest.stat(), { currentVersion: base.manifest.version, currentReleaseId: staged.releaseId,
-      pendingReleaseId: null, session: { id: session.id, status: "pending", applicationState: "active" } });
+      pendingReleaseId: null, session: { id: session.id, status: "pending", applicationState: "unverified" } });
     const other = await rest.stat({ id: "conversation:other", canModify: false });
     no(Object.hasOwn(other, "session"), S(other).includes(session.id));
     eq(snap(), before);
 
     await rec.markFailed(launch.attemptId, new Error("late fail"));
     mo(await rest.stat(), { currentReleaseId: base.id, pendingReleaseId: null, session: { id: session.id,
-      releaseId: staged.releaseId, status: "pending", applicationState: "failed" } });
+      releaseId: staged.releaseId, status: "pending", applicationState: "reverted" } });
     eq(rd(sFile), persisted);
 
     const f2 = await flowFx();
@@ -265,7 +649,7 @@ describe("self-customization & official update flow", () => {
     const next = await f2.recovery.stageRelease(upd.output, upd.manifest, { schedule: true,
       expectedBaseId: r2.staged.releaseId });
     mo(await f2.stat(), { currentReleaseId: r2.staged.releaseId, pendingReleaseId: next.id, session: { id: r2.session.id,
-      applicationState: "active" } });
+      applicationState: "not_running" } });
     await activate(f2.recovery);
     mo(await f2.stat(), { currentVersion: "0.2.0", currentReleaseId: next.id, pendingReleaseId: null,
       session: { id: r2.session.id, releaseId: r2.staged.releaseId, applicationState: "inactive" } });
@@ -375,7 +759,7 @@ describe("self-customization & official update flow", () => {
     writePayload(cand, "broken");
     fs.mkdirSync(pDir);
     const detail = "EACCES opening isolated runtime directory; Authorization: Bearer fixture-private-token; api_key=fixture-private-key; " + "x".repeat(5000);
-    writeFile(j(cand, "dist/runtime.js"), `process.send({type:'error',message:${S(detail)}});setInterval(()=>{},1000);`);
+    writeFile(j(cand, "dist/runtime.js"), `export function runDesktopRuntime(){process.send({type:'error',message:${S(detail)}});setInterval(()=>{},1000);}`);
     const err = await probeCustomizationPayload({ payloadRoot: cand, runtimeEntry: "dist/runtime.js", webDir: "web/dist",
       dataDir: pDir, timeoutMs: 5000 }).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
@@ -387,6 +771,9 @@ describe("self-customization & official update flow", () => {
     const f = await flowFx();
     await signedUpd(f, "new-data", { dataVersion: 4 });
     await failCode(f.inst("new-data"), "customization_data_migration_unsupported");
+    const migrated = await signedUpd(f, "new-storage", { storageFormat: "protected-sqlite-v1" });
+    await failCode(f.inst("new-storage"), "customization_data_migration_unsupported");
+    await failCode(f.recovery.stageRelease(migrated.output, migrated.manifest), "incompatible_release");
     const forged = await signedUpd(f, "forged");
     forged.envelope.signature = Buffer.alloc(64, 1).toString("base64");
     writeJson(j(forged.root, "kulo-update.json"), forged.envelope, 0o644);
@@ -933,7 +1320,7 @@ describe("env/output, Web payload overlay & appearance", () => {
         "node_modules/fixture-dep/package.json": '{"type":"module"}',
         "node_modules/fixture-dep/index.js": "export const value='preserved-production-dependency';",
         "web/dist/index.html": '<div id="root">old</div><script src="/app.js"></script>', "web/dist/app.js": "window.old=true;",
-        "kulo-source.json": '{"fixture":"src"}', "kulo-source.json.gz": "src-archive" }),
+        "kulo-source.json": '{"fixture":"src"}', "kulo-source.json.gz": "src-archive", "kulo-build-inputs.json": '{"formatVersion":1}' }),
       "native/helper": ["#!/bin/sh\nprintf 'preserved-native'\n", 0o700],
     });
     fs.symlinkSync("fixture-dep", j(basePayloadRoot, "node_modules/fixture-dep-alias"));
@@ -970,14 +1357,14 @@ describe("env/output, Web payload overlay & appearance", () => {
       fs.readlinkSync(j(f.outputRoot, "node_modules/fixture-dep-alias"))], ["window.new=true;", "app.js", "fixture-dep"]);
     const res = await createReleaseManifest(f.outputRoot, { kind: "custom", version: "0.1.0" });
     await verifyRelease(f.outputRoot, res, { full: true });
+    const stripped = ["kulo-release.json", "kulo-release.identity.json", "kulo-source.json", "kulo-source.json.gz", "kulo-build-inputs.json"];
     eq(res.files.filter((e) => !e.path.startsWith("web/dist/")),
-      f.manifest.files.filter((e) => !e.path.startsWith("web/dist/") && !e.path.startsWith("kulo-source.json")));
+      f.manifest.files.filter((e) => !e.path.startsWith("web/dist/") && !stripped.includes(e.path)));
     eq(execFileSync(j(f.outputRoot, "native/helper"), { encoding: "utf8" }), "preserved-native");
     const modUrl = S(new URL("file://" + j(f.outputRoot, "dist/runtime.js")).href);
     eq(execFileSync(process.execPath, ["--input-type=module", "-e",
       `const m=await import(${modUrl});console.log(m.value);`], { encoding: "utf8" }).trim(), "preserved-production-dependency");
-    for (const meta of ["kulo-release.json", "kulo-release.identity.json", "kulo-source.json",
-      "kulo-source.json.gz"]) no(ex(j(f.outputRoot, meta)));
+    for (const meta of stripped) no(ex(j(f.outputRoot, meta)));
     await verifyRelease(f.basePayloadRoot, f.manifest, { full: true });
 
     const fBad = await payloadFx();

@@ -28,8 +28,9 @@ const isLocalId = (id: string, localId: string) => id === localId || id === "loc
 export interface PriorUserDeviceTurn { text?: string; targetDeviceId?: string; sourceDeviceId?: string; }
 export interface NamedOrContextualEnvResolution { envId: string; source: "current" | "context"; }
 export interface ChatRoutingSignals { text?: string; targetDeviceId?: string; sourceDeviceId?: string; }
-type ErrCode = "target_device_conflict" | "source_device_ambiguous" | "browser_device_unavailable" | "read_device_mismatch";
-type Err = { ok: false; code: ErrCode; message: string };
+type ErrCode = "target_device_conflict" | "source_device_ambiguous" | "browser_device_unavailable" | "read_device_mismatch" | "command_device_mismatch";
+export type DeviceMismatchGuidance = "source_free_compute" | "verify_device_and_directory";
+type Err = { ok: false; code: ErrCode; message: string; guidance?: DeviceMismatchGuidance };
 type EnvLookup = (id: string) => P.EnvNodeDescriptor | undefined;
 type SkillRoutingInput = {
   routings: readonly ChatRoutingSignals[]; topicTargetDeviceId?: string; projectDeviceId?: string;
@@ -285,6 +286,7 @@ export function resolveHostActionTargetEnv(i: {
 }
 
 export function verifyChatReadTargetEnv(i: {
+  operation?: "bash" | "read" | "write" | "edit";
   explicitTarget?: string; envTargetId?: string; sourceId?: string; currentText?: string;
   priorUserTurns?: readonly PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
   localEnvId: string; isLocalEnv: (id: string) => boolean; hasLocalEnv: boolean; environment?: string;
@@ -297,7 +299,17 @@ export function verifyChatReadTargetEnv(i: {
   const target = i.explicitTarget || ctxEnv
     || (nativeSrc ? phoneTarget : i.sourceId && i.isLocalEnv(i.sourceId) && !i.hasLocalEnv ? undefined : i.sourceId);
   const exp = target && i.isLocalEnv(target) ? "node:local" : target ? `pi-env:${target}` : undefined;
-  return target && i.environment !== exp ? err("read_device_mismatch", "请用 kulo_dispatch 在这条消息对应的设备上读取文件。") : { ok: true };
+  if (!target || i.environment === exp) return { ok: true };
+  if (i.operation === "bash") return {
+    ok: false, code: "command_device_mismatch", guidance: "source_free_compute",
+    message: "当前命令环境与目标设备不一致，命令未执行。若只需对已有数据计算，可在 kulo_batch_read 中指定 sources:[] 使用无数据源的 JavaScript 沙箱。需要设备操作时，请先核对目标和可用权限。",
+  };
+  return {
+    ok: false, code: "read_device_mismatch", guidance: "verify_device_and_directory",
+    message: i.operation === "write" || i.operation === "edit"
+      ? "当前环境与目标设备不一致，未修改文件。请核对目标设备及目录权限。"
+      : "当前环境与目标设备不一致，未读取文件。请核对目标设备及目录权限。",
+  };
 }
 
 export function isOrchestratorComputerEnvUsable(

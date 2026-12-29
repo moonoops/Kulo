@@ -63,7 +63,7 @@
 ---
 
 <a id="collaboration"></a>
-## Agent Collaboration, Background Models and Memory Access
+## Agent Collaboration, the Subconscious Model and Memory Access
 
 <p align="center">
   <picture>
@@ -74,7 +74,7 @@
 </p>
 
 - **Choose an Agent** in Manage Agents and set its model, reasoning effort and instructions. Name a member in a conversation or ask Kulo to coordinate several members. Each assignment records the selected member. Kulo checks the model connection and permissions again before resuming work.
-- **Background models** can sort notifications, prepare briefings, extract memories and monitor tasks while you keep chatting.
+- Open Kulo in Manage Agents to choose the **Main model** and **Subconscious model** separately. The main model chats with you. With your permission, the subconscious model organizes memories, sorts messages and coordinates group replies in the background. View schedules and execution history in Plans.
 - **Review the results** in the original conversation. Each Agent receives the task goal, constraints and available tools. For tasks that use a staged copy, inspect the diff before applying changes.
 - The Hub checks **memory permissions** for each member, topic and assignment.
   - Private notes belong to individual Agents. Delegation does not forward those notes to another member.

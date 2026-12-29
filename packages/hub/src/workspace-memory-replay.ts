@@ -50,7 +50,8 @@ function previousInput(m: Message) {
 /** Pi request messages no longer have entry ids. Match the admitted user
  * message timestamp in this conversation only. Keep the current snapshot
  * and system deltas intact; never send an orphaned tool result. */
-export function withoutRevokedMessages(messages: readonly Message[], prefs: PreferenceState | undefined, cid: number) {
+export function withoutRevokedMessages(messages: readonly Message[], prefs: PreferenceState | undefined, cid: number,
+  active = messages.findLastIndex(m => m.role === "user")) {
   const hidden = prefs?.revokedSourceTimes && new Set(Object.entries(prefs.revokedSourceTimes)
     .filter(([key]) => key.startsWith(cid + ":") && prefs.revokedSources?.[key]).map(([, timestamp]) => timestamp));
   const current = messages.findLastIndex(m => m.role === "user");
@@ -59,7 +60,7 @@ export function withoutRevokedMessages(messages: readonly Message[], prefs: Pref
   for (let i = 0; i < current; ++i) {
     const m = messages[i]!;
     if (m.role === "user") exclude = !!hidden?.has(m.timestamp);
-    const next = exclude && m.role !== "system" ? undefined : previousInput(m);
+    const next = exclude && m.role !== "system" ? undefined : i < active ? previousInput(m) : m;
     if (next !== m) keep ??= messages.slice(0, i);
     if (next) keep?.push(next);
   }

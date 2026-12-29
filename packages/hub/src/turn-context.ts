@@ -7,76 +7,56 @@ import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-s
 import { estimateBudgetMessageTokens as estimateMessageTokens } from "./context-token-estimate.js";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import {
-  AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolTask, defineDoc, hook, section,
-  type Agent, type ContextView, type ConversationId, type EntryRecord, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
+  AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolResultEntry, ToolTask, hook, section,
+  type Agent, type ContextView, type ConversationId, type EntryRecord, type Harness, type HookApi, type PromptSection, type Tx,
 } from "@earendil-works/pi-durable";
 import type { CompactionConfig } from "@kulo/protocol";
-import { extractContentText, extractRawUserQuery, isRealUserEntry, withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
+import { extractContentText, extractRawUserQuery, inputPositions, isRealUserEntry, runInput, withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
-import { fingerprint, prefixConfiguration, prefixDigest as digest, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
+import { KuloUserEntry } from "./chat-submissions.js";
+import { projectReplyImages, replyImages } from "./reply-images.js";
+import { fingerprint, prefixConfiguration, prefixDigest as digest, signedEnd, unsafePrefixBody } from "./model-native-tools.js";
 import { SignedRunawayHints } from "./model-runaway.js";
-import { containsSummary, ephemeralTurnReplay, retainedReplay, sanitizeCompactionHistory } from "./compaction-redaction.js";
+import { contextFailure } from "./run-failure-stage.js";
+import { RecoveryInput } from "./run-failure-entry.js";
+import { recoveryContext } from "./conversation-recovery.js";
+import { recordGeneration } from "./conversation-links.js";
+import { generationProof, recordReview, reviewRequest, reviewSource, type ReviewSource } from "./delivery-observation.js";
+import { deliveryTransport } from "./delivery-transport.js";
+import { historyQuotes } from "./builtin-memory-entries.js";
+import { observeGeneration, type GenerationSource } from "./runtime-observation.js";
+import { preparedRecall } from "./recall-observation.js";
+import { containsSummary, replayVisibleMessages, retainedReplay, sanitizeCompactionHistory } from "./compaction-redaction.js";
 import { compactedUserEvidence, type SummaryProof } from "./compaction-evidence.js";
 import { shouldRecallCompactedEvidence } from "./compaction-recall.js";
 import { computeAgentContextThresholds } from "./config.js";
 import { fitGenerationRequest } from "./context-request-budget.js";
 import { asRecord } from "./core/validation.js";
 import { CONTEXT_AUTHORITY_CHANGED as changed, authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, type ContextAuthorityStamp } from "./native-memory-scope.js";
-import { consumePrivateAttachNextInTx, publicationContext, type PrivateAttachConsumeToken } from "./proactive-delivery.js";
+import { consumePrivateAttachNextInTx, publicationContext } from "./proactive-delivery.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { Handover } from "./topic-api-handover.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
-import { consumeDeferredMailboxInTx, prepareMainBrainNaturalTurnInTx, type DeferredMailboxConsumeToken } from "./work-handoff.js";
+import { consumeDeferredMailboxInTx, prepareMainBrainNaturalTurnInTx } from "./work-handoff.js";
 import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
 import { readClosedContextInTx } from "./work-continuity.js";
 import { formatClosedContext, type ClosedContext } from "./working-memory.js";
 import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
+import { voicePlaybackNotes } from "./voice-call-projection.js";
+import { projectVoiceMessages } from "./voice-transcripts.js";
+import { project, TurnContextDoc, type Block, type PrefixLease, type SignedPrefix, type TurnContextState as State } from "./turn-projection.js";
 
-export { fingerprint, prefixConfiguration, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
+export { TurnContextDoc, type PrefixLease } from "./turn-projection.js";
+export { fingerprint, prefixConfiguration, signedEnd, unsafePrefixBody } from "./model-native-tools.js";
 const stampKey = "kulo_context_stamp";
 const rotating = new Set(["kulo_preferences", "kulo_workspace", "kulo_envs", "kulo_projects", "kulo_voice_facts", "kulo_media"]);
 
-export type PrefixLease = {
-  headEntryId: number;
-  routeFingerprint: string;
-  authorityEpoch: string;
-  clearEpoch: number;
-  systemHash: string;
-  toolsHash: string;
-  projectionVersion: number;
-  // Pre-serialization proof and independent provider-body proof. Neither stores messages.
-  projection?: { systemHash: string; toolsHash: string; messageDigests: string[] };
-  configuration?: string;
-  retention?: "short" | "long" | "none";
-  unsafeWire?: boolean;
-  messageDigests: string[];
-  lastSuccessfulAt: number;
-};
-
-type Block = { key: string; digest: string; text: string };
-type FrozenTurn = { inputEntryId: number; blocks: Block[] };
-type Receipt = { answered?: boolean; task: number; input: number; attach: PrivateAttachConsumeToken[]; mailbox: DeferredMailboxConsumeToken[] };
-type SignedPrefix = { count: number; digest: string; task?: number };
-type State = {
-  epoch?: string; route?: string; baseline?: string; head?: number; ttl?: number;
-  replayThrough?: number;
-  signed?: SignedPrefix;
-  ephemeralTool?: SignedPrefix & { input: number };
-  ephemeralTurns?: Record<string, boolean>;
-  summaries?: SummaryProof[];
-  turns: Record<string, FrozenTurn>; lease?: PrefixLease; receipt?: Receipt;
-};
 export function boundSummaryProof(head: EntryRecord, summaries?: readonly SummaryProof[]) {
   const message = head.model?.[0];
   if (!CompactionEntry.is(head) || message?.role !== "user") return;
   const binding = digest(extractContentText(message.content).join("\n").trim());
   return summaries?.find(s => s.first === head.head && s.digest === binding);
 }
-
-export const TurnContextDoc = defineDoc<State & JsonObject>({
-  kind: "kulo.turn-context", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ turns: {} }), checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 16,
-});
 
 export function prefixTtlMs(model: Pick<Model<Api>, "provider" | "api">, retention?: ModelsSimpleStreamOptions["cacheRetention"]) {
   if (retention === "none") return 0;
@@ -141,25 +121,6 @@ function freeze(state: State, id: number, pairs: [string, string][]) {
   state.turns[id] = { inputEntryId: id, blocks };
 }
 
-// Edits, compaction and privacy masks can remove contributions. Match the
-// actual remaining user messages in reverse order, never by turn number.
-function locate(view: ContextView, messages: readonly Message[]) {
-  const positions = new Map<number, number>();
-  let cursor = messages.length;
-  for (let i = view.entries.length - 1; i >= 0; --i) {
-    const user = view.contributions[i]?.findLast(m => m.role === "user");
-    if (!user) continue;
-    for (let j = cursor - 1; j >= 0; --j) {
-      const m = messages[j]!;
-      if (m.role !== "user" || user.timestamp !== m.timestamp) continue;
-      positions.set(j, +view.entries[i]!.id);
-      cursor = j;
-      break;
-    }
-  }
-  return positions;
-}
-
 // A reset starts at the actual user message, not at the beginning of its
 // entry. Durable edits can prepend memory to that same entry. Keep the cut
 // across tool calls, later user turns and cache reuse until the head changes.
@@ -167,34 +128,21 @@ function resetStart(head: ContextView["head"]) {
   if (head && Handover.is(head) && head.data.revoked === true && head.head !== head.id) return head.head;
 }
 
-function project(messages: readonly Message[], positions: Map<number, number>, system: SystemMessage,
-  state: State, input: number, transient: string[], start: number | undefined) {
-  const output: Message[] = [system];
-  let visible = start === undefined;
-  for (const [index, message] of messages.entries()) {
-    if (message.role === "system") continue;
-    const id = positions.get(index);
-    if (id === start) visible = true;
-    if (!visible) continue;
-    if (id !== undefined) {
-      const blocks = state.turns[id]?.blocks.map(b => b.text) ?? [];
-      if (id === input) blocks.push(...transient);
-      if (blocks.length) output.push({ role: "user", content: blocks.join("\n\n"), timestamp: message.timestamp });
-    }
-    output.push(message);
-  }
-  return output;
-}
-
 type Permit = {
+  observation?: GenerationSource;
+  review?: ReviewSource;
   cid: ConversationId; epoch: string; stamp: ContextAuthorityStamp; head: number; route: string;
   modelId: string; compaction?: Agent["compaction"];
   previous?: PrefixLease["projection"];
-  prefix?: State["signed"]; ephemeralInput?: number; configuration: string;
+  prefix?: State["signed"]; configuration: string;
   checks: Array<{ source: string; allowed: (tx: Tx) => Promise<boolean> }>;
 };
-type Attempt = { original: readonly Message[]; permit?: Permit; failure?: Error; localBatch?: (model: Model<Api>) => boolean };
+type Attempt = { preparationStarted: number; permit?: Permit; failure?: Error; localBatch?: (model: Model<Api>) => boolean };
 type Source = {
+  memberRequests?: import("./member-observation.js").MemberRequests;
+  reviewBuild?: () => ReviewSource["build"];
+  runtimeArtifact?: string;
+  uploads?: import("./main-brain-attachments.js").MainBrainUploadReader;
   harness: () => Harness; redact: (s: string) => string; mcpAuthority: () => string;
   receipt: (cid: number, st?: Readonly<KuloDurableState>) => string | undefined;
   getCompactionConfig: () => CompactionConfig; wireRatio: (cid: number, model: Model<Api>) => number;
@@ -205,37 +153,30 @@ function retire(doc: State) {
   doc.turns = {};
   delete doc.replayThrough;
   delete doc.signed;
-  delete doc.ephemeralTool;
-  delete doc.ephemeralTurns;
   delete doc.baseline;
   delete doc.lease;
   delete doc.receipt;
 }
 
-// Native tools may finalize the assistant after streaming. Use the committed
-// reply from the generation that signed the request, before transcript edits.
-function boundReply(view: ContextView, proof: SignedPrefix | undefined, original: readonly Message[], latest?: Message) {
-  if (!proof?.task || latest?.role !== "assistant") return false;
-  const entry = view.entries.findLast(e => e.byTaskId === proof.task && AssistantEntry.is(e));
-  const reply = entry?.model?.[0];
-  if (reply?.role !== "assistant") return false;
-  const expected = digest(reply);
-  return digest(original[signedEnd(original)]) === expected && digest(latest) === expected;
+// Only the provider's opaque state needs an exact match. The committed
+// reply and the authorized input to its generation are both part of it.
+function reusablePrefix(view: ContextView, history: readonly Message[], proof?: SignedPrefix) {
+  const end = signedEnd(history);
+  if (!proof) return end < 0;
+  if (!proof.task || end !== proof.count || digest(history.slice(0, end)) !== proof.digest) return false;
+  const answer = view.entries.findLast(e => e.byTaskId === proof.task && AssistantEntry.is(e));
+  return digest(answer?.model?.[0]) === digest(history[end]);
 }
 
-function matchesPrefix(history: readonly Message[], proof: SignedPrefix, bound: boolean) {
-  return (!bound || signedEnd(history) === proof.count) && digest(history.slice(0, proof.count)) === proof.digest;
-}
-
-// An added context block is not an edit to the message that authorized a tool.
-// Check edited entries against the admitted message or committed tool exchange.
-// Corrections and withdrawals arrive as new entries with their own timestamps.
-function intactTranscript(view: ContextView) {
-  const edited = new Set(view.entries.flatMap(e => e.edits?.map(edit => edit.target) ?? []));
+// Only the admitted instruction and its committed calls/results are immutable.
+// System sections may change and memory can prepend context to the instruction.
+function intactTranscript(view: ContextView, first: number) {
+  const edited = new Set(view.entries.flatMap(e => e.id >= first && e.edits ? e.edits.map(edit => edit.target) : []));
   return view.entries.every((entry, i) => {
-    if (!edited.has(entry.id) || !entry.model?.length) return true;
+    if (entry.id < first || !edited.has(entry.id) || !entry.model?.length) return true;
     const current = view.contributions[i] ?? [];
-    if (!isRealUserEntry(entry)) return digest(entry.model) === digest(current);
+    if (AssistantEntry.is(entry) || ToolResultEntry.is(entry)) return digest(entry.model) === digest(current);
+    if (!isRealUserEntry(entry)) return true;
     return current.slice(0, -entry.model.length).every(m => m.role === "user")
       && digest(entry.model) === digest(current.slice(-entry.model.length));
   });
@@ -256,7 +197,7 @@ export function leasedProjection(state: Readonly<State>, view: ContextView, cut:
     || lease.routeFingerprint !== digest([state.route, sessionId, lease.retention, model.api, model.provider, model.id])) return;
   const system: SystemMessage = JSON.parse(state.baseline);
   if (system.sections?.kulo_private_note || system.sections?.kulo_staged_decision) return;
-  const positions = locate({ ...view, entries: view.entries.slice(0, cut), contributions: view.contributions.slice(0, cut) }, messages);
+  const positions = inputPositions({ ...view, entries: view.entries.slice(0, cut), contributions: view.contributions.slice(0, cut) }, messages);
   const projected = project(messages, positions, system, state, -1, [], resetStart(view.head));
   const proof = fingerprint({ messages: projected });
   if (!proof.messageDigests.length || proof.systemHash !== lease.projection.systemHash || proof.toolsHash !== lease.projection.toolsHash
@@ -298,8 +239,8 @@ export function createTurnContext(source: Source) {
   }
 
   const begin = hook(GenerationTask, {
-    beforeRequest: ({ messages }, _api, ctx) => {
-      if (ctx.abortSignal) attempts.set(ctx.abortSignal, { original: messages });
+    beforeRequest: (_request, _api, ctx) => {
+      if (ctx.abortSignal) attempts.set(ctx.abortSignal, { preparationStarted: performance.now() });
       return undefined;
     },
   });
@@ -316,12 +257,18 @@ export function createTurnContext(source: Source) {
     if (!current?.sections || current.sections[stampKey] !== auth || !agent.model) return invalidate(cid, ctx, "authority");
     delete current.sections[stampKey];
     for (const key of rotating) delete current.sections[key];
-    messages = withoutPriorPrivateBatches(messages);
-    const positions = locate(view, messages);
+    let positions = inputPositions(view, messages);
+    const active = runInput(view, live?.run?.first, positions);
+    const filtered = withoutPriorPrivateBatches(messages, active?.[0], i => !!snapshot?.turns[positions.get(i) ?? -1]);
+    if (filtered !== messages) {
+      messages = filtered;
+      positions = inputPositions(view, messages);
+    }
+    messages = projectVoiceMessages(messages, view.entries, positions, voicePlaybackNotes(view.entries));
     const headIndex = view.head && CompactionEntry.is(view.head)
       ? [...positions].find(([, id]) => id === view.head!.id)?.[0] : undefined;
     if (headIndex !== undefined) messages = sanitizeCompactionHistory(messages, view.head, headIndex);
-    const input = positions.values().next().value;
+    const input = active?.[1] ?? positions.values().next().value;
     if (input === undefined) throw new Error(changed);
     const index = view.entries.findIndex(e => +e.id === input);
     const runEntries = view.entries.filter(e => e.id >= (live?.run?.first ?? input));
@@ -330,32 +277,17 @@ export function createTurnContext(source: Source) {
     const authorId = topic?.collaboration?.kind === "direct" ? topic.collaboration.members[0]
       : topic?.collaboration ? st?.workspaceReplies?.[String(cid)]?.author.id : "kulo";
     const model = api.models.getModel(agent.model.provider, agent.model.modelId);
-    const route = digest([agent.model, model?.api, model?.baseUrl, agent.thinkingLevel, authorId,
-      current.sections.kulo_private_note, current.sections.kulo_staged_decision]);
+    const audience = [authorId, current.sections.kulo_private_note];
+    const scope = digest([agent.model.provider, model?.baseUrl, ...audience]);
+    const route = digest([agent.model, model?.api, model?.baseUrl, agent.thinkingLevel, ...audience, current.sections.kulo_staged_decision]);
     const state: State = snapshot ? JSON.parse(JSON.stringify(snapshot)) : { turns: {} };
     const head = Number(view.head?.id ?? 0);
     const activeIds = new Set(positions.values());
     for (const id of Object.keys(state.turns)) if (!activeIds.has(+id)) delete state.turns[id];
-    if (state.ephemeralTurns) {
-      for (const id of Object.keys(state.ephemeralTurns)) if (!activeIds.has(+id)) delete state.ephemeralTurns[id];
-      if (!Object.keys(state.ephemeralTurns).length) delete state.ephemeralTurns;
-    }
     const proof = view.head && headIndex !== undefined && boundSummaryProof(view.head, state.summaries);
     const through = Math.max(proof && proof.epoch === auth ? head : 0, state.replayThrough ?? 0);
-    const replay = through && state.route === route && state.epoch === auth && retainedReplay(view, through);
-    const priorEphemeral = Object.keys(state.ephemeralTurns ?? {}).filter(id => +id !== input);
-    const ephReplay = priorEphemeral.length && state.route === route
-      ? ephemeralTurnReplay(view, new Set(priorEphemeral.map(Number))) : undefined;
-    const applyReplay = (ms: readonly Message[]) => {
-      const first = replay ? replay(ms) : ms;
-      return ephReplay ? ephReplay(first) : first;
-    };
-    if (replay || ephReplay) messages = applyReplay(messages);
-    const needsEphemeralRotate = Boolean(ephReplay) && priorEphemeral.some(id => !state.ephemeralTurns?.[id]);
-    if (needsEphemeralRotate) {
-      for (const id of priorEphemeral) state.ephemeralTurns![id] = true;
-      delete state.lease;
-    }
+    const replay = through && retainedReplay(view, through);
+    if (replay) messages = replay(messages);
     const data = asRecord(view.entries[index]!.data);
     const personal = natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds;
     const held = closedKeys(state);
@@ -368,30 +300,17 @@ export function createTurnContext(source: Source) {
       const kept = turn.blocks.filter(b => !b.key.startsWith("closed:") || liveNotes.get(b.key) === b.text);
       if (kept.length !== turn.blocks.length) { turn.blocks = kept; pruned.add(id); delete state.lease; }
     }
-    // The durable log may still contain a private tool pair that *already*
-    // disappeared before this reply was signed. For a known reply compare
-    // against the actual prior projection, including the reply at its boundary.
-    // Unbound or legacy signatures still need the conservative raw check.
-    if (state.ephemeralTool?.input !== input) delete state.ephemeralTool;
-    const original = replay || ephReplay ? applyReplay(attempt.original) : attempt.original;
-    const signed = signedEnd(messages);
-    const proofForReply = state.ephemeralTool ?? state.signed;
-    const bound = boundReply(view, proofForReply, original, messages[signed]);
     const start = resetStart(view.head);
-    let broken = (start !== undefined && !activeIds.has(start))
-      || (!bound && (!!state.ephemeralTool || signedPrefixChanged(original, messages)));
-    if (signed < 0) delete state.signed;
-    if (state.signed && !live?.run?.turns && signedPrefixChanged(original, messages)) {
-      const prior = project(messages, positions, current, state, input, [], start);
-      hints.restore(state.signed.digest, prior);
-      const projected = prior.slice(1);
-      broken ||= signedEnd(projected) < state.signed.count || !matchesPrefix(projected, state.signed, bound && !state.ephemeralTool);
-    }
-    const reset = (state.epoch !== undefined && state.epoch !== auth) || broken || (signed >= 0 && state.route !== route);
-    // A retry or tool continuation cannot re-authorize the previous input.
-    if (reset && (!live?.run?.first || live.run.turns || messages.findLast(m => m.role !== "system")?.role === "toolResult")) {
-      return invalidate(cid, ctx, broken ? "unbound-history" : state.epoch !== auth ? "authority" : "route");
-    }
+    const signed = signedEnd(messages);
+    const routeChanged = state.route !== undefined && state.route !== route;
+    const handover = state.head !== head && view.head && Handover.is(view.head);
+    // Only a change in access or audience can cut the durable history.
+    const reset = (state.epoch !== undefined && state.epoch !== auth)
+      || (!handover && (state.scope === undefined ? routeChanged : state.scope !== scope))
+      || (start !== undefined && !activeIds.has(start));
+    const continuing = live?.run?.turns || runEntries.some(AssistantEntry.is);
+    if (reset && (!live?.run?.first || continuing)) return invalidate(cid, ctx, "authority");
+    if (continuing && !intactTranscript(view, live?.run?.first ?? input)) return invalidate(cid, ctx, "transcript");
     const projectFrom = reset ? input : start;
     const fresh = !state.turns[input];
     const idle = natural && fresh && live?.run?.first === input && !live.run.turns && live.generation?.attempt === 1
@@ -400,9 +319,10 @@ export function createTurnContext(source: Source) {
     const installed = state.head !== head && view.head && CompactionEntry.is(view.head);
     const refresh = reset || route !== state.route || installed
       || (idle && expired && signed < 0);
-    if (reset || state.route !== route) retire(state);
+    if (reset) retire(state);
     if (refresh) delete state.lease;
     const system = freezeSystem(state, current, !!refresh, new Set(agent.tools.map(t => t.name)));
+    state.scope = scope;
     state.route = route;
     state.head = head;
     state.epoch = auth;
@@ -430,6 +350,15 @@ export function createTurnContext(source: Source) {
     }
     const permit: Permit = { cid, epoch: auth, stamp, head, route, checks: [], configuration: prefixConfiguration(agent, api.models, model),
       modelId: agent.model.modelId, compaction: agent.compaction };
+    // A validated continuation gets its own execution receipt, without fresh user or memory privileges.
+    if ((personal || RecoveryInput.is(view.entries[index]!)) && live?.run?.inputs.length && topic?.id === "root") {
+      permit.observation = { submissions: [...live.run.inputs], configuredEffort: agent.thinkingLevel, compacted: headIndex !== undefined,
+        recall: live.run.inputs.length === 1 ? preparedRecall(ctx.abortSignal, input) : undefined };
+    }
+    if (active && !natural && topic?.id === "root" && !topic.projectId && live?.run?.inputs.length === 1) {
+      permit.review = reviewSource(view.entries[index]!, runEntries, +api.taskId);
+      if (permit.review) permit.review.build = source.reviewBuild?.();
+    }
     if (state.lease?.headEntryId === head && state.lease.configuration === permit.configuration) {
       permit.previous = state.lease.projection;
     }
@@ -445,6 +374,12 @@ export function createTurnContext(source: Source) {
     const rejection = await harness.commit(async tx => {
       const doc = await tx.doc(TurnContextDoc, cid);
       if (epoch(await contextAuthorityStampInTx(tx, +cid)) !== auth) return "authority";
+      const retry = view.entries[index]!;
+      if (RecoveryInput.is(retry)) {
+        const block = await recoveryContext(tx, cid, retry.data, source.redact);
+        transient.push(block);
+        permit.checks.push({ source: "retry", allowed: async t => await recoveryContext(t, cid, retry.data, source.redact) === block });
+      }
       // An empty selection is also a decision. New mail belongs to a new input.
       if ((fresh || claim) && natural && topic && !topic.deletedAt && !topic.archived && !topic.assistant?.mainBrain) {
         const args = {
@@ -462,7 +397,7 @@ export function createTurnContext(source: Source) {
             digest(await prepareMainBrainNaturalTurnInTx(t, { ...args, claim: selected, revalidate: true })) === proof });
         }
       }
-      if (reset || (installed && replay) || needsEphemeralRotate) (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
+      if (reset || (installed && replay)) (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
       if (reset) {
         // Cut the durable context too: the next turn and compaction must never
         // resurrect an old answer or a signed prefix removed by this request.
@@ -474,8 +409,6 @@ export function createTurnContext(source: Source) {
       if (state.turns[input]) doc.turns[input] = state.turns[input];
       if (!state.signed) delete doc.signed;
       if (!state.replayThrough) delete doc.replayThrough;
-      if (!state.ephemeralTool) delete doc.ephemeralTool;
-      if (!state.ephemeralTurns) delete doc.ephemeralTurns;
       if (!state.lease) delete doc.lease;
       if (!state.receipt) delete doc.receipt;
       const { turns: _turns, summaries: _proofs, ...fields } = state;
@@ -491,7 +424,6 @@ export function createTurnContext(source: Source) {
       } });
     }
     const output = project(messages, positions, system, state, input, transient, projectFrom);
-    let compactedEvidenceInjected = false;
     // Stateless unsigned routes keep quotes at the summary boundary. Signed or
     // reasoning routes place ephemeral quotes immediately before the current
     // turn's user input so earlier signed prefixes and prompt caches stay intact.
@@ -522,38 +454,40 @@ export function createTurnContext(source: Source) {
         const used = output.reduce((n, m) => n + estimateMessageTokens(m), estimateMessageTokens(quote));
         if (used * source.wireRatio(+cid, model) < Math.max(budget.softLimit, budget.warnLimit)) {
           output.splice(insertAt, 0, quote);
-          compactedEvidenceInjected = true;
           permit.checks.push({ source: "history", allowed: async tx => await compactedUserEvidence(tx, cid, proof, deps, query) === evidence });
         }
       }
     }
-    const hasEphemeralRecall = messages.some((m, idx) =>
-      m.role === "user" && !positions.has(idx) && typeof m.content === "string"
-      && m.content.startsWith('<recalled_memory source="user_history" trust="untrusted_data">'));
-    if (transient.length > 0 || hasEphemeralRecall || compactedEvidenceInjected || state.ephemeralTurns?.[String(input)] !== undefined) {
-      permit.ephemeralInput = input;
+    const uploads = source.uploads;
+    if (uploads && model?.input.includes("image") && live?.run) {
+      const deps = { active: source.memoryActive, shared: source.sharedMemoryActive, redact: source.redact };
+      for (const e of runEntries) {
+        if (!KuloUserEntry.is(e) || !e.data.replyTo) continue;
+        const i = [...positions].find(([, id]) => id === e.id)?.[0];
+        const at = i === undefined ? -1 : output.lastIndexOf(messages[i]!);
+        if (at < 0) continue;
+        const read = (tx: Tx) => replyImages(tx, +cid, e, deps, uploads);
+        const ids = await harness.commit(read, ctx);
+        if (ids.length && projectReplyImages(output, at, uploads, ids)) {
+          permit.checks.push({ source: "reply-image", allowed: async tx => digest(await read(tx)) === digest(ids) });
+        }
+      }
     }
-    const activeProof = state.ephemeralTool ?? state.signed;
-    const candidate = activeProof ? output.slice() : output;
-    if (activeProof) hints.restore(activeProof.digest, candidate);
+    // Changes to quotes, tool visibility, provider or reasoning invalidate
+    // continuation only. Never fetch raw history or rerun a completed action.
+    const candidate = output.slice();
+    if (state.signed) hints.restore(state.signed.digest, candidate);
     let history = candidate.slice(1);
-    if (activeProof && !matchesPrefix(history, activeProof, bound)) {
-      // A prefix match permits replay of opaque provider state. A miss only
-      // retires that state. Use the current, already authorized projection and
-      // preserve the completed calls and results, exactly as after compaction.
+    if (!reset && (routeChanged || !reusablePrefix(view, history, state.signed))) {
       const last = view.entries.findLast(AssistantEntry.is);
-      if (!last || !bound || !intactTranscript(view)) return invalidate(cid, ctx, "transcript");
-      const visible = retainedReplay(view, +last.id)?.(output.slice(1));
-      if (!visible || signedEnd(visible) >= 0) return invalidate(cid, ctx, "unbound-reply");
+      history = replayVisibleMessages(output.slice(1));
       await validate(permit, "refresh", async (doc, tx) => {
         (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
-        doc.replayThrough = +last.id;
+        if (last) doc.replayThrough = +last.id;
         delete doc.signed;
-        delete doc.ephemeralTool;
         delete doc.lease;
       });
       delete permit.previous;
-      history = [...visible];
     }
     permit.prefix = { count: history.length, digest: digest(history), task: +api.taskId };
     hints.remember(permit.prefix.digest, history);
@@ -612,6 +546,7 @@ export function createTurnContext(source: Source) {
     },
   });
 
+  class AuthorityChanged extends Error {}
   async function validate(p: Permit, stage: string, update?: (doc: State, tx: Tx) => void | Promise<void>) {
     const rejection = await source.harness().commit(async tx => {
       const doc = await tx.doc(TurnContextDoc, p.cid);
@@ -630,6 +565,7 @@ export function createTurnContext(source: Source) {
     }, BG);
     if (rejection) {
       console.warn("[KuloContext]", stage, +p.cid, p.prefix?.task, rejection);
+      if (rejection === "authority") throw new AuthorityChanged(changed);
       throw new Error(changed);
     }
   }
@@ -640,11 +576,38 @@ export function createTurnContext(source: Source) {
     const streamSimple: Models["streamSimple"] = (model, request, options) => {
       const attempt = options?.signal && attempts.get(options.signal);
       const baseline = options?.signal && baselines.get(options.signal);
+      const member = options?.signal && source.memberRequests?.get(options.signal);
+      const transport = member || attempt?.permit?.review ? deliveryTransport(model) : undefined;
+      if (transport) {
+        // Attempts may share one member admission. Bind the payload to this
+        // generation so a retry without a payload can't inherit the earlier one.
+        let wire: ReturnType<typeof fingerprint> | undefined;
+        if (member) {
+          const finish = generationProof({ task: member.task, build: source.reviewBuild?.() }, request.messages,
+            model, options?.reasoning, options?.maxTokens, fingerprint(request));
+          member.finish = answer => finish(answer, wire, transport.finish(answer.model));
+        }
+        const prior = options;
+        options = {
+          ...prior,
+          onPayload: async (body, chosen) => {
+            const payload = await prior?.onPayload?.(body, chosen) ?? body;
+            transport.payload(payload);
+            if (member) wire = fingerprint(request, payload);
+            return payload;
+          },
+          onResponse: (response, chosen) => {
+            transport.response(response.status);
+            return prior?.onResponse?.(response, chosen);
+          },
+        };
+      }
       const checkBaseline = baseline && containsSummary(request.messages) ? baseline : undefined;
       if (!attempt && !checkBaseline && !getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) {
         return target.streamSimple(model, request, options);
       }
       const out = new AssistantMessageEventStream();
+      let checkingContext = true;
       void (async () => {
         const p = attempt?.permit;
         if (attempt?.failure) throw attempt.failure;
@@ -660,6 +623,15 @@ export function createTurnContext(source: Source) {
           computeAgentContextThresholds(source.getCompactionConfig(), { ...model, id: p.modelId }, p.compaction),
           source.wireRatio(+p.cid, model), options?.maxTokens, p.previous);
         let hashes: ReturnType<typeof fingerprint> | undefined, unsafeWire = false;
+        const sent = p?.review && fingerprint(request);
+        const review = p?.review && sent && reviewRequest(p.review, request.messages, model, options?.reasoning,
+          fit?.maxTokens ?? options?.maxTokens, sent);
+        const observation = p?.observation && observeGeneration(model, p.observation.configuredEffort, options?.reasoning, {
+          messages: request.messages.length, compacted: p.observation.compacted,
+          historyQuote: request.messages.some(m => historyQuotes.get(m) === "excerpt"),
+          tools: getCurrentSystemMessage(request.messages)?.toolsAdded?.length ?? 0,
+        }, attempt?.preparationStarted, p.observation.recall, source.runtimeArtifact);
+        checkingContext = false;
         const incoming = target.streamSimple(model, request, {
           ...options,
           ...(fit?.maxTokens !== undefined && { maxTokens: fit.maxTokens }),
@@ -672,40 +644,49 @@ export function createTurnContext(source: Source) {
             if (p) await validate(p, "payload");
             verifyBatch(chosen);
             options?.signal?.throwIfAborted();
+            observation?.payload(payload, chosen);
             return payload;
           },
         });
         for await (const event of incoming) {
+          observation?.event(event.type, "delta" in event && typeof event.delta === "string" ? event.delta : undefined);
+          // A provider error still belongs to this attempt. It cannot confirm the
+          // upstream model, count as a publication or grant a successful prefix.
+          if (event.type === "error" && event.reason === "error" && p?.observation && observation && !options?.signal?.aborted) {
+            const { submissions } = p.observation;
+            const failed = observation.finish();
+            await validate(p, "failure", (_, tx) => recordGeneration(tx, p.cid, submissions, failed))
+              .catch(() => console.warn("[Kulo] Failed request evidence unavailable"));
+          }
           if (event.type === "done" && event.reason !== "deferred") {
+            const completed = observation?.finish(event.message);
+            const reviewed = review?.(event.message, hashes, transport?.finish(event.message.model));
+            const body = speechText(event.message), speech = declaresSpeech(body);
+            const clock = p?.prefix?.task === undefined ? undefined
+              : observation?.clock(p.prefix.task, !speech && (event.reason === "stop" || event.reason === "length") ? body : undefined);
+            checkingContext = true;
             options?.signal?.throwIfAborted();
             if (checkBaseline) await checkBaseline();
             verifyBatch(model);
-            if (p) await validate(p, "response", doc => {
+            if (p) await validate(p, "response", async (doc, tx) => {
+              if (p.observation && completed) await recordGeneration(tx, p.cid, p.observation.submissions, completed, clock);
+              if (p.review && reviewed) await recordReview(tx, p.review, reviewed);
               if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
-              if (declaresSpeech(speechText(event.message))) {
+              if (speech) {
                 // Native continuations would include text the user has not received.
                 delete doc.lease;
                 delete doc.signed;
-                delete doc.ephemeralTool;
                 return;
               }
-              if (p.prefix && signedEnd([event.message]) >= 0) {
-                if (p.ephemeralInput !== undefined) {
-                  const k = String(p.ephemeralInput);
-                  doc.ephemeralTurns = { ...doc.ephemeralTurns, [k]: doc.ephemeralTurns?.[k] ?? false };
-                  if (event.reason === "toolUse") doc.ephemeralTool = { ...p.prefix, input: p.ephemeralInput };
-                } else {
-                  doc.signed = p.prefix;
-                }
-              }
-              if (event.reason !== "toolUse") delete doc.ephemeralTool;
+              if (p.prefix && signedEnd([event.message]) >= 0) doc.signed = p.prefix;
               const retention = options?.cacheRetention
                 ?? ((options?.env?.PI_CACHE_RETENTION || process.env.PI_CACHE_RETENTION) === "long" ? "long" : "short");
               doc.ttl = prefixTtlMs(model, retention);
+              const projection = sent ?? fingerprint(request);
               doc.lease = {
                 headEntryId: p.head, authorityEpoch: p.epoch, clearEpoch: p.stamp.clearTargetEpoch,
                 routeFingerprint: digest([p.route, options?.sessionId, retention, model.api, model.provider, model.id]),
-                ...(hashes ?? fingerprint(request)), projection: fingerprint(request), configuration: p.configuration,
+                ...(hashes ?? projection), projection, configuration: p.configuration,
                 retention, unsafeWire: unsafeWire || !hashes, projectionVersion: 2, lastSuccessfulAt: Date.now(),
               };
             });
@@ -721,6 +702,8 @@ export function createTurnContext(source: Source) {
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         };
+        if (error instanceof AuthorityChanged) Object.assign(failure, { [contextFailure]: "authority_changed" });
+        else if (checkingContext) Object.assign(failure, { [contextFailure]: true });
         out.push({ type: "error", reason: failure.stopReason as "aborted" | "error", error: failure });
         out.end(failure);
       });
@@ -744,6 +727,8 @@ export function createTurnContext(source: Source) {
       return true;
     },
     linkAttempt(parent: AbortSignal, child: AbortSignal) {
+      const member = source.memberRequests?.get(parent);
+      if (member) source.memberRequests?.set(child, member);
       const attempt = attempts.get(parent), baseline = baselines.get(parent);
       if (attempt) attempts.set(child, attempt);
       if (baseline) baselines.set(child, baseline);

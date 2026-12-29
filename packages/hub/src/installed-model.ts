@@ -65,12 +65,18 @@ export async function completeInstalledModel(host: InstalledModelHost | undefine
   signal?.throwIfAborted();
   const { binding, key } = resolveInstalled(host, mb, input.purpose);
   if (!host || !expectedKey || expectedKey !== key) throw unavailable();
+  const local = binding.envId === host.env.localEnvId;
+  const capabilities = host.env.getEnvDescriptor(binding.envId)?.capabilities;
+  const reportBudget = binding.kind === "pi" && (local || capabilities?.includes(P.PI_COMPLETION_BUDGET_CAPABILITY)) ? true as const : undefined;
+  const reportUsage = reportBudget && (local || capabilities?.includes(P.PI_COMPLETION_USAGE_CAPABILITY)) ? true as const : undefined;
   const response = await host.env.requestExternalAgent(binding.envId, compact({
-    operation: "model_complete" as const, binding, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel, ...input,
+    operation: "model_complete" as const, binding, reportBudget, reportUsage, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel, ...input,
   }), signal);
   signal?.throwIfAborted();
   if (resolveInstalled(host, mb, input.purpose).key !== key) throw unavailable();
-  if (response.type !== "model_completion" || response.modelId !== mb.modelId || !response.text?.trim()) {
+  if (response.type !== "model_completion" || response.modelId !== mb.modelId ||
+    (!reportUsage && response.completionUsage) || (response.failure ? !reportBudget || response.text !== "" : !response.text?.trim()) ||
+    (response.effectiveMaxTokens !== undefined && response.effectiveMaxTokens > input.maxTokens)) {
     throw new KuloHttpError(409, "assistant_model_invalid_response", "客户端未返回所选模型的有效结果。");
   }
   return response;

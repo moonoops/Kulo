@@ -6,6 +6,7 @@ import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
 import { runMemberExecution } from "./member-execution.js";
+import { pendingMemberGuidance } from "./member-execution-tools.js";
 import type { MaterializedExternalAttachment } from "./prompts/external-agent.js";
 import * as ES from "./scheduler-external-settle.js";
 import {
@@ -394,8 +395,11 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             parked = true;
             return COMPLETED;
           }
-          if (t.externalExecution?.interruptPending && t.wakePending && t.resumePrompt) {
-            delete t.externalExecution.interruptPending;
+          if ((t.externalExecution?.interruptPending && t.wakePending && t.resumePrompt)
+            || (pendingMemberGuidance(t) && !quotaCp)) {
+            if (t.externalExecution) delete t.externalExecution.interruptPending;
+            if (builtInZeroDiscarded) discardStagedMetadataInTx(t, now, { includeExternal: false });
+            else attachBuiltInDiff(t, builtInDiff);
             S.transitionTicketStatus(t, "waiting", now);
             t.waiting = { reason: "time", since: now, until: now, detail: "中断后继续补充要求" };
             S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });

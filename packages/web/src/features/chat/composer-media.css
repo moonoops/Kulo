@@ -16,7 +16,6 @@
 .kulo-composer-input:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kulo-composer-input-row > .button, .kulo-composer-actions > .button, .kulo-composer-microphone { height: var(--kulo-control-height); }
 .kulo-composer-button { width: var(--kulo-control-height); min-width: var(--kulo-control-height); height: var(--kulo-control-height); flex-shrink: 0; }
-.kulo-composer-upload-icon { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; }
 .kulo-composer-voice-status { display: flex; align-items: center; gap: var(--kulo-control-gap); min-width: 0; padding: var(--kulo-space-1) var(--kulo-space-3); font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 .kulo-composer-voice-status > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .kulo-composer-voice-control, .kulo-composer-actions { display: flex; align-items: center; gap: var(--kulo-control-gap); flex: none; }

@@ -8,14 +8,14 @@ import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { useKeyedAction, useWorkspaceSnapshot } from "../../lib/async-hooks";
-import { AddDeviceModal } from "./add-device-modal";
+import { AddDeviceFlow } from "./add-device-flow";
 import { ApnsPushSection } from "./apns-push-section";
 import { useDesktopUpdater } from "./desktop-updater";
 import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
 import { PublicAccessModal } from "./public-access-modal";
 import { PushChannelsSection } from "./push-channels-section";
 import { DeviceTopology } from "./device-topology";
-import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./settings-assistant-actions";
+import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { SettingsSection } from "./settings-layout";
 import { actionBtn, focusLater, modalFooter, onSubmitForm, srSwitch } from "./settings-shared-utils";
 import { isComposingKeyboardEvent } from "../shortcuts/shortcuts";
@@ -103,13 +103,13 @@ const isConfirmDlg = (d?: Dialog): d is ConfirmDlg =>
 
 export function MachinesModule({
   envs, entryIntent, onIntentHandled, onRoleChanged, clusterStatus, suppressHubOfflineAlert = false,
-  onPromoteCandidate, onRequestHandover, connections, connectionsLoading = false, onOpenSshCredentials,
+  onPromoteCandidate, onRequestHandover, connections, connected = true, connectionsLoading = false, connectionsError, onConnectionsRefresh,
 }: {
   envs: P.EnvNodeDescriptor[]; entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
   onRoleChanged?: () => Promise<void> | void; clusterStatus?: P.ClusterLocalStatusView | null; suppressHubOfflineAlert?: boolean;
   onPromoteCandidate?: (c: P.ClusterFailoverCandidate) => void; onRequestHandover?: (id: string, name: string) => void;
   connections?: P.ConnectionWorkspaceSnapshot | null; connectionsLoading?: boolean;
-  onOpenSshCredentials?: (a: "create" | "verify", prefill?: SshCredentialPrefill) => void;
+  connected?: boolean; connectionsError?: string | null; onConnectionsRefresh?: () => void;
 }) {
   useI18n();
   const [pushRev, setPushRev] = useState(0);
@@ -357,9 +357,10 @@ export function MachinesModule({
           </SettingsSection>
           {view.enabled && canShowHost && isCurComp && <ApnsPushSection key={`apns/${view.hubId}/${view.currentDeviceId}`} refreshRevision={pushRev} />}
           {canShowHost && (!curDev || isCurComp) && <PushChannelsSection key={`${view.hubId}/${view.currentDeviceId}`} />}
-          <AddDeviceModal
+          <AddDeviceFlow key={`${view.hubId}/${view.primaryNodeId}/${view.currentDeviceId}`}
             open={dlg?.kind === "add"} view={view} pollError={loadErr ?? undefined} connections={connections} connectionsLoading={connectionsLoading}
-            onOpenSshCredentials={onOpenSshCredentials} onMobilePushSaved={bumpPush} onRefresh={async () => { await refresh(); }}
+            connected={connected} connectionsError={connectionsError} onConnectionsRefresh={onConnectionsRefresh}
+            onMobilePushSaved={bumpPush} onRefresh={async () => { await refresh(); }}
             onClose={() => {
               closeDlg();
               bumpPush();

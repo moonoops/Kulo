@@ -2,13 +2,16 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { describe, expect, it, vi } from "vitest";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
+import { historyEntryText } from "../packages/hub/src/conversation-history.js";
+import { buildContinuousFlushBatch } from "../packages/hub/src/memory-flush.js";
+import { VoiceTranscriptEntry } from "../packages/hub/src/voice-transcripts.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
 import { projectScopeKey } from "../packages/hub/src/main-brain-scope.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import {
-  buildVoiceCallSummaryData, formatVoiceCallSummaryText, persistVoiceCallSummary, persistVoiceFact,
+  buildVoiceCallSummaryData, formatVoiceCallSummaryText, persistVoiceCallSummary, persistVoiceFact, readVoiceCallTranscriptTurns,
   persistVoiceTranscript, resolveBoundVoiceConversation, VoiceCallSummaryEntry,
 } from "../packages/hub/src/voice-call-summary.js";
 import { createVoiceContext } from "../packages/hub/src/voice-context.js";
@@ -41,6 +44,53 @@ async function access(f: HubFixture, cid = +f.hub.rootConversation.id) {
 }
 
 describe("Local voice briefs and consent", () => {
+  it("continues from complete voice turns only and keeps temporary transcripts out of long-term recall", async () => {
+    let outgoing = "";
+    const fx = await createHubFixture({ orchestrator: ctx => { outgoing = JSON.stringify(ctx.messages); return "好。"; } });
+    const d = await access(fx);
+    await d.transcript(base.callId, "user", "请比较两个颜色");
+    await d.transcript(base.callId, "assistant", "第一种是蓝色，第二种是绿色");
+    await d.transcript(base.callId, "user", "确认执行未说完", true);
+    await d.transcript(base.callId, "assistant", "没有播出的尾句", true);
+    const log = await readVoiceCallTranscriptTurns(d.target.conversation, base.callId, redact);
+    expect(log).toMatchObject([{ role: "user" }, { role: "assistant" },
+      { role: "user", incomplete: true }, { role: "assistant", incomplete: true }]);
+    const entries = (await d.target.conversation.context(BG)).entries.filter(VoiceTranscriptEntry.is);
+    expect(entries).toHaveLength(4);
+    expect.soft(entries.flatMap(e => historyEntryText(e) ?? [])).toEqual([]);
+    expect.soft(buildContinuousFlushBatch(entries, 1, 0, 4096, redact).items).toEqual([]);
+    await sendAndWait(fx.hub, "就第二个。");
+    expect(outgoing).toContain("请比较两个颜色");
+    expect(outgoing).toContain("第二种是绿色");
+    expect.soft(outgoing.includes("确认执行未说完") || outgoing.includes("没有播出的尾句")).toBe(false);
+    expect(outgoing.includes("播放范围未知")).toBe(true);
+  });
+
+  it("never runs user-message processing for an unfinished or interim transcript", async () => {
+    const f = await createHubFixture();
+    const d = await access(f), processUserText = vi.fn(async (s: string) => s);
+    const submit = (final: boolean) => persistVoiceTranscript({ ...d, callId: base.callId, projectScope: null, processUserText,
+      recordTopicActivity: vi.fn(), event: { type: "transcript", role: "user", text: "临时转写", final, incomplete: final } });
+    expect.soft(await submit(false)).toBe(false);
+    expect(await submit(true)).toBe(true);
+    expect(processUserText).not.toHaveBeenCalled();
+  });
+
+  it("hides legacy incomplete model contributions without losing the next real user correction", async () => {
+    let projection = "";
+    const f = await createHubFixture({ orchestrator: ctx => { projection = JSON.stringify(ctx.messages); return "收到。"; } });
+    const d = await access(f);
+    const stale = "不可执行的残句";
+    await d.target.conversation.submit({ type: "write", entry: {
+      kind: VoiceTranscriptEntry.kind,
+      data: { role: "user", text: stale, incomplete: true, callId: base.callId, createdAt: 123, projectScope: null },
+      model: [{ role: "user", content: "[KULO_VOICE_CONTEXT: 用户在通话中说]\n" + stale, timestamp: 123 }],
+    } }, BG);
+    await sendAndWait(f.hub, "只改颜色，不要提交。");
+    expect(projection).toContain("只改颜色，不要提交。");
+    expect(projection.includes(stale)).toBe(false);
+  });
+
   it("keeps the display brief and omits untrusted metadata, media, inferred observations and credentials", () => {
     expect(buildVoiceCallSummaryData(base, redact)).toEqual(base);
     expect(formatVoiceCallSummaryText(base)).toBe("语音通话 · 1分2秒");
@@ -139,6 +189,7 @@ describe("Local voice briefs and consent", () => {
     const live = await d.context(base.callId);
     expect(live.resumed).toBe(true);
     expect(live.history.map(m => m.text)).toEqual(["刚才的原问题", "已经定位到故障"]);
+    expect(live.instructions).toContain("播放范围未知");
     expect(live.instructions).toContain("T-current");
     expect(live.instructions).toContain("blocked");
     expect(live.instructions).not.toMatch(/hidden-title|T-other/);

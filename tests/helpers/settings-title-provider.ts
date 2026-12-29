@@ -1,7 +1,7 @@
 import { fauxAssistantMessage, fauxProvider, type FauxProviderHandle, type FauxResponseFactory, type Provider, type TranscriptContext } from "@earendil-works/pi-ai";
 
 export function isSettingsTitleRequest(context: TranscriptContext): boolean {
-  return Boolean(context.systemPrompt?.includes("This is a Settings Assistant session title"))
+  return ("systemPrompt" in context && typeof context.systemPrompt === "string" && context.systemPrompt.includes("This is a Settings Assistant session title"))
     || context.messages.some((message) => message.role === "system" && JSON.stringify(message).includes("This is a Settings Assistant session title"));
 }
 

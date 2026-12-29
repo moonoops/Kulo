@@ -640,7 +640,9 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
     const errs = log.join("\n");
     for (const [, , , want] of badCal) expect(errs).toContain(want);
     const cur = (id: string) => f.hub.getSettingsView().blocks.model.value.customProviders?.find((p) => p.id === id)?.models[0];
-    const act = (await f.hub.settingsAssistant.getSnapshot()).actions.find((a) => a.status === "applied" && a.canUndo)!;
+    const act = (await f.hub.settingsAssistant.getSnapshot()).actions.find((a) => a.status === "pending" && a.requiresConfirmation)!;
+    for (const { providerId } of goodCal) match(cur(providerId), { contextWindow: 256_000, maxTokens: 64_000 });
+    await f.hub.settingsAssistant.decide(act.id, "confirm", "agent-c");
     for (const { providerId, label, patch } of goodCal) {
       match(cur(providerId),
         { contextWindow: patch.contextWindow, maxTokens: patch.maxTokens, modalities: patch.modalities, vision: true, reasoning: true });

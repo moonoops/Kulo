@@ -160,7 +160,10 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
         </div>
       )}
       <footer className="kulo-navigation-footer flex shrink-0 items-center justify-between gap-2 pt-2">
-        <Button size="sm" variant="ghost" className="kulo-navigation-footer-action min-w-0 justify-start gap-2 px-3" onPress={onSet}>{icon("settings")}{setLbl}</Button>
+        <Tooltip delay={350} closeDelay={0}>
+          <Button isIconOnly variant="ghost" aria-label={setLbl} onPress={onSet}>{icon("settings", 18)}</Button>
+          <Tooltip.Content placement="top">{setLbl}</Tooltip.Content>
+        </Tooltip>
         <div className="flex shrink-0 items-center gap-1">
           <Tooltip delay={350} closeDelay={0}>
             <Button isIconOnly variant="ghost" aria-label={plansLabel} aria-haspopup="dialog" onPress={() => selectPage("schedules")}>

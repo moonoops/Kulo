@@ -155,7 +155,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
         : action === "approve_permission" ? ar("confirm", "kulo_external_permission")
         : action === "decide_host_action" ? ar("confirm", "kulo_host_action_decide")
         : action === "inspect" ? ar("read", "kulo_inspect")
-        : ar(action === "status" ? "read" : "other", "kulo_status"),
+        : ar(action === "status" || action === "conversation" ? "read" : "other", "kulo_status"),
   },
   kulo_messages: {
     classify: ({ action }) =>
@@ -249,7 +249,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("kulo_stop", O, R, "w", { tierFor: unSched, settingsKeywords: "停止工单 终止任务" }),
   od("kulo_inspect", "r"), od("kulo_close", "w"), t("kulo_task_board", CH, D, "r"),
   ...g(pfx("kulo_", "external_permission ticket_ask_user host_action_decide connection_decide"), O, E, "c"),
-  t("kulo_inspect_staged_diff", O, E, "r"), t("kulo_apply_staged_changes", O, E, "w"),
+  t("kulo_inspect_staged_diff", O, E, "r"), t("kulo_apply_staged_changes", O, E, "c"),
   od("kulo_soul_read", "r", TI), od("kulo_soul_propose", "c", TI), od("kulo_proactive_preferences_read", "r", TI), od("kulo_proactive_preferences_write", undefined, TI),
   od("kulo_memory_forget", "mf", TI),
   od("kulo_expression"), t("kulo_device_invite", CH, D, undefined, { requires: (s) => s.deviceInviteAvailable }),
@@ -277,23 +277,26 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("kulo_synthesize_speech", OC, D, "w", { requires: (s) => s.ttsEnabled && !s.readOnly }),
   t("kulo_memory_retain", OC, R, "mwp", kw("保存记忆 写入内置长期记忆", MEM)),
   t("kulo_memory_recall", OC, R, "mrp", kw("回忆 检索内置长期记忆", MEM)),
-  ...g(["kulo_customization", "kulo_official_update"], O, D, "sc", { requires: (s) => s.customizationEnabled }),
-  od("kulo_settings_read", "sr", TR), od("kulo_settings_update", "sw", { tierFor: rOn("models", "workers", "identity") }),
-  od("kulo_local_model_register", "sw"), od("kulo_settings_navigate", undefined, TR),
+  od("kulo_customization", { classify: ({ action }) => action === "status" || action === "trial_status" || action === "source_status" || action === "read" || action === "source"
+    ? ar("read", "kulo_settings_read") : ar(!action || ["validate", "withdraw", "trial", "source_apply", "source_restore"].includes(action) ? "confirm" : "write", "kulo_settings_update") },
+    { requires: (s) => s.customizationEnabled }),
+  od("kulo_official_update", "sr", { requires: (s) => s.customizationEnabled }),
+  od("kulo_settings_read", "sr", TR), od("kulo_settings_update", "sc", { tierFor: rOn("models", "workers", "identity") }),
+  od("kulo_local_model_register", "sc"), od("kulo_settings_navigate", undefined, TR),
   od("kulo_settings_appearance", "sw", { tierFor: rOn("appearance") }),
   t("kulo_connection_prepare", WIN, D, undefined, { scope: "window", ...TC }),
   t("kulo_settings_remove_connection", WIN, D, undefined, { scope: "window", tierFor: rOn("models") }),
   ...win((s) => s.settingsModule === "models", R, {
     r: ["kulo_model_metadata_lookup", "kulo_model_configuration_read"], w: ["kulo_model_configuration_update"],
-    p: ["kulo_model_calibrate", "kulo_model_configuration_prepare", "kulo_model_configuration_discover"],
+    c: ["kulo_model_calibrate"], p: ["kulo_model_configuration_prepare", "kulo_model_configuration_discover"],
   }),
   ...win((s) => s.settingsModule === "workers" && s.settingsActive === true, R, {
-    r: ["kulo_agent_configuration_scan"], w: ["kulo_agent_configuration_connect"],
+    r: ["kulo_agent_configuration_scan"], c: ["kulo_agent_configuration_connect"],
   }),
-  ...win((s) => s.settingsModule === "capabilities", R, { r: ["kulo_capabilities_read"], w: ["kulo_capability_configure"], p: ["kulo_image_draft"] }),
+  ...win((s) => s.settingsModule === "capabilities", R, { r: ["kulo_capabilities_read"], c: ["kulo_capability_configure"], p: ["kulo_image_draft"] }),
   ...win((s) => s.settingsModule === "capabilities", D, {
-    w: ["kulo_capability_manage", "kulo_skill_manage"],
-    p: pfx("kulo_", "image_models_discover image_models_import image_routing capability_input"),
+    c: ["kulo_capability_manage", "kulo_skill_manage", "kulo_image_models_import", "kulo_image_routing"],
+    p: pfx("kulo_", "image_models_discover capability_input"),
   }),
   ...win((s) => s.settingsModule === "appearance", R, { c: ["kulo_appearance_propose"] }),
   ...win((s) => s.settingsModule === "machines" || Boolean(s.hasStagedDeviceJoin), R, { p: pfx("kulo_devices_", "manage ssh_add join leave") }),
@@ -494,7 +497,7 @@ function parseJsonObj(content?: ReadonlyArray<{ type?: string; text?: string }>)
 }
 
 const isAwaiting = (name: string, p: unknown) =>
-  isRecord(p) && ((typeof p.status === "string" && S_CF.has(p.status)) || p.requiresConfirmation === true || p.proposed === true || (name === "kulo_connection_request" && p.status === "pending"));
+  isRecord(p) && ((typeof p.status === "string" && S_CF.has(p.status)) || p.requiresConfirmation === true || p.requiresUserConfirmation === true || p.proposed === true || (name === "kulo_connection_request" && p.status === "pending"));
 
 export function finalizeToolActionMeta(current: P.ToolActionMeta, input: FinalizeToolActionMetaInput): P.ToolActionMeta {
   const redact = input.redactText ?? P.redactSensitiveText;

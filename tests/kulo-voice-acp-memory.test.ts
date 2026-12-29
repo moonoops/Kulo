@@ -12,6 +12,7 @@ import {
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildSafeFtsMatchQuery, isChitchatRecallQuery } from "../packages/hub/src/memory-text-tokens.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
+import { VoiceCallSummaryEntry } from "../packages/hub/src/voice-call-projection.js";
 import { VoiceTranscriptEntry } from "../packages/hub/src/voice-transcripts.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, sendAndWait } from "./helpers/hub-harness.js";
@@ -371,16 +372,21 @@ describe("main-brain delta sync for live voice transcripts and voice delegations
         kind: VoiceTranscriptEntry.kind,
         data: { callId: "c1", role: "assistant", text: "被打断的半句...", createdAt: 1_700_000_007_000, incomplete: true, projectScope: "projA:1" },
       } as unknown as EntryRecord,
-      // Prior voice delegation
       {
         id: 8 as never,
+        kind: VoiceCallSummaryEntry.kind,
+        data: { callId: "c1", projectScope: "projA:1", playback: { outputMs: 300, renderedMs: 100, rangesMs: [[0, 100]] } },
+      } as unknown as EntryRecord,
+      // Prior voice delegation
+      {
+        id: 9 as never,
         kind: "kulo.voice.delegation",
         data: { rawUserText: "先检查一下语法", projectScope: "projA:1" },
         model: [{ role: "user", content: wrapVoicePrompt("先检查一下语法"), timestamp: 1_700_000_008_000 }],
       } as unknown as EntryRecord,
       // Current user message (excluded)
       {
-        id: 9 as never,
+        id: 10 as never,
         kind: KuloUserEntry.kind,
         data: { kuloContentVersion: 1, text: "把刚才那个分号补上", attachments: [], projectScope: "projA:1" },
         model: [{ role: "user", content: "把刚才那个分号补上", timestamp: 1_700_000_009_000 }],
@@ -389,7 +395,7 @@ describe("main-brain delta sync for live voice transcripts and voice delegations
 
     const inc = buildMainBrainDeltaContext({
       orderedEntries: entries,
-      excludeEntryIds: new Set([9]),
+      excludeEntryIds: new Set([10]),
       queuedInputEntryIds: new Set(),
       resetSession: false,
       envs: [],
@@ -400,6 +406,8 @@ describe("main-brain delta sync for live voice transcripts and voice delegations
     expect(inc.deltaPrefix).toContain("[用户（通话）]");
     expect(inc.deltaPrefix).toContain("你看到我屏幕上的 Nginx 配置了吗");
     expect(inc.deltaPrefix).toContain("[Kulo（通话）] 看到了，第 42 行 proxy_pass 少了分号");
+    expect(inc.deltaPrefix).toContain("播放范围未知");
+    expect(inc.deltaPrefix).toContain("设备回报已播区间为 0–100 毫秒");
     expect(inc.deltaPrefix).toContain("[用户（通话委派）]");
     expect(inc.deltaPrefix).toContain("先检查一下语法");
     expect(inc.deltaPrefix).not.toContain("旧项目B的机密通话");
@@ -407,11 +415,11 @@ describe("main-brain delta sync for live voice transcripts and voice delegations
     expect(inc.deltaPrefix).not.toContain("你的步数是 9000");
     expect(inc.deltaPrefix).not.toContain("被打断的半句");
     expect(inc.deltaPrefix).not.toContain("[Voice Call Request]");
-    expect(inc.highestReplayedEntryId).toBe(8);
+    expect(inc.highestReplayedEntryId).toBe(9);
 
     const handover = buildMainBrainDeltaContext({
       orderedEntries: entries,
-      excludeEntryIds: new Set([9]),
+      excludeEntryIds: new Set([10]),
       queuedInputEntryIds: new Set(),
       resetSession: true,
       handover: true,
@@ -422,6 +430,8 @@ describe("main-brain delta sync for live voice transcripts and voice delegations
     expect(handover.deltaPrefix).toContain("[用户（通话）]");
     expect(handover.deltaPrefix).toContain("你看到我屏幕上的 Nginx 配置了吗");
     expect(handover.deltaPrefix).toContain("[Kulo（通话）] 看到了，第 42 行 proxy_pass 少了分号");
+    expect(handover.deltaPrefix).toContain("播放范围未知");
+    expect(handover.deltaPrefix).toContain("设备回报已播区间为 0–100 毫秒");
     expect(handover.deltaPrefix).toContain("[用户（通话委派）]");
     expect(handover.deltaPrefix).toContain("先检查一下语法");
     expect(handover.deltaPrefix).not.toContain("旧项目B的机密通话");
@@ -539,7 +549,9 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
     const base = { topicId: "root", conversationId: f.cid };
     const first = f.runner.enqueueTurn({ ...base, inputEntryId: Number((await voice.status(BG)).entry), voiceReply, promptText: "核对" });
     const next = f.runner.enqueueTurn({ ...base, inputEntryId: Number((await chat.status(BG)).entry), promptText: "继续聊天" });
+    expect(f.runner.hasBusyConversations()).toBe(true);
     await Promise.all([first.done, next.done]);
+    await vi.waitFor(() => expect(f.runner.hasBusyConversations()).toBe(false));
     const es = (await f.conv.entries({ order: "ascending" }, 30, undefined, BG)).items;
     expect(f.runs).toHaveLength(2);
     expect(f.liveChanges[0]).toMatchObject({ busy: true, voiceDelegation: true });

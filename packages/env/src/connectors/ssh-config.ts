@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { isValidLocalSshAlias, type ConnectorCallResult, type DeviceConnectorCall, type LocalSshConfigHost } from "@kulo/protocol";
 import { failed } from "./cli-runner.js";
+import type { AgentTransportTarget } from "../agent-transport.js";
+import { isSshOnboardingTarget, type SshOnboardingTunnels } from "./ssh-onboarding-tunnel.js";
 
 const MAX_CONFIG_BYTES = 512 * 1024;
 const MAX_INCLUDE_DEPTH = 5;
@@ -20,7 +22,7 @@ const SSH_KEYSCAN_LINE = new RegExp(`^[^\\s#]+\\s+(${SSH_HOST_KEY_ALGORITHMS})\\
 const SSH_HARDENED_OPTS = [
   "LogLevel=ERROR", "BatchMode=yes", "StrictHostKeyChecking=yes",
   "ForwardAgent=no", "ForwardX11=no", "ControlMaster=no", "ControlPath=none",
-  "PermitLocalCommand=no", "ClearAllForwardings=yes",
+  "PermitLocalCommand=no", "Tunnel=no",
   "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=2",
 ] as const;
 
@@ -32,6 +34,12 @@ export interface SshConfigConnectorOptions {
 }
 
 type SshConfigRequest = Extract<DeviceConnectorCall, { driverId: "ssh-config" }>;
+type OnboardingRequest = Extract<DeviceConnectorCall, { driverId: "ssh-onboarding" }>;
+export interface SshOnboardingContext {
+  tunnels: Pick<SshOnboardingTunnels, "open" | "wait" | "close" | "progressSink">;
+  target: AgentTransportTarget;
+  lifetime: AbortSignal;
+}
 interface StaticHostEntry {
   alias: string; source: string; hostname?: string; user?: string; port?: number;
   identityFiles: string[]; identityAgent?: string; proxyJump?: string; proxyCommand?: string;
@@ -246,28 +254,45 @@ function codedError(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code });
 }
 
-function captureProcess(binary: string, args: string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }): Promise<ProcResult> {
+function captureProcess(binary: string, args: string[], opts: {
+  env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal; input?: string; keepStdinOpen?: boolean;
+  onOutput?: (chunk: string) => void;
+}): Promise<ProcResult> {
   opts.signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, { env: opts.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let stdout = "", stderr = "", output = "", settled = false, stopped = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const child = spawn(binary, args, {
+      env: opts.env, stdio: [opts.input !== undefined || opts.keepStdinOpen ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true,
+    });
+    let stdout = "", stderr = "", output = "", settled = false, stopped = false, inputFailed = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
     const tail = (cur: string, chunk: string) => (cur + chunk).slice(-MAX_OUTPUT_BYTES);
+    const terminate = () => {
+      child.kill("SIGTERM");
+      (killTimer = setTimeout(() => child.kill("SIGKILL"), 1_000)).unref();
+    };
     const stop = () => {
       if (stopped || settled) return;
       stopped = true;
-      child.kill("SIGTERM");
-      (killTimer = setTimeout(() => child.kill("SIGKILL"), 1_000)).unref();
+      if (opts.keepStdinOpen && child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+        // The installer watches EOF to stop its subprocess tree before SSH exits.
+        child.stdin.end();
+        (graceTimer = setTimeout(terminate, 2_500)).unref();
+      } else terminate();
     };
     const timer = setTimeout(stop, opts.timeoutMs);
     timer.unref();
     opts.signal?.addEventListener("abort", stop, { once: true });
     const finish = () => {
       clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
       if (killTimer) clearTimeout(killTimer);
       opts.signal?.removeEventListener("abort", stop);
     };
-    child.stdout?.on("data", (d: Buffer) => { const t = d.toString("utf8"); stdout = tail(stdout, t); output = tail(output, t); });
+    child.stdout?.on("data", (d: Buffer) => {
+      const t = d.toString("utf8");
+      stdout = tail(stdout, t); output = tail(output, t);
+      opts.onOutput?.(t);
+    });
     child.stderr?.on("data", (d: Buffer) => { const t = d.toString("utf8"); stderr = tail(stderr, t); output = tail(output, t); });
     child.once("error", (err) => {
       if (settled) return;
@@ -280,30 +305,46 @@ function captureProcess(binary: string, args: string[], opts: { env: NodeJS.Proc
       if (settled) return;
       settled = true; finish();
       if (stopped || opts.signal?.aborted) reject(codedError("connection_cancelled", "SSH 操作已取消或超时。"));
+      else if (inputFailed && code === 0) reject(codedError("connection_execution_failed", "未能向 SSH 客户端写入配对参数。"));
       else resolve({ exitCode: code ?? 1, stdout, stderr, output });
     });
+    // Preserve SSH exit codes when the server closes its input before authentication.
+    child.stdin?.on("error", () => { inputFailed = true; });
     if (opts.signal?.aborted) stop();
+    else if (opts.input !== undefined) {
+      if (opts.keepStdinOpen) child.stdin?.write(opts.input);
+      else child.stdin?.end(opts.input);
+    }
   });
 }
 
-async function resolveEntry(entry: StaticHostEntry, opts: SshConfigConnectorOptions, signal?: AbortSignal): Promise<ResolvedHost> {
+async function resolveEntry(entry: StaticHostEntry, opts: SshConfigConnectorOptions, signal?: AbortSignal, tunnel = false): Promise<ResolvedHost> {
   const homeDir = opts.homeDir ?? os.homedir();
-  if (opts.useOpenSshResolve === false) return fallbackStaticHost(entry, homeDir);
+  if (opts.useOpenSshResolve === false && !tunnel) return fallbackStaticHost(entry, homeDir);
   const cfgPath = explicitConfigPath(homeDir, opts.sshConfigPath);
-  const args = ["-G", ...(cfgPath ? ["-F", cfgPath] : []), "--", entry.alias];
+  const args = ["-G", ...(cfgPath ? ["-F", cfgPath] : []), ...(tunnel ? ["-o", "ClearAllForwardings=no"] : []), "--", entry.alias];
   try {
     const res = await captureProcess("ssh", args, { env: sshEnv(homeDir), timeoutMs: 3_000, signal });
+    if (tunnel) {
+      // The requested reverse tunnel cannot use ClearAllForwardings=yes. Reject inherited forwards.
+      if (res.exitCode !== 0 || !/^hostname \S/m.test(res.stdout) || res.stdout.length >= MAX_OUTPUT_BYTES) {
+        throw codedError("connection_execution_failed", "未能核对该主机的 SSH 转发配置。");
+      }
+      if (/^(?:(?:local|remote|dynamic)forward\s|tunnel\s+(?!(?:false|no)\s*$))/im.test(res.stdout)) {
+        throw codedError("connection_ssh_forwarding_conflict", "此 SSH 主机已配置其他端口转发，请改用不含转发的主机配置。");
+      }
+    }
     if (res.exitCode === 0 && res.stdout.includes("hostname ")) return parseSshGOutput(entry.alias, res.stdout, entry.source, homeDir);
   } catch (err) {
-    if (signal?.aborted) throw err;
+    if (tunnel || signal?.aborted) throw err;
   }
   return fallbackStaticHost(entry, homeDir);
 }
 
-async function resolveHostByAlias(alias: string, opts: SshConfigConnectorOptions, signal?: AbortSignal): Promise<ResolvedHost | undefined> {
+async function resolveHostByAlias(alias: string, opts: SshConfigConnectorOptions, signal?: AbortSignal, tunnel = false): Promise<ResolvedHost | undefined> {
   if (!isValidLocalSshAlias(alias)) return undefined;
   const entry = parseSshConfigEntries(opts).find((e) => e.alias === alias);
-  return entry ? resolveEntry(entry, opts, signal) : undefined;
+  return entry ? resolveEntry(entry, opts, signal, tunnel) : undefined;
 }
 
 function formatFingerprints(keys: ReadonlyArray<{ algorithm: string; data: string }>): string {
@@ -373,10 +414,23 @@ function toPublicHost(host: ResolvedHost): LocalSshConfigHost {
 }
 
 export async function invokeSshConfigConnector(
-  privateDir: string, request: SshConfigRequest, signal?: AbortSignal, opts: SshConfigConnectorOptions = {},
+  privateDir: string, request: SshConfigRequest | OnboardingRequest, signal?: AbortSignal, opts: SshConfigConnectorOptions = {},
+  onboarding?: SshOnboardingContext,
 ): Promise<ConnectorCallResult> {
   if ((opts.platform ?? process.platform) === "win32") {
     return failed("ssh_unsupported", "当前系统暂不支持读取 ~/.ssh 配置。");
+  }
+  if (request.driverId === "ssh-onboarding") {
+    if (!onboarding || !signal || !isSshOnboardingTarget(onboarding.target)) {
+      return failed("connection_device_unsupported", "请通过已配对的安全连接发起 SSH 接入。");
+    }
+    if (signal.aborted || onboarding.lifetime.aborted) return failed("connection_cancelled", "SSH 操作已取消。");
+    signal = AbortSignal.any([signal, onboarding.lifetime]);
+    if (request.action === "wait") return onboarding.tunnels.wait(request.id, signal);
+    if (request.action === "close") {
+      onboarding.tunnels.close(request.id);
+      return { ok: true };
+    }
   }
   const homeDir = opts.homeDir ?? os.homedir();
   const cfgPath = explicitConfigPath(homeDir, opts.sshConfigPath);
@@ -404,7 +458,7 @@ export async function invokeSshConfigConnector(
       fs.rmSync(file, { force: true });
       return { ok: true, data: { cleared: true } };
     }
-    const host = await resolveHostByAlias(request.alias, opts, signal);
+    const host = await resolveHostByAlias(request.alias, opts, signal, request.action === "open");
     if (!host) return failed("ssh_host_not_found", `在 ~/.ssh/config 中找不到主机「${request.alias}」。`);
 
     if (request.action === "scan") {
@@ -442,16 +496,33 @@ export async function invokeSshConfigConnector(
       if (!files.every(isSafeKnownHostPath)) return failed("connection_storage_invalid", "SSH 已知主机路径无效。");
       knownHostsArgs.push("-o", `UserKnownHostsFile=${files.map(quoteKnownHostPath).join(" ")}`);
     }
-    const timeoutMs = request.timeoutMs ?? (request.action === "probe" ? 15_000 : 30_000);
-    const remoteCmd = request.action === "probe" ? "exit 0" : request.command;
     const args = [
       ...(cfgPath ? ["-F", cfgPath] : []),
       "-T",
       ...SSH_HARDENED_OPTS.flatMap((o) => ["-o", o]),
       ...knownHostsArgs,
-      "--", request.alias, remoteCmd,
+      ...(request.action === "open" ? [] : ["-o", "ClearAllForwardings=yes"]),
+      "--", request.alias,
     ];
-    const execRes = await captureProcess("ssh", args, { env, timeoutMs, signal });
+    if (request.action === "open") {
+      return await onboarding!.tunnels.open({
+        id: request.id, remotePort: request.remotePort, command: request.command, args, env,
+        target: onboarding!.target, lifetime: onboarding!.lifetime, signal: signal!,
+      });
+    }
+    const timeoutMs = request.timeoutMs ?? (request.action === "probe" ? 15_000 : 30_000);
+    const remoteCmd = request.action === "probe" ? "exit 0" : request.command;
+    const tunnelId = request.action === "run" && request.tunnelId;
+    const onOutput = tunnelId ? onboarding?.tunnels.progressSink(tunnelId, request.alias) : undefined;
+    if (tunnelId && !onOutput) return failed("ssh_tunnel_closed", "SSH 隧道已断开。");
+    const execRes = await captureProcess("ssh", [...args, remoteCmd], {
+      env, timeoutMs, signal, onOutput,
+      ...(request.action === "run" ? { input: request.input, keepStdinOpen: request.keepStdinOpen } : {}),
+    });
+    if (request.action === "run") {
+      const { exitCode, stdout, stderr } = execRes;
+      return { ok: true, data: { exitCode, stdout, stderr } };
+    }
     return {
       ok: true,
       data: {

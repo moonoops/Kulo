@@ -1,5 +1,5 @@
 /** Pure WebSocket incoming message reducer & message identity helpers for KuloHub. */
-import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection, validWorkspaceTurns } from "@kulo/protocol";
+import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection, TARGETED_RETRY_CAPABILITY, validWorkspaceTurns } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
@@ -86,7 +86,7 @@ function acceptThread(ctx: WsCtx, m: ThreadFrame, topicId: string, conv?: number
   if (!result) return;
   if (!snapshot && !ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
   if (result.live && m.type !== "hub.messages" && !validWorkspaceTurns(m.live)) {
-    throw new Error(t("群回复状态无效，请重新连接。", "Invalid group reply state. Please reconnect."));
+    throw new Error(t("回复状态无效，请重新连接。", "Invalid reply state. Please reconnect."));
   }
   if (start !== prev && old && old.streamEpoch && old.streamEpoch !== epoch) {
     result.projection = { ...result.projection, retiredEpochs: [...result.projection.retiredEpochs, old.streamEpoch] };
@@ -122,14 +122,17 @@ export function installThreadDecision(r: HubRuntime, ops: HubOps, result: P.Thre
 // Membership comes from the complete set, never a union. A slow member can
 // report an older sequence in a frame that legitimately advances a sibling.
 function workspaceLive(next: P.LiveStreamState, prev?: P.LiveStreamState, hidden?: readonly P.ThreadTombstone[]): P.LiveStreamState {
+  if (next.runFailure?.sourceMessageId && hidden?.some(t => t.entryId === next.runFailure?.sourceMessageId)) {
+    next = { ...next, runFailure: undefined };
+  }
   const incoming = next.workspaceTurns;
   if (!incoming || (!hidden?.length && !prev?.workspaceTurns?.some(turn => turn.runSeq !== undefined))) return next;
   const prior = new Map(prev?.workspaceTurns?.map(turn => [turn.workspaceTurnId, turn]));
-  const turns = incoming.filter(turn => !hidden?.some(t => t.entryId === turn.sourceMessageId)).map(turn => {
+  const turns = incoming.map(turn => {
     const old = prior.get(turn.workspaceTurnId);
     return old && old.author.id === turn.author.id && old.sourceMessageId === turn.sourceMessageId &&
       old.runSeq !== undefined && turn.runSeq !== undefined && old.runSeq > turn.runSeq ? old : turn;
-  });
+  }).filter(turn => !hidden?.some(t => t.entryId === turn.sourceMessageId || t.entryId === turn.runFailure?.sourceMessageId));
   if (turns.length === incoming.length && turns.every((turn, i) => turn === incoming[i])) return next;
   const representative = turns.find(turn => turn.workspaceTurnId === next.workspaceTurnId)
     ?? turns.find(turn => turn.busy) ?? turns.find(turn => turn.runFailure);
@@ -215,6 +218,8 @@ const WS_HANDLERS: WsHandlers = {
     const pending = r.pendingLive?.live;
     if (decision?.live) ops.cancelLive();
     sock.ping = m.supportsPing === true;
+    const targetedRetry = Array.isArray(m.capabilities) && m.capabilities.includes(TARGETED_RETRY_CAPABILITY);
+    r.targetedRetry = targetedRetry;
     sock.versioned = m.selectionVersion !== undefined;
     r.ready = ws;
     const cluster = m.cluster ?? null, nextKey = cluster ? `${cluster.hubId}:${cluster.primaryNodeId}:${cluster.epoch}` : null;
@@ -248,7 +253,7 @@ const WS_HANDLERS: WsHandlers = {
       const topicReadHubId = m.deliveryIdentity?.hubId ?? cluster?.hubId;
       const topicReadAt = m.topicReadAt && mergeReadCursors(s.topicReadHubId === topicReadHubId ? s.topicReadAt : undefined, m.topicReadAt);
       const base: HubState = {
-        ...s, subscriptionsReady: true, snapshotError: null, topics, topicsLoaded: true, topicActivities, topicReadAt, topicReadHubId,
+        ...s, subscriptionsReady: true, targetedRetry, snapshotError: null, topics, topicsLoaded: true, topicActivities, topicReadAt, topicReadHubId,
         projects: m.projects ?? [], cluster, tickets: m.tickets, ticketsLoaded: true, schedulesLoaded: true,
         ticketSnapshotVersion: s.ticketSnapshotVersion + 1, slots: m.slots, envs: m.envs,
         ...(m.assistantItems !== undefined ? { assistantItems: m.assistantItems } : {}),

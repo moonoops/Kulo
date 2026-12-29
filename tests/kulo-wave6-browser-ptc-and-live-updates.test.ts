@@ -7,6 +7,7 @@ import { isBrowserBatchReadOnly, isComputerUseRequest, type ComputerUseRequest, 
 import { describe, expect, it, vi } from "vitest";
 import { resolveManagedBrowserExecutable } from "../packages/env/src/computer-browser-host.js";
 import { ComputerUseService } from "../packages/env/src/computer-use.js";
+import { validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import { SharedBrowserPool } from "../packages/env/src/shared-browser-pool.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { runBatchRead, runMainBrainBatch } from "../packages/hub/src/batch-read.js";
@@ -189,6 +190,66 @@ const batch6 = (code: string, access: Partial<Parameters<typeof runBatchRead>[1]
     read: async () => ({ text: "safe" }), record() {}, ...access,
   });
 describe("Wave 6 / local QuickJS", () => {
+  it("computes on supplied values with no sources, tools or data grants", async () => {
+    const authorize = vi.fn(async (name: string) => name === "kulo_batch_read");
+    const read = vi.fn(), markPrivateHealth = vi.fn(), record = vi.fn();
+    const result = await batch6(`
+      const minutes = (a, b) => (Date.parse(b) - Date.parse(a)) / 60000;
+      return [
+        minutes("2026-01-10T12:54Z", "2026-01-10T13:57Z"),
+        minutes("2026-01-10T23:54Z", "2026-01-11T00:07Z"),
+        minutes("2026-01-10T23:54-05:00", "2026-01-11T13:07+08:00"),
+        Object.keys(tools), typeof fetch, typeof process, typeof require, typeof WebSocket
+      ];
+    `, { authorize, read, markPrivateHealth, record }, []);
+    expect(result.result).toMatchObject({ ok: true, value: [63, 13, 13, [], "undefined", "undefined", "undefined", "undefined"] });
+    expect(result.privacy).toMatchObject({ privateContext: false, privateHealth: false, excludeFromMemory: false });
+    expect(authorize.mock.calls.map(([name]) => name)).toEqual(["kulo_batch_read", "kulo_batch_read"]);
+    expect(markPrivateHealth).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledWith([]);
+    expect((await batch6(`return await ${read6}`, { authorize, read }, [])).result).toMatchObject({ code: "BATCH_EXECUTION_FAILED" });
+    expect(read).not.toHaveBeenCalled();
+    const cut = await batch6('return "界".repeat(30000)', { authorize }, []);
+    expect(cut.result).toMatchObject({ ok: true, truncated: true });
+    expect(Buffer.byteLength(JSON.stringify(cut.result))).toBeLessThanOrEqual(24576);
+  });
+  it("allows source-free ACP computation without an archive and checks the foreground grant before and after execution", async () => {
+    const input = { code: "return 6 * 7", sources: [] };
+    expect(validateMainBrainToolArguments("kulo_batch_read", input)).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_batch_read", { ...input, sources: [health6] })).toBe(false);
+    const turn = { markPrivateHealth: vi.fn(), batchForeground: true, topicId: "root", conversationId: 1, envId: "local",
+      inputEntryIds: [1], enabledTools: ["kulo_batch_read"], scopedTools: ["kulo_batch_read"] };
+    const grant = vi.fn(async () => turn);
+    const run = () => runMainBrainBatch(input, turn, grant, t => t);
+    expect(await run()).toMatchObject({ ok: true, value: 42 });
+    expect(grant).toHaveBeenCalledTimes(2);
+    grant.mockResolvedValueOnce({ ...turn, scopedTools: [] });
+    expect(await run()).toMatchObject({ code: "BATCH_ACCESS_DENIED" });
+    expect(grant).toHaveBeenCalledTimes(3);
+    for (const revoked of [{ enabledTools: [] }, { scopedTools: [] }, { batchForeground: false }, { inputEntryIds: [2] }]) {
+      grant.mockResolvedValueOnce(turn).mockResolvedValueOnce({ ...turn, ...revoked });
+      expect(await run()).toMatchObject({ code: "BATCH_ACCESS_DENIED" });
+    }
+    expect(await runMainBrainBatch({ code: input.code }, turn, grant, t => t)).toMatchObject({ code: "BATCH_ACCESS_DENIED" });
+    expect(turn.markPrivateHealth).not.toHaveBeenCalled();
+    turn.batchForeground = false;
+    expect(await run()).toMatchObject({ code: "BATCH_ACCESS_DENIED" });
+  });
+  it("discovers the no-source option in a foreground Durable turn and completes a calculation in one call", async () => {
+    const seen: string[] = [];
+    const fx = await createHubFixture({ orchestrator: (req, { index }) => {
+      seen.push(toolResultText(allToolResults(req).at(-1)));
+      if (!index) return toolTurn("tool_search", { query: "kulo_batch_read", limit: 1 });
+      if (index === 1) return toolTurn("kulo_batch_read", { sources: [], code: "return 13 * 60 + 57 - (12 * 60 + 54)" });
+      return "63 分钟";
+    } });
+    await sendAndWait(fx.hub, "12:54 到 13:57 隔多久？");
+    expect(seen.at(-1)).toContain('"value":63');
+    expect(seen).toHaveLength(3);
+    const { entries } = await fx.hub.rootConversation.context(BACKGROUND_CONTEXT);
+    expect(JSON.stringify(entries)).not.toContain("local-batch");
+    expect(privateEntryIds(entries).size).toBe(0);
+  });
   it("projects one sanitized DTO, preserves integer precision and drops logs, thrown data and store writes", async () => {
     const code = `store("x","retained"); console.log("noisy"); text("raw"); return await ${read6}`;
     const result = await batch6(code, {
@@ -230,9 +291,9 @@ describe("Wave 6 / local QuickJS", () => {
   });
   it("terminates spinning jobs, memory exhaustion and late callbacks and continues in a fresh VM", async () => {
     const started = performance.now();
-    expect((await batch6("while(true){}")).result).toMatchObject({ code: "BATCH_TIMEOUT" });
+    expect((await batch6("while(true){}", {}, [])).result).toMatchObject({ code: "BATCH_TIMEOUT" });
     expect(performance.now() - started).toBeLessThan(5100);
-    expect((await batch6("return new ArrayBuffer(64 * 1024 * 1024)")).result).toMatchObject({ ok: false });
+    expect((await batch6("return new ArrayBuffer(64 * 1024 * 1024)", {}, [])).result).toMatchObject({ code: "BATCH_EXECUTION_FAILED" });
     const abort = new AbortController();
     const r = await batch6(`return await ${read6}`, {
       signal: abort.signal, read: async () => { abort.abort(); return { text: "late" }; },
@@ -265,6 +326,7 @@ describe("Wave 6 / local QuickJS", () => {
     const run = (sources = [archive6]) => runMainBrainBatch({ sources, code: `return [await ${read6},await ${read6}]` }, turn as never, auth as never, t => t);
     expect(await run()).toMatchObject({ ok: true });
     expect(auth.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(await run([])).toMatchObject({ code: "BATCH_EXECUTION_FAILED" });
     expect(await run([health6])).toMatchObject({ code: "BATCH_ACCESS_DENIED" });
     expect(turn.markPrivateHealth).toHaveBeenCalledOnce();
     auth.mockResolvedValueOnce({ ...turn, enabledTools: ["kulo_batch_read"] });
@@ -294,17 +356,20 @@ describe("Wave 6 / local QuickJS", () => {
   });
   it("releases private results only to the current on-device Durable generation", async () => {
     const seen: string[] = [];
+    let failed: boolean | undefined;
     const fx = await createHubFixture({ orchestrator: (req, { index }) => {
       seen.push(toolResultText(allToolResults(req).at(-1)));
       if (!index) return toolTurn("tool_search", { query: "kulo_batch_read", limit: 1 });
       if (index === 1) return toolTurn("kulo_batch_read", {
         sources: ["kulo_status"], code: 'const a=await tools.kulo_status({action:"agenda"});return {sum:a.items.length,probe:"private"+"-output"}',
       });
+      failed = allToolResults(req).at(-1)?.isError;
       return "finished";
     } });
     await sendAndWait(fx.hub, "Read my agenda");
     const { entries } = await fx.hub.rootConversation.context(BACKGROUND_CONTEXT);
     expect(seen.at(-1)).toContain("private-output");
+    expect(failed).toBe(false);
     expect(JSON.stringify(entries)).not.toContain("private-output");
     expect(JSON.stringify(entries)).toContain("local-batch");
     expect(privateEntryIds(entries).size).toBeGreaterThan(2);
@@ -339,10 +404,12 @@ describe("Wave 6 / local QuickJS", () => {
   });
   it("denies a private read before entering the VM on a remote Durable route", async () => {
     const seen: string[] = [];
+    let failed: boolean | undefined;
     const { models } = createScriptedModels({ orchestrator: (req, { index }) => {
       seen.push(toolResultText(allToolResults(req).at(-1)));
       if (!index) return toolTurn("tool_search", { query: "kulo_batch_read", limit: 1 });
       if (index === 1) return toolTurn("kulo_batch_read", { sources: ["kulo_status"], code: 'return "private"+"-output"' });
+      failed = allToolResults(req).at(-1)?.isError;
       return "done";
     } });
     const original = models.getModel.bind(models);
@@ -353,6 +420,7 @@ describe("Wave 6 / local QuickJS", () => {
     const fx = await createHubFixture({ models });
     await sendAndWait(fx.hub, "Read my agenda");
     expect(seen.at(-1)).toContain("BATCH_ACCESS_DENIED");
+    expect(failed).toBe(true);
     expect(seen.join("")).not.toContain("private-output");
   });
 });

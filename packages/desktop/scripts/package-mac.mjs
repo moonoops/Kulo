@@ -12,6 +12,7 @@ import {
 
 const DEV_ID = "Developer ID Application:";
 const VAULT_HELPER_ID = "io.kulo.connection-vault-helper";
+const OWNER_HELPER = "kulo-owner-auth";
 export const DEFAULT_APPLE_NOTARY_PROFILE = "kulo-notary";
 const NOTARY_KEYCHAIN_ACCT_PREFIX = "com.apple.gke.notary.tool.saved-creds.";
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -123,10 +124,12 @@ function buildCodesignArgs(targetPath, resolved, { identifier, entitlements, run
 }
 
 async function signMachOEntry(entry, resolved, exec, entitlements) {
-  const identifier = basename(entry.path) === "kulo-vault-keychain" ? VAULT_HELPER_ID : undefined;
+  const name = basename(entry.path);
+  const identifier = name === "kulo-vault-keychain" ? VAULT_HELPER_ID :
+    name === OWNER_HELPER ? "io.kulo.owner-auth" : undefined;
   const args = buildCodesignArgs(entry.path, resolved, {
     identifier,
-    entitlements: entry.kind === "executable" ? entitlements : undefined,
+    entitlements: entry.kind === "executable" && name !== OWNER_HELPER ? entitlements : undefined,
     runtime: true,
   });
   await withWritableMode(entry.path, () => exec("/usr/bin/codesign", args, { maxBuffer: 1024 * 1024 }));
@@ -349,6 +352,18 @@ export async function createMacDmg(bundle, opts = {}) {
   });
 }
 
+// This helper belongs to the installed shell. Managed Web candidates cannot
+// supply or change the program that requests user presence for an update.
+export async function buildMacOwnerAuth(runtimeDir) {
+  const helper = join(runtimeDir, OWNER_HELPER);
+  await run("/usr/bin/clang", [
+    "-fobjc-arc", "-fblocks", "-O2", "-arch", "arm64", "-mmacosx-version-min=13.0", "-Wall", "-Wextra", "-Werror",
+    "-framework", "Foundation", "-framework", "AppKit", "-framework", "LocalAuthentication",
+    join(SCRIPTS_DIR, "kulo-owner-auth.m"), "-o", helper,
+  ]);
+  return helper;
+}
+
 export async function verifyMacApp(bundle, opts = {}) {
   const t = resolveTarget(opts);
   check(await readMacBundleId(bundle) === t.appId, "安装包应用标识不匹配。");
@@ -368,6 +383,8 @@ export async function verifyMacApp(bundle, opts = {}) {
         check(/flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)/i.test(info), `macOS 应用缺少 Hardened Runtime 标志：${bundle}`);
       }
       await verifyRecoveryCleanupRuntime(join(runtimeDir, "recovery"));
+      const helper = await fs.lstat(join(runtimeDir, OWNER_HELPER));
+      check(helper.isFile() && (helper.mode & 0o111) !== 0, "macOS 本机身份验证组件不可用。");
     },
   });
 }
@@ -401,6 +418,7 @@ export async function packageMacApp(opts = {}) {
     }),
     beforeFinalize: async ({ bundle, appId, appName }) => {
       const patchedUuids = await patchMacAppBundleUuids(bundle, { appId, appName });
+      await buildMacOwnerAuth(join(bundle, "Contents/Resources/runtime"));
       // Sign embedded Mach-O payloads BEFORE finalizePackagedRelease hashes Contents/Resources/app into kulo-release.json.
       let resourcesSigned = false;
       if (resolved.identity !== "-") {

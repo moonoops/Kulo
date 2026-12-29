@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from "react";
-import { KULO_AVATAR_PRESET_RE, type KuloAvatarCatalogItem, type KuloAvatarCatalogResponse } from "@kulo/protocol";
+import {
+  KULO_AVATAR_PRESET_RE, KULO_PICKER_CAT_IDS, normalizeKuloPickerCatIds,
+  type KuloAvatarCatalogItem, type KuloAvatarCatalogResponse,
+} from "@kulo/protocol";
 import { kuloRest } from "../kulo-api";
 
 const RAW_APPEARANCES = [
@@ -17,10 +20,7 @@ const RAW_APPEARANCES = [
   ["sleep-belly-up", "仰睡", "Belly-up sleep"], ["sleep-slumped", "靠墙睡", "Slumped sleep"],
 ] as const;
 
-export const PICKER_CAT_APPEARANCE_IDS = [
-  "sunglasses", "programmer", "headphones", "hat-scarf",
-  "hoodie", "reading", "writing", "sleep-curled",
-] as const;
+export const PICKER_CAT_APPEARANCE_IDS = KULO_PICKER_CAT_IDS;
 
 export type AnimalAvatarStyleId = "animal" | "character" | (string & {});
 
@@ -115,6 +115,8 @@ export interface AnimalAvatarSpec {
 
 export const CAT_APPEARANCES = RAW_APPEARANCES.map(([id, labelZh, labelEn], i) => ({
   id, labelZh, labelEn, sheet: Math.floor(i / 4), row: i % 4,
+  portraitSrc: id === "sunglasses" ? "/mascots/cat/sunglasses.webp?v=33b3b848e0"
+    : PICKER_CAT_APPEARANCE_IDS.some((preset) => preset === id) ? `/mascots/cat/${id}.webp` : undefined,
 }));
 const CAT_BY_ID = new Map<string, (typeof CAT_APPEARANCES)[number]>(CAT_APPEARANCES.map((c) => [c.id, c]));
 export const PICKER_CAT_APPEARANCES = PICKER_CAT_APPEARANCE_IDS.map((id) => CAT_BY_ID.get(id)!);
@@ -212,11 +214,7 @@ function buildSnapshotFromServer(catalog: KuloAvatarCatalogResponse, etag?: stri
     byId.set(spec.id, spec);
   }
   if (!avatars.length) return null;
-  const pickerCats = Array.isArray(catalog.pickerCatIds)
-    ? catalog.pickerCatIds
-        .map((id) => (typeof id === "string" ? CAT_BY_ID.get(id) : undefined))
-        .filter((spec): spec is (typeof CAT_APPEARANCES)[number] => Boolean(spec))
-    : [];
+  const pickerCats = normalizeKuloPickerCatIds(catalog.pickerCatIds).map((id) => CAT_BY_ID.get(id)!);
   const legacyAliases: Record<string, string> = { ...LEGACY_AVATAR_ALIASES };
   if (catalog.legacyAliases && typeof catalog.legacyAliases === "object") {
     for (const [k, v] of Object.entries(catalog.legacyAliases)) {
@@ -233,7 +231,7 @@ function buildSnapshotFromServer(catalog: KuloAvatarCatalogResponse, etag?: stri
     version: typeof catalog.version === "string" && catalog.version ? catalog.version : "server",
     etag,
     defaultUserAvatar,
-    pickerCats: pickerCats.length > 0 ? pickerCats : PICKER_CAT_APPEARANCES,
+    pickerCats,
     avatars,
     legacyAliases,
     byId,

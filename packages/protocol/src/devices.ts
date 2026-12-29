@@ -176,7 +176,7 @@ export interface InterconnectedDevice extends DeviceTransport {
   /** A confirmed transfer through the bound companion, distinct from companion reachability. */
   viaCompanion?: boolean;
   status: "pending" | "online" | "offline"; rootDir: string; info?: DeviceSystemInfo;
-  lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; clusterRole?: ClusterRole;
+  lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; sshSourceDeviceId?: string; clusterRole?: ClusterRole;
   isPreferredPrimary?: boolean; warmStandbyCapable?: boolean; syncStatus?: ClusterSyncStatus;
   publicAccess?: NodePublicAccessConfig; publicAccessStatus?: PublicAccessRuntimeStatus; publicRelayCapable?: boolean;
   kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
@@ -190,13 +190,16 @@ export interface LocalSshConfigHost {
 export const LOCAL_SSH_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$/;
 export const isValidLocalSshAlias = (value: unknown): value is string =>
   typeof value === "string" && LOCAL_SSH_ALIAS_RE.test(value);
+/** Explicit sources are paired node IDs. An omitted source denotes the Hub. */
+export const isValidSshSourceDeviceId = (value: unknown): value is string =>
+  typeof value === "string" && value !== "local" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
 export type DeviceSshOnboardingStage = "probing" | "installing-node" | "opening-tunnel" | "downloading-peer" | "installing-deps" | "pairing";
 export type DeviceSshJobStatus = "running" | "cancelling" | "succeeded" | "failed" | "cancelled";
-export interface DeviceSshOnboardingStatus { connectionId?: string; sshConfigHost?: string; stage: DeviceSshOnboardingStage; startedAt: number; updatedAt: number; deviceId?: string; jobId?: string }
-export interface DeviceSshAddRequest { connectionId?: string; sshConfigHost?: string; name?: string; rootDir?: string }
+export interface DeviceSshOnboardingStatus { connectionId?: string; sshConfigHost?: string; sshSourceDeviceId?: string; stage: DeviceSshOnboardingStage; startedAt: number; updatedAt: number; deviceId?: string; jobId?: string }
+export interface DeviceSshAddRequest { connectionId?: string; sshConfigHost?: string; sshSourceDeviceId?: string; name?: string; rootDir?: string }
 export interface DeviceSshJobCreateRequest extends DeviceSshAddRequest { commandId?: string }
-export interface DeviceSshOnboardingJob {
-  jobId: string; connectionId?: string; sshConfigHost?: string; name?: string; rootDir?: string; status: DeviceSshJobStatus;
+export interface DeviceSshOnboardingJob extends DeviceSshAddRequest {
+  jobId: string; status: DeviceSshJobStatus;
   stage: DeviceSshOnboardingStage; startedAt: number; updatedAt: number; finishedAt?: number;
   deviceId?: string; device?: InterconnectedDevice; error?: string; errorCode?: string;
 }

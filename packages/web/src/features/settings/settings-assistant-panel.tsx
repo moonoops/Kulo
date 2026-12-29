@@ -53,7 +53,6 @@ interface UiState {
 }
 
 const useIsoLayout = typeof window !== "undefined" ? useLayoutEffect : useEffect;
-const UPLOAD_MENU_KINDS = ["image", "file"] as const;
 const CARD_CLS = "gap-2 rounded-2xl p-3";
 const noop = () => {};
 const appearanceName = (m: string) => (m === "system" ? t("跟随系统", "System") : m === "light" ? t("浅色", "Light") : t("深色", "Dark"));
@@ -702,7 +701,7 @@ export function SettingsAssistantPanel(p: {
         {(!formsOnly || hasDraft || live.busy) && <KuloComposer
           textareaRef={composerRef} draftText={c.draft} onDraftTextChange={c.setDraft} attachments={c.attachments}
           onEnqueueFiles={c.enqueueFiles} onRemoveAttachment={c.removeAttachment} onRetryAttachment={c.retryAttachment}
-          onCancelAttachment={c.cancelAttachment} onPreviewImage={preview} uploadMenuKinds={UPLOAD_MENU_KINDS}
+          onCancelAttachment={c.cancelAttachment} onPreviewImage={preview}
           allowVoice={false} allowAttachments={!formsOnly} busy={live.busy} connected={connected} placeholder={composerPlaceholder()} isSendDisabled={!loaded || busy || formsOnly}
           onSubmit={() => {
             if (formsOnly) return;

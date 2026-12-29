@@ -102,6 +102,12 @@ export interface AssistantBackgroundModelJob {
   status: "queued" | "running" | "completed" | "failed"; progress?: string; error?: string; updatedAt: number;
 }
 export interface AssistantBackgroundModelStatus {
+  /** Display only. Does not authorize a call or expose the binding key. */
+  selection?: "follow" | "fixed" | "managed";
+  selectedModelId?: string;
+  selectedProviderId?: string;
+  thinkingLevel?: string;
+  legacyEditable?: boolean;
   mode: "off" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string;
   providerId?: string; clientId?: string; running: boolean; endpoint?: string; error?: string; job?: AssistantBackgroundModelJob; revision: number;
 }

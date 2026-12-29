@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { createDomHarness, type MockHttpReply } from "../../../test/helpers/dom-harness";
 import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, makeEnvNode, makeSettings, makeTopic, mo } from "../../../test/helpers/fixtures";
 import { setLanguage } from "../../kulo-i18n";
+import { deferred } from "../../../test/helpers/react-harness";
 
 const dom = createDomHarness();
 const { click, expectImeEnterGuard, field, fill, find, mockHttp, mount, named, press, q, qa, submitForm, toggleInput, toggleSwitch, unmount } = dom;
@@ -468,6 +469,161 @@ describe("PublicAccessModal & device management DOM", () => {
     hasBody("Linux Box");
     hasBody("prod-web · deploy@192.0.2.90:2222");
     expect(qa('input[type="password"]', dlg())).toHaveLength(0);
+  });
+});
+
+describe("SSH device source picker", () => {
+  const peer = makeDevice({ id: "peer", kind: "reverse-ws", name: "Laptop" });
+  const mobile = makeDevice({ id: "phone", kind: "reverse-ws", name: "Phone", deviceKind: "ios" });
+  const bound = makeDevice({ id: "used", kind: "ssh", name: "Bound", sshConfigHost: "shared" });
+  const view = devices([primary, peer, mobile, bound], { role: "joined", currentDeviceId: peer.id, sshSupported: true });
+  const saved = makeConnection({ kind: "ssh", name: "Hub server", host: "example.org", username: "dev", hostFingerprint: "fixture", status: "verified" });
+  const connections = makeConnectionWorkspace({ connections: [
+    saved, makeConnection({ id: "connection-0000000000000000", kind: "ssh", name: "Reference", sshDeviceId: peer.id, sshConfigHost: "shared", hasCredential: false }),
+  ] });
+  const props = { view, connections, open: true, onRefresh: vi.fn(), onClose: vi.fn() };
+  const localPath = "GET /api/devices/ssh/local-hosts", peerPath = localPath + "?sshSourceDeviceId=peer";
+  const host = { alias: "shared", hostname: "192.0.2.64", port: 22, user: "dev" };
+  const peerHosts = { sshSupported: true, sshSourceDeviceId: peer.id, hosts: [host, { ...host, alias: "other", user: "ops" }] };
+  const routes = {
+    "GET /api/mobile/connection": () => connView(endpoints),
+    "GET /api/mobile/push/config": () => offlinePush,
+    "GET /api/mobile/cloud/p2p/config": () => p2pOff,
+    "POST /api/mobile/invitations": () => mobileInvite("ssh"), [invUrl("ssh")]: {},
+    "GET /api/devices/ssh/jobs": { jobs: [] },
+    [peerPath]: peerHosts, [localPath]: { sshSupported: true, hosts: [{ ...host, hostname: "192.0.2.83" }] },
+  };
+  const input = () => q<HTMLInputElement>('#kulo-device-ssh input[type="search"]');
+  const search = (term: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), term);
+    input().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const trigger = () => q<HTMLButtonElement>('#kulo-device-ssh button[aria-haspopup="listbox"]');
+  const selected = () => q('[aria-selected="true"]', named("SSH 主机列表", '[role="listbox"]'));
+  const pickSource = async (name: string) => {
+    await press(trigger());
+    const choices = named("凭据来源", '[role="listbox"]');
+    expect(choices.textContent).not.toContain(mobile.name);
+    await press(qa('[role="option"]', choices).find(b => b.textContent?.includes(name))!);
+  };
+  const open = async () => {
+    await mount(<AddDeviceModal {...props} />);
+    await click("SSH 连接", '[role="tab"]');
+  };
+  it("defaults to the invoking computer, scopes duplicate aliases, search and selection, and returns to the verified Hub credential", async () => {
+    const calls = mockHttp({ ...routes, "POST /api/devices/ssh/jobs": seq(
+      { job: { sshSourceDeviceId: peer.id, status: "cancelled" } }, { job: { status: "cancelled" } },
+    ) });
+    await open();
+    expect(calls.filter(c => c.key.startsWith(localPath)).map(c => c.key)).toEqual([peerPath]);
+    expect(trigger().textContent).toContain("本机");
+    expect(selected().textContent).toContain(host.hostname);
+    expect(dlg().textContent).not.toContain(saved.name);
+    await search("dev@192.0.2");
+    expect(selected().textContent).toContain(host.alias);
+    await search("OPS");
+    expect(named("添加设备").hasAttribute("disabled")).toBe(true);
+    hasBody("other");
+    await search("192.0.2.64");
+    await press(qa('[role="option"]', dlg()).find(b => b.textContent?.includes("other"))!);
+    await submitForm("添加设备");
+    expect(calls.find(c => c.key === "POST /api/devices/ssh/jobs")?.body).toMatchObject({ sshSourceDeviceId: peer.id, sshConfigHost: "other" });
+    await pickSource(primary.name);
+    expect(input().value).toBe("");
+    expect(trigger().textContent).toContain("Hub");
+    hasBody("已接入");
+    hasBody(saved.name);
+    expect(dlg().textContent).not.toContain("Reference");
+    expect(named("添加设备").hasAttribute("disabled")).toBe(true);
+    await search("no-result");
+    await mount(<AddDeviceModal {...props} verifiedHubCredential={saved} />);
+    expect(input().value).toBe("");
+    expect(selected().textContent).toContain(saved.name);
+    await submitForm("添加设备");
+    expect(calls.filter(c => c.key === "POST /api/devices/ssh/jobs").at(-1)?.body).toEqual({ connectionId: saved.id, commandId: expect.any(String) });
+    await pickSource(peer.name);
+    expect(selected()).toBeNull();
+    expect(named("添加设备").hasAttribute("disabled")).toBe(true);
+  });
+
+  it("does not display a stale response or accept Hub results as a peer on older versions, then recovers from offline", async () => {
+    const late = deferred<typeof peerHosts>();
+    mockHttp({ ...routes, [peerPath]: seq(late.promise, routes[localPath], peerHosts) });
+    await open();
+    await pickSource(primary.name);
+    await act(async () => late.resolve(peerHosts));
+    expect(dlg().textContent).not.toContain(host.hostname);
+    await pickSource(peer.name);
+    hasBody("更新 Hub");
+    expect(dlg().textContent).not.toContain("192.0.2.83");
+    await mount(<AddDeviceModal {...props} view={{ ...view, devices: [primary, { ...peer, status: "offline" }] }} />);
+    hasBody("设备离线");
+    await mount(<AddDeviceModal {...props} />);
+    hasBody(host.hostname);
+  });
+
+  it("keeps host fingerprint confirmation and retry bound to the selected source", async () => {
+    const data = { ...host, fingerprint: "fixture" };
+    const target = { sshSourceDeviceId: peer.id, sshConfigHost: host.alias };
+    const calls = mockHttp({
+      ...routes,
+      "POST /api/devices/ssh/jobs": seq(
+        { job: { ...target, status: "failed", errorCode: "connection_host_untrusted" } },
+        { job: { ...target, status: "cancelled" } },
+      ),
+      "POST /api/devices/ssh/local-hosts/scan": data,
+      "POST /api/devices/ssh/local-hosts/trust": data,
+    });
+    await open();
+    await submitForm("添加设备");
+    await click("信任指纹并连接");
+    const ssh = calls.filter(c => c.key.startsWith("POST /api/devices/ssh/"));
+    expect(ssh.map(c => c.body)).toEqual([expect.objectContaining(target), { alias: host.alias, sshSourceDeviceId: peer.id },
+      { alias: host.alias, sshSourceDeviceId: peer.id, fingerprint: data.fingerprint }, expect.objectContaining(target)]);
+  });
+
+  it("restores an active peer job from the Hub and keeps polling until cancellation is acknowledged", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const run = {
+      jobId: "sshjob-active", sshSourceDeviceId: peer.id, sshConfigHost: host.alias, name: "Lab", rootDir: "/work",
+      status: "running", stage: "opening-tunnel", startedAt: Date.now(), updatedAt: Date.now(),
+    };
+    const calls = mockHttp({
+      ...routes, "GET /api/devices/ssh/jobs": { jobs: [run] },
+      "POST /api/devices/ssh/jobs/sshjob-active/cancel": { job: { ...run, status: "cancelling" } },
+      "GET /api/devices/ssh/jobs/sshjob-active": { job: { ...run, status: "cancelled" } },
+    });
+    await mount(<AddDeviceModal {...props} view={{ ...view, role: "hub", currentDeviceId: primary.id }} />);
+    expect(trigger().textContent).toContain(peer.name);
+    expect(trigger().hasAttribute("disabled")).toBe(true);
+    expect(selected().textContent).toContain(host.hostname);
+    await click("取消安装");
+    hasBody("正在取消安装");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_250); });
+    expect(trigger().hasAttribute("disabled")).toBe(false);
+    expect(calls.some(c => c.key === "GET /api/devices/ssh/jobs/sshjob-active")).toBe(true);
+    await click("更多选项");
+    expect(field("工作目录").value).toEqual("/work");
+  });
+
+  it("recovers unsupported, empty, and failed discovery without selecting another alias on refresh", async () => {
+    mockHttp({ ...routes, [peerPath]: seq(
+      { ...peerHosts, sshSupported: false, unsupportedReason: "upgrade_required" },
+      { ...peerHosts, hosts: [] }, Response.json({ error: "读取失败" }, { status: 502 }),
+      peerHosts, { ...peerHosts, hosts: peerHosts.hosts.slice(1) },
+    ) });
+    await open();
+    hasBody("请更新该设备上的 Kulo");
+    expect(named("添加设备").hasAttribute("disabled")).toBe(true);
+    await click("刷新主机");
+    hasBody("未检测到 ~/.ssh");
+    await click("刷新主机");
+    hasBody("读取失败");
+    await click("刷新主机");
+    expect(selected().textContent).toContain(host.alias);
+    await click("刷新主机");
+    expect(selected()).toBeNull();
+    expect(named("添加设备").hasAttribute("disabled")).toBe(true);
   });
 });
 

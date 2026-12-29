@@ -2,19 +2,22 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { arr, compile, int, opt } from "@earendil-works/pi-schema";
 import { MainCheckinScheduleSpecSchema } from "@kulo/protocol";
 import { isKuloHttpError } from "./core/errors.js";
-import { defineJsonTool, optBool, optEnum, optInt, optStr, optStrArr, strEnum, toolErrorResult, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool, jsonToolResult, optBool, optEnum, optInt, optNum, optStr, optStrArr, rawToolResult, strEnum, toolErrorResult, toolObj } from "./core/tool-helpers.js";
 import { compact, parseWithSchema } from "./core/validation.js";
 import { error, type EvolverInput } from "./evolver-state.js";
 import type { EvolverService } from "./evolver.js";
+import { reviewBytes } from "./evolver-observation.js";
 import { specialistSource } from "./specialist-source.js";
 
 const parameters = toolObj({
-  action: strEnum(["diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
-  id: optStr("复盘或策略的记录编号"), app_id: optStr("诊断返回的来源编号"),
-  digest_ids: optStrArr("纠正时指定一个分拣记录编号"), days: optInt("1–3650"),
-  expected_rule_ids: optStrArr("期望命中的订阅。静默或无订阅时填空列表"),
-  expected_notify: optBool("无订阅命中仍需常规提醒时填 true"),
-  max_calls: optInt("每轮调用上限 4–34，包括提案与复核"), timeout_seconds: optInt("每轮时限 5–600 秒"),
+  action: strEnum(["observe", "diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
+  id: optStr(), app_id: optStr(), digest_ids: optStrArr(), days: optInt(),
+  include_delivery_replies: optBool(),
+  candidate_instructions: optStr("仅 experiment 指定分拣原文，≤1200字，勿含私密样本"),
+  expected_rule_ids: optStrArr("期望命中的订阅，无则[]"),
+  expected_notify: optBool("无命中也提醒"),
+  max_calls: optInt(), timeout_seconds: optInt(), max_total_calls: optInt(),
+  max_cost_usd: optNum("硬金额上限，不能保证则停，勿省略或替换"),
   schedule_kind: optEnum(["daily", "weekly", "interval", "cron"]),
   hour: optInt(), minute: optInt(), timezone: optStr("IANA"),
   days_of_week: opt(arr(int({ minimum: 0, maximum: 6 }))), every_seconds: optInt(), cron_expr: optStr(),
@@ -24,6 +27,17 @@ const validArguments = compile(parameters).check;
 // Both Pi MCP and built-in calls can only propose. Decisions stay on authenticated cards.
 export function parseEvolverToolInput(args: unknown): EvolverInput {
   if (!validArguments(args)) throw error("复盘参数无效。", 400);
+  if (args.candidate_instructions !== undefined && (args.action !== "experiment" ||
+      typeof args.candidate_instructions !== "string" || !args.candidate_instructions.trim() ||
+      args.candidate_instructions.length > 1200)) throw error("只有单次试验可指定候选说明，限 1 至 1200 字。", 400);
+  if (args.action === "observe") {
+    if (Object.keys(args).some(k => k !== "action" && k !== "days" && k !== "include_delivery_replies") ||
+        (args.days != null && (args.days < 1 || args.days > 365))) throw error("只读复盘仅可指定最近 1 至 365 天。", 400);
+    return args.include_delivery_replies
+      ? { action: args.action, days: args.days ?? 7, includeDeliveryReplies: true }
+      : { action: args.action, days: args.days ?? 7 };
+  }
+  if (args.include_delivery_replies !== undefined) throw error("复盘参数无效。", 400);
   const schedule = args.action === "schedule" ? parseWithSchema(MainCheckinScheduleSpecSchema, compact({
     kind: args.schedule_kind, hour: args.hour, minute: args.minute, daysOfWeek: args.days_of_week,
     everySeconds: args.every_seconds, expr: args.cron_expr,
@@ -31,26 +45,29 @@ export function parseEvolverToolInput(args: unknown): EvolverInput {
   }), { message: "复盘时间或时区无效。" }) : undefined;
   return {
     action: args.action, id: args.id, appIds: args.app_id ? [args.app_id] : undefined,
+    ...(args.candidate_instructions !== undefined ? { candidateInstructions: args.candidate_instructions } : {}),
     digestIds: args.digest_ids, days: args.days, expectedRuleIds: args.expected_rule_ids,
-    expectedNotify: args.expected_notify, maxCalls: args.max_calls, timeoutSeconds: args.timeout_seconds, schedule,
+    expectedNotify: args.expected_notify, maxCalls: args.max_calls, maxTotalCalls: args.max_total_calls,
+    maxCostUSD: args.max_cost_usd, timeoutSeconds: args.timeout_seconds, schedule,
   };
 }
 
 export function createEvolverTool(get: () => EvolverService) {
   return defineJsonTool({
-    name: "kulo_evolve", replay: "unsafe", outputLimits: { maxBytes: 24_000, maxLines: 200 },
-    description: [
-      "分拣复盘、提醒漏报和误提醒。diagnose 只查记录，先核对同步、订阅和投递。",
-      "feedback 按用户指出的一条记录提交纠正，未反馈的静默不能推定为正确。",
-      "experiment 单次对照，schedule 周期复盘，均按一个 app_id 限定。status 查状态，review 重开原提案，rollback 请求回退。",
-      "只可请求确认卡，用户在原对话确认前不得宣称已执行、已纠正或已采纳。",
-    ].join(" "),
+    name: "kulo_evolve", replay: "unsafe", outputLimits: { maxBytes: reviewBytes, maxLines: 200 },
+    description: "observe 仅限 Evolver 私聊1–365天，其余1–3650天。diagnose 查分拣，feedback 纠正单条，沉默不算认可。" +
+      "单来源 experiment 对照或 schedule 定期复盘。每轮4–34次、5–600秒，含提案、复核、无回执。" +
+      "status 按 id 查对照得分、失败、实际分拣，review 重开卡或停止，rollback 请求回退。复盘、试验、采纳分别确认。",
     parameters,
     catchError: failure => isKuloHttpError(failure) ? undefined : toolErrorResult("复盘暂时不可用，请检查模型、数据来源或调度状态。"),
     execute: async (args, api, ctx) => {
       const sourceEntryId = await api.commit(tx => specialistSource(tx, api.conversationId, api.taskId), ctx);
       if (!sourceEntryId) throw error("请在当前用户对话中发起复盘。", 403);
-      return get().propose(Number(api.conversationId), sourceEntryId, parseEvolverToolInput(args));
+      const result = await get().propose(Number(api.conversationId), sourceEntryId, parseEvolverToolInput(args), ctx.abortSignal);
+      if (args.action === "observe" && "result" in result) {
+        return rawToolResult(jsonToolResult(result.result, { details: compact({ privateContext: true, historyWindowKey: result.grant }) }));
+      }
+      return result;
     },
   });
 }

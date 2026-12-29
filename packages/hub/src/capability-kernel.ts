@@ -103,6 +103,7 @@ export interface CapabilityKernelDeps {
   android?: AndroidCapabilityPort;
   skills?: Pick<KuloSkills, "snapshot" | "read">
     & Partial<Pick<KuloSkills, "catalog" | "resources" | "describe" | "manage" | "listProjectableSkillBundles">>;
+  proposeSkill?: (conversationId: number, input: import("./settings-assistant-skills.js").SkillReviewInput) => Promise<unknown>;
   materializeSkill?: (ctx: CapabilityCallContext, input: { id?: string }) => Promise<unknown>;
   search?: Pick<KuloSearch, "search" | "fetch">; allowPrivateWebFetch?: (ctx: CapabilityCallContext) => boolean;
   presentation?: PresentationHandlerFn | PresentationPort;
@@ -472,15 +473,18 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         return toJson({ bundles: id ? bundles.filter((b) => b.id === id) : bundles });
       }
       if (SKILL_MGMT_ACTIONS.has(action)) {
-        if (ctx.scope === "worker" || ctx.ticketId || ctx.readOnly) fail("capability_forbidden", "仅主对话可以管理 Skill。");
-        const manage = reqPort(skills.manage, "Skill 管理接口未启用。");
-        return toJson(await manage.call(skills, compact({
-          action: action as "import" | "enable" | "disable" | "update" | "remove" | "rollback",
-          id: optStr(args.id), source: optStr(args.source),
+        if (ctx.scope !== "main" || ctx.ticketId || ctx.readOnly || !ctx.conversationId) fail("capability_forbidden", "仅主对话可以管理 Skill。");
+        if (!deps.proposeSkill || action === "import" || action === "update")
+          return { status: "manual_review_required", message: "尚未修改 Skill。请在设置页核对具体内容与版本后手动操作。" };
+        const request = compact({
+          action: action as "enable" | "disable" | "remove" | "rollback", id: reqStr(args.id, "id"),
           audiences: optStrArr(args.audiences) as P.SkillAudience[] | undefined,
           expectedRevision: optNum(args.expected_revision ?? args.expectedRevision),
-          commandId: optStr(args.command_id) ?? ctx.callId ?? randomUUID(),
-        })));
+        });
+        const origin = ctx.inputEntryId ? [ctx.inputEntryId, request] : ctx.callId ?? randomUUID();
+        return toJson(await deps.proposeSkill(ctx.conversationId, {
+          ...request, commandId: "skill-review:" + canonicalFingerprint([ctx.conversationId, origin]),
+        }));
       }
       fail("invalid_arguments", `不支持的 skill 操作 '${action}'。`);
     },

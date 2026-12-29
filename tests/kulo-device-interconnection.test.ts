@@ -891,6 +891,9 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     f1.on((ctx) => (transcripts.push(JSON.stringify(ctx)), ++ph === 1 ? toolTurn("kulo_capabilities_read") : ph === 2 ? toolTurn("kulo_capability_configure",
       { config: JSON.stringify(cfgPayload) }) : textTurn("need-key")), true);
     await sa1.send("添加生图", SET_CTX, "setup-once");
+    const setup = await waitFor(async () => (await sa1.getSnapshot()).actions.find(a => a.requiresConfirmation && a.title === "添加能力"));
+    eq((await h1.capabilities.snapshot()).capabilities.length, 0);
+    await sa1.decide(setup.id, "confirm", SET_CTX.clientId);
     await waitFor(async () => !(await sa1.getSnapshot()).live.busy && (await h1.capabilities.snapshot()).capabilities.length === 1);
     const ws2 = await h1.getCapabilitiesSnapshot(SET_CTX.clientId);
     eq(ws2.skills.map((s) => s.id), ["genui-cards", "interactive-html"]);

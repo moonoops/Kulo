@@ -186,7 +186,8 @@ describe("TopicsSidebar navigation", () => {
     expect(actions[0]![1]).toContain("button--ghost");
     expect(header).toContain('aria-label="新建话题"');
     expect(header).toContain('aria-label="搜索对话正文"');
-    expect(footer).toContain("设置");
+    expect(footer).toContain('aria-label="设置"');
+    expect(footer).not.toContain(">设置<");
     expect(footer).not.toMatch(/新建话题|搜索话题|持续任务|已归档/);
 
     const editTopic = vi.fn();

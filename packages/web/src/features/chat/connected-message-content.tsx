@@ -156,8 +156,8 @@ function MentionedText({ text, mentions }: { text: string; mentions: NonNullable
   return nodes;
 }
 
-export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, bubbleSender, bubbleTime }: {
-  bubbleSender?: ReactNode; bubbleTime?: ReactNode;
+export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, bubbleSender, bubbleTime, deliveryFailure }: {
+  bubbleSender?: ReactNode; bubbleTime?: ReactNode; deliveryFailure?: ReactNode;
   item: ChatDisplayItem; readOnly?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
   renderUiPart?: (part: Extract<MessagePart, { type: "ui" }>) => ReactNode;
   renderMcpAppPart?: (part: Extract<MessagePart, { type: "mcp-app" }>) => ReactNode;
@@ -214,6 +214,7 @@ export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, r
       {item.replyTo && <MessageReply reply={item.replyTo} onNavigateReply={onNavigateReply} />}
       {rows.map((row) => (
         <ContentPresence key={row.group.id} present={row.present} animateEntry={row.animateEntry} onExited={() => setSnap((prev) => ({ ...prev, rows: prev.rows.filter((c) => c.group.id !== row.group.id || c.present) }))}>
+          {row.group === groups.at(-1) && deliveryFailure}
           <ContentBoundary fallback={row.group.parts.map(messagePartFallback).join("\n\n")}>{renderGroup(row.group)}</ContentBoundary>
         </ContentPresence>
       ))}
@@ -306,7 +307,7 @@ function ConnectedCard({ part, connected, readOnly, conversationKey, onAdjust, o
 }
 
 export function ConnectedMessageContent({ connected = true, readOnly, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, bubbleName, hasNextSame, ...rest }: {
-  bubbleName?: string; bubbleSender?: ReactNode; hasNextSame?: boolean;
+  bubbleName?: string; bubbleSender?: ReactNode; hasNextSame?: boolean; deliveryFailure?: ReactNode;
   item: ChatDisplayItem; connected?: boolean; readOnly?: boolean; conversationKey?: string; deliveryScope?: string;
   onPreviewImage?: (image: PreviewableImage) => void; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void;
   animateEntry?: boolean; contentOnly?: boolean; trailingContent?: ReactNode; bubbleMode?: boolean;

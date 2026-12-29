@@ -7,7 +7,7 @@ import { arr, compile, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { redactSensitiveText } from "@kulo/protocol";
 import { findActiveProactiveWakeInDescending, permitsForegroundBatch } from "./assistant-proactive-guard.js";
 import { assertSafeObject, permitsBatchRead } from "./capability-kernel.js";
-import { defineJsonTool, rawToolResult, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool, jsonToolResult, rawToolResult, toolObj } from "./core/tool-helpers.js";
 import { isRecord } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { isOnDeviceModelEndpoint } from "./local-model-endpoint.js";
@@ -27,7 +27,7 @@ const TOOL = "kulo_batch_read", ARCHIVE = "kulo_tool_output_read", HEALTH = "kul
 const KiB = 1024, MAX_OUT = 24 * KiB, MAX_INPUT = 1024 * KiB, WALL_MS = 5000;
 const parameters = toolObj({
   code: str({ minLength: 1, maxLength: 16384 }),
-  sources: opt(arr(oneOf(Object.keys(localBatchReads)), { minItems: 1, maxItems: 8, uniqueItems: true })),
+  sources: opt(arr(oneOf(Object.keys(localBatchReads)), { maxItems: 8, uniqueItems: true })),
 });
 const valid = compile(parameters).check;
 const failure = (code: string) => ({ ok: false as const, code });
@@ -139,6 +139,7 @@ function descriptor(name: string) {
 }
 const description = [
   "Batch local reads 批量查询. Declare sources by tool name (default archive only). Private sources require on-device chat.",
+  "For pure computation 计算 with known inputs, set sources:[] for an empty tools object. No dispatch or device access needed.",
   "Async JS body, return JSON. No network, logs or persistence. 8 calls, 2 concurrent, 5s, 24KiB out. Stop on BATCH_LIMIT_EXCEEDED.",
   renderDeclarations({ tools: Object.keys(localBatchReads).map(name => ({
     name, inputSchema: descriptor(name).inputSchema, execute: () => undefined,
@@ -154,6 +155,9 @@ export async function runBatchRead(input: unknown, access: BatchAccess) {
   const done = (result: unknown) => ({ result, privacy });
   if (!valid(input) || !input.code.trim() || input.code.includes("\0") || Buffer.byteLength(input.code) > 16 * KiB) return done(badInput);
   const sources = input.sources ?? [ARCHIVE];
+  // A calculation inherits only the foreground tool grant. Keep its authority
+  // checks separate from the (empty) set of capabilities exposed to QuickJS.
+  const grants = sources.length ? sources : [TOOL];
   const observations: RunawayObservation[] = [];
   let calls = 0, total = 0, inflight = 0, flood = false, invalid = false;
   const waiting: Array<() => void> = [];
@@ -214,7 +218,7 @@ export async function runBatchRead(input: unknown, access: BatchAccess) {
       privacy.privateHealth = privacy.privateContext = privacy.excludeFromMemory = true;
       access.markPrivateHealth();
     }
-    for (const name of sources) if (!await authorize(name)) return denied;
+    for (const name of grants) if (!await authorize(name)) return denied;
     const tools: CodemodeTool[] = sources.map(name => ({
       ...descriptor(name), execute: (args, { signal }) => execute(name, args, signal),
     }));
@@ -223,7 +227,7 @@ export async function runBatchRead(input: unknown, access: BatchAccess) {
     if (invalid) return denied;
     if (flood) return limit;
     if (!result.ok) return failure(result.error.kind === "timeout" ? "BATCH_TIMEOUT" : "BATCH_EXECUTION_FAILED");
-    for (const name of sources) if (!await authorize(name)) return denied;
+    for (const name of grants) if (!await authorize(name)) return denied;
     // Ignore storeWrites, output, error messages, stacks and call diagnostics.
     const out = bounded(redactCredentialData(result.value ?? null, access.redact));
     return performance.now() - started > WALL_MS ? failure("BATCH_TIMEOUT") : out;
@@ -254,7 +258,7 @@ type BatchDeps = Pick<LocalBatchHost, "harness" | "memory" | "ledger" | "health"
 type ApiReader = Pick<HookApi, "snapshot" | "conversationId" | "models">;
 const route = (m: Model<Api>) => JSON.stringify([m.api, m.provider, m.id, m.baseUrl]);
 type Receipt = {
-  turnKey: string; callId: string; route: string; privacy: BatchPrivacy; text: string; sources: string[];
+  turnKey: string; callId: string; route: string; privacy: BatchPrivacy; text: string; sources: string[]; isError: boolean;
 };
 
 async function current(deps: BatchDeps, api: ApiReader, ctx: Context) {
@@ -297,7 +301,7 @@ export function createBatchReadExtension(deps: BatchDeps) {
   const protectedRequests = new WeakSet<AbortSignal>();
   async function execute(input: unknown, api: ToolExecutionApi, ctx: Context) {
     const first = await current(deps, api, ctx);
-    if (!first) return denied;
+    if (!first) return rawToolResult(jsonToolResult(denied, { isError: true, details: { code: denied.code } }));
     const conversationId = +api.conversationId, { turnKey } = first;
     const grant = { turnKey, route: first.localRoute ?? "" };
     const { result, privacy } = await runBatchRead(input, {
@@ -326,10 +330,18 @@ export function createBatchReadExtension(deps: BatchDeps) {
       blocked: (name, args) => deps.blocked(api.conversationId, api.callId, name, args),
       record: calls => deps.record(api.conversationId, api.callId, calls),
     });
-    if (!privacy.privateContext) return result;
+    // Only the host envelope is authoritative. The script's returned value
+    // can itself contain arbitrary success flags, error codes and messages.
+    const isError = !isRecord(result) || result.ok !== true;
+    if (!privacy.privateContext) {
+      const details: { code?: string; sourceFree?: true } = {};
+      if (isError && isRecord(result) && typeof result.code === "string") details.code = result.code;
+      if (valid(input) && input.sources?.length === 0) details.sourceFree = true;
+      return rawToolResult(jsonToolResult(result, { isError, details }));
+    }
     const receipt = randomUUID();
     if (grant.route && valid(input) && input.sources && !ctx.abortSignal?.aborted) {
-      pending.set(receipt, { ...grant, privacy, text: JSON.stringify(result), callId: api.callId, sources: input.sources });
+      pending.set(receipt, { ...grant, privacy, text: JSON.stringify(result), callId: api.callId, sources: input.sources, isError });
       if (pending.size > 64) pending.delete(pending.keys().next().value!);
       setTimeout(() => pending.delete(receipt), 60_000).unref();
     }
@@ -355,16 +367,17 @@ export function createBatchReadExtension(deps: BatchDeps) {
               || msg.details.dataSource !== "local-batch") continue;
           const ref = msg.details.receipt;
           const r = typeof ref === "string" && pending.get(ref);
-          let text = JSON.stringify(denied);
+          let text = JSON.stringify(denied), isError = true;
           if (r && r.callId === msg.toolCallId) {
             const now = await current(deps, api, ctx);
             if (r.sources.every(name => stillAllowed(now, r, name)) && healthCurrent(deps, r.privacy)) {
               grants.push(r);
               text = r.text;
+              isError = r.isError;
             }
           }
           changed = true;
-          projected[i] = { ...msg, content: [{ type: "text", text }] };
+          projected[i] = { ...msg, isError, content: [{ type: "text", text }] };
         }
         if (!changed) return;
         if (grants.length) {
@@ -401,25 +414,26 @@ export async function runMainBrainBatch(
   input: unknown, turn: MainBrainAuthorizedTurn,
   reauthorize: () => Promise<MainBrainAuthorizedTurn | undefined>, redact: (text: string) => string,
 ) {
-  const output = turn.output;
-  if (!output || !turn.batchForeground || turn.relayRequestId || turn.detached) return denied;
-  const trajectory = trajectories.get(output) ?? new RunawayTrajectory();
-  trajectories.set(output, trajectory);
+  const isolated = valid(input) && input.sources?.length === 0;
+  const output = isolated ? undefined : turn.output;
+  if ((!output && !isolated) || !turn.batchForeground || turn.relayRequestId || turn.detached) return denied;
+  const trajectory = output && (trajectories.get(output) ?? new RunawayTrajectory());
+  if (output && trajectory) trajectories.set(output, trajectory);
   const { result, privacy } = await runBatchRead(input, {
     authorityStamp: "mcp", markPrivateHealth: turn.markPrivateHealth, redact,
     async authorize(name, privacy) {
       const now = await reauthorize();
-      if (!now || now.output !== output || now.envId !== turn.envId || now.conversationId !== turn.conversationId
+      if (!now || now.output !== turn.output || now.envId !== turn.envId || now.conversationId !== turn.conversationId
         || now.detached || now.relayRequestId || !permitsForegroundBatch(now.batchForeground === true)
         || JSON.stringify(now.inputEntryIds) !== JSON.stringify(turn.inputEntryIds)) return false;
       await now.assertScope?.();
-      return !privacy.privateContext && name === ARCHIVE && permitsBatchRead(
+      return !privacy.privateContext && name === (isolated ? TOOL : ARCHIVE) && permitsBatchRead(
         { scope: "main", conversationId: now.conversationId }, name, now.enabledTools ?? [], now.scopedTools,
       );
     },
-    read: (_name, args) => output.read(args),
-    blocked: (name, args) => trajectory.isBlocked(name, args),
-    record: calls => { recordBatchSubcallTrajectory(trajectory, calls); },
+    read: (_name, args) => output?.read(args) ?? Promise.resolve(denied),
+    blocked: (name, args) => trajectory?.isBlocked(name, args) ?? false,
+    record: calls => { if (trajectory) recordBatchSubcallTrajectory(trajectory, calls); },
   });
   return privacy.privateContext ? denied : result;
 }

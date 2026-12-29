@@ -53,7 +53,8 @@ import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { resolveEffectiveIdentityDir as effIdDir } from "../packages/hub/src/settings.js";
 import { MemoryKeyStore, makeHealthBatch, makePairedPeer } from "./helpers/domain-fixtures.js";
 import { fetchWithHubAuth, HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
-import { createHubApiClient as api, createHubFixture, createScriptedModels, type HubApiClient } from "./helpers/hub-harness.js";
+import { createHubApiClient as api, createHubFixture, createScriptedModels, sendAndWait, type HubApiClient } from "./helpers/hub-harness.js";
+import { queuedRecovery, queuedSettingsChange } from "./helpers/recovery-check.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { readJson, registerCleanup, useTempDir, waitFor, writeFile, writeJson } from "./helpers/temp-env.js";
@@ -341,6 +342,72 @@ const waitSynced = (c: HubApiClient, id: string, extra?: () => boolean) => poll(
 });
 
 describe("warm-standby tiered sync engine and crash-idempotent promotion", () => {
+  it.each(["handover", "failover"] as const)("protects subconscious consent and preserves chat through %s", async reason => {
+    const c = await setupPair();
+    const assistant = { defaultProvider: "openai", defaultModel: "cluster-model", thinkingLevel: "off" } as const;
+    const open = async (node: SyncNode) => {
+      const scripted = createScriptedModels({ modelId: assistant.defaultModel, fallback: "本机回复" });
+      vi.spyOn(scripted.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+      const hub = await openTestHub({
+        models: scripted.models, providerId: "openai", dataProtection: { keyStore: node.keyStore },
+        config: { stateDir: node.dir, identityDir: j(node.dir, "identity"), authToken: ADMIN, enableLocalEnv: false,
+          model: { ...assistant, subscriptionModels: { openai: [{ id: assistant.defaultModel }] } }, watchdogMinutes: 0 },
+      });
+      registerCleanup(() => hub.close());
+      return { hub, calls: scripted.calls, scripted };
+    };
+    const read = async (h: KuloHub) => (await h.collaboration.backgroundSettings(await h.ambientModel.status())).subconsciousModel;
+    const run = (h: KuloHub) => h.ambientModel.completeZeroToolJson({ systemPrompt: "classify", userContent: "sample", maxTokens: 512 });
+    const { hub, scripted } = await open(c.p);
+    const { primaryRevision, managed: _managed, consent: _consent, ...input } = await read(hub);
+    await hub.collaboration.saveAgent({ id: "kulo", revision: primaryRevision, subconsciousModel: { ...input, assistant, consent: "grant" } });
+    expect(await run(hub)).toBe("本机回复");
+    expect((await sendAndWait(hub, "交接前的问题")).status).toBe("done");
+    const queued = reason === "failover" ? await queuedSettingsChange(hub) : undefined;
+    const verifyRecovery = reason === "failover" ? await queuedRecovery(hub, scripted) : undefined;
+    const before = await read(hub);
+    const { peer, svc } = await c.startMock({
+      skipManifest: true, backupDb: (db, dest) => hub.backupSyncSqlite(db, dest),
+      getBuiltinMemoryMeta: () => hub.memoryRuntime.builtinMemory.getClusterMeta(),
+      getHealthMeta: () => hub.appleHealth.getClusterMeta(),
+    });
+    const manifest = await svc.flushNow();
+    await peer.syncForHandover(manifest.generation);
+    await peer.stop();
+    if (reason === "failover") {
+      // A revocation can be newer than the last replicated generation.
+      await queued!.decline();
+      const { primaryRevision: revision, managed, consent, ...stale } = before;
+      await hub.collaboration.saveAgent({ id: "kulo", revision, subconsciousModel: { ...stale, consent: "pause" } });
+      const guard = j(c.s.dir, "failover-trust-guard.json");
+      fs.mkdirSync(guard);
+      await expect(c.promote(reason)).rejects.toThrow();
+      expect(ex(j(c.s.dir, KDB))).toBe(false);
+      expect(ex(c.s.paths.clusterMembershipPath)).toBe(false);
+      fs.rmdirSync(guard);
+      expect(await recoverProm(c.s.paths, { keyStore: c.s.keyStore })).toEqual({ recovered: true });
+    } else await c.promote(reason);
+    const { hub: promoted, calls } = await open(c.s);
+    await queued?.verifyExpired(promoted);
+    await verifyRecovery?.(promoted);
+    const after = await read(promoted);
+    expect(after.assistant).toMatchObject(assistant);
+    if (reason === "failover") {
+      expect(after.consent).not.toBe("granted");
+      expect(after.backgroundRevision).toBeGreaterThan(before.backgroundRevision);
+      const count = calls.length;
+      await expect(run(promoted)).rejects.toThrow();
+      expect(calls).toHaveLength(count);
+    } else {
+      expect(after.consent).toBe("granted");
+      expect(await run(promoted)).toBe("本机回复");
+    }
+    expect((await sendAndWait(promoted, "接着聊")).status).toBe("done");
+    const messages = (await promoted.getTopicView("root")).messages.map(m => m.text);
+    expect(messages).toEqual(expect.arrayContaining(["交接前的问题", "接着聊"]));
+    expect(messages.filter(t => t === "本机回复")).toHaveLength(2);
+  });
+
   it("replicates an encrypted rolling summary with its grant and no plaintext sidecar", async () => {
     const c = await setupPair();
     const open = async (node: SyncNode) => {

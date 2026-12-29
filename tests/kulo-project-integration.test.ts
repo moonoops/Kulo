@@ -742,17 +742,25 @@ describe("capability & skill workspace undo", () => {
       let phase = 0;
       respond = () => (++phase === 1 ? toolTurn("kulo_capabilities_read", {}, `r-${++n}`) : phase === 2 ? toolTurn(name, args, id) : textTurn("ok"));
       await hub.settingsAssistant.send("配置", ctx, `req-${++n}`);
-      return waitFor(async () => {
+      const snapshot = await waitFor(async () => {
         const s = await hub.settingsAssistant.getSnapshot();
-        return phase >= 3 && !s.live.busy ? s.actions.find((a) => a.id === id) : undefined;
+        return phase >= 3 && !s.live.busy ? s : undefined;
       });
+      return snapshot.actions.find(a => a.id === id);
     };
-    const cfgTool = (id: string, body: Record<string, unknown>) => runTool(id, "kulo_capability_configure", { config: JSON.stringify(body) });
+    const approveTool = async (id: string, name: string, args: Record<string, unknown>) => {
+      const proposed = await runTool(id, name, args);
+      if (proposed?.status !== "pending" || args.action === "remove") return proposed;
+      expect(proposed.requiresConfirmation).toBe(true);
+      await hub.settingsAssistant.decide(id, "confirm", ctx.clientId);
+      return (await hub.settingsAssistant.getSnapshot()).actions.find(a => a.id === id);
+    };
+    const cfgTool = (id: string, body: Record<string, unknown>) => approveTool(id, "kulo_capability_configure", { config: JSON.stringify(body) });
     const editCap = (id: string, capId: string, name: string, extra: Record<string, unknown> = {}) =>
       cfgTool(id, { id: capId, name, adapter: ADAPTER, modelId: "gpt-image-2.6-flare", ...extra });
-    const mngTool = (id: string, capId: string, action: string) => runTool(id, "kulo_capability_manage", { id: capId, action });
-    const skTool = (id: string, skId: string, action: string, extra: Record<string, unknown> = {}) => runTool(id, "kulo_skill_manage", { id: skId, action, ...extra });
-    const decide = (id: string, d: "undo" | "reject" = "undo", cl = ctx.clientId) => hub.settingsAssistant.decide(id, d, cl);
+    const mngTool = (id: string, capId: string, action: string) => approveTool(id, "kulo_capability_manage", { id: capId, action });
+    const skTool = (id: string, skId: string, action: string, extra: Record<string, unknown> = {}) => approveTool(id, "kulo_skill_manage", { id: skId, action, ...extra });
+    const decide = (id: string, d: "confirm" | "undo" | "reject" = "undo", cl = ctx.clientId) => hub.settingsAssistant.decide(id, d, cl);
     const cfg = (commandId: string, extra: Partial<CapabilityConfigurationInput> = {}) =>
       hub.capabilities.configure({ commandId, name: "原名称", adapter: ADAPTER, modelId: "gpt-image-2.6-flare", ...extra });
     const auth = async (id: string, secret = KEY) => {
@@ -762,8 +770,51 @@ describe("capability & skill workspace undo", () => {
     const capSnap = () => hub.capabilities.snapshot();
     const capBy = async (id: string) => (await capSnap()).capabilities.find((c) => c.id === id);
     const skSnap = () => hub.skills.snapshot();
-    return { hub, root, close: fx.close, cfgTool, editCap, mngTool, skTool, decide, cfg, auth, capSnap, capBy, skSnap };
+    return { hub, root, close: fx.close, runTool, cfgTool, editCap, mngTool, skTool, decide, cfg, auth, capSnap, capBy, skSnap };
   }
+
+  it("P2.1 / waits for the original user's approval before saving media connections and changing Skill access", async () => {
+    const f = await undoFx();
+    const cap = await f.cfg("original");
+    const edit = await f.runTool("edit", "kulo_capability_configure", { config: JSON.stringify({
+      id: cap.id, name: "改动", adapter: ADAPTER, modelId: "gpt-image-2.6-flare", allowTaskGeneration: false,
+    }) });
+    mo(edit, { status: "pending", requiresConfirmation: true });
+    mo(await f.capBy(cap.id), { name: "原名称" });
+    await f.decide("edit", "reject");
+    await f.decide("edit", "confirm");
+    mo(await f.capBy(cap.id), { name: "原名称" });
+    const before = await f.skSnap();
+    const skill = await f.runTool("disable", "kulo_skill_manage", { id: SK_HTML, action: "disable" });
+    mo(skill, { status: "pending", requiresConfirmation: true });
+    eq(await f.skSnap(), before);
+    await expect(f.decide("disable", "confirm", "foreign")).rejects.toThrow();
+    await Promise.all([f.decide("disable", "confirm"), f.decide("disable", "confirm")]);
+    eq((await f.skSnap()).revision, before.revision + 1);
+    await f.decide("disable");
+    eq((await f.skSnap()).skills.find(s => s.id === SK_HTML)?.enabled, true);
+  });
+
+  it("P2.1 / refuses stale image routing and cannot replay a live proposal after restart", async () => {
+    const f = await undoFx();
+    const original = await f.hub.capabilities.routingSettings();
+    const settings = { ...original.settings, instructions: "低成本优先" };
+    const input = { settings: JSON.stringify(settings) };
+    const stale = await f.runTool("routing", "kulo_image_routing", input);
+    mo(stale, { status: "pending", requiresConfirmation: true });
+    eq(await f.hub.capabilities.routingSettings(), original);
+    const manual = await f.hub.capabilities.configureRouting({
+      settings: { ...original.settings, instructions: "手动修改" }, expectedRevision: original.revision, commandId: "manual",
+    });
+    await expect(f.decide("routing", "confirm")).rejects.toThrow(/已更新/);
+    eq(await f.hub.capabilities.routingSettings(), manual);
+    await f.runTool("restart", "kulo_image_routing", input);
+    await f.close();
+    const reopened = await undoFx(f.root);
+    reopened.hub.settingsAssistant.updateContext(ctx, { principalId: "local" });
+    await expect(reopened.decide("restart", "confirm")).rejects.toThrow(/失效/);
+    eq(await reopened.hub.capabilities.routingSettings(), manual);
+  });
 
   it("undoes preferences/enable, blocks unsafe/foreign actions, recovers receipt gap & restart", async () => {
     const f = await undoFx();
@@ -801,15 +852,16 @@ describe("capability & skill workspace undo", () => {
       await origSet(...a);
       throw new Error("receipt gap");
     });
+    await expect(f2.mngTool("ack-gap", s2.id, "disable")).rejects.toThrow("receipt gap");
     mo(await f2.mngTool("ack-gap", s2.id, "disable"), { status: "failed", canUndo: false });
-    mo(await f2.mngTool("ack-gap", s2.id, "disable"), { status: "applied", canUndo: true });
-    await f2.decide("ack-gap");
+    eq((await f2.capBy(s2.id))?.enabled, false);
+    mo(await f2.mngTool("repair", s2.id, "enable"), { status: "applied", canUndo: true });
     eq((await f2.capBy(s2.id))?.enabled, true);
 
     mo(await f2.editCap("ed-rst", s2.id, "重启前"), { canUndo: true });
     await f2.close();
     const re = await undoFx(f2.root);
-    re.hub.settingsAssistant.updateContext(ctx);
+    re.hub.settingsAssistant.updateContext(ctx, { principalId: "local" });
     await re.decide("ed-rst");
     eq((await re.capBy(s2.id))?.name, "原名称");
     const foreign = { ...ctx, clientId: "foreign" };
@@ -840,7 +892,7 @@ describe("capability & skill workspace undo", () => {
     await s.hub.skills.manage({ commandId: "conc", id: "genui-cards", action: "disable", expectedRevision: (await s.skSnap()).revision });
     await failCode(s.decide("dis-sk2"), "skill_revision_conflict", { status: 409 });
     mo(await s.skTool("sc-sk", SK_HTML, "enable", { audiences: ["chat"] }), NO_UNDO);
-    mo(await s.skTool("hid-sk", "image-generation", "disable"), { status: "failed", canUndo: false });
+    expect(await s.skTool("hid-sk", "image-generation", "disable")).toBeUndefined();
     await failCode(s.hub.skills.manage({ id: "genui-cards", action: "remove", commandId: "rm-bi", expectedRevision: (await s.skSnap()).revision }), "builtin_skill_managed");
   });
 });

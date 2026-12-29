@@ -9,7 +9,7 @@ import { localDaemon } from "@earendil-works/pi-env";
 import type { ExecutionTrustMode } from "@kulo/protocol";
 import { supervisedCommand, cleanSupervisedExecution, processFingerprint } from "./worker-supervisor.js";
 import { createWindowsBasicSandboxSetupCommand, createWindowsSandboxCommand, createWindowsSandboxSetupCommand, cleanupWindowsSandboxCommand } from "./isolation-windows.js";
-import { createLinuxSandboxCommand, linuxSandboxAvailable } from "./isolation-linux.js";
+import { createLinuxSandboxCommand, linuxManagedCommand, linuxSandboxAvailable } from "./isolation-linux.js";
 import { isWithinCanonicalDir } from "./platform-fs.js";
 
 declare const KULO_MACOS_CLEANUP_BINARY: string | undefined;
@@ -317,6 +317,34 @@ function collectAncestors(paths: readonly string[], predicate?: (ancestor: strin
     }
   }
   return result;
+}
+
+export function managedWriteProtectionAvailable(): boolean {
+  return process.platform === "darwin" ? fs.existsSync("/usr/bin/sandbox-exec")
+    : process.platform === "linux" && linuxSandboxAvailable();
+}
+
+// Check at execution time so a managed host can still start, inspect its
+// status and discuss/export proposals when isolation is unavailable.
+export function requireManagedWriteProtection(): void {
+  if (!managedWriteProtectionAvailable()) {
+    throw new Error("本机无法隔离 Kulo 程序和设置的写入，未执行。仍可讨论和导出修改建议。");
+  }
+}
+
+// Apply the same OS write boundary to direct tools, delegates and their
+// children. Keep trusted reads and ordinary project work available.
+export function protectAgentWrites(command: readonly string[], paths: readonly string[] = []): readonly string[] {
+  if (!paths.length || !managedWriteProtectionAvailable()) return command;
+  const managed = uniqueCanon(nativeProtectedPaths(paths));
+  const roots = managed.filter(p => !managed.some(other => p !== other && inside(p, other)));
+  if (process.platform === "linux") return linuxManagedCommand(command, roots);
+  const profile = [
+    "(version 1)", "(allow default)",
+    ...roots.map(p => `(deny file-write* (subpath ${quoted(p)}))`),
+    ...[...collectAncestors(roots)].map(p => `(deny file-write-unlink (literal ${quoted(p)}))`),
+  ].join("\n");
+  return ["/usr/bin/sandbox-exec", "-p", profile, ...command];
 }
 
 function seatbeltCommonTail(

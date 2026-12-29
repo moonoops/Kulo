@@ -6,6 +6,7 @@ export type ExecutionTrustMode = "trusted" | "sandboxed";
 export const NEW_INSTALL_EXECUTION_TRUST_MODE: ExecutionTrustMode = "trusted";
 export const LEGACY_MIGRATION_EXECUTION_TRUST_MODE: ExecutionTrustMode = "sandboxed";
 export const TRUSTED_HOST_EXECUTION_CAPABILITY = "trusted-host-v1" as const;
+export const MANAGED_FILE_WRITE_PROTECTION = "managed-file-write-protection-v1" as const;
 
 export const isExecutionTrustMode = (value: unknown): value is ExecutionTrustMode => value === "trusted" || value === "sandboxed";
 export const parseExecutionTrustMode = (value: unknown): ExecutionTrustMode | undefined => (isExecutionTrustMode(value) ? value : undefined);

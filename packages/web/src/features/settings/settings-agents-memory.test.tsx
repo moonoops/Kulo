@@ -219,9 +219,10 @@ describe("built-in memory settings", () => {
       enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null,
     };
     const built = ssr(<BuiltinMemorySection connected initialState={activeSt} />);
-    has(built, ["启用记忆", "跨话题检索历史对话", "RawRAG", "清除记忆"], ["历史摘要", "选择话题", "选择旧对话", "Hindsight"]);
+    has(built, ["启用记忆", "跨话题检索历史对话", "RawRAG", "清除记忆", "用户全局偏好（USER.md）", "编辑用户全局偏好"],
+      ["用户记忆", "<textarea", "历史摘要", "选择话题", "选择旧对话", "Hindsight"]);
     cnt(built, /role="switch"/g, 3);
-    cnt(built, /<button\b/g, 1);
+    cnt(built, /<button\b/g, 2);
     const enabledRawRag: P.RawRagStateView = {
       config: {
         enabled: true, revision: 2,

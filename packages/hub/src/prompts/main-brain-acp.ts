@@ -287,8 +287,8 @@ export function buildMainBrainStaticPrompt(
     : ctx.historyEnabled === false
     ? t("History search is off. Only saved notes via kulo_memory recall(query) and retain(safe facts only). Answer capability questions directly without claiming a lookup.",
       "历史检索关闭。仅可用 kulo_memory 的 recall(query) 查已存笔记、retain 存非敏感事实。只问能力直接回答，没查勿称查过。")
-    : t("Authorized history via kulo_memory only, no host memory. For capability alone answer directly without checking or claiming a lookup. For a recap of this chat use history_recent(limit=8) once if needed. Never guess keywords. For a topic use history_search(query=subject+clue). Full text via history_read(exact ref). ",
-      "仅用 kulo_memory 查授权原话。只问能力直接回答，勿查、勿称查过。回顾本会话近期内容缺上下文时只查一次 history_recent(limit=8)，不猜词。查特定内容用 history_search(query=主体和线索)，全文用 history_read(原样传 ref)。")
+    : t("Authorized history via kulo_memory only, no host memory. Capability alone: don't check or claim a lookup. Recap: history_recent(limit=8) once if needed. Check publication via conversation_facts, not missing quotes. Never guess keywords. For a topic use history_search(query=subject+clue). Full text via history_read(exact ref). ",
+      "仅用 kulo_memory 查授权原话。只问能力勿查、勿称查过。回顾用一次 history_recent(limit=8)，不猜词。是否发表看 conversation_facts，缺引文不能推断未答。查特定内容用 history_search(query=主体和线索)，全文用 history_read(原样传 ref)。")
     + (ctx.scoped
       ? t("Search only authorized history for gaps. Omit scope in private. Groups/items use scope=conversation. No private notes. Honor corrections and limits. Check speaker, cite originals, mark gaps. Never infer from live status.",
         "只查授权原话，搜索时私聊省略 scope，群聊和事项限 scope=conversation，禁用私人笔记。遵循更正和限制，缺证据才查。核对发言人，引用原话，说明缺口，勿用现态代历史。")
@@ -302,7 +302,8 @@ export function buildMainBrainStaticPrompt(
     ctx.speech && !ctx.scoped ? speechGuide(isEn, has("kulo_present") ? "external" : undefined) : "",
     has("kulo_present") && t("Files via kulo_present(action='publish_asset', asset_id=...); require published, no local paths.",
       "发文件用 kulo_present(publish_asset, asset_id)，须 published，禁本地路径。"),
-    tasks && !ctx.scoped && t('Devices/directories: kulo_tasks(action="environment").', '设备和目录查 kulo_tasks(action="environment")。'),
+    tasks && !ctx.scoped && t('Kulo, devices and directories: kulo_tasks(action="environment"). Check conversation for attempts. Explain faults and gaps. Hand off only sanitized repro, fix and checks. Kulo changes need user approval.',
+      '用 kulo_tasks(action="environment") 查 Kulo、设备和目录，conversation 查尝试。坦诚分析故障、假设与缺口。交接只给脱敏复现、改法和验法。改 Kulo 须本人批准。'),
     dispatch && t("Summarize privately. No originals, names, extra files or sharing prompts.",
       "私有连接自行提炼必要摘要，不传原文、人名、密钥和无关附件，不询问共享。"),
     dispatch && t("Pass scope/acceptance/files. Verify inline_delivery. Await [KULO_WORKER_RELAY] on background_running.",

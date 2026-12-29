@@ -20,6 +20,7 @@ export function computeChatScrollState(input: {
 export function useChatAutoScroll(
   opts: {
     scrollRef: RefObject<HTMLElement | null>;
+    streamKey?: string;
     nearBottomRef: MutableRefObject<boolean>;
     enabled?: boolean;
     skipRef?: MutableRefObject<boolean>;
@@ -28,7 +29,7 @@ export function useChatAutoScroll(
   },
   deps: DependencyList,
 ): void {
-  const { scrollRef, nearBottomRef, enabled = true, skipRef, scrollingToLatestRef, onDetach } = opts;
+  const { scrollRef, streamKey, nearBottomRef, enabled = true, skipRef, scrollingToLatestRef, onDetach } = opts;
   const rt = useRef({ enabled, onDetach });
   rt.current = { enabled, onDetach };
 
@@ -43,7 +44,9 @@ export function useChatAutoScroll(
     const el = enabled ? scrollRef.current : null;
     if (!el) return;
     let touchY: number | null = null;
-    let prevH = el.clientHeight;
+    // Delivery labels and other late content can grow without a new message or viewport resize.
+    const stream = streamKey === undefined ? null : el.firstElementChild;
+    let prevH = el.clientHeight, prevContentH = el.scrollHeight;
     const detach = () => {
       nearBottomRef.current = false;
       if (scrollingToLatestRef) scrollingToLatestRef.current = false;
@@ -65,14 +68,17 @@ export function useChatAutoScroll(
       [el, "touchcancel", clearTouch, opt],
     ]);
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => {
-      if (el.clientHeight === prevH) return;
-      prevH = el.clientHeight;
-      if (rt.current.enabled && nearBottomRef.current && !skipRef?.current) el.scrollTop = el.scrollHeight;
+      const height = el.clientHeight, contentHeight = el.scrollHeight;
+      if (height === prevH && contentHeight === prevContentH) return;
+      prevH = height;
+      prevContentH = contentHeight;
+      if (rt.current.enabled && nearBottomRef.current && !skipRef?.current) el.scrollTop = contentHeight;
     }) : undefined;
     observer?.observe(el);
+    if (stream) observer?.observe(stream);
     return () => {
       observer?.disconnect();
       unbind();
     };
-  }, [enabled, scrollRef, nearBottomRef, skipRef, scrollingToLatestRef]);
+  }, [enabled, scrollRef, streamKey, nearBottomRef, skipRef, scrollingToLatestRef]);
 }

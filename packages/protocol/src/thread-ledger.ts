@@ -48,12 +48,17 @@ const natural = (value: number | undefined): value is number =>
 
 /** Never let a missing or ambiguous control target fall through to the compatibility reply. */
 export function validWorkspaceTurns(live: LiveStreamState): boolean {
+  const text = (x: unknown) => typeof x === "string" && x.trim().length > 0;
+  const optional = (x: unknown) => x === undefined || typeof x === "string";
+  const source = (id?: number) => id === undefined || (natural(id) && id > 0);
+  const validFailure = (failure: LiveStreamState["runFailure"]) => failure === undefined ||
+    (failure && text(failure.reason) && optional(failure.detail) && optional(failure.provider)
+      && optional(failure.stage) && source(failure.sourceMessageId));
+  if (!validFailure(live.runFailure)) return false;
   const turns = live.workspaceTurns;
   if (turns === undefined) return true;
   if (!Array.isArray(turns)) return false;
   const seen = new Set<string>();
-  const text = (x: unknown) => typeof x === "string" && x.trim().length > 0;
-  const optional = (x: unknown) => x === undefined || typeof x === "string";
   return turns.every(turn => {
     if (!turn || !text(turn.workspaceTurnId) || turn.workspaceTurnId.length > 256 || /[\u0000-\u001f]/.test(turn.workspaceTurnId)
       || seen.has(turn.workspaceTurnId) || !text(turn.author?.id) || !text(turn.author.name)
@@ -62,10 +67,10 @@ export function validWorkspaceTurns(live: LiveStreamState): boolean {
       || !turn.activeTools.every(tool => tool && text(tool.callId) && text(tool.name) && optional(tool.outputTail))
       || (turn.runSeq !== undefined && !natural(turn.runSeq))
       || (turn.responseId !== undefined && !natural(turn.responseId))
-      || (turn.sourceMessageId !== undefined && (!natural(turn.sourceMessageId) || !turn.sourceMessageId))
+      || !source(turn.sourceMessageId)
       || !optional(turn.streamingText) || !optional(turn.streamingThinking) || !optional(turn.workId)
       || (turn.waitingFor !== undefined && !text(turn.waitingFor))
-      || (turn.runFailure && (!text(turn.runFailure.reason) || !optional(turn.runFailure.detail) || !optional(turn.runFailure.provider)))) return false;
+      || !validFailure(turn.runFailure)) return false;
     seen.add(turn.workspaceTurnId);
     return true;
   });

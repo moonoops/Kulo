@@ -86,10 +86,9 @@ export function TopicEditor(p: TopicEditorProps) {
   const item = !!parentId;
   const parentMembers = item ? parent?.collaboration?.members ?? ["kulo"] : undefined;
   const byId = new Map(agents.map(agent => [agent.id, agent]));
-  const enabled = parentMembers?.filter(id => byId.get(id)?.enabled !== false);
-  // A legacy group may have just one active member. Its items must stay within that group.
-  const inherited = enabled && enabled.length > 1 ? enabled.filter(id => byId.get(id)?.systemRole !== "orchestrator") : enabled;
-  const candidates = agents.filter(a => inherited ? inherited.includes(a.id) : isChatParticipant(a));
+  const candidates = agents.filter(a => isChatParticipant(a) && (!parentMembers || parentMembers.includes(a.id)));
+  // Preserve the parent's order. Never add an outsider or revive a hidden service as a fallback.
+  const inherited = parentMembers?.filter(key => candidates.some(a => a.id === key));
   const title = item ? id ? t("事项设置", "Item settings") : t("新建事项", "New item")
     : id ? t("话题设置", "Topic settings") : t("新建话题", "New topic");
   const [initial] = useState<TopicDraft>(() => {
@@ -140,6 +139,7 @@ export function TopicEditor(p: TopicEditorProps) {
     : missing ? t("找不到可编辑的话题。", "The topic is no longer available.")
     : stale ? t("话题已在其他窗口修改，请重新打开设置。", "The topic changed elsewhere. Reopen its settings.")
     : missingAgent ? t("成员列表已变更，请重新选择。", "Membership changed. Select members again.")
+    : !id && item && !candidates.length ? t("请先为所属话题添加一位可参与对话的成员。", "Add an active participant to the parent topic first.")
     : stranded && draft.members.length ? t(`请先给「${stranded.title}」保留一位成员。`, `Keep a member in “${stranded.title}” first.`)
     : undefined;
   const refresh = useAsyncAction(reload);

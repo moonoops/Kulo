@@ -33,7 +33,8 @@ export interface RecoveryFileEntry { path: string; kind: "file" | "symlink"; siz
 interface RecoveryManifestLineage { sourceCommit?: string; sourceTreeHash?: string; baseReleaseId?: string; customizationRevision?: string }
 interface RecoveryRuntimeSpec {
   platform: string; arch: string; nodeMajor: number; shellVersion: string; protocolVersion: number;
-  dataVersion: number; minDataVersion: number; maxDataVersion: number; runtimeEntry: string; webDir: string; checks: string[];
+  dataVersion: number; minDataVersion: number; maxDataVersion: number; storageFormat?: "protected-sqlite-v1";
+  runtimeEntry: string; webDir: string; checks: string[];
 }
 export interface RecoveryReleaseManifest extends RecoveryManifestLineage, RecoveryRuntimeSpec {
   formatVersion: 1; id: string; version: string; kind: RecoveryReleaseKind; files: RecoveryFileEntry[]; artifactHash: string;
@@ -47,6 +48,8 @@ export interface RecoveryReleaseIdentity extends Omit<RecoveryReleaseManifest, "
 export interface RecoveryReleaseRecord {
   id: string; root: string; manifest: RecoveryReleaseIdentity; managed: boolean; registeredAt: number;
   status: "baseline" | "staged" | "ready" | "failed"; bytes: number; startupInterruptions?: number;
+  /** Removed by an explicit rollback. Kept for manual selection, excluded from automatic recovery. */
+  withdrawnAt?: number;
 }
 export interface RecoveryLaunch {
   attemptId: string; releaseId: string; root: string; manifest: RecoveryReleaseIdentity;
@@ -57,9 +60,18 @@ export interface RecoveryTransaction {
   id: string; from?: string; target: string; phase: "prepared" | "activating" | "committed" | "reverted";
   startedAt: number; finishedAt?: number; error?: string;
 }
+/** Only the on-disk format declaration. It cannot prove that a backup or a database is healthy. */
+export interface RecoveryDataFormat {
+  status: "uninitialized" | "matched" | "missing" | "invalid" | "incompatible";
+  hostVersion: number;
+  diskVersion?: number;
+}
 export interface RecoveryInspection {
+  dataFormat: RecoveryDataFormat;
   formatVersion: 1; initialized: boolean; current: RecoveryReleaseRecord | null; pending: RecoveryReleaseRecord | null;
   baseline: RecoveryReleaseRecord | null; history: RecoveryReleaseRecord[]; releases: RecoveryReleaseRecord[];
   session: RecoverySession | null; transaction: RecoveryTransaction | null; warnings: string[];
+  /** Last recorded bundle swap. Runtime inventories are observations, never authority to update. */
+  lastDesktopReplacement?: { at: number; previous: string; target: string };
   protectedReleaseIds: string[]; storage: { managedBytes: number; budgetBytes: number };
 }

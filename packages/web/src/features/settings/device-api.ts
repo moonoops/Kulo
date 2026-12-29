@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { isPeerConnectionEndpoint as isPeer, isValidLocalSshAlias } from "@kulo/protocol";
+import { isPeerConnectionEndpoint as isPeer, isValidLocalSshAlias, isValidSshSourceDeviceId } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { deviceDisplayKind } from "../../components/device-identity";
 import { KuloApiError } from "../../kulo-api";
@@ -10,6 +10,9 @@ type S = AbortSignal;
 type Role = P.DeviceRoleTransition["targetRole"];
 type Dev = P.DeviceInterconnectionView;
 type Job = { job: P.DeviceSshOnboardingJob };
+type SshSelection = { alias: string; sshSourceDeviceId?: string };
+type SshFingerprint = { alias: string; hostname: string; port: number; fingerprint: string };
+type SshHosts = Pick<P.DeviceSshConfigHostsResponse, "sshSupported" | "unsupportedReason" | "hosts"> & { sshSourceDeviceId?: string };
 const B = "/api/devices";
 const M = "/api/mobile";
 const enc = encodeURIComponent;
@@ -120,10 +123,18 @@ export const deviceApi = {
   startSshJob: post<P.DeviceSshJobCreateRequest, Job & { deduplicated: boolean }>(`${B}/ssh/jobs`),
   listSshJobs: get<{ jobs: P.DeviceSshOnboardingJob[] }>(`${B}/ssh/jobs`),
   getSshJob: (id: string, signal?: S) => rest.get<Job>(`${B}/ssh/jobs/${enc(id)}`, { signal }),
-  cancelSshJob: (id: string) => rest.post<Job>(`${B}/ssh/jobs/${enc(id)}/cancel`, {}),
-  listLocalSshHosts: get<{ sshSupported: boolean; hosts: P.LocalSshConfigHost[] }>(`${B}/ssh/local-hosts`),
-  scanLocalSshHost: post<{ alias: string }, { alias: string; hostname: string; port: number; fingerprint: string }>(`${B}/ssh/local-hosts/scan`),
-  trustLocalSshHost: post<{ alias: string; fingerprint: string }, { alias: string; hostname: string; port: number; fingerprint: string }>(`${B}/ssh/local-hosts/trust`),
+  cancelSshJob: (id: string, signal?: S) => rest.post<Job>(`${B}/ssh/jobs/${enc(id)}/cancel`, {}, { signal }),
+  listLocalSshHosts: async (signal?: S, sshSourceDeviceId?: string) => {
+    const path = `${B}/ssh/local-hosts` + (sshSourceDeviceId ? `?sshSourceDeviceId=${enc(sshSourceDeviceId)}` : "");
+    const result = await rest.get<SshHosts>(path, { signal });
+    // An older Hub ignores the source parameter and returns its own aliases.
+    if (result.sshSourceDeviceId !== sshSourceDeviceId) {
+      throw new Error(t("请更新 Hub 后再使用其他设备的 SSH 配置。", "Update the Hub to use another device’s SSH config."));
+    }
+    return result;
+  },
+  scanLocalSshHost: post<SshSelection, SshFingerprint>(`${B}/ssh/local-hosts/scan`),
+  trustLocalSshHost: post<SshSelection & { fingerprint: string }, SshFingerprint>(`${B}/ssh/local-hosts/trust`),
   rename: (id: string, name: string) => rest.patch<Dev>(idUrl(id), { name }),
   remove: (id: string, force = false) => rest.del<void>(idUrl(id, force ? "?force=true" : "")),
   checkUpdates: () => rest.post<{ hubVersion: string; latestRelease?: P.HubLatestReleaseInfo; unconfigured?: boolean; view: Dev }>(`${B}/check-updates`, {}),
@@ -132,15 +143,18 @@ export const deviceApi = {
     transition("join", "joined", { input, force, ...(token && { token }) }, s, id).then(() => undefined),
   leave: (s?: S) => transition("leave", "hub", {}, s).then(() => undefined),
 };
-export function buildDeviceSshAddRequest(f: { connectionId?: string; sshConfigHost?: string; name: string; rootDir: string }): P.DeviceSshAddRequest {
+export function buildDeviceSshAddRequest(f: P.DeviceSshAddRequest & { name: string; rootDir: string }): P.DeviceSshAddRequest {
   const connectionId = f.connectionId?.trim() ?? "";
   const sshConfigHost = f.sshConfigHost?.trim() ?? "";
   if (!connectionId && !sshConfigHost) throw new Error(t("请选择 SSH 主机或已验证的 SSH 凭据。", "Select an SSH host or a verified SSH credential."));
+  if (connectionId && (sshConfigHost || f.sshSourceDeviceId !== undefined)) throw new Error(t("请仅选择一种 SSH 连接来源。", "Select a single SSH source."));
+  if (f.sshSourceDeviceId !== undefined && !isValidSshSourceDeviceId(f.sshSourceDeviceId)) throw new Error(t("无效的 SSH 来源设备。", "Invalid SSH source device."));
   if (connectionId && !/^connection-[a-f0-9-]{16,64}$/.test(connectionId)) throw new Error(t("请选择已验证的 SSH 凭据。", "Select a verified SSH credential."));
   if (sshConfigHost && !isValidLocalSshAlias(sshConfigHost)) throw new Error(t("无效的本机 SSH 主机名。", "Invalid local SSH host alias."));
   const name = f.name.trim();
   const rootDir = f.rootDir.trim();
-  return { ...(connectionId ? { connectionId } : { sshConfigHost }), ...(name && { name }), ...(rootDir && { rootDir }) };
+  return { ...(connectionId ? { connectionId } : { sshConfigHost }), ...(f.sshSourceDeviceId && { sshSourceDeviceId: f.sshSourceDeviceId }),
+    ...(name && { name }), ...(rootDir && { rootDir }) };
 }
 const ipv4 = (a: string) => {
   const p = /^\d{1,3}(\.\d{1,3}){3}$/.test(a) ? a.split(".").map(Number) : undefined;

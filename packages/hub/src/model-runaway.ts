@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type {
   Api, AssistantMessage, AssistantMessageEvent, Context as Request, Message, Model,
-  Models, ModelsApiStreamOptions, ModelsSimpleStreamOptions, Usage,
+  Models, ModelsApiStreamOptions, ModelsSimpleStreamOptions, ProviderResponse, Usage,
 } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import {
@@ -13,6 +13,8 @@ import { RunawayTrajectory, RunawayWindow, type RunawayObservation } from "@kulo
 import { createModelDeadline, MODEL_TIMEOUTS } from "@kulo/protocol";
 import { hasAmbientDeadline } from "./ambient-inference.js";
 import { modelFetch } from "./http-transport.js";
+import { contextFailure } from "./run-failure-stage.js";
+import { providerFailureProbe } from "./runtime-provider-failure.js";
 
 export { RunawayTrajectory, RunawayWindow, type RunawayObservation };
 
@@ -156,6 +158,19 @@ function guardStream(
   const lifetime = timer?.signal ?? parent!;
   let prior: Usage | undefined;
   let partial: Attempt | undefined;
+  let progress = false;
+  // Classify the transport from actual events, never from provider error text.
+  const classify = (message: AssistantMessage, timeout?: string, probe?: ReturnType<typeof providerFailureProbe>) => {
+    if (message.stopReason !== "error") return message;
+    const stage = contextFailure in message ? "context" : progress ? "model_stream"
+      : request.messages.at(-1)?.role === "toolResult" ? "continuation" : "model_start";
+    const signal = contextFailure in message
+      ? message[contextFailure] === "authority_changed" ? "authority_changed" : undefined
+      : probe?.signal(message);
+    const result = { ...message, kuloFailure: { stage, ...(timeout && { timeout }), ...(signal && { signal }) } };
+    Reflect.deleteProperty(result, contextFailure);
+    return result;
+  };
   // Some transports can finish a request after cancellation. Close the
   // consumer immediately and never let such a late event trigger recovery.
   const cancel = () => {
@@ -167,7 +182,7 @@ function guardStream(
       total_timeout: "本次模型生成已超过时限。",
     }[reason];
     const error = failure(model, "error", `[${reason}] ${detail}请重试。`);
-    finish(out, withInterruptedUsage(withInterruptedUsage(error, partial?.usage), prior));
+    finish(out, classify(withInterruptedUsage(withInterruptedUsage(error, partial?.usage), prior), reason));
   };
   if (lifetime.aborted) { cancel(); return out; }
   lifetime.addEventListener("abort", cancel, { once: true });
@@ -179,9 +194,14 @@ function guardStream(
       if (parent) guard.linkAttempt?.(parent, signal);
       const state = partial = new Attempt(out);
       const nativeTools = guard.nativeToolsEnabled?.(model);
+      const probe = providerFailureProbe(options?.fetch ?? modelFetch);
       const streamOptions = {
-        timeoutMs: MODEL_TIMEOUTS.totalMs, websocketConnectTimeoutMs: MODEL_TIMEOUTS.connectMs,
-        ...(model.api !== "bedrock-converse-stream" ? { fetch: modelFetch } : {}), ...options, signal,
+        timeoutMs: MODEL_TIMEOUTS.totalMs, websocketConnectTimeoutMs: MODEL_TIMEOUTS.connectMs, ...options, signal,
+        ...(model.api !== "bedrock-converse-stream" ? { fetch: probe.fetch } : {}),
+        onResponse: (response: ProviderResponse, chosen: Model<Api>) => {
+          probe.response(response.status);
+          return options?.onResponse?.(response, chosen);
+        },
       };
       const stream = method === "streamSimple"
         ? models.streamSimple(model, request, streamOptions as ModelsSimpleStreamOptions)
@@ -195,6 +215,7 @@ function guardStream(
           break;
         }
         if ((event.type === "thinking_delta" || event.type === "text_delta" || event.type === "toolcall_delta") && event.delta.length) {
+          progress = true;
           timer?.progress();
         }
         if (state.feed(event)) {
@@ -206,7 +227,7 @@ function guardStream(
       if (!runaway && !state.end()) {
         const message = terminal ?? await stream.result();
         lifetime.throwIfAborted();
-        return state.commit(withInterruptedUsage(message, prior));
+        return state.commit(classify(withInterruptedUsage(message, prior), undefined, probe));
       }
       child.abort();
       lifetime.throwIfAborted();
@@ -214,7 +235,7 @@ function guardStream(
       // summary calls, on the other hand, may already have spent a slot.
       if (attempt || state.published || options?.disableNativeTools || nativeTools) {
         const error = withInterruptedUsage(failure(model, "error", runawayMessage), state.usage);
-        return finish(out, withInterruptedUsage(error, prior));
+        return finish(out, classify(withInterruptedUsage(error, prior)));
       }
       prior = state.usage && { ...state.usage, cost: { ...state.usage.cost } };
     }
@@ -222,7 +243,7 @@ function guardStream(
     if (lifetime.aborted) return;
     const message = prior ? runawayMessage
       : error instanceof Error && guard.redact ? guard.redact(error.message) : "模型流异常中断。";
-    finish(out, withInterruptedUsage(failure(model, "error", message), prior));
+    finish(out, classify(withInterruptedUsage(failure(model, "error", message), prior)));
   }).finally(() => {
     timer?.dispose();
     lifetime.removeEventListener("abort", cancel);

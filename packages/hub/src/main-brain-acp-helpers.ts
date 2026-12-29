@@ -1,3 +1,5 @@
+import { externalReplyImages } from "./reply-images.js";
+import { formatMainBrainUserPrompt } from "./prompts/main-brain-acp.js";
 import type { Context } from "@earendil-works/chord/context";
 import type * as D from "@earendil-works/pi-durable";
 import type { MainBrainEffectiveCapabilityHints, MainBrainToolHandler } from "@kulo/env";
@@ -12,14 +14,48 @@ import { pickRunnerFallbackPermissionChoice, verifyCodexRun } from "./main-brain
 import { MainBrainScopeError } from "./main-brain-scope.js";
 import { syncNativeInputs } from "./native-input-cards.js";
 import type { KuloUiCards } from "./ui-cards.js";
+import { endExternal, type ExternalHandoff, type ExternalRecall } from "./conversation-links.js";
 
 export interface MainBrainEnqueueInput {
+  hasReply?: boolean;
+  handoffs?: ExternalHandoff[];
   carriedInputEntryIds?: number[];
   voiceReply?: import("./voice-delivery.js").VoiceReplyRoute;
   expectedProjectScope?: string | null; expectedAssistantRevision?: number; relayRequestId?: string;
   topicId: string; conversationId: number; inputEntryId?: number; promptText: string;
   attachments?: P.ExternalAgentInputAttachment[]; attachmentIds?: string[]; requestId?: string;
   whenBusy?: "steer" | "followUp"; receivedAt?: number; source?: ChatMessageSource; sourceDeviceId?: string;
+}
+
+export interface MainBrainPromptSource {
+  harness: D.Harness;
+  replyHistory?: import("./authorized-history-access.js").HistoryAccessDeps;
+  uploads?: DS.MainBrainUploadReader;
+  materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number,
+    assertActive?: () => Promise<void>, caps?: MainBrainEffectiveCapabilityHints) => Promise<P.ExternalAgentInputAttachment[]>;
+}
+
+export async function prepareExternalPrompt(
+  deps: MainBrainPromptSource,
+  envId: string, cid: number, envs: readonly P.EnvNodeDescriptor[], item: MainBrainEnqueueInput,
+  nextEpoch: () => number, redact: (text: string) => string, assertScope?: () => Promise<void>, caps?: MainBrainEffectiveCapabilityHints,
+) {
+  const { harness, uploads, replyHistory, materializeImageAttachments } = deps;
+  const read = () => externalReplyImages(harness, cid, item.inputEntryId, replyHistory, uploads);
+  const refs = item.hasReply && caps?.imageInput !== false && !item.attachments?.length ? await read() : [];
+  const ids = refs.length ? [...(item.attachmentIds ?? []), ...refs] : item.attachmentIds;
+  const atts = item.attachments?.length ? [...item.attachments]
+    : ids?.length && materializeImageAttachments ? await materializeImageAttachments(envId, cid, ids, nextEpoch(), assertScope, caps) : [];
+  if (refs.length && JSON.stringify(await read()) !== JSON.stringify(refs)) throw new MainBrainScopeError("引用图片的访问权限已变化。");
+  const matIds = new Set(atts.map(a => a.id).filter((id): id is string => Boolean(id)));
+  const attachmentContext = ids?.length ? DS.buildMainBrainAttachmentPromptContext({
+    uploads, attachmentIds: ids, materializedImageIds: matIds, materializedAttachments: atts, redact,
+  }) : "";
+  const prompt = formatMainBrainUserPrompt(item.promptText, {
+    receivedAt: item.receivedAt, source: item.source, sourceDeviceId: item.sourceDeviceId, envs, redact,
+    attachmentContext: refs.length ? "原消息引用材料的图片 ID：" + refs.join(", ") + "\n" + attachmentContext : attachmentContext,
+  });
+  return { atts, prompt };
 }
 
 export type MainBrainToolScope = Pick<
@@ -36,6 +72,8 @@ export interface MainBrainAuthorizedTurn {
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
   conversationId: number; topicId: string; inputEntryIds: number[]; envId: string; sourceDeviceId?: string;
   markPrivateHealth: () => void; assertScope?: () => Promise<void>;
+  observationSignal?: () => AbortSignal;
+  bindObservation?: (check: (tx: D.Tx) => Promise<void>) => Promise<void>;
 }
 
 export interface MainBrainSettingsSlice {
@@ -51,6 +89,7 @@ export interface MainBrainSettingsSlice {
 }
 
 export interface QueuedTurn extends MainBrainEnqueueInput {
+  carriedHandoffs?: ExternalHandoff[];
   turnId: string; resolveDone: () => void; carriedText?: string; carriedInputEntryIds?: number[];
   carriedPrivateHealth?: boolean; carriedDoneResolvers?: Array<() => void>; coalescedItems?: QueuedTurn[];
   carriedUsage?: DS.MainBrainReplyUsage;
@@ -58,6 +97,13 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
 }
 
 export interface ActiveTurn {
+  relayReceipt?: ReturnType<typeof import("./delivery-observation.js").externalReviewReceipt>;
+  resumedSessionId?: string;
+  checkObservation?: (tx: D.Tx) => Promise<void>;
+  modelObservation?: import("./runtime-observation.js").ModelObservation;
+  recall?: ExternalRecall;
+  handoffs?: ExternalHandoff[];
+  dispatchOnly?: boolean;
   voiceReply?: MainBrainEnqueueInput["voiceReply"];
   androidCalls?: AndroidCalls;
   workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[];
@@ -118,12 +164,23 @@ export const resolveAll = (item: QueuedTurn) => {
 export const drainSteers = (a: ActiveTurn) =>
   [...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0)].forEach(resolveAll);
 
-export function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
-  const added = s.inputEntryId && s.inputEntryId > 0 && !a.inputEntryIds.includes(s.inputEntryId) ? s.inputEntryId : undefined;
-  if (added !== undefined) a.inputEntryIds.push(added);
+export const isAutoTurnItem = (q: Pick<QueuedTurn, "relayRequestId" | "requestId" | "promptText">): boolean =>
+  Boolean(q.relayRequestId || q.requestId?.startsWith("kulo:") || q.promptText.trimStart().startsWith('{"type":"kulo.ui.action"'));
+
+export function turnInputs(items: QueuedTurn[]) {
+  return [...new Set(items.flatMap(s => [...(s.carriedInputEntryIds ?? []), s.inputEntryId])
+    .filter((id): id is number => Boolean(id && id > 0)))];
+}
+export function absorbMeta(a: ActiveTurn, s: QueuedTurn) {
+  const added = turnInputs([s]).filter(id => !a.inputEntryIds.includes(id));
+  const prior = a.sourceDeviceId;
+  a.inputEntryIds.push(...added);
   const dev = s.source?.deviceId ?? s.sourceDeviceId;
   if (dev) a.sourceDeviceId = dev;
-  return added;
+  return () => {
+    a.sourceDeviceId = prior;
+    a.inputEntryIds.splice(a.inputEntryIds.length - added.length, added.length);
+  };
 }
 
 export async function scanMainBrainDeltaEntries(input: {
@@ -656,4 +713,16 @@ export async function resolveExternalTurnPermissions(params: {
       if (!/no longer active|not found/i.test(msg)) handledPerms.delete(perm.id);
     }
   }
+}
+
+export function queuedHandoffs(q: QueuedTurn[]): ExternalHandoff[] {
+  return q.flatMap(item => [...(item.carriedHandoffs ?? []), ...(item.handoffs ?? []), ...queuedHandoffs(item.coalescedItems ?? [])]);
+}
+
+export async function closeExternalTurn(h: D.Harness, a: ActiveTurn, closed: boolean, unverifiedEffects: boolean, failed: boolean) {
+  a.handoffs?.push(...queuedHandoffs([...a.preLaunchSteers, ...a.deferredSteers]));
+  const reason = closed || unverifiedEffects ? "external_result_unknown"
+    : !failed ? "external_incomplete" : a.dispatched ? "external_failed" : "assistant_unavailable";
+  try { return await endExternal(h, a, a.cancelled && !closed ? "aborted" : reason); }
+  catch { console.warn("[KuloMainBrain] Could not close pending external inputs"); }
 }

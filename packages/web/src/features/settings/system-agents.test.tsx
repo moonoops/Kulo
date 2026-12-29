@@ -1,4 +1,5 @@
-import type { ExternalClientConnection, WorkspaceAgent } from "@kulo/protocol";
+import { EXTERNAL_AGENT_COMPLETION_CAPABILITY, type ExternalClientConnection, type WorkspaceAgent } from "@kulo/protocol";
+import { act } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { makeEnvNode, makeSettings, makeTopic } from "../../../test/helpers/fixtures";
@@ -58,6 +59,10 @@ const planner: WorkspaceAgent = { ...profile, id: "orchestrator", name: "管家"
 const reviewer: WorkspaceAgent = { ...profile, id: "evolver", name: "复盘", topicId: "review", avatar: "mini-astro", systemRole: "evolver", enabled: true };
 const ordinary: WorkspaceAgent = { ...profile, id: "custom", name: "Evolver", topicId: "created" };
 const off = { backgroundModel: { mode: "off", running: false, revision: 2 } };
+const revisions = { memberRevision: 5, backgroundRevision: 2, modelRevision: settings.blocks.model.revision, rolesRevision: settings.blocks.roles.revision };
+const combined = {
+  ...off, subconsciousModel: { ...revisions, primaryRevision: 5, assistant: null, consent: "pending" },
+};
 const all = [kulo, planner, reviewer, ordinary];
 const disabled = { ...reviewer, enabled: false };
 const context = (agents = all) => ({ agents, available: true, openTopic: vi.fn(), editAgent: vi.fn(), editTopic: vi.fn(), reload: vi.fn() });
@@ -68,7 +73,8 @@ async function open(agent: WorkspaceAgent, routes = {}, members = all, config = 
     "GET /api/providers": { providers: [] }, ["GET " + bg]: off, ["POST " + agentsPath]: agent,
     "GET /api/avatars/catalog": {}, "GET /api/devices": { currentDeviceId: "local" },
     "POST /api/external-clients/scan": { scannedAt: 1, devices: [], candidates: [] },
-    ...(agent.id === "kulo" ? {
+    ...(agent.id === "kulo" || agent.id === "orchestrator" ? {
+      "GET /api/settings": config,
       "GET /api/soul?lang=zh-CN": {
         file: "SOUL.md", content: "# SOUL.md\n", exists: false, configured: true,
         version: { directoryRevision: 1, sha256: null }, lastBackup: null,
@@ -78,8 +84,10 @@ async function open(agent: WorkspaceAgent, routes = {}, members = all, config = 
     ...routes,
   });
   const close = vi.fn();
-  const render = (view: typeof config, current = agent) => mount(<CollaborationContext.Provider value={context(members.map(a => a.id === agent.id ? current : a))}>
-    <AgentEditor id={agent.id} connected settings={view} envs={[makeEnvNode(), makeEnvNode({ id: "laptop", name: "Laptop" })]}
+  const render = (view: typeof config, current = agent, connected = true, laptop = makeEnvNode({
+    id: "laptop", name: "Laptop", capabilities: [EXTERNAL_AGENT_COMPLETION_CAPABILITY],
+  })) => mount(<CollaborationContext.Provider value={context(members.map(a => a.id === agent.id ? current : a))}>
+    <AgentEditor id={agent.id} connected={connected} settings={view} envs={[makeEnvNode({ kind: "local" }), laptop]}
       onSettingsUpdated={vi.fn()} onClose={close} />
   </CollaborationContext.Provider>);
   await render(config);
@@ -93,6 +101,17 @@ async function selectLaptop() {
 }
 
 describe("built-in specialist Agents", () => {
+  it("shows the saved primary and its follower in Kulo without exposing an extra built-in Agent", async () => {
+    const { writes } = await open(kulo, { ["GET " + bg]: combined });
+    expect(named("选择主模型").textContent).toContain("Direct Chat");
+    expect(named("选择潜意识模型").textContent).toContain("跟随主模型");
+    expect(named("选择潜意识模型").textContent).toContain("Direct Chat");
+    expect(qa('button[aria-haspopup="listbox"]').map(el => el.getAttribute("aria-label")))
+      .toEqual(["主模型思考强度", "潜意识模型思考强度"]);
+    expect(qa('.kulo-agent-model-grid [data-slot="label"] [aria-hidden="true"]').map(el => el.textContent))
+      .toEqual(["思考强度", "思考强度"]);
+    expect(writes()).toEqual([]);
+  });
   it("updates the default in a pristine editor when a shortcut finishes saving, and keeps a dirty draft", async () => {
     const { render } = await open(kulo);
     await render(settings, { ...kulo, revision: 6, assistant: { ...direct, thinkingLevel: "high" } });
@@ -103,9 +122,9 @@ describe("built-in specialist Agents", () => {
     expect(find("高", 'button[aria-haspopup="listbox"]')).toBeTruthy();
   });
 
-  it.each([kulo, planner, reviewer, ordinary])("saves a change of effort alone for $id without a background prompt", async agent => {
+  it.each([kulo, reviewer, ordinary])("saves a change of effort alone for $id without a background prompt", async agent => {
     const { writes } = await open({ ...agent, assistant: direct }, { "GET /api/settings": settings });
-    expect(find("默认思考强度", '[data-slot="label"]')).toBeTruthy();
+    expect(find(agent === kulo ? "思考强度" : "默认思考强度", '[data-slot="label"]')).toBeTruthy();
     await click("中", 'button[aria-haspopup="listbox"]');
     expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["关闭", "低", "中", "高"]);
     await click("高", '[role="option"]');
@@ -117,7 +136,7 @@ describe("built-in specialist Agents", () => {
     expect(writes()[0].body).not.toHaveProperty("allowBackgroundInference");
   });
 
-  it.each([planner, reviewer])("overrides and restores effort while $id follows Kulo's model", async agent => {
+  it.each([reviewer])("overrides and restores effort while $id follows Kulo's model", async agent => {
     const { writes } = await open(agent);
     await click("跟随 Kulo · 中", 'button[aria-haspopup="listbox"]');
     await click("低", '[role="option"]');
@@ -200,9 +219,9 @@ describe("built-in specialist Agents", () => {
     expect(reopened.writes()[0].body).toMatchObject({ assistant: { ...direct, defaultModel: "basic", thinkingLevel: "off" } });
   });
 
-  it.each([planner, reviewer])("keeps $id identifiable after rename and saves only editable fields", async agent => {
+  it.each([reviewer])("keeps $id identifiable after rename and saves only editable fields", async agent => {
     const { writes, close } = await open(agent);
-    expect(document.body.textContent).toContain(agent === planner ? "Orchestrator" : "Evolver");
+    expect(document.body.textContent).toContain("Evolver");
     expect(document.body.textContent).not.toMatch(/AGENT\.md|MEMORY\.md|内部角色描述|内部记忆|从旧角色导入/);
     expect(find("删除", "button")).toBeUndefined();
     expect(q('[role="switch"]')).toBeNull();
@@ -221,9 +240,10 @@ describe("built-in specialist Agents", () => {
   });
 
   it("never grants background use to a removed provider with the same model id", async () => {
-    const { writes } = await open({ ...planner, assistant: { ...direct, defaultProvider: "api-removed" } });
+    const { writes } = await open(kulo, { ["GET " + bg]: { ...combined, subconsciousModel: { ...combined.subconsciousModel,
+      assistant: { ...direct, defaultProvider: "api-removed" } } } });
     expect(document.body.textContent).toContain("不可用");
-    expect(find("允许后台推理", "button")).toBeUndefined();
+    expect(find("允许使用潜意识模型", "button")).toBeUndefined();
     expect(writes()).toEqual([]);
   });
 
@@ -241,7 +261,7 @@ describe("built-in specialist Agents", () => {
 
   it.each(["pi", "antigravity"])("offers a verified %s client for Kulo's own conversation", async kind => {
     const { writes } = await open(kulo, { "GET /api/settings": withPi }, all, withPi);
-    await click("选择模型");
+    await click("选择主模型");
     if (kind === "pi") await selectLaptop();
     else await click("Antigravity", '[role="row"]');
     expect(find("Bad model", '[role="option"]')).toBeUndefined();
@@ -252,20 +272,19 @@ describe("built-in specialist Agents", () => {
       : { clientId: "chosen", provider: "acp:antigravity", modelId: "G4" } } });
   });
 
-  it.each([kulo, planner, reviewer])("keeps a stale Pi model explicit until $id selects a valid model", async agent => {
+  it.each([kulo, reviewer])("keeps a stale Pi model explicit until $id selects a valid model", async agent => {
     const config = makeSettings({ externalClients: { local: { ...pi("local"),
       models: [{ id: "legacy", name: "Legacy" }, ...pi("local").models] } } });
     const { writes } = await open({ ...agent, assistant: piSelection("local", "medium", "legacy") }, {
       "GET /api/settings": config,
     }, all, config);
     expect(document.body.textContent).toContain("型号已失效 · legacy");
-    expect(find("允许后台推理", "button")).toBeUndefined();
+    expect(find("允许使用潜意识模型", "button")).toBeUndefined();
     expect(writes()).toEqual([]);
-    await click("选择模型");
+    await click(agent === kulo ? "选择主模型" : "选择模型");
     expect(find("Legacy", '[role="option"]')).toBeUndefined();
     await click("Pi Chat", '[role="option"]');
     await click("保存");
-    if (agent === planner) await click("仅用于对话", "button", q('[role="alertdialog"]'));
     expect(writes()[0].body).toMatchObject({ id: agent.id, assistant: piSelection("local") });
   });
 
@@ -284,202 +303,375 @@ describe("built-in specialist Agents", () => {
     expect(writes()[0].body).not.toHaveProperty("allowBackgroundInference");
   });
 
-  it.each([true, false])("requires a new decision when Orchestrator switches Pi devices (allow=%s)", async allow => {
-    const { writes } = await open({ ...planner, assistant: piSelection("local") }, {}, all, withPi);
-    await click("选择模型");
+  const comboPi = { ...combined, subconsciousModel: { ...combined.subconsciousModel, rolesRevision: 8 } };
+  const fixedPi = (device: string) => ({ ...comboPi, subconsciousModel: { ...comboPi.subconsciousModel, assistant: piSelection(device) } });
+  const active = { ...combined, backgroundModel: { mode: "kulo-provider", running: true, revision: 2 },
+    subconsciousModel: { ...combined.subconsciousModel, consent: "granted" } };
+  const changeModel = async (label: string, primary = false) => {
+    await click(primary ? "选择主模型" : "选择潜意识模型");
+    await click(label, '[role="option"]');
+  };
+  const decision = () => q('[role="alertdialog"]');
+  const effortTriggers = () => qa('button[aria-haspopup="listbox"]');
+
+  it.each([true, false])("confirms the exact Pi model and device before saving a subconscious-only edit (allow=%s)", async allow => {
+    const { writes } = await open(kulo, { ["GET " + bg]: fixedPi("local") }, all, withPi);
+    await click("选择潜意识模型");
+    expect(find("Antigravity", '[role="row"]')).toBeUndefined();
     await selectLaptop();
     await click("Pi Chat", '[role="option"]');
     await click("保存");
-    const dialog = q('[role="alertdialog"]');
+    const dialog = decision();
     expect(dialog.textContent).toContain("Laptop");
     expect(dialog.textContent).toContain(piModel);
     expect(dialog.textContent).toContain("发往云端");
-    const checkbox = q<HTMLInputElement>('input[type="checkbox"]', dialog);
-    expect(checkbox.checked).toBe(false);
-    if (allow) await dom.toggleInput(checkbox);
-    await click(allow ? "保存并允许" : "仅用于对话", "button", dialog);
-    expect(writes()[0].body).toMatchObject({ id: planner.id, assistant: piSelection("laptop"),
-      expectedRolesRevision: 8, expectedModelRevision: 1, allowBackgroundInference: allow });
+    expect(writes()).toEqual([]);
+    await click(allow ? "允许并保存" : "保存并暂停潜意识", "button", dialog);
+    expect(writes().map(c => c.body)).toEqual([{ id: kulo.id, revision: 5, subconsciousModel: {
+      ...revisions, rolesRevision: 8, assistant: piSelection("laptop"), consent: allow ? "grant" : "pause",
+    } }]);
   });
 
-  it("confirms a different Pi model on the same device, but keeps existing consent for an effort-only edit", async () => {
-    const pinned = { ...planner, assistant: piSelection("laptop") };
-    const { writes } = await open(pinned, {}, all, withPi);
-    await click("选择模型");
-    await click("Pi Fast", '[role="option"]');
+  it("confirms a different Pi model on the same device, keeping consent when only its effort changes", async () => {
+    const pinned = { ["GET " + bg]: fixedPi("laptop") };
+    const { writes } = await open(kulo, pinned, all, withPi);
+    await changeModel("Pi Fast");
     await click("保存");
-    await click("仅用于对话", "button", q('[role="alertdialog"]'));
-    expect(writes()[0].body).toMatchObject({ assistant: piSelection("laptop", "medium", "hosted/fast"), allowBackgroundInference: false });
+    await click("保存并暂停潜意识", "button", decision());
+    expect(writes()[0].body).toMatchObject({ subconsciousModel: {
+      assistant: piSelection("laptop", "medium", "hosted/fast"), consent: "pause",
+    } });
     await dom.cleanup();
-    const edit = await open(pinned, {}, all, withPi);
-    await click("中", 'button[aria-haspopup="listbox"]');
+    const edit = await open(kulo, pinned, all, withPi);
+    await press(effortTriggers()[1]);
     await click("高", '[role="option"]');
     await click("保存");
-    expect(edit.writes()[0].body).toMatchObject({ assistant: piSelection("laptop", "high"), expectedRolesRevision: 8 });
-    expect(edit.writes()[0].body).not.toHaveProperty("allowBackgroundInference");
+    expect(edit.writes()[0].body).toEqual({ id: "kulo", revision: 5, subconsciousModel: {
+      ...revisions, rolesRevision: 8, assistant: piSelection("laptop", "high"),
+    } });
   });
 
-  it("allows granting background inference only to the pinned Pi connection", async () => {
-    const { writes } = await open({ ...planner, assistant: piSelection("laptop") }, {}, all, withPi);
-    await click("允许后台推理");
-    const dialog = q('[role="alertdialog"]');
-    expect(dialog.textContent).toContain("Laptop");
-    await click("允许", "button", dialog);
-    expect(writes()[0].body).toMatchObject({ allowBackgroundInference: true, expectedRolesRevision: 8 });
+  it("can grant only the exact pinned Pi connection, with its original client revision", async () => {
+    const { writes } = await open(kulo, { ["GET " + bg]: fixedPi("laptop") }, all, withPi);
+    await click("允许使用潜意识模型");
+    expect(decision().textContent).toContain("Laptop");
+    await click("允许并保存", "button", decision());
+    expect(writes()[0].body).toMatchObject({ subconsciousModel: { assistant: piSelection("laptop"), consent: "grant", rolesRevision: 8 } });
     expect(writes()[0].body).not.toHaveProperty("assistant");
     await dom.cleanup();
-    await open({ ...planner, assistant: piSelection("expired") }, {}, all, withPi);
+    await open(kulo, { ["GET " + bg]: fixedPi("expired") }, all, withPi);
     expect(document.body.textContent).toContain("连接已失效");
-    expect(find("允许后台推理", "button")).toBeUndefined();
+    expect(find("允许使用潜意识模型", "button")).toBeUndefined();
   });
 
-  it("sends the Pi connection revision seen at confirmation even if the roster changes", async () => {
-    const { writes, render } = await open({ ...planner, assistant: piSelection("laptop") }, {
-      ["POST " + agentsPath]: () => Response.json({ code: "collaboration_changed", error: "Conflict" }, { status: 409 }),
-    }, all, withPi);
-    await click("允许后台推理");
+  it("does not authorize a replacement Pi installation when connections change under an open confirmation", async () => {
+    const { writes, render } = await open(kulo, { ["GET " + bg]: fixedPi("laptop") }, all, withPi);
+    await click("允许使用潜意识模型");
     await render(makeSettings({ ...withPi, blocks: { ...withPi.blocks, roles: { revision: 9 } } }));
-    await click("允许", "button", q('[role="alertdialog"]'));
-    expect(writes()[0].body).toMatchObject({ allowBackgroundInference: true, expectedRolesRevision: 8 });
-    expect(named("允许后台推理").hasAttribute("disabled")).toBe(true);
+    expect(named("允许并保存", "button", decision()).hasAttribute("disabled")).toBe(true);
+    await click("取消", "button", decision());
     expect(named("重新加载")).toBeTruthy();
+    expect(writes()).toEqual([]);
   });
 
-  it("opens the specialist editor for an existing Pi without inheriting Kulo's external account", async () => {
+  it("redirects a legacy planner deep link to Kulo and follows the saved Pi, without granting anything", async () => {
     const { workspaceComposerSetup } = await import("../collaboration/workspace");
     const topic = makeTopic({ id: planner.topicId, collaboration: { kind: "direct", members: [planner.id], revision: 2 } });
     const team = context([{ ...kulo, assistant: piSelection("local") }, planner]);
-    const config = makeSettings({ externalClients: withPi.externalClients, blocks: { model: {
-      value: { ...withPi.blocks.model.value, defaultModel: "", gatewayDisabled: true },
-    } } });
     const openModels = vi.fn();
-    workspaceComposerSetup(topic, team, undefined, config, openModels).onConfigure?.();
-    expect(team.editAgent).toHaveBeenCalledWith(planner.id);
+    workspaceComposerSetup(topic, team, undefined, withPi, openModels).onConfigure?.();
+    expect(team.editAgent).toHaveBeenCalledWith("kulo");
     expect(openModels).not.toHaveBeenCalled();
-    await open(planner, {}, team.agents, config);
-    expect(find("允许后台推理", "button")).toBeUndefined();
-    await click("选择模型");
-    expect(named("跟随 Kulo")).toBeTruthy();
+    const { writes } = await open(planner, { ["GET " + bg]: comboPi }, team.agents, withPi);
+    expect(dom.field("名称").value).toBe("Kulo");
+    expect(named("选择潜意识模型").textContent).toContain("跟随主模型 · Pi Chat");
+    expect(document.getElementById(named("选择潜意识模型").getAttribute("aria-describedby")!)?.textContent).toContain("Pi · Local Mac · Pi Chat");
+    await click("选择潜意识模型");
+    expect(named("跟随主模型")).toBeTruthy();
     expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Pi Chat"]);
     await selectLaptop();
     expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Pi Chat", "Pi Fast"]);
+    expect(writes()).toEqual([]);
   });
 
-  it.each([true, false])("requires an explicit background decision (allow=%s) on a model change", async allow => {
-    const { writes } = await open(planner);
-    await click("选择模型");
-    await click("Quick Chat", '[role="option"]');
+  it.each([true, false])("uses one confirmed write for primary changes and the current follower (allow=%s)", async allow => {
+    const { writes, close } = await open(kulo, { ["GET " + bg]: active });
+    await changeModel("Quick Chat", true);
+    expect(named("选择潜意识模型").textContent).toContain("Quick Chat");
     await click("保存");
-    const dialog = q('[role="alertdialog"]');
-    expect(dialog.textContent).toContain("发往云端");
-    expect(dialog.textContent).toContain("gpt-mini");
+    expect(decision().textContent).toContain("发往云端");
+    expect(decision().textContent).toContain("gpt-mini");
     expect(writes()).toEqual([]);
-    const checkbox = q<HTMLInputElement>('input[type="checkbox"]', dialog);
-    expect(checkbox.checked).toBe(false);
-    if (allow) await dom.toggleInput(checkbox);
-    await click(allow ? "保存并允许" : "仅用于对话", "button", dialog);
-    expect(writes().map(c => c.body)).toEqual([{
-      id: planner.id, revision: 5, name: planner.name, avatar: planner.avatar,
-      assistant: { ...direct, defaultModel: "gpt-mini" }, allowBackgroundInference: allow,
-      expectedModelRevision: settings.blocks.model.revision,
-    }]);
-  });
-
-  it.each([true, false])("can grant or pause background inference without rebinding the model (allow=%s)", async allow => {
-    const { writes } = await open(planner, { ["GET " + bg]: allow ? off : {
-      backgroundModel: { mode: "kulo-provider", running: true, revision: 12 },
-    } });
-    const title = allow ? "允许后台推理" : "暂停后台推理";
-    await click(title);
-    await click("取消", "button", q('[role="alertdialog"]'));
-    expect(writes()).toEqual([]);
-    await click(title);
-    await click(allow ? "允许" : "暂停", "button", q('[role="alertdialog"]'));
-    expect(writes().map(c => c.body)).toEqual([{
-      id: planner.id, revision: 5, name: planner.name, avatar: planner.avatar, allowBackgroundInference: allow,
-      ...(allow && { expectedModelRevision: settings.blocks.model.revision }),
-    }]);
-  });
-
-  it("requires fresh confirmation if the model endpoint changed while the decision was open", async () => {
-    const changed = Response.json({ code: "collaboration_changed", error: "Conflict" }, { status: 409 });
-    const { writes, close } = await open(planner, {
-      ["POST " + agentsPath]: () => changed,
-      ["GET " + agentsPath]: [kulo, { ...planner, revision: 6, name: "新名称" }],
-      "GET /api/settings": settings,
-    });
-    await click("允许后台推理");
-    await click("允许", "button", q('[role="alertdialog"]'));
+    await click("取消", "button", decision());
+    expect(named("选择主模型").textContent).toContain("Quick Chat");
+    expect(named("选择潜意识模型").textContent).toContain("Quick Chat");
     expect(close).not.toHaveBeenCalled();
-    expect(named("允许后台推理").hasAttribute("disabled")).toBe(true);
-    await click("重新加载");
-    expect(dom.field("名称").value).toBe("新名称");
-    expect(writes()).toHaveLength(1);
-    expect(q('[role="alertdialog"]')).toBeNull();
+    await click("保存");
+    await click(allow ? "允许并保存" : "保存并暂停潜意识", "button", decision());
+    expect(writes().map(c => c.body)).toEqual([expect.objectContaining({
+      id: kulo.id, revision: 5, assistant: { ...direct, defaultModel: "gpt-mini" },
+      subconsciousModel: { ...revisions, assistant: null, thinkingLevelOverride: null, consent: allow ? "grant" : "pause" },
+    })]);
+    expect(close).toHaveBeenCalledOnce();
   });
 
-  it("blocks an ambiguous model switch after a read failure, without blocking a rename", async () => {
+  it.each([true, false])("can grant or pause a follower without resending profile fields (allow=%s)", async allow => {
+    const { writes } = await open(kulo, { ["GET " + bg]: allow ? combined : active });
+    const title = allow ? "允许使用潜意识模型" : "暂停潜意识模型";
+    await click(title);
+    await click("取消", "button", decision());
+    expect(writes()).toEqual([]);
+    await click(title);
+    await click(allow ? "允许并保存" : "暂停", "button", decision());
+    expect(writes().map(c => c.body)).toEqual([{
+      id: "kulo", revision: 5,
+      subconsciousModel: { ...revisions, assistant: null, thinkingLevelOverride: null, consent: allow ? "grant" : "pause" },
+    }]);
+  });
+
+  it("keeps the selected model when pinning the same destination and does not change it on a primary edit", async () => {
+    const { writes } = await open(kulo, { ["GET " + bg]: active });
+    await changeModel("Direct Chat");
+    expect(named("选择潜意识模型").textContent).not.toContain("跟随");
+    await changeModel("Quick Chat", true);
+    expect(named("选择潜意识模型").textContent).toContain("Direct Chat");
+    await click("保存");
+    expect(decision()).toBeNull();
+    expect(writes().map(c => c.body)).toEqual([expect.objectContaining({
+      id: "kulo", assistant: { ...direct, defaultModel: "gpt-mini" }, subconsciousModel: { ...revisions, assistant: direct },
+    })]);
+  });
+
+  it("preserves explicit thinking effort for a follower until the user restores inheritance", async () => {
+    const { writes } = await open(kulo, { ["GET " + bg]: active });
+    await press(effortTriggers()[1]);
+    await click("低", '[role="option"]');
+    await press(effortTriggers()[0]);
+    await click("高", '[role="option"]');
+    expect(effortTriggers().map(el => el.textContent)).toEqual(["高", "低"]);
+    await click("保存");
+    expect(writes()[0].body).toMatchObject({ assistant: { ...direct, thinkingLevel: "high" },
+      subconsciousModel: { ...revisions, assistant: null, thinkingLevelOverride: "low" } });
+    expect(writes()[0].body?.subconsciousModel).not.toHaveProperty("consent");
+    await dom.cleanup();
+    const reopened = await open(kulo, { ["GET " + bg]: { ...active, subconsciousModel: {
+      ...active.subconsciousModel, thinkingLevelOverride: "low",
+    } } });
+    await press(effortTriggers()[1]);
+    await click("跟随主模型 · 中", '[role="option"]');
+    await click("保存");
+    expect(reopened.writes()[0].body).toEqual({ id: "kulo", revision: 5,
+      subconsciousModel: { ...revisions, assistant: null, thinkingLevelOverride: null } });
+  });
+
+  it("requires explicit correction when a new primary no longer supports the follower's chosen effort", async () => {
+    const config = makeSettings({ blocks: { model: { value: { ...settings.blocks.model.value,
+      gatewayModels: [...settings.blocks.model.value.gatewayModels!, { id: "basic", name: "Basic", reasoning: false }],
+    } } } });
+    const { writes } = await open(kulo, { ["GET " + bg]: { ...active, subconsciousModel: {
+      ...active.subconsciousModel, thinkingLevelOverride: "low",
+    } } }, all, config);
+    await changeModel("Basic", true);
+    expect(document.body.textContent).toContain("原思考强度不适用于此模型");
+    expect(named("保存").hasAttribute("disabled")).toBe(true);
+    await press(effortTriggers()[1]);
+    await click("跟随主模型 · 关闭", '[role="option"]');
+    expect(effortTriggers()).toHaveLength(1);
+    await click("保存");
+    await click("允许并保存", "button", decision());
+    expect(writes()[0].body).toMatchObject({
+      assistant: { ...direct, defaultModel: "basic", thinkingLevel: "off" },
+      subconsciousModel: { ...revisions, assistant: null, thinkingLevelOverride: null, consent: "grant" },
+    });
+  });
+
+  it("keeps both edits through a disconnect and never resends consent on a refresh failure", async () => {
+    let offline = true;
+    const { writes, render, close } = await open(kulo, {
+      ["GET " + bg]: combined,
+      "GET /api/settings": () => offline ? Response.json({ error: "Offline" }, { status: 503 }) : settings,
+    });
+    await fill("名称", "新名字");
+    await changeModel("Quick Chat");
+    await render(settings, kulo, false);
+    expect(named("保存").hasAttribute("disabled")).toBe(true);
+    await render(settings);
+    expect(dom.field("名称").value).toBe("新名字");
+    expect(named("选择潜意识模型").textContent).toContain("Quick Chat");
+    await click("保存");
+    await click("允许并保存", "button", decision());
+    expect(close).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("已保存 Agent");
+    offline = false;
+    await click("重试");
+    expect(writes()).toHaveLength(1);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("prevents using an offline or unsupported Pi while preserving a follower's source", async () => {
+    const owner = { ...kulo, assistant: piSelection("laptop") };
+    const { writes, render } = await open(owner, { ["GET " + bg]: comboPi }, all, withPi);
+    await render(withPi, owner, true, makeEnvNode({ id: "laptop", name: "Laptop", online: false }));
+    expect(document.body.textContent).toContain("所选设备离线");
+    expect(named("选择潜意识模型").textContent).toContain("跟随主模型 · Pi Chat");
+    expect(find("允许使用潜意识模型", "button")).toBeUndefined();
+    await render(withPi, owner, true, makeEnvNode({ id: "laptop", name: "Laptop" }));
+    expect(document.body.textContent).toContain("请更新所选设备");
+    expect(find("允许使用潜意识模型", "button")).toBeUndefined();
+    await render(withPi, owner);
+    expect(named("允许使用潜意识模型")).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("does not turn an explicit pause into a new prompt on primary changes", async () => {
+    const { writes } = await open(kulo, { ["GET " + bg]: { ...combined, subconsciousModel: {
+      ...combined.subconsciousModel, consent: "declined",
+    } } });
+    expect(named("允许使用潜意识模型").textContent).toBe("恢复");
+    await changeModel("Quick Chat", true);
+    await click("保存");
+    expect(decision()).toBeNull();
+    expect(writes()[0].body).not.toHaveProperty("subconsciousModel");
+  });
+
+  it("preserves both draft rows until explicit reload after a stale model approval", async () => {
+    let latest = combined;
+    const { writes, close } = await open(kulo, {
+      ["GET " + bg]: () => latest,
+      ["POST " + agentsPath]: () => Response.json({ code: "collaboration_changed", error: "Conflict" }, { status: 409 }),
+      ["GET " + agentsPath]: [{ ...kulo, revision: 6, name: "新名称" }, planner],
+    });
+    await fill("名称", "我的新名称");
+    await changeModel("Quick Chat");
+    await click("保存");
+    await click("允许并保存", "button", decision());
+    expect(close).not.toHaveBeenCalled();
+    expect(dom.field("名称").value).toBe("我的新名称");
+    expect(named("选择潜意识模型").textContent).toContain("Quick Chat");
+    expect(named("保存").hasAttribute("disabled")).toBe(true);
+    latest = { ...combined, subconsciousModel: { ...combined.subconsciousModel, primaryRevision: 6 } };
+    await click("重新加载");
+    await click("重新加载", "button", decision());
+    expect(dom.field("名称").value).toBe("新名称");
+    expect(named("选择潜意识模型").textContent).toContain("Direct Chat");
+    expect(writes()).toHaveLength(1);
+    expect(decision()).toBeNull();
+  });
+
+  const managed = (revision: number, running = true) => ({
+    backgroundModel: { engine: "ollama", modelId: "local-model", mode: running ? "local-managed" : "off", running, revision },
+    subconsciousModel: { ...combined.subconsciousModel, managed: true, backgroundRevision: revision },
+  });
+  it("allows independent changes and retries a failed read before replacing a managed model", async () => {
     const read = vi.fn().mockReturnValueOnce(Response.json({ error: "未能读取原配置" }, { status: 503 }))
-      .mockReturnValueOnce({ backgroundModel: { mode: "local-managed", engine: "ollama", modelId: "local", running: true, revision: 10 } });
-    const { writes } = await open(planner, { ["GET " + bg]: read });
+      .mockReturnValue(managed(10));
+    const { writes } = await open(kulo, { ["GET " + bg]: read });
     await fill("名称", "新名称");
     expect(named("保存").hasAttribute("disabled")).toBe(false);
-    await click("选择模型");
-    await click("Quick Chat", '[role="option"]');
-    expect(named("保存").hasAttribute("disabled")).toBe(true);
+    expect(find("选择潜意识模型", "button")).toBeUndefined();
+    await changeModel("Quick Chat", true);
+    expect(named("保存").hasAttribute("disabled")).toBe(false);
     await click("重试");
+    await changeModel("Quick Chat");
     await click("保存");
-    expect(q('[role="alertdialog"]').textContent).toContain("保存后将停止原托管模型");
+    expect(decision().textContent).toContain("保存后将停止并替换原托管模型");
     expect(writes()).toEqual([]);
   });
 
   it("keeps the previous managed model after stopping and rechecks its revision on a conflict", async () => {
-    const old = { engine: "ollama", modelId: "local-model" };
-    const active = { backgroundModel: { ...old, mode: "local-managed", running: true, revision: 8 } };
-    const stopped = { backgroundModel: { ...old, mode: "off", running: false, revision: 9 } };
-    const { writes } = await open(planner, {
-      ["GET " + bg]: active,
-      ["POST " + bg]: vi.fn().mockReturnValueOnce(stopped).mockReturnValueOnce(Response.json({ error: "conflict" }, { status: 409 })),
+    let current = managed(8);
+    const { writes } = await open(kulo, {
+      ["GET " + bg]: () => current,
+      ["POST " + bg]: () => {
+        if (current.backgroundModel.running) return current = managed(9, false);
+        current = managed(10);
+        return Response.json({ error: "conflict" }, { status: 409 });
+      },
     });
     expect(writes()).toEqual([]);
-    expect(find("允许后台推理", "button")).toBeUndefined();
+    expect(find("允许使用潜意识模型", "button")).toBeUndefined();
     await click("停止");
-    await click("允许后台推理");
-    expect(q('[role="alertdialog"]').textContent).toContain("替换原托管配置");
-    await click("取消", "button", q('[role="alertdialog"]'));
     await click("重新启动");
     expect(writes().map(c => c.body)).toEqual([
       { mode: "off", expectedRevision: 8 },
-      { mode: "local-managed", ...old, confirmed: true, expectedRevision: 9 },
+      { mode: "local-managed", engine: "ollama", modelId: "local-model", confirmed: true, expectedRevision: 9 },
     ]);
     expect(document.body.textContent).toContain("模型已在其他窗口更新");
     expect(named("停止")).toBeTruthy();
   });
 
-  it("keeps direct chat setup scoped to the current specialist, including an external-only Kulo", async () => {
-    const { workspaceComposerSetup } = await import("../collaboration/workspace");
-    const topic = makeTopic({ id: planner.topicId, collaboration: { kind: "direct", members: [planner.id], revision: 2 } });
-    const external: WorkspaceAgent = { ...kulo, assistant: { defaultModel: "", thinkingLevel: "off",
-      mainBrain: { provider: "acp:antigravity", clientId: "chosen", modelId: "G4", thinkingLevel: "off" } } };
-    const team = context([external, planner]);
-    const openModels = vi.fn();
-    const empty = makeSettings({ blocks: { model: { value: { ...settings.blocks.model.value, defaultModel: "" } } } });
-    workspaceComposerSetup(topic, team, undefined, empty, openModels).onConfigure?.();
-    expect(openModels).toHaveBeenCalledOnce();
-    expect(team.editAgent).not.toHaveBeenCalled();
-    expect(workspaceComposerSetup(topic, team, undefined, settings, openModels)).toEqual({});
-    expect(workspaceComposerSetup(topic, context([kulo, planner]), undefined, empty, openModels)).toEqual({});
-    const bound = context([external, { ...planner, assistant: direct }]);
-    expect(workspaceComposerSetup(topic, bound, undefined, empty, openModels)).toEqual({});
-    const { writes } = await open({ ...planner, assistant: direct }, {}, team.agents, empty);
-    await click("选择模型");
-    await click("跟随 Kulo");
+  it("leaves the primary editable and keeps cancel available during a deployment", async () => {
+    const view = managed(8);
+    const { writes } = await open(kulo, { ["GET " + bg]: { ...view, backgroundModel: {
+      ...view.backgroundModel, job: { status: "running", operation: "deploy" },
+    } }, ["POST " + bg]: off });
+    expect(named("选择潜意识模型").hasAttribute("disabled")).toBe(true);
+    expect(named("选择主模型").hasAttribute("disabled")).toBe(false);
+    await changeModel("Quick Chat", true);
+    expect(named("保存").hasAttribute("disabled")).toBe(false);
+    await click("取消并停止");
+    expect(writes().map(c => c.body)).toEqual([{ mode: "off", expectedRevision: 8 }]);
+  });
+
+  it("can cancel a restart in this editor while its long-running POST is still pending", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let finish: ((reply: unknown) => void) | undefined;
+    const stopped = managed(11, false);
+    const { writes } = await open(kulo, {
+      ["GET " + bg]: () => finish ? { ...stopped, backgroundModel: {
+        ...stopped.backgroundModel, job: { status: "running", operation: "deploy" },
+      } } : stopped,
+      ["POST " + bg]: (body: { mode: string }) => {
+        if (body.mode === "local-managed") return new Promise(resolve => { finish = resolve; });
+        finish?.(stopped);
+        finish = undefined;
+        return stopped;
+      },
+    });
+    await click("重新启动");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(named("选择主模型").hasAttribute("disabled")).toBe(false);
+    expect(named("选择潜意识模型").hasAttribute("disabled")).toBe(true);
+    await click("取消并停止");
+    expect(writes().map(c => c.body)).toEqual([
+      { mode: "local-managed", engine: "ollama", modelId: "local-model", confirmed: true, expectedRevision: 11 },
+      { mode: "off", expectedRevision: 11 },
+    ]);
+    expect(named("重新启动").hasAttribute("disabled")).toBe(false);
+  });
+
+  it.each(["legacy", "forbidden"])("saves the primary on its own for a %s connection without a second write", async kind => {
+    const { writes } = await open(kulo, { ["GET " + bg]: kind === "legacy" ? off : { ...combined, canManageHub: false } });
+    expect(document.body.textContent).toContain(kind === "legacy" ? "升级 Hub" : "没有管理潜意识模型的权限");
+    await changeModel("Quick Chat", true);
     await click("保存");
-    const dialog = q('[role="alertdialog"]');
-    expect(dialog.textContent).toContain("没有可跟随的直连模型");
-    expect(q('[role="checkbox"]', dialog)).toBeNull();
-    await click("保存", "button", dialog);
-    expect(writes()[0]?.body).toMatchObject({ assistant: null, allowBackgroundInference: false });
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0].body).not.toHaveProperty("subconsciousModel");
+    expect(writes()[0].body).toMatchObject({ id: kulo.id, assistant: { ...direct, defaultModel: "gpt-mini" } });
+  });
+
+  it("pauses an unsupported follower without silently using the old direct model or editing a pinned one", async () => {
+    const external: WorkspaceAgent = { ...kulo, assistant: { defaultModel: "", thinkingLevel: "medium",
+      mainBrain: { provider: "acp:antigravity", clientId: "chosen", modelId: "G4", thinkingLevel: "medium" } } };
+    const { writes } = await open(external, { ["GET " + bg]: combined });
+    expect(named("选择潜意识模型").textContent).not.toContain("Direct Chat");
+    expect(document.body.textContent).toContain("Antigravity 暂不支持");
+    await click("选择潜意识模型");
+    expect(named("跟随主模型").hasAttribute("disabled")).toBe(true);
+    expect(find("Antigravity", '[role="row"]')).toBeUndefined();
+    await click("Quick Chat", '[role="option"]');
+    await click("保存");
+    await click("允许并保存", "button", decision());
+    expect(writes()[0].body).toEqual({ id: "kulo", revision: 5,
+      subconsciousModel: { ...revisions, assistant: { ...direct, defaultModel: "gpt-mini" }, consent: "grant" } });
+    await dom.cleanup();
+    const pinned = await open(external, { ["GET " + bg]: { ...active, subconsciousModel: { ...active.subconsciousModel, assistant: direct } } });
+    expect(named("选择潜意识模型").textContent).toContain("Direct Chat");
+    await click("选择主模型");
+    await press(q('[aria-label="API 与订阅"] [role="row"]'));
+    await click("Quick Chat", '[role="option"]');
+    await click("保存");
+    expect(pinned.writes()[0].body).not.toHaveProperty("subconsciousModel");
   });
 
   it("keeps stale drafts, group mentions and attachments from reaching disabled targets", async () => {
@@ -506,10 +698,10 @@ describe("built-in specialist Agents", () => {
     </CollaborationContext.Provider>);
     const table = named("Agent", '[role="grid"]');
     expect(qa('[role="columnheader"]', table).map(cell => cell.textContent)).toEqual(["名称", "模型", "启用", "操作"]);
-    expect(qa('[role="rowheader"]', table).map(cell => cell.textContent)).toEqual(["Kulo", "管家", "复盘", "Agent 2", "Agent 10", "Evolver"]);
+    expect(qa('[role="rowheader"]', table).map(cell => cell.textContent)).toEqual(["Kulo", "复盘", "Agent 2", "Agent 10", "Evolver"]);
     const rows = qa("tbody tr", table);
     expect(rows.map(row => row.children[1].textContent)).toEqual([
-      expect.stringContaining("Direct Chat"), "跟随 Kulo", "跟随 Kulo", "未选择", "未选择", "未选择",
+      expect.stringContaining("Direct Chat"), "跟随 Kulo", "未选择", "未选择", "未选择",
     ]);
     expect(rows.map((row, index) => {
       const input = q<HTMLInputElement>('[role="switch"]', row.children[2]);
@@ -520,13 +712,12 @@ describe("built-in specialist Agents", () => {
       };
     })).toEqual([
       { index: 0, checked: true, disabled: true },
-      { index: 1, checked: true, disabled: true },
-      { index: 2, checked: false, disabled: false },
+      { index: 1, checked: false, disabled: false },
+      { index: 2, checked: true, disabled: false },
       { index: 3, checked: true, disabled: false },
       { index: 4, checked: true, disabled: false },
-      { index: 5, checked: true, disabled: false },
     ]);
-    expect(named("设置 Evolver", "button", table).closest("td")).toBe(rows[5].children[3]);
+    expect(named("设置 Evolver", "button", table).closest("td")).toBe(rows[4].children[3]);
     await click("设置 Evolver");
     expect(ctx.editAgent).toHaveBeenCalledExactlyOnceWith(ordinary.id);
     expect(ctx.agents).toEqual(original);
@@ -541,13 +732,12 @@ describe("built-in specialist Agents", () => {
     </CollaborationContext.Provider>);
     const list = named("Agent", '[role="grid"]');
     const switches = qa<HTMLInputElement>('[role="switch"]', list);
-    expect(switches).toHaveLength(all.length);
+    expect(switches).toHaveLength(all.length - 1);
+    expect(find("管家 始终启用", "label", list)).toBeUndefined();
     for (const sw of switches) expect(sw.closest("button")).toBeNull();
-    for (const label of ["Kulo 始终启用", "管家 始终启用"]) {
-      const input = named(label, "label", list).querySelector<HTMLInputElement>('input[role="switch"]')!;
-      expect(input.checked).toBe(true);
-      expect(input.disabled).toBe(true);
-    }
+    const input = named("Kulo 始终启用", "label", list).querySelector<HTMLInputElement>('input[role="switch"]')!;
+    expect(input.checked).toBe(true);
+    expect(input.disabled).toBe(true);
     const evolverSwitch = named("启用 复盘", "label", list).querySelector<HTMLInputElement>('input[role="switch"]')!;
     expect(evolverSwitch.checked).toBe(true);
     expect(evolverSwitch.disabled).toBe(false);
@@ -576,7 +766,7 @@ describe("built-in specialist Agents", () => {
     ]);
   });
 
-  it.each([kulo, planner, reviewer, ordinary])("shows SOUL.md before AGENT.md only for Kulo and omits legacy navigation for $id", async agent => {
+  it.each([kulo, reviewer, ordinary])("shows SOUL.md before AGENT.md only for Kulo and omits legacy navigation for $id", async agent => {
     catalog.setScope("specialist-" + ++scenario);
     const defaultSoul = "# SOUL.md\n\n_You're not a chatbot. You're becoming someone._\n";
     const calls = mockHttp({

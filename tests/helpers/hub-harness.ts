@@ -12,7 +12,7 @@ import {
   type ToolResultMessage, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { startKuloHubServer, type KuloHub, type KuloHubServer } from "@kulo/hub";
-import { resolveHubConfig, type KuloHubConfigOverrides } from "../../packages/hub/src/config.js";
+import type { KuloHubConfigOverrides } from "../../packages/hub/src/config.js";
 import type { KuloHubInitOptions } from "../../packages/hub/src/hub.js";
 import type { KuloHubServerOptions } from "../../packages/hub/src/server.js";
 import { KuloStateDoc } from "../../packages/hub/src/state.js";
@@ -95,7 +95,7 @@ export function contentText(content: unknown): string {
 }
 
 export function extractSystemText(ctx: TranscriptContext): string {
-  const head = typeof ctx.systemPrompt === "string" ? ctx.systemPrompt : "";
+  const head = "systemPrompt" in ctx && typeof ctx.systemPrompt === "string" ? ctx.systemPrompt : "";
   const rest = ctx.messages
     .filter((m) => m.role === "system")
     .flatMap((m) => {
@@ -217,7 +217,7 @@ export function createScriptedModels(options: ScriptedModelsOptions = {}) {
 export function createHubApiClient(baseUrl: string, defaultToken = HUB_TEST_ADMIN_TOKEN) {
   const request = async <T = unknown>(method: string, pathname: string, opts: HubApiRequestOptions = {}) => {
     const token = opts.token === undefined ? defaultToken : opts.token;
-    const contentHeader = opts.binary
+    const contentHeader: Record<string, string> = opts.binary
       ? { "content-type": "application/octet-stream" }
       : opts.body !== undefined ? { "content-type": "application/json" } : {};
     const headers: Record<string, string> = {
@@ -290,7 +290,6 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
       identityDir,
       localEnvRoot,
       enableLocalEnv,
-      memory: { ...resolveHubConfig({ stateDir }).memory, enabled: false, ...options.config?.memory },
       model: {
         baseUrl: "http://127.0.0.1/v1",
         apiMode: "openai-completions",

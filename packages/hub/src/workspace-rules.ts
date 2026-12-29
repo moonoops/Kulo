@@ -10,6 +10,13 @@ export function invalid(message = "请检查填写的内容。"): never {
   throw new KuloHttpError(400, "invalid_collaboration", message);
 }
 
+export function agentRefreshFailed(cause: unknown): never {
+  throw new KuloHttpError(409, "agent_saved_refresh_failed",
+    "Agent 已保存，但运行状态刷新失败。请重新打开设置核对，必要时重启中枢，无需再次授权。", {
+      details: { saved: true }, cause,
+    });
+}
+
 export function checkRevision(expected: unknown, current: number | undefined) {
   if (expected !== (current ?? 0) && !(current === undefined && expected === undefined)) {
     throw new KuloHttpError(409, "collaboration_changed", "内容已更改，请刷新后重试。");
@@ -40,7 +47,7 @@ export function workspaceTopic(st: KuloDurableState, id: unknown) {
   return t;
 }
 
-export function workspaceMembers(raw: unknown, st: KuloDurableState, parent?: P.TopicSummary) {
+export function workspaceMembers(raw: unknown, st: KuloDurableState, parent?: P.TopicSummary, previous?: P.TopicCollaboration) {
   if (!Array.isArray(raw) || !raw.length || raw.length > 32 || new Set(raw).size !== raw.length) {
     invalid("请选择 1 到 32 位不同的成员。");
   }
@@ -48,6 +55,7 @@ export function workspaceMembers(raw: unknown, st: KuloDurableState, parent?: P.
   return raw.map((id: unknown) => {
     if (typeof id !== "string" || (id !== "kulo" && !own(st.workspaceAgents, id))) invalid("成员不存在。");
     if (allowed && !allowed.includes(id)) invalid("事项成员必须是话题成员。");
+    if (id === "orchestrator" && !previous?.members.includes(id)) invalid("内置计划管理服务不能作为新成员加入话题或事项。");
     return id;
   });
 }

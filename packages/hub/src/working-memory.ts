@@ -36,7 +36,10 @@ export interface WorkingMemoryRecord {
   createdAt: number; updatedAt: number;
 }
 export interface ConversationMemoryCursor {
+  flushChecks?: import("./background-observation.js").FlushCheck[];
+  flushUnsettled?: boolean;
   lastFlushedEntryId: number; lastFlushedCharOffset?: number; lastObservedCompactionHeadId?: number;
+  flushAttemptKey?: string; flushPaused?: "input_length" | "output_length" | "too_many_items" | "invalid_effort" | "attempt_limit";
   lastFlushedAt?: number; consecutiveFlushFailures?: number; nextFlushEligibleAt?: number;
   lastIdleAttemptTailId?: number; nextIdleEligibleAt?: number; pendingTargetMaxEntryId?: number;
   pendingObservedCompactionHeadId?: number; pendingTrigger?: "compaction" | "archive"; needsBaselineRefresh?: boolean;
@@ -496,6 +499,7 @@ function pruneBuckets(
     for (const cid of affected) {
       const k = String(cid), cur = doc.cursors[k] ?? { lastFlushedEntryId: 0 };
       cur.needsBaselineRefresh = true;
+      delete cur.flushChecks;
       doc.cursors[k] = cur;
     }
     return { removedRecords: removed, flaggedConversationIds: [...affected] };

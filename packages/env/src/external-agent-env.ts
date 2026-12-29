@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { isBlockedCustomAcpExecutableName, isBundledClaudeSdkExecutable, type ExecutionTrustMode, type ExternalAgentKind } from "@kulo/protocol";
 import { ACP_FLAVORS, acpReadableSkillSubdirs, getAcpFlavor, isSensitiveCredentialFilename } from "./external-agent-acp.js";
 import { CTRL_RE, nativeAgentPipe, type ExternalAgentPipeFactory } from "./external-agent-rpc.js";
-import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath } from "./isolation.js";
+import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath, protectAgentWrites } from "./isolation.js";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
 import {
@@ -166,7 +166,7 @@ export function nativeAgentEnvironment(kind?: ExternalAgentKind, options?: Nativ
   return stripBlockedEnv(filtered);
 }
 
-export function managedNativeProcess(o: { executable: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; controlRoot: string; projectId?: string }) {
+export function managedNativeProcess(o: { executable: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; controlRoot: string; projectId?: string; coreProtectedPaths?: readonly string[] }) {
   fs.mkdirSync(o.controlRoot, { recursive: true, mode: 0o700 });
   const control = fs.mkdtempSync(path.join(o.controlRoot, "kulo-worker-control-"));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-worker-native-"));
@@ -175,7 +175,8 @@ export function managedNativeProcess(o: { executable: string; args: string[]; cw
     workspaceDir: o.cwd, projectId: o.projectId, temporaryDir: tmpDir, cleanupModel: "process-group",
   }), { mode: 0o600 });
   const env = stripBlockedEnv(o.env), spec = resolveCrossPlatformSpawn(o.executable, o.args, { env });
-  const cmd = supervisedCommand([spec.command, ...spec.args], control, undefined, { windowsVerbatimArguments: spec.windowsVerbatimArguments });
+  const executable = protectAgentWrites([spec.command, ...spec.args], [...(o.coreProtectedPaths ?? []), o.controlRoot]);
+  const cmd = supervisedCommand(executable, control, undefined, { windowsVerbatimArguments: spec.windowsVerbatimArguments });
   const child = spawn(cmd[0]!, cmd.slice(1), { cwd: o.cwd, env, stdio: "pipe", windowsHide: true });
   let exitedDone = false, killTimer: NodeJS.Timeout | undefined;
   const destroyIo = () => {
@@ -218,11 +219,11 @@ export function managedNativeProcess(o: { executable: string; args: string[]; cw
 }
 
 export function createExternalPipeFactory(o: {
-  controlRoot: string; projectId?: string; kind?: ExternalAgentKind; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
+  controlRoot: string; projectId?: string; coreProtectedPaths?: readonly string[]; kind?: ExternalAgentKind; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
 }): ExternalAgentPipeFactory {
   return async (spec) => {
     const m = managedNativeProcess({
-      executable: spec.executable, args: spec.args, cwd: spec.cwd, controlRoot: o.controlRoot, projectId: o.projectId,
+      executable: spec.executable, args: spec.args, cwd: spec.cwd, controlRoot: o.controlRoot, projectId: o.projectId, coreProtectedPaths: o.coreProtectedPaths,
       env: { ...nativeAgentEnvironment(o.kind, { trustMode: o.trustMode, blockedEnvNames: o.blockedEnvNames }), ...spec.env },
     });
     m.child.stdout.on("data", spec.onStdout); m.child.stderr.on("data", spec.onStderr);

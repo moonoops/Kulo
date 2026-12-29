@@ -282,6 +282,10 @@ describe("packaged release identity, recovery runtime, links, broker, and CLI dr
     await rej(verifyRelease(app, before, { full: true }), "版本文件");
     const fin = await finalizePackagedRelease(app, runtime, opts);
     const full = readReleaseManifest(app);
+    expect(before).not.toHaveProperty("storageFormat");
+    for (const sealed of [fin, full, readReleaseIdentity(app)]) {
+      expect(sealed).toMatchObject({ storageFormat: "protected-sqlite-v1" });
+    }
     eq([
       fin.id !== before.id, full.id, readReleaseIdentity(app).id,
       full.files.find((e) => e.path === "package.json")?.sha256,

@@ -9,6 +9,7 @@ import { useUserProfilePreferences } from "../../components/user-profile-prefere
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useVoiceWorkspace } from "../voice/voice-context";
+import { useCollaboration } from "../collaboration/context";
 import { bubbleActionEvents } from "./bubble-meta";
 import { listenAll, useClipboardCopy } from "./message-motion";
 import "./chat-ui.css";
@@ -195,6 +196,8 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
 }) {
   useI18n();
   const voice = useVoiceWorkspace();
+  const { discussionAction } = useCollaboration();
+  const discussion = onReply && showFooter ? discussionAction?.(item) : undefined;
   const root = useRef<HTMLDivElement>(null);
   const selRef = useRef("");
   const [error, setError] = useState("");
@@ -235,6 +238,8 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
         {bar && (onQuote || canSide) && typeof document !== "undefined" && createPortal(
           <div className="kulo-selection-quote-bar" data-placement={bar.placement} role="toolbar" aria-label={tr("引用选中内容", "Quote selection")} style={{ top: bar.top, left: bar.left }} onPointerDown={(e) => e.preventDefault()}>
             {onQuote && <Button size="sm" variant="secondary" aria-label={tr("引用选中文本", "Quote selected text")} onPress={() => useSel(onQuote)}>{tr("引用", "Quote")}</Button>}
+            {discussion && item.role === "assistant" && <Button size="sm" variant="secondary"
+              onPress={() => useSel(discussion.open)}>{discussion.label}</Button>}
             {canSide && onSideQuestion && (
               <Button size="sm" variant="secondary" aria-label={tr("支线追问选中文本", "Ask side question about selected text")} onPress={() => useSel((quoteSnippet) => onSideQuestion({ quoteSnippet, ...(item.id > 0 ? { sourceMessageId: item.id } : {}) }))}>
                 {tr("支线追问", "Side question")}
@@ -274,6 +279,8 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
                     if (r) onReply(r);
                   }}>{tr("回复", "Reply")}</Button>
                 )}
+                {discussion && <Button size="sm" variant="ghost" className="kulo-message-action"
+                  onPress={() => discussion.open(selRef.current)}>{discussion.label}</Button>}
                 {(error || speech?.error) && <span className="kulo-message-action-error" role="status">{error || speech?.error}</span>}
               </div>
             )}

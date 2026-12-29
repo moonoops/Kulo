@@ -40,9 +40,13 @@ export function ids(values: string[] | undefined, limit: number) {
   return [...new Set(values)];
 }
 export function scopeFor(input: EvolverInput, appId: string): EvolverScope {
+  if (input.maxCostUSD !== undefined) throw error("当前连接无法保证金额封顶。未启动实验，请保留原预算要求。");
+  const total = input.maxTotalCalls === undefined ? undefined : intIn(input.maxTotalCalls, 0, 4, Number.MAX_SAFE_INTEGER);
+  const perRound = intIn(input.maxCalls, 14, 4, 2 * MAX_CASES + 2);
   return {
     appId, days: intIn(input.days, 30, 1, 3650),
-    maxCalls: intIn(input.maxCalls, 14, 4, 2 * MAX_CASES + 2),
+    maxCalls: Math.min(perRound, total ?? perRound),
+    ...(total !== undefined && input.action === "schedule" ? { maxTotalCalls: total } : {}),
     timeoutSeconds: intIn(input.timeoutSeconds, MODEL_TIMEOUTS.totalMs / 1_000, 5, 600),
   };
 }
@@ -148,7 +152,7 @@ const incorrect = ({ row, expected }: Case) => {
 };
 export function selectCases(
   rows: readonly SorterHistoryEntry[], doc: EvolverState, assistant: Readonly<AssistantDurableState>,
-  scope: EvolverScope, now: number, model: string,
+  scope: EvolverScope, now: number, model: string, pinnedTrial = false,
 ) {
   const eligible = rows.flatMap(row => {
     if (row.digest.appId !== scope.appId || row.digest.createdAt < now - DAY * scope.days || row.digest.createdAt > now ||
@@ -162,7 +166,7 @@ export function selectCases(
   const first = labelled.find(c => incorrect(c) && seen.has(c.ref.group)) ?? labelled.find(incorrect);
   if (!first) return [];
   const selected: Sample[] = [];
-  const maxCases = Math.floor((scope.maxCalls - 2) / 2);
+  const maxCases = Math.min(MAX_CASES, Math.floor((scope.maxCalls - (pinnedTrial ? 1 : 2)) / 2));
   const take = (item: Case | undefined, split: Sample["split"]) => {
     if (!item || selected.length >= maxCases || selected.some(other => other.digestId === item.ref.digestId)) return;
     selected.push({ ...item.ref, split });

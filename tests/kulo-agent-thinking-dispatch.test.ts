@@ -2,6 +2,7 @@ import { SpecialistModels } from "../packages/hub/src/specialist-models.js";
 import { expect, it } from "vitest";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { sendAndWait, waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
@@ -56,8 +57,8 @@ it("sends independent effort levels on the same model in direct and group chats,
   const orchestrator = await ws.saveAgent({ ...planner, assistant: assistant("low") });
   const evolver = await ws.saveAgent({ ...reviewer, assistant: assistant("deep") });
   const coder = await ws.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: assistant("medium") });
-  const members = [root, orchestrator, evolver, coder];
-  const group = await ws.saveTopic({ title: "Team", members: members.map(m => m.id) });
+  const members = [root, evolver, coder];
+  const group = await legacyPlanTopic(hub, "Team", [root, orchestrator, evolver, coder].map(m => m.id));
 
   const check = async (topicId: string, ...levels: string[]) => {
     const start = requests.length;
@@ -74,7 +75,7 @@ it("sends independent effort levels on the same model in direct and group chats,
   await check(orchestrator.topicId, "low");
   await check(evolver.topicId, "xhigh");
   await check(coder.topicId, "medium");
-  await check(group.id, "high", "low", "xhigh", "medium");
+  await check(group.id, "high", "xhigh", "medium");
   await ws.saveAgent({ ...root, assistant: assistant("low") });
   await ws.saveAgent({ ...orchestrator, assistant: assistant("high") });
   await ws.saveAgent({ ...evolver, assistant: assistant("off") });
@@ -83,7 +84,7 @@ it("sends independent effort levels on the same model in direct and group chats,
   await check(orchestrator.topicId, "high");
   await check(evolver.topicId, "none");
   await check(coder.topicId, "xhigh");
-  await check(group.id, "low", "high", "none", "xhigh");
+  await check(group.id, "low", "none", "xhigh");
 });
 
 it("uses the assigned member's effort for delegated execution and Kulo's effort for the final relay", async () => {
@@ -100,7 +101,7 @@ it("uses the assigned member's effort for delegated execution and Kulo's effort 
   expect(requests.at(-1)).toEqual({ model: defaultModel, effort: "low", worker: false });
 });
 
-it("sends the three Agent efforts for review and uses the current Orchestrator effort on live background calls", async () => {
+it("sends three role-specific efforts for review and uses the configured subconscious effort on live background calls", async () => {
   const { hub, requests } = await setup();
   const ws = hub.collaboration;
   const initial = (await ws.listAgents())[0]!;

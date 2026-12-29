@@ -10,6 +10,7 @@ import type { TicketRecord, WorkerReportRecord } from "@kulo/protocol";
 import { optStr, reqStr, strEnum, textToolResult, toolErrorResult, toolObj } from "./core/tool-helpers.js";
 import { asRecord, compact } from "./core/validation.js";
 import { checkedExecutionPath, executionFileInfo } from "./execution-files.js";
+import { memberRequestId, memberResponse, type MemberRequests } from "./member-observation.js";
 import type { KuloProjects } from "./projects.js";
 import { containsToolOverflowMarker, spillOversizedReport } from "./report-overflow.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
@@ -27,6 +28,7 @@ import { splitShellArgs } from "./worker-permission-policy.js";
 
 type Ticket = Readonly<TicketRecord>;
 type MemberExecutionOptions = {
+  requests?: MemberRequests;
   harness(): Harness;
   projects(): KuloProjects;
   connections?: ConnectionToolController;
@@ -39,8 +41,14 @@ type MemberExecutionOptions = {
   notifyTickets(): void;
 };
 
-// The restart gate looks for this durable request, including runs interrupted during tool calls.
-export const memberRequestId = (t: Ticket) => `kulo:worker-run:${t.id}:${t.runEpoch}`;
+export { memberRequestId };
+
+// The worker has already taken its input snapshot. A later, accepted steer
+// belongs to the next generation, before any more calls from this one.
+export function pendingMemberGuidance(t: Ticket) {
+  return !!(t.memberExecution && !t.externalExecution && t.status === "running"
+    && !t.waiting && t.wakePending && t.resumePrompt);
+}
 
 // A blocked report on a running ticket would let the wait reconciler park
 // it before delivery. Persist the tool receipt privately until the scheduler
@@ -148,7 +156,7 @@ export function memberToolNames(t: Ticket, sandboxed: boolean) {
 }
 
 const denied = "本轮任务、成员或目录授权已变更，已停止执行。";
-class MemberExpired extends Error { constructor() { super(denied); } }
+class MemberExpired extends Error { constructor(message = denied) { super(message); } }
 async function activeMember(tx: Tx, cid: ConversationId, opts: MemberExecutionOptions) {
   const state = await tx.doc(S.KuloStateDoc);
   const id = state.conversationToTicket[String(cid)];
@@ -157,6 +165,7 @@ async function activeMember(tx: Tx, cid: ConversationId, opts: MemberExecutionOp
     || t.status !== "running" || t.waiting || t.cleanupPending || !state.slots.holders.includes(t.id)
     || (t.workspaceStaging?.mode === "staged" && !S.getActiveStagedCwd(t))
     || opts.ticketAgentBlock(t) || !await isWorkerRelayOriginCurrent(tx, t)) throw new MemberExpired();
+  if (pendingMemberGuidance(t)) throw new MemberExpired("已收到新的补充要求，旧步骤已停止。");
   const input = await tx.submissionByRequest(cid, memberRequestId(t));
   const live = (await tx.doc(LiveDoc, cid)).run;
   const pending = await tx.doc(MemberReportDoc, cid);
@@ -168,7 +177,7 @@ async function activeMember(tx: Tx, cid: ConversationId, opts: MemberExecutionOp
 
 export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
   const rejected = (err: unknown) => err instanceof MemberExpired
-    ? textToolResult(denied, { isError: true, control: { terminate: true } })
+    ? textToolResult(err.message, { isError: true, control: { terminate: true } })
     : toolErrorResult(opts.redact(err instanceof Error ? err.message : denied));
   async function check(api: ToolExecutionApi, ctx: Context, name: string) {
     ctx.abortSignal?.throwIfAborted();
@@ -395,8 +404,12 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
       beforeRequest: async ({ messages }, api, ctx) => {
         try {
           const preview = await opts.harness().commit(async tx => {
-            const { t, live } = await activeMember(tx, api.conversationId, opts);
+            const { t, live, input } = await activeMember(tx, api.conversationId, opts);
             if (live.taskId !== api.taskId || opts.connectionScopeCurrent?.(t) === false) throw new MemberExpired();
+            if (ctx.abortSignal && t.originTopicId === "root" && !t.projectId && t.memberExecution?.scope === "private"
+                && t.memberExecution.sourceEntryId && !t.schedule && !t.parentTicketId) {
+              opts.requests?.set(ctx.abortSignal, { task: +api.taskId, admission: +input.id });
+            }
             return t.memberExecution?.previewOnly === true;
           }, ctx);
           if (!preview) {
@@ -421,6 +434,19 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           }
           return { messages: [] };
         }
+      },
+      afterResponse: async (answer, api, ctx) => {
+        if (!ctx.abortSignal || !opts.requests) return;
+        const save = memberResponse(opts.requests, ctx.abortSignal, +api.taskId, answer);
+        if (!save) return;
+        await opts.harness().commit(async tx => {
+          const state = await tx.doc(S.KuloStateDoc);
+          const id = state.conversationToTicket[String(api.conversationId)];
+          const t = id && state.tickets[id];
+          if (t && t.workerConversationId === +api.conversationId && t.status === "running" && !t.externalExecution) {
+            await save(tx, api.conversationId, memberRequestId(t));
+          }
+        }, ctx);
       },
     })],
     wraps: ["read", "write", "edit", "bash", "kulo_tool_output_read", "kulo_publish_asset", ...connections.map(t => t.name)].map(wrap),

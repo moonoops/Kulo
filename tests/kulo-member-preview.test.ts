@@ -223,7 +223,7 @@ describe("member text previews", () => {
     expect(t.scratchDir).toBeTruthy();
     expect(existsSync(join(fx.workspaceDir, "result.txt"))).toBe(false);
     await expect(fx.hub.steerTicket({ ticketId: t.id, commandId: "preview-steer", text: "现在只预览，不写文件。" }))
-      .rejects.toMatchObject({ code: "member_preview_required" });
+      .rejects.toMatchObject({ code: "member_preview_required", message: expect.stringContaining("此操作不会停止原任务") });
   });
 
   it.skipIf(!sandbox)("can still modify a staged copy and submit a file when both were requested", async () => {

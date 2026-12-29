@@ -337,7 +337,7 @@ export async function createHubWsHub(
           await (msg.type === "settings.assistant.select" ? sa.selectConversation(msg.topicId, msg.expectedTopicId, reqId) : sa.deleteConversation(msg.topicId, msg.expectedTopicId, reqId));
         } else if (msg.type === "settings.assistant.action") {
           reqSa(msg.clientId);
-          await sa.decide(msg.actionId, msg.decision, msg.clientId, msg.error, msg.expectedTopicId);
+          await sa.decide(msg.actionId, msg.decision, msg.clientId, msg.error, msg.expectedTopicId, principal);
         } else if (msg.type === "chat.retry") {
           const targetTopic = msg.topicId || selection.topicId;
           noteTopicClient(targetTopic);

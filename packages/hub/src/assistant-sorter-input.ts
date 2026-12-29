@@ -6,16 +6,19 @@ import {
   buildSorterSystemPrompt, deriveMatterSituationKey, normalizeSorterDisposition,
   parseSorterOutput, type SorterParsedResult,
 } from "./assistant-state.js";
+import { safeSliceEnd } from "./rawrag-chunker.js";
 import { compact } from "./core/validation.js";
 
 export const MAX_SORTER_PROMPT_EVENTS = 12;
 export const SORTER_MAX_TOKENS = 600;
 export function sorterEventText(events: readonly StoredAssistantEvent[]) {
   const fmt = (ev: StoredAssistantEvent) => compact({
-    app: ev.appLabel, appId: ev.appId, sender: (ev.sender ?? ev.title).slice(0, 256), subtitle: ev.subtitle, direction: ev.direction,
+    app: ev.appLabel, appId: ev.appId, sender: (ev.sender ?? ev.title).slice(0, safeSliceEnd(ev.sender ?? ev.title, 256)),
+    senderTruncated: (ev.sender ?? ev.title).length > 256 || undefined, subtitle: ev.subtitle, direction: ev.direction,
     mentionsMe: ev.messageMeta?.mentionsMe || undefined, mentionsAll: ev.messageMeta?.mentionsAll || undefined,
     mutedChat: ev.messageMeta?.mutedChat || undefined, messagePosition: ev.messageMeta?.messagePosition,
-    body: ev.body.slice(0, 600), at: new Date(ev.occurredAt).toISOString(),
+    body: ev.body.slice(0, safeSliceEnd(ev.body, 600)), bodyTruncated: ev.body.length > 600 || undefined,
+    at: new Date(ev.occurredAt).toISOString(),
   });
   const payload = events.length > MAX_SORTER_PROMPT_EVENTS
     ? [...events.slice(0, 2).map(fmt), { omittedEvents: events.length - MAX_SORTER_PROMPT_EVENTS, note: "middle burst omitted" }, ...events.slice(-10).map(fmt)]

@@ -2,7 +2,7 @@ import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import {
   ANDROID_ACTIONS, androidMcpCallId, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, WORKSPACE_WATCH_DESCRIPTION, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
-  type ExternalAgentMcpToolName, type MainBrainMcpToolName,
+  CUSTOMIZATION_TOOL_DESCRIPTION, WEB_CUSTOMIZATION_ACTIONS, type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj, RunawayTrajectory } from "./external-agent-rpc.js";
 import { closeServer, listenServer, readBoundedBody, safeTokenEqual, tryJson } from "./platform-fs.js";
@@ -393,7 +393,7 @@ export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
 export type ExternalAgentMcpServer = LoopbackMcpServer<string>;
 
 type ExtGroup = "core" | "retired" | "children" | "bmem" | "conn" | "browser" | "desktop" | "android" | "skill" | "web" | "living" | "service";
-const serviceTool = T("kulo_service", "Request a scoped service in the original thread. directory/list for options. orchestrator/list or history(id), create with plan_json {title, schedule, steps:[{memberId,instruction,once?,optional?}], notify: failure or always, source?:{kind:lark,chatId}, target?:{kind:lark,documentId}, profile?}. Use daily or weekly with hour, minute, timezone, daysOfWeek. change takes {id,version,action,at?}. evolver/submit takes text only. Never approve or impersonate the user.", O({
+const serviceTool = T("kulo_service", "Request a scoped service in the original thread. directory/list for options. Built-in plan management service: orchestrator/list or history(id), create with plan_json {title, schedule, steps:[{memberId,instruction,once?,optional?}], notify: failure or always, source?:{kind:lark,chatId}, target?:{kind:lark,documentId}, profile?}. Use daily or weekly with hour, minute, timezone, daysOfWeek. change takes {id,version,action,at?}. evolver/submit takes text only. Never approve or impersonate the user.", O({
   service: S(64), action: S(64), id: S(256), plan_json: S(30_000), text: S(4000),
 }, ["service", "action"]), false);
 // Keep wire names recognizable for older nodes, without offering a callable
@@ -505,13 +505,19 @@ const LIFE_ACTIONS = [
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_service: serviceTool,
   kulo_tool_output_read: outputReadTool,
-  kulo_batch_read: T("kulo_batch_read", "JS: return await tools.kulo_tool_output_read(args). 8 reads/5s.", O({
-    code: S(16384), sources: A(E(["kulo_tool_output_read"]), 1, 1),
+  kulo_batch_read: T("kulo_batch_read", "JS return. sources:[] math only. Default: await tools.kulo_tool_output_read(args). 8/5s.", O({
+    code: S(16384), sources: A(E(["kulo_tool_output_read"]), 1),
   }, ["code"]), true),
-  kulo_evolve: T("kulo_evolve", "Diagnose triage; feedback(1 digest ID); propose app experiment/schedule. User approves/adopts/rolls back in original chat.", O({
-    action: E(["diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
-    id: S(255), app_id: S(255), digest_ids: A(S(255)), days: I(1, 3650),
+  kulo_customization: T("kulo_customization", CUSTOMIZATION_TOOL_DESCRIPTION, O({
+    action: E(WEB_CUSTOMIZATION_ACTIONS), request: S(BODY_LIMIT),
+  }, ["action"]), false),
+  kulo_evolve: T("kulo_evolve", "observe(days 1-365, include_delivery_replies only on explicit request for comments on delivered files) requests one read-only Kulo sample in Evolver DM. Diagnose triage, feedback(1 digest ID), propose experiment/schedule. User decides in original chat.", O({
+    action: E(["observe", "diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
+    id: S(255), app_id: S(255), digest_ids: A(S(255)), days: I(1, 3650), include_delivery_replies: B(),
+    candidate_instructions: { ...S(1200), description: "Only for a single experiment. Exact proposed sorter guidance, no private examples. Omit to generate after approval." },
     expected_rule_ids: A(S(255), 128), expected_notify: B(), max_calls: I(4, 34), timeout_seconds: I(5, 600),
+    max_total_calls: I(4, Number.MAX_SAFE_INTEGER),
+    max_cost_usd: { type: "number", minimum: 0, description: "Hard spending limit. If unavailable, stop; do not remove this limit." },
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
@@ -534,8 +540,8 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_watch: T("kulo_watch", WORKSPACE_WATCH_DESCRIPTION, O({
     action: E(["watch", "cancel"]), ref: S(256), after: I(0, Number.MAX_SAFE_INTEGER), note: S(500),
   }, ["action", "ref"]), false),
-  kulo_tasks: T("kulo_tasks", "task_id. transfer(mode=supervisor|owner,member_id?), approve_permission(run_epoch,permission_id,mode,choice_id).", O({
-    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members", "transfer"]),
+  kulo_tasks: T("kulo_tasks", "conversation: reply status. transfer(mode=supervisor|owner,member_id?), approve_permission(run_epoch,permission_id,mode,choice_id).", O({
+    action: E(["status", "conversation", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members", "transfer"]), limit: I(1, 20),
     task_id: S(120), member_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
     permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user", "supervisor", "owner"]), choice_id: S(200),
@@ -733,6 +739,7 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   const schema = mainValidators.get(name);
   if (!schema || !isObj(value) || !validBySchema(value, schema, true)) return false;
   if (name === "kulo_batch_read") return nonBlank(value.code) && Buffer.byteLength(String(value.code)) <= 16384;
+  if (name === "kulo_evolve" && value.include_delivery_replies !== undefined && value.action !== "observe") return false;
   if (name === "kulo_memory") {
     if (value.action === "history_recent") return Object.keys(value).every(k => k === "action" || k === "limit");
     if (value.action === "history_read") return !!parseHistoryCitationRef(value.ref)
@@ -753,6 +760,8 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   }
   if (name === "kulo_tasks") {
     const act = value.action;
+    if (act === "conversation") return Object.keys(value).every(k => k === "action" || k === "limit");
+    if (value.limit !== undefined) return false;
     if (act === "status" || act === "environment" || act === "members") return true;
     if (act === "inspect" || act === "stop" || act === "diff" || act === "apply") return nonBlank(value.task_id);
     if (act === "steer") return nonBlank(value.task_id) && nonBlank(value.text);

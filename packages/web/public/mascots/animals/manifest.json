@@ -8,10 +8,7 @@
     "programmer",
     "headphones",
     "hat-scarf",
-    "hoodie",
-    "reading",
-    "writing",
-    "sleep-curled"
+    "beanie"
   ],
   "legacyAliases": {
     "paper-shiba": "shiba",
@@ -40,7 +37,7 @@
     "clay-frog": "frog"
   },
   "count": 40,
-  "runtimeImageBytes": 429592,
+  "runtimeImageBytes": 594686,
   "avatars": [
     {
       "id": "marmot",
@@ -72,8 +69,8 @@
       "file": "alpaca.webp",
       "width": 320,
       "height": 320,
-      "bytes": 9834,
-      "sha256": "e7f0c8655cde44db1ea145dfef70b571afb55d8d1d54f64fe3374e2bebd8b00a"
+      "bytes": 36422,
+      "sha256": "639c79b54910df984da185e36d04f052ed42ca5dcc71862f56bb62dc8588d105"
     },
     {
       "id": "corgi",
@@ -215,8 +212,8 @@
       "file": "fox.webp",
       "width": 320,
       "height": 320,
-      "bytes": 10274,
-      "sha256": "6bf731e507c8159403b90d69b75396d571920220f05c8153c1b3975e11bee21f"
+      "bytes": 40194,
+      "sha256": "c117950036b377b0cc765c31ba0a605571cc93e9ea3d608b690c2bb484316cf9"
     },
     {
       "id": "seal",
@@ -314,8 +311,8 @@
       "file": "grok-bot.webp",
       "width": 320,
       "height": 320,
-      "bytes": 4108,
-      "sha256": "5e2cd3ee8121f2a9b53a3e1f41f6ac78d38edc9b02ec5a4199049e95ee0efbc4"
+      "bytes": 19144,
+      "sha256": "bb18c953ed98e35adc8a85a950f07e2aa5136b075131dc0619936e5fa3378ae7"
     },
     {
       "id": "cool-persona",
@@ -369,8 +366,8 @@
       "file": "gameboy-bot.webp",
       "width": 320,
       "height": 320,
-      "bytes": 13486,
-      "sha256": "bffdc5809b0facb5c92be1e0b8f9e539631ae1f9689abc52df7622585033ef9f"
+      "bytes": 41192,
+      "sha256": "b31dc64c8a0adcba0e9b63c7d8e3de29de96f3288a9ac26a84a1ba69dc01350c"
     },
     {
       "id": "cyber-visor",
@@ -391,8 +388,8 @@
       "file": "vinyl-muse.webp",
       "width": 320,
       "height": 320,
-      "bytes": 6690,
-      "sha256": "a54ac2e05c244b922dc238b8c466568c92f34675ce44ffb4b3c8b75dcfad0d9a"
+      "bytes": 28324,
+      "sha256": "8d9100749268cb691c05a1b687a017af9c77977e2198585dbbbbcb8535961209"
     },
     {
       "id": "ink-ghost",
@@ -413,8 +410,8 @@
       "file": "crescent-moon.webp",
       "width": 320,
       "height": 320,
-      "bytes": 6000,
-      "sha256": "5c19ab34b70cbfdcad4a19561ea1f638d1058b2e8a6724089a9513ab941cdafa"
+      "bytes": 26968,
+      "sha256": "80a03ef27abc8fe25033c4e4747c89096fea9e23d6b4d500fdb959269d4d638c"
     },
     {
       "id": "mini-astro",
@@ -446,8 +443,8 @@
       "file": "mini-alien.webp",
       "width": 320,
       "height": 320,
-      "bytes": 7048,
-      "sha256": "be46fe7c8838810ff64d089ce9edae93d4079dd0b2c24bd1388e32e7a4f7beee"
+      "bytes": 30290,
+      "sha256": "1a1d6089cd94b6538d4c65022dcfdcc659549abbff510ae7909a444c6fb08b3a"
     },
     {
       "id": "coffee-bot",

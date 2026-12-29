@@ -71,7 +71,6 @@ const RASTER = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "i
 const MIME_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "audio/webm": "webm", "audio/mp4": "m4a", "audio/ogg": "ogg" };
 const MIB = 1024 * 1024;
 const DEF_LIM = { imageBytes: 25 * MIB, audioBytes: 50 * MIB, videoBytes: 250 * MIB, fileBytes: 25 * MIB, messageBytes: 300 * MIB, maxAttachments: 16 };
-const DEF_KINDS: readonly ChatAttachment["kind"][] = ["image", "audio", "video", "file"];
 type Kind = ChatAttachment["kind"];
 export interface DraftAttachment {
   localId: string; status: "uploading" | "ready" | "error"; name: string; mimeType: string; size: number;
@@ -251,7 +250,7 @@ export interface KuloComposerProps {
   onCancelAttachment?: (localId: string) => void; onPreviewImage?: (image: PreviewableImage) => void;
   onSubmit: () => void; onAbort?: () => void; busy?: boolean; connected: boolean; canQueueMessages?: boolean;
   placeholder?: string; textareaRef?: RefObject<HTMLTextAreaElement | null>; allowAttachments?: boolean;
-  allowVoice?: boolean; uploadMenuKinds?: readonly Kind[]; isSendDisabled?: boolean;
+  allowVoice?: boolean; isSendDisabled?: boolean;
   firstChat?: FirstChatSetup; onConfigure?: () => void; conversationKey?: string; onTranscribeVoice?: TranscribeVoice;
   voiceCallTarget?: VoiceCallTarget; onResolveVoiceCallTarget?: () => Promise<VoiceCallTarget>;
   checkVoiceTarget?: () => void;
@@ -272,10 +271,10 @@ const ErrorBar = ({ message, dismissLabel, onDismiss, action, phase }: { message
 
 export function KuloComposer(p: KuloComposerProps) {
   useI18n();
-  const { busy = false, canQueueMessages = p.connected, placeholder = composerPlaceholder(), allowAttachments = true, isSendDisabled = false, allowVoice = true, uploadMenuKinds = DEF_KINDS } = p;
+  const { busy = false, canQueueMessages = p.connected, placeholder = composerPlaceholder(), allowAttachments = true, isSendDisabled = false, allowVoice = true } = p;
   const voiceWs = useVoiceWorkspace();
   const [callActive, call] = [Boolean(voiceWs?.call.active), voiceWs?.call.call];
-  const inputsRef = useRef<Partial<Record<Kind, HTMLInputElement | null>>>({});
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const micRef = useRef<HTMLButtonElement>(null);
   const voiceBtnRef = useRef<HTMLButtonElement>(null);
   const localRef = useRef<HTMLTextAreaElement>(null);
@@ -444,12 +443,6 @@ export function KuloComposer(p: KuloComposerProps) {
     setUi((c) => ({ ...c, drag: kind !== "leave" || rt.current.dragDepth > 0 }));
   };
 
-  const specs = ([
-    ["image", "image/png,image/jpeg,image/webp,image/gif", tr("上传图片", "Upload image"), <KuloIcon name="image" size={20} />],
-    ["audio", "audio/*", tr("上传音频", "Upload audio"), <MicrophoneGlyph />],
-    ["video", "video/*", tr("上传视频", "Upload video"), <KuloIcon name="video" size={20} />],
-    ["file", undefined, tr("上传文件", "Upload file"), <KuloIcon name="attach" size={20} />],
-  ] as const).filter(([k]) => uploadMenuKinds.includes(k));
   const primaryCls = [
     "kulo-composer-button", action === "call" && "kulo-composer-call", action === "send" && "kulo-composer-send",
     (action === "call" || (action === "send" && !canSend)) && "kulo-composer-control",
@@ -471,12 +464,13 @@ export function KuloComposer(p: KuloComposerProps) {
         }
       }}
     >
-      {allowAttachments && specs.map(([k, accept]) => (
-        <input key={k} ref={(el) => void (inputsRef.current[k] = el)} type="file" accept={accept} multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => {
-          if (e.currentTarget.files?.length) p.onEnqueueFiles([...e.currentTarget.files]);
+      {allowAttachments && (
+        <input ref={fileInputRef} type="file" multiple hidden onChange={(e) => {
+          const files = Array.from(e.currentTarget.files ?? []);
           e.currentTarget.value = "";
+          if (files.length) p.onEnqueueFiles(files);
         }} />
-      ))}
+      )}
       {p.replyTo && (
         <div className="kulo-composer-reply">
           <MessageReply reply={p.replyTo} />
@@ -541,14 +535,9 @@ export function KuloComposer(p: KuloComposerProps) {
           <>
             {p.deviceJoin && p.deviceJoin.phase !== "conflict" && <CtrlBtn isDisabled={joining} aria-label={tr("取消接入", "Cancel joining")} onPress={cancelJoin}><KuloIcon name="close" size={18} /></CtrlBtn>}
             {allowAttachments && !p.deviceJoin && (
-              <Dropdown>
-                <CtrlBtn aria-label={addAttLbl}><KuloIcon name="add" size={20} /></CtrlBtn>
-                <Dropdown.Popover placement="top start">
-                  <Dropdown.Menu className="kulo-composer-upload-menu" aria-label={addAttLbl} onAction={(k) => inputsRef.current[k as Kind]?.click()}>
-                    {specs.map(([k, , lbl, ico]) => <Dropdown.Item key={k} id={k} textValue={lbl}><span className="kulo-composer-upload-icon" aria-hidden="true">{ico}</span><Label>{lbl}</Label></Dropdown.Item>)}
-                  </Dropdown.Menu>
-                </Dropdown.Popover>
-              </Dropdown>
+              <CtrlBtn aria-label={addAttLbl} onPress={() => fileInputRef.current?.click()}>
+                <KuloIcon name="add" size={20} />
+              </CtrlBtn>
             )}
             <div className={mentions.active ? "kulo-mention-field relative flex min-w-0 flex-1" : "contents"}>
               <TextArea

@@ -255,16 +255,21 @@ export interface AuthorizedText {
   author?: string; sourceEntryId?: number;
 }
 
-/** Authorize complete turns. An assistant never gets a broader grant than its input.
- * Raw tool messages, substituted contributions, attachments and internal prompts are never indexed. */
-export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]): AuthorizedText[] {
-  const { cid, scope, topic, grant, floor } = source;
-  const first = turn[0], last = turn.at(-1);
-  if (!first || !last || turn.some(e => {
+export function historyEntriesAllowed(ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
+  const { cid, grant, floor } = source;
+  return turn.length > 0 && !turn.some(e => {
     const data = asRecord(e.data);
     return +e.conversationId !== cid || !entryGranted(grant, +e.id, floor) || ctx.revoked[cid + ":" + e.id]
       || marksPrivateHealthTurn(e) || data?.privateContext || data?.excludeFromMemory || data?.relayRequestIds;
-  })) return [];
+  });
+}
+
+/** Authorize complete turns. An assistant never gets a broader grant than its input.
+ * Raw tool messages, substituted contributions, attachments and internal prompts are never indexed. */
+export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]): AuthorizedText[] {
+  const { cid, scope, topic } = source;
+  const first = turn[0], last = turn.at(-1);
+  if (!first || !last || !historyEntriesAllowed(ctx, source, turn)) return [];
   const output: AuthorizedText[] = [];
   const append = (e: EntryRecord, role: "user" | "assistant", text: string, createdAt: number) => {
     const author = role === "assistant" ? (readWorkspaceAuthor(e.data) ?? readWorkspaceAuthor(first.data))?.name : undefined;

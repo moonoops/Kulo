@@ -48,7 +48,7 @@ function loadSheet(el: HTMLElement, sheet: number, onReady?: () => void) {
 function ImageMascotAvatar({
   kind, styleId, appearance, src, fallbackSrc, state, animated, reactionKey, className,
 }: {
-  kind: "animal" | "custom"; styleId?: string; appearance: string; src: string; fallbackSrc?: string;
+  kind: "cat" | "animal" | "custom"; styleId?: string; appearance: string; src: string; fallbackSrc?: string;
   state: CatState; animated: boolean; reactionKey: number; className: string;
 }) {
   const reduced = useReducedContentMotion();
@@ -157,16 +157,15 @@ function ImageMascotAvatar({
 }
 
 function SpriteCatAvatar({
-  state, appearance, animated, attentionTarget, reactionKey, className,
+  state, selected, animated, reactionKey, className,
 }: {
-  state: CatState; appearance: CatAppearance; animated: boolean;
-  attentionTarget: HTMLElement | null; reactionKey: number; className: string;
+  state: CatState; selected: ReturnType<typeof getCatAppearance>; animated: boolean;
+  reactionKey: number; className: string;
 }) {
   const reduced = useReducedContentMotion();
   const timeline = useRef({ state, since: -1, reactionKey: 0, reactionSince: -Infinity });
   const elRef = useRef<HTMLSpanElement>(null);
   const spriteRef = useRef<HTMLSpanElement>(null);
-  const selected = getCatAppearance(catAppearanceForState(appearance, state, Boolean(attentionTarget)));
   const initialFrame = catMotion(state, 0, { reduced: !animated || reduced }).frame;
 
   useEffect(() => {
@@ -279,14 +278,11 @@ export function CatAvatar({ state = "idle", appearance = "auto", animated = true
       />
     );
   }
-  return (
-    <SpriteCatAvatar
-      state={state}
-      appearance={appearance}
-      animated={animated}
-      attentionTarget={attentionTarget}
-      reactionKey={reactionKey}
-      className={className}
-    />
+  const selected = getCatAppearance(catAppearanceForState(appearance, state, Boolean(attentionTarget)));
+  return selected.portraitSrc ? (
+    <ImageMascotAvatar kind="cat" appearance={selected.id} src={selected.portraitSrc}
+      state={state} animated={animated} reactionKey={reactionKey} className={className} />
+  ) : (
+    <SpriteCatAvatar selected={selected} state={state} animated={animated} reactionKey={reactionKey} className={className} />
   );
 }

@@ -24,6 +24,8 @@ import { KuloUserEntry } from "./ui-cards.js";
 type Ext = ReturnType<typeof defineExtension>;
 export type SettingsTx = Parameters<Parameters<Harness["commit"]>[0]>[0];
 export interface SettingsAssistantHost {
+  owner?: ReturnType<typeof import("./settings-owner.js").settingsOwner>;
+  actionConfirmations?: Pick<import("./action-confirmations.js").KuloActionConfirmations, "ensurePendingCard">;
   completeBackgroundTitle: CompleteBackgroundTitle;
   harness: Harness; extension: Ext; globalExtension?: Ext; settingsTierExtension?: Ext; cwd?: string;
   agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
@@ -44,12 +46,13 @@ export interface SettingsAssistantHost {
   connections?: KuloConnections; workspaceRead?: (clientId: string) => Promise<unknown>;
   scheduledTasks?: () => Promise<P.OngoingTask[]>;
   applyWorkspaceOperation?: (operation: WorkspaceOperation) => Promise<unknown>;
+  skills?: import("./skills.js").KuloSkills;
   deviceController?: () => HubDeviceController | undefined; joinStaging?: DeviceJoinStaging;
   hasRunningLocalTasks?: () => Promise<boolean>;
   resolveModelMetadata?: (req: P.ResolveModelMetadataRequest) => Promise<P.ResolveModelMetadataResponse>;
   refreshModelMetadata?: (force?: boolean) => Promise<{ updated: boolean; fromCache: boolean; source: string; fetchedAt?: number; error?: string }>;
   isOfficialNativeSearchAllowed?: (providerId: string) => boolean;
-  registerLocalModel?: (input: LocalModelRegisterRequest, signal?: AbortSignal) => Promise<LocalModelRegisterResult>;
+  registerLocalModel?: (input: LocalModelRegisterRequest, signal?: AbortSignal, expectedRevision?: number) => Promise<LocalModelRegisterResult>;
 }
 
 const MODULES = new Set<string>(P.SETTINGS_ASSISTANT_MODULES);

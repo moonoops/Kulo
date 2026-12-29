@@ -49,11 +49,6 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".gif": "image/gif",
 };
 
-const DEFAULT_PICKER_CAT_IDS = [
-  "sunglasses", "programmer", "headphones", "hat-scarf",
-  "hoodie", "reading", "writing", "sleep-curled",
-];
-
 const DEFAULT_LEGACY_ALIASES: Readonly<Record<string, string>> = {
   "paper-shiba": "shiba",
   "paper-capybara": "capybara",
@@ -263,9 +258,7 @@ export function createAvatarCatalogRoutes(options: AvatarCatalogRoutesOptions): 
       appendItem(id);
     }
 
-    const pickerCatIds = Array.isArray(activeManifest?.pickerCatIds)
-      ? activeManifest.pickerCatIds.filter((v): v is string => typeof v === "string" && P.KULO_AVATAR_PRESET_RE.test(v))
-      : DEFAULT_PICKER_CAT_IDS;
+    const pickerCatIds = P.normalizeKuloPickerCatIds(activeManifest?.pickerCatIds);
 
     const legacyAliases: Record<string, string> = { ...DEFAULT_LEGACY_ALIASES };
     if (activeManifest?.legacyAliases && typeof activeManifest.legacyAliases === "object" && !Array.isArray(activeManifest.legacyAliases)) {
@@ -291,7 +284,7 @@ export function createAvatarCatalogRoutes(options: AvatarCatalogRoutesOptions): 
       catalog: {
         version,
         defaultUserAvatar,
-        pickerCatIds: pickerCatIds.length > 0 ? pickerCatIds : DEFAULT_PICKER_CAT_IDS,
+        pickerCatIds,
         legacyAliases,
         avatars: items,
       },

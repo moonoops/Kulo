@@ -14,6 +14,7 @@ import { MemoryHistoryRow } from "./memory-history-row";
 import { MemoryRawRagRow } from "./memory-rawrag-row";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { actionBtn, is409, statusChip } from "./settings-shared-utils";
+import { UserMemoryRow } from "./user-memory-row";
 
 export const BUILTIN_MEMORY_CHANGED_EVENT = "kulo:builtin-memory-changed";
 const bmBus = createMiniEventBus<{ changed: State }>();
@@ -44,10 +45,10 @@ type LoadStatus = "ready" | "loading" | "error" | "forbidden";
 
 interface MemorySectionProps {
   connected?: boolean; settings?: KuloSettingsView | null; initialState?: State; initialRawRag?: RawRagStateView;
-  topics?: readonly TopicSummary[]; onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
+  topics?: readonly TopicSummary[]; onBusyChange?: (busy: boolean) => void; onDirtyChange?: (dirty: boolean) => void; onOpenModels?: () => void;
 }
 
-export function BuiltinMemorySection({ connected = true, settings, topics, initialState, initialRawRag, onBusyChange, onOpenModels }: MemorySectionProps) {
+export function BuiltinMemorySection({ connected = true, settings, topics, initialState, initialRawRag, onBusyChange, onDirtyChange, onOpenModels }: MemorySectionProps) {
   useI18n();
   const { reload: reloadAgents } = useCollaboration();
   const [state, setState] = useState<State>(() => initialState ?? DEF);
@@ -114,8 +115,8 @@ export function BuiltinMemorySection({ connected = true, settings, topics, initi
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   const clearLabel = t("清除记忆", "Clear memory");
   const clearDesc = t(
-    "将永久清除个人、所有话题和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、SOUL.md、用户偏好和独立计划。已分享给第三方的副本不受影响。",
-    "Permanently clears personal memory and the memories of all topics and Agents. References will expire and dependent tasks will pause. Chats, SOUL.md, user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
+    "将永久清除个人、所有话题和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、SOUL.md、用户全局偏好和独立计划。已分享给第三方的副本不受影响。",
+    "Permanently clears personal memory and the memories of all topics and Agents. References will expire and dependent tasks will pause. Chats, SOUL.md, global user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
   );
 
   const runClear = () => {
@@ -175,6 +176,7 @@ export function BuiltinMemorySection({ connected = true, settings, topics, initi
               }, { variant: "secondary", isDisabled: locked, isPending: clearing })}
             </div>
           </div>
+          <UserMemoryRow connected={connected} onDirtyChange={onDirtyChange} />
         </SettingsList>
       </SettingsSection>
       {state.replicaPaused && <StatusAlert status="warning">{t(

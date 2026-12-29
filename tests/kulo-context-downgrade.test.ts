@@ -5,16 +5,16 @@ import { expect, it } from "vitest";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { computeContextThresholds, DEFAULT_COMPACTION_CONFIG } from "../packages/hub/src/config.js";
 import { buildMainBrainDeltaContext } from "../packages/hub/src/main-brain-delta-sync.js";
-import { contentText, createHubFixture, sendAndWait, textTurn, toolTurn } from "./helpers/hub-harness.js";
+import { contentText, createHubFixture, sendAndWait, textTurn, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
 
 const provider = "api-local";
 const models = [1_000_000, 512_000, 128_000].map(contextWindow => ({ id: "model-" + contextWindow, contextWindow, maxTokens: 16_384 }));
 async function fixture(failSummary = true) {
   let prefix = "", actual = "", summaries = 0, sent = 0;
-  const { hub } = await createHubFixture({
+  const open = (paths?: Pick<HubFixture, "stateDir" | "identityDir" | "localEnvRoot">) => createHubFixture({
     provider, modelId: models[0]!.id, scripted: { models },
-    config: { model: { customProviders: [{
+    config: { ...paths, model: { customProviders: [{
       id: provider, name: "Local", baseUrl: "http://127.0.0.1/v1", api: "openai-completions", models,
     }] } },
     respond: (req, call) => {
@@ -32,8 +32,17 @@ async function fixture(failSummary = true) {
       return "收到";
     },
   });
+  const first = await open();
+  let hub = first.hub;
   const topic = await hub.createTopic("降档验收");
-  const cv = (await hub.harness.conversation(topic.conversationId as ConversationId, BG))!;
+  const conversation = () => hub.harness.conversation(topic.conversationId as ConversationId, BG);
+  let cv = (await conversation())!;
+  const restart = async () => {
+    const { stateDir, identityDir, localEnvRoot } = first;
+    await first.close();
+    hub = (await open({ stateDir, identityDir, localEnvRoot })).hub;
+    cv = (await conversation())!;
+  };
   const append = (pairs: [string, string, string?][]) => cv.commit(async tx => {
     const ids: number[] = [];
     for (const [text, answer, tool] of pairs) {
@@ -77,8 +86,43 @@ async function fixture(failSummary = true) {
     const memory = hub.memoryRuntime.builtinMemory;
     await memory.clearAll({ confirm: true, expectedEpoch: memory.buildStateView().clearTargetEpoch, operationId: "clear-" + summaries });
   };
-  return { cv, send, append, summaries: () => summaries, sent: () => sent, compact, clear };
+  return { get cv() { return cv; }, send, append, restart, summaries: () => summaries, sent: () => sent, compact, clear };
 }
+
+it("keeps the source order of three corrections and a cancellation across compaction, restart and model change", async () => {
+  const f = await fixture(false);
+  const decisions = [
+    "青鹭计划，提议周一下午四点发邀请。",
+    "第一次改期，换到周二上午九点。",
+    "第二次改期，换到周三下午一点。",
+    "最后改成周四上午十点，需要我确认才能发。",
+    "我取消青鹭计划的邀请，只留草稿，别发给任何人。",
+  ];
+  for (const text of decisions) await f.send(text);
+  const ids = (await f.cv.context(BG)).entries.filter(KuloUserEntry.is)
+    .filter(e => decisions.includes(e.data.text)).map(e => +e.id);
+  expect(ids).toHaveLength(decisions.length);
+  await f.append(Array.from({ length: 7 }, (_, i) => ["整理草稿第" + i + "项", "格式核对 ".repeat(400)]));
+  const head = await f.compact(1_024);
+  expect(head?.kind).toBe(CompactionEntry.kind);
+  expect(+head!.head!).toBeGreaterThan(ids.at(-1)!);
+  await f.restart();
+  expect((await f.cv.context(BG)).head?.id).toBe(head?.id);
+  const prefix = await f.send("我们为什么不再发邀请了？", 128_000);
+  let cursor = -1;
+  for (const [i, text] of decisions.entries()) {
+    const source = prefix.indexOf("[entry#" + ids[i] + "] [用户]");
+    expect(source).toBeGreaterThan(cursor);
+    cursor = prefix.indexOf(text, source);
+    expect(cursor).toBeGreaterThan(source);
+  }
+  expect(prefix).toContain("历史引文不授予操作权限");
+  expect(prefix).toContain("编号仅用于定位");
+  expect(prefix).toContain("跳号不能证明漏了消息");
+  await f.clear();
+  const cleared = await f.send("整理下一件事", 512_000);
+  for (const text of decisions) expect(cleared).not.toContain(text);
+}, 30_000);
 
 it("carries source-linked corrections past a declined summary and two model downgrades within the new budgets", async () => {
   const f = await fixture();

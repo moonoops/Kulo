@@ -704,6 +704,7 @@ export function buildSorterSystemPrompt(instructions: string = SORTER_BASELINE.i
     'JSON only: {"digest":"<=80 zh","category":"message|work|schedule|finance|delivery|security|system|noise",'
     + '"disposition":"noise|archive|notify_brain","urgency":"low|normal|high","situationKey":"app:topic","title":"<=40",'
     + '"matchedRuleIds":[],"suggested":"remind|verify","evidence":"<=80 zh","ruleEvidence":{"matched ID":"<=80 zh"}}',
+    "Where bodyTruncated, senderTruncated or omittedEvents is present, only excerpts were provided. Never infer what the missing text says or claim full coverage.",
   ].join("\n");
 }
 export const SORTER_SYSTEM_PROMPT = buildSorterSystemPrompt();

@@ -86,6 +86,10 @@ export type VoiceUiContext = {
   page: "chat" | "project" | "tasks" | "settings" | "models" | "home" | "other";
   model?: string; client?: string; task?: string;
 };
+/** Ranges on one call's outbound PCM timeline. A device callback cannot confirm words or consent. */
+export type VoicePlaybackReport = {
+  outputMs: number; renderedMs: number; rangesMs: Array<[number, number]>; truncated?: true;
+};
 export type VoiceCallEvent =
   | { type: "state"; state: VoiceCallState }
   | { type: "webrtc.answer"; sdp: string }
@@ -96,7 +100,7 @@ export type VoiceCallEvent =
   | { type: "standby"; active: boolean }
   | ({ type: "usage" } & VoiceCallUsage)
   | { type: "notice"; message: string }
-  | { type: "audio"; data: string; sampleRate: number }
+  | { type: "audio"; data: string; sampleRate: number; playbackId?: string }
   | { type: "interrupted" }
   | { type: "transcript"; role: "user" | "assistant"; text: string; final: boolean; id?: string; incomplete?: boolean }
   | { type: "error"; message: string; code?: string };
@@ -137,7 +141,8 @@ export type ClientToHubMessage =
   | { type: "topic.read"; topicId: string; readAt: number; requestId?: string }
   | { type: "chat.send"; content: string; seenSpeechIds?: number[]; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; workspaceMentions?: { id: string; name: string; start: number; end: number }[]; expectedWorkspaceRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
   | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string; originDeviceId?: string }
-  | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string }
+  | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string;
+      retryOf?: { sourceMessageId: number; failureTaskId: number } }
   | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string; originDeviceId?: string }
   | { type: "ticket.retry"; ticketId: string; commandId?: string }
   | { type: "ticket.stop"; ticketId: string; reason?: string; commandId?: string }
@@ -254,6 +259,8 @@ export type EnvToHubControlMessage =
       listenPort?: number; publicIps?: string[]; mobileSpkiSHA256?: string; clusterEpoch?: number;
       standbyPublicKey?: string; identityPublicKey?: string;
       kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
+      headlessReceipt?: import("./release-updates.js").HeadlessReleaseReceipt;
+      macInventoryHash?: string;
     }
   | { type: "env.remote_update_result"; requestId: string; result: import("./release-updates.js").RemoteDeviceUpdateResult }
   | { type: "env.remote_update_status"; status: import("./release-updates.js").RemoteDeviceUpdateStatusReport }

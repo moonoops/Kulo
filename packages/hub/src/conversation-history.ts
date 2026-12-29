@@ -17,10 +17,11 @@ import * as SD from "./settings-doc.js";
 import * as ST from "./state.js";
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { parseUserEntryContent } from "./uploads.js";
-import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { mayRememberVoice, VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 const LEGACY_POLICY = "device-invitation-redaction-v1";
-const INDEX_POLICY = "invitation-and-private-health-connection-turns-v3";
+const PRE_VOICE_POLICY = "invitation-and-private-health-connection-turns-v3";
+const INDEX_POLICY = "private-turns-and-consented-voice-v4";
 const STOPS = kset("aborted error deferred");
 const HT = ME.HEALTH_PRIVATE_TOOL_NAMES;
 const SCHEMA_SQL = `
@@ -86,7 +87,7 @@ const eId = (n: number) => n as D.EntryId;
 const cId = (n: number) => n as D.ConversationId;
 const reqInt = (v: unknown, label: string, min: number, max?: number) => (safeInt(v, min, max) ? v : bad(`${label}无效。`));
 const optInt = (v: unknown, fb: number, label: string, min: number, max?: number) => (v == null ? fb : reqInt(v, label, min, max));
-const clearPolicies = (db: DatabaseSync) => db.prepare("DELETE FROM history_maintenance WHERE name IN (?, ?)").run(INDEX_POLICY, LEGACY_POLICY);
+const clearPolicies = (db: DatabaseSync) => db.prepare("DELETE FROM history_maintenance WHERE name IN (?, ?, ?)").run(INDEX_POLICY, PRE_VOICE_POLICY, LEGACY_POLICY);
 const modelText = (e: Rec) => (e.model ?? []).flatMap((m) =>
   isStr(m.content) ? [m.content] : m.content.flatMap((p) => (p.type === "text" ? [p.text] : [])),
 ).join("\n");
@@ -102,7 +103,7 @@ export function historyEntryText(e: Rec): SrcText | undefined {
   };
   if (KuloUserEntry.is(e)) return mk("user", e.data.text, e.data.attachments.map(({ id, name }) => ({ id, name })));
   if (ST.CoordinatorEventEntry.is(e)) return e.data.eventKind === "user_task_instruction" && e.data.manualText?.trim() ? mk("user", e.data.manualText.trim()) : undefined;
-  if (VoiceTranscriptEntry.is(e)) return mk(e.data.role, e.data.text);
+  if (VoiceTranscriptEntry.is(e)) return mayRememberVoice(e.data) ? mk(e.data.role, e.data.text) : undefined;
   if (ContentPublicationEntry.is(e)) {
     const md = e.data.parts.flatMap((p) => (p.type === "markdown" ? [p.text] : []));
     return mk("assistant", md.length ? md.join("\n\n") : e.data.fallbackText);
@@ -194,7 +195,7 @@ export class KuloConversationHistory {
         db.exec(SCHEMA_SQL);
         if (ver !== 1) db.exec("PRAGMA user_version=1");
         const pol = db.prepare("SELECT 1 FROM history_maintenance WHERE name=?");
-        if (pol.get(INDEX_POLICY) && !pol.get(LEGACY_POLICY)) return;
+        if (pol.get(INDEX_POLICY) && !pol.get(PRE_VOICE_POLICY) && !pol.get(LEGACY_POLICY)) return;
         clearPolicies(db);
         if (ver !== 0) {
           db.exec("PRAGMA secure_delete=ON;BEGIN IMMEDIATE;DELETE FROM history_entries;DELETE FROM history_cursors;"

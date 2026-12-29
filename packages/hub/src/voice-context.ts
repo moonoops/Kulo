@@ -21,7 +21,7 @@ import { SettingsAssistantDoc } from "./settings-doc.js";
 import { isContextSyncEntry, isContextSyncMessageText } from "./task-boards.js";
 import { WorkerRecoveryEntry, isInternalCoordinatorInputEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary, type KuloDurableState } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
-import { VoiceCallSummaryEntry, resolveVoiceCallGroupFromEntries, type ResolvedVoiceCallGroup } from "./voice-call-projection.js";
+import { VoiceCallSummaryEntry, resolveVoiceCallGroupFromEntries, voicePlaybackNotes, type ResolvedVoiceCallGroup } from "./voice-call-projection.js";
 import { voiceFactContext, VoiceFactEntry } from "./voice-facts.js";
 import { voiceSpeechEagerness, type LiveMode } from "./voice-live-session.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
@@ -202,6 +202,7 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
     return binding !== undefined && binding !== scope.projectScope;
   });
   const privateIds = privateVoiceEntries(view, mask);
+  const playback = voicePlaybackNotes(view.entries);
   const routes = new VoiceReplyTracker();
   for (const [i, e] of view.entries.entries()) {
     const voice = routes.advance(e);
@@ -212,9 +213,10 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (e.data.incomplete || (scope?.projectScope && e.data.projectScope !== scope.projectScope)) continue;
       const t = contrib.filter((m) => m.role === "user" || m.role === "assistant").map((m) => textOf(m.content))
         .filter(raw => !isMemoryContextMessageText(raw) && !isContextSyncMessageText(raw)).join("\n")
-        .replace(/^\[KULO_VOICE_CONTEXT: (?:(?:[\dT:+.\-]+ )?(?:用户|Kulo)在(?:语音|视频)?通话中说|(?:User|Kulo) spoke in call)\]\n?/, "");
+        .replace(/^\[KULO_VOICE_CONTEXT: (?:(?:[\dT:+.\-]+ )?(?:用户|Kulo)在(?:语音|视频)?通话中说(?:（[^\n\]]+）)?|(?:User|Kulo) spoke in call)\]\n?/, "");
       if (t.trim()) {
-        const item: HistMsg = { role: e.data.role, text: t };
+        const note = playback.get(+e.id);
+        const item: HistMsg = { role: e.data.role, text: note ? t + "\n" + note : t };
         hist.push(item);
         const matchesResume = Boolean(
           scope
@@ -501,6 +503,7 @@ export async function createVoiceContext(opts: {
       .filter(t => t.originTopicId === topicId && t.originConversationId === cid)
       .slice(0, 4).map(t => ({ id: redact(t.id), status: t.status })), ctx);
     const note = "Continuing an interrupted call. Use the preceding turns as history only. Do not repeat actions or assume sharing is active."
+      + "\n通话转写的逐字播放范围未知，请勿假定用户听完了此前回答。"
       + (statuses.length ? "\nRecent task states at reconnection: " + JSON.stringify(statuses) : "");
     highPrioritySections.push(bounded(note, MAX_RESUME_NOTE_BYTES, MAX_RESUME_NOTE_TOKENS));
   }

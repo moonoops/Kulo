@@ -38,7 +38,7 @@ export function ConnectionAccessFields(p: {
     {!p.sharingOnly && <FormField label={t("备注", "Note")} placeholder={t("可选，例如工作账号", "Optional, e.g. Work account")} maxLength={120}
       isDisabled={p.disabled} value={p.value.remark} onChange={(remark) => p.onChange({ ...p.value, remark })} />}
     <SwitchRow layout="form" label={sharingLabel()} isSelected={p.value.allAgentsAvailable} isDisabled={p.disabled}
-      description={t("关闭时仅 Kulo 主 Agent 和 Orchestrator 可直接使用。", "When off, only the main Kulo Agent and Orchestrator have direct access.")}
+      description={t("关闭时仅 Kulo 主 Agent 和内置计划管理服务可直接使用。", "When off, only the main Kulo Agent and the built-in plan management service have direct access.")}
       onChange={(allAgentsAvailable) => p.onChange({ ...p.value, allAgentsAvailable })} />
   </>;
 }

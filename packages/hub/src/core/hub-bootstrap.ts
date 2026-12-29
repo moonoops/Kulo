@@ -1,6 +1,7 @@
 import { loadOrInitDeviceState } from "../device-cluster-state.js";
 import { DataProtection } from "../data-protection.js";
 import { pauseRestoredAutomation, restorationScope } from "../data-restore-policy.js";
+import { invalidatePriorApprovals } from "../restored-approvals.js";
 import { syncContinuityHighwaterAfterCommit } from "../goal-convergence.js";
 import { retireUnverifiedContexts } from "../topic-api-handover.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../cluster-sync-extras.js";
@@ -102,10 +103,11 @@ function buildHarnessEnvResolver(params: {
       });
       if (!sel) return undefined;
       const execOpts = { ...(activeSettings ? { sandboxed: true, readOnly: true } : {}), offline: false };
-      if (sel.activeEnvId) return em.createExecutionEnv(sel.activeEnvId, sel.cwd, execOpts);
-      return lazyProjectEnvironment(`kulo-env:${sel.candidateEnv.id}`, sel.cwd, async () => {
-        const lazy = sel.resolveLazy(ss.getExecutionTrustMode());
-        return em.createExecutionEnv(lazy.envId, lazy.cwd, execOpts);
+      // Resolve the chosen device only for a tool call. An unavailable
+      // execution backend must not interrupt chat or a follow-up diagnosis.
+      return lazyProjectEnvironment(`kulo-env:${sel.activeEnvId ?? sel.candidateEnv.id}`, sel.cwd, async () => {
+        const target = sel.activeEnvId ? { envId: sel.activeEnvId, cwd: sel.cwd } : sel.resolveLazy(ss.getExecutionTrustMode());
+        return em.createExecutionEnv(target.envId, target.cwd, execOpts);
       });
     }
     const scope = S.resolveTicketExecutionScope(state, target.conversationId), tk = scope?.ticket;
@@ -386,7 +388,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   await rt.ticketReconciler.queueWaitReconcile();
   await rt.ticketReconciler.queueEnvReconcile();
   await rt.quietDelivery.start(Boolean(o.unverifiedRestore));
-  await rt.chat.inputWindow.recover(Boolean(o.unverifiedRestore));
+  await rt.chat.inputWindow.recover(Boolean(o.unverifiedRestore || o.bootWasFailover || o.bootGate.crashLoopTripped));
   await rt.chat.members.recover(o.bootWasFailover || o.bootGate.crashLoopTripped);
   await rt.chat.inbox.recover(o.bootWasFailover || o.bootGate.crashLoopTripped);
   await rt.superagent.reconcileStartup({ unverifiedReplica: o.unverifiedRestore }, ctx);
@@ -497,6 +499,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
   let partialEnv: EnvManager | undefined, partialCm: KuloConnections | undefined, closePartialStorage: (() => Promise<void>) | undefined;
   try {
     const config = resolveHubConfig(init.config);
+    if (init.startEnvBridge === false && config.enableLocalEnv) throw new Error("启用本地执行时需要 Env 连接。");
     stateOwner = HubStateOwner.acquire(config.stateDir);
     if (!init.storage) dataProtection = await DataProtection.open(config.stateDir, init.dataProtection);
     const bootGate = RG.recordBootStart(config.stateDir, RG.resolveBootGateLocalNodeId(config.stateDir, config.localEnvId));
@@ -538,16 +541,17 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       localRootDir: mainWorkspaceDir, localName: config.localEnvName, authToken: config.authToken,
       envTokens: config.envTokens, workerEnvIds: config.workerEnvIds,
       getProtectedPaths: () => [
-        config.stateDir, config.identityDir, ...(config.extraProtectedPaths ?? []), ...protectedRuntime,
+        config.stateDir, config.identityDir, ...(config.extraProtectedPaths ?? []), ...(config.managedProgramPaths ?? []), ...protectedRuntime,
         ...ss.getProtectedSettingsPaths(), path.resolve(".env"),
       ],
+      managedInstallation: Boolean(config.managedProgramPaths?.length),
       getCoreProtectedPaths: () => ss.getCoreProtectedPaths(), getBlockedEnvNames: () => ss.getBlockedSecretEnvNames(),
       onChange: (envs) => hostRef?._onEnvsChanged(envs),
     });
     partialEnv = em;
 
     const pm = init.models ? null : new KuloProviderManager({ stateDir: config.stateDir, credentials: credStore });
-    await Promise.all([em.start(), pm?.restoreOfflineCache()]);
+    await Promise.all([init.startEnvBridge === false ? undefined : em.start(), pm?.restoreOfflineCache()]);
     const providerId = init.providerId ?? (init.models ? KULO_PROVIDER_ID : KULO_GATEWAY_PROVIDER_ID);
     const authorizeNativeMedia = async (assetId: string, cid: number | undefined) => {
       if (cid === undefined || !hostRef) return null;
@@ -670,6 +674,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       if (dataProtection?.restored) unverifiedRestore = !dataProtection.latestScope || dataProtection.latestScope !== await restorationScope(tx);
       Settings.hydrateSettingsFromConfig(doc, config, { hasGatewayCredential: hasGwCred });
       if (dataProtection?.restored) await pauseRestoredAutomation(tx, unverifiedRestore);
+      if (failover || dataProtection?.restored) await invalidatePriorApprovals(tx, dataProtection?.restored ? "restore" : "failover");
       if ((failover || dataProtection?.restored) && doc.executor.executionTrustMode === "trusted") {
         doc.executor.executionTrustMode = "sandboxed";
         doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;

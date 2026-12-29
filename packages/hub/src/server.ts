@@ -56,7 +56,7 @@ export interface KuloHubServerOptions {
   updateTrustDir?: string; allowLocalUpdateHttp?: boolean; localUpdateMode?: import("@kulo/protocol").DeviceUpdateMode;
   updateFetch?: typeof fetch;
   localHeadlessInstall?: import("./device-updates.js").LocalHeadlessInstallConfig;
-  onLocalDesktopUpdate?: (onStatus: (st: import("@kulo/protocol").RemoteDeviceUpdateStatusReport) => void) => Promise<import("@kulo/protocol").RemoteDeviceUpdateResult>;
+  onLocalDesktopUpdate?: import("./device-updates.js").DeviceUpdateCoordinatorOptions["onLocalDesktopUpdate"];
 }
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -180,6 +180,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   });
   const sshRuntime = createDeviceSshRuntime({
     stateDir: hub.config.stateDir,
+    envManager: hub.envManager, isServing: () => !state.closing && !hub.isHandoverBarrierActive,
     connections: hub.connectionManager, devices, hubPort: () => state.port,
     ensureEnabled: async () => {
       await cluster.applyInterconnectionEnabled(true, false, false);

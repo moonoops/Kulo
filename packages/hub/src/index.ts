@@ -6,6 +6,7 @@ export {
 export { loadDotEnv, type OpenAIApiMode } from "./config.js";
 export type { ConnectionTestResult } from "./connections.js";
 export { KuloHub } from "./hub.js";
+export { readDesktopRootDelivery } from "./desktop-root-delivery.js";
 export { IDENTITY_FILES } from "./identity-files.js";
 export {
   isBlockedMcpEnvKey, isValidMcpEnvKey,

@@ -130,13 +130,19 @@ export const WORKSPACE_WATCH_DESCRIPTION =
   + "On watching, share any useful answer in ordinary conversation or return only the silent value. "
   + "Talk about the work and what is still needed. Keep subscription mechanics private. Cancel with watch_id as ref.";
 
+export const CUSTOMIZATION_TOOL_DESCRIPTION = "JSON request. prepare{summary} copies source. Evolver DM: source{session_id,query? or path?,offset?} lists or reads source, tests:true lists tests. "
+  + "propose{session_id,edits:[{path,find,replace}]} attaches edits. trial{asset_id,cases} requests isolated A/B approval for a kulo-source-v1 attachment here, including returned edits. cases: delivery IDs (1..6) or project test paths. trial_status{trial_id} reads results. prepare{summary,trial_id} copies completed Web trial edits to a fresh draft. "
+  + "For a completed trial, source_apply{trial_id} or source_restore{trial_id} requests separate owner review to write or undo the tested edits in a designated development copy. source_status{trial_id} checks the copy. No install or restart. "
+  + "Only Web drafts (packages/web/{src,public,test}) support read{session_id,path}, write{session_id,path,content,expected_revision}. "
+  + "Read first. validate{session_id} asks to build. Applying needs separate user approval. cancel{session_id} discards a draft. withdraw{session_id} asks the owner to undo the selected Web change, without restarting. status{session_id?}: only applicationState=active confirms use. withdrawalPending means a switch back is queued.";
+export const WEB_CUSTOMIZATION_ACTIONS = ["status", "prepare", "read", "write", "validate", "cancel", "withdraw", "source", "propose", "trial", "trial_status", "source_apply", "source_restore", "source_status"] as const;
 export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_watch", "kulo_messages", "kulo_schedule", "kulo_service", "kulo_evolve",
-  "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
+  "kulo_customization", "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
-// Start a new native session when the cached tool schema predates history_recent.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 13;
+// Native sessions cache the tool schema, including private source proposal actions.
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 18;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
@@ -323,7 +329,7 @@ export interface CapabilityArbitrationInput {
   nativeBrowser?: boolean;
   host: {
     browserEnabled: boolean; desktopEnabled: boolean; androidOnline: boolean;
-    memoryEnabled: boolean; hasConnections: boolean; allowCollab: boolean; hasSkills: boolean;
+    memoryEnabled: boolean; hasConnections: boolean; allowCollab: boolean; hasSkills: boolean; customizationEnabled?: boolean;
   };
 }
 
@@ -429,6 +435,11 @@ export function deriveConnectedExternalClients(
 
 export const EXTERNAL_AGENT_QUOTA_CAPABILITY = "external-agent-quota" as const;
 export const EXTERNAL_AGENT_COMPLETION_CAPABILITY = "external-model-completion-v1" as const;
+export const PI_COMPLETION_BUDGET_CAPABILITY = "pi-completion-budget-v1" as const;
+export const PI_COMPLETION_USAGE_CAPABILITY = "pi-completion-usage-v1" as const;
+/** Provider output may include reasoning. Never send model content in the receipt. */
+export type CompletionUsage = { stop: "stop" | "length" | "other"; outputTokens?: number; hasText: boolean };
+export const PI_COMPLETION_FAILURES = ["input_length", "output_length", "empty", "upstream", "invalid_response"] as const;
 export const BACKSTAGE_REVIEW_COMPLETION_CAPABILITY = "backstage-review-v1" as const;
 export const EXTERNAL_MODEL_COMPLETION_PURPOSES = ["kulo_review", "backstage_review"] as const;
 export type ExternalModelCompletionPurpose = typeof EXTERNAL_MODEL_COMPLETION_PURPOSES[number];
@@ -552,7 +563,7 @@ export type ExternalAgentRequest =
   | {
       operation: "model_complete"; binding: ExternalAgentBinding; modelId: string; thinkingLevel: string;
       systemPrompt: string; userContent: string; maxTokens: number; images?: Array<{ data: string; mimeType: string }>;
-      purpose?: ExternalModelCompletionPurpose;
+      purpose?: ExternalModelCompletionPurpose; reportBudget?: true; reportUsage?: true;
     }
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
@@ -571,7 +582,8 @@ export type ExternalModelTimeout = "connect_timeout" | import("./model-timeouts.
 
 export type ExternalAgentResponse =
   | { type: "detection"; detection: ExternalAgentDetection }
-  | { type: "model_completion"; modelId: string; text: string; tokens?: number; costUSD?: number; firstResponseMs?: number }
+  | { type: "model_completion"; modelId: string; text: string; tokens?: number; costUSD?: number; firstResponseMs?: number;
+      effectiveMaxTokens?: number; failure?: typeof PI_COMPLETION_FAILURES[number]; completionUsage?: CompletionUsage }
   | { type: "quota"; quota: ExternalAgentQuotaProbeResult }
   | { type: "run"; run: ExternalAgentRun }
   | { type: "diff"; diff: StagedWorkspaceDiffDetail }

@@ -76,19 +76,59 @@ describe("Memory deadlines on interactive chat", () => {
     expect(await recall(turn(2))).toContain(memory);
   });
 
-  it("keeps a timely ACP text match when a parallel history preview stalls", async () => {
+  it("keeps ACP timeout diagnostics unchanged on late history and isolates next-turn errors", async () => {
     vi.useFakeTimers();
+    const late = Promise.withResolvers<string>();
+    const evidence = vi.fn().mockReturnValueOnce(late.promise).mockRejectedValue(new Error("private-reader-error"));
+    const observeRecall = vi.fn();
     const recall = createMainBrainAutoRecall({
       harness: acpHarness(),
       builtinMemory: {
         isEffectiveActive: () => true, rawRag: { isEnabled: () => true },
-        history: { evidence: async () => new Promise(() => {}) },
-        recallForTool: async () => [recalled],
+        history: { evidence }, recallForTool: async () => [recalled],
       },
     });
-    const pending = recall({ ...turn(1), visibleEntryIds: new Set([1]) });
+    const pending = recall({ ...turn(1), visibleEntryIds: new Set([1]), observeRecall });
     await vi.advanceTimersByTimeAsync(AUTO_RECALL_MS);
     expect(await pending).toContain(memory);
+    late.resolve("private-late-quote");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observeRecall.mock.calls).toEqual([[{ history: "timeout", memory: "prepared" }]]);
+    expect(await recall({ ...turn(2), visibleEntryIds: new Set([1, 2]), observeRecall })).toBeUndefined();
+    expect(observeRecall.mock.calls).toEqual([
+      [{ history: "timeout", memory: "prepared" }], [{ history: "error", memory: "no_context" }],
+    ]);
+    expect(evidence).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a timely quote without marking late memory seen and bounds two stalled lookups", async () => {
+    vi.useFakeTimers();
+    const late = Promise.withResolvers<BuiltinMemoryRecallHit[]>();
+    const stalled = Promise.withResolvers<string>();
+    const rejected = Promise.withResolvers<BuiltinMemoryRecallHit[]>();
+    const evidence = vi.fn().mockResolvedValueOnce("Quote").mockReturnValueOnce(stalled.promise).mockResolvedValue(undefined);
+    const lookup = vi.fn().mockReturnValueOnce(late.promise).mockReturnValueOnce(rejected.promise).mockResolvedValue([recalled]);
+    const observeRecall = vi.fn();
+    const recall = createMainBrainAutoRecall({
+      harness: acpHarness(), builtinMemory: { isEffectiveActive: () => true, history: { evidence }, recallForTool: lookup },
+    });
+    const run = (id: number) => recall({ ...turn(id), visibleEntryIds: new Set([id]), observeRecall });
+    const first = run(1);
+    await vi.advanceTimersByTimeAsync(AUTO_RECALL_MS);
+    expect(await first).toBe("Quote");
+    late.resolve([recalled]);
+    const second = run(2);
+    await vi.advanceTimersByTimeAsync(AUTO_RECALL_MS);
+    expect(await second).toBeUndefined();
+    rejected.reject(new Error("private-memory-error"));
+    stalled.reject(new Error("private-history-error"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await run(3)).toContain(memory);
+    expect(observeRecall.mock.calls).toEqual([
+      [{ history: "prepared", memory: "timeout" }],
+      [{ history: "timeout", memory: "timeout" }],
+      [{ history: "no_context", memory: "prepared" }],
+    ]);
   });
 
   it("does not deduplicate against an undelivered result when scope revalidation finishes late", async () => {

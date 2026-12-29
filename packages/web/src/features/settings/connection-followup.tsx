@@ -65,10 +65,14 @@ export function connectionFollowupResult(res: P.ConnectionTestResult): Connectio
   };
 }
 
-export async function checkConnectionFollowup(id: string, options?: string | ConnectionFollowupCheckOptions): Promise<ConnectionFollowupState> {
+async function testFollowup(id: string, options?: string | ConnectionFollowupCheckOptions) {
   const opts = typeof options === "string" ? { fingerprint: options } : (options ?? {});
   if (opts.fingerprint) await kuloRest.trustConnection(id, opts.fingerprint);
-  return connectionFollowupResult(await kuloRest.testConnection(id, opts.rescan ? { rescan: true } : undefined));
+  return kuloRest.testConnection(id, opts.rescan ? { rescan: true } : undefined);
+}
+
+export async function checkConnectionFollowup(id: string, options?: string | ConnectionFollowupCheckOptions): Promise<ConnectionFollowupState> {
+  return connectionFollowupResult(await testFollowup(id, options));
 }
 
 export function ConnectionFollowupBody(p: { state: ConnectionFollowupState; permissionNotice?: string | null; statusRef: RefObject<HTMLDivElement | null> }) {
@@ -110,6 +114,7 @@ export function ConnectionFollowupBody(p: { state: ConnectionFollowupState; perm
 export function ConnectionFollowupActions(p: {
   state: ConnectionFollowupState; connected: boolean; available: boolean; localHost?: boolean;
   openingSettings: boolean; onClose: () => void; onCheck: (o?: ConnectionFollowupCheckOptions) => void; onOpenLocalNetwork: () => void;
+  onEdit?: () => void;
 }) {
   useI18n();
   const { state: s } = p;
@@ -125,6 +130,9 @@ export function ConnectionFollowupActions(p: {
       {s.phase === "error" && s.errorCode === "connection_local_network_blocked" && p.localHost && (
         <Button size="sm" variant="secondary" isPending={p.openingSettings} isDisabled={!p.connected} onPress={p.onOpenLocalNetwork}>{t("打开系统设置", "Open System Settings")}</Button>
       )}
+      {s.phase === "error" && p.onEdit && (
+        <Button size="sm" variant="secondary" isDisabled={!canAct || p.openingSettings} onPress={p.onEdit}>{t("修改凭据", "Edit credentials")}</Button>
+      )}
       {s.phase === "error" && (
         <Button size="sm" variant="secondary" isDisabled={!canAct || p.openingSettings} onPress={() => p.onCheck(s.hostMismatch ? { rescan: true } : undefined)}>
           {s.hostMismatch ? t("重新扫描指纹", "Rescan fingerprint") : t("重试连接", "Retry connection")}
@@ -134,9 +142,16 @@ export function ConnectionFollowupActions(p: {
   );
 }
 
+interface HubSshOnboarding {
+  hubName: string;
+  onVerified: (connection: P.ConnectionRecordView) => boolean;
+  onEdit: (connection: P.ConnectionRecordView) => void;
+}
+
 interface FollowupProps {
   connection: P.ConnectionRecordView; connected: boolean; available: boolean;
   localHost?: boolean; localEnvId?: string; onChanged: () => void; onClose: () => void;
+  hubSsh?: HubSshOnboarding;
 }
 
 function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolean }) {
@@ -149,21 +164,37 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
   const net = useKeyedAction();
   const gen = useRef(0);
   const statusRef = useRef<HTMLDivElement>(null);
+  const tested = useRef(p.connection);
   const changedRef = useRef(p.onChanged);
   changedRef.current = p.onChanged;
+  const hubSsh = useRef(p.hubSsh);
+  hubSsh.current = p.hubSsh;
 
   const check = async (opts?: string | ConnectionFollowupCheckOptions) => {
     const id = ++gen.current;
     setNotice(null);
     if (!p.connected || !vaultReady) {
-      setState({ phase: "error", error: !p.connected ? t("与中枢连接已断开。", "Disconnected from the hub.") : t("本地凭据库暂不可用。", "The local credential vault is unavailable.") });
+      const error = !p.connected ? t("与中枢连接已断开。", "Disconnected from the hub.")
+        : p.hubSsh ? t("Hub 凭据库不可用", "Hub vault unavailable")
+          : t("本地凭据库暂不可用。", "The local credential vault is unavailable.");
+      setState({ phase: "error", error });
       return;
     }
     setState({ phase: "checking" });
     try {
-      const next = await checkConnectionFollowup(p.connection.id, opts);
+      const result = await testFollowup(p.connection.id, opts);
       if (gen.current !== id) return;
-      setState(next);
+      if (hubSsh.current && (result.connection.id !== p.connection.id || result.connection.kind !== "ssh" || P.isDeviceConfigSsh(result.connection))) {
+        setState({ phase: "error", error: t("连接已变更，请重新打开。", "The connection changed. Reopen it and try again.") });
+        changedRef.current();
+        return;
+      }
+      tested.current = result.connection;
+      const next = connectionFollowupResult(result);
+      if (next.phase === "ready" && hubSsh.current) {
+        if (hubSsh.current.onVerified(result.connection)) return;
+        setState({ phase: "error", error: t("此 SSH 凭据尚未就绪，请重新验证。", "This SSH credential is not ready. Verify it again.") });
+      } else setState(next);
       changedRef.current();
     } catch (cause) {
       if (gen.current !== id) return;
@@ -187,7 +218,8 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
   }, [p.connection.id, p.connection.revision, p.connected, vaultReady]);
   useEffect(() => { if (state.phase !== "checking" || notice) statusRef.current?.focus(); }, [state.phase, notice]);
   const body = <ConnectionFollowupBody state={state} permissionNotice={notice} statusRef={statusRef} />;
-  const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={vaultReady} localHost={canUseLocalNet} openingSettings={Boolean(net.busy)} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={openNet} />;
+  const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={vaultReady} localHost={canUseLocalNet} openingSettings={Boolean(net.busy)} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={openNet}
+    onEdit={p.hubSsh && (() => p.hubSsh?.onEdit(tested.current))} />;
   if (p.mode === "modal") {
     return (
       <AppModal open={Boolean(p.open)} onClose={p.onClose} title={p.connection.name} ariaLabel={t(`连接 ${p.connection.name}`, `Connect ${p.connection.name}`)} size="lg" busy={state.phase === "checking" || Boolean(net.busy)} dialogClassName="w-full max-w-[560px] rounded-3xl" bodyClassName="kulo-form-stack" footer={actions}>
@@ -221,6 +253,7 @@ export function CredentialConfigModal(p: {
   existing?: P.ConnectionRecordView; connected: boolean; available: boolean;
   envs?: readonly P.EnvNodeDescriptor[]; localEnvId?: string; currentDeviceId?: string;
   localHost?: boolean; sshSupported?: boolean;
+  hubSsh?: HubSshOnboarding;
   onSaved: (saved: P.ConnectionRecordView) => void; onClose: () => void;
 }) {
   useI18n();
@@ -232,8 +265,10 @@ export function CredentialConfigModal(p: {
   const [initDraft, setInitDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [draft, setDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [followup, setFollowup] = useState<P.ConnectionRecordView | null>(null);
-  const [manualOpen, setManualOpen] = useState(() => Boolean(p.sshPrefill));
-  const [pickerOpened, setPickerOpened] = useState(() => !p.sshPrefill);
+  const manualOnly = Boolean(p.hubSsh);
+  const startManual = manualOnly || Boolean(p.sshPrefill);
+  const [manualOpen, setManualOpen] = useState(startManual);
+  const [pickerOpened, setPickerOpened] = useState(!startManual);
   const autoNameRef = useRef("");
   const pickedHostRef = useRef<{ envId: string; host: P.LocalSshConfigHost } | null>(null);
   const act = useKeyedAction();
@@ -251,13 +286,13 @@ export function CredentialConfigModal(p: {
     setAccess(initialAccess(p.existing));
     setInitDraft(next);
     setDraft(next);
-    setManualOpen(Boolean(p.sshPrefill));
-    setPickerOpened(!p.sshPrefill);
+    setManualOpen(startManual);
+    setPickerOpened(!startManual);
     autoNameRef.current = "";
     pickedHostRef.current = null;
     act.setError(undefined);
     setFollowup(null);
-  }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision, p.sshPrefill]);
+  }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision, p.sshPrefill, startManual]);
   useEffect(() => { if (!p.connected || !p.available) setDraft(clearConnectionDraftSecrets); }, [p.connected, p.available]);
 
   if (followup) {
@@ -265,7 +300,7 @@ export function CredentialConfigModal(p: {
       <SshFollowupModal
         key={`${followup.id}:${followup.revision}`} open={p.open} connection={followup}
         connected={p.connected} available={p.available} localHost={p.localHost} localEnvId={p.localEnvId}
-        onChanged={() => p.onSaved(followup)} onClose={p.onClose}
+        onChanged={() => p.onSaved(followup)} onClose={p.onClose} hubSsh={p.hubSsh}
       />
     );
   }
@@ -301,8 +336,12 @@ export function CredentialConfigModal(p: {
       if (!act.mounted.current) return;
       setDraft(clearConnectionDraftSecrets);
       p.onSaved(saved);
+      if (manualOnly && (saved.kind !== "ssh" || P.isDeviceConfigSsh(saved) || (p.existing && saved.id !== p.existing.id))) {
+        act.setError(t("连接已变更，请重新打开。", "The connection changed. Reopen it and try again."));
+        return;
+      }
       const shouldVerifySsh = saved.kind === "ssh" && (P.isDeviceConfigSsh(saved) || (saved.hasCredential && saved.host && saved.username)) && saved.status !== "verified";
-      if (shouldVerifySsh) setFollowup(saved);
+      if (shouldVerifySsh || manualOnly) setFollowup(saved);
       else p.onClose();
     }, { onError: (_, c) => act.setError(safeConnectionInputError(c, draft)) });
   };
@@ -324,9 +363,11 @@ export function CredentialConfigModal(p: {
       })}
     >
       <form onKeyDown={guardImeEnter} ref={ops.formRef} id="kulo-credential-config-form" className="kulo-form-stack" autoComplete="off" onSubmit={onSubmitForm(submit)}>
-        {!p.available && needsVault && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />}
+        {p.hubSsh && kvRow(t("保存到", "Save to"), t(`${p.hubSsh.hubName} · Hub 凭据库`, `${p.hubSsh.hubName} · Hub vault`))}
+        {!p.connected && p.hubSsh && <StatusAlert status="warning" title={t("与主机的连接已断开", "Disconnected from the hub")} />}
+        {!p.available && needsVault && <StatusAlert status="warning" title={p.hubSsh ? t("Hub 凭据库不可用", "Hub vault unavailable") : t("本地凭据库不可用", "Local credential vault unavailable")} />}
         {act.error && <StatusAlert status="danger" title={act.error} />}
-        {p.mode === "create" && (
+        {p.mode === "create" && !manualOnly && (
           <SelectField<CredentialModalKind>
             label={t("凭据类型", "Credential type")} value={draft.kind as CredentialModalKind} isDisabled={!p.connected || busy}
             options={kinds.map((k) => ({ value: k, label: connectionKindLabel(k) }))}
@@ -374,7 +415,7 @@ export function CredentialConfigModal(p: {
         )}
         <FormField label={t("名称", "Name")} value={draft.name} onChange={(v) => ops.change("name", v)} autoFocus={!isCreateSsh || manualOpen} maxLength={120} isRequired isDisabled={off} placeholder={draft.kind === "ssh" ? t("例如：开发服务器", "e.g. Dev server") : ""} />
         {draft.kind === "custom" && <FormField label={t("分类说明", "Type label")} value={draft.typeLabel} onChange={(v) => ops.change("typeLabel", v)} maxLength={120} isRequired isDisabled={off} />}
-        {isCreateSsh ? (
+        {isCreateSsh && !manualOnly ? (
           <Disclosure isDisabled={!p.connected || busy} isExpanded={manualOpen} onExpandedChange={toggleManual} className="min-w-0">
             <Disclosure.Heading>
               <Disclosure.Trigger className="flex w-full cursor-pointer items-center justify-between gap-2 py-1 text-left text-sm text-muted">

@@ -1,25 +1,30 @@
-import { execFile } from "node:child_process";
+import * as hostUpdates from "../packages/env/src/release-updater.js";
+import { prepareAndVerifyDownloadedArtifact } from "../packages/env/src/release-apply.js";
+import { makeRuntimeTarball } from "./helpers/headless-runtime.js";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   compareReleaseSemver,
   parseReleaseSemver,
   validateReleaseFeed,
+  type HeadlessReleaseReceipt,
 } from "@kulo/protocol";
 import {
+  applyHeadlessRuntimeRemoteUpdate,
   checkForReleaseUpdate,
   downloadAndVerifyReleaseArtifact,
   installHeadlessRuntimeRelease,
+  readRunningHeadlessReceipt,
   loadReleaseUpdateTrust,
   parseCodesignInfo,
   verifyReleaseFeedSignature,
 } from "@kulo/env";
+import { acquireReleaseOperationLock } from "@kulo/recovery";
 import { updateGitCheckout } from "../packages/cli/src/update-cli.js";
 import { createDesktopMenuTemplate } from "../packages/desktop/src/desktop-menu.js";
 import {
@@ -36,7 +41,6 @@ import {
   signReleaseFeed,
 } from "../packages/desktop/scripts/release-feed.mjs";
 
-const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const servers: http.Server[] = [];
 
@@ -45,6 +49,9 @@ function mkTmp(prefix = "kulo-upd-test-"): string {
   tempDirs.push(dir);
   return dir;
 }
+
+const sha256Hex = (v: string | Buffer) => createHash("sha256").update(v).digest("hex");
+const makeMacHealth = (version: string, archiveSha256: string, inventoryHash = "f".repeat(64)) => ({ formatVersion: 1 as const, version, archiveSha256, inventoryHash });
 
 function makeEdKeyPair() {
   return generateKeyPairSync("ed25519", {
@@ -121,6 +128,19 @@ describe("release-updates protocol contracts", () => {
       ...valid,
       artifacts: [valid.artifacts[0]!, valid.artifacts[0]!],
     })).toThrow();
+  });
+
+  it("validates macHealth on darwin-arm64-app-zip and rejects invalid, mismatched, or misplaced proof", () => {
+    const hash = "a".repeat(64), proof = makeMacHealth("0.2.1", hash);
+    const macZip = { target: "darwin-arm64-app-zip", platform: "darwin", arch: "arm64", kind: "app-zip", name: "Kulo-0.2.1-darwin-arm64.zip", size: 1024, sha256: hash, macHealth: proof };
+    const base = { formatVersion: 1, version: "v0.2.1", tag: "v0.2.1", publishedAt: "2026-12-27T01:00:00.000Z", artifacts: [macZip] };
+    expect(validateReleaseFeed(base).artifacts[0]!.macHealth).toEqual(proof);
+    for (const bad of [
+      null, { ...proof, formatVersion: 2 }, { ...proof, version: "v0.2.1" }, { ...proof, version: "0.2.0" },
+      { ...proof, archiveSha256: "b".repeat(64) }, { ...proof, inventoryHash: "F".repeat(64) },
+      { formatVersion: 1, version: "0.2.1", archiveSha256: hash }, { ...proof, extra: 1 },
+    ]) expect(() => validateReleaseFeed({ ...base, artifacts: [{ ...macZip, macHealth: bad }] })).toThrow();
+    expect(() => validateReleaseFeed({ ...base, artifacts: [{ ...macZip, target: "darwin-arm64-dmg", kind: "dmg", name: "Kulo-0.2.1-darwin-arm64.dmg" }] })).toThrow();
   });
 });
 
@@ -243,6 +263,7 @@ describe("dual-source fallback, redirects, size guard, and cache reuse", () => {
           name: "Kulo-0.2.1-darwin-arm64.zip",
           size: payload.byteLength,
           sha256,
+          macHealth: makeMacHealth("0.2.1", sha256),
           urls: [
             `${primaryOrigin}/releases/v0.2.1/Kulo-0.2.1-darwin-arm64.zip`,
             `${secondaryOrigin}/releases/v0.2.1/Kulo-0.2.1-darwin-arm64.zip`,
@@ -346,6 +367,48 @@ describe("dual-source fallback, redirects, size guard, and cache reuse", () => {
       allowLocalHttp: true,
     })).rejects.toThrow(/SHA-256/);
   });
+
+  it("checks signed local feed with valid and missing macHealth while keeping legacy equal version upToDate", async () => {
+    const dir = mkTmp(), kp = makeEdKeyPair(), files = new Map<string, string>();
+    fs.writeFileSync(path.join(dir, "Kulo-0.2.1-darwin-arm64.zip"), "zip-021");
+    const macHealth = makeMacHealth("0.2.1", sha256Hex("zip-021"));
+    const { feed } = buildReleaseFeed({ dir, tag: "v0.2.1", macHealth });
+    for (const [p, doc] of [["/valid", feed], ["/legacy", { ...feed, artifacts: [{ ...feed.artifacts[0]!, macHealth: undefined }] }]] as const) {
+      const txt = JSON.stringify(doc, null, 2) + "\n";
+      files.set(`${p}/latest.json`, txt).set(`${p}/latest.json.sig`, JSON.stringify(signReleaseFeed(txt, kp.privateKey, "k1").envelope) + "\n");
+    }
+    const origin = await startServer((req, res) => {
+      const body = req.url ? files.get(req.url) : undefined;
+      res.writeHead(body ? 200 : 404, { "Content-Type": "application/json" });
+      res.end(body ?? "");
+    });
+    const check = (currentVersion: string, p: string) => checkForReleaseUpdate({
+      currentVersion, feedUrls: [`${origin}${p}/latest.json`], trustedKeys: { k1: kp.publicKey },
+      target: "darwin-arm64-app-zip", installKind: "mac-bundle", allowLocalHttp: true,
+    });
+    const [valid, missing, equal] = await Promise.all([check("0.2.0", "/valid"), check("0.2.0", "/legacy"), check("0.2.1", "/legacy")]);
+    expect([valid.upToDate, valid.incompatibleReason, valid.artifact?.macHealth]).toEqual([false, undefined, macHealth]);
+    expect(missing.upToDate).toBe(false);
+    expect(missing.incompatibleReason).toBeTruthy();
+    expect([equal.upToDate, equal.incompatibleReason]).toEqual([true, undefined]);
+  });
+
+  it("rejects mac-bundle missing or mismatched macHealth before extraction on any platform", async ({ onTestFinished }) => {
+    const dir = mkTmp(), archivePath = path.join(dir, "Kulo-0.2.1-darwin-arm64.zip"), bytes = Buffer.from("not-a-zip");
+    fs.writeFileSync(archivePath, bytes);
+    const sha256 = sha256Hex(bytes), proof = makeMacHealth("0.2.1", sha256), mkdirSpy = vi.spyOn(fsp, "mkdir");
+    onTestFinished(() => mkdirSpy.mockRestore());
+    const base = { version: "0.2.1", tag: "v0.2.1", target: "darwin-arm64-app-zip" as const, installKind: "mac-bundle" as const, archivePath };
+    for (const macHealth of [undefined, makeMacHealth("0.2.0", sha256), makeMacHealth("v0.2.1", sha256), makeMacHealth("0.2.1", "e".repeat(64)), { ...proof, extra: 1 }]) {
+      await expect(prepareAndVerifyDownloadedArtifact({
+        ...base, currentAppPath: path.join(dir, "Kulo.app"), expectedArchive: { size: bytes.byteLength, sha256, macHealth },
+      })).rejects.toThrow(/对话验证/);
+    }
+    expect(mkdirSpy).not.toHaveBeenCalled();
+    await expect(prepareAndVerifyDownloadedArtifact({
+      version: "0.2.1", tag: "v0.2.1", target: "linux-x64-appimage", installKind: "linux-appimage", archivePath, expectedArchive: { size: bytes.byteLength, sha256 },
+    })).resolves.toMatchObject({ target: "linux-x64-appimage", archiveSha256: sha256 });
+  });
 });
 
 describe("release-feed.mjs and R2 10 GB rolling retention", () => {
@@ -355,15 +418,20 @@ describe("release-feed.mjs and R2 10 GB rolling retention", () => {
     fs.writeFileSync(path.join(dir, "Kulo-0.2.1-darwin-arm64.dmg"), "dmg-data");
     fs.writeFileSync(path.join(dir, "Kulo-Runtime-0.2.1-linux-arm64.tar.gz"), "rt-data");
 
+    const macHealth = makeMacHealth("0.2.1", sha256Hex("zip-data"));
     const { feed, catalog } = buildReleaseFeed({
       dir,
       tag: "v0.2.1",
       repo: "moonoops/Kulo",
       r2PublicUrl: "https://releases.kulo.dev",
       minDataVersion: 3,
+      macHealth,
     });
     expect(feed.artifacts).toHaveLength(3);
     expect(catalog.artifacts).toHaveLength(3);
+    expect(feed.artifacts.find((a) => a.target === "darwin-arm64-app-zip")?.macHealth).toEqual(macHealth);
+    expect(feed.artifacts.filter((a) => a.target !== "darwin-arm64-app-zip").every((a) => a.macHealth === undefined)).toBe(true);
+    expect(!("macHealth" in catalog) && catalog.artifacts.every((a) => Object.keys(a).sort().join(",") === "name,sha256,size")).toBe(true);
     expect(feed.artifacts[0]!.urls).toEqual([
       "https://releases.kulo.dev/releases/v0.2.1/Kulo-0.2.1-darwin-arm64.dmg",
       "https://github.com/moonoops/Kulo/releases/download/v0.2.1/Kulo-0.2.1-darwin-arm64.dmg",
@@ -375,6 +443,25 @@ describe("release-feed.mjs and R2 10 GB rolling retention", () => {
     expect(plan.deletePrefixes).toEqual(["releases/v0.2.1/", "releases/v0.2.0/"]);
     expect(plan.pruneDmgFromTags).toEqual(["v0.2.2"]);
   });
+
+  it("rejects absent, stale, wrong-version, invalid, or orphan macHealth in buildReleaseFeed", () => {
+    const dir = mkTmp(), noMacDir = mkTmp();
+    fs.writeFileSync(path.join(dir, "Kulo-0.2.1-darwin-arm64.zip"), "zip-data");
+    fs.writeFileSync(path.join(noMacDir, "Kulo-Runtime-0.2.1-linux-arm64.tar.gz"), "rt-data");
+    const zipSha = sha256Hex("zip-data"), valid = makeMacHealth("0.2.1", zipSha);
+    expect(() => buildReleaseFeed({ dir, tag: "v0.2.1" })).toThrow();
+    for (const bad of [
+      makeMacHealth("0.2.1", sha256Hex("stale-zip")), makeMacHealth("0.2.0", zipSha), makeMacHealth("v0.2.1", zipSha),
+      { ...valid, formatVersion: 2 }, { ...valid, inventoryHash: "F".repeat(64) }, { ...valid, extra: 1 },
+    ]) expect(() => buildReleaseFeed({ dir, tag: "v0.2.1", macHealth: bad })).toThrow();
+    const preview = mkTmp();
+    fs.writeFileSync(path.join(preview, "Kulo-0.2.1-rc.1-darwin-arm64.zip"), "zip-data");
+    expect(() => buildReleaseFeed({ dir: preview, tag: "v0.2.1-rc.1" })).toThrow();
+    const rc = makeMacHealth("0.2.1-rc.1", zipSha);
+    expect(buildReleaseFeed({ dir: preview, tag: "v0.2.1-rc.1", macHealth: rc }).feed.artifacts[0]?.macHealth).toEqual(rc);
+    expect(buildReleaseFeed({ dir: noMacDir, tag: "v0.2.1" }).feed.artifacts).toHaveLength(1);
+    expect(() => buildReleaseFeed({ dir: noMacDir, tag: "v0.2.1", macHealth: valid })).toThrow();
+  });
 });
 
 describe("headless runtime atomic install and CLI git updater", () => {
@@ -382,41 +469,278 @@ describe("headless runtime atomic install and CLI git updater", () => {
     const tmp = mkTmp();
     const installRoot = path.join(tmp, "opt-kulo");
 
-    async function makeRuntimeTarball(version: string): Promise<string> {
-      const stage = path.join(tmp, `build-${version}`);
-      const rootName = `Kulo-Runtime-${version}-linux-arm64`;
-      const appDir = path.join(stage, rootName, "app");
-      await fsp.mkdir(path.join(appDir, "dist"), { recursive: true });
-      await fsp.mkdir(path.join(appDir, "web/dist"), { recursive: true });
-      const runtimeBytes = Buffer.from(`// runtime ${version}\n`);
-      const webBytes = Buffer.from(`<html>${version}</html>`);
-      await fsp.writeFile(path.join(appDir, "dist/runtime.js"), runtimeBytes);
-      await fsp.writeFile(path.join(appDir, "web/dist/index.html"), webBytes);
-      await fsp.writeFile(path.join(appDir, "kulo-release.identity.json"), JSON.stringify({
-        entryFiles: [
-          { path: "dist/runtime.js", kind: "file", size: runtimeBytes.byteLength, sha256: createHash("sha256").update(runtimeBytes).digest("hex") },
-          { path: "web/dist/index.html", kind: "file", size: webBytes.byteLength, sha256: createHash("sha256").update(webBytes).digest("hex") },
-        ],
-      }));
-      const tarPath = path.join(tmp, `${rootName}.tar.gz`);
-      await execFileAsync("tar", ["-czf", tarPath, "-C", stage, rootName]);
-      return tarPath;
-    }
-
     const t1 = await makeRuntimeTarball("0.2.0");
     const t2 = await makeRuntimeTarball("0.2.1");
     const t3 = await makeRuntimeTarball("0.2.2");
 
-    await installHeadlessRuntimeRelease({ archivePath: t1, version: "0.2.0", installRoot });
+    await installHeadlessRuntimeRelease({ ...t1, version: "0.2.0", installRoot });
     expect(await fsp.readlink(path.join(installRoot, "current"))).toBe("releases/v0.2.0");
 
-    await installHeadlessRuntimeRelease({ archivePath: t2, version: "0.2.1", installRoot });
+    await installHeadlessRuntimeRelease({ ...t2, version: "0.2.1", installRoot });
     expect(await fsp.readlink(path.join(installRoot, "current"))).toBe("releases/v0.2.1");
 
-    await installHeadlessRuntimeRelease({ archivePath: t3, version: "0.2.2", installRoot });
+    await installHeadlessRuntimeRelease({ ...t3, version: "0.2.2", installRoot });
     expect(await fsp.readlink(path.join(installRoot, "current"))).toBe("releases/v0.2.2");
     expect((await fsp.readdir(path.join(installRoot, "releases"))).sort()).toEqual(["v0.2.1", "v0.2.2"]);
+    const unrelated = path.join(installRoot, "releases", "videos");
+    await fsp.mkdir(unrelated);
+    await fsp.writeFile(path.join(unrelated, "keep"), "user-owned");
+    const rebuilt = await makeRuntimeTarball("0.2.2", "rebuilt");
+    const same = await installHeadlessRuntimeRelease({
+      ...rebuilt, version: "0.2.2", installRoot,
+    });
+    const old = path.resolve(installRoot, same.previousTarget!);
+    expect(old).not.toBe(same.versionDir);
+    expect(await fsp.readFile(path.join(old, "app/dist/runtime.js"), "utf8")).toContain("0.2.2");
+    expect(await fsp.readFile(path.join(same.currentLink, "app/dist/runtime.js"), "utf8")).toContain("rebuilt");
+    expect(await fsp.readFile(path.join(unrelated, "keep"), "utf8")).toBe("user-owned");
+
+    const swapped = await makeRuntimeTarball("0.2.2", "swapped-payload");
+    await expect(installHeadlessRuntimeRelease({
+      archivePath: swapped.archivePath, expectedArchive: rebuilt.expectedArchive, version: "0.2.2", installRoot,
+    })).rejects.toThrow(/SHA-256|大小/);
+    await expect(installHeadlessRuntimeRelease({
+      archivePath: swapped.archivePath,
+      expectedArchive: { size: swapped.expectedArchive.size, sha256: "0".repeat(64) },
+      version: "0.2.2",
+      installRoot,
+    })).rejects.toThrow(/SHA-256|大小/);
+    await expect(installHeadlessRuntimeRelease({
+      archivePath: swapped.archivePath,
+      expectedArchive: { size: 0, sha256: swapped.expectedArchive.sha256 },
+      version: "0.2.2",
+      installRoot,
+    })).rejects.toThrow(/预期大小无效/);
+    expect(await fsp.realpath(same.currentLink)).toBe(await fsp.realpath(same.versionDir));
+    expect(await fsp.readFile(path.join(same.currentLink, "app/dist/runtime.js"), "utf8")).toContain("rebuilt");
+    expect(await fsp.readFile(path.join(old, "app/dist/runtime.js"), "utf8")).toContain("0.2.2");
+    expect((await fsp.readdir(path.join(installRoot, "releases"))).filter((n) => n.startsWith(".stage-"))).toEqual([]);
+
+    const next = { ...t1, version: "0.2.0", installRoot };
+    const release = acquireReleaseOperationLock(installRoot);
+    try { await expect(installHeadlessRuntimeRelease(next)).rejects.toMatchObject({ code: "recovery_busy" }); }
+    finally { release(); }
+    const incompatible = await makeRuntimeTarball("0.2.3", "future", 4);
+    await expect(installHeadlessRuntimeRelease({ ...incompatible, version: "0.2.3", installRoot })).rejects.toThrow(/数据/);
+    await expect(installHeadlessRuntimeRelease({ ...next, version: "0.2.5" })).rejects.toThrow(/版本/);
+    await fsp.appendFile(path.join(same.versionDir, "runtime/node"), "changed");
+    await expect(installHeadlessRuntimeRelease(next)).rejects.toThrow(/启动文件/);
+    expect(await fsp.realpath(same.currentLink)).toBe(await fsp.realpath(same.versionDir));
+    expect(await fsp.readFile(path.join(old, "app/dist/runtime.js"), "utf8")).toContain("0.2.2");
   });
+
+  it("restores the last working link on rejected handoff without replacing a newer selection", async () => {
+    const installRoot = mkTmp();
+    const old = await installHeadlessRuntimeRelease({ ...await makeRuntimeTarball("0.2.0"), version: "0.2.0", installRoot });
+    const candidate = { ...await makeRuntimeTarball("0.2.1"), version: "0.2.1", installRoot };
+    const oldTarget = await fsp.readlink(old.currentLink);
+    const abort = async () => { throw new Error("handoff rejected"); };
+    await expect(installHeadlessRuntimeRelease(candidate, abort)).rejects.toThrow("handoff rejected");
+    expect(await fsp.readlink(old.currentLink)).toBe(oldTarget);
+
+    // A replacement made by a different owner during handoff must survive even if we fail.
+    const manual = "releases/manually-selected";
+    await expect(installHeadlessRuntimeRelease(candidate, async () => {
+      await fsp.unlink(old.currentLink);
+      await fsp.symlink(manual, old.currentLink);
+      await abort();
+    })).rejects.toThrow(/已更改/);
+    expect(await fsp.readlink(old.currentLink)).toBe(manual);
+  });
+
+  it("does not put an altered prior release back into service or keep a failed first link", async () => {
+    const installRoot = mkTmp();
+    const initial = { ...await makeRuntimeTarball("0.2.0"), version: "0.2.0", installRoot };
+    await expect(installHeadlessRuntimeRelease(initial, async () => {
+      throw new Error("no launcher");
+    })).rejects.toThrow("no launcher");
+    await expect(fsp.lstat(path.join(installRoot, "current"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const old = await installHeadlessRuntimeRelease(initial);
+    const candidate = { ...await makeRuntimeTarball("0.2.1"), version: "0.2.1", installRoot };
+    await expect(installHeadlessRuntimeRelease(candidate, async () => {
+      await fsp.appendFile(path.join(old.versionDir, "bin/kulo-host"), "changed");
+      throw new Error("handoff rejected");
+    })).rejects.toThrow(/无法恢复/);
+    expect(await fsp.readlink(old.currentLink)).toBe("releases/v0.2.1");
+    expect(await fsp.readFile(path.join(old.versionDir, "bin/kulo-host"), "utf8")).toContain("changed");
+  });
+
+  it("rejects invalid expectedVersion before touching trust or restarting headless runtime", async () => {
+    const closeRuntime = vi.fn(async () => {});
+    const restart = vi.fn();
+    const exit = vi.fn();
+    await expect(applyHeadlessRuntimeRemoteUpdate({
+      appRoot: mkTmp(),
+      installRoot: mkTmp(),
+      dataDir: mkTmp(),
+      currentVersion: "0.2.0",
+      expectedVersion: "not-a-version",
+      closeRuntime,
+      restart,
+      exit,
+    })).rejects.toThrow(/版本号无效/);
+    expect(closeRuntime).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  async function startRuntimeFeed(body?: string) {
+    const kp = makeEdKeyPair();
+    const appRoot = mkTmp();
+    let downloaded = false;
+    const pkg1 = await makeRuntimeTarball("0.2.2", body, 3);
+    const pkg1Bytes = fs.readFileSync(pkg1.archivePath);
+    const artifactName = "Kulo-Runtime-0.2.2-linux-x64.tar.gz";
+    const artifactPath = `/releases/v0.2.2/${artifactName}`;
+    let feedText = "";
+    let sigText = "";
+    const feedOrigin = await startServer((req, res) => {
+      if (req.url === "/latest.json" || req.url === "/latest.json.sig") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(req.url === "/latest.json" ? feedText : sigText);
+        return;
+      }
+      if (req.url === artifactPath) {
+        downloaded = true;
+        res.writeHead(200, { "Content-Type": "application/gzip", "Content-Length": String(pkg1Bytes.length) });
+        res.end(pkg1Bytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    feedText = JSON.stringify({
+      formatVersion: 1, version: "0.2.2", tag: "v0.2.2", publishedAt: "2026-12-27T01:00:00.000Z", minDataVersion: 3,
+      artifacts: [{
+        target: "linux-x64-runtime", platform: "linux", arch: "x64", kind: "headless-runtime",
+        name: artifactName, size: pkg1.expectedArchive.size, sha256: pkg1.expectedArchive.sha256,
+        urls: [`${feedOrigin}${artifactPath}`],
+      }],
+    }, null, 2) + "\n";
+    sigText = JSON.stringify(signReleaseFeed(feedText, kp.privateKey, "k1").envelope) + "\n";
+    fs.writeFileSync(path.join(appRoot, "kulo-update-trust.json"), JSON.stringify({
+      formatVersion: 1, keys: { k1: kp.publicKey }, feedUrls: [`${feedOrigin}/latest.json`],
+    }));
+
+    return { appRoot, downloaded: () => downloaded, archiveSha256: pkg1.expectedArchive.sha256 };
+  }
+
+  it(
+    "refuses headless remote update when live feed version differs from expectedVersion before download or restart",
+    async ({ onTestFinished }) => {
+      const selection = vi.spyOn(hostUpdates, "resolveHostUpdateTarget")
+        .mockReturnValueOnce({ target: "linux-x64-runtime", installKind: "headless-runtime" });
+      onTestFinished(() => selection.mockRestore());
+      const { appRoot, downloaded } = await startRuntimeFeed();
+      const closeRuntime = vi.fn(async () => {});
+      const restart = vi.fn();
+      const exit = vi.fn();
+      await expect(applyHeadlessRuntimeRemoteUpdate({
+        appRoot,
+        installRoot: mkTmp(),
+        dataDir: mkTmp(),
+        currentVersion: "0.2.0",
+        expectedVersion: "0.2.1",
+        allowLocalHttp: true,
+        closeRuntime,
+        restart,
+        exit,
+      })).rejects.toThrow(/不一致/);
+      expect(downloaded()).toBe(false);
+      expect(closeRuntime).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
+      expect(exit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a republished archive even with the same signed version before download or restart", async ({ onTestFinished }) => {
+    const selection = vi.spyOn(hostUpdates, "resolveHostUpdateTarget")
+      .mockReturnValue({ target: "linux-x64-runtime", installKind: "headless-runtime" });
+    onTestFinished(() => selection.mockRestore());
+    const selected = await startRuntimeFeed("original");
+    const changed = await startRuntimeFeed("rebuilt");
+    const options = {
+      appRoot: changed.appRoot, installRoot: mkTmp(), dataDir: mkTmp(), allowLocalHttp: true,
+      currentVersion: "0.2.0", expectedVersion: "0.2.2", currentDataVersion: 3,
+      expectedArchiveSha256: selected.archiveSha256, closeRuntime: vi.fn(async () => {}), restart: vi.fn(), exit: vi.fn(),
+    };
+    await expect(applyHeadlessRuntimeRemoteUpdate(options)).rejects.toThrow(/更新包已变化/);
+    const same = { ...options, currentVersion: options.expectedVersion, expectedArchiveSha256: changed.archiveSha256 };
+    await expect(applyHeadlessRuntimeRemoteUpdate(same)).rejects.toThrow(/无法确认/);
+    await expect(applyHeadlessRuntimeRemoteUpdate({
+      ...same, runningReceipt: { archiveSha256: selected.archiveSha256, runtimeSha256: "e".repeat(64) },
+    })).rejects.toThrow(/无法确认/);
+    expect(changed.downloaded()).toBe(false);
+    expect(options.closeRuntime).not.toHaveBeenCalled();
+    expect(options.restart).not.toHaveBeenCalled();
+    expect(options.exit).not.toHaveBeenCalled();
+  });
+
+  it(
+    "rolls back headless runtime symlink on async restart failure or cancellation and succeeds on retry",
+    async ({ onTestFinished }) => {
+      const selection = vi.spyOn(hostUpdates, "resolveHostUpdateTarget")
+        .mockReturnValue({ target: "linux-x64-runtime", installKind: "headless-runtime" });
+      onTestFinished(() => selection.mockRestore());
+
+      const { appRoot, archiveSha256 } = await startRuntimeFeed();
+      const installRoot = mkTmp();
+      const old = await installHeadlessRuntimeRelease({ ...await makeRuntimeTarball("0.2.0"), version: "0.2.0", installRoot });
+      const readCurrent = () => fs.realpathSync(old.currentLink);
+      const initialTarget = readCurrent();
+      const baseOpts = {
+        appRoot, installRoot, dataDir: mkTmp(), currentVersion: "0.2.0", currentDataVersion: 3,
+        expectedArchiveSha256: archiveSha256,
+        expectedVersion: "0.2.2", allowLocalHttp: true, flushDelayMs: 0,
+      };
+      const closeRuntime = vi.fn(async () => {});
+      const exit = vi.fn();
+      await expect(applyHeadlessRuntimeRemoteUpdate({
+        ...baseOpts, closeRuntime, exit,
+        restart: async () => { await Promise.resolve(); throw new Error("handoff rejected"); },
+      })).rejects.toThrow("handoff rejected");
+      expect(closeRuntime).not.toHaveBeenCalled();
+      expect(exit).not.toHaveBeenCalled();
+      expect(readCurrent()).toBe(initialTarget);
+
+      const abort = new AbortController();
+      const restart = vi.fn();
+      await expect(applyHeadlessRuntimeRemoteUpdate({
+        ...baseOpts, closeRuntime, exit, restart, signal: abort.signal,
+        onStatus: status => { if (status.state === "restarting") abort.abort(); },
+      })).rejects.toMatchObject({ name: "AbortError" });
+      expect(restart).not.toHaveBeenCalled();
+      expect(closeRuntime).not.toHaveBeenCalled();
+      expect(exit).not.toHaveBeenCalled();
+      expect(readCurrent()).toBe(initialTarget);
+
+      const order: string[] = [];
+      let announced: HeadlessReleaseReceipt | undefined;
+      const result = await applyHeadlessRuntimeRemoteUpdate({
+        ...baseOpts,
+        onStatus: report => { if (report.state === "restarting") announced = report.headlessReceipt; },
+        restart: async () => { order.push("restart:start"); await Promise.resolve(); order.push("restart:accepted"); },
+        closeRuntime: async () => { order.push("close:start"); await Promise.resolve(); order.push("close:done"); },
+        exit: (code: number) => { order.push(`exit:${code}`); },
+      });
+      expect(result).toEqual({ status: "restarting", version: "0.2.2" });
+      expect(order).toEqual(["restart:start", "restart:accepted", "close:start", "close:done", "exit:0"]);
+      expect(readCurrent()).not.toBe(initialTarget);
+      const root = readCurrent();
+      const runningReceipt = await readRunningHeadlessReceipt({
+        appRoot: path.join(root, "app"), nodePath: path.join(root, "runtime/node"),
+        entryPath: path.join(root, "app/node_modules/@kulo/cli/dist/headless-host.js"), version: result.version,
+      });
+      expect(announced).toMatchObject({ archiveSha256, runtimeSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      expect(runningReceipt).toEqual(announced);
+      await expect(applyHeadlessRuntimeRemoteUpdate({
+        ...baseOpts, runningReceipt, currentVersion: result.version, closeRuntime, restart, exit,
+      })).resolves.toEqual({ status: "up-to-date", version: result.version });
+      expect(restart).not.toHaveBeenCalled();
+    },
+    15_000,
+  );
 
   it("refuses git auto-update when working tree is dirty", async () => {
     const logs: string[] = [];
@@ -434,6 +758,18 @@ describe("headless runtime atomic install and CLI git updater", () => {
 });
 
 describe("desktop preferences, menu, and updater controller", () => {
+  it("never terminates an attached external Hub to apply an update", async () => {
+    const onBeforeApply = vi.fn(), onQuit = vi.fn();
+    const ctrl = createDesktopUpdaterController({
+      currentVersion: "0.2.0", currentDataVersion: 3, isPackaged: true, isDevMode: () => false, isAttached: () => true,
+      getAutoUpdate: () => false, appRoot: mkTmp(), dataDir: mkTmp(), execPath: "Kulo", bundleId: "io.kulo.desktop",
+      platform: "darwin", arch: "arm64", onStatusChange: vi.fn(), onBeforeApply, onQuit, onLog: vi.fn(),
+    });
+    await expect(ctrl.applyAndRestart()).rejects.toThrow(/外接/);
+    expect(onBeforeApply).not.toHaveBeenCalled();
+    expect(onQuit).not.toHaveBeenCalled();
+  });
+
   it("defaults autoUpdate to true for legacy preference files and persists updates", () => {
     const dir = mkTmp();
     const prefFile = path.join(dir, "desktop-preferences.json");
@@ -510,6 +846,7 @@ describe("desktop preferences, menu, and updater controller", () => {
         name: "Kulo-0.2.1-darwin-arm64.zip",
         size: 123,
         sha256: "d".repeat(64),
+        macHealth: makeMacHealth("0.2.1", "d".repeat(64)),
       }],
     }, null, 2) + "\n";
     const sigText = JSON.stringify(signReleaseFeed(feedText, kp.privateKey, "k1").envelope) + "\n";

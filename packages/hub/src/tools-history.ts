@@ -10,7 +10,7 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { historyDeliveryGuard } from "./authorized-history-delivery.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
-import { defineJsonTool as tool, optEnum, optInt, optNum, optStr, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool as tool, jsonToolResult, rawToolResult, optEnum, optInt, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { activeArchiveTurn, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
 import { toolOutputArchive } from "./tool-output-archive.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
@@ -166,7 +166,7 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
     }),
     tool({
       name: "kulo_history_read", replay: "safe",
-      description: "Pass recent alone (1–20 messages before this turn in this chat), or ref to open a quote. Copy citations unchanged and state coverage gaps. Legacy settings use entry_id.",
+      description: "Pass recent alone (1–20 messages plus separate publication facts for recent inputs in this chat), or ref to open a quote. Copy citations unchanged and state coverage gaps. Legacy settings use entry_id.",
       parameters: toolObj({ recent: count(20), ref: optStr(), entry_id: optNum(), conversation_id: optNum(), offset: optNum(), limit: optNum() }),
       execute: async (args, api, x) => {
         const { entry_id: entryId, conversation_id: conversationId, ref, recent, ...r } = args;
@@ -179,7 +179,9 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
           }
           const first = (await api.snapshot(LiveDoc, api.conversationId, x))?.run?.first;
           if (!first) throw new KuloHttpError(403, "history_forbidden", "无法确定本轮对话的起点。");
-          return authorized().recent(+api.conversationId, +first, recent, x);
+          let grant: string | undefined;
+          const result = await authorized().recent(+api.conversationId, +first, recent, x, key => { grant = key; });
+          return rawToolResult(jsonToolResult(result, { details: grant ? { historyWindowKey: grant } : undefined }));
         }
         const id = parseHistoryCitationRef(ref);
         if (authorized && id && conversationId == null && entryId == null) return authorized().read(+api.conversationId, { ref: id, ...r }, x);

@@ -13,7 +13,7 @@ import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { formatRedactedError, generateClientId, useAbortableResource, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { ApiProviderModal, type ApiProviderModalState, type ApiProviderSavePayload } from "./api-provider-modal";
-import { backgroundModelApi } from "./orchestrator-model";
+import { backgroundModelApi } from "./subconscious-model";
 import { ExternalClientsModule } from "./external-agents-list";
 import { ActionMenu } from "./model-selection-fields";
 import { OAuthSubscriptionModal } from "./oauth-modal";
@@ -226,7 +226,7 @@ export function ModelsModule({
     const clearDef = defaultProvider === pid ? { defaultProvider: "", defaultModel: "" } : {};
     const resetBg = async () => {
       if (bgStatus?.mode === "kulo-provider" && bgStatus.providerId === pid) {
-        await backgroundModelApi.configure({ mode: "off", onlyIfProviderId: pid });
+        await backgroundModelApi.configure({ mode: "off", onlyIfProviderId: pid, expectedRevision: bgStatus.revision });
       }
     };
     if (target.kind === "oauth") {
@@ -341,7 +341,7 @@ export function ModelsModule({
   const isOauthDel = deleteConfirm?.kind === "oauth", delLbl = deleteConfirm?.label ?? "";
   const bgSuffix = deleteConfirm && bgStatus?.mode === "kulo-provider"
     && bgStatus.providerId === (deleteConfirm.kind === "gateway" ? "kulo-gateway" : deleteConfirm.id)
-    ? t(" 使用此连接的后台推理将暂停。", " Background inference using this connection will pause.") : "";
+    ? t(" 使用此连接的潜意识模型将暂停。", " The subconscious model using this connection will pause.") : "";
   const showInlineError = !providerModal?.open && !oauthModal?.open;
   const connError = showInlineError && (modelDraft.error || catalogError);
 

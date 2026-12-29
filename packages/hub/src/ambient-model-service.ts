@@ -18,7 +18,8 @@ import { completeInstalledModel, resolveInstalled, type InstalledModelHost } fro
 import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID, QWEN_CHAT_TEMPLATE_THINKING_RE } from "./provider-connections.js";
 import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
 import { resolveModelThinkingSelection } from "./models.js";
-import { ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries } from "./zero-tool-thinking.js";
+import { directBudget, directResult, installedBudget, installedResult, localResult } from "./background-completion.js";
+import { isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries } from "./zero-tool-thinking.js";
 
 export { loopbackJsonPost };
 
@@ -204,7 +205,7 @@ export class AmbientModelService {
   async #resolveProviderModel(providerId?: string, modelId?: string): Promise<{ model: Model<Api> } | { reason: string }> {
     const pid = readNonEmptyString(providerId), mid = readNonEmptyString(modelId);
     if (!pid || !mid) return { reason: "请选择有效的供应商与对话模型。" };
-    if (!P.isConversationModel({ id: mid }) || NON_CHAT_RE.test(mid)) return { reason: "仅支持选择对话文本模型作为后台处理模型。" };
+    if (!P.isConversationModel({ id: mid }) || NON_CHAT_RE.test(mid)) return { reason: "仅支持选择对话文本模型作为潜意识模型。" };
     const mc = this.#h.modelConfig?.();
     let isBuiltin = false;
     if (mc) {
@@ -254,6 +255,8 @@ export class AmbientModelService {
     return mb;
   }
 
+  get deploying() { return this.#job?.status === "queued" || this.#job?.status === "running"; }
+
   async status(): Promise<P.AssistantBackgroundModelStatus> {
     const cfg = await this.#h.persistedConfig();
     const job = this.#job ? { ...this.#job } : undefined;
@@ -270,7 +273,7 @@ export class AmbientModelService {
       }
     } else if (cfg.mode === "kulo-provider") {
       const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId);
-      if ("reason" in res) error = `已选后台模型不可用。${res.reason}`;
+      if ("reason" in res) error = `已选潜意识模型不可用。${res.reason}`;
     } else {
       error = this.#lastError ?? error;
     }
@@ -304,14 +307,14 @@ export class AmbientModelService {
 
   async configure(input: { mode: "off" | "kulo-provider"; providerId?: string; modelId?: string; onlyIfProviderId?: string; expectedRevision?: number }) {
     const pid = readNonEmptyString(input.providerId), mid = readNonEmptyString(input.modelId);
-    if (input.expectedRevision !== undefined) this.#checkRevision(input.expectedRevision, await this.#h.persistedConfig());
     // A different device can switch accounts while the removal dialog is open.
     if (input.mode === "off" && input.onlyIfProviderId !== undefined) {
       const seq = this.#opSeq, current = await this.#h.persistedConfig();
       if (seq !== this.#opSeq || current.mode !== "kulo-provider" || current.providerId !== input.onlyIfProviderId) return this.status();
     }
+    if (input.expectedRevision !== undefined) this.#checkRevision(input.expectedRevision, await this.#h.persistedConfig());
     if (input.mode === "kulo-provider") {
-      if (P.isMainBrainProviderId(pid)) throw codedError("assistant_model_unavailable", 400, "请在 Orchestrator 设置中确认客户端与后台授权。");
+      if (P.isMainBrainProviderId(pid)) throw codedError("assistant_model_unavailable", 400, "请在 Kulo 的潜意识模型设置中确认客户端与授权。");
       const res = await this.#resolveProviderModel(pid, mid);
       if ("reason" in res) throw Object.assign(new Error(res.reason), { status: 400 });
     }
@@ -410,7 +413,7 @@ export class AmbientModelService {
     const signal = AbortSignal.any(input.signal ? [lifetime, input.signal] : [lifetime]);
     const trace = this.#diagnostics.start({
       signal, diagnosticPurpose: input.diagnosticPurpose ?? input.purpose,
-      diagnosticRequestId: input.diagnosticRequestId, diagnosticResult: input.diagnosticResult,
+      diagnosticRequestId: input.diagnosticRequestId, diagnosticResult: input.diagnosticResult, onDiagnostic: input.onDiagnostic,
     });
     try {
       const text = await waitForInference(signal, () => fn({ ...input, signal, trace }));
@@ -451,6 +454,7 @@ export class AmbientModelService {
     await onWireSend?.();
     signal.throwIfAborted();
     const disableThinking = cfg.engine === "omlx" || QWEN_CHAT_TEMPLATE_THINKING_RE.test(cfg.modelId);
+    trace.budget(maxTokens, maxTokens, maxTokens);
     trace.dispatched();
     const res = await loopbackJsonPost(cfg.port ?? defaultPort(cfg.engine), "/v1/chat/completions", {
       model: cfg.modelId, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userContent }],
@@ -462,11 +466,10 @@ export class AmbientModelService {
     let body: { choices?: Array<{ message?: { content?: unknown } }>; usage?: unknown };
     try { body = JSON.parse(res.body); }
     catch { throw codedError("assistant_model_invalid_response"); }
-    await this.#recordUsage("local-managed", cfg.modelId, localUsage(body?.usage));
-    usage?.(localUsage(body?.usage).totalTokens, 0);
-    const content = body?.choices?.[0]?.message?.content;
-    if (typeof content !== "string" || !content.trim()) throw codedError("assistant_model_invalid_response");
-    return this.#h.redact(content);
+    const reported = localUsage(body?.usage);
+    await this.#recordUsage("local-managed", cfg.modelId, reported);
+    usage?.(reported.totalTokens, 0);
+    return this.#h.redact(localResult(body, trace, reported));
   }
 
   async #complete(
@@ -499,7 +502,7 @@ export class AmbientModelService {
       throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
     }
     let callerHookAborted = false;
-    const beforeSend = async () => {
+    const checkDestination = async () => {
       if (!main) {
         const now = await this.#h.persistedConfig();
         if (now.revision !== cfg.revision || now.mode !== cfg.mode || now.modelId !== cfg.modelId || now.providerId !== cfg.providerId ||
@@ -507,9 +510,12 @@ export class AmbientModelService {
           throw codedError("assistant_model_disabled");
         }
       }
+    };
+    const beforeSend = async () => {
       if (input.beforeSend) {
         try { await input.beforeSend(); } catch (err) { callerHookAborted = true; throw err; }
       }
+      await checkDestination();
       signal.throwIfAborted();
     };
     const onWireSend = input.onWireSend
@@ -524,6 +530,7 @@ export class AmbientModelService {
         const text = await this.#completeInstalled(pi, cfg.bindingKey!, {
           ...input, userContent, maxTokens, signal, beforeSend, onWireSend, images: images?.length ? images : undefined,
         }, foregroundHealth);
+        await checkDestination();
         if (!lifetime.aborted) this.#requestError = undefined;
         return text;
       }
@@ -543,6 +550,7 @@ export class AmbientModelService {
       const text = local
         ? await this.#completeLocal(cfg, input.systemPrompt, localContent, maxTokens, signal, input.trace, input.onUsage, onWireSend)
         : await this.#completeModel(model!, { ...input, signal, beforeSend, onWireSend, thinkingLevel }, content, maxTokens, foregroundHealth);
+      await checkDestination();
       if (!main && !lifetime.aborted) this.#requestError = undefined;
       signal.throwIfAborted();
       return text;
@@ -550,10 +558,11 @@ export class AmbientModelService {
       if (callerHookAborted || main || input.signal.aborted || this.#closed || modelTimedOut(error)) throw error;
       if (lifetime.aborted) throw codedError("assistant_model_disabled");
       const code = asRecord(error)?.code;
-      if (code === "ambient_cloud_fallback_disallowed" || code === "assistant_model_invalid_response"
+      if (code === "assistant_model_disabled" || code === "assistant_model_input_length" || code === "assistant_model_output_length"
+        || code === "ambient_cloud_fallback_disallowed" || code === "assistant_model_invalid_response"
         || code === "assistant_multimodal_invalid_response" || code === "assistant_model_unavailable") throw error;
       input.trace.failure(error);
-      this.#requestError = { revision: cfg.revision, message: "后台模型请求失败，请检查连接和可用额度。" };
+      this.#requestError = { revision: cfg.revision, message: "潜意识模型请求失败，请检查连接和可用额度。" };
       throw codedError(code === "assistant_model_thinking_configuration" ? code : "assistant_model_request_failed");
     }
   }
@@ -581,6 +590,7 @@ export class AmbientModelService {
     input.trace.model(brain.provider, brain.modelId, brain.thinkingLevel);
     if (this.#closed) throw codedError("ambient_model_closed");
     if (input.localOnly || input.allowCloudFallback === false) throw codedError("ambient_cloud_fallback_disallowed");
+    const maxTokens = installedBudget(brain, input);
     await input.beforeSend?.();
     input.signal.throwIfAborted();
     if (health && !health.canUseCloud()) throw codedError("ambient_cloud_fallback_disallowed");
@@ -588,22 +598,22 @@ export class AmbientModelService {
     await input.onWireSend?.();
     input.signal.throwIfAborted();
     input.onModelResolved?.(`${brain.provider}/${brain.modelId}`);
-    const extra = (brain.provider === "acp:pi" || input.purpose === "backstage_review") && brain.thinkingLevel !== "off"
-      ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
     input.trace.dispatched();
     const result = await completeInstalledModel(this.#h.installed, brain, key, {
       systemPrompt: input.systemPrompt, userContent: this.#h.redact(input.userContent),
-      maxTokens: (input.maxTokens ?? 1200) + extra, images: input.images, purpose: input.purpose,
+      maxTokens, images: input.images, purpose: input.purpose,
     }, input.signal).catch((error: unknown) => {
       const first = count(asRecord(error)?.firstResponseMs);
       if (first !== undefined) input.trace.firstResponse(first);
       throw error;
     });
-    input.trace.firstResponse(result.firstResponseMs);
-    input.onUsage?.(result.tokens, result.costUSD);
-    await this.#recordUsage(brain.provider, result.modelId, { totalTokens: result.tokens });
+    if (result.firstResponseMs !== undefined || !result.failure) input.trace.firstResponse(result.firstResponseMs);
+    if (!result.failure || result.tokens !== undefined || result.costUSD !== undefined) {
+      input.onUsage?.(result.tokens, result.costUSD);
+      await this.#recordUsage(brain.provider, result.modelId, { totalTokens: result.tokens });
+    }
     input.signal.throwIfAborted();
-    return this.#h.redact(result.text);
+    return this.#h.redact(installedResult(result, input.trace));
   }
 
   /** A bounded text-only step. Never creates an Agent session or opens tools. */
@@ -673,7 +683,7 @@ export class AmbientModelService {
     input.trace.model(model.provider, model.id, effort);
     const needsHeadroom = effort !== "off"
       || (Boolean(model.reasoning) && model.api !== "anthropic-messages" && (!input.onUsage || input.purpose === "backstage_review"));
-    const targetTokens = baseTokens + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
+    const maxTokens = directBudget(model, input.systemPrompt, content, baseTokens, needsHeadroom, input.trace, effort, input.purpose);
     let wireDispatched = false, hookError: unknown, status: number | undefined, connectTimeout = false;
     const runWireHooks = async (resolved: Model<Api>, signal: AbortSignal) => {
       signal.throwIfAborted();
@@ -722,7 +732,7 @@ export class AmbientModelService {
     }, {
       signal, websocketConnectTimeoutMs: P.MODEL_TIMEOUTS.connectMs, timeoutMs: P.MODEL_TIMEOUTS.totalMs,
       ...(model.api !== "bedrock-converse-stream" ? { fetch: requestFetch(signal) } : {}),
-      maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
+      maxTokens, maxRetries: 0,
       cacheRetention: "none", disableNativeTools: true,
       ...(effort !== "off" ? { reasoning: effort } : {}),
       onPayload: async (payload: unknown, resolved: Model<Api> = model) => {
@@ -746,6 +756,10 @@ export class AmbientModelService {
       },
     } as Parameters<Models["streamSimple"]>[2]));
     if (hookError !== undefined) throw hookError;
+    input.trace.usage(msg.usage?.totalTokens, undefined, {
+      stop: msg.stopReason === "stop" || msg.stopReason === "length" ? msg.stopReason : "other",
+      outputTokens: msg.usage?.output, hasText: msg.content.some(p => p.type === "text" && !!p.text.trim()),
+    });
     const failed = msg.stopReason === "error" || msg.stopReason === "aborted";
     // Preserve reported partial usage. Ignore empty counters on preflight failures.
     if (!input.preferMainModel && (!failed || msg.usage?.totalTokens || msg.usage?.input || msg.usage?.output ||
@@ -758,11 +772,7 @@ export class AmbientModelService {
       throw codedError(/thinking ?(?:budget|level)/i.test(msg.errorMessage ?? "")
         ? "assistant_model_thinking_configuration" : "assistant_model_request_failed", status);
     }
-    const text = msg.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
-    if (msg.stopReason !== "stop" || !text.trim() || msg.content.some((p) => p.type === "toolCall")) {
-      throw codedError(Array.isArray(content) ? "assistant_multimodal_invalid_response" : "assistant_model_invalid_response");
-    }
-    return this.#h.redact(text);
+    return this.#h.redact(directResult(msg, Array.isArray(content)));
   }
 
   async completeZeroToolVisionJson(input: InferenceDiagnosticOptions & { systemPrompt: string; userText: string; imageBase64: string; mimeType: "image/jpeg" | "image/png" | "image/webp"; maxTokens?: number }) {

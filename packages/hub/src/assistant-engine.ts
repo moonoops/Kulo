@@ -690,7 +690,7 @@ export class AssistantCoordinator {
       if (!active) return null;
       return S.upsertAssistantCardInDoc(doc, {
         situationId: id, situationKey: key, sourceApp: ev.appId, sourceLabel: ev.appLabel, kind: "fyi", eventIds: events.map((e) => e.id),
-        title: this.#rd(active.label, 80), summary: "尚未分析，恢复后台模型后会继续检查。", rulesOnly: true, now: ts,
+        title: this.#rd(active.label, 80), summary: "尚未分析，恢复潜意识模型后会继续检查。", rulesOnly: true, now: ts,
       });
     });
   }

@@ -6,7 +6,7 @@ import { CONTEXT_AUTHORITY_CHANGED, type ClientToHubMessage, type ConversationSe
 import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import * as rh from "../../../test/helpers/react-harness";
 import { kuloRest } from "../../kulo-api";
-import { describeLocalizedKuloError } from "../../kulo-error";
+import { describeLocalizedKuloError, describeReplyFailure } from "../../kulo-error";
 import { setLanguage } from "../../kulo-i18n";
 import { ConversationSearchDialog } from "./conversation-library";
 import { ChatToolStepList, type ChatToolCallItem } from "./conversation-message-row";
@@ -279,6 +279,20 @@ describe("ChatToolStepList disclosure toggle", () => {
 describe("KuloTurnErrorCard recovery and clipboard", () => {
   const base = () => ({ modelId: "gemini-4-neon", retrying: false, onRetry: vi.fn(), onOpenModelSettings: vi.fn(), onDismiss: vi.fn()});
   const legacyContextError = "本轮上下文授权已变更，已停止请求。请重新发送。";
+
+  it("labels only known failure stages and keeps recovery gated on the refreshed conversation", () => {
+    const err = { reason: "interrupted", stage: "model_stream" };
+    const descriptor = describeReplyFailure(err);
+    const props = { ...base(), descriptor, sourceMessageId: 17, onNavigateReply: vi.fn(), connected: false };
+    const html = ssr(<KuloTurnErrorCard {...props} />);
+    expect(html).toContain("接收模型回复");
+    expect(html).toContain("查看原消息");
+    const tree = renderWithHooks(() => KuloTurnErrorCard(props));
+    expect(requireButtonByLabel(tree, /重试/, Button).props).toMatchObject({ isDisabled: true });
+    expect(describeReplyFailure({ ...err, stage: "future" })).toEqual(describeLocalizedKuloError(err));
+    setLanguage("en");
+    expect(describeReplyFailure({ ...err, stage: "context" }).title).toContain("Preparing context");
+  });
 
   it.each([
     ["zh-CN", "上下文校验未通过", "重新发送原消息", "关闭"],

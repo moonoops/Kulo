@@ -149,7 +149,7 @@ function AppShell() {
   };
 
   const workspace = useWorkspaceCollaboration({ changeAssistant: conv.changeAssistant, connected, settingsMode, scope: deliveryScope, topics: s.topics, activeTopicId: s.activeTopicId, envs, projects,
-    settings, onSettingsUpdated: ws.acceptSettings, onTopicsChange: hub.setTopics, onProjectsChange: hub.setProjects, openTopic: conv.openTopic });
+    settings, onSettingsUpdated: ws.acceptSettings, onTopicsChange: hub.setTopics, onProjectsChange: hub.setProjects, openTopic: conv.openTopic, navigate: conv.navigate });
   const sub = useChatSubmission({ ...s, workspaceAgents: workspace.value.agents, onEdit: conv.composerProps.onDraftTextChange, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
   const currentChat = conversationMode && s.activeTopic?.id === s.activeTopicId && !workspace.historyOnly && !s.viewingHistory && !conv.localTopics.selected && !s.activeTopic?.archived && !s.activeTopic?.deletedAt;
   const topicId = currentChat ? s.activeTopicId : undefined;
@@ -176,11 +176,9 @@ function AppShell() {
   rowRef.current = { conv, s, sub };
   const rowHandlers = useMemo(() => ({
     onNavigateReply: (messageId: number) => rowRef.current.conv.navigate({ topicId: rowRef.current.s.activeTopicId, messageId }),
-    onRetrySubmission: (target: PendingSubmissionBackup) =>
-      void rowRef.current.sub.dispatchSubmissionWithAck(target).catch((e: unknown) => setActionError(errMsg(e, "无法恢复待发消息", "Could not restore the pending message"))),
+    onRetrySubmission: (target: PendingSubmissionBackup) => rowRef.current.sub.dispatchSubmissionWithAck(target),
     onEditSubmission: (target: PendingSubmissionBackup) => rowRef.current.conv.recoverSub(target),
     onResumePaused: () => rowRef.current.sub.resumeQueuedMessages(rowRef.current.s.activeTopicId),
-    isEditingSubmission: (b: PendingSubmissionBackup) => rowRef.current.s.editingSubmissionRef.current.has(rowRef.current.conv.scopedKey(b.draftKey, b.outboxScope)),
   }), []);
 
   const sharedComposer = {
@@ -194,7 +192,7 @@ function AppShell() {
   if (conv.sideQuestion.open) mounted.sq = true;
   if (ov.preview.state.expanded && ov.preview.state.sessions.length > 0) mounted.preview = true;
 
-  const streamKey = conversationViewKey(s.activeTopicId, s.topicDrafts.draftTopicId(s.activeTopicId), conv.convId);
+  const { streamKey } = conv;
   const composerKey = conversationViewKey(s.activeTopicId, s.currentDraftKey, conv.convId);
   const rightLbl = rightExpanded ? t("收起设置对话", "Collapse settings chat") : t("展开设置对话", "Expand settings chat");
   const pendTaskText = proj.pendingSub ? visibleTaskSubmissionStatus(proj.pendingSub, connected, ml.deliveryStatusNow) : undefined;
@@ -208,13 +206,12 @@ function AppShell() {
         onErrorShown={() => void (sizeClass === "compact" && setSheet((c) => (c === "left" ? undefined : c)))}
         onAfterDismiss={() => void (!settingsMode && !pid && focusRef(composerRef, true))} />
       <ConversationBanners
-        settingsMode={settingsMode} projectedTicketId={pid} topBannerError={conv.topError} orphanedSubmission={conv.orphanSub}
+        settingsMode={settingsMode} projectedTicketId={pid} topBannerError={conv.topError}
         failedTaskSubmission={proj.failedSub} outboxReady={hub.outboxReady} viewingHistory={s.viewingHistory} onOpenModelSettings={ws.openModels}
         onClearTopError={() => {
           setActionError(null);
           hub.clearError();
         }}
-        onRecoverOrphan={() => conv.recoverSub(conv.orphanSub!, s.currentDraftKey)}
         onRecoverTask={() => conv.recoverSub(proj.failedSub!)}
         onRetryTask={() => void sub.dispatchSubmissionWithAck(proj.failedSub!).catch((e: unknown) => setActionError(errMsg(e, "无法恢复待发指令", "Could not restore the pending instruction")))}
         onJumpToLatest={conv.toLatest}
@@ -295,7 +292,7 @@ function AppShell() {
                       <ConversationMessageList {...ml} updates={updates} readOnly={!!workspace.historyOnly} topic={s.activeTopic} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
                     </HistoryCitationContext.Provider>
                     {conv.runFailure && !workspace.historyOnly && (
-                      <KuloTurnErrorCard descriptor={conv.runFailure.desc} modelId={modelId} retrying={conv.retryingTurn}
+                      <KuloTurnErrorCard descriptor={conv.runFailure.desc} notice={conv.runFailure.notice} modelId={modelId} retrying={conv.retryingTurn} connected={ml.connected} sourceMessageId={conv.runFailure.sourceMessageId} onNavigateReply={rowHandlers.onNavigateReply}
                         onRetry={() => void conv.retryTurn()} onOpenModelSettings={ws.openModels} onDismiss={() => conv.dismissFailure(conv.runFailure!.key)} />
                     )}
                   </div>

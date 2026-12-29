@@ -12,6 +12,7 @@ import { submitAutomaticChatInput } from "../packages/hub/src/chat-control.js";
 import { makeUiFormCard } from "./helpers/domain-fixtures.js";
 import { workspaceCandidates } from "../packages/hub/src/workspace-executor.js";
 import { collectContextTools, createHubFixture, extractSystemText, sendAndWait, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
 
 const draft = ({ id, name, revision }: WorkspaceAgent) => ({ id, name, revision });
@@ -34,7 +35,7 @@ describe("built-in workspace agents", () => {
     const planner = await ws.saveAgent({ ...draft((await ws.listAgents())[1]!), thinkingLevelOverride: "low" });
     const reviewer = await ws.saveAgent({ ...draft((await ws.listAgents())[2]!), thinkingLevelOverride: "high" });
     const custom = await ws.saveAgent({ name: "Helper", instructions: "", memory: "", assistant: { ...first, thinkingLevel: "minimal" } });
-    const group = await ws.saveTopic({ title: "Review", members: [planner.id, reviewer.id] });
+    const group = await legacyPlanTopic(hub, "Review", [planner.id, reviewer.id]);
     for (const a of [main, planner, reviewer, custom]) await sendAndWait(hub, "Hi", { topicId: a.topicId });
     await sendAndWait(hub, "@Evolver Hello", { topicId: group.id });
     await waitForTopicSettled(hub, group.id);
@@ -324,8 +325,8 @@ describe("built-in workspace agents", () => {
       return "完成";
     } });
     const ws = hub.collaboration;
-    const [, planner, e] = await ws.listAgents();
-    const members = [planner!.id, e!.id];
+    const [main, , e] = await ws.listAgents();
+    const members = [main!.id, e!.id];
     const group = await ws.saveTopic({ title: "群聊", members, adminId: e!.id });
     const topicId = group.id;
     await hub.sendUserMessage("@所有人 分别答一次", { topicId, requestId: randomUUID() });
@@ -333,14 +334,14 @@ describe("built-in workspace agents", () => {
     const off = await ws.saveAgent({ ...draft(e!), enabled: false });
     release.resolve();
     const groupView = await waitForTopicSettled(hub, topicId);
-    expect(groupView.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual([planner!.id]);
+    expect(groupView.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual([main!.id]);
     const st = (await hub.harness.snapshot(KuloStateDoc, BG))!;
     expect(st.workspaceReplies?.[group.conversationId]?.remaining).toEqual([]);
     expect(st.topics![topicId]?.collaboration?.members).toEqual(members);
     await expect(ws.saveTopic({ title: "新群", members })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     await expect(hub.sendUserMessage("@Evolver 帮忙", { topicId })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     const item = await ws.saveTopic({ title: "新事项", parentId: group.id });
-    expect(item.collaboration?.members).toEqual([planner!.id]);
+    expect(item.collaboration?.members).toEqual([main!.id]);
     expect(item.collaboration?.adminId).toBeUndefined();
     await ws.saveAgent({ ...draft(off), enabled: true });
     await sendAndWait(hub, "@Evolver 帮忙", { topicId });
@@ -351,7 +352,7 @@ describe("built-in workspace agents", () => {
     const ws = hub.collaboration;
     const [, planner, evolver] = await ws.listAgents();
     const custom = await ws.saveAgent({ name: "Helper", instructions: "custom-direct", memory: "" });
-    const group = await ws.saveTopic({ title: "Project", members: [custom.id, planner!.id, evolver!.id] });
+    const group = await legacyPlanTopic(hub, "Project", [custom.id, planner!.id, evolver!.id]);
     const ask = async (topicId: string, text = "你好") => {
       await sendAndWait(hub, text, { topicId });
       await waitForTopicSettled(hub, topicId);
@@ -362,7 +363,7 @@ describe("built-in workspace agents", () => {
     const run = await ask(evolver!.topicId);
     const ordinary = await ask(custom.topicId);
     const shared = await ask(group.id, "@Evolver 帮我看看");
-    expect.soft(plan.system).toContain("Your fixed role is Orchestrator");
+    expect.soft(plan.system).toContain("Kulo's built-in plan management service");
     expect.soft(run.system).toContain("Your fixed role is Evolver");
     expect.soft(ordinary.system).toContain("custom-direct");
     expect.soft(shared.system).toContain("This is a shared discussion");

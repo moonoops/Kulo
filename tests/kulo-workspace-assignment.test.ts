@@ -113,6 +113,10 @@ describe("workspace addressees and stable member assignments", () => {
     expect(router).not.toHaveBeenCalled();
     expect(await choose("帮忙看看")).toEqual([["a-2"], []]);
     expect(router).toHaveBeenCalledTimes(1);
+    router.mockResolvedValueOnce('{"ids":["a-2","a-1","a-2"]}');
+    expect(await choose("帮忙看看")).toEqual([["a-2", "a-1"], []]);
+    router.mockResolvedValueOnce('{"ids":["a-2"],"assign":["a-1"]}');
+    await expect(choose("帮忙看看")).rejects.toMatchObject({ code: "assistant_model_invalid_response" });
   });
 
   it("binds a chosen mention to the message and roster, replays the original receipt before checking the roster", async () => {

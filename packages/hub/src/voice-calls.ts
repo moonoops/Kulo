@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { RawData, WebSocket } from "ws";
-import { redactSecrets, type ChatDisplayItem, type LiveStreamState, type VoiceCallEvent, type VoiceCallSession, type VoiceCallUsage, type VoiceLiveProvider } from "@kulo/protocol";
+import { redactSecrets, type ChatDisplayItem, type LiveStreamState, type VoiceCallEvent, type VoiceCallSession, type VoiceCallUsage, type VoiceLiveProvider, type VoicePlaybackReport } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
@@ -8,6 +8,7 @@ import { openVoiceLive, type VoiceLiveConnection } from "./voice-live-adapters.j
 import { parseLiveOffer, VoiceCallTools, type SpokenRequest, type VoiceFrame } from "./voice-call-tools.js";
 import { LiveMeter, type LiveMode, type SpeechEagerness } from "./voice-live-session.js";
 import { decodePcm16Base64, parseVoiceToken } from "./voice-tts.js";
+import { VoicePlaybackLedger } from "./voice-playback.js";
 import { VOICE_CALL_MERGE_GAP_MS } from "./voice-call-projection.js";
 import { containsHighRiskSecret, isClearlyNonVisualRequest } from "./voice-frame-policy.js";
 import type { VoiceDelivery, VoiceReply } from "./voice-delivery.js";
@@ -27,6 +28,7 @@ export interface VoiceCallSummaryInput {
   topicId: string; conversationId?: number; callId: string; callGroupId?: string; startedAt: number; endedAt: number;
   durationMs: number; turnCount: number; delegatedTicketIds: string[]; hadDelegations: boolean;
   projectScope?: string | null; video?: true; resumed?: true; usage?: VoiceCallUsage;
+  playback?: VoicePlaybackReport;
   facts?: string[]; requests?: string[]; highlights?: Array<{ role: "user" | "assistant"; text: string }>;
 }
 type VoiceTarget = { topicId: string; conversationId?: number; projectScope?: string | null; callId: string };
@@ -49,6 +51,7 @@ export interface KuloVoiceCallsOptions {
 }
 
 interface Call {
+  playback?: VoicePlaybackLedger;
   id: string; callGroupId: string; conversationId?: number; startedAt: number; scope: VoiceCallScope; cfgId: string;
   ctx: Awaited<ReturnType<KuloVoiceCallsOptions["context"]>>; session: VoiceCallSession;
   ctl: AbortController; timer: ReturnType<typeof setTimeout>; closing: boolean; sealed: boolean;
@@ -258,6 +261,10 @@ export class KuloVoiceCalls {
   #send(c: Call, ev: VoiceCallEvent) {
     if (c.closing || c.sealed || !c.sock || c.sock.readyState !== 1) return;
     if (c.sock.bufferedAmount > MAX_BUF) { void this.#finish(c); return; }
+    if (ev.type === "audio" && c.session.transport !== "webrtc") {
+      const playback = c.playback ??= new VoicePlaybackLedger();
+      ev = { ...ev, playbackId: playback.offer(Buffer.byteLength(ev.data, "base64"), ev.sampleRate) };
+    }
     try { c.sock.send(JSON.stringify(ev)); } catch { void this.#finish(c); }
   }
 
@@ -339,7 +346,8 @@ export class KuloVoiceCalls {
     }
     if (ev.type === "transcript" && ev.text.trim()) {
       const text = ev.text.trim().slice(0, MAX_TXT), itemId = ev.id?.trim() || undefined;
-      if (ev.final) this.#enqueueTranscript(c, compact({ ...ev, id: itemId, text }));
+      if (ev.final) this.#enqueueTranscript(c, compact({ ...ev, id: itemId, text,
+        incomplete: ev.incomplete || ev.text.trim().length > MAX_TXT || undefined }));
       else if (!c.finals.has(`${ev.role}:${itemId ?? text}`)) c.interim.set(`${ev.role}:${itemId ?? "__anon__"}`, compact({ role: ev.role, id: itemId, text }));
     }
     if (!c.closing) { this.#send(c, ev); if (ev.type === "error") void this.#finish(c); }
@@ -467,6 +475,10 @@ export class KuloVoiceCalls {
     let v: unknown; try { v = JSON.parse(buf.toString("utf8")); } catch { return bad(); }
     if (!isRecord(v) || (buf.length > MAX_FRAME && v.type !== "frame.reply")) return bad();
     const keys = Object.keys(v);
+    if (v.type === "audio.played" && keys.length === 2 && typeof v.playbackId === "string" && c.session.transport !== "webrtc") {
+      c.playback?.played(v.playbackId);
+      return;
+    }
     if (v.type === "close" && keys.length === 1) { void this.#finish(c); return; }
     if (v.type === "mute" && typeof v.muted === "boolean" && keys.every((k) => k === "type" || k === "muted")) {
       c.muted = v.muted; if (c.muted) { c.pendAudio.length = 0; c.pendBytes = 0; }
@@ -688,7 +700,7 @@ export class KuloVoiceCalls {
             topicId: c.scope.topicId, conversationId: c.conversationId, callId: c.id, callGroupId: c.callGroupId, startedAt: c.startedAt, endedAt,
             durationMs: Math.max(0, endedAt - c.startedAt), turnCount: c.persistedCount, delegatedTicketIds: [...c.tickets], hadDelegations: c.submitted > 0,
             projectScope: c.ctx.projectScope, video: c.video, usage: c.meter.usage, resumed: c.ctx.resumed,
-            facts: c.facts, requests: c.requests, highlights: c.highlights,
+            facts: c.facts, requests: c.requests, highlights: c.highlights, playback: c.playback?.report(),
           }));
         } catch { /* Summary errors must not block teardown. */ }
       }

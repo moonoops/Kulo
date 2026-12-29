@@ -493,7 +493,7 @@ export function evaluateBackstageAuthFromDocs(
   if (liveBudget?.localOnly === true) {
     const localModelId = bg && isLocalBackstageBgMode(bg.mode) ? (bg.modelId?.trim() || ambientStatus?.modelId?.trim()) : undefined;
     const localReady = Boolean(bg && isLocalBackstageBgMode(bg.mode) && bg.consent !== "declined" && localModelId && ambientStatus && isLocalBackstageBgMode(ambientStatus.mode) && ambientStatus.running && !ambientStatus.error);
-    if (!localReady) return { auth: { authorized: false, errorCode: "backstage_local_only_unavailable", message: ambientStatus?.error || "当前已锁定仅使用本地模型（不计费），但本机后台模型未就绪或不可用" } };
+    if (!localReady) return { auth: { authorized: false, errorCode: "backstage_local_only_unavailable", message: ambientStatus?.error || "当前已锁定仅使用本地模型（不计费），但本机潜意识模型未就绪或不可用" } };
     return { auth: liveTending?.mode === "active" ? { authorized: true, route: "local_ambient", localModelId, bindingKey: `local:${bg!.mode}:${bg!.engine ?? ""}:${localModelId}` } : shadowDeny() };
   }
   const choice = stateSnap && settingsSnap ? agentSelection(stateSnap, settingsSnap, "kulo") : undefined, mb = choice?.mainBrain;
@@ -510,7 +510,7 @@ export function evaluateBackstageAuthFromDocs(
   const subAsDirect = liveBudget?.subscriptionGrant && !liveBudget.subscriptionGrant.clientId && !liveBudget.subscriptionGrant.providerId?.startsWith("acp:") ? liveBudget.subscriptionGrant : undefined;
   const directGrant = host.directApiGrant ?? liveBudget?.directApiGrant ?? subAsDirect;
   if (directGrant?.consent === "declined" || bg?.consent === "declined") {
-    return { auth: { authorized: false, errorCode: "backstage_model_declined", message: "后台模型或幕后直连推理授权已被拒绝" } };
+    return { auth: { authorized: false, errorCode: "backstage_model_declined", message: "潜意识模型或幕后直连推理授权已被拒绝" } };
   }
   const mainModelId = choice?.defaultModel?.trim(), mainProviderId = choice?.defaultProvider?.trim() || host.defaultProviderId || "kulo-gateway";
   const liveDirectBindingKey = mainModelId ? memberGrantKey({ defaultProvider: mainProviderId, defaultModel: mainModelId, thinkingLevel: "off" }, settingsSnap?.externalClients, settingsSnap?.model) : undefined;
@@ -526,18 +526,18 @@ export function evaluateBackstageAuthFromDocs(
   if (bg && isLocalBackstageBgMode(bg.mode)) {
     const localModelId = bg.modelId?.trim() || ambientStatus?.modelId?.trim();
     const localReady = Boolean(localModelId && ambientStatus && isLocalBackstageBgMode(ambientStatus.mode) && ambientStatus.running && !ambientStatus.error);
-    if (!localReady) return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: ambientStatus?.error || "本机后台模型未就绪或不可用" } };
+    if (!localReady) return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: ambientStatus?.error || "本机潜意识模型未就绪或不可用" } };
     return { auth: liveTending?.mode === "active" ? { authorized: true, route: "local_ambient", localModelId, bindingKey: `local:${bg.mode}:${bg.engine ?? ""}:${localModelId}` } : shadowDeny() };
   }
   if (bg && bg.mode === "kulo-provider") {
     if (bg.consent !== "granted" || P.isMainBrainProviderId(bg.providerId)) {
-      return { auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型未完成显式费用授权" } };
+      return { auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "潜意识模型未完成显式费用授权" } };
     }
     const safeBg = settingsSnap ? safeBackground(settingsSnap, bg) : bg;
     const bgProvider = safeBg.mode === "kulo-provider" ? safeBg.providerId?.trim() : undefined, bgModel = safeBg.mode === "kulo-provider" ? safeBg.modelId?.trim() : undefined;
-    if (!bgProvider || !bgModel) return { auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型授权绑定已变更，请重新确认" } };
+    if (!bgProvider || !bgModel) return { auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "潜意识模型授权绑定已变更，请重新确认" } };
     if (ambientStatus && (ambientStatus.mode !== "kulo-provider" || !ambientStatus.running || Boolean(ambientStatus.error))) {
-      return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: ambientStatus.error || "已选后台模型不可用" } };
+      return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: ambientStatus.error || "已选潜意识模型不可用" } };
     }
     const effort = bgProvider === mainProviderId && bgModel === mainModelId ? choice?.thinkingLevel : undefined;
     const bgKey = safeBg.bindingKey ?? memberGrantKey({ defaultProvider: bgProvider, defaultModel: bgModel, thinkingLevel: "off" }, settingsSnap?.externalClients, settingsSnap?.model) ?? "";
@@ -548,7 +548,7 @@ export function evaluateBackstageAuthFromDocs(
   }
   if (!mainModelId) return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: "未配置可用的模型" } };
   return {
-    auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型已关闭且未授予当前直连主脑幕后推理费用权限" },
+    auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "潜意识模型已关闭且未授予当前直连主脑幕后推理费用权限" },
     directCheck: { provider: mainProviderId, model: mainModelId },
   };
 }

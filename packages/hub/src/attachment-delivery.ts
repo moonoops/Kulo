@@ -181,10 +181,14 @@ export async function prepareAttachmentPublication(
   if (!turn.explicit) return;
   const staged = expected(turn);
   const ticketId = input?.ticketId;
-  const ticket = turn.tickets.find(t => t.latestReport?.attachments?.some(a => a.id === asset.id) || t.id === ticketId);
-  if ((staged.length && !staged.some(a => a.id === asset.id)) || (ticketId && turn.tickets.length && ticket?.id !== ticketId)) {
+  // A named ticket and the file must have the same owner. Never credit the
+  // first member of a batch merely because its sibling submitted this file.
+  const owners = turn.tickets.filter(t => (!ticketId || t.id === ticketId) &&
+    (staged.length ? t.latestReport?.attachments?.some(a => a.id === asset.id) : t.id === ticketId));
+  if ((staged.length || (ticketId && turn.tickets.length)) && owners.length !== 1) {
     deny("这份附件与本轮任务提交的原件不匹配。请核对本次回报中的附件。");
   }
+  const [ticket] = owners;
   const { sent, retried, written, inspected } = await evidence(tx, turn);
   if (retried) {
     if (staged.length && !inspected.has(asset.id)) deny("请先读取并核对本轮任务提交的原件。");
@@ -203,7 +207,7 @@ export async function prepareAttachmentPublication(
 async function checkAnswer(tx: Tx, uploads: Uploads, cid: number, text: string, inputEntryId?: number) {
   const turn = await attachmentTurn(tx, cid, inputEntryId);
   if (!turn?.explicit || turn.withheld) return;
-  const { sent, retried } = await evidence(tx, turn);
+  const { sent, retried, written } = await evidence(tx, turn);
   if (sent.length) {
     const scope = await ticketReviewScope(tx);
     try {
@@ -217,13 +221,30 @@ async function checkAnswer(tx: Tx, uploads: Uploads, cid: number, text: string, 
     if (!claimsDelivery) return;
     return { replacement: turn.english ? "The task was assigned. The attachment has not been delivered yet." : "任务已委派，附件尚未送达。" };
   }
-  const blocked = /(?:无法|未能|失败|未送达|未交付|还没|缺少|缺失|未找到|没找到|不一致|有误|无权|请确认|请提供|[?？]\s*$|\b(?:unable|cannot|failed|missing|not yet|not delivered|not sent|couldn't|can't)\b)/iu.test(text);
+  // An explicit quote can be a question about the previous file. Leave that
+  // distinction to the model. The old receipt never counts as a new delivery.
+  if (!claimsDelivery && !sent.length && !written.size && !turn.tickets.length && !retried) {
+    const input = await tx.entry(turn.inputEntryId as EntryId);
+    const ref = input && KuloUserEntry.is(input) && input.data.replyTo;
+    if (ref && ref.role === "assistant" && ref.messageId > 0 && ref.messageId < turn.inputEntryId) {
+      const quoted = await tx.entry(ref.messageId as EntryId);
+      if (quoted?.conversationId === cid && ContentPublicationEntry.is(quoted) && quoted.data.delivery &&
+          quoted.data.parts.some(p => "assetId" in p && p.assetId)) return;
+    }
+  }
   const ids = expected(turn).map(a => a.id);
+  const missing = turn.english ? "I couldn't confirm a readable attachment in this chat." : "附件未送达或无法在此对话中打开。";
+  // A worker relay without an actual file cannot start a delivery recovery.
+  // Leave the model's explanation intact. An internal handoff is not a file
+  // the user can obtain by asking for a resend.
+  if (turn.inputEntryId !== turn.sourceEntryId && !ids.length && !written.size && !sent.length) {
+    return claimsDelivery ? { replacement: missing } : undefined;
+  }
+  const blocked = /(?:无法|未能|失败|未送达|未交付|还没|缺少|缺失|未找到|没找到|不一致|有误|无权|请确认|请提供|[?？]\s*$|\b(?:unable|cannot|failed|missing|not yet|not delivered|not sent|couldn't|can't)\b)/iu.test(text);
   const lookupFailed = ids.length && /(?:查询|查找|检索|回传|读取).{0,8}(?:失败|超时)|(?:未|没)找到|\b(?:lookup|query|inspection|retrieval) (?:failed|timed out)\b/iu.test(text);
   if (!claimsDelivery && blocked && !lookupFailed) return;
-  const replacement = turn.english
-    ? "I couldn't confirm a readable attachment in this chat. An existing file can be resent without redoing the work."
-    : "附件未送达或无法在此对话中打开。已有的文件可以直接补发，无需重做。";
+  const replacement = missing + (turn.english
+    ? " An existing file can be resent without redoing the work." : "已有的文件可以直接补发，无需重做。");
   if (retried || inputEntryId || sent.length || (await tx.doc(InboxDoc, cid as ConversationId)).items.length) return { replacement };
   const guidance = ids.length
     ? "Review this task's staged originals with kulo_inspect_asset, then use kulo_publish_asset(asset_id) only for verified requested results. Current IDs: " + JSON.stringify(ids)

@@ -379,9 +379,17 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
     await h.sendUserMessage("color", { topicId: rt.id });
     const failed = await waitForTopicSettled(h, rt.id, (v) => Boolean(v.live.runFailure));
     eq([failed.live.runFailure?.reason, failed.messages.filter((m) => m.role === "assistant").length], ["model_error", 0]);
+    const source = failed.messages.find(m => m.role === "user")!.id;
+    eq([failed.live.runFailure?.sourceMessageId, failed.live.runFailure?.stage], [source, "model_start"]);
+    const projected = await waitForTopicSettled(h, rt.id, v => v.messages.some(m => m.role === "system_note"));
+    const notes = projected.messages.filter(m => m.role === "system_note");
+    eq(notes.map(m => [m.meta?.sourceMessageId, m.meta?.failureStage, m.meta?.failureTaskId]),
+      [[source, "model_start", failed.live.runFailure?.taskId]]);
+    eq(JSON.stringify(notes).includes("violation"), false);
     eq((await api.post<any>(`/api/topics/${rt.id}/retry`)).data.retried, true);
     const rec = await waitForTopicSettled(h, rt.id);
     eq([rec.live.runFailure, rec.messages.filter((m) => m.role === "user").length, rec.messages.find((m) => m.role === "assistant")?.text], [undefined, 1, "green"]);
+    eq(rec.messages.filter(m => m.role === "system_note").length, 1);
 
     st.mode = "id";
     const idf = h.identityFiles;

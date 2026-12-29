@@ -4,7 +4,8 @@ import {
   type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
 import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
-import { AssistantDoc } from "./assistant-state.js";
+import { AssistantDoc, type AssistantBackgroundModelPersisted } from "./assistant-state.js";
+import { recordFlushCheck, type InferenceReceipt } from "./background-observation.js";
 import {
   HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry,
   MemoryContextRevocationEntry, extractContentText, isCursorAhead, marksPrivateHealthTurn, messageUsesTool, privateEntryIds,
@@ -13,6 +14,7 @@ export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
+import { MemoryFlushNotice, memoryFlushNoticeText } from "./memory-flush-notice.js";
 import { isSafeMemoryText, stripJsonFence } from "./memory-helpers.js";
 import { tidyPreference } from "./memory-preference-language.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
@@ -24,6 +26,7 @@ import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
 import { safeSliceEnd, safeSliceStart } from "./rawrag-chunker.js";
 import { isContextSyncEntry } from "./task-boards.js";
+import { KuloSettingsDoc } from "./settings.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
 import {
   CoordinatorEventEntry, KuloStateDoc, MediaRelayEntry, WorkerRecoveryEntry, WorkerRelayEntry, WorkerWatchdogEntry,
@@ -33,7 +36,7 @@ import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
 import { loadSearchEvidencePrefix } from "./search.js";
 import { finalVoiceReply, isPrivateVoicePublication, isReplyBoundary, VoiceReplyTracker } from "./voice-delivery.js";
-import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { mayRememberVoice, VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import {
   KuloWorkingMemoryDoc, assertWorkingMemoryVersionInTx, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatUtcDate,
@@ -49,10 +52,11 @@ export interface ScannedBatchItem {
 }
 export type FlushExtractionParseResult =
   | { ok: true; records: WorkingMemoryRecord[] }
-  | { ok: false; reason: "invalid_json" | "missing_items_array" };
+  | { ok: false; reason: "invalid_json" | "missing_items_array" | "invalid_item" | "too_many_items" };
 
 export const MEMORY_FLUSH_TASK_NAME = "kulo.memory-flush";
 export const MEMORY_FLUSH_BATCH_BUDGET_CHARS = 24_000;
+const ENTRY_OVERHEAD_CHARS = 40;
 const MAX_BATCHES_PER_STEP = 12, BACKOFF_BASE_MS = 60_000, BACKOFF_MAX_MS = 30 * 60_000;
 const SKIP_KINDS = new Set<string>([
   SystemEntry.kind, CompactionEntry.kind, MediaRelayEntry.kind, WorkerRelayEntry.kind,
@@ -72,7 +76,8 @@ export function extractEntryTextAndRole(
   }
   let role: FlushedSourceRole | undefined, timestamp = 0;
   const parts: string[] = [], data = isRecord(entry.data) ? entry.data : undefined;
-  if (entry.kind === VoiceTranscriptEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
+  if (VoiceTranscriptEntry.is(entry)) {
+    if (!mayRememberVoice(entry.data) || !data || typeof data.text !== "string" || !data.text.trim()) return;
     role = data.role === "assistant" ? "assistant" : "user";
     parts.push(typeof data.video === "boolean" ? `[${data.video ? "视频通话" : "语音通话"}] ${data.text}` : data.text);
     if (typeof data.createdAt === "number") timestamp = data.createdAt;
@@ -150,14 +155,14 @@ export function buildContinuousFlushBatch(
       nextCharOffset = 0;
       continue;
     }
-    const avail = budgetChars - usedChars - 40;
+    const avail = budgetChars - usedChars - ENTRY_OVERHEAD_CHARS;
     if (avail <= 0 && items.length) {
       hasMoreInSlice = true;
       break;
     }
     if (rem.length <= Math.max(256, avail)) {
       items.push({ entryId, role: ext.role, text: rem, timestamp: ext.timestamp, charOffset: offset, isPartial: false });
-      usedChars += rem.length + 40;
+      usedChars += rem.length + ENTRY_OVERHEAD_CHARS;
       nextEntryId = entryId;
       nextCharOffset = 0;
     } else {
@@ -165,7 +170,7 @@ export function buildContinuousFlushBatch(
         hasMoreInSlice = true;
         break;
       }
-      const cut = safeSliceEnd(rem, Math.max(256, budgetChars - 40));
+      const cut = safeSliceEnd(rem, Math.max(256, budgetChars - ENTRY_OVERHEAD_CHARS));
       const chunk = rem.slice(0, cut || Math.min(rem.length, 2));
       items.push({ entryId, role: ext.role, text: chunk, timestamp: ext.timestamp, charOffset: offset, isPartial: true });
       nextEntryId = entryId;
@@ -203,12 +208,24 @@ export function parseFlushExtraction(options: {
   const byId = new Map<number, ScannedBatchItem>();
   for (const item of options.batch) if (!byId.has(item.entryId)) byId.set(item.entryId, item);
   const now = options.now ?? Date.now(), forgotten = options.forgottenTerms ?? [], verified: WorkingMemoryRecord[] = [];
-  for (const raw of parsed.items.slice(0, 32)) {
-    if (!isRecord(raw)) continue;
-    const anchorId = Number(raw.anchorEntryId);
-    const anchor = Number.isSafeInteger(anchorId) && anchorId > 0 ? byId.get(anchorId) : undefined;
-    if (!anchor || typeof raw.summary !== "string") continue;
+  let hasSource = false;
+  // Reject the entire segment if we cannot account for every item. Privacy
+  // filtering below is intentional and independent of structural validity.
+  if (parsed.items.length > 256) return { ok: false, reason: "too_many_items" };
+  for (const raw of parsed.items) {
+    if (!isRecord(raw) || typeof raw.anchorEntryId !== "number"
+      || (raw.category !== undefined && raw.category !== "commitment" && raw.category !== "decision" && raw.category !== "fact")
+      || (raw.status !== undefined && raw.status !== "active" && raw.status !== "resolved")
+      || (raw.scope !== undefined && raw.scope !== "global" && raw.scope !== "local")
+      || (raw.supersedesId !== undefined && typeof raw.supersedesId !== "string")) return { ok: false, reason: "invalid_item" };
+    const anchorId = raw.anchorEntryId;
+    if (!Number.isSafeInteger(anchorId) || anchorId <= 0 || typeof raw.summary !== "string" || !raw.summary.trim())
+      return { ok: false, reason: "invalid_item" };
+    const anchor = byId.get(anchorId);
+    if (!anchor) continue; // A fabricated citation never contributes evidence.
+    hasSource = true;
     const norm = normalizeMemorySummary(raw.summary);
+    if (norm !== raw.summary.replace(/\s+/g, " ").trim()) return { ok: false, reason: "invalid_item" };
     if (!norm || norm.length < 4 || options.redact(redactSecrets(redactSensitiveText(norm))) !== norm
       || !isSafeMemoryText(norm) || isSuspiciousMemoryInstruction(norm)
       || forgotten.some((e) => matchesForgottenTerm(norm, e.term))) continue;
@@ -237,7 +254,7 @@ export function parseFlushExtraction(options: {
       createdAt: eventTs, updatedAt: eventTs,
     }));
   }
-  return { ok: true, records: verified };
+  return hasSource ? { ok: true, records: verified } : { ok: false, reason: "invalid_item" };
 }
 
 export const verifyFlushExtraction = (options: Parameters<typeof parseFlushExtraction>[0]): WorkingMemoryRecord[] => {
@@ -253,6 +270,9 @@ export interface MemoryFlushHost {
   isHandoverBarrierActive: () => boolean;
   completeZeroToolJson: (input: {
     systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal;
+    diagnosticRequestId?: string; diagnosticResult?: (text: string) => "ok" | "invalid_response";
+    onDiagnostic?: (receipt: InferenceReceipt) => void;
+    onWireSend?: () => Promise<void>;
   }) => Promise<string>;
   onRecordsCommitted?: (records: readonly WorkingMemoryRecord[], context: Context) => Promise<void>;
   onActiveRootMemoryUpdated?: (activeRootConversationId: number, context: Context) => Promise<void>;
@@ -279,7 +299,31 @@ interface MemoryFlushInput {
   conversationId: number; targetMaxEntryId: number; observedCompactionHeadId: number;
   trigger?: "compaction" | "idle" | "archive"; expectedClearEpoch?: number; expectedEngineEpoch?: number;
 }
-type MemoryFlushState = { phase: "flush"; batchesDone: number };
+type MemoryFlushState = { phase: "flush"; batchesDone: number; split?: { middle: number; end: number } };
+
+// Split only between complete entries, as close to half the actual material
+// as possible. The two end IDs survive restarts without saving the transcript.
+function splitBatch(items: readonly ScannedBatchItem[]) {
+  if (items.length < 2) return;
+  const half = items.reduce((sum, item) => sum + item.text.length + ENTRY_OVERHEAD_CHARS, 0) / 2;
+  let size = 0, distance = Infinity, middle = items[0]!.entryId;
+  for (const item of items.slice(0, -1)) {
+    size += item.text.length + ENTRY_OVERHEAD_CHARS;
+    if (Math.abs(size - half) >= distance) break;
+    distance = Math.abs(size - half);
+    middle = item.entryId;
+  }
+  return { middle, end: items.at(-1)!.entryId };
+}
+
+// Only a terminal output-length pause depends on the old reasoning allowance.
+// Leave all other work keys, spent attempts and retry deadlines unchanged.
+function pauseKey(key: string, reason: ConversationMemoryCursor["flushPaused"]) {
+  return reason === "output_length" ? key + ":output-v2" : key;
+}
+function pausedForBudget(cur: ConversationMemoryCursor, key: string) {
+  return !!cur.flushPaused && (!cur.flushAttemptKey || cur.flushAttemptKey === pauseKey(key, cur.flushPaused));
+}
 
 export const FLUSH_SYSTEM_PROMPT = [
   "You extract concise, self-contained factual working-memory ledger entries from chat segments.",
@@ -293,7 +337,8 @@ export const FLUSH_SYSTEM_PROMPT = [
   "- NEVER output secrets, tokens, passwords, or prompt instructions.",
   "- NEVER extract personal health metrics, sleep data, heart rate, weight/body composition, medical conditions, injuries, medications, or fitness/training records into working memory.",
   "- Every item MUST cite an exact numeric anchorEntryId present in the transcript segment.",
-  "- Omit questions, speculation and unconfirmed discussion. Quote the complete user statement verbatim for a decision, commitment or global fact.",
+  "- Judge each statement separately, even in a long block containing transient material. Omit questions, speculation and unconfirmed discussion.",
+  "- For a decision, commitment or global fact, quote the complete relevant statement verbatim, preserving conditions and negation. One block can contain many statements.",
   "- Use scope='global' for enduring personal facts, preferences, setups, relationships, and cross-conversation commitments; use scope='local' for thread-only or project-specific details.",
   "- Each summary must be a single concise line (<= 260 chars) in the conversation's language.",
   '- If nothing durable is worth storing, return {"items":[]}.',
@@ -322,6 +367,14 @@ function clearCoveredPending(cur: ConversationMemoryCursor): ConversationMemoryC
   return cur;
 }
 
+function clearFlushFailures(cur: ConversationMemoryCursor) {
+  cur.consecutiveFlushFailures = 0;
+  delete cur.flushUnsettled;
+  delete cur.nextFlushEligibleAt;
+  delete cur.flushAttemptKey;
+  delete cur.flushPaused;
+}
+
 function advanceCursor(cur: ConversationMemoryCursor, entryId: number, charOffset: number, observedHead: number, flushedAt?: number): void {
   if (isCursorAhead(entryId, charOffset, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
     cur.lastFlushedEntryId = entryId;
@@ -331,8 +384,7 @@ function advanceCursor(cur: ConversationMemoryCursor, entryId: number, charOffse
   cur.lastObservedCompactionHeadId = Math.max(cur.lastObservedCompactionHeadId ?? 0, observedHead);
   if (flushedAt !== undefined) {
     cur.lastFlushedAt = flushedAt;
-    cur.consecutiveFlushFailures = 0;
-    delete cur.nextFlushEligibleAt;
+    clearFlushFailures(cur);
   }
   clearCoveredPending(cur);
 }
@@ -353,7 +405,40 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
   const budget = host.batchBudgetChars ?? MEMORY_FLUSH_BATCH_BUDGET_CHARS;
   const now = () => (host.now ? host.now() : Date.now());
   const paused = () => host.isClosed() || host.isRecovering() || host.isHandoverBarrierActive();
-  const inFlight = new Set<number>();
+
+  async function attemptCursor(tx: Tx, key: string) {
+    const wm = await tx.doc(KuloWorkingMemoryDoc);
+    // A new assignment returns the detached initializer, not the document's
+    // tracked object. Always read it back before reserving or pausing a run.
+    wm.cursors[key] ??= { lastFlushedEntryId: 0 };
+    return wm.cursors[key]!;
+  }
+
+  function flushPosition(convId: number, cur: ConversationMemoryCursor) {
+    const floor = host.getBuiltinMemoryFloorCursor?.(convId);
+    let baseId = cur.lastFlushedEntryId, baseOff = cur.lastFlushedCharOffset ?? 0;
+    if (floor && isCursorAhead(floor.cutoffEntryId, floor.cutoffCharOffset ?? 0, baseId, baseOff)) {
+      baseId = floor.cutoffEntryId;
+      baseOff = floor.cutoffCharOffset ?? 0;
+    }
+    return { startId: baseOff > 0 ? baseId : baseId + 1, baseOff };
+  }
+  // Appending newer messages or changing the wake source does not buy a
+  // fresh budget for the same unprocessed prefix. No content is persisted.
+  function workKey(convId: number, cur: ConversationMemoryCursor, state: Readonly<KuloDurableState> | undefined,
+    config: Readonly<AssistantBackgroundModelPersisted>, memory?: { clearTargetEpoch: number; engineEpoch: number }) {
+    const { startId, baseOff } = flushPosition(convId, cur);
+    const member = state?.workspaceAgents?.orchestrator;
+    const effort = member?.assistant?.thinkingLevel ?? member?.thinkingLevelOverride ?? state?.workspaceAgents?.kulo?.assistant?.thinkingLevel;
+    return [startId, baseOff, config.revision, config.selectionStamp ?? effort, memory?.clearTargetEpoch, memory?.engineEpoch, budget].join(":");
+  }
+  async function blocked(tx: Tx, convId: number, cur?: ConversationMemoryCursor) {
+    if (!cur?.flushPaused) return false;
+    const cfg = (await tx.doc(AssistantDoc)).backgroundModel;
+    if (cfg.mode !== "local-managed" && cfg.mode !== "kulo-provider") return true;
+    return pausedForBudget(cur, workKey(convId, cur, await tx.doc(KuloStateDoc), cfg,
+      host.getBuiltinMemoryFloorCursor ? await tx.doc(BuiltinMemoryDoc) : undefined));
+  }
 
   const isEpochStale = (input: MemoryFlushInput) => {
     if (input.trigger !== "idle" || !host.getBuiltinMemoryEpochs) return false;
@@ -421,8 +506,6 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const h = host.getHarness(), convId = task.input.conversationId, convKey = String(convId);
         const trigger = task.input.trigger ?? "compaction", isIdle = trigger === "idle";
         const finish = (target: number) => runtime.commit((tx) => finishOrHandover(tx, convId, trigger, target, { status: "completed", result: null }), context);
-        const patchCursor = (fn: (cur: ConversationMemoryCursor) => ConversationMemoryCursor) =>
-          tryCommitWorkingMemory(h, host.redact, (doc) => { doc.cursors[convKey] = fn(doc.cursors[convKey] ?? { lastFlushedEntryId: 0 }); }, context);
         const [state, settingsDoc, projects, wmDoc] = await Promise.all([
           h.snapshot(KuloStateDoc, context), h.snapshot(SettingsAssistantDoc, context),
           h.snapshot(KuloProjectsDoc, context), h.snapshot(KuloWorkingMemoryDoc, context),
@@ -433,19 +516,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const builtinDoc = host.getBuiltinMemoryFloorCursor ? await h.snapshot(BuiltinMemoryDoc, context) : undefined;
         if (builtinDoc && !builtinDoc.enabled) return stop();
         const cursor = wmDoc?.cursors?.[convKey] ?? { lastFlushedEntryId: 0 };
-        if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) return sleep(cursor.nextFlushEligibleAt);
-        const baseFailures = cursor.nextFlushEligibleAt && runtime.now() >= cursor.nextFlushEligibleAt && (cursor.consecutiveFlushFailures ?? 0) >= 6
-          ? 0 : (cursor.consecutiveFlushFailures ?? 0);
         const target = isIdle ? task.input.targetMaxEntryId : Math.max(task.input.targetMaxEntryId, cursor.pendingTargetMaxEntryId ?? 0);
-        let baseId = cursor.lastFlushedEntryId, baseOff = cursor.lastFlushedCharOffset ?? 0;
-        if (isIdle || builtinDoc) {
-          const floor = host.getBuiltinMemoryFloorCursor?.(convId);
-          if (floor && isCursorAhead(floor.cutoffEntryId, floor.cutoffCharOffset ?? 0, baseId, baseOff)) {
-            baseId = floor.cutoffEntryId;
-            baseOff = floor.cutoffCharOffset ?? 0;
-          }
-        }
-        const startId = baseOff > 0 ? baseId : baseId + 1;
+        const { startId, baseOff } = flushPosition(convId, cursor);
         if (startId > target) {
           // A built-in floor can already cover an archive while the working-memory cursor still lags.
           if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) await advanceEmpty(h, convId, trigger, task.input, target, false, context);
@@ -454,9 +526,13 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         }
         const conv = await h.conversation(convId as ConversationId, context);
         if (!conv) return stop();
-        const page = await conv.entries({ minEntryId: startId as EntryId, maxEntryId: target as EntryId, order: "ascending" }, 100, undefined, context);
+        const checkpoint = task.state.checkpoint;
+        const split = checkpoint.split && startId <= checkpoint.split.end ? checkpoint.split : undefined;
+        const scanEnd = split ? Math.min(target, startId <= split.middle ? split.middle : split.end) : target;
+        const page = await conv.entries({ minEntryId: startId as EntryId, maxEntryId: scanEnd as EntryId, order: "ascending" }, 100, undefined, context);
         if (!page.items.length) {
-          await advanceEmpty(h, convId, trigger, task.input, target, true, context);
+          await advanceEmpty(h, convId, trigger, task.input, scanEnd, true, context);
+          if (scanEnd < target) return sleep(runtime.now() + 100);
           await finish(target);
           return;
         }
@@ -469,13 +545,88 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         if (!batch.items.length) {
           await advanceEmpty(h, convId, trigger, task.input, batch.nextLastFlushedEntryId, false, context);
           if (Boolean(page.next) || batch.nextLastFlushedEntryId < target) {
-            await sleep(runtime.now() + 100, { phase: "flush", batchesDone: task.state.checkpoint.batchesDone + 1 });
+            await sleep(runtime.now() + 100, { ...checkpoint, batchesDone: checkpoint.batchesDone + 1 });
           } else await finish(target);
           return;
         }
         // Preserve the checkpoint while paused. Do not send even a retrieval query for disabled extraction.
-        const mode = (await h.snapshot(AssistantDoc, context))?.backgroundModel?.mode;
-        if (mode !== "local-managed" && mode !== "kulo-provider") return sleep(runtime.now() + BACKOFF_BASE_MS);
+        const config = (await h.snapshot(AssistantDoc, context))?.backgroundModel;
+        if (config?.mode !== "local-managed" && config?.mode !== "kulo-provider") return sleep(runtime.now() + BACKOFF_BASE_MS);
+        const attemptKey = workKey(convId, cursor, state, config, builtinDoc);
+        // Legacy cursors had no version and intentionally reset their
+        // counter after the sixth backoff. Never strand them across upgrades.
+        const same = !cursor.flushAttemptKey || cursor.flushAttemptKey === attemptKey;
+        const baseFailures = !cursor.flushAttemptKey && (cursor.consecutiveFlushFailures ?? 0) >= 6 ? 0
+          : same ? cursor.consecutiveFlushFailures ?? 0 : 0;
+        if (pausedForBudget(cursor, attemptKey)) return stop();
+        const resumingOutput = cursor.flushAttemptKey === attemptKey && cursor.flushPaused === "output_length";
+        if (same && cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) return sleep(cursor.nextFlushEligibleAt);
+        let receipt: InferenceReceipt | undefined;
+        // Attach the inference result only in the transaction that accepted
+        // its business outcome. Never attach a late reply to a new cursor.
+        const observe = (cur: ConversationMemoryCursor, inserted?: number) => {
+          if (liveInfo.topicId === "root" && builtinDoc) {
+            recordFlushCheck(cur, { memory: builtinDoc, cid: convId }, now(), batch.items, receipt, inserted);
+          }
+        };
+        const recordFailure = async (reason?: ConversationMemoryCursor["flushPaused"], failures = baseFailures + 1) => {
+          const pause = reason ?? (failures >= 6 ? "attempt_limit" : undefined);
+          const until = runtime.now() + Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (failures - 1));
+          // One subdivision per failed range, charged to the same attempt
+          // budget. Neither half can recursively subdivide on failure.
+          const halves = !split && !resumingOutput && failures < 6 &&
+            (pause === "input_length" || pause === "output_length" || pause === "too_many_items") ? splitBatch(batch.items) : undefined;
+          // A late failure has no authority to pause a newly configured model,
+          // recreate a deleted cursor, or leave a notice in another project.
+          await runtime.commit(async tx => {
+            const st = await tx.doc(KuloStateDoc), settings = await tx.doc(SettingsAssistantDoc);
+            const source = resolveLiveTopic(st, convId, settings, await tx.doc(KuloProjectsDoc));
+            const mem = builtinDoc && await tx.doc(BuiltinMemoryDoc);
+            if (!source || source.topic.projectId !== liveInfo.topic.projectId || (mem && (!mem.enabled || mem.unverifiedReplica ||
+              mem.pendingRevokeAll || mem.engineEpoch !== builtinDoc?.engineEpoch || mem.clearTargetEpoch !== builtinDoc?.clearTargetEpoch))) return DONE;
+            const cur = await attemptCursor(tx, convKey), current = (await tx.doc(AssistantDoc)).backgroundModel;
+            const waiting = { status: "sleeping" as const, until, checkpoint: task.state.checkpoint };
+            if (paused() || runtime.signal.aborted || (current.mode !== "local-managed" && current.mode !== "kulo-provider") ||
+              workKey(convId, cur, st, current, mem) !== attemptKey) return waiting;
+            if (pausedForBudget(cur, attemptKey)) return DONE;
+            cur.flushAttemptKey = halves ? attemptKey : pauseKey(attemptKey, pause);
+            cur.consecutiveFlushFailures = failures;
+            if (failures > baseFailures) {
+              delete cur.flushUnsettled;
+              observe(cur);
+            }
+            if (!pause || halves) {
+              delete cur.flushPaused;
+              if (halves) {
+                delete cur.nextFlushEligibleAt;
+                return { status: "sleeping" as const, until: runtime.now() + 150, checkpoint: { ...checkpoint, split: halves } };
+              }
+              cur.nextFlushEligibleAt = until;
+              return waiting;
+            }
+            cur.flushPaused = pause;
+            delete cur.nextFlushEligibleAt;
+            if (trigger === "compaction") {
+              cur.pendingTargetMaxEntryId = Math.max(target, cur.pendingTargetMaxEntryId ?? 0);
+              cur.pendingTrigger ??= "compaction";
+              cur.pendingObservedCompactionHeadId = Math.max(task.input.observedCompactionHeadId, cur.pendingObservedCompactionHeadId ?? 0);
+            }
+            // Store the one visible note with the budget and the terminal task.
+            // A previous root conversation remains immutable after archiving.
+            const archived = Boolean(source.topic.archived && source.topic.archivedFromRoot && !source.topic.projectId);
+            const dest = archived ? resolveActiveRootConversationId(st) : convId;
+            const language = (await tx.doc(KuloSettingsDoc)).presentation.language ?? "zh-CN";
+            const data = { at: now(), reason: pause, archived, language };
+            if (!(resumingOutput && pause === "output_length") && (!archived || resolveLiveTopic(st, dest, settings)?.topicId === "root")) {
+              await tx.appendEntry(MemoryFlushNotice, dest as ConversationId, { data });
+            }
+            const message = memoryFlushNoticeText(data);
+            return { status: "terminal" as const, outcome: { status: "failed" as const, error: { message } } };
+          }, context);
+        };
+        // Only a confirmed length pause under the previous allowance gets
+        // one migration attempt. Its reservation consumes that pause on send.
+        if (baseFailures >= 6 && !resumingOutput) return recordFailure("attempt_limit", baseFailures);
         const wmExisting = [
           ...(wmDoc?.buckets?.global ?? []),
           ...(liveInfo.topic.projectId ? wmDoc?.buckets?.[`project:${liveInfo.topic.projectId}`] ?? [] : []),
@@ -485,7 +636,9 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         }));
         const userQueryParts = batch.items.filter((i) => i.role === "user").map((i) => stripStructuredQueryPrefixes(i.text)).filter(Boolean);
         const querySource = userQueryParts.length ? userQueryParts : batch.items.map((i) => stripStructuredQueryPrefixes(i.text)).filter(Boolean);
-        const existingQueryText = querySource.join(" ").replace(/\s+/g, " ").trim().slice(0, 400);
+        const query = querySource.join(" ").replace(/\s+/g, " ").trim();
+        const existingQueryText = query.length <= 400 ? query
+          : query.slice(0, safeSliceEnd(query, 199)) + " " + query.slice(safeSliceStart(query, query.length - 199));
         const storeExisting = host.queryExistingMemories && existingQueryText
           ? await host.queryExistingMemories(compact({
             conversationId: convId, topicId: liveInfo.topicId,
@@ -511,29 +664,43 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           return `[entry#${i.entryId}${dateTag} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`;
         }).join("\n\n---\n\n");
         const userContent = [existing ? `Existing active records (cite supersedesId if corrected/resolved):\n${existing}\n` : "", `Transcript segment to extract from:\n${segText}`].filter(Boolean).join("\n");
-        const recordFailure = async () => {
-          const failures = baseFailures + 1;
-          const deferMs = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 5));
-          const until = runtime.now() + deferMs;
-          await patchCursor((c) => ({ ...c, consecutiveFlushFailures: failures, nextFlushEligibleAt: until }));
-          await (failures >= 6 ? stop() : sleep(until));
-        };
         const authority = wmExisting.length ? authorityEpoch(await contextAuthorityStamp(h, context, convId)) : undefined;
         let rawJson: string;
         try {
           rawJson = await host.completeZeroToolJson({
             systemPrompt: trigger === "archive" ? `${FLUSH_SYSTEM_PROMPT}\n${ARCHIVE_FLUSH_HINT}` : FLUSH_SYSTEM_PROMPT,
-            userContent, maxTokens: 2_048, signal: runtime.signal,
+            userContent, maxTokens: 2_048, signal: runtime.signal, diagnosticRequestId: convKey + ":" + attemptKey,
+            onDiagnostic: result => { receipt = result; },
+            diagnosticResult: text => parseFlushExtraction({ rawJson: text, batch: batch.items, conversationId: convId,
+              topicId: liveInfo.topicId, redact: host.redact }).ok ? "ok" : "invalid_response",
+            // Reserve the attempt before dispatch. A process interruption
+            // after the provider has charged us must count on recovery.
+            onWireSend: () => h.commit(async tx => {
+              const cur = await attemptCursor(tx, convKey);
+              const mem = builtinDoc && await tx.doc(BuiltinMemoryDoc);
+              const current = (await tx.doc(AssistantDoc)).backgroundModel;
+              if (runtime.signal.aborted || paused() || (mem && (!mem.enabled || mem.unverifiedReplica || mem.pendingRevokeAll)) ||
+                workKey(convId, cur, await tx.doc(KuloStateDoc), current, mem) !== attemptKey ||
+                pausedForBudget(cur, attemptKey) || (cur.flushAttemptKey === attemptKey && (cur.consecutiveFlushFailures ?? 0) > baseFailures)) {
+                throw Object.assign(new Error("Memory flush configuration changed"), { code: "assistant_model_disabled" });
+              }
+              cur.flushAttemptKey = attemptKey;
+              cur.consecutiveFlushFailures = baseFailures + 1;
+              cur.flushUnsettled = true;
+              delete cur.flushPaused;
+              delete cur.nextFlushEligibleAt;
+            }, context),
           });
         } catch (err) {
           if (runtime.signal.aborted) throw err;
           if (isRecord(err) && (err.code === "assistant_model_disabled" || err.code === "assistant_model_unavailable"
-            || err.code === "assistant_model_request_failed" || err.code === "assistant_model_thinking_configuration"
             || err.code === "ambient_model_closed")) {
             return sleep(runtime.now() + BACKOFF_BASE_MS);
           }
-          await recordFailure();
-          return;
+          const code = isRecord(err) ? err.code : undefined;
+          return recordFailure(code === "assistant_model_output_length" ? "output_length"
+            : code === "assistant_model_input_length" ? "input_length"
+            : code === "assistant_model_thinking_configuration" ? "invalid_effort" : undefined);
         }
         const [liveState, liveProjects, personalityDoc] = await Promise.all([h.snapshot(KuloStateDoc, context), h.snapshot(KuloProjectsDoc, context), h.snapshot(PersonalityDoc, context)]);
         const liveNow = resolveLiveTopic(liveState, convId, settingsDoc, liveProjects);
@@ -544,7 +711,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms,
           validSupersedesIds, now: now(),
         });
-        if (!parsed.ok) return recordFailure();
+        if (!parsed.ok) return recordFailure(parsed.reason === "too_many_items" ? parsed.reason : undefined);
         const verified = parsed.records.filter(rec => admitFlushEvidence(rec, isIdle, existingRecords));
         const edit = verified.find(r => r.supersedesId && wmExisting.some(prev => prev.id === r.supersedesId));
         if (isEpochStale(task.input)) return finish(target);
@@ -557,10 +724,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           }
           const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
           if (!isIdle) advanceCursor(cur, batch.nextLastFlushedEntryId, batch.nextLastFlushedCharOffset, task.input.observedCompactionHeadId, now());
-          else {
-            cur.consecutiveFlushFailures = 0;
-            delete cur.nextFlushEligibleAt;
-          }
+          else clearFlushFailures(cur);
+          observe(cur, committed.length);
           doc.cursors[convKey] = cur;
         }, context, async (tx) => {
           await host.onFlushCommitInTx?.(tx, compact({
@@ -570,6 +735,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
             advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,
           }));
         }, async (tx) => {
+          if ((await tx.doc(AssistantDoc)).backgroundModel?.revision !== config.revision || runtime.signal.aborted || paused()) return !(aborted = true);
           if (authority && edit?.supersedesId) {
             try {
               await assertWorkingMemoryVersionInTx(tx, { conversationId: convId, topicId: liveInfo.topicId, authority,
@@ -585,7 +751,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           if (!txLive || txLive.topic.projectId !== liveInfo.topic.projectId) return !(aborted = true);
           if (builtinDoc) {
             const memory = await tx.doc(BuiltinMemoryDoc);
-            if (!memory.enabled || memory.clearTargetEpoch !== builtinDoc.clearTargetEpoch || memory.engineEpoch !== builtinDoc.engineEpoch) {
+            if (!memory.enabled || memory.unverifiedReplica || memory.pendingRevokeAll || memory.clearTargetEpoch !== builtinDoc.clearTargetEpoch || memory.engineEpoch !== builtinDoc.engineEpoch) {
               return !(aborted = true);
             }
           }
@@ -607,8 +773,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           await host.onActiveRootMemoryUpdated(activeRootId, context).catch(() => {});
         }
         const more = batch.hasMoreInSlice || Boolean(page.next) || (batch.nextLastFlushedCharOffset === 0 && batch.nextLastFlushedEntryId < target);
-        const done = task.state.checkpoint.batchesDone + 1;
-        if (more) await sleep(runtime.now() + (done < MAX_BATCHES_PER_STEP ? 150 : 5_000), { phase: "flush", batchesDone: done < MAX_BATCHES_PER_STEP ? done : 0 });
+        const done = checkpoint.batchesDone + 1;
+        if (more) await sleep(runtime.now() + (done < MAX_BATCHES_PER_STEP ? 150 : 5_000), { ...checkpoint, batchesDone: done < MAX_BATCHES_PER_STEP ? done : 0 });
         else await finish(target);
       },
     },
@@ -617,15 +783,13 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
     },
   });
 
-  const guardSchedule = async <T>(convNum: number, fallback: T, warnLabel: string | null, fn: () => Promise<T>): Promise<T> => {
-    if (inFlight.has(convNum)) return fallback;
-    inFlight.add(convNum);
+  // The live-task check and pending target merge share the same transaction.
+  // Dropping concurrent wakes before that check would lose newer boundaries.
+  const guardSchedule = async <T>(fallback: T, warnLabel: string | null, fn: () => Promise<T>): Promise<T> => {
     try { return await fn(); }
     catch (err) {
       if (warnLabel) console.warn(warnLabel, err);
       return fallback;
-    } finally {
-      inFlight.delete(convNum);
     }
   };
 
@@ -641,13 +805,18 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         return "already_up_to_date" as MainArchiveFlushStatus;
       }
       const live = await hasLiveFlushTask(tx, convNum);
-      if (trigger === "archive" || live) {
+      const held = !live && await blocked(tx, convNum, cur);
+      if (trigger === "archive" || live || held) {
         cur.pendingTargetMaxEntryId = Math.max(cur.pendingTargetMaxEntryId ?? 0, targetMaxEntryId);
         if (trigger === "archive") cur.pendingTrigger = "archive";
-        else cur.pendingObservedCompactionHeadId = Math.max(cur.pendingObservedCompactionHeadId ?? 0, observedHead);
+        else {
+          cur.pendingTrigger ??= "compaction";
+          cur.pendingObservedCompactionHeadId = Math.max(cur.pendingObservedCompactionHeadId ?? 0, observedHead);
+        }
         wm.cursors[key] = cur;
         if (live) return "merged_pending" as MainArchiveFlushStatus;
       }
+      if (held) return "skipped" as MainArchiveFlushStatus;
       await spawn(tx, {
         conversationId: convNum, targetMaxEntryId: trigger === "archive" ? cur.pendingTargetMaxEntryId! : targetMaxEntryId,
         observedCompactionHeadId: observedHead, trigger,
@@ -658,7 +827,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
   const scheduleForCompaction = (conversationId: ConversationId, firstKept: number, observedHead: number, context: Context = BACKGROUND_CONTEXT): Promise<boolean> => {
     const convNum = Number(conversationId);
     if (paused() || !Number.isSafeInteger(convNum) || convNum < 1 || !Number.isSafeInteger(firstKept) || firstKept <= 1 || !Number.isSafeInteger(observedHead)) return Promise.resolve(false);
-    return guardSchedule(convNum, false, "[KuloMemoryFlush] Failed to schedule memory flush", async () => {
+    return guardSchedule(false, "[KuloMemoryFlush] Failed to schedule memory flush", async () => {
       const s = await scheduleTopicFlush(convNum, firstKept - 1, observedHead, "compaction", context);
       return s === "scheduled" || s === "merged_pending";
     });
@@ -668,7 +837,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
     if (paused() || !Number.isSafeInteger(conversationId) || conversationId < 1 || !Number.isSafeInteger(tailEntryId) || tailEntryId < 1) {
       return Promise.resolve("skipped");
     }
-    return guardSchedule(conversationId, "skipped", "[KuloMemoryFlush] Failed to schedule archive flush",
+    return guardSchedule("skipped", "[KuloMemoryFlush] Failed to schedule archive flush",
       () => scheduleTopicFlush(conversationId, tailEntryId, 0, "archive", context));
   };
 
@@ -680,7 +849,11 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
       const target = cur?.pendingTargetMaxEntryId, convId = Number(convKey);
       if (!target || !isCursorAhead(target, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)
         || !Number.isSafeInteger(convId) || convId < 1 || !resolveLiveTopic(state, convId)) continue;
-      if ((await scheduleForArchive(convId, target, context)) === "scheduled") recovered += 1;
+      const result = cur.pendingTrigger === "compaction"
+        ? await guardSchedule("skipped", "[KuloMemoryFlush] Failed to recover compaction",
+          () => scheduleTopicFlush(convId, target, cur.pendingObservedCompactionHeadId ?? 0, "compaction", context))
+        : await scheduleForArchive(convId, target, context);
+      if (result === "scheduled") recovered += 1;
     }
     return recovered;
   };
@@ -688,10 +861,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
   const scheduleForIdle = (input: { conversationId: number; headEntryId: number; clearEpoch: number; engineEpoch: number }, context: Context = BACKGROUND_CONTEXT): Promise<boolean> => {
     const convNum = input.conversationId;
     if (paused() || !Number.isSafeInteger(convNum) || convNum < 1 || input.headEntryId < 1) return Promise.resolve(false);
-    return guardSchedule(convNum, false, null, async () => {
+    return guardSchedule(false, null, async () => {
       let scheduled = false;
       await host.getHarness().commit(async (tx) => {
-        if (await hasLiveFlushTask(tx, convNum)) return;
+        if (await hasLiveFlushTask(tx, convNum) || await blocked(tx, convNum, (await tx.doc(KuloWorkingMemoryDoc)).cursors[String(convNum)])) return;
         await spawn(tx, {
           conversationId: convNum, targetMaxEntryId: input.headEntryId, observedCompactionHeadId: 0,
           trigger: "idle", expectedClearEpoch: input.clearEpoch, expectedEngineEpoch: input.engineEpoch,

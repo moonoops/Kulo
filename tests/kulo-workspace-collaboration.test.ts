@@ -7,6 +7,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
+import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 
 const base = "/api/collaboration";
 const agents = base + "/agents";
@@ -121,21 +122,32 @@ describe("workspace collaboration", () => {
     await code(next.hub.collaboration.saveAgent({ ...coder, id: agent.id, revision: updated.data.revision }), "collaboration_changed");
   });
 
-  it("defaults new items to chat members without changing explicit or coordinator-only memberships", async () => {
+  it("preserves existing plan memberships while excluding the service from new groups, invitations and admin promotions", async () => {
     const { hub } = await createHubFixture();
     const ws = hub.collaboration;
     const main = await ws.saveTopic({ title: "New" });
     expect(main.collaboration?.members).toEqual(["kulo"]);
-    const legacy = await ws.saveTopic({ title: "Legacy", members: ["orchestrator", "kulo"], adminId: "orchestrator" });
+    const members = ["orchestrator", "kulo"];
+    for (const source of ["desktop", "mobile"] as const) {
+      await code(ws.saveTopic({ title: "Invalid", members }, undefined, BG, source), "invalid_collaboration");
+      await code(ws.saveTopic({ ...update(main), members }, undefined, BG, source), "invalid_collaboration");
+    }
+    const legacy = await legacyPlanTopic(hub, "Legacy", members, "orchestrator");
+    const renamed = await ws.saveTopic({ ...update(legacy), title: "Renamed", members, adminId: "orchestrator" });
+    expect(renamed.collaboration).toMatchObject({ members, adminId: "orchestrator" });
+    expect((await ws.getEfforts(legacy.id)).members.map(m => m.id)).toEqual(["kulo"]);
     const item = await ws.saveTopic({ title: "New item", parentId: legacy.id }, undefined, BG, "mobile");
     expect(item.collaboration?.members).toEqual(["kulo"]);
     expect(item.collaboration?.adminId).toBeUndefined();
-    const explicit = await ws.saveTopic({ title: "Explicit", parentId: legacy.id, members: ["orchestrator"] });
-    const updated = await ws.saveTopic({ ...update(explicit), title: "Renamed" });
+    await code(ws.saveTopic({ title: "New", parentId: legacy.id, members }), "invalid_collaboration");
+    const explicit = await legacyPlanTopic(hub, "Explicit", ["orchestrator"], "orchestrator", legacy.id);
+    const updated = await ws.saveTopic({ ...update(explicit), title: "Renamed item" });
     expect(updated.collaboration).toMatchObject({ members: ["orchestrator"], adminId: "orchestrator" });
-    const solo = await ws.saveTopic({ title: "Legacy solo", members: ["orchestrator"] });
-    const inherited = await ws.saveTopic({ title: "Solo item", parentId: solo.id });
-    expect(inherited.collaboration?.members).toEqual(["orchestrator"]);
+    const demoted = await ws.saveTopic({ ...update(renamed), adminId: "kulo" });
+    await code(ws.saveTopic({ ...update(demoted), adminId: "orchestrator" }), "invalid_collaboration");
+    const solo = await legacyPlanTopic(hub, "Legacy solo", ["orchestrator"]);
+    await code(ws.saveTopic({ title: "Solo item", parentId: solo.id }), "invalid_collaboration");
+    expect((await ws.saveTopic({ ...update(solo), title: "Still here" })).collaboration?.members).toEqual(["orchestrator"]);
   });
 
   it("keeps membership, inherited permissions and parent archival consistent across old and new routes", async () => {

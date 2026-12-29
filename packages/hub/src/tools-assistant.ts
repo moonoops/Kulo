@@ -464,7 +464,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       }),
       defineJsonTool({
         name: "kulo_assistant_read",
-        description: "Read assistant status. 关键词：通知中心 个人助理 连接状态 本机加速 oMLX 本地小模型 本机小模型 后台处理模型 硬件建议",
+        description: "Read assistant status. 关键词：通知中心 个人助理 连接状态 本机加速 oMLX 本地小模型 本机小模型 潜意识模型 Subconscious model 硬件建议",
         parameters: toolObj({}), deferred: true, replay: "safe", outputLimits: LIMITS,
         guard: guardMain(true), execute: async (_a, api, ctx) => {
           const snapshot = await get().workspaceSnapshot();
@@ -473,7 +473,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       }),
       defineJsonTool({
         name: "kulo_assistant_configure",
-        description: "Configure notifications. 关键词：开启通知中心 关闭通知 静音应用。后台推理由用户在 Orchestrator 的模型设置中确认。",
+        description: "Configure notifications. 关键词：开启通知中心 关闭通知 静音应用。后台推理由用户在 Kulo 的潜意识模型设置中确认。",
         parameters: toolObj({
           enabled: b(), mute_app: s(), unmute_app: s(),
         }),

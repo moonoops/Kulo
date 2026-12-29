@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import { AgentDoc, GenerationTask, LiveDoc, ToolTask, defineExtension, hook, type ConversationId, type Harness, type HookApi } from "@earendil-works/pi-durable";
 import { appendRunawayGuidance, RunawayRuns } from "./model-runaway.js";
+import { recordEmptyAnswer, recordRunFailure, repairInterruptedRun, tagFailureTask } from "./run-failure-stage.js";
 import { resolveRoleTurnBudget, type RunHealthRole } from "./run-health-policy.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveTicketExecutionScope } from "./state.js";
@@ -42,12 +43,32 @@ function appendGuidanceToLastMessage(messages: readonly Message[], guidanceText:
 export function createRunHealthController(options: RunHealthExtensionOptions = {}): RunHealthController {
   let closed = false;
   const runs = new RunawayRuns();
+  const emptyAnswers = new Map<ConversationId, number>();
   const extension = defineExtension({
     name: "kulo-run-health",
     hooks: [hook(ToolTask, {
       beforeTool: (call, api, ctx) => closed ? undefined : runs.beforeTool(call, api, ctx),
       afterTool: (_call, reply) => runs.afterTool(reply),
     }), hook(GenerationTask, {
+      afterResponse: (message, api) => {
+        tagFailureTask(message, api);
+        if (message.stopReason === "stop" && !message.content.some(b => b.type === "text" && b.text.trim())) {
+          emptyAnswers.set(api.conversationId, +api.taskId);
+        }
+      },
+      onRunEnd: (end, api, ctx) => {
+        const empty = emptyAnswers.get(api.conversationId) === end.taskId;
+        if (empty) emptyAnswers.delete(api.conversationId);
+        const h = !closed && options.getHarness?.();
+        if (!h || (!empty && end.kind === "answered")) return;
+        const notice = end.kind === "answered" ? recordEmptyAnswer(h, end, api, ctx) : recordRunFailure(h, end, api, ctx);
+        return notice.catch(async () => {
+          console.warn("[KuloChat] Could not record interruption details. Checking the settled attempt.");
+          await repairInterruptedRun(h, api.conversationId, ctx).catch(() => {
+            console.warn("[KuloChat] Failure notice deferred until the conversation reopens.");
+          });
+        });
+      },
       afterTools: async (assistant, results, api, ctx) => {
         if (!closed) await runs.afterTools(assistant, results, api, ctx);
         return undefined;
@@ -83,6 +104,6 @@ export function createRunHealthController(options: RunHealthExtensionOptions = {
     extension, isBatchSubcallBlocked: runs.isBatchSubcallBlocked.bind(runs),
     recordBatchSubcallTrajectory: runs.recordBatchSubcallTrajectory.bind(runs),
     async onTicketSettled() {},
-    close() { closed = true; runs.clear(); },
+    close() { closed = true; runs.clear(); emptyAnswers.clear(); },
   };
 }

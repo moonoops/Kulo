@@ -43,7 +43,7 @@ const snapshot = (topic: TopicSummary, revision = "rev-1", effort?: string): Wor
 function View({ topic, scope, connected }: { topic: TopicSummary; scope: string; connected: boolean }) {
   const { value } = workspace.useWorkspaceCollaboration({ changeAssistant: vi.fn(), topics: [topic], connected, scope,
     activeTopicId: topic.id, projects: [], envs: [], settings: null,
-    onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop });
+    onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop, navigate: noop });
   return <CollaborationContext.Provider value={value}>
     <menu.DirectEffortMenu />
     <menu.MemberEffortMenu agentId="alice" className="choose">Alice</menu.MemberEffortMenu>
@@ -57,6 +57,27 @@ const entries = () => qa('[role="menuitemradio"]');
 const directLabel = () => q(".kulo-chat-effort")?.textContent;
 
 describe("conversation thinking effort", () => {
+  it("ignores a stale plan-service suggestion but keeps its namesake and the original history", async () => {
+    const legacy = { ...member, id: "orchestrator", name: "管家" };
+    const custom = { ...fixed, name: "Orchestrator" };
+    const oldGroup = { ...group, collaboration: { ...group.collaboration!, members: [legacy.id, custom.id] } };
+    const oldDirect = makeTopic({ id: "plan", collaboration: { kind: "direct", members: [legacy.id], revision: 3 } });
+    const calls = mockHttp({ [agents]: [legacy, custom].map(m => ({ ...m, topicId: m.id, enabled: true })),
+      [get(group.id)]: { ...snapshot(group), members: [legacy, custom] } });
+    function Legacy({ active }: { active: TopicSummary }) {
+      const { value, historyOnly } = workspace.useWorkspaceCollaboration({ topics: [oldGroup, oldDirect], activeTopicId: active.id,
+        changeAssistant: vi.fn(), connected: true, projects: [], envs: [], settings: null,
+        onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop, navigate: noop });
+      return <>{historyOnly}<output>{value.efforts?.view?.members.map(m => m.name).join(",")}</output></>;
+    }
+    await mount(<Legacy active={oldGroup} />);
+    expect(q("output").textContent).toBe("Orchestrator");
+    await mount(<Legacy active={oldDirect} />);
+    expect(q('[role="status"]').textContent).toContain("历史会话只读");
+    expect(calls.some(c => c.key === get(oldDirect.id))).toBe(false);
+    expect(calls.every(c => c.method === "GET")).toBe(true);
+  });
+
   it("honors every disabled direct broadcast even while profiles and mention options are stale", async () => {
     const offline = (id: string) => makeTopic({ id, collaboration: { kind: "direct", members: [id], revision: 2, enabled: false } });
     const alice = offline("alice"), bob = offline("bob");
@@ -64,7 +85,7 @@ describe("conversation thinking effort", () => {
     function Team({ chats }: { chats: TopicSummary[] }) {
       const { value, historyOnly } = workspace.useWorkspaceCollaboration({ topics: [group, ...chats], activeTopicId: group.id,
         changeAssistant: vi.fn(), connected: true, projects: [], envs: [], settings: null,
-        onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop });
+        onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop, navigate: noop });
       return <>{historyOnly}<output>{value.agents.filter(a => a.enabled !== false).map(a => a.id).join(",")}/
         {value.efforts?.view?.members.map(m => m.id).join(",")}</output></>;
     }

@@ -3,6 +3,7 @@ import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { assertChatDraft } from "./chat-attachment-deliveries.js";
 import { abortConversationSafely } from "./conversation-abort.js";
+import { reserveExternal, retryInputs, submissionRequest } from "./conversation-links.js";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { KuloUserEntry, WorkspaceReceived } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
@@ -161,14 +162,16 @@ export class WorkspaceSessions {
       st.conversationToTopic ??= {};
       st.conversationToTopic[k] = tid;
       const requestId = wake ? `kulo:workspace-resume:${source}:${wake.cursor}` : d.requestId;
+      const ref = submissionRequest(data, requestId);
+      if (requestId && requestId !== data.requestId) data.admissionRef = requestId;
       const id = await conv.admit(tx, mb
-        ? { type: "write", requestId, entry: { kind: KuloUserEntry.kind, data, model: [{ role: "user", content, timestamp: d.receivedAt }] } }
-        : { type: "input", requestId, content, entry: { kind: KuloUserEntry.kind, data }, whenBusy: "reject" });
+        ? { type: "write", ...ref, entry: { kind: KuloUserEntry.kind, data, model: [{ role: "user", content, timestamp: d.receivedAt }] } }
+        : { type: "input", ...ref, content, entry: { kind: KuloUserEntry.kind, data }, whenBusy: "reject" });
       st.workspaceReplies ??= {};
       st.workspaceReplies[k] = { author, revision, sourceSubmissionId: +id, cursor: 0, remaining: [] };
       registerWorkspaceRun(st, cid, source, +id);
       if (d.assignment) recordWorkspaceAssignment(st, group, +id, d.assignment);
-      return { id, requestId, text };
+      return { id, requestId, text, handoffs: mb ? await reserveExternal(tx, cid, [+id]) : undefined };
     }, ctx);
     await this.#observe(tid, group, conv);
     const sub = await h.submission(admission.id, ctx);
@@ -176,7 +179,7 @@ export class WorkspaceSessions {
     if (mb) {
       const record = await sub.status(ctx);
       this.#brain()!.enqueueTurn({ topicId: tid, conversationId: cid, expectedAssistantRevision: revision, expectedProjectScope: d.projectScope ?? null,
-        inputEntryId: Number(record.entry), requestId: admission.requestId, promptText: admission.text, receivedAt: d.receivedAt,
+        handoffs: admission.handoffs, inputEntryId: Number(record.entry), requestId: admission.requestId, promptText: admission.text, receivedAt: d.receivedAt,
         attachmentIds: d.attachmentIds.length ? d.attachmentIds : undefined, whenBusy: "followUp", source: d.source, sourceDeviceId: d.source?.deviceId });
     } else void sub.wait(BG).then(() => this.idle(tid, cid), this.#warn);
     this.deps.runtimeGates.resumeIfNotRecovering();
@@ -300,9 +303,9 @@ export class WorkspaceSessions {
         await chatProjectScope(tx, t, undefined, typeof original?.projectScope === "string" ? original.projectScope : null);
         if (t.collaboration?.directories?.length) workspaceDirectories(t.collaboration.directories, await tx.doc(KuloProjectsDoc));
         await this.hooks.validate(lane.assistant, m.id);
-        delete run.failed;
         if (!native) {
-          await obs.conv.admit(tx, { type: "continue", requestId: intent.id });
+          delete run.failed;
+          run.submissionId = +await retryInputs(tx, obs.conv, intent.id);
           await DR.writeDeliveryReceipt(tx, intent, receipt, "complete", { retried: true });
         }
       } else {
@@ -311,19 +314,20 @@ export class WorkspaceSessions {
         cancelWorkspaceWatches(st, group, run.memberId, run.sourceEntryId);
         await DR.writeDeliveryReceipt(tx, intent, receipt);
       }
-      return { native, task: live.run?.taskId };
+      return { native, task: live.run?.taskId, submissionId: run.submissionId };
     }, ctx);
     if (retry) {
       if (decision.native) {
-        const retried = await brain!.retryConversation(tid, +cid, ctx);
-        await h.commit(async tx => {
-          if (!retried) {
-            const run = (await tx.doc(KuloStateDoc)).workspaceRuns?.[k];
-            if (run) run.failed = true;
-          }
-          await DR.writeDeliveryReceipt(tx, intent, receipt, "complete", { retried });
-        }, ctx);
-        if (!retried) throw stale();
+        const retried = await brain!.retryConversation(tid, +cid, ctx, async tx => {
+          const st = await tx.doc(KuloStateDoc), run = st.workspaceRuns?.[k];
+          if (!run?.failed || run.stopped || run.submissionId !== decision.submissionId) throw stale();
+          delete run.failed;
+          await DR.writeDeliveryReceipt(tx, intent, receipt, "complete", { retried: true });
+        });
+        if (!retried) {
+          await h.commit(tx => DR.writeDeliveryReceipt(tx, intent, receipt, "complete", { retried: false }), ctx);
+          throw stale();
+        }
       } else this.deps.runtimeGates.resumeIfNotRecovering();
     } else {
       if (decision.task) {

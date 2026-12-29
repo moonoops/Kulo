@@ -12,7 +12,7 @@ import { toolErrorResult } from "./core/tool-helpers.js";
 import { preferenceInstruction, tidyPreference } from "./memory-preference-language.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-assistant.js";
 import * as S from "./state.js";
-import { KuloProjectsDoc } from "./projects.js";
+import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isScopedWorkspace, workspaceProjectAllowed, workspaceToolAllowed, workspaceTopic } from "./workspace-context.js";
 import { workspaceDirectories } from "./workspace-rules.js";
 import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
@@ -106,7 +106,7 @@ export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathChecker
 export interface OrchestratorCodingGuardDeps extends ProtectedPathCheckerConfig {
   getHarness: () => Pick<Harness, "abortTask">;
   envManager: Pick<EnvManager, "localEnvId" | "isLocalEnv">; redact: (text: string) => string;
-  assertChatReadTarget: (convId: number, toolTaskId: number, envId: string | undefined, ctx: Context, topic?: { targetDeviceId?: string }) => Promise<void>;
+  assertChatReadTarget: (convId: number, toolTaskId: number, envId: string | undefined, ctx: Context, topic?: { targetDeviceId?: string }, operation?: "bash" | "read" | "write" | "edit") => Promise<void>;
   getProject: (projectId: string, ctx: Context) => Promise<ProjectRecord>;
 }
 
@@ -332,9 +332,16 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
 
         let proj: ProjectRecord | undefined;
         try {
-          await d.assertChatReadTarget(Number(api.conversationId), Number(api.taskId), api.env?.id, ctx, topic);
+          await d.assertChatReadTarget(Number(api.conversationId), Number(api.taskId), api.env?.id, ctx, topic, name);
           if (topic?.projectId) proj = await d.getProject(topic.projectId, ctx);
-        } catch (e) { return redactErr(e); }
+        } catch (e) {
+          if (e instanceof ProjectError && (e.code === "command_device_mismatch" || e.code === "read_device_mismatch")) {
+            const guidance = e.details?.guidance;
+            return { ...toolErrorResult(d.redact(e.message), { code: e.code }),
+              details: { code: e.code, ...(guidance && { guidance }) } };
+          }
+          return redactErr(e);
+        }
 
         const wsDir = proj?.workspaceDir ?? api.env?.cwd ?? d.mainWorkspaceDir;
         const localId = d.envManager.localEnvId;

@@ -5,10 +5,10 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import {
   allToolResults, allToolResultsText, allUserText, collectContextTools, createHubFixture,
-  extractSystemText, reportTurn, textTurn, toolResultText, toolTurn, type HubFixture, type HubFixtureOptions,
+  extractSystemText, reportTurn, sendAndWait, textTurn, toolResultText, toolTurn, type HubFixture, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
 import { createGate, waitFor, writeTree } from "./helpers/temp-env.js";
 import { MemoryKeyStore } from "./helpers/domain-fixtures.js";
@@ -512,6 +512,103 @@ describe.skipIf(!hasSandbox)("member workspace and verification", () => {
     expect(allUserText(attempts(fx).at(-1)!.ctx)).toContain("选新版");
   });
 
+  it.each(["ticket", "chat"])("delivers a running member's correction via %s and keeps unrelated chat responsive", async via => {
+    const start = createGate(), release = createGate();
+    const correction = "只看手机版，先别改。";
+    let target = "";
+    const fx = await setup([
+      async () => {
+        start.resolve();
+        await release.promise;
+        return toolTurn("write", { path: "badge.cjs", content: after });
+      },
+      ctx => allUserText(ctx).includes(correction) ? "手机版核对完成。" : "旧结果。",
+      ctx => allUserText(ctx).includes(correction) ? "手机版核对完成。" : "缺少补充要求。",
+    ], via === "ticket" ? "好，聊点别的。" : [
+      () => toolTurn("kulo_steer", { ticket_id: target, command_id: "mobile-review", text: correction }),
+      "已转达。", "好，聊点别的。", "手机版核对完成。",
+    ]);
+    const p = await project(fx, { "badge.cjs": before });
+    const { id } = await fx.hub.dispatchTicket({ ...request, memberId: fx.memberId, projectId: p.id });
+    await start.promise;
+    target = id;
+    const snapshot = async () => (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[id]!;
+    const staged = (await snapshot()).workspaceStaging!.stagedCwd!;
+    try {
+      if (via === "ticket") {
+        const change = { ticketId: id, commandId: "mobile-review", text: correction };
+        await fx.hub.steerTicket(change);
+        await fx.hub.steerTicket(change);
+      } else {
+        await sendAndWait(fx.hub, correction, { requestId: "mobile-review-chat" });
+        expect((await snapshot()).resumePrompt).toContain(correction);
+      }
+      expect((await sendAndWait(fx.hub, "换个话题，聊聊周末吧。", { requestId: "weekend" })).status).toBe("done");
+      expect((await snapshot()).status).toBe("running");
+    } finally {
+      release.resolve();
+    }
+    await waitFor(async () => attempts(fx).length >= 2 || (await snapshot()).status !== "running", 6000);
+    if (existsSync(join(staged, "badge.cjs"))) expect(readFileSync(join(staged, "badge.cjs"), "utf8")).toBe(before);
+    const done = await settled(fx.hub, id, 2);
+    expect(done).toMatchObject({ status: "ready", latestReport: { summary: "手机版核对完成。" },
+      finalRelay: { state: "submitted", runEpoch: 2 }, originTopicId: "root" });
+    expect(attempts(fx)).toHaveLength(2);
+    const corrected = attempts(fx)[1]!.ctx;
+    expect(extractSystemText(corrected)).toContain("followUp");
+    expect(allToolResults(corrected, "write").map(r => r.isError)).toEqual([true]);
+    const next = allUserText(corrected);
+    expect(next.split(correction)).toHaveLength(2);
+    expect(next).not.toContain("周末");
+    expect(readFileSync(join(p.workspaceDir, "badge.cjs"), "utf8")).toBe(before);
+  });
+
+  it("preserves earlier work and delivers only the corrected answer when a stale answer arrives late", async () => {
+    const start = createGate(), release = createGate();
+    const fx = await setup([
+      toolTurn("write", { path: "badge.cjs", content: after }),
+      async () => { start.resolve(); await release.promise; return "早先的答复"; },
+      ctx => allUserText(ctx).includes("对照小屏") ? "仅汇报小屏差异" : "缺少新要求",
+    ]);
+    const p = await project(fx, { "badge.cjs": before });
+    const { id } = await fx.hub.dispatchTicket({ ...request, memberId: fx.memberId, projectId: p.id });
+    await start.promise;
+    try {
+      await fx.hub.steerTicket({ ticketId: id, commandId: "scope", text: "对照小屏" });
+      await fx.hub.steerTicket({ ticketId: id, commandId: "scope2", text: "说说差异即可" });
+    } finally { release.resolve(); }
+    const t = await settled(fx.hub, id, 2);
+    expect(t.latestReport?.summary).toBe("仅汇报小屏差异");
+    const followUp = allUserText(attempts(fx).at(-1)!.ctx);
+    expect(followUp.indexOf("对照小屏")).toBeLessThan(followUp.indexOf("说说差异即可"));
+    expect(t.workspaceStaging?.stagedDiff?.modified).toEqual(["badge.cjs"]);
+    expect(readFileSync(join(t.workspaceStaging!.stagedCwd!, "badge.cjs"), "utf8")).toBe(after);
+    expect(readFileSync(join(p.workspaceDir, "badge.cjs"), "utf8")).toBe(before);
+    expect(t.finalRelay).toMatchObject({ state: "submitted", runEpoch: 2 });
+    const relays = (await fx.hub.rootConversation.context(BG)).entries.filter(e => WorkerRelayEntry.is(e));
+    expect(relays).toHaveLength(1);
+    expect(JSON.stringify(relays[0]!.model)).toContain("仅汇报小屏差异");
+    expect(JSON.stringify(relays[0]!.model)).not.toContain("早先的答复");
+    await expect(fx.hub.steerTicket({ ticketId: id, commandId: "new-work", text: "说说差异即可" }))
+      .rejects.toMatchObject({ code: "agent_binding_conflict" });
+  });
+
+  it("keeps a real quota pause when a follow-up arrives during a generation", async () => {
+    const start = createGate(), release = createGate();
+    const fx = await setup([async () => {
+      start.resolve();
+      await release.promise;
+      return fauxAssistantMessage([], { stopReason: "error", errorMessage: "429 insufficient_quota" });
+    }]);
+    const { id } = await fx.hub.dispatchTicket({ ...request, memberId: fx.memberId });
+    await start.promise;
+    try { await fx.hub.steerTicket({ ticketId: id, commandId: "narrow", text: "比较手机上的差异" }); }
+    finally { release.resolve(); }
+    const t = await settled(fx.hub, id);
+    expect(t).toMatchObject({ status: "waiting", waiting: { reason: "quota" } });
+    expect(attempts(fx)).toHaveLength(1);
+  });
+
   it("rejects a late write and report after the original directory grant expires", async () => {
     const start = createGate(), release = createGate();
     const fx = await setup([async () => {
@@ -532,7 +629,7 @@ describe.skipIf(!hasSandbox)("member workspace and verification", () => {
     expect(attempts(fx)).toHaveLength(1);
   });
 
-  it("stops an in-flight write, discards the copy and ignores a late answer", async () => {
+  it.each([false, true])("stops an in-flight write and ignores a late answer (pending correction %s)", async steer => {
     const start = createGate(), release = createGate();
     const fx = await setup([async () => {
       start.resolve();
@@ -544,6 +641,7 @@ describe.skipIf(!hasSandbox)("member workspace and verification", () => {
     await start.promise;
     const read = async () => (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[id]!;
     const path = (await read()).workspaceStaging?.stagedCwd!;
+    if (steer) await fx.hub.steerTicket({ ticketId: id, commandId: "follow-up", text: "仅核对手机端" });
     const stopping = fx.hub.stopTicket(id, "用户已取消");
     try { await waitFor(async () => (await read()).status === "stopped", 2000); } finally { release.resolve(); }
     await stopping;

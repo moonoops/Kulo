@@ -7,9 +7,9 @@ import {
   APP_ID, APP_NAME, check, copyTree, importPkg, isDirectRun, listRunningMacApps, lstatOptional, readMacBundleId, rmForce, run,
 } from "./payload.mjs";
 import { packageMacApp, verifyMacApp } from "./package-mac.mjs";
-import { pruneInstallerBackups, recordInstallerBackup } from "./installer-history.mjs";
+import { pruneInstallerBackups } from "./installer-history.mjs";
 
-const binOf = (b) => join(b, "Contents/MacOS", APP_NAME), appOf = (b) => join(b, "Contents/Resources/app");
+const binOf = (b) => join(b, "Contents/MacOS", APP_NAME);
 const isRunning = async (b) => (await listRunningMacApps()).includes(binOf(b));
 
 async function stopInstalledApp(bundle, dataDir) {
@@ -25,39 +25,32 @@ export async function installMacApp(opts = {}) {
   check(isAbsolute(dest) && isAbsolute(dataDir) && parse(dest).root !== dest && parse(dataDir).root !== dataDir, "安装位置和数据目录必须是独立绝对路径。");
   const source = opts.source ?? await packageMacApp({ signIdentity: opts.signIdentity, skipNotarize: opts.skipNotarize });
   await verifyMacApp(source);
-  const rec = await importPkg(join(appOf(source), "package.json"), "@kulo/recovery"), mgr = new rec.RecoveryManager(dataDir);
-  let oldId;
+  const rec = await importPkg(import.meta.url, "@kulo/recovery"), mgr = new rec.RecoveryManager(dataDir);
+  let backup;
   const prev = await lstatOptional(dest);
   if (prev) {
     check(prev.isDirectory() && !prev.isSymbolicLink(), `${dest} 不是可替换的 Kulo 应用。`);
     check(await readMacBundleId(dest) === APP_ID, `${dest} 已存在其他应用，未执行覆盖。`);
+    const expectedPin = await rec.pinMacReplacement({ target: dest, source });
+    const kit = await rec.provisionMacRescueKit(dataDir, dest);
+    console.log(`独立救援入口：${join(kit, "kulo-rescue")}`);
     await stopInstalledApp(dest, dataDir);
-    const oldRoot = appOf(dest);
-    if (await lstatOptional(join(oldRoot, "kulo-release.identity.json"))) oldId = rec.readReleaseIdentity(oldRoot);
+    ({ backup } = await rec.replaceMacApplication({ dataDir, target: dest, source, expectedPin }));
+  } else {
+    const staged = join(dirname(dest), `.${APP_NAME}.install-${randomUUID()}.app`);
+    try {
+      await copyTree(source, staged, { errorOnExist: true, force: false, mode: constants.COPYFILE_FICLONE });
+      await verifyMacApp(staged);
+      await rec.verifyMacApplication(staged);
+      await fs.rename(staged, dest);
+    } finally { await rmForce(staged, true); }
   }
-  const staged = join(dirname(dest), `.${APP_NAME}.install-${randomUUID()}.app`);
-  const backup = join(dirname(dest), `.${APP_NAME}.backup-${Date.now()}.app`);
-  let moved = false, installed = false, relocated = false;
-  try {
-    await copyTree(source, staged, { errorOnExist: true, force: false, mode: constants.COPYFILE_FICLONE });
-    await verifyMacApp(staged);
-    if (prev) { await fs.rename(dest, backup); moved = true; await recordInstallerBackup(backup); }
-    await fs.rename(staged, dest); installed = true;
-    await verifyMacApp(dest);
-    if (oldId && (await mgr.inspect()).releases.some((r) => r.id === oldId.id)) { await mgr.relocateRelease(oldId.id, appOf(backup)); relocated = true; }
-  } catch (e) {
-    if (installed) await rmForce(dest, true);
-    if (moved) await fs.rename(backup, dest);
-    if (relocated) await mgr.relocateRelease(oldId.id, appOf(dest));
-    await rmForce(`${backup}.kulo-backup.json`);
-    throw e;
-  } finally { await rmForce(staged, true); }
   try {
     check(!(await mgr.inspect()).warnings.length, "恢复索引需要检查，已保留旧应用备份。");
     await mgr.withOfflineMaintenance((rs) => pruneInstallerBackups(dest, rs.map((r) => r.root)));
   } catch (e) { console.warn(`已安装，旧应用备份清理未完成：${e instanceof Error ? e.message : "未知清理错误"}`); }
   console.log(`已安装：${dest}`);
-  if (moved) console.log(`旧版本备份：${backup}`);
+  if (backup) console.log(`旧版本备份：${backup}`);
   if (opts.launch) {
     const env = { ...process.env };
     for (const k of ["SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"]) delete env[k];

@@ -24,7 +24,7 @@ interface SorterOptions {
   onNotifyBrain: (i: EscalationPayload) => void; echoSuppressor?: AssistantEchoSuppressor;
   onAnalyzed?: (events: readonly StoredAssistantEvent[]) => Promise<void>;
   onUnanalyzed?: (events: readonly StoredAssistantEvent[], rules: readonly P.AssistantWatchRule[]) => Promise<void>;
-  getSorterPolicy?: (appId?: string) => Promise<{ version: string; instructions: string }>;
+  getSorterPolicy?: (appId?: string) => Promise<{ version: string; instructions: string; activation?: string }>;
   getWatchConfig?: () => Promise<{ rules: P.AssistantWatchRule[]; quietHours?: P.AssistantQuietHours; isAppActive?: (appId: string) => boolean }>;
   coalesceWindowMs?: number; maxCoalesceMs?: number; maxCallsPerMinute?: number;
 }
@@ -246,10 +246,13 @@ export class AssistantSorter {
     const needsModel = !mandatory || semanticCandidates.length > 0;
     this.#calls = this.#calls.filter((t) => now - t < 60_000);
     let parsed: S.SorterParsedResult | undefined, modelVersion: string | undefined;
-    let policyVersion: string | undefined, reason = "mandatory";
+    let policyVersion: string | undefined, policyActivation: string | undefined, reason = "mandatory";
     if (needsModel && this.#calls.length < this.#maxPerMin) {
+      const withdrawn = new Error("sorter_scope_changed");
+      let dispatched = false;
       try {
-        const policy = await this.opt.getSorterPolicy?.(sample.appId) ?? S.SORTER_BASELINE;
+        const selected = await this.opt.getSorterPolicy?.(sample.appId);
+        const policy = selected ?? S.SORTER_BASELINE;
         if (this.#closed || !await recheck()) return;
         // A policy lookup or previous chunk may have overlapped a permission
         // change. Intersect the original scope, never adopt newly added rules.
@@ -261,19 +264,46 @@ export class AssistantSorter {
           if (eligible.length !== all.length) return this.#classify(events, eligible, !eligible.length && !baseline.requiredAlert);
         }
         const input = policy === S.SORTER_BASELINE ? baseline : prepareSorter(events, rules, now, policy.instructions);
+        const stillApproved = async () => {
+          if (selected && selected !== S.SORTER_BASELINE) {
+            const latest = await this.opt.getSorterPolicy?.(sample.appId);
+            if (!latest || latest.version !== selected.version || latest.instructions !== selected.instructions ||
+              latest.activation !== selected.activation) throw withdrawn;
+          }
+        };
+        // Model preparation can wait on an account, environment or queue.
+        // Keep this request on the selected version or withhold it entirely.
+        const beforeSend = async () => {
+          const active = await this.opt.getWatchConfig?.();
+          if (active?.isAppActive?.(sample.appId) === false || (active && all.some(rule =>
+            !active.rules.some(r => r.id === rule.id && Pr.isWatchRuleActiveAt(r, Date.now()) && ruleVersion(r) === ruleVersion(rule)))) ||
+            (await this.opt.ledger.unavailableEventIds(eventIds)).size) throw withdrawn;
+        };
         policyVersion = policy.version;
         this.#calls.push(now);
         const raw = await this.opt.ambientModel.completeZeroToolJson({
           diagnosticPurpose: "assistant_sorter", signal: this.#lifetime.signal,
           systemPrompt: input.systemPrompt, userContent: input.userContent, maxTokens: SORTER_MAX_TOKENS,
+          beforeSend,
+          // The provider still checks its destination after beforeSend.
+          // A withdrawal during that wait must also prevent dispatch.
+          onWireSend: async () => {
+            await stillApproved();
+            dispatched = true;
+            policyActivation = selected?.activation;
+          },
           onModelResolved: (version: string) => { modelVersion = version; },
         });
+        await stillApproved();
         parsed = input.parse(raw);
         reason = "model";
       } catch (err) {
         const code = asRecord(err)?.code;
-        if (code === "assistant_model_disabled" || code === "assistant_model_unavailable") {
-          if (policyVersion) this.#calls.pop();
+        if (err === withdrawn) {
+          if (!dispatched) { this.#calls.pop(); modelVersion = undefined; }
+          reason = "policy_unavailable";
+        } else if (code === "assistant_model_disabled" || code === "assistant_model_unavailable") {
+          if (policyVersion && !dispatched) { this.#calls.pop(); modelVersion = undefined; }
           reason = code;
         } else if (err instanceof Error && err.message.startsWith("sorter_")) reason = "invalid_decision";
         else reason = policyVersion ? "model_failed" : "policy_unavailable";
@@ -301,7 +331,7 @@ export class AssistantSorter {
     const matched = result.matchedRuleIds ?? [];
     const decision: AssistantDispatch = compact({
       startedAt: now, suggested: hasPartialPromise ? "remind" as const : parsed?.suggested ?? (parsed && matched.length ? "verify" as const : "remind" as const),
-      title: this.opt.redact(result.title).slice(0, 120), rulesOnly: !parsed || undefined, modelVersion, policyVersion,
+      title: this.opt.redact(result.title).slice(0, 120), rulesOnly: !parsed || undefined, modelVersion, policyVersion, policyActivation,
       reason: hasPartialPromise ? "partial_reply_obligation" : reason,
       candidateRules: all.map((r) => candidateSnapshot(r, this.opt.redact)), ruleVersions: versions(all),
       matchedRuleIds: matched.length ? matched : undefined, deterministicRuleIds: detIds.length ? detIds : undefined,

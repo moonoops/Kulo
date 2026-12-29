@@ -728,6 +728,9 @@ describe("Apple Health HTTP authorities, v2 consent, profiles, check-ins, and AI
       memo: async (k: string, v: unknown) => (memo.has(k) || memo.set(k, v), memo.get(k)),
       entries: async () => ({ items: entries }),
     } as unknown as HookApi & ToolExecutionApi;
+    entries = [{ kind: "kulo.voice.transcript", data: { role: "user", text: "unfinished", incomplete: true } } as EntryRecord];
+    mo(await wHooks.beforeTool(wCall, wApi, BG), { block: expect.any(String) });
+    is((await wTool.execute(wCall.arguments, wApi, BG)).isError, true);
     for (const kind of [CoordinatorEventEntry.kind, WorkerRelayEntry.kind, "unknown.input"]) {
       entries = [userRec, { kind, data: { eventKind: "main_scheduled_checkin" } } as EntryRecord];
       mo(await wHooks.beforeTool(wCall, wApi, BG), { block: expect.any(String) });

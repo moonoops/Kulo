@@ -13,6 +13,7 @@ import { shouldSkipAutoRecall } from "./memory-text-tokens.js";
 import { resolveMainBrainMemoryCaller } from "./main-brain-memory-bridge.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { AUTO_RECALL_MS, autoRecallPlan, RAW_RAG_EMBED_RECALL_MS, withinRecallBudget } from "./auto-recall-budget.js";
+import { observeLookup, recallFailure, type MainBrainTurnContextInput, type RecallObservation } from "./recall-observation.js";
 import { asksAboutHistory } from "./history-relevance.js";
 import { oldPreferenceValues, outdatedSummary } from "./preference-replay.js";
 import { KuloStateDoc } from "./state.js";
@@ -42,12 +43,6 @@ export function isShortDeicticFollowUp(query: string): boolean {
   return Boolean(trimmed) && DEICTIC_FOLLOWUP_RE.test(trimmed);
 }
 
-export interface MainBrainTurnContextInput {
-  conversationId: number; topicId: string; inputEntryIds: readonly number[];
-  // Only a driver with a complete, authoritative window may supply this.
-  // Delta sync watermarks do not describe a remote model's compaction head.
-  visibleEntryIds?: ReadonlySet<number>;
-}
 export interface MainBrainAutoRecallDeps {
   harness: Pick<Harness, "snapshot" | "conversation">;
   builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool"> & {
@@ -158,6 +153,7 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     expired: () => boolean,
     startedAt: number,
     totalBudgetMs: number,
+    recall: RecallObservation,
   ) => {
     const bm = d.builtinMemory;
     const { cid, key, query } = extracted;
@@ -171,8 +167,8 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     const lookupBudget = preview ? Math.max(1, totalBudgetMs - 15) : totalBudgetMs;
     const evBudget = semantic && !requested ? Math.min(1_000, lookupBudget) : lookupBudget;
     const evidenceLookup = preview
-      ? withinRecallBudget(
-        (evExpired) => preview.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG, input.visibleEntryIds),
+      ? observeLookup(recall, "history",
+        (evExpired, omit) => preview.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG, input.visibleEntryIds, omit),
         evBudget,
         startedAt,
       ).catch(() => undefined)
@@ -190,9 +186,10 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     };
     const [evidence, hits] = await Promise.all([
       evidenceLookup,
-      requested ? undefined : withinRecallBudget(fetchDurable, lookupBudget, startedAt).catch(() => undefined),
+      requested ? undefined : observeLookup(recall, "memory", fetchDurable, lookupBudget, startedAt).catch(() => undefined),
     ]);
-    if (expired() || !bm.isEffectiveActive()) return;
+    if (expired()) return;
+    if (!bm.isEffectiveActive()) { recall.preparation = "withheld"; return; }
     let block = "", ids: string[] = [];
     if (hits?.length) {
       const prefs = (await d.harness.snapshot(BuiltinMemoryDoc, BG))?.preferences;
@@ -212,27 +209,45 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
       }
     }
     const combined = [evidence, block].filter(Boolean).join("\n\n");
-    if (!combined || !bm.isEffectiveActive() || expired() || initialScope !== await nativeMemoryScope(d.harness, BG)
-      || isScopedWorkspace(await d.harness.snapshot(KuloStateDoc, BG), cid)) return;
-    return { combined, ids };
+    if (!combined) return;
+    if (!bm.isEffectiveActive() || expired() || initialScope !== await nativeMemoryScope(d.harness, BG)
+      || isScopedWorkspace(await d.harness.snapshot(KuloStateDoc, BG), cid)) {
+      recall.preparation = expired() ? "timeout" : "withheld";
+      return;
+    }
+    return { combined, ids, history: !!evidence, memory: !!block };
   };
 
   return async (input) => {
     if (!d.builtinMemory.isEffectiveActive()) return undefined;
     const startedAt = Date.now();
-    const extracted = await withinRecallBudget(
-      () => extractTurnQuery(input), d.timeoutMs ?? MAIN_BRAIN_AUTO_RECALL.timeoutMs, startedAt,
-    ).catch(() => undefined);
-    if (!extracted) return;
-    const plan = autoRecallPlan(extracted.query, Boolean(d.builtinMemory.rawRag?.isEnabled()));
-    const timeoutMs = d.timeoutMs ?? plan.totalBudget;
-    const result = await withinRecallBudget(
-      (expired) => runBuiltin(input, extracted, plan, expired, startedAt, timeoutMs),
-      timeoutMs,
-      startedAt,
-    ).catch(() => undefined);
-    // Never mark an item seen if a late scope check prevented its delivery.
-    if (result?.ids.length) remember(extracted.cid, extracted.key, result.ids);
-    return result?.combined;
+    const recall: RecallObservation = {};
+    try {
+      const scan = await withinRecallBudget(
+        async () => ({ query: await extractTurnQuery(input) }), d.timeoutMs ?? MAIN_BRAIN_AUTO_RECALL.timeoutMs, startedAt,
+      );
+      if (!scan) recall.preparation = "timeout";
+      const extracted = scan?.query;
+      if (!extracted) return;
+      const plan = autoRecallPlan(extracted.query, Boolean(d.builtinMemory.rawRag?.isEnabled()));
+      const timeoutMs = d.timeoutMs ?? plan.totalBudget;
+      const completed = await withinRecallBudget(
+        async expired => ({ result: await runBuiltin(input, extracted, plan, expired, startedAt, timeoutMs, recall) }),
+        timeoutMs, startedAt,
+      );
+      if (!completed) recall.preparation = "timeout";
+      const result = completed?.result;
+      // Never mark an item seen if a late scope check prevented its delivery.
+      if (result?.ids.length) remember(extracted.cid, extracted.key, result.ids);
+      if (result?.history && recall.history !== "notice") recall.history = "prepared";
+      if (result?.memory) recall.memory = "prepared";
+      return result?.combined;
+    } catch (error) {
+      recall.preparation = recallFailure(error);
+      return undefined;
+    } finally {
+      // A late lookup must not mutate the recorded outcome.
+      if (Object.keys(recall).length) input.observeRecall?.({ ...recall });
+    }
   };
 }

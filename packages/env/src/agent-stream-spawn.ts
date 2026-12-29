@@ -11,8 +11,8 @@ import { SparkMailConnector } from "./connectors/spark-mail.js";
 import { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
 import { HostActionService } from "./host-actions.js";
 import {
-  canonicalExecutionPath as canon, createWorkerSandbox, nativeProtectedPaths,
-  workerIsolationCapabilities, type WorkerNetworkPolicy, type WorkerSandbox,
+  canonicalExecutionPath as canon, createWorkerSandbox, managedWriteProtectionAvailable, nativeProtectedPaths, protectAgentWrites,
+  requireManagedWriteProtection, workerIsolationCapabilities, type WorkerNetworkPolicy, type WorkerSandbox,
 } from "./isolation.js";
 import { isWithinCanonicalDir } from "./platform-fs.js";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
@@ -42,6 +42,7 @@ export function buildNodeCapabilities(o: {
     "fs", "bash", P.CONNECTORS_CAPABILITY, P.DEVICE_CONNECTORS_CAPABILITY,
     ...(process.platform !== "win32" ? [P.DEVICE_SSH_CONFIG_CAPABILITY] : []),
     ...(process.platform === "darwin" ? [o.macosCap, P.SPARK_VERIFIED_BINDING_CAPABILITY] : []),
+    ...(managedWriteProtectionAvailable() ? [P.MANAGED_FILE_WRITE_PROTECTION] : []),
     P.TRUSTED_HOST_EXECUTION_CAPABILITY, P.WORKSPACE_CHECKPOINT_CAPABILITY, ...EXTERNAL_AGENT_NODE_CAPABILITIES, "host-actions",
     ...workerIsolationCapabilities(), ...(o.extra ?? []),
     ...o.computerCapabilities,
@@ -73,7 +74,7 @@ export async function recoverLocalEnvServices(svc: LocalEnvServices): Promise<vo
 
 export function createLocalEnvServices(o: {
   envId: string; envName: string; rootDir: string; projectGrantFile?: string;
-  getProtectedPaths: () => string[]; getCoreProtectedPaths: () => string[];
+  getProtectedPaths: () => string[]; getCoreProtectedPaths: () => string[]; managedInstallation?: boolean | undefined;
   getHostActionProtectedPaths?: (priv: string) => string[]; getExecutionTrustMode: () => P.ExecutionTrustMode;
   getBlockedEnvNames?: () => Iterable<string>; computerUseService?: ComputerUseService;
   computerConfig?: ReturnType<typeof computerUseConfiguration>; externalAgentService?: ExternalAgentService;
@@ -82,7 +83,11 @@ export function createLocalEnvServices(o: {
   onNotificationBatch: (b: P.ConnectorEventBatch, s: MacOsNotificationSensor) => void;
   onServiceRoots?: (computerRoot: string) => void;
 }): LocalEnvServices {
-  const { envId, envName, rootDir, getProtectedPaths, getCoreProtectedPaths, getExecutionTrustMode, getBlockedEnvNames } = o;
+  const { envId, envName, rootDir, getProtectedPaths, getExecutionTrustMode, getBlockedEnvNames } = o;
+  const getCoreProtectedPaths = () => {
+    if (o.managedInstallation) requireManagedWriteProtection();
+    return o.getCoreProtectedPaths();
+  };
   const projects = new ProjectDirectoryRegistry({
     deviceId: envId, filePath: o.projectGrantFile ?? path.join(rootDir, ".kulo-env", "project-grants.json"),
     scratchRoot: path.join(rootDir, "scratch"), getProtectedPaths, getCoreProtectedPaths, getExecutionTrustMode,
@@ -198,13 +203,14 @@ async function cleanupAgentProjectScopes(
       : s.workspaceDir === ws && (scratch === undefined || s.scratchDir === scratch) &&
         (req.executionKey === undefined || s.executionKey === req.executionKey),
   );
-  const selIds = new Set(sel.map(([id]) => id));
-  const excludeDirectories = new Set(all.flatMap(([id, s]) => (!selIds.has(id) && s.controlDir ? [s.controlDir] : [])));
+  // Live streams own their directories until stopStream finishes, even if it returns pending.
+  // The receipt sweep can only reclaim executions outside that set.
+  const excludeDirectories = new Set(all.flatMap(([, s]) => s.controlDir ? [s.controlDir] : []));
   const ext = isRev ? await svc.externalAgents.stopProject(req.projectId) : false;
   const pending = await Promise.all(sel.map(([id]) => stopStream(id)));
   const rec = await cleanupRecordedExecutions(
-    path.join(svc.projects.privateDirectory, "executions"),
-    isRev ? { projectId: req.projectId } : omitUndefined({ workspaceDir: ws, scratchDir: scratch, executionKey: req.executionKey, excludeDirectories }),
+    canon(path.join(svc.projects.privateDirectory, "executions")),
+    isRev ? { projectId: req.projectId, excludeDirectories } : omitUndefined({ workspaceDir: ws, scratchDir: scratch, executionKey: req.executionKey, excludeDirectories }),
   );
   return { cleanupPending: ext || pending.some(Boolean) || rec };
 }
@@ -277,7 +283,7 @@ export function prepareAgentDaemonSpawn(msg: HubMsg<"hub.open_stream">, d: Spawn
     if (msg.readOnly || msg.network?.offline || msg.projectId || msg.stagedTaskId) {
       throw new Error("Sandboxed or constrained execution stream requires workspaceDir");
     }
-    command = [localDaemon()];
+    command = protectAgentWrites([localDaemon()], d.coreProt());
   }
   const tmpDir = workerSandbox ? path.join(workerSandbox.temporaryDir, "tmp") : os.tmpdir();
   const win32 = process.platform === "win32";

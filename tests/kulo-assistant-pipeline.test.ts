@@ -341,7 +341,7 @@ describe("AssistantLedger & AmbientModelService", () => {
 
     customAuth = false;
     mo(await svc.status(),
-      { running: false, error: expect.stringContaining("已选后台模型不可用") });
+      { running: false, error: expect.stringContaining("已选潜意识模型不可用") });
     is(await svc.willUseCloudModel(false), false);
     await rejO(svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi",
       allowCloudFallback: false }),
@@ -6035,4 +6035,27 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     expect(emitted).toHaveLength(0);
     expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[raceRec.key]?.outcomeReason).toBe("attach_next_enqueued");
   });
+});
+
+it("pages semantic watches in groups of twelve and labels bounded event excerpts", async () => {
+  const ledger = mkLed("kulo-sorter-coverage-");
+  const seen: Array<Array<{ body: string; bodyTruncated?: boolean }>> = [];
+  const complete = vi.fn(async ({ userContent }: { userContent: string }) => {
+    seen.push(JSON.parse(userContent.match(/<untrusted_events>\n([\s\S]*?)\n<\/untrusted_events>/)![1]!));
+    return sortJson("已处理", "mail:coverage", "test", { disposition: "archive", urgency: "low" });
+  });
+  const sorter = mkSorter(ledger, { completeZeroToolJson: complete }, vi.fn(), {
+    getWatchConfig: async () => ({ rules: [makeRule({ id: "semantic", condition: "是否需要确认日期？" })] }),
+  });
+  const source = Array.from({ length: 25 }, (_, i) => ce({
+    nativeEventId: "coverage-" + i, appId: MAIL, sender: "A", threadHint: "same", title: "日程",
+    body: i === 0 ? "x".repeat(599) + "😀private-tail" : "event-" + i, occurredAt: Date.now() + i,
+  }));
+  const batch = await ingEvents(ledger, "local", "coverage", source);
+  sorter.enqueue(batch.inserted);
+  await sorter.flushAll();
+  expect(seen.map(page => page.length)).toEqual([12, 12, 1]);
+  expect(seen.flat().slice(1).map(row => row.body)).toEqual(source.slice(1).map(row => row.body));
+  expect(seen[0]![0]).toMatchObject({ body: "x".repeat(599), bodyTruncated: true });
+  expect(await ledger.listUndigestedEvents()).toEqual([]);
 });

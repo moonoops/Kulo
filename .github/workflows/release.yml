@@ -231,9 +231,48 @@ jobs:
           path: dist/unsigned-preview/*
           if-no-files-found: ignore
 
+  verify-mac-release:
+    name: Test the signed macOS updater in isolation
+    needs: build-desktop
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      health: ${{ steps.trial.outputs.health }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.24.0"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-darwin-arm64
+          merge-multiple: true
+          path: dist/trial
+      - id: trial
+        name: Verify delivery, history, memory and revocation before signing the feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/trial/*.zip)
+          if (( ${#archives[@]} == 0 )) && [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "No signed macOS updater in this preview."
+            exit 0
+          fi
+          (( ${#archives[@]} == 1 )) || { echo "::error::Expected one signed macOS updater"; exit 1; }
+          corepack enable pnpm
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm --filter @kulo/recovery... build
+          result="$(node scripts/verify-mac-release-health.mjs --disposable-vm "${archives[0]}")"
+          [[ -n "$result" && "$result" != *$'\n'* && "$result" != *$'\r'* ]]
+          printf 'health=%s\n' "$result" >> "$GITHUB_OUTPUT"
+
   publish-release:
     name: Assemble catalog & publish release
-    needs: build-desktop
+    needs: [build-desktop, verify-mac-release]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -256,6 +295,7 @@ jobs:
       - name: Generate signed latest.json & runtime-catalog.json
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          KULO_MAC_HEALTH: ${{ needs.verify-mac-release.outputs.health }}
           KULO_RELEASE_SIGNING_KEY: ${{ secrets.KULO_RELEASE_SIGNING_KEY }}
           KULO_RELEASE_KEY_ID: ${{ secrets.KULO_RELEASE_KEY_ID }}
           KULO_R2_PUBLIC_URL: ${{ vars.KULO_R2_PUBLIC_URL || 'https://releases.kulo.dev' }}

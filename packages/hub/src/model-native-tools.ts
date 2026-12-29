@@ -51,15 +51,6 @@ export function signedEnd(messages: readonly Message[]) {
     (c.type === "thinking" && !!c.thinkingSignature) || (c.type === "toolCall" && !!c.thoughtSignature)));
 }
 
-// A privacy transform can invalidate a whole signed chain. Never retain the
-// signature while changing its earlier images, reasoning or tool ordering.
-export function signedPrefixChanged(before: readonly Message[], after: readonly Message[]) {
-  const end = signedEnd(before);
-  if (end < 0) return false;
-  const through = (m: readonly Message[], i: number) => m.slice(0, i + 1).filter(v => v.role !== "system");
-  return prefixDigest(through(before, end)) !== prefixDigest(through(after, signedEnd(after)));
-}
-
 export function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: unknown) {
   const body = asRecord(payload), head = getCurrentSystemMessage(request.messages);
   const messages = body?.input ?? body?.messages ?? body?.contents;

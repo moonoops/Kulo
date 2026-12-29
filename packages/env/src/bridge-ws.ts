@@ -96,6 +96,10 @@ function validRegMeta(m: EnvMsg<"env.register">) {
     opt(m.mobileSpkiSHA256, P.isValidSpkiSha256) && opt(m.clusterEpoch, (e) => Number.isSafeInteger(e) && e >= 1) &&
     opt(m.standbyPublicKey, isKeyStr) && opt(m.identityPublicKey, isKeyStr) && opt(m.info, P.isDeviceSystemInfo) &&
     opt(m.kuloVersion, (v) => isStr(v, 64) && P.parseReleaseSemver(v) !== null) && opt(m.updateMode, P.isDeviceUpdateMode) &&
+    (m.headlessReceipt === undefined || (m.updateMode === "headless-runtime" && m.executionKind !== "native-device" &&
+      !!m.kuloVersion && P.isHeadlessReleaseReceipt(m.headlessReceipt))) &&
+    (m.macInventoryHash === undefined || (m.updateMode === "desktop" && m.platform === "darwin" &&
+      m.executionKind !== "native-device" && !!m.kuloVersion && P.isReleaseInventoryHash(m.macInventoryHash))) &&
     opt(m.activeStreams, (arr) => Array.isArray(arr) && arr.length <= 256 && arr.every((s) => s && typeof s === "object" && Number.isSafeInteger(s.streamId) && s.streamId >= 1 && isCount(s.rxSeq)));
 }
 
@@ -471,7 +475,7 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
     rootDir: msg.rootDir, executionKind: kind, capabilities, connectedAt: peer && resumed ? peer.descriptor.connectedAt : now,
     lastSeenAt: now, info: msg.info, listenPort: msg.listenPort, publicIps: msg.publicIps ? [...new Set(msg.publicIps)] : undefined,
     mobileSpkiSHA256: msg.mobileSpkiSHA256, standbyPublicKey: msg.standbyPublicKey, identityPublicKey: msg.identityPublicKey, clusterEpoch: msg.clusterEpoch,
-    ...(kind === "pi-env" ? { kuloVersion: msg.kuloVersion, updateMode: msg.updateMode } : {}),
+    ...(kind === "pi-env" ? { kuloVersion: msg.kuloVersion, updateMode: msg.updateMode, headlessReceipt: msg.headlessReceipt, macInventoryHash: msg.macInventoryHash } : {}),
   });
   const ack = () => sendRegAck(s, ws, descriptor, resumable, closeStreams, resumed);
   const handoff = regLease === "staged" || Boolean(resumed && prevWs);
@@ -598,6 +602,7 @@ function dispatchEnvMsg(
       });
     case "env.remote_update_status":
       if (peer.descriptor.executionKind !== "pi-env" || !P.isRemoteDeviceUpdateStatusReport(msg.status)) return;
+      if (msg.status.macHealth && (peer.descriptor.updateMode !== "desktop" || peer.descriptor.platform !== "darwin")) return;
       return void s.cluster?.onRemoteUpdateStatus?.(envId, msg.status);
     case "env.android_status":
       if (!isAndroid(peer) || !P.isAndroidEnvStatus(msg.status)) return void closeWs(ws, 4002, "Invalid Android capability status");

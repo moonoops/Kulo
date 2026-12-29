@@ -132,8 +132,9 @@ export function WorkspaceAvatarPicker({
           <input type="file" hidden ref={fileRef} accept="image/png,image/jpeg,image/webp,image/gif" onChange={upload} />
           {error && <StatusAlert status="danger">{error}</StatusAlert>}
           <div className="kulo-workspace-avatar-grid scrollbar" role="group" aria-label={t("头像", "Avatars")}>
+            {catalog.pickerCats.map((a) => choice(a.id, t(a.labelZh, a.labelEn)))}
             {custom.map((url, i) => choice(url, t(`自定义头像 ${i + 1}`, `Custom avatar ${i + 1}`)))}
-            {[...catalog.pickerCats, ...catalog.avatars].map((a) => choice(a.id, t(a.labelZh, a.labelEn)))}
+            {catalog.avatars.map((a) => choice(a.id, t(a.labelZh, a.labelEn)))}
             {extraChoices?.map((a) => choice(a.id, a.label, a.preview))}
           </div>
         </AppModal>

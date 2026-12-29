@@ -65,6 +65,17 @@ export function createHostController(cfg: {
   let clusterP: Promise<{ mod: ClusterMod; paths: ClusterPaths; protectedPaths: string[] }> | undefined;
   const log = cfg.onLog ?? ((m: string) => console.log(m));
   const install = cfg.envMod.detectRuntimeInstallMode(import.meta.url);
+  // Protect the installation across upgrades and role changes, including the
+  // selector for the next launch. Keep workspace and private data separate.
+  const managedProgramPaths = install.mode === "headless-runtime" && install.installRoot ? [install.installRoot] : [];
+  // An existing process can reconnect after a new release has taken over the current link.
+  const bootReceipt = install.mode === "headless-runtime" && install.appRoot
+    ? cfg.envMod.readRunningHeadlessReceipt({
+      appRoot: install.appRoot, nodePath: process.execPath, entryPath: fileURLToPath(import.meta.url), version: KULO_VERSION,
+    }).catch((err: unknown) => {
+      log(`未能核实本次启动的无头运行时，将不发送更新回执。${err instanceof Error ? err.message : ""}`);
+      return undefined;
+    }) : undefined;
   const publicIngress = new cfg.envMod.PublicIngressManager({ stateDir: cfg.stateDir, onLog: cfg.onLog });
   const claimOwner = () => (owner ??= cfg.envMod.claimKuloRuntime(cfg.stateDir));
 
@@ -72,7 +83,12 @@ export function createHostController(cfg: {
     const ctx = await (clusterP ??= (async () => {
       const mod = await cfg.loadCluster();
       const paths = mod.resolveClusterPaths(cfg.dataDir, { hubStateDir: cfg.stateDir, peerConfigPath: cfg.peerConfigPath });
-      return { mod, paths, protectedPaths: [...mod.getClusterProtectedPaths(paths), ...(cfg.hosted?.extraProtected ?? [])] };
+      const protectedPaths = [...mod.getClusterProtectedPaths(paths), ...(cfg.hosted?.extraProtected ?? [])];
+      if (managedProgramPaths.length) {
+        if (cfg.hosted) protectedPaths.push(cfg.stateDir);
+        protectedPaths.push(path.join(cfg.dataDir, "updates"), path.join(cfg.dataDir, "runtime-port"));
+      }
+      return { mod, paths, protectedPaths };
     })());
     if (!recovered) { claimOwner(); await ctx.mod.recoverInterruptedClusterTransition(ctx.paths); recovered = true; }
     return ctx;
@@ -99,7 +115,7 @@ export function createHostController(cfg: {
         ...(cfg.host ? { host: cfg.host } : {}), ...(port !== undefined ? { port } : {}),
         ...(cfg.explicitStateDir ? { stateDir: cfg.explicitStateDir } : {}), ...(token ? { authToken: token } : {}),
         ...(h ? { identityDir: h.identityDir, localEnvRoot: h.workspaceDir, envTokens: {}, workerEnvIds: [] } : {}),
-        enableLocalEnv: !cfg.noLocalEnv, extraProtectedPaths: protectedPaths,
+        enableLocalEnv: !cfg.noLocalEnv, extraProtectedPaths: protectedPaths, managedProgramPaths,
       },
     });
     token = nextHub.config.authToken ?? token;
@@ -117,6 +133,7 @@ export function createHostController(cfg: {
           localHeadlessInstall: {
             appRoot: install.appRoot,
             installRoot: install.installRoot,
+            runningReceipt: await bootReceipt,
             dataDir: cfg.dataDir,
             closeRuntime: close,
           },
@@ -157,9 +174,10 @@ export function createHostController(cfg: {
     peer = await cfg.envMod.startDevicePeer(peerCfg, {
       runtimeOwner: owner, publicIngress, port, authToken: token, webDistDir: cfg.webDistDir,
       ...(cfg.hosted ? { configPath: cfg.peerConfigPath } : {}),
-      protectedPaths: [cfg.stateDir, ...protectedPaths], standbyHost: mod.createStandbyHostBridge({ paths }),
+      protectedPaths: [cfg.stateDir, ...protectedPaths, ...managedProgramPaths], standbyHost: mod.createStandbyHostBridge({ paths }),
       ...(cfg.allowRoleSwitch ? { roleTransitions: roles } : {}), onLog: log,
       updateMode: install.mode,
+      headlessReceipt: await bootReceipt,
       ...(install.mode === "headless-runtime" && install.appRoot && install.installRoot ? {
         onRemoteUpdate: async (req, ctx) => {
           if (req.mode !== "official") {
@@ -173,10 +191,12 @@ export function createHostController(cfg: {
             appRoot: install.appRoot!,
             installRoot: install.installRoot!,
             dataDir: cfg.dataDir,
+            ...(req.expectedVersion !== undefined ? { expectedVersion: req.expectedVersion } : {}),
+            expectedArchiveSha256: req.expectedArchiveSha256,
+            runningReceipt: await bootReceipt,
             signal: ctx.signal,
             onStatus: ctx.reportStatus,
             closeRuntime: close,
-            restart: () => cfg.envMod.restartHeadlessProcess({ installRoot: install.installRoot! }),
           }).catch((err: unknown) => {
             const msg = err instanceof Error ? err.message : "远程升级失败。";
             log(`远程升级失败：${msg}`);

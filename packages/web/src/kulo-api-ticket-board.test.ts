@@ -733,6 +733,28 @@ it("keeps a restricted project's body local on reconnect and manual retry", asyn
   expect(ofT(next, "chat.send")).toHaveLength(0);
 });
 
+it("never queues a targeted reply or replays it to a legacy Hub after losing its receipt", async () => {
+  const ws = await mount();
+  const retry = { type: "chat.retry" as const, topicId: "root", expectedConversationId: 1, requestId: "earlier",
+    retryOf: { sourceMessageId: 12, failureTaskId: 7 } };
+  ws.rx(vs(0, "root", { capabilities: ["targeted-retry-v1"], activeConversationId: 1 }));
+  await adv(0);
+  expect(ren().targetedRetry).toBe(true);
+  await expect(ren().enqueueWs(retry)).rejects.toThrow();
+  const pending = expect(ren().sendWsWithAck(retry)).rejects.toThrow();
+  expect(ofT(ws, "chat.retry")).toEqual([retry]);
+  const next = await reconn(ws, 1);
+  await pending;
+  expect(ren().targetedRetry).toBe(false);
+  expect(ren().outboxRecords).toEqual([]);
+  await expect(ren().sendWsWithAck(retry)).rejects.toThrow();
+  next.rx(vs(0, "root", { activeConversationId: 1 }));
+  await adv(0);
+  expect(ren().targetedRetry).toBe(false);
+  await expect(ren().sendWsWithAck(retry)).rejects.toThrow();
+  expect(ofT(next, "chat.retry")).toEqual([]);
+});
+
 it("checks project grants against the reconnect snapshot before sending the queue, without holding up unrelated messages", async () => {
   const ws = await mount();
   ws.rx(projectSnapshot());

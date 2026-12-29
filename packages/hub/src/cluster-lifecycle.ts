@@ -255,6 +255,7 @@ async function promoteReplica(
   // revocation. Even a consistent local database pair can predate a forget.
   // Persist the fence before copying any resumable state. A coordinated
   // handover already flushed the primary behind its write barrier.
+  if (reason === "failover") writeJson(jHub(S.FAILOVER_TRUST_GUARD_FILE), { reason, promotedAt: Date.now() });
   const memPause = jHub(S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE);
   if (reason === "failover" || !memCheck.ok) writeJson(memPause, { reason: memCheck.reason ?? "memory_consent_unverified", hubId });
   S.clearStalePromotionFiles(hubStateDir);
@@ -262,7 +263,8 @@ async function promoteReplica(
   for (const d of ["identity", "skills", "connection-runtime"]) S.rmrf(jHub(d));
   copyTree(repDir, hubStateDir, new Set([
     "replica-state.json", "connection-vault.json", "vault-envelope.enc", ".connection-vault.lock",
-    "health.sqlite-journal", HEALTH_FAILOVER_PAUSE_FILE, S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE, DEVS_FILE, "uploads", "mobile-connect", "tls-identities",
+    "health.sqlite-journal", HEALTH_FAILOVER_PAUSE_FILE, S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE, S.FAILOVER_TRUST_GUARD_FILE,
+    DEVS_FILE, "uploads", "mobile-connect", "tls-identities",
     ...HUB_EPHEMERAL_FILES, ...S.CLUSTER_SYNC_SQLITE_WAL_SHM, ...(hp.pause ? ["health.sqlite"] : []),
   ]));
   if (!hp.pause) S.rmf(hp.pauseFile);
@@ -329,9 +331,6 @@ async function promoteReplica(
     selfTokens: selfRec?.syncToken ? { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken } : existMem?.selfTokens,
     hubs, updatedAt: Date.now(),
   }) as E.ClusterMembership);
-  if (reason !== "handover") {
-    try { fs.writeFileSync(jHub("failover-trust-guard.json"), JSON.stringify({ reason, promotedAt: Date.now() }), { mode: 0o600 }); } catch {}
-  }
   E.removePeerConfig(peerConfigPath); S.rmf(clusterTransitionPath);
   return compact({ hubId, epoch: targetEpoch, archivedStandalonePath });
 }

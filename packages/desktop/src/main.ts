@@ -31,9 +31,15 @@ try {
     try {
       const dir = join(dataDir, "recovery");
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(join(dir, "bootstrap-failure.json"), JSON.stringify({ at: Date.now(), phase: "desktop-import", error: diagnostic }), { mode: 0o600 });
+      const flag = "--kulo-update-attempt=";
+      const value = process.argv.find(arg => arg.startsWith(flag))?.slice(flag.length);
+      const updateAttempt = value && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value) ? value : undefined;
+      fs.writeFileSync(join(dir, "bootstrap-failure.json"), JSON.stringify({
+        at: Date.now(), phase: "desktop-import", updateAttempt, error: diagnostic,
+      }), { mode: 0o600 });
     } catch { console.error("Kulo 启动诊断未能保存，请使用独立救援入口检查。"); }
-    const launcher = app.isPackaged ? resolvePackagedRescuePath(process.resourcesPath, process.platform) : undefined;
+    const independent = join(dataDir, "recovery/rescue/kulo-rescue");
+    const launcher = fs.existsSync(independent) ? independent : app.isPackaged ? resolvePackagedRescuePath(process.resourcesPath, process.platform) : undefined;
     if (launcher) instructions += `\n独立救援入口：${launcher}`;
     const res = await dialog.showMessageBox({ type: "error", title: appName, message: "Kulo 暂时无法启动。", buttons: ["复制修复信息", "退出"], defaultId: 0, cancelId: 1 });
     if (res.response === 0) clipboard.writeText(instructions);

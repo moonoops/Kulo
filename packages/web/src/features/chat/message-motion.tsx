@@ -26,9 +26,14 @@ export function useClipboardCopy(onFail: (msg: string) => void, ms = 1800) {
     return () => clearTimeout(timer);
   }, [copied, ms]);
   const copy = (text: string) => {
-    const fail = () => onFail(tr("复制失败，请选择文字复制", "Copy failed. Select the text to copy it."));
-    if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") return fail();
-    void navigator.clipboard.writeText(text).then(() => setCopied(true), fail);
+    const fail = () => {
+      setCopied(false);
+      onFail(tr("复制失败，请选择文字复制", "Copy failed. Select the text to copy it."));
+    };
+    try {
+      if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") return fail();
+      void navigator.clipboard.writeText(text).then(() => setCopied(true), fail);
+    } catch { fail(); }
   };
   return { copied, copy };
 }

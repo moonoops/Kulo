@@ -77,15 +77,23 @@ describe("voice capture worklet, error formatting, and PCM transport", () => {
     const active = vi.fn();
     const playback = new VoicePlayback(ctx as unknown as AudioContext, active);
     const packet = pcm16Base64(new Int16Array(2400));
-    playback.enqueue(packet, 24000);
-    playback.enqueue(packet, 24000);
+    const played = vi.fn();
+    playback.enqueue(packet, 24000, played);
+    playback.enqueue(packet, 24000, played);
+    const stale = sources[1]!.onended!;
     expect(sources[1]!.start.mock.calls[0]![0]).toBeGreaterThan(sources[0]!.start.mock.calls[0]![0]);
     playback.interrupt();
+    stale();
+    expect(played).not.toHaveBeenCalled();
     expect(sources.slice(0, 2).every((s) => s.stop.mock.calls.length === 1)).toBe(true);
     ctx.currentTime = 3;
-    playback.enqueue(packet, 24000);
+    playback.enqueue(packet, 24000, played);
     expect(sources[2]!.start).toHaveBeenCalledWith(3.015);
     expect(active.mock.calls).toEqual([[true], [false], [true]]);
+    const done = sources[2]!.onended!;
+    done();
+    done();
+    expect(played).toHaveBeenCalledTimes(1);
 
     const act = new MicrophoneActivity();
     const loud = new Float32Array(480).fill(0.2);

@@ -4,6 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
+import { AssistantDoc } from "./assistant-state.js";
+import {
+  changed, displaySelection, initializeSelection, modelView, parseSubconsciousInput, reconcileSelection, subconsciousChoice,
+} from "./subconscious-model.js";
 import { own, vals } from "./capability-helpers.js";
 import { PendingChatAttachmentsDoc } from "./chat-attachment-deliveries.js";
 import { projectScope } from "./chat-project-scope.js";
@@ -22,16 +26,17 @@ import {
   assertAssistantAllowed, validateTopicAssistant, withEffort, type CheckAssistantModel,
 } from "./topic-assistant.js";
 import { migrateProjectTopics } from "./workspace-topic-migration.js";
+import { WorkspaceDiscussions } from "./workspace-discussions.js";
 import { effortView, refreshEffortViews, setGroupEffort } from "./workspace-efforts.js";
 import type { KuloUploadStore } from "./uploads.js";
 import {
   EVERY_MEMBER, purgeWorkspaceMemory, reconcileWorkspaceEditor, workspaceAgentView, workspacePreferencesView,
 } from "./workspace-memory-state.js";
 import {
-  checkRevision, childItems, invalid, workspaceAvatar, workspaceDirectories, workspaceMembers, workspaceText, workspaceTopic,
+  agentRefreshFailed, checkRevision, childItems, invalid, workspaceAvatar, workspaceDirectories, workspaceMembers, workspaceText, workspaceTopic,
 } from "./workspace-rules.js";
 import {
-  assertWorkspaceAgentEnabled, isSystemSpecialist, isWorkspaceAgentEnabled, specialistDefaults, systemSpecialists, type SystemSpecialist,
+  assertWorkspaceAgentEnabled, isGroupParticipant, isSystemSpecialist, isWorkspaceAgentEnabled, specialistConversation, specialistDefaults, systemSpecialists, type SystemSpecialist,
 } from "./workspace-system-agents.js";
 
 type Topic = P.TopicSummary;
@@ -50,6 +55,7 @@ interface SpecialistEdit {
   enabled?: boolean;
   consent?: boolean;
   followChanged?: boolean;
+  combined?: boolean;
 }
 interface Dependencies {
   harness: D.Harness;
@@ -122,7 +128,12 @@ function inheritedDirectories(item?: Topic, parent?: P.TopicCollaboration) {
 
 export class WorkspaceCollaboration {
   readonly #d: Dependencies;
-  constructor(deps: Dependencies) { this.#d = deps; }
+  readonly discussions: WorkspaceDiscussions;
+  constructor(deps: Dependencies) {
+    this.#d = deps;
+    this.discussions = new WorkspaceDiscussions({ ...deps, create: (tx, st, title, scope) => this.#create(tx, st, title, scope) });
+  }
+  checkSubconsciousGrant?: (selection?: P.TopicAssistant) => Promise<void>;
   onSystemAgentUpdate?: (tx: D.Tx, id: SystemSpecialist, old: Agent, next: Agent, allowBackgroundInference?: boolean) => Promise<void>;
   onSystemAgentChange?: (...change: Update) => Promise<void>;
   onAgentDisabled?: (id: string) => Promise<void>;
@@ -148,16 +159,19 @@ export class WorkspaceCollaboration {
       for (const id of systemSpecialists) {
         const old = agents[id];
         if (old) {
-          const t = own(st.topics, old.topicId);
-          if (old.id !== id || !t || t.deletedAt != null || t.collaboration?.kind !== "direct"
-            || t.collaboration.members.length !== 1 || t.collaboration.members[0] !== id
-            || st.conversationToTopic?.[String(t.conversationId)] !== t.id) throw unavailable();
+          const t = specialistConversation(st, id);
+          if (!t?.collaboration) {
+            old.enabled = false;
+            continue;
+          }
           old.systemRole = id;
           old.bindingRevision ??= 1;
           old.enabled = id !== "evolver" || old.enabled !== false;
           t.collaboration.enabled = old.enabled;
           continue;
         }
+        // Orphaned history is not a new installation. Keep it available for recovery.
+        if (vals(st.topics).some(t => t.collaboration?.kind === "direct" && t.collaboration.members?.includes(id))) continue;
         const defaults = specialistDefaults[id];
         const name = uniqueSystemName(defaults.name, used);
         used.add(comparableName(name));
@@ -172,6 +186,7 @@ export class WorkspaceCollaboration {
           topicId: direct.id, revision: 1, assistant, instructions: "", memory: "",
         });
       }
+      await initializeSelection(tx, st, cfg);
     }, ctx);
   }
 
@@ -196,28 +211,110 @@ export class WorkspaceCollaboration {
     return selected;
   }
 
+  async backgroundSettings(status: P.AssistantBackgroundModelStatus, ctx: Context = BG) {
+    return this.#d.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc), cfg = await tx.doc(KuloSettingsDoc);
+      if (!specialistConversation(st, "orchestrator")) return {
+        backgroundModel: { ...status, legacyEditable: false, error: "潜意识模型的历史会话归属无法确认，已暂停后台处理。主对话可以继续使用。" },
+        subconsciousModel: undefined,
+      };
+      const c = (await tx.doc(AssistantDoc)).backgroundModel;
+      return {
+        backgroundModel: displaySelection(st, cfg, c, status),
+        subconsciousModel: modelView(st, cfg, c, primary(st, cfg).revision),
+      };
+    }, ctx);
+  }
+
+  /** A legacy picker can edit a direct pin or a managed installation. It cannot
+   * rebind a Pi or translate the new follow mode into an independent grant. */
+  legacyBackgroundRevision(expected: number | undefined, disconnect?: string, ctx: Context = BG) {
+    return this.#d.harness.commit(async tx => {
+      const c = (await tx.doc(AssistantDoc)).backgroundModel;
+      if (disconnect && (c.mode !== "kulo-provider" || c.providerId !== disconnect)) return c.revision;
+      const st = await tx.doc(KuloStateDoc), model = st.workspaceAgents?.orchestrator;
+      if (!specialistConversation(st, "orchestrator")) throw changed();
+      const protectedSelection = !c.engine && c.mode !== "local-managed" &&
+        (model?.assistant?.mainBrain || (!model?.assistant && (c.editorBound || primaryAssistant(st, await tx.doc(KuloSettingsDoc))?.mainBrain)));
+      if ((c.editorBound && expected === undefined) || (protectedSelection && !disconnect)) throw changed();
+      if (expected !== undefined) checkRevision(expected, c.revision);
+      return c.revision;
+    }, ctx);
+  }
+
+  async #saveSubconscious(tx: D.Tx, st: State, cfg: KuloDurableSettings, raw: unknown): Promise<Update[]> {
+    const old = st.workspaceAgents?.orchestrator;
+    if (!old || !specialistConversation(st, "orchestrator")) throw changed();
+    const c = (await tx.doc(AssistantDoc)).backgroundModel;
+    const input = parseSubconsciousInput(raw, cfg, c, old);
+    const same = isDeepStrictEqual(input.assistant, old.assistant ? clone(old.assistant) : null);
+    // Pausing an offline or disconnected target must not require reconnecting it.
+    const assistant = input.assistant && !(same && input.consent === "pause")
+      ? await this.#validateAssistant(input.assistant, cfg, "orchestrator") : input.assistant ?? undefined;
+    const thinkingLevelOverride = assistant ? undefined : input.thinkingLevelOverride === undefined
+      ? old.thinkingLevelOverride : input.thinkingLevelOverride ?? undefined;
+    const selection = subconsciousChoice(st, cfg, { ...old, assistant, thinkingLevelOverride });
+    if (input.consent === "grant" && !selection) throw changed();
+    if (!assistant && selection && (input.consent === "grant" || thinkingLevelOverride !== old.thinkingLevelOverride)) {
+      await this.#validateAssistant(selection, cfg, "orchestrator");
+    }
+    if (!selection && thinkingLevelOverride && thinkingLevelOverride !== old.thinkingLevelOverride) invalid();
+    await this.checkSubconsciousGrant?.(input.consent === "grant" ? selection : undefined);
+    // Preserve grants for effort-only changes. The caller owns this one transaction,
+    // including any role invalidation. There is no transient change of destination.
+    const edit = await this.#saveSpecialist(tx, st, cfg, "orchestrator", old, {
+      name: old.name, avatar: old.avatar, assistant, thinkingLevelOverride, combined: true,
+    });
+    const updated = await reconcileSelection(tx, st, cfg, input, !!old.assistant !== !!assistant);
+    return updated ? [["orchestrator", clone(old), edit.agent, updated === "selection"]] : edit.updates ?? [];
+  }
+
+  async pinLegacyBackground(tx: D.Tx, assistant: P.TopicAssistant) {
+    const st = await tx.doc(KuloStateDoc), cfg = await tx.doc(KuloSettingsDoc);
+    const old = st.workspaceAgents?.orchestrator;
+    if (!old) throw unavailable();
+    if (old.assistant && isDeepStrictEqual(clone(old.assistant), assistant)) return;
+    await this.#saveSpecialist(tx, st, cfg, "orchestrator", old, {
+      name: old.name, avatar: old.avatar, assistant, combined: true,
+    });
+    refreshEffortViews(st, cfg, this.#supportsLiveEffort, ["orchestrator"]);
+  }
+
   /** Account setup and the legacy root selector can also change a followed model. */
-  async syncFollowingAgents(tx: D.Tx) {
+  async syncFollowingAgents(tx: D.Tx, input?: unknown) {
     const st = await tx.doc(KuloStateDoc);
     const cfg = await tx.doc(KuloSettingsDoc);
-    const updates: Update[] = [];
+    const updates: Update[] = input === undefined ? [] : await this.#saveSubconscious(tx, st, cfg, input);
     for (const id of systemSpecialists) {
+      if (id === "orchestrator" && input !== undefined) continue;
       const agent = st.workspaceAgents?.[id];
       if (!agent || agent.assistant) continue;
-      const direct = st.topics?.[agent.topicId];
-      if (!direct?.collaboration) throw unavailable();
+      const direct = specialistConversation(st, id);
+      if (!direct?.collaboration) continue;
       const effective = memberAssistant(st, direct.collaboration, id, cfg);
       const override = agent.thinkingLevelOverride;
-      const thinkingLevelOverride = override && effective.defaultModel &&
+      const followingPi = id === "orchestrator" && primaryAssistant(st, cfg)?.mainBrain;
+      const thinkingLevelOverride = !followingPi && override && effective.defaultModel &&
         (effective.thinkingLevel !== override || !this.#supportsLiveEffort(effective)) ? undefined : override;
       if (thinkingLevelOverride === agent.thinkingLevelOverride && isDeepStrictEqual(direct.assistant && clone(direct.assistant), effective)) continue;
       const edit = await this.#saveSpecialist(tx, st, cfg, id, agent, {
-        name: agent.name, avatar: agent.avatar, enabled: agent.enabled, thinkingLevelOverride, followChanged: true,
+        name: agent.name, avatar: agent.avatar, enabled: agent.enabled, thinkingLevelOverride, followChanged: true, combined: id === "orchestrator",
       });
       updates.push(...(edit.updates ?? []));
     }
+    if (input === undefined) await this.#syncBackground(tx, st, cfg, updates);
     refreshEffortViews(st, cfg, this.#supportsLiveEffort);
     return updates;
+  }
+
+  async #syncBackground(tx: D.Tx, st: State, cfg: KuloDurableSettings, updates: Update[]) {
+    const agent = st.workspaceAgents?.orchestrator;
+    if (!agent || !specialistConversation(st, "orchestrator")) return;
+    const update = await reconcileSelection(tx, st, cfg);
+    if (!update) return;
+    const change = updates.find(u => u[0] === "orchestrator");
+    if (change) change[3] = update === "selection";
+    else updates.push(["orchestrator", clone(agent), clone(agent), update === "selection"]);
   }
 
   async publishSystemAgentChanges(updates: Update[]) {
@@ -234,8 +331,8 @@ export class WorkspaceCollaboration {
   listAgents(ctx: Context = BG) {
     return this.#d.harness.commit(async tx => {
       const st = await tx.doc(KuloStateDoc);
-      const specialists = systemSpecialists.flatMap(id => st.workspaceAgents?.[id] ? [clone(st.workspaceAgents[id]!)] : []);
-      const custom = vals(st.workspaceAgents).filter(a => a.id !== "kulo" && !isSystemSpecialist(a.id));
+      const specialists = systemSpecialists.flatMap(id => specialistConversation(st, id) ? [clone(st.workspaceAgents![id]!)] : []);
+      const custom = Object.entries(st.workspaceAgents ?? {}).flatMap(([id, a]) => a.id === id && id !== "kulo" && !isSystemSpecialist(id) ? [a] : []);
       return [primary(st, await tx.doc(KuloSettingsDoc)), ...specialists, ...custom.map(clone)].map(a => editorView(st, a));
     }, ctx);
   }
@@ -253,7 +350,7 @@ export class WorkspaceCollaboration {
     if (id === "kulo") {
       for (const key of systemSpecialists) {
         const follower = st.workspaceAgents?.[key];
-        if (!follower || follower.assistant || follower.thinkingLevelOverride) continue;
+        if (!follower || follower.assistant || follower.thinkingLevelOverride || !specialistConversation(st, key)) continue;
         if (defaultMemberAssistant(st, key, cfg).thinkingLevel !== level && !primaryAssistant(st, cfg)?.mainBrain) changed.push(key);
       }
     }
@@ -279,6 +376,7 @@ export class WorkspaceCollaboration {
         await this.#d.configure(tx, topic.conversationId as D.ConversationId, topic, cwd);
       }
     }
+    if (id === "kulo" || id === "orchestrator") await this.#syncBackground(tx, st, cfg, updates);
     refreshEffortViews(st, cfg, this.#supportsLiveEffort, changed);
     return updates;
   }
@@ -423,9 +521,8 @@ export class WorkspaceCollaboration {
     tx: D.Tx, st: State, cfg: KuloDurableSettings, id: SystemSpecialist, old: Agent, edit: SpecialistEdit,
   ): Promise<Edit> {
     const { name, avatar, assistant, thinkingLevelOverride, enabled = old.enabled !== false, consent, followChanged } = edit;
-    const direct = own(st.topics, old.topicId);
-    if (!direct || direct.deletedAt != null || direct.archived || direct.collaboration?.kind !== "direct"
-      || direct.collaboration.members.length !== 1 || direct.collaboration.members[0] !== id) throw unavailable();
+    const direct = specialistConversation(st, id);
+    if (!direct?.collaboration || direct.archived) throw unavailable();
     const previous = direct.assistant && clone(direct.assistant);
     const modelChanged = !!followChanged || old.thinkingLevelOverride !== thinkingLevelOverride
       || !isDeepStrictEqual(assistant, old.assistant && clone(old.assistant));
@@ -455,7 +552,7 @@ export class WorkspaceCollaboration {
           && previous.mainBrain.modelId === current.mainBrain.modelId
         : !current.mainBrain && previous.defaultModel === current.defaultModel && previous.defaultProvider === current.defaultProvider);
     const update: Update | undefined = changed || consent !== undefined ? [id, before, clone(next), effortOnly] : undefined;
-    if (update && !effortOnly) await this.onSystemAgentUpdate?.(tx, id, before, update[2], consent);
+    if (update && !edit.combined) await this.onSystemAgentUpdate?.(tx, id, before, update[2], consent);
     return { agent: clone(next), updates: update && [update], cancel };
   }
 
@@ -464,18 +561,22 @@ export class WorkspaceCollaboration {
     const { id: requestedId, assistant: model, allowBackgroundInference: consent, enabled } = input;
     if (requestedId !== undefined && typeof requestedId !== "string") invalid();
     const specialist = isSystemSpecialist(requestedId);
+    const combined = input.subconsciousModel !== undefined;
+    if (combined && requestedId !== "kulo") invalid();
+    const onlyBackground = combined && input.name === undefined;
+    if (onlyBackground && Object.keys(input).some(k => !["id", "revision", "subconsciousModel"].includes(k))) invalid();
     const effort = input.thinkingLevelOverride;
     if (effort != null && (!specialist || typeof effort !== "string")) invalid("思考强度无效。");
     if (input.systemRole !== undefined && (input.systemRole !== requestedId || (!specialist && requestedId !== "kulo"))) invalid();
     if (enabled !== undefined) {
       const alwaysEnabled = requestedId === "kulo" || requestedId === "orchestrator";
       if (typeof enabled !== "boolean" || !requestedId) invalid();
-      if (alwaysEnabled && !enabled) invalid("Kulo 和 Orchestrator 必须保持启用。");
+      if (alwaysEnabled && !enabled) invalid("Kulo 和内置计划管理服务必须保持启用。");
     }
     if (consent !== undefined && (requestedId !== "orchestrator" || typeof consent !== "boolean")) invalid();
-    const name = workspaceText(input.name, 80, this.#d.redact, true);
+    const name = onlyBackground ? "" : workspaceText(input.name, 80, this.#d.redact, true);
     if (["all", "所有人", "全体成员", "全员"].includes(comparableName(name)) || comparableName(name).startsWith("@")) invalid("请更换 Agent 名称。");
-    const partial = specialist || (enabled !== undefined && requestedId !== "kulo");
+    const partial = combined || specialist || (enabled !== undefined && requestedId !== "kulo");
     const instructions = partial && input.instructions === undefined ? undefined : workspaceText(input.instructions, 32000, this.#d.redact);
     const memory = partial && input.memory === undefined ? undefined : workspaceText(input.memory, 32000, this.#d.redact);
     if (specialist && (instructions || memory)) invalid("系统成员的职责和记忆由主机管理。");
@@ -488,13 +589,21 @@ export class WorkspaceCollaboration {
       const old = id === "kulo" ? main : own(st.workspaceAgents, id);
       if (requestedId !== undefined && !old) throw unavailable();
       checkRevision(input.revision, old?.revision);
+      if (onlyBackground) {
+        const updates = await this.#saveSubconscious(tx, st, cfg, input.subconsciousModel);
+        refreshEffortViews(st, cfg, this.#supportsLiveEffort, ["orchestrator"]);
+        return { agent: editorView(st, main), updates };
+      }
+      if (id === "orchestrator" && (model !== undefined || consent !== undefined || effort !== undefined) &&
+        (await tx.doc(AssistantDoc)).backgroundModel.editorBound) throw changed();
       if (consent === true || input.expectedModelRevision !== undefined) {
         checkRevision(input.expectedModelRevision, cfg.revisions.model);
       }
       if (input.expectedRolesRevision !== undefined) checkRevision(input.expectedRolesRevision, cfg.revisions.roles);
       if ([main, ...vals(st.workspaceAgents).filter(a => a.id !== "kulo")]
         .some(a => a.id !== id && comparableName(a.name) === comparableName(name))) {
-        throw new KuloHttpError(409, "agent_name_in_use", "该名称已被其他 Agent 使用。");
+        const reserved = comparableName(st.workspaceAgents?.orchestrator?.name ?? "") === comparableName(name);
+        throw new KuloHttpError(409, "agent_name_in_use", reserved ? "该名称已保留，请换一个名称。" : "该名称已被其他 Agent 使用。");
       }
       const avatar = workspaceAvatar(input.avatar, old?.avatar);
       const initial = old ? old.assistant && clone(old.assistant) : main.assistant;
@@ -575,7 +684,7 @@ export class WorkspaceCollaboration {
           bindingRevision: (main.bindingRevision ?? 1) + Number(!isDeepStrictEqual(main.assistant, assistant)),
         } : { enabled: active, bindingRevision: toggled ? (old?.bindingRevision ?? 0) + 1 : old?.bindingRevision }),
       });
-      const updates = id === "kulo" ? await this.syncFollowingAgents(tx) : undefined;
+      const updates = id === "kulo" ? await this.syncFollowingAgents(tx, input.subconsciousModel) : undefined;
       refreshEffortViews(st, cfg, this.#supportsLiveEffort, [id, ...(updates ?? []).map(u => u[0])]);
       // Private delegation can relay a result before another user message configures the conversation.
       if (old && active && assistant?.defaultModel && !assistant.mainBrain && (toggled || !isDeepStrictEqual(initial, assistant))) {
@@ -588,6 +697,15 @@ export class WorkspaceCollaboration {
       }
       return { agent: editorView(st, id === "kulo" ? primary(st, cfg) : clone(st.workspaceAgents[id]!)), updates, cancel };
     }, ctx);
+    try {
+      await this.#publishAgentEdit(result, ctx);
+    } catch (cause) {
+      agentRefreshFailed(cause);
+    }
+    return result.agent;
+  }
+
+  async #publishAgentEdit(result: Edit, ctx: Context) {
     if (result.updates?.length || result.cancel) {
       const h = this.#d.harness;
       await Promise.all([
@@ -601,7 +719,6 @@ export class WorkspaceCollaboration {
       ]);
     }
     await this.#d.publish(ctx);
-    return result.agent;
   }
 
   async deleteAgent(id: string, revision: unknown, ctx: Context = BG) {
@@ -707,14 +824,14 @@ export class WorkspaceCollaboration {
         return clone(old);
       }
       const inherited = parent?.collaboration;
-      const enabled = inherited?.members.filter(id => isWorkspaceAgentEnabled(st, id));
-      // Keep coordinator-only legacy groups usable without inviting anyone outside the group.
-      const inheritedMembers = enabled && enabled.length > 1 ? enabled.filter(id => id !== "orchestrator") : enabled;
-      const members = workspaceMembers(input.members === undefined ? previous?.members ?? inheritedMembers ?? ["kulo"] : input.members, st, parent);
+      const inheritedMembers = inherited?.members.filter(id => isGroupParticipant(st, id));
+      if (!old && inheritedMembers?.length === 0) invalid("请先为所属话题添加一位可参与对话的成员。");
+      const members = workspaceMembers(input.members === undefined ? previous?.members ?? inheritedMembers ?? ["kulo"] : input.members, st, parent, previous);
       for (const id of members) if (!previous?.members.includes(id)) assertWorkspaceAgentEnabled(st, id);
       const adminId = parent
         ? (inherited?.adminId && members.includes(inherited.adminId) ? inherited.adminId : undefined)
         : selectAdmin(input.adminId === undefined ? previous?.adminId : input.adminId, members);
+      if (!parent && adminId === "orchestrator" && adminId !== previous?.adminId) invalid("请选择能参与对话的成员担任管理员。");
       if (adminId && adminId !== previous?.adminId) assertWorkspaceAgentEnabled(st, adminId);
       const avatar = workspaceAvatar(input.avatar, previous?.avatar);
       const note = input.note === undefined ? previous?.note : workspaceText(input.note, 32000, this.#d.redact);

@@ -11,6 +11,7 @@ import { recoverCustomizationExecutions, type RecoveryReleaseManifest } from "@k
 import { KuloHttpError } from "./core/errors.js";
 import { bundledPnpm, checkPnpmPin } from "./pnpm-toolchain.js";
 import { compact, isRecord } from "./core/validation.js";
+import { buildInputDigests } from "./runtime-build-inputs.js";
 import { buildIsolatedToolEnv, excerptUtf8, fileMapDigest, runManagedCommand } from "./archive-source-installer.js";
 import {
   assertRelPath, ensurePrivateDir, isCommitHex, isContained, isErrCode, isHex64, isIdent,
@@ -45,7 +46,9 @@ export interface CustomizationRunner {
 }
 
 const WEB_TESTS = [
-  "packages/web",
+  // The Vite development proxy is outside the editable Web roots and the
+  // shipped assets. Test its listening sockets in the host suite, offline here.
+  "packages/web", "--exclude=packages/web/test/voice-dev-proxy.test.ts",
   ..."heroui-guard typography form-layout input-appearance tab-layout control-appearance popover-layout focus-appearance navigation-motion"
     .split(" ").map((n) => `tests/kulo-${n}.test.ts`),
 ];
@@ -228,7 +231,7 @@ export const cleanupLocalCustomizationExecutions = (dataDir: string, operationLo
     },
   });
 
-async function collectSource(root: string): Promise<Record<string, string>> {
+export async function collectSource(root: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   await walkRegularTree(root, {
     maxFiles: 20_000, maxBytes: MAX_SRC, maxFileBytes: 16 * 1024 * 1024,
@@ -265,7 +268,19 @@ export const customizationSourceIdentity = async (directory: string): Promise<{ 
   (await sourceIdentityWithFiles(directory)).identity;
 
 export async function createCustomizationSourceArchive(sourceRoot: string, destination: string, opts: { version: string }) {
-  const { root, files: inv, identity } = await sourceIdentityWithFiles(sourceRoot);
+  return writeSourceArchive(await sourceIdentityWithFiles(sourceRoot), destination, opts.version);
+}
+
+// Project the same inventory used for the packaged source and release lineage.
+// A second worktree scan could accidentally describe a different build.
+export async function packageBuildSource(sourceRoot: string, archive: string | undefined, version: string) {
+  const snapshot = await sourceIdentityWithFiles(sourceRoot);
+  const inputs = buildInputDigests(snapshot.files);
+  const source = archive ? await writeSourceArchive(snapshot, archive, version) : snapshot.identity;
+  return { source, inputs };
+}
+
+async function writeSourceArchive({ root, files: inv, identity }: Awaited<ReturnType<typeof sourceIdentityWithFiles>>, destination: string, version: string) {
   const files: { path: string; sha256: string; content: string; executable: boolean }[] = [];
   let sourceBytes = 0;
   for (const rel of Object.keys(inv).sort()) {
@@ -282,7 +297,7 @@ export async function createCustomizationSourceArchive(sourceRoot: string, desti
   await writePrivateFile(destination, compressed, true);
   return {
     formatVersion: 1 as const, archiveFile: path.basename(destination), archiveHash: sha256(compressed),
-    version: opts.version, ...identity, compressedBytes: compressed.length, sourceBytes, fileCount: files.length,
+    version, ...identity, compressedBytes: compressed.length, sourceBytes, fileCount: files.length,
   };
 }
 
@@ -537,7 +552,7 @@ export function createLocalCustomizationRunner(opts: {
       }
       const script = `const m=await import(${JSON.stringify(pathToFileURL(helper).href)});await m.prepareWebCustomizationPayload(${JSON.stringify(req.outputRoot)},${JSON.stringify({ workRoot, sourceRoot: req.sourceRoot, basePayloadRoot, baseReleaseId: req.baseReleaseId })});`;
       await run(req, req.sourceRoot, node, ["--input-type=module", "-e", script], "offline", basePayloadRoot);
-      return { checks: ["typecheck", "build", "build:web", "runtime:base-reused", "test", "candidate-test-plan:web-v1", "frontend-regression", "host-native:not-rerun"] };
+      return { checks: ["typecheck", "build", "build:web", "runtime:base-reused", "test", "candidate-test-plan:web-v1", "frontend-regression", "host-native:not-rerun", "dev-proxy:not-rerun"] };
     },
     probe: async (req) => {
       if (!opts.trustedRoot) err("customization_probe_unavailable", "受信运行验证程序尚未配置。");

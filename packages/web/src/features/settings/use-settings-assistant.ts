@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  redactSensitiveText,
+  redactSensitiveText, SETTINGS_OWNER_REVIEW_TIMEOUT_MS,
   type ChatDisplayItem, type ClientToHubMessage, type SettingsAssistantAction as Act,
   type SettingsAssistantAppearance as AppMode, type SettingsAssistantContext as Ctx,
   type SettingsAssistantDecision as Decision, type SettingsAssistantModule as Mod,
   type SettingsAssistantSnapshot as Snap, type SetupInputRequest,
 } from "@kulo/protocol";
 import { KuloWsDisconnectedError, type KuloWsAckResult } from "../../kulo-api";
+import { KuloApiError } from "../../kulo-api-rest";
 import { getAppearanceCustomization, setAppearanceCustomization, useKuloAppearance } from "../../kulo-appearance";
 import { useTopicAttachments, type DraftAttachment } from "../../kulo-composer";
 import { translate as t, useI18n } from "../../kulo-i18n";
@@ -222,7 +223,7 @@ export function useSettingsAssistant({
   };
   const ackAction = (actionId: string, decision: Decision, err?: string) => latest.current.sendWsWithAck({
     type: "settings.assistant.action", actionId, decision, clientId, expectedTopicId: snapshot.topicId, ...(err ? { error: err } : {}),
-  });
+  }, decision === "confirm" || decision === "undo" ? SETTINGS_OWNER_REVIEW_TIMEOUT_MS + 15_000 : undefined);
 
   const decide = async (action: Act, decision: Decision): Promise<boolean> => {
     if (op.pendingActionId) return false;
@@ -264,6 +265,7 @@ export function useSettingsAssistant({
       await ackAction(action.id, decision);
       return true;
     } catch (err) {
+      if (err instanceof KuloApiError && err.code === "settings_owner_cancelled") return true;
       if (customUndo && !isDisc(err) && eqJson(getAppearanceCustomization(), customUndo[1])) setAppearanceCustomization(customUndo[0] ?? null);
       if (appUndo && !isDisc(err) && latest.current.appearance === appUndo[1]) {
         latest.current.appearance = appUndo[0];

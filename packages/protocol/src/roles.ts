@@ -229,6 +229,7 @@ export const SETTINGS_ASSISTANT_INTENTS = [
   "add-api", "add-oauth", "edit-soul", "configure-memory", "add-connection", "add-ssh-credential", "add-device", "join-device",
 ] as const;
 export type SettingsAssistantIntent = (typeof SETTINGS_ASSISTANT_INTENTS)[number];
+export const SETTINGS_OWNER_REVIEW_TIMEOUT_MS = 120_000;
 export type SettingsAssistantDecision = "confirm" | "reject" | "undo" | "client-applied" | "client-failed";
 
 export interface SettingsAssistantContext {

@@ -157,7 +157,11 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     eq(new Set(ids).size, ids.length);
     expect(btns.some(b => b.includes('aria-label="本话题使用"'))).toBe(false);
     const attachments = btns.filter(b => b.includes('aria-label="添加附件"'));
-    eq([attachments.length, attachments[0]?.includes('aria-expanded="false"')], [1, true]);
+    // The shared composer opens the native file picker directly.
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0]).not.toMatch(/aria-(?:expanded|haspopup)=/);
+    const pickers = html.match(/<input\b[^>]*\btype="file"[^>]*>/g) ?? [];
+    expect(pickers.some(picker => /\bmultiple\b/.test(picker) && /\bhidden\b/.test(picker))).toBe(true);
     expect(html).not.toMatch(/aria-label="(?:使用统计|剩余额度)"/);
     expect(html).not.toMatch(/提醒事项|暂无后台任务|持续任务/);
     expect(html).toContain('aria-label="计划"');

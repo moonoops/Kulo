@@ -115,6 +115,9 @@ export const privateMetadata = (data: unknown): boolean => {
   return false;
 };
 export function privateCall(call: { name: string; arguments: Readonly<Record<string, unknown>> }) {
+  if (call.name === "kulo_evolve" && call.arguments.action === "observe") return true;
+  if ((call.name === "kulo_status" || call.name === "kulo_tasks")
+    && (call.arguments.action === "conversation" || call.arguments.action === "environment")) return true;
   if (privateBatchCall(call.name, call.arguments) || MEMORY_TOOL_ECHO_SKIP_NAMES.has(call.name) || sensitive.test(call.name) || privateMetadata(call.arguments)) return true;
   if (call.name !== "kulo_connection_use") return false;
   if (call.arguments.operation !== "mcp") return true;
