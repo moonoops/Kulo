@@ -695,6 +695,42 @@ describe("per-device E2EE delivery, lock degradation, and receipt fencing", () =
 describe("Hub alert arbitration", () => {
   const [par, fbk] = ["always_offline", "fallback_when_no_apns"];
 
+  it.each([false, true])("delivers a situation alert to a phone that muted the topic (tablet present: %s)", async (tablet) => {
+    const h = await arbFix(undefined, { on: true, devs: tablet ? ["phone", "tablet"] : ["phone"] });
+    await h.reg("phone", natReg("phone", { mutedCategories: ["proactive_topic"] }));
+    const dispatch = vi.spyOn(h.coord, "dispatchAlert");
+    const now = h.clock.now, dedupeKey = "situation:build";
+    h.events.onTopics([{ id: "build", title: "Build", conversationId: 1, origin: "proactive",
+      situationId: "build", createdAt: now, updatedAt: now }]);
+    mo(await dispatch.mock.results[0]!.value, tablet ? { status: "delivered", deliveredCount: 1 }
+      : { status: "suppressed", reason: "muted" });
+
+    const alert = { category: "assistant_alert" as const, dedupeKey, urgent: true };
+    mo(await h.fire("alert", alert), { status: "delivered", deliveredCount: 1 });
+    mo(await h.fire("repeat", alert), { reason: "duplicate" });
+    mo(await h.fire("alert", { category: "run_failed" }), { reason: "duplicate" });
+    eq(h.wires().map(w => w.relayToken === mkGrant("phone").relayToken ? "phone" : "tablet"),
+      tablet ? ["tablet", "phone"] : ["phone"]);
+    eq(h.modes(), [par]);
+  });
+
+  it("uses assistant alert preferences only for situation replies, preserving failures and ordinary replies", async () => {
+    const h = await arbFix(undefined, { on: true, devs: ["phone", "tablet"] });
+    await h.reg("phone", natReg("phone", { mutedCategories: ["reply_completed"] }));
+    await h.reg("tablet", natReg("tablet", { mutedCategories: ["assistant_alert"] }));
+    const dispatch = vi.spyOn(h.coord, "dispatchAlert");
+    const wake = { id: "wake", kind: "reply_completed" as const, topicId: "build", createdAt: h.clock.now,
+      dedupeKey: "situation:build" };
+    h.events.onNotification(wake);
+    mo(await dispatch.mock.results[0]!.value, { status: "delivered", deliveredCount: 1 });
+    is(wake.kind, "reply_completed");
+    is(h.wires()[0]!.relayToken, mkGrant("phone").relayToken);
+    h.events.onNotification({ ...wake, id: "ordinary", dedupeKey: "reply:other" });
+    h.events.onNotification({ ...wake, id: "failed", kind: "run_failed", dedupeKey: "situation:failed" });
+    await Promise.all(dispatch.mock.results.map(r => r.value));
+    eq(dispatch.mock.calls.map(([a]) => a.category), ["assistant_alert", "reply_completed", "run_failed"]);
+  });
+
   it.each(["no registration", "no route", "interconnection disabled"])("sends both modes immediately with %s", async (sc) => {
     const h = await arbFix();
     if (sc !== "no registration") await h.reg("phone", sc === "interconnection disabled" ? relReg("phone") : natReg("phone"));

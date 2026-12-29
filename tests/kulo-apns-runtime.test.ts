@@ -4,7 +4,7 @@ import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  ApnsPushConfigViewSchema, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, MOBILE_HUB_CAPABILITIES,
+  ApnsPushConfigViewSchema, defaultQuietHours, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, MOBILE_HUB_CAPABILITIES,
   MobilePushRegisterRequestSchema, PushRelaySendRequestSchema,
   type ApnsPushConfigView, type ApnsTestPushResponse, type HubToClientMessage, type MainSessionNotificationEvent,
   type MobileInvitation, type MobileInvitationData, type MobilePairingProfile, type MobilePushE2eeRegistration,
@@ -654,6 +654,7 @@ describe("APNs HTTP routes", () => {
     writeDevicesJson(stateDir, [desktop, ssh], [], hubId);
     writeJson(path.join(stateDir, "kulo-cloud-p2p.json"), { version: 1, enabled: false });
     fx = await createHubFixture({ autoCleanup: false, http: true, config: { stateDir } });
+    await fx.hub.assistantWatchRules.setQuietHours({ ...defaultQuietHours(), enabled: false });
   });
 
   afterEach(async () => {
@@ -783,6 +784,7 @@ describe("APNs HTTP routes", () => {
       now += 10_000;
       const selfRes = await jsonRes<ApnsTestPushResponse>(mob(a, "test", "POST", { deviceId: b.deviceId }));
       eq(selfRes.results.map((v) => v.deviceId), [a.deviceId]);
+      expect(selfRes.results[0]?.ok, selfRes.results[0]?.reason).toBe(true);
       is(delivered.mock.calls[0]![0].request.relayToken, gA.relayToken);
       mo(await jsonRes(mob(a, "test", "POST", {}), 429), { code: "push_test_rate_limited" });
       await jsonRes(mob(b, "test", "POST", {}));

@@ -79,11 +79,34 @@ export const canSwitchEnvDuringRecovery = (f: Readonly<P.TicketRecord>, topicTar
   (f.executionDomain ?? "computer") === "computer" && f.envBinding === "hub_local" && !f.projectId && !topicTarget
   && f.agentAssignment?.source !== "explicit" && f.agentAssignment?.source !== "manual" && !f.deviceStateTouched && !f.cleanupPending;
 
-export function resolveComputerEnvBinding(i: {
-  projectDeviceId?: string; explicitWorkspaceDir?: string; messageTargetDeviceId?: string; topicTargetDeviceId?: string;
-  namedEnvId?: string; explicitAgentDeviceId?: string; externalBindingDeviceId?: string; recoveryTicket?: Readonly<P.TicketRecord>;
-  sourceEnvId?: string; sourceRootDir?: string; proposedEnvId?: string; inheritedBrowserEnvId?: string;
+type DispatchSignals = {
+  sourceRootDir?: string; proposedEnvId?: string; externalBindingDeviceId?: string; envs?: readonly P.EnvNodeDescriptor[];
   targetScope?: P.DispatchTargetScope; userMessage?: string; goal?: string; scope?: string;
+};
+
+// A model can spell out the Hub's app data or log directory in a diagnostic
+// brief. Never remove paths from the user's original message or from the task.
+const KULO_HOME = /(?:^|[\s"'`(])(?:~|\/(?:Users|home)\/[^/\s]+)\/(?:\.kulo|Library\/(?:Application Support|Logs)\/Kulo(?: Dev|(?! Dev)))(?=$|[/"'`\s),;:，。；：、！？）]|\.(?=\s|$))/g;
+const KULO_APPDATA = /(?:^|[\s"'`(])[A-Z]:[\\/]Users[\\/][^/\\\s]+[\\/]AppData[\\/](?:Local|Roaming)[\\/]Kulo(?: Dev|(?! Dev))(?=$|[\\/"'`\s),;:，。；：、！？）]|\.(?=\s|$))/gi;
+
+export function dispatchNeedsSender(i: DispatchSignals, readyHubId: string | undefined): boolean {
+  const { userMessage, goal, scope, sourceRootDir: senderRootDir } = i;
+  if (!detectSenderLocalSignals({ userMessage, goal, scope, senderRootDir })) return false;
+  if (!readyHubId || i.targetScope !== "hub_local" ||
+      (i.proposedEnvId && !isLocalId(i.proposedEnvId, readyHubId)) ||
+      (i.externalBindingDeviceId && !isLocalId(i.externalBindingDeviceId, readyHubId))) return true;
+  const brief = [goal, scope].join("\n");
+  const text = [userMessage, brief].join("\n");
+  if (hasExplicitSenderReference(text) || (senderRootDir && senderRootDir.length >= 4 && text.includes(senderRootDir)) ||
+      /[\\/]\.\.(?:\W|$)/.test(brief) ||
+      namedDispatchDevices(text, i.envs ?? []).some(ids => ids.some(id => !isLocalId(id, readyHubId)))) return true;
+  return detectSenderLocalSignals({ userMessage, goal: brief.replace(KULO_HOME, " ").replace(KULO_APPDATA, " ") });
+}
+
+export function resolveComputerEnvBinding(i: DispatchSignals & {
+  projectDeviceId?: string; explicitWorkspaceDir?: string; messageTargetDeviceId?: string; topicTargetDeviceId?: string;
+  namedEnvId?: string; explicitAgentDeviceId?: string; recoveryTicket?: Readonly<P.TicketRecord>;
+  sourceEnvId?: string; inheritedBrowserEnvId?: string;
   localEnv?: P.EnvNodeDescriptor; executionTrustMode?: P.ExecutionTrustMode; pickFallbackEnvId: () => string;
 }): { envId: string; envBinding: P.TicketEnvBinding; waitForSource: boolean; conflictWithSource?: boolean } {
   const trust = i.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
@@ -109,7 +132,7 @@ export function resolveComputerEnvBinding(i: {
     const envId = i.proposedEnvId ?? i.externalBindingDeviceId ?? i.sourceEnvId ?? i.pickFallbackEnvId();
     return bound(envId, "workspace_dir", Boolean(i.sourceEnvId && envId === i.sourceEnvId));
   }
-  const localSig = detectSenderLocalSignals({ userMessage: i.userMessage, goal: i.goal, scope: i.scope, senderRootDir: i.sourceRootDir });
+  const localSig = dispatchNeedsSender(i, localReady ? localId : undefined);
   if (i.externalBindingDeviceId) {
     if (i.sourceEnvId && (i.targetScope === "sender_device" || localSig) && i.externalBindingDeviceId !== i.sourceEnvId) return sender(true);
     return bound(i.externalBindingDeviceId, "agent_bound", Boolean(i.sourceEnvId && i.externalBindingDeviceId === i.sourceEnvId));

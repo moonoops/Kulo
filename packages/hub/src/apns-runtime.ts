@@ -357,8 +357,10 @@ export class ApnsPushRuntime {
   }
 
   handleNotification(e: MainSessionNotificationEvent, pub?: Publish) {
+    // A proactive wake completes a regular conversation turn but uses assistant alert preferences.
+    const category = e.kind === "reply_completed" && e.dedupeKey?.startsWith("situation:") ? "assistant_alert" : e.kind;
     this.#publish(this.#topicAlert(e.topicId, e.dedupeKey || e.id, {
-      eventId: e.id, category: e.kind, createdAt: e.createdAt, messageAt: e.messageAt, summary: e.summary, dedupeKey: e.dedupeKey,
+      eventId: e.id, category, createdAt: e.createdAt, messageAt: e.messageAt, summary: e.summary, dedupeKey: e.dedupeKey,
       subtitle: e.topicTitle || (e.topicId === "root" ? undefined : this.#topics.get(e.topicId)?.title),
       urgent: e.kind === "attention_required" || e.urgency === "critical" || e.urgency === "high",
       breakthrough: e.breakthroughForeground, privateContext: e.privateContext === true, explicitPrivateContext: e.privateContext === true,

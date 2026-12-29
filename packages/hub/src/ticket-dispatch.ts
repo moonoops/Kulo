@@ -741,12 +741,15 @@ export function resolveDispatchAgentAndEnv(i: {
     && (d.executionDomain !== "android" || P.hasAndroidNativeCapability(getEnv(srcId!)))
     && (!i.isLocalEnv(srcId!) || getEnv(i.localEnvId)) ? srcId : undefined;
   const sourceRootDir = sourceEnv ? getEnv(sourceEnv)?.rootDir : undefined;
-  const senderLocal = Boolean(sourceEnv && d.executionDomain === "computer" && ER.detectSenderLocalSignals({ userMessage: i.sender.text, goal: p.goal, scope: p.scope, senderRootDir: sourceRootDir }));
   const { routing, externalBinding } = i.member;
+  const signals = {
+    sourceRootDir, proposedEnvId: d.proposedEnv, externalBindingDeviceId: externalBinding?.envId, envs: i.envs,
+    userMessage: i.sender.text, goal: p.goal, scope: p.scope, targetScope: p.targetScope,
+  };
   const roleId = routing.role;
   const isHubRemote = P.isHubRemoteAgentBinding(externalBinding);
-  if (externalBinding && !isHubRemote && sourceEnv && !isPhoneEnv(sourceEnv) &&
-      (p.targetScope === "sender_device" || senderLocal) && externalBinding.envId !== sourceEnv) {
+  if (externalBinding && !isHubRemote && sourceEnv && !isPhoneEnv(sourceEnv) && externalBinding.envId !== sourceEnv &&
+      (p.targetScope === "sender_device" || (d.executionDomain === "computer" && ER.dispatchNeedsSender(signals, localReady ? i.localEnvId : undefined)))) {
     failProject(409, "agent_device_conflict", "此任务需要在发信设备执行，所选成员连接到另一台电脑。");
   }
   const routingEnv = d.executionDomain === "android"
@@ -775,10 +778,8 @@ export function resolveDispatchAgentAndEnv(i: {
     const resolved = ER.resolveComputerEnvBinding({
       projectDeviceId: proj?.deviceId, explicitWorkspaceDir: nonEmpty(p.workspaceDir),
       messageTargetDeviceId: !rec ? i.sender.targetDeviceId : undefined, topicTargetDeviceId: i.originTopic?.targetDeviceId,
-      namedEnvId: d.namedEnv, externalBindingDeviceId: externalBinding?.envId,
-      recoveryTicket: rec, sourceEnvId: sourceEnv, sourceRootDir, proposedEnvId: d.proposedEnv,
-      inheritedBrowserEnvId: i.inheritedBrowserEnvId, targetScope: p.targetScope, userMessage: i.sender.text,
-      goal: p.goal, scope: p.scope, localEnv: i.localEnv, executionTrustMode: trustMode, pickFallbackEnvId: i.pickDefaultWorkerEnvId,
+      ...signals, namedEnvId: d.namedEnv, recoveryTicket: rec, sourceEnvId: sourceEnv, inheritedBrowserEnvId: i.inheritedBrowserEnvId,
+      localEnv: i.localEnv, executionTrustMode: trustMode, pickFallbackEnvId: i.pickDefaultWorkerEnvId,
     });
     if (resolved.conflictWithSource) failProject(409, "source_device_conflict", srcConflictMsg);
     if (!boundEnv && (!d.proposedEnv || d.proposedEnv === sourceEnv) && sourceEnv && resolved.envId === sourceEnv && !ER.hasExplicitSenderReference(i.sender.text)) {

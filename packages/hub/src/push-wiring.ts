@@ -126,7 +126,11 @@ export class PushCoordinator {
 
   #duplicate(a: PushChannelAlert, now: number) {
     this.#recent.pruneExpired(now);
-    const keys = a.dedupeKey ? [a.eventId, a.dedupeKey] : [a.eventId], dup = this.#recent.hasAny(keys, now);
+    // A topic may be muted where the alert for the same situation is allowed.
+    // Each device and channel still deduplicates deliveries across categories.
+    const key = a.dedupeKey?.startsWith("situation:") ? `${a.category}\0${a.dedupeKey}` : a.dedupeKey;
+    const keys = key ? [a.eventId, key] : [a.eventId];
+    const dup = this.#recent.hasAny(keys, now);
     this.#recent.record(keys, now, true);
     return dup;
   }

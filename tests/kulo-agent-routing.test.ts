@@ -723,6 +723,41 @@ describe("Agent Routing Intent, Resolution & Config", () => {
 });
 
 describe("Multi-Device Env Routing Policy", () => {
+  it("distinguishes Hub Kulo paths in a dispatch brief from files on the sending computer", () => {
+    const local = makeEnvDescriptor({ id: "local", name: "Macmini.local", rootDir: "/tmp/hub", capabilities: ["fs", "worker-isolation"] });
+    const laptop = mkEnv("laptop-a", { name: "MacBook" }), other = mkEnv("edge-c", { name: "Edge C" });
+    type Input = Parameters<typeof resolveComputerEnvBinding>[0];
+    const bind = (over: Partial<Input> = {}) => resolveComputerEnvBinding({
+      sourceEnvId: laptop.id, sourceRootDir: "/opt/laptop-work", localEnv: local, envs: [local, laptop, other],
+      targetScope: "hub_local", userMessage: "我的手机没有弹出消息", goal: "Inspect MacMini using /Applications/Kulo.app/",
+      scope: "Read logs in ~/Library/Application Support/Kulo/", pickFallbackEnvId: () => local.id, ...over,
+    });
+    const hub = { envId: local.id, envBinding: "hub_local", waitForSource: false };
+    eq(bind(), hub);
+    eq(bind({ proposedEnvId: local.id, scope: "Inspect ~/Library/Logs/Kulo/run.log" }), hub);
+    for (const path of ["~/.kulo。", "`~/Library/Logs/Kulo`", "/Users/hub/Library/Application Support/Kulo Dev/",
+      "C:\\Users\\hub\\AppData\\Roaming\\Kulo\\run.log"]) {
+      eq(bind({ goal: "Inspect " + path, scope: "Read only" }), hub, path);
+    }
+    eq(bind({ externalBindingDeviceId: local.id }), { ...hub, envBinding: "agent_bound" });
+    for (const over of [
+      { userMessage: "检查本机日志" }, { userMessage: "查看 ~/Library/Logs/Kulo/run.log" },
+      { userMessage: "帮我检查剪贴板" }, { userMessage: "查询桌面文件" },
+      { goal: "Inspect /opt/laptop-work/logs" }, { goal: "Inspect /Users/alice/work/report.csv" },
+      { goal: "Inspect ~/Library/Logs/Kulo-backup/" }, { goal: "Inspect ~/.kulo/../private" },
+      { goal: "Inspect ~/Library/Application Support/Kulo Dev.backup" }, { goal: "Inspect ~/.kulo/.." },
+      { goal: "检查 Edge C 上的日志" }, { goal: "Check my laptop" }, { goal: "Check localhost:8080" },
+      { targetScope: undefined }, { targetScope: "sender_device" },
+      { localEnv: { ...local, online: false } }, { localEnv: { ...local, capabilities: [] }, executionTrustMode: "sandboxed" },
+    ] satisfies Partial<Input>[]) {
+      eq(bind({ ...over, proposedEnvId: local.id }),
+        { envId: laptop.id, envBinding: "sender_local", waitForSource: true, conflictWithSource: true }, JSON.stringify(over));
+    }
+    ok(bind({ proposedEnvId: other.id }).conflictWithSource, bind({ externalBindingDeviceId: other.id }).conflictWithSource);
+    eq(bind({ projectDeviceId: laptop.id }).envBinding, "project");
+    eq(bind({ messageTargetDeviceId: laptop.id }).envBinding, "message_target");
+  });
+
   it("enforces local signals, envBinding, recovery, guards, phone fallback", () => {
     const local = makeEnvDescriptor({ id: "local", name: "Macmini.local", rootDir: "/tmp/hub", capabilities: ["fs", "bash", "worker-isolation"] });
     const macBook = mkEnv("device-mbp", { name: "Dev-Laptop.local", capabilities: ["fs", "bash", "browser"] });
@@ -870,6 +905,10 @@ describe("Multi-Device Env Routing Policy", () => {
       { envBinding: "hub_local", memberExecution: { memberId: "kulo", mode: "self" }, senderSource: { deviceId: laptop.deviceId } },
     );
     await runMatch("[desk]", "c-desk", { target_scope: "hub_local" }, "看看桌面上的报销单", laptop.deviceId, { envBinding: "sender_local" });
+    await runMatch(
+      "[notice]", "c-notice", { target_scope: "hub_local", goal: "Inspect MacMini for missing notifications", scope: "Read ~/Library/Logs/Kulo/run.log" },
+      "我的手机没有弹出消息", "local", { envBinding: "hub_local", senderSource: { deviceId: laptop.deviceId } },
+    );
 
     const up = f.hub.uploads.saveUpload({ name: "q3.md", mimeType: "text/markdown", bytes: Buffer.from("# Q3\n") });
     f.hub.uploads.bindAttachments([up], "conversation:1");
