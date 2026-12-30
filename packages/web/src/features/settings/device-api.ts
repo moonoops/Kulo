@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { isPeerConnectionEndpoint as isPeer, isValidLocalSshAlias, isValidSshSourceDeviceId } from "@kulo/protocol";
+import { classifyIpAddress, isPeerConnectionEndpoint as isPeer, isValidLocalSshAlias, isValidSshSourceDeviceId } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { deviceDisplayKind } from "../../components/device-identity";
 import { KuloApiError } from "../../kulo-api";
@@ -100,6 +100,9 @@ export const deviceApi = {
   dismissConflictNotice: () => rest.del<{ ok: true }>(`${B}/cluster-conflict-notice`),
   setEnabled: (enabled: boolean, force = false) => rest.patch<Dev>(B, { enabled, force }),
   setStandby: (id: string, enabled: boolean) => rest.post<Dev>(idUrl(id, "/standby"), { enabled }),
+  upgradeStandby: (id: string) => rest.post<Dev>(idUrl(id, "/standby-upgrade"), {}, nr),
+  cancelStandbyUpgrade: (id: string, operationId: string) =>
+    rest.post<Dev>(idUrl(id, "/standby-upgrade"), { cancel: true, operationId }, nr),
   setPublicAccess: (id: string, cfg: P.NodePublicAccessConfig) => rest.put<Dev>(idUrl(id, "/public-access"), cfg),
   verifyPublicAccess: (id: string) => rest.post<P.PublicAccessRuntimeStatus>(idUrl(id, "/public-access/verify"), {}),
   promote: (targetNodeId?: string, s?: S, id?: string) => transition<PromoteResponse>("promote", "hub", targetNodeId ? { targetNodeId } : {}, s, id),
@@ -240,5 +243,14 @@ export function deviceInvitationAddresses(view: P.DeviceInterconnectionView) {
     urls.add(url);
     labels.set(url, `${primary ? t("公网直连", "Public direct") : t("公网中继", "Public relay")} · ${d.name} · ${url}`);
   }
-  return Array.from(urls, (url) => (labels.has(url) ? { url, label: labels.get(url)!, requirePinned: true as const } : { url, label: url }));
+  const seenLan = new Set<string>();
+  return Array.from(urls).flatMap((url) => {
+    const host = new URL(url).hostname;
+    if (classifyIpAddress(host) === "lan") {
+      if (seenLan.has(host)) return [];
+      seenLan.add(host);
+      return { url, label: t(`局域网 · ${host}`, `Local network · ${host}`), requirePinned: true, lan: true };
+    }
+    return { url, label: labels.get(url) ?? url, requirePinned: labels.has(url), lan: false };
+  });
 }

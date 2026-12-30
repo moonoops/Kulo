@@ -4,9 +4,9 @@ import type { EntryId, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
   AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText, androidMcpCallId, androidMcpRequestDigest,
-  type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope,
+  type AgentTaskKind, type DispatchTargetScope,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
-  type MainBrainPosture, type TicketCardView,
+  type TicketCardView,
 } from "@kulo/protocol";
 import { McpOutputTurn } from "./external-agent-tools.js";
 import { privateMetadata, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
@@ -168,11 +168,16 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       fail("main_brain_scope_invalid", "授权无效或过期。");
     }
     await turn.assertScope?.();
+    // A client's static MCP schema is broader than any individual turn.
+    if (turn.enabledTools && !turn.enabledTools.includes(inv.name)) {
+      fail("workspace_scope_denied", "本轮未授权该工具。");
+    }
     if ((inv.name === "kulo_messages" || inv.name === "kulo_life" || inv.name === "kulo_schedule") &&
       deps.privateConnectionChat && !await deps.privateConnectionChat(turn.conversationId)) {
       fail("workspace_scope_denied", "当前会话未授权该工具。");
     }
     if (turn.scopedTools && (!turn.scopedTools.includes(inv.name) ||
+      (inv.name === "kulo_skill" && (!isRecord(inv.args) || !["list", "read", "inspect"].includes(inv.args.action as string))) ||
       (inv.name === "kulo_connections" && (!isRecord(inv.args) || ![undefined, "list", "use"].includes(inv.args.action as string))) ||
       (inv.name === "kulo_tasks" && isRecord(inv.args) && inv.args.action === "environment") ||
       (inv.name === "kulo_memory" && (!isRecord(inv.args) ||
@@ -519,7 +524,7 @@ export function createMainBrainWiring(d: {
   getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
   updateLivingSummary?: (input: LivingSummaryTurnInput) => Promise<void>;
   getSkillBundlePaths?: (kind: ExternalAgentKind) => Promise<string[]>;
-  resolveEnabledMcpTools?: (opts: { kind: ExternalAgentKind; posture: MainBrainPosture; capabilityHints?: AgentCapabilityHints }) => string[];
+  resolveEnabledMcpTools?: MainBrainSettingsSlice["resolveEnabledMcpTools"];
   onLiveChange: (topicId: string, convId: number) => void; redact: (t: string) => string;
   onConversationIdle?: (topicId: string, convId: number) => void;
 }): MainBrainWiring {

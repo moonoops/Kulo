@@ -214,7 +214,8 @@ it("voice bubbles, playback, summary & transcription", async () => {
   const va = att({ id: "v", name: "语音.m4a", presentation: "voice", url: "/u/v", mimeType: "audio/mp4", recordedDuration: 7.2 });
   ok(mc(u(1, "", { attachments: [va] })), [VM], [CA, "kulo-chat-media-title", "播放速度", "音量"]);
   ok(mc(u(2, "", { attachments: [{ ...va, presentation: undefined }] })), [CA, 'data-file-type="audio"'], [VM]);
-  ok(mc(as(3, "", { attachments: [va] })), [CA], [VM]);
+  ok(mc(as(3, "", { attachments: [va] })), [VM], [CA, "autoplay"]);
+  ok(mc(as(4, "", { attachments: [{ ...va, presentation: undefined }] })), [CA], [VM]);
   const dur = (seconds: number, approximate: boolean) => ({ seconds, approximate });
   eq([vDur(va), vDur({ ...va, duration: 6.8 }), vDur({ ...va, duration: 6.8 }, 6.7),
     vDur({ duration: NaN, recordedDuration: 4 }, Infinity), vDur({ duration: -1, recordedDuration: NaN })],

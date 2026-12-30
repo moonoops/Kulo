@@ -28,7 +28,8 @@ import { HubComputerController } from "../hub-computer-controller.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
 import { MediaNoticesDoc } from "../hub-media-delivery.js";
 import { HubMemoryRuntime } from "../hub-memory-runtime.js";
-import { createMemberExecutionExtension } from "../member-execution-tools.js";
+import { createMemberExecutionExtension, memberToolNames } from "../member-execution-tools.js";
+import { computerAccess, filterComputerCapabilities } from "../execution-capabilities.js";
 import { isLoopbackHost } from "../mcp-presets.js";
 import { executeMemoryForget } from "../personality.js";
 import { preferenceMarkdown } from "../memory-preferences.js";
@@ -37,7 +38,7 @@ import { createNativeMediaScopeExtension } from "../model-native-media.js";
 import { resolveModelThinkingSelection } from "../models.js";
 import { createOrchestratorCodingGuardExtension, type ChatToolBindingRequest } from "../orchestrator-coding-guard.js";
 import { createOrchestratorToolOverflowExtension } from "../orchestrator-tool-overflow.js";
-import { workspacePrompt } from "../workspace-context.js";
+import { isScopedWorkspace, workspacePrompt } from "../workspace-context.js";
 import { createTurnContext } from "../turn-context.js";
 import { ProjectError } from "../projects.js";
 import { findProviderConnection } from "../provider-connections.js";
@@ -54,7 +55,7 @@ import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveTi
 import { inspectRuntime } from "../runtime-inspection.js";
 import { createFailureRecoveryTask } from "../task-recovery.js";
 import type { TicketBoardProjection } from "../ticket-inspection.js";
-import { createSettingsTierExtension, type OrchestratorExtensionParts } from "../tool-surface.js";
+import { collectExecutionTools, composeOrchestratorExtensions, createSettingsTierExtension, type OrchestratorExtensionParts } from "../tool-surface.js";
 import { createAgentConfigurationToolsExtension, createGlobalSettingsToolsExtension, createModelConfigurationToolsExtension } from "../tools-agent-configuration.js";
 import { createAssistantToolsExtension } from "../tools-assistant.js";
 import {
@@ -353,16 +354,25 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const servicesExt = createSpecialistExtension(() => hr().specialists.requests);
   const memberRequests: import("../member-observation.js").MemberRequests = new WeakMap();
-  const memberExecutionExt = createMemberExecutionExtension({
-    requests: memberRequests,
-    uploads, connections, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
-    connectionScopeCurrent: tk => !tk.connectionIds?.length || liveTicketConnections(cm, tk).length === tk.connectionIds.length,
-    harness: () => h().harness, publishAsset: contentExt.publishAsset, redact, notifyTickets,
-  });
+  const computerSurface = (tk: Readonly<P.TicketRecord>) => {
+    const access = computerAccess(envDesc(tk.envId), computerController.settings, tk);
+    return h()._surfaceRuntimeState("computer-worker", {
+      readOnly: tk.readOnly, executionTrustMode: "sandboxed",
+      computerUseBrowserEnabled: access.browserEnabled, computerUseDesktopEnabled: access.desktopEnabled,
+    });
+  };
   const workerTicketTask = createWorkerTicketTask({
     services: { envManager: em, uploads, settings: ss, redact }, recoveryTask: failureRecoveryTask,
     resolveMemberAgent: assistant => h()._resolveOrchestratorAgent(assistant),
-    memberExtensions: () => [redactionExt, toolOverflowExt, contextCompaction.extension, memberExecutionExt, servicesExt, codingToolsExt, contentExt, runHealth.extension, workHandoffExt],
+    memberExtensions: (tk, sandboxed) => {
+      const names = memberToolNames(tk, sandboxed, computerSurface);
+      const extensions: Extension[] = [redactionExt, toolOverflowExt, contextCompaction.extension, memberExecutionExt,
+        servicesExt, codingToolsExt, contentExt, runHealth.extension, workHandoffExt];
+      for (const ext of executionProviders) {
+        if (ext.tools?.some(tool => names.has(tool.name))) extensions.push(ext);
+      }
+      return { extensions, names };
+    },
     prepareBuiltInStagedWorkspace: (tk, ctx) => hr().stagedApply.prepareBuiltInStagedWorkspace(tk, ctx),
     inspectBuiltInStagedDiff: tk => hr().stagedApply.inspectBuiltInStagedDiffSummary(tk),
     discardBuiltInStagedWorkspace: async tk => {
@@ -395,7 +405,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     getSkillBundlePaths: async (tk) => {
       const cap = gh()?._rt.capAssembly;
       if (!cap || !tk.externalExecution) return [];
-      return cap.getSkillBundlePathsForAgent(tk.externalExecution.binding.kind);
+      return cap.getSkillBundlePathsForAgent(tk.externalExecution.binding.kind, tk);
     },
     resolveEnabledMcpTools: async (tk) => gh()?._rt.capAssembly?.resolveExternalWorkerMcpTools(tk) ?? [],
     getCapabilityFlags: async (tk) => gh()?._rt.capAssembly?.getCapabilityFlags(tk) ?? {},
@@ -563,8 +573,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     propose: (...args) => sa().proposeAgentConnection(...args),
   });
 
-  const filterCaps = (caps: readonly string[]) => caps.filter((c) =>
-    (c !== "agent-browser" || computerController.settings.browserEnabled) && (c !== "agent-desktop" || computerController.settings.desktopEnabled));
   const skillExt = createSkillToolsExtension({
     contextWindow: ({ provider, modelId }) => hr().models.getModel(provider, modelId)?.contextWindow ?? ss.getModel().contextWindow,
     get: () => h().skills, audience: (api) => h().skillAudience(cidOf(api)),
@@ -575,12 +583,15 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       const androidChat = () => req.android && em.listEnvs().some((e) =>
         P.hasAndroidNativeCapability(e) && e.android?.enabled !== false && (req.catalogOnly || (e.online && !e.android?.paused)));
       const isOrch = isOrchestratorConversation(api.conversationId, st);
+      if (isOrch && isScopedWorkspace(st, cidOf(api))) {
+        return { capabilities: [], reactWorkspace: false, mediaKinds: [], androidAvailable: false, customizationEnabled: false };
+      }
       if (isOrch || SA.isActiveSettingsConversation(cidOf(api), await host.harness.snapshot(SA.SettingsAssistantDoc, ctx))) {
         const target = isOrch && req.targetDevice
           ? await resolveHubOrchestratorSkillTarget(host, cidOf(api), api.taskId !== undefined ? Number(api.taskId) : undefined, ctx, Boolean(req.catalogOnly))
           : { capabilities: [] as string[] };
         return {
-          ...compact({ platform: target.platform }), capabilities: filterCaps(target.capabilities), reactWorkspace: false,
+          ...compact({ platform: target.platform }), capabilities: filterComputerCapabilities(target.capabilities, computerController.settings), reactWorkspace: false,
           mediaKinds: await mediaKinds(false), androidAvailable: androidChat(),
           customizationEnabled: Boolean(config.customization),
         };
@@ -590,10 +601,13 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       if (scope.ticket.executionDomain === "android") return { capabilities: [], reactWorkspace: false, executionDomain: "android", androidAvailable: true };
       await hr().mediaDelivery.validateMediaSource(await mSrc(api));
       const dev = envDesc(scope.ticket.envId);
+      // This member executor has no generation or native Android tools.
+      const builtInMember = scope.ticket.memberExecution && !scope.ticket.externalExecution;
       const base = {
-        ...(dev?.online ? { platform: dev.platform, capabilities: filterCaps(dev.capabilities) } : { capabilities: [] as string[] }),
-        executionDomain: "computer" as const, mediaKinds: await mediaKinds(true),
-        androidAvailable: Boolean(scope.ticket.androidDeviceIds?.length),
+        ...compact({ platform: dev?.online ? dev.platform : undefined }),
+        capabilities: computerAccess(dev, computerController.settings, scope.ticket).capabilities,
+        executionDomain: "computer" as const, mediaKinds: builtInMember ? [] : await mediaKinds(true),
+        androidAvailable: !builtInMember && Boolean(scope.ticket.androidDeviceIds?.length),
       };
       if (!req.reactWorkspace || !dev?.online) return { ...base, reactWorkspace: false };
       try {
@@ -734,6 +748,17 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     mediaExt, voiceExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,
   };
+  const sharedTools = collectExecutionTools(composeOrchestratorExtensions(orchestratorParts));
+  // Pi requires the provider to be active too. Keep worker-safe providers
+  // intact and project just the shared tools from chat-only providers.
+  const executionProviders = [skillExt, toolSearchExt, computerUseExt];
+  const provided = new Set(executionProviders.flatMap(ext => ext.tools ?? []));
+  const memberExecutionExt = createMemberExecutionExtension({
+    requests: memberRequests, computerSurface, sharedTools: sharedTools.filter(tool => !provided.has(tool)),
+    uploads, connections, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
+    connectionScopeCurrent: tk => !tk.connectionIds?.length || liveTicketConnections(cm, tk).length === tk.connectionIds.length,
+    harness: () => h().harness, publishAsset: contentExt.publishAsset, redact, notifyTickets,
+  });
   const settingsParts = {
     extension: settingsAssistantExt, globalExtension: globalSettingsExt,
     orchestratorExtensions: [

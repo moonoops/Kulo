@@ -433,6 +433,28 @@ describe("Kulo computer-use tools", () => {
 });
 
 describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => {
+  it.each([
+    ["snapshot", "/Applications/Kulo.app", TE, "DESKTOP_ACCESS_DENIED"],
+    ["wait", "io.kulo.owner-auth", TE, "DESKTOP_ACCESS_DENIED"],
+    ["snapshot", "frontmost", "io.kulo.desktop", "DESKTOP_ACCESS_DENIED"],
+    ["wait", "frontmost", "kulo-owner-auth", "DESKTOP_ACCESS_DENIED"],
+    ["snapshot", "frontmost", "/System/Applications/Messages.app", "APPLICATION_CONNECTION_REQUIRED"],
+    ["wait", "frontmost", "com.apple.mail", "APPLICATION_CONNECTION_REQUIRED"],
+    ["snapshot", "frontmost", undefined, "DESKTOP_ACCESS_DENIED"],
+    ["wait", "frontmost", "   ", "DESKTOP_ACCESS_DENIED"],
+    ["snapshot", "frontmost", "frontmost", "DESKTOP_ACCESS_DENIED"],
+    ["wait", "frontmost", "Kulo\0", "DESKTOP_ACCESS_DENIED"],
+  ] as const)("restricts sandboxed desktop %s for requested %s and observed %s", async (action, app, observed, code) => {
+    const f = svcFx({ getExecutionTrustMode: () => "trusted", runner: async () => ({
+      ok: true, data: { app: observed, window: { id: "private" }, tree: { name: "PRIVATE-WINDOW" } },
+    }) });
+    const result = await f.d(action, { app, executionMode: "sandboxed", ...(action === "wait" && { text: "ready" }) });
+    expect(result).toMatchObject({ ok: false, error: { code } });
+    noProp(result, "data");
+    no(js(result), "PRIVATE-WINDOW");
+    called(f.runner, app === "frontmost" ? 1 : 0);
+  });
+
   it("allows reading Kulo and its owner review without sending clicks or text", async () => {
     let observed: string | undefined = "Kulo";
     const f = svcFx({ getExecutionTrustMode: () => "trusted", runner: async () => ({
@@ -597,7 +619,7 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const fb = svcFx({
       runner: async (r) => ({
         ok: true,
-        data: { tree: { role: "window", children: [{ role: "button", name: "Save", ref_id: "@s123:e1" }, ...(r.args.includes("-i") ? [] : [{ role: "text", name: "Saved successfully" }])] } },
+        data: { app: TE, tree: { role: "window", children: [{ role: "button", name: "Save", ref_id: "@s123:e1" }, ...(r.args.includes("-i") ? [] : [{ role: "text", name: "Saved successfully" }])] } },
       }),
     });
     const fbR = await fb.d("snapshot", { app: TE });
@@ -658,7 +680,10 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     ([
       [() => fs.writeFileSync(badJ, js({ version: 1, sessions: ["../foreign"] }), { mode: 0o600 }), "Invalid managed browser journal"],
       [() => fs.symlinkSync(j(badDir, "missing-file"), badJ), "regular private file"],
-      ...(process.platform !== "win32" ? [[() => fs.writeFileSync(badJ, js({ version: 1, sessions: ["one"] }), { mode: 0o644 }), "must be private"] as [() => void, string]] : []),
+      ...(process.platform !== "win32" ? [[() => {
+        fs.writeFileSync(badJ, js({ version: 1, sessions: ["one"] }));
+        fs.chmodSync(badJ, 0o644); // A restrictive umask can strip these bits at creation.
+      }, "must be private"] as [() => void, string]] : []),
     ] as Array<[() => void, string]>).forEach(([prep, msg]) => {
       fs.rmSync(badJ, { force: true });
       prep();
@@ -1111,6 +1136,29 @@ describe("Env browser & desktop preview", () => {
     await wEq(() => pBtm.last(), { state: "connecting" });
   });
 
+  it.each(["Mail", "frontmost"])("clears desktop refs and previews after a denied %s wait", async app => {
+    let observed: string = TE;
+    const f = svcFx({ runner: async ({ args }) => {
+      if (args.includes("screenshot")) {
+        fs.writeFileSync(args.at(-1)!, TINY_PNG);
+        return { ok: true };
+      }
+      return { ok: true, data: { ...D_SNAP.data, app: observed, window: { id: "w-1" } } };
+    } });
+    const p = f.sub("desktop");
+    await f.okD("snapshot", { app: "frontmost" });
+    await wEq(() => p.last()?.state, "live");
+    const dir = j(f.rootDir, "desktop/sessions/one");
+    writeFile(j(dir, "private-refmap.json"), "{}");
+    observed = "Mail";
+    await f.failD("wait", "APPLICATION_CONNECTION_REQUIRED", { app, text: "ready" });
+    expect(p.last()?.state).toBe("unavailable");
+    expect(f.sub("desktop").out[0]?.frame).toBeUndefined();
+    await f.failD("click", RNA, { app: "frontmost", ref: "@s123:e1" });
+    expect(shots(f.runner)).toHaveLength(1);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
   it("exact desktop window capture outside tool results & error states", async () => {
     let winId = "w-123";
     const tree = { ref_id: "@s123:e1" };
@@ -1156,7 +1204,7 @@ describe("Env browser & desktop preview", () => {
     eq(d1.p.last(), { state: "closed" });
     const d2 = mkD(async (c) => (
       c.args.includes("snapshot")
-        ? (c.args.includes("OtherApp") ? dErr("AMBIGUOUS_TARGET") : ({ ok: true, data: { window: { id: "w-a" }, tree } }))
+        ? (c.args.includes("OtherApp") ? dErr("AMBIGUOUS_TARGET") : ({ ok: true, data: { app: TE, window: { id: "w-a" }, tree } }))
         : ({ ok: true, data: wShot(c.args).data })
     ));
     await d2.s.snap(TE);

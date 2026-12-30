@@ -1,6 +1,6 @@
 import type http from "node:http";
 import {
-  compareAuthorityTuples, type AuthorityTuple, type ClusterFailoverCandidate, type ClusterFailoverOffer,
+  compareAuthorityTuples, FAILBACK_COMMIT_PATH, failbackClaim, type AuthorityTuple, type ClusterFailoverCandidate, type ClusterFailoverOffer,
   type ClusterNodeStatus, type ClusterSyncStatus, type ClusterTopology, type DevicePeerConfig,
 } from "@kulo/protocol";
 import { CLUSTER_AUTH_HEADER, type ClusterNonceGuard, createClusterAuthHeader } from "./cluster-security.js";
@@ -23,6 +23,7 @@ export interface PeerClusterHost {
   readonly observed: Map<string, ObservedClusterNode>;
   readonly probeMs: number; readonly offMs: number; readonly minFails: number;
   isRegistered(): boolean; isStandby(): boolean; isOnline(): boolean; canUpgrade(): boolean;
+  hasActiveExecution?(): boolean;
   curSync(): ClusterSyncStatus | undefined;
   switchPrimary(url: string, nodeId?: string): void;
   switchRouteOrigin(origin: string, spki?: string): void;
@@ -42,6 +43,8 @@ export function createPeerClusterController(h: PeerClusterHost) {
     nodeId: st.cfg.deviceId,
   });
   const resetFail = () => { failState = { fails: 0 }; };
+  const canRequestPromotion = (id: string) => h.standby?.canManageStandby?.(id) === true;
+  const canRequestLocal = () => !h.isStandby() || canRequestPromotion(st.cfg.deviceId);
 
   const buildNodeStatus = (): ClusterNodeStatus => {
     const cl = st.cfg.cluster;
@@ -70,8 +73,35 @@ export function createPeerClusterController(h: PeerClusterHost) {
     return { origin: chosen.origin, res };
   };
 
-  const executeLocalPromotion = async (i: { targetEpoch?: number; reason: "failover" | "handover"; requestedId?: string; requirePrimaryOffline?: boolean }) => {
+  // A lost reply is ambiguous. Repeat only the same decision, with a fresh
+  // request nonce, and require a signed receipt bound to that exact attempt.
+  async function confirmFailback(route: PeerRouteTarget, pid: string, secret: string, body: string) {
+    const pathWithQuery = FAILBACK_COMMIT_PATH;
+    for (let attempt = 0; ; attempt++) {
+      const { header, nonce } = createClusterAuthHeader({ secret, nodeId: st.cfg.deviceId, method: "POST", pathWithQuery, body });
+      try {
+        const r = await fetchPeerHub(route.origin + pathWithQuery, {
+          method: "POST", redirect: "error", headers: { [CLUSTER_AUTH_HEADER]: header }, body, signal: AbortSignal.timeout(3_000),
+        }, route.spkiSHA256, pid);
+        if (r.status === 409) { await r.body?.cancel(); break; }
+        const receipt = r.ok && (await r.json() as { receipt?: string }).receipt;
+        if (!receipt || !h.nonceGuard.verifyAndConsume({
+          headerValue: receipt, method: "ACK", pathWithQuery, body: nonce + body, resolveSecret: id => id === pid ? secret : undefined,
+        }).ok) throw new Error("未确认原主机交接决定。");
+        return;
+      } catch (e) {
+        if (st.closed || attempt >= 2) throw e;
+        await new Promise(r => setTimeout(r, 250));
+      }
+    }
+    throw new Error("回切请求已失效。");
+  }
+
+  const executeLocalPromotion = async (i: { targetEpoch?: number; reason: "failover" | "handover"; requestedId?: string; requirePrimaryOffline?: boolean }, requester = st.cfg.deviceId) => {
     if (!h.isStandby() || !h.standby) throw httpErr("未启用备用主机。", 409, "standby_not_enabled");
+    if (i.reason === "failover" && !canRequestPromotion(requester)) {
+      throw httpErr("请通过已配对的电脑发起主机切换。", 403, "standby_control_required");
+    }
     if (!h.standby.canPromote()) throw httpErr("备用主机尚未同步就绪。", 409, "standby_not_ready");
     if (st.prom) throw httpErr("正在切换为主机，请稍候。", 409, "role_switch_busy");
     if (i.requirePrimaryOffline && await h.ep.isPrimaryCurrentlyReachable()) throw httpErr("主设备仍在线。", 409, "primary_still_reachable");
@@ -109,6 +139,7 @@ export function createPeerClusterController(h: PeerClusterHost) {
   };
 
   const executeRemotePromotion = async (tid: string) => {
+    if (!canRequestLocal()) throw httpErr("请通过已配对的电脑发起主机切换。", 403, "standby_control_required");
     const cl = st.cfg.cluster;
     const target = findHub(tid);
     const urls = clusterHubUrls(target);
@@ -151,6 +182,7 @@ export function createPeerClusterController(h: PeerClusterHost) {
     const { winner, candidates: remoteCands } = await h.ep.probeOtherHubs(cl, h.observed);
     if (stale()) return;
     if (winner) return h.switchPrimary(winner.url, winner.nodeId);
+    if (!canRequestLocal()) return resetFail();
     failState.fails += 1;
     failState.offAt ??= now;
     if (failState.fails < h.minFails || now - failState.offAt < h.offMs) return;
@@ -217,21 +249,24 @@ export function createPeerClusterController(h: PeerClusterHost) {
         reply(200, { granted: true, expiresAt: lease.expiresAt });
       },
       "POST /_kulo/cluster/promote": () => {
-        if (!verify((id) => h.standby!.resolveClusterClientSecret(id))) return;
+        const auth = verify((id) => h.standby!.resolveClusterClientSecret(id));
+        if (!auth) return;
         return runProm(async () => {
           const epoch = (cl?.epoch ?? 1) + 1;
-          const change = await executeLocalPromotion({ targetEpoch: epoch, reason: "failover", requirePrimaryOffline: true });
+          const change = await executeLocalPromotion({ targetEpoch: epoch, reason: "failover", requirePrimaryOffline: true }, auth.nodeId);
           return { change, body: { ...change.receipt, epoch } };
         }, "切主失败。", "promote_failed");
       },
       "POST /_kulo/cluster/handover-accept": () => {
         const syncToken = st.cfg.standby?.syncToken;
         if (!verify((id) => (id === cl?.primaryNodeId ? syncToken : undefined), false)) return;
-        const p = parse<{ hubId?: string; targetEpoch?: number; finalGeneration?: number; primaryUrl?: string }>("交接请求无效。");
+        const automatic = rawUrl === "/_kulo/cluster/failback-accept";
+        const p = parse<{ hubId?: string; targetEpoch?: number; finalGeneration?: number; primaryUrl?: string; decisionId?: string }>("交接请求无效。");
         if (!p) return;
         if (
           !cl || !syncToken || p.hubId !== cl.hubId
           || typeof p.targetEpoch !== "number" || !Number.isSafeInteger(p.targetEpoch) || p.targetEpoch <= cl.epoch
+          || (automatic && (p.targetEpoch !== cl.epoch + 1 || typeof p.decisionId !== "string" || !/^[a-f0-9-]{36}$/.test(p.decisionId)))
           || typeof p.finalGeneration !== "number" || !Number.isSafeInteger(p.finalGeneration) || p.finalGeneration < 0
         ) {
           return reply(400, { error: "交接参数无效或纪元过期。" });
@@ -245,11 +280,27 @@ export function createPeerClusterController(h: PeerClusterHost) {
             primaryUrl: route.origin, primaryNodeId: pid, primarySpkiSHA256: route.spkiSHA256,
             ...(idKey && { primaryIdentityPublicKey: idKey }), epoch: cl.epoch, targetGeneration: p.finalGeneration!, syncToken,
           });
+          if (automatic && (st.closed || cl.epoch !== st.cfg.cluster?.epoch || pid !== st.cfg.cluster.primaryNodeId ||
+              cl.hubId !== st.cfg.cluster.hubId || syncToken !== st.cfg.standby?.syncToken)) throw new Error("回切期间主机已变更。");
+          if (automatic && h.hasActiveExecution?.()) throw new Error("设备仍有正在运行的任务。");
           const change = await executeLocalPromotion({ targetEpoch: p.targetEpoch, reason: "handover", requirePrimaryOffline: false });
+          if (automatic) {
+            // A timeout before the old writer commits cancels this reservation.
+            // Never start the new writer without the old host's persisted demotion.
+            try {
+              const claim = failbackClaim(cl.hubId, st.cfg.deviceId, p.targetEpoch!, p.finalGeneration!, p.decisionId!);
+              await confirmFailback(route, pid, syncToken, claim);
+            } catch (error) {
+              change.cancel();
+              st.prom = false;
+              throw error;
+            }
+          }
           return { change, body: { accepted: true, targetEpoch: p.targetEpoch, transitionId: change.receipt.id } };
         }, "备用主机交接失败。");
       },
     };
+    routes["POST /_kulo/cluster/failback-accept"] = routes["POST /_kulo/cluster/handover-accept"]!;
     const routeKey = `${req.method ?? ""} ${rawUrl}`;
     const handler = Object.hasOwn(routes, routeKey) ? routes[routeKey] : undefined;
     if (!handler || req.headers.origin || req.headers.cookie || hasProxyHdrs(req) || req.headers["sec-fetch-site"] === "cross-site") {

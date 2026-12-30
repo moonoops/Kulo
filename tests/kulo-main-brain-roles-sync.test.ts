@@ -76,6 +76,9 @@ describe("Workspace member selection and native session isolation", () => {
     expect(noSearch).not.toMatch(/kulo_memory|kulo_dispatch|kulo_tasks/);
     const groupKulo = buildMainBrainStaticPrompt({ ...member, workspaceMemberId: "kulo" });
     expect(groupKulo).toContain('kulo_tasks(action="members")');
+    expect(groupKulo).toContain('kulo_tasks(action="status")');
+    expect(groupKulo).toMatch(/kulo_dispatch\(goal[^)]*project_id[^)]*target_device/);
+    expect(groupKulo).toContain("attachments");
     expect(groupKulo).not.toContain("member_work");
     expect(own).not.toContain("member_work");
     expect(groupKulo).not.toContain('action="environment"');

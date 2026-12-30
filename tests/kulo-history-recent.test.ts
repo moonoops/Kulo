@@ -74,12 +74,18 @@ describe("Main brain memory access", () => {
     expect(tool.inputSchema.if?.properties.action.const).toBe("history_search");
     expect(tool.inputSchema.then?.required).toEqual(["query"]);
     expect(new RegExp(tool.inputSchema.then!.properties.query.pattern).test("   ")).toBe(false);
+    expect(tool.description).toContain("history_recent(limit?) no scope");
+    expect(tool.inputSchema.else).toMatchObject({
+      if: { properties: { action: { const: "history_recent" } } },
+      then: { propertyNames: { enum: ["action", "limit"] } },
+    });
     expect(classifyToolAction({ name, args: { action } }).category).toBe("read");
     for (const language of ["zh", "en"]) for (const scoped of [false, true]) {
       const options = { agentName: "Kulo", language, kind: "antigravity" as const, scoped, enabledMcpTools: [name] };
       const prompt = buildMainBrainStaticPrompt(options);
       expect(prompt).toContain("history_search(query");
-      expect(prompt).toContain("history_recent");
+      expect(prompt).toMatch(/history_recent\(limit=8\)( without scope|，不传 scope)/);
+      if (scoped) expect(prompt).toMatch(/Only history_search takes scope here|仅 history_search 在群聊和事项传 scope=conversation/);
       expect(prompt).toMatch(/能力|capabilit/i);
       const disabled = buildMainBrainStaticPrompt({ ...options, historyEnabled: false });
       expect(disabled).toMatch(/历史检索关闭|History search is off/);

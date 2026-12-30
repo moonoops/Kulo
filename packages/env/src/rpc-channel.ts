@@ -9,6 +9,8 @@ export interface MuxEntry<M> { readonly streamId: number; buffer?: StreamResumeB
 export type ErrSpec = string | (() => Error);
 
 export const ENV_ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
+/** An authenticated light peer was replaced by its own installed standby. */
+export const SSH_PEER_RETIRED = 4010;
 export const HEX_32_RE = /^[a-f0-9]{32}$/;
 export const PROJECT_ERR_CODES = new Set(["project_directory_unavailable", "staged_workspace_conflict", "staged_workspace_oversized"]);
 export const after = (ms: number, fn: () => void) => setTimeout(fn, ms).unref();
@@ -126,6 +128,10 @@ export class PendingRpcChannel<R, M = undefined> {
   readonly #m = new Map<string, RpcEntry<R, M>>();
   get size() { return this.#m.size; }
   has(id: string) { return this.#m.has(id); }
+  hasPendingFor(envId: string) {
+    for (const e of this.#m.values()) if (e.envId === envId) return true;
+    return false;
+  }
   match(id: string, envId: string, ws?: WebSocket) {
     const e = this.#m.get(id);
     return e && e.envId === envId && (ws === undefined || e.ws === ws) ? e : undefined;

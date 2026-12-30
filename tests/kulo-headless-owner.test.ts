@@ -16,8 +16,9 @@ async function host() {
   const paths = envMod.resolveKuloHostLayout(join(root, "data"));
   const { dataDir, stateDir, identityDir, workspaceDir, peerConfigPath } = paths;
   mkdirSync(workspaceDir, { recursive: true });
-  writeTree(install, { "releases/one/runtime/bundle.json": "{}", "releases/one/app/entry.js": "original" });
-  const file = join(install, "releases/one/app/entry.js");
+  const entry = "releases/one/app/node_modules/.pnpm/@kulo+cli@workspace/node_modules/@kulo/cli/dist/headless-host.js";
+  writeTree(install, { "releases/one/runtime/bundle.json": "{}", [entry]: "original", "releases/one/app/web/dist/index.html": "Kulo" });
+  const file = join(install, entry);
   const startDevicePeer = vi.fn<typeof envMod.startDevicePeer>().mockRejectedValue(new Error("captured"));
   const ctrl = createHostController({
     envMod: { ...envMod, startDevicePeer, detectRuntimeInstallMode: () => envMod.detectRuntimeInstallMode(pathToFileURL(file).href) },
@@ -45,6 +46,7 @@ it("registers the same installed program for both Hub and paired execution", asy
   await expect(ctrl.startPeer({ version: 1, deviceId: "paired", name: "paired", hubUrl: "http://127.0.0.1",
     envToken: "fixture", clientToken: "fixture", rootDir: workspaceDir })).rejects.toThrow("captured");
   expect(startDevicePeer.mock.calls[0]?.[1]?.protectedPaths).toContain(install);
+  expect(startDevicePeer.mock.calls[0]?.[1]?.webDistDir).toBe(join(install, "releases/one/app/web/dist"));
 });
 
 it("keeps an agent proposal pending without an independent owner and leaves manual settings usable", async () => {

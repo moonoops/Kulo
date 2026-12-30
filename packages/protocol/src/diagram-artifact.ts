@@ -128,8 +128,49 @@ const cssVarsBlock = (vars: Record<DiagramSemanticTokenName, string>) => Object.
 export const isHtmlArtifact = (asset: Pick<ChatAttachment, "name" | "mimeType">): boolean =>
   /\.html?$/i.test(asset.name) && asset.mimeType.split(";", 1)[0]?.trim().toLowerCase() === "text/html";
 
+// Runs inside the opaque-origin frame. Only the rendered height leaves it.
+// Pre-focus hidden label targets so their native activation does not scroll
+// the outer conversation to a checkbox at the other end of the document.
+const ARTIFACT_LAYOUT = `<script data-kulo-layout>(function () {
+  document.addEventListener("click", function (event) {
+    if (event.defaultPrevented || !(event.target instanceof Element)) return;
+    var label = event.target.closest("label");
+    var input = label && label.control;
+    if (!(input instanceof HTMLInputElement) || !/^(checkbox|radio)$/.test(input.type) || input.disabled) return;
+    var box = input.getBoundingClientRect();
+    if ((box.width <= 2 && box.height <= 2) || getComputedStyle(input).opacity === "0") {
+      input.focus({ preventScroll: true });
+    }
+  });
+  if (window.parent === window) return;
+  var last = 0, root = document.documentElement;
+  function measure() {
+    var body = document.body;
+    if (!body) return;
+    var bottom = body.getBoundingClientRect().bottom + window.scrollY + (parseFloat(getComputedStyle(body).marginBottom) || 0);
+    var height = Math.ceil(root.scrollHeight > root.clientHeight + 1 ? root.scrollHeight : bottom);
+    if (height !== last) {
+      last = height;
+      parent.postMessage({ type: "kulo:artifact-height", height: height }, "*");
+    }
+  }
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (event.source !== window.parent || !data || data.type !== "kulo:artifact-view") return;
+    root.style.colorScheme = data.dark === true ? "dark" : "light";
+    if (Number.isFinite(data.zoom) && data.zoom >= .5 && data.zoom <= 3) root.style.zoom = data.zoom;
+    measure();
+  });
+  document.addEventListener("DOMContentLoaded", function () {
+    measure();
+    if (document.body && window.ResizeObserver) new ResizeObserver(measure).observe(document.body);
+  });
+  window.addEventListener("resize", measure);
+  window.addEventListener("load", measure);
+})();</script>`;
+
 export function htmlArtifactDocument(html: string): string {
-  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style data-kulo-artifact>html{scrollbar-width:thin;scrollbar-color:var(--scrollbar-thumb,var(--muted,#a1a1aa)) transparent}::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{border-radius:3px;background:var(--scrollbar-thumb,var(--muted,#a1a1aa))}</style>${html}`;
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style data-kulo-artifact>html{scrollbar-width:thin;scrollbar-color:var(--scrollbar-thumb,var(--muted,#a1a1aa)) transparent}::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{border-radius:3px;background:var(--scrollbar-thumb,var(--muted,#a1a1aa))}</style>${ARTIFACT_LAYOUT}${html}`;
 }
 
 function buildIsolatedBrowserFrame(srcdoc: string, title: string, sandbox: string, colorScheme: string): string {

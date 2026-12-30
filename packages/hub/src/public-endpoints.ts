@@ -35,7 +35,8 @@ export interface PublicEndpointStatus extends P.PublicAccessRuntimeStatus { erro
 export type MobileEndpointMetadata = P.MobileConnectionMetadata & Required<Pick<P.MobilePublicProfile, "cluster" | "clusterHubs" | "endpointRevision">> & { version: 2; hubId: string };
 export interface RelayHubBridgeOptions {
   onRelayForward?: (socket: Socket, relayNodeId: string) => void;
-  devices: Pick<DeviceInterconnectionManager, "enabled" | "authenticateEnv" | "isRevoked">;
+  devices: Pick<DeviceInterconnectionManager, "enabled" | "authenticateEnv" | "isRevoked"> &
+    Partial<Pick<DeviceInterconnectionManager, "authenticateRelayEnv">>;
   isRelayAllowed(deviceId: string): boolean;
   getLocalConnectorPort(): number | undefined;
 }
@@ -435,7 +436,8 @@ export class RelayHubBridge {
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     const { devices } = this.o;
     if (this.#closed || !devices.enabled) return rejectWs(socket, "403 Forbidden");
-    const tok = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1], id = tok && devices.authenticateEnv(tok);
+    const tok = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
+    const id = tok && (devices.authenticateRelayEnv ? devices.authenticateRelayEnv(tok) : devices.authenticateEnv(tok));
     if (!id) return rejectWs(socket, "401 Unauthorized");
     const claimed = req.headers["x-kulo-device-id"], protos = req.headers["sec-websocket-protocol"]?.split(",").map((p) => p.trim());
     if ((claimed !== undefined && claimed !== id) || !this.#allowed(id) || !protos?.includes(P.KULO_RELAY_SUBPROTOCOL)) return rejectWs(socket, "403 Forbidden");

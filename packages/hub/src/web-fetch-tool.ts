@@ -8,6 +8,7 @@ import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import * as S from "./state.js";
 import { fetchWebPage, fetchWebPageViaEnv, validatePublicWebUrl } from "./web-content.js";
+import { isScopedWorkspace } from "./workspace-context.js";
 
 const pageResult = (page: P.WebPageResult) => H.textToolResult(
   [
@@ -71,7 +72,8 @@ export function createWebFetchTool(input?: (() => KuloSearch) | WebFetchToolOpti
           const frozen = main.state?.ticketExecutionModes?.[scope.ticket.id];
           if (frozen?.runEpoch === scope.ticket.runEpoch) frozenMode = frozen.mode;
         }
-        const hubTrust = main.allowed && main.isSettings ? "sandboxed" : (frozenMode ?? opts.getExecutionTrustMode?.() ?? "sandboxed");
+        const scopedChat = main.allowed && (main.isSettings || isScopedWorkspace(main.state, Number(api.conversationId)));
+        const hubTrust = scopedChat ? "sandboxed" : (frozenMode ?? opts.getExecutionTrustMode?.() ?? "sandboxed");
         const localId = opts.getLocalEnvId?.();
         const isRemote = Boolean(targetEnvId && localId && targetEnvId !== localId);
         const desc = targetEnvId ? opts.getEnvDescriptor?.(targetEnvId) : undefined;

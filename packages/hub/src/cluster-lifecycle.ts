@@ -10,6 +10,7 @@ import { discardKeys, installPromotedDataKey, KEY_RECORD, openDataKeys } from ".
 import { StandbyReplicator } from "./cluster-sync.js";
 import * as S from "./cluster-sync-extras.js";
 import * as T from "./cluster-tls-identity.js";
+import { restrictedClusterDevice } from "./device-cluster-state.js";
 import { MANAGED_IDENTITY_DIRECTORY_KEY } from "./identity-files.js";
 import { HEALTH_FAILOVER_PAUSE_FILE } from "./connectors/apple-health-service.js";
 import { AppleHealthStore } from "./connectors/apple-health-store.js";
@@ -47,6 +48,7 @@ export const getClusterProtectedPaths = (p: ClusterPaths) => [
 interface DevicesFileLite {
   version: 1; hubId: string; enabled: boolean; localName?: string; localNodeId?: string; legacyLocalNodeId?: string;
   clusterEpoch?: number; primaryNodeId?: string; preferredPrimaryNodeId?: string; identityPublicKey?: string;
+  failoverFromNodeId?: string;
   mobileSpkiSHA256?: string; mobileDirectEndpoints?: P.MobileConnectionCandidate[];
   localPublicAccess?: P.NodePublicAccessConfig; revokedIds?: string[]; devices: T.StoredDeviceLite[]; [k: string]: unknown;
 }
@@ -60,6 +62,8 @@ function fail(msg: string): never { throw new Error(msg); }
 const writeJson = S.writeSyncJson;
 const readSafe = <V>(f: string) => S.readSafeJson<V>(f) ?? null;
 const readDevs = (f: string) => { const p = readSafe<DevicesFileLite>(f); return p?.version === 1 && typeof p.hubId === "string" && Array.isArray(p.devices) ? p : null; };
+const hasStandbyGrant = (s: DevicesFileLite | null, id: string) => !!s?.enabled && !s.revokedIds?.includes(id) &&
+  s.devices.some(d => d.id === id && d.pairedAt && d.standby === true && !d.mobile && d.kind !== "ssh" && !d.sshStandbyUpgrade);
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 
 // A former standalone Hub may never have exported its key. Preserve its
@@ -169,6 +173,10 @@ async function resolveHealthPause(
 export async function applyReplicaForPromotion(
   paths: ClusterPaths, o: ApplyReplicaPromotionOptions,
 ): Promise<{ hubId: string; epoch: number; archivedStandalonePath?: string }> {
+  return prepareReplica(paths, o, "apply");
+}
+
+async function prepareReplica(paths: ClusterPaths, o: ApplyReplicaPromotionOptions, mode: "check" | "apply") {
   const { dataDir, hubStateDir, standbyDir } = paths;
   const { nodeId, targetEpoch, keyStore } = o;
   const repDir = join(standbyDir, "replica");
@@ -178,16 +186,17 @@ export async function applyReplicaForPromotion(
   if (!fs.existsSync(join(repDir, KULO_DB))) fail("备用副本缺少核心数据库，无法提升为主机。");
   const repDevs = readDevs(join(repDir, DEVS_FILE));
   if (!repDevs || repDevs.hubId !== rep.hubId) fail("备用副本缺少有效的集群设备配置。");
+  if (!hasStandbyGrant(repDevs, nodeId)) fail(STALE_REPLICA);
   const sender = o.primaryIdentityPublicKey ?? repDevs.identityPublicKey ?? repDevs.devices.find((d) => d.id === rep.primaryNodeId)?.identityPublicKey;
   const nodeKeys = rep.dataKeyEnvelope && await S.ensureLocalClusterKeys({ dataDir, hubStateDir, standbyDir, keyStore });
   const release = nodeKeys && S.registerReplicaKey(repDir, rep, nodeId, nodeKeys, sender);
-  try { return await promoteReplica(paths, o, rep, repDevs, nodeKeys); }
+  try { return await promoteReplica(paths, o, rep, repDevs, mode, nodeKeys); }
   finally { release?.(); }
 }
 
 async function promoteReplica(
   paths: ClusterPaths, o: ApplyReplicaPromotionOptions, rep: S.StandbyReplicaState, repDevs: DevicesFileLite,
-  nodeKeys?: E.ClusterNodeKeyMaterial,
+  mode: "check" | "apply", nodeKeys?: E.ClusterNodeKeyMaterial,
 ) {
   const { dataDir, hubStateDir, standbyDir, peerConfigPath, clusterMembershipPath, clusterTransitionPath, standaloneBackupsDir } = paths;
   const { nodeId, targetEpoch, reason, keyStore } = o;
@@ -222,6 +231,7 @@ async function promoteReplica(
 
   const foreign = Boolean((hubDevs && hubDevs.hubId !== hubId) || (!hubDevs && fs.existsSync(jHub(KULO_DB))));
   const hp = await resolveHealthPause(paths, hubId, foreign, hubDevs?.hubId === hubId, rep.healthMeta, o);
+  if (mode === "check") return { hubId, epoch: rep.epoch };
   const preserveHealthPause = () => {
     if (hp.pause) writeJson(hp.pauseFile, compact({ reason: "failover_health_clear_floor_unverified", hubId, unverified: hp.unknown ? true : undefined }));
   };
@@ -303,8 +313,12 @@ async function promoteReplica(
   stage("finalizing");
   const { mobileSpkiSHA256: hostPin, mobileDirectEndpoints: hostEps, localPublicAccess: hostAcc, ...repFields } = repDevs;
   const hostId = repDevs.localNodeId ?? rep.primaryNodeId;
+  // Only an emergency takeover arms a return. Carry the original destination
+  // across cascading failures, but never undo an intentional host change.
+  const returnTo = repDevs.failoverFromNodeId ?? rep.primaryNodeId;
   const nextDevs: DevicesFileLite = {
     ...repFields, enabled: true, localNodeId: nodeId, primaryNodeId: nodeId,
+    failoverFromNodeId: reason === "failover" && returnTo !== nodeId ? returnTo : undefined,
     clusterEpoch: targetEpoch, identityPublicKey: keys.ed25519PublicKey, ...(localAccess && { localPublicAccess: localAccess }),
     devices: repDevs.devices.map((d) => {
       const pin = d.mobileSpkiSHA256 ?? (d.id === hostId ? hostPin : undefined) ?? existHubs.get(d.id)?.spkiSHA256;
@@ -456,6 +470,7 @@ export interface ClusterFenceMonitorOptions {
   getLocalPrimaryNodeId: () => string; getPreferredPrimaryNodeId: () => string;
   getSelfClientToken: () => string | undefined; getRemoteClusterHubs: () => P.ClusterHubEndpoint[];
   onHigherAuthorityDetected: (input: { activePrimaryUrl: string; status: P.ClusterNodeStatus }) => Promise<void> | void;
+  onPrimaryCheck?: () => Promise<void>;
   intervalMs?: number;
 }
 
@@ -478,7 +493,9 @@ export class ClusterFenceMonitor {
     try {
       const pId = o.getLocalPrimaryNodeId();
       const found = await findHigherPrimary(o.getRemoteClusterHubs(), o.getHubId(), myId, tok, { epoch: o.getLocalEpoch(), isPreferredPrimary: pId === o.getPreferredPrimaryNodeId(), nodeId: pId }, 2_500);
-      if (found && gen === this.#gen && !this.#hit) { this.#hit = true; await o.onHigherAuthorityDetected({ activePrimaryUrl: found.url, status: found.value }); }
+      if (gen !== this.#gen || this.#hit) return;
+      if (found) { this.#hit = true; await o.onHigherAuthorityDetected({ activePrimaryUrl: found.url, status: found.value }); }
+      else await o.onPrimaryCheck?.();
     } catch { this.#hit = false; } finally { this.#busy = false; }
   }
 }
@@ -494,8 +511,11 @@ export function createStandbyHostBridge(o: CreateStandbyHostBridgeOptions): E.St
   const activeDev = (id: string, sb = false) => { const d = repDevs(); return d && !d.revokedIds?.includes(id) ? d.devices.find((x) => x.id === id && x.pairedAt && (!sb || x.standby)) : undefined; };
   const canPromote = () => {
     const s = S.readReplicaState(repDir);
-    return Boolean(s && (!cfg || (s.hubId === cfg.hubId && s.primaryNodeId === cfg.primaryNodeId && s.epoch === cfg.epoch))
-      && fs.existsSync(join(repDir, KULO_DB)));
+    if (!s || !fs.existsSync(join(repDir, KULO_DB))) return false;
+    if (!cfg) return true;
+    const devices = repDevs();
+    return s.hubId === cfg.hubId && s.primaryNodeId === cfg.primaryNodeId && s.epoch === cfg.epoch &&
+      devices?.hubId === s.hubId && hasStandbyGrant(devices, cfg.nodeId);
   };
 
   return {
@@ -528,7 +548,14 @@ export function createStandbyHostBridge(o: CreateStandbyHostBridgeOptions): E.St
         };
       }
       if (!rep) fail("备用主机同步器未初始化。");
-      await rep.syncForHandover(i.targetGeneration);
+      const final = await rep.syncForHandover(i.targetGeneration);
+      if (!cfg || final.hubId !== cfg.hubId || final.primaryNodeId !== i.primaryNodeId || final.epoch !== i.epoch || !canPromote()) fail(STALE_REPLICA);
+      // Check local clear floors, key availability and database integrity
+      // before the serving host makes its demotion durable.
+      await prepareReplica(paths, {
+        nodeId: cfg.nodeId, targetEpoch: i.epoch + 1, reason: "handover",
+        primaryIdentityPublicKey: cfg.primaryIdentityPublicKey, keyStore: o.keyStore,
+      }, "check");
     },
     getSyncStatus(): P.ClusterSyncStatus {
       if (rep) return rep.status;
@@ -536,6 +563,13 @@ export function createStandbyHostBridge(o: CreateStandbyHostBridgeOptions): E.St
       return s ? compact({ state: (s.pendingVaultEnvelope ? "error" : "synced") as P.ClusterSyncStatus["state"], syncedGeneration: s.generation, syncedAt: s.syncedAt, vaultPending: s.pendingVaultEnvelope ? true : undefined }) : { state: "pending", syncedGeneration: 0 };
     },
     canPromote,
+    canManageStandby(id) {
+      // A valid transport credential can probe status without being allowed to choose a new primary.
+      const state = repDevs();
+      if (!state?.enabled || (cfg && cfg.hubId !== state.hubId) || state.revokedIds?.includes(id)) return false;
+      const d = state.devices.find(x => x.id === id && x.pairedAt);
+      return !!d && d.kind === "reverse-ws" && !d.mobile && !restrictedClusterDevice(d);
+    },
     resolveClusterClientSecret: (id) => activeDev(id)?.clientToken,
     resolveClusterSyncSecret: (id) => activeDev(id, true)?.syncToken,
     isRevokedDevice: (id) => Boolean(repDevs()?.revokedIds?.includes(id)),

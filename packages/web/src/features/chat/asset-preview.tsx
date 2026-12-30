@@ -1,5 +1,5 @@
-import { Button, Card, Dropdown, Label, Link, Modal } from "@heroui/react";
-import { isHtmlArtifact, type ChatAttachment } from "@kulo/protocol";
+import { Button, Card, Link, Modal } from "@heroui/react";
+import type { ChatAttachment } from "@kulo/protocol";
 import { createPortal } from "react-dom";
 import {
   lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState,
@@ -13,11 +13,11 @@ import { KuloMarkdown } from "../../kulo-markdown";
 import { useAbortableResource } from "../../lib/async-hooks";
 import { useImageRefresh } from "../../lib/use-image-refresh";
 import { CodeBlock } from "./code-block";
-import {
-  desktopFileBridge, downloadFileAsset, filePreviewKind, isOversizedOfficeFile, movePreview,
-  openFileInDefaultApp, openHtmlInBrowser, prepareHtmlPreview, readFileAsset, readTextPreview, type FilePreviewKind,
-} from "./file-actions";
-import { FileIcon } from "./file-icon";
+import { filePreviewKind, isOversizedOfficeFile, movePreview, readFileAsset, readTextPreview, type FilePreviewKind } from "./file-actions";
+import { FileActions, FileHeader, FileName, formatAssetSize } from "./file-header";
+import { PreviewTable, delimitedSheet } from "./table-preview";
+import { HtmlPreview, SvgPreview, useFileReading } from "./file-reading";
+import "./file-preview.css";
 import { ModalFooterComposer, usePreviewCommandContext, type ModalFooterComposerTarget } from "./modal-footer-composer";
 import { PreviewFeedback, useElementSize } from "./office-preview-shell";
 import "./chat-content.css";
@@ -25,7 +25,7 @@ import "./chat-ui.css";
 
 export { isPreviewableFile } from "./file-actions";
 export interface PreviewSize { width: number; height: number }
-export interface ImagePreviewSource { src: string; name: string; size?: number; width?: number; height?: number }
+export interface ImagePreviewSource { asset?: ChatAttachment; src: string; name: string; size?: number; width?: number; height?: number }
 export interface PreviewableImage extends ImagePreviewSource { gallery?: ImagePreviewSource[]; index?: number }
 type Pan = { x: number; y: number };
 type LoadState = { forSrc: string | undefined; useOriginal: boolean; failed: boolean; attempt: number };
@@ -55,8 +55,7 @@ export function transitionAssetImageError(s: LoadState, src: string | undefined,
 }
 export const transitionAssetImageRetry = (s: LoadState, src: string | undefined): LoadState =>
   ({ forSrc: src, useOriginal: false, failed: false, attempt: normLoad(s, src).attempt + 1 });
-export const formatAssetSize = (b?: number) =>
-  b === undefined || !Number.isFinite(b) || b < 0 ? "" : b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`;
+export { formatAssetSize } from "./file-header";
 export const safeContentUrl = (v: string, allowBlob = false) =>
   !v || /[\u0000-\u0020\\]/.test(v) ? undefined
     : (v.startsWith("/") && !v.startsWith("//")) || /^https?:\/\//i.test(v) || (allowBlob && /^blob:https?:\/\//i.test(v)) ? v : undefined;
@@ -99,11 +98,26 @@ export function AssetImage({ image, onPreviewImage, count }: { image: Previewabl
   );
 }
 
-export function AssetImageGallery({ assets, onPreviewImage }: { assets: ChatAttachment[]; onPreviewImage?: (i: PreviewableImage) => void }) {
+export function AssetImageGallery({ assets, onPreviewImage, compact }: { assets: ChatAttachment[]; compact?: boolean; onPreviewImage?: (i: PreviewableImage) => void }) {
   useI18n();
   const [selected, setSelected] = useState<PreviewableImage | null>(null);
-  const images: ImagePreviewSource[] = assets.map((a) => ({ src: resolveAssetUrl(a.url), name: a.name, size: a.size, width: a.width, height: a.height }));
+  const [dark, setDark] = useState(false);
+  const images: ImagePreviewSource[] = assets.map((a) => ({ asset: a, src: resolveAssetUrl(a.url), name: a.name, size: a.size, width: a.width, height: a.height }));
   if (!images.length) return null;
+  if (!compact && assets.length === 1) {
+    const asset = assets[0]!;
+    const image = images[0]!;
+    const show = onPreviewImage ?? setSelected;
+    return (
+      <Card variant="secondary" className="kulo-chat-artifact" data-kind="image" data-asset-id={asset.id}>
+        <FileHeader asset={asset} onPreview={() => show(image)} dark={dark} onPaperChange={() => setDark(v => !v)} />
+        <div className="kulo-artifact-inline-stage kulo-image-paper" data-paper={dark ? "dark" : "light"}>
+          <AssetImage image={image} onPreviewImage={show} />
+        </div>
+        {!onPreviewImage && <AssetPreview image={selected} onClose={() => setSelected(null)} />}
+      </Card>
+    );
+  }
   return (
     <div className="kulo-chat-image-gallery" data-count={Math.min(images.length, 4)}>
       {images.slice(0, 4).map((image, i) => (
@@ -123,6 +137,7 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
   if (image) retained.current = image;
   const shown = image ?? retained.current;
   const [index, setIndex] = useState(0);
+  const [dark, setDark] = useState(false);
   const [view, setView] = useState<View>(EMPTY);
   const [stage, setStage] = useState<HTMLDivElement | null>(null);
   const vp = useElementSize(stage);
@@ -214,7 +229,7 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
             </Modal.Header>
             <Modal.Body className="kulo-chat-preview-body">
               <div
-                ref={setStage} className="kulo-chat-preview-stage" data-pannable={canPan || undefined} data-dragging={view.dragging || undefined}
+                ref={setStage} className="kulo-chat-preview-stage kulo-image-paper" data-paper={dark ? "dark" : "light"} data-pannable={canPan || undefined} data-dragging={view.dragging || undefined}
                 tabIndex={0} role="region" aria-label={tr("图片画布", "Image canvas")} aria-keyshortcuts="+ - 0 ArrowLeft ArrowRight ArrowUp ArrowDown"
                 onKeyDown={onStageKey} onPointerDown={beginPan} onPointerMove={updatePan}
                 onPointerUp={finishDrag} onPointerCancel={finishDrag} onLostPointerCapture={finishDrag}
@@ -257,7 +272,8 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
                 </Button>
                 <Button size="sm" variant="secondary" isDisabled={!ready} aria-pressed={view.scale === null} onPress={() => setZoom(null)}>{tr("适应窗口", "Fit to window")}</Button>
                 <Button size="sm" variant="ghost" isDisabled={!ready} aria-pressed={view.scale === 1} onPress={() => setZoom(1)}>100%</Button>
-                {src && <Link href={src} download={current?.name} target="_blank" rel="noopener noreferrer" className="kulo-chat-download-link">{tr("下载", "Download")}</Link>}
+                {current?.asset ? <FileActions asset={current.asset} dark={dark} onPaperChange={() => setDark(v => !v)} />
+                  : src && <Link href={src} download={current?.name} target="_blank" rel="noopener noreferrer" className="kulo-chat-download-link">{tr("另存为", "Save as")}</Link>}
               </div>
             </Modal.Footer>
           </Modal.Dialog>
@@ -274,18 +290,23 @@ const LAZY_PREVIEWS: Partial<Record<FilePreviewKind, ComponentType<{ asset: Chat
   docx: lazy(() => import("./docx-preview")),
 };
 
-function TextPreview({ asset, markdown }: { asset: ChatAttachment; markdown: boolean }) {
+function TextPreview({ asset, kind }: { asset: ChatAttachment; kind: FilePreviewKind }) {
   const { data, error, reload } = useAbortableResource(
-    async (sig) => readTextPreview(await readFileAsset(asset.id, sig), sig),
-    [asset.id],
+    async (sig) => {
+      const result = await readTextPreview(await readFileAsset(asset.id, sig), sig);
+      const separator = /\.tsv$/i.test(asset.name) || asset.mimeType.startsWith("text/tab-separated-values") ? "\t" : ",";
+      return { ...result, sheet: kind === "csv" ? delimitedSheet(result.text, separator, asset.name) : undefined };
+    },
+    [asset.id, kind],
     { keepPreviousOnReload: false, fallbackError: tr("预览加载失败", "Failed to load preview") },
   );
   if (error) return <PreviewFeedback error={error} onRetry={() => void reload()} />;
   if (!data) return <PreviewFeedback />;
+  if (data.sheet) return <PreviewTable sheet={data.sheet} truncated={data.truncated} />;
   return (
     <div className="kulo-artifact-text bg-surface p-4">
-      {markdown ? <KuloMarkdown text={data.text} /> : <pre className="m-0 whitespace-pre-wrap break-words text-sm">{data.text || tr("空文件", "Empty file")}</pre>}
-      {data.truncated && <p className="kulo-item-description">{tr("仅预览前 256 KB，下载或用默认应用查看完整内容。", "Previewing the first 256 KB. Download or open the original for the complete file.")}</p>}
+      {kind === "markdown" ? <KuloMarkdown text={data.text} /> : <pre className="m-0 whitespace-pre-wrap wrap-anywhere text-sm">{data.text || tr("空文件", "Empty file")}</pre>}
+      {data.truncated && <p className="kulo-item-description">{tr("仅预览前 256 KB，可打开原文件查看全文。", "Showing the first 256 KB. Open the original to read more.")}</p>}
     </div>
   );
 }
@@ -307,51 +328,41 @@ export function FileMessage({
   const effConnected = connected ?? ctx?.connected ?? true;
   const effGetUnavailable = getUnavailableReason ?? ctx?.getUnavailableReason;
   const effOnSend = onSendToTopic ?? ctx?.onSendToTopic;
-  const html = isHtmlArtifact(asset);
   const kind = filePreviewKind(asset);
-  const oversized = isOversizedOfficeFile(asset);
-  const desktop = desktopFileBridge();
-  const previewable = kind !== undefined && !oversized;
-  const [ui, setUi] = useState(() => ({ expanded: defaultExpanded, large: false, composing: false, source: false, reading: false, near: false, target: null as ModalFooterComposerTarget | null }));
-  const [iframe, setIframe] = useState({ key: 0, loaded: false });
-  const [action, setAction] = useState<{ pending?: "open" | "browser" | "download"; error: string }>({ error: "" });
+  const previewable = kind !== undefined && !isOversizedOfficeFile(asset);
+  const html = kind === "html";
+  const [ui, setUi] = useState(() => ({ expanded: defaultExpanded, large: false, composing: false, source: false, near: false, target: null as ModalFooterComposerTarget | null }));
   const [inlineStage, setInlineStage] = useState<HTMLDivElement | null>(null);
   const [largeStage, setLargeStage] = useState<HTMLDivElement | null>(null);
   const [mount] = useState(() => (typeof document === "undefined" ? null : document.createElement("div")));
-  const refs = useRef<{ action?: AbortController; expand: HTMLButtonElement | null; compact: HTMLButtonElement | null; source: HTMLButtonElement | null; root: HTMLDivElement | null; opened: boolean; touched: boolean }>({ expand: null, compact: null, source: null, root: null, opened: false, touched: false });
-  const isCompact = compact && !ui.expanded;
-  if ((ui.expanded || ui.large) && ui.near) refs.current.opened = true;
-
-  const lbl = (zh: string, en: string) => tr(`${zh}：${asset.name}`, `${en}: ${asset.name}`);
-  const touch = (patch: Partial<typeof ui> | ((u: typeof ui) => Partial<typeof ui>)) => {
-    refs.current.touched = true;
-    setUi((u) => ({ ...u, near: true, ...(typeof patch === "function" ? patch(u) : patch) }));
-  };
-  const htmlRes = useAbortableResource(
-    async (sig) => {
-      setIframe((s) => ({ ...s, loaded: false }));
-      return prepareHtmlPreview(asset.id, sig);
-    },
-    [asset.id],
-    { enabled: html && refs.current.opened, keepPreviousOnReload: false, fallbackError: tr("预览加载失败", "Failed to load preview") },
+  const [dark, setDark] = useState(() =>
+    (kind === "csv" || kind === "xlsx" || kind === "text" || kind === "markdown") &&
+    typeof document !== "undefined" && document.documentElement.dataset.theme === "dark",
   );
+  const [zoom, setZoom] = useState(1);
+  const controls = { dark, onPaperChange: () => setDark(v => !v), zoom, onZoom: kind === "pdf" ? undefined : setZoom };
+  const reading = useFileReading(mount, kind, !ui.large && ui.expanded && ui.near);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const sourceTrigger = useRef<HTMLButtonElement>(null);
+  const isCompact = !previewable || (compact && !ui.expanded);
   const sourceRes = useAbortableResource(
     async (sig) => (await readFileAsset(asset.id, sig)).text(),
     [asset.id],
     { enabled: ui.source, fallbackError: tr("源码读取失败", "Unable to read source") },
   );
-
-  useEffect(() => () => refs.current.action?.abort(), []);
-  useEffect(() => void (defaultExpanded && !refs.current.touched && !refs.current.opened && setUi((u) => ({ ...u, expanded: true }))), [defaultExpanded]);
   useEffect(() => {
-    if (!previewable || ui.near || !ui.expanded || !refs.current.root) return;
+    if (defaultExpanded) setUi(u => u.expanded ? u : { ...u, expanded: true });
+  }, [defaultExpanded]);
+  useEffect(() => {
+    if (!previewable || ui.near || !ui.expanded || !root.current) return;
     if (typeof IntersectionObserver === "undefined") return setUi((u) => ({ ...u, near: true }));
     const obs = new IntersectionObserver((es) => {
       if (!es.some((e) => e.isIntersecting)) return;
       setUi((u) => ({ ...u, near: true }));
       obs.disconnect();
     }, { rootMargin: "400px" });
-    obs.observe(refs.current.root);
+    obs.observe(root.current);
     return () => obs.disconnect();
   }, [previewable, ui.near, ui.expanded]);
   // The parent may locate a file as soon as a new message window mounts.
@@ -359,9 +370,9 @@ export function FileMessage({
     const reveal = (e: Event) => {
       const target = (e as CustomEvent<{ assetId?: string; messageId?: number }>).detail;
       if (target?.assetId !== asset.id) return;
-      const row = refs.current.root?.closest<HTMLElement>("[data-message-id]");
+      const row = root.current?.closest<HTMLElement>("[data-message-id]");
       if (target.messageId !== undefined && row?.dataset.messageId !== String(target.messageId)) return;
-      touch({ expanded: true });
+      setUi((u) => ({ ...u, expanded: true, near: true }));
     };
     window.addEventListener("kulo:reveal-file", reveal);
     return () => window.removeEventListener("kulo:reveal-file", reveal);
@@ -370,165 +381,75 @@ export function FileMessage({
     if (mount) {
       mount.className = "kulo-artifact-live-preview scrollbar";
       mount.dataset.kind = kind;
-      mount.dataset.reading = ui.reading ? "expanded" : "preview";
+      mount.dataset.reading = reading.expanded ? "expanded" : "preview";
+      mount.dataset.paper = dark ? "dark" : "light";
+      mount.toggleAttribute("data-foldable", reading.overflow);
+      mount.style.setProperty("--kulo-file-zoom", String(zoom));
     }
     movePreview(mount, ui.large ? largeStage : inlineStage);
-  }, [mount, ui.large, inlineStage, largeStage, kind, ui.reading]);
+  }, [mount, ui.large, inlineStage, largeStage, kind, reading.expanded, reading.overflow, dark, zoom]);
 
-  const openLarge = (expandInline: boolean) => touch({
-    ...(expandInline ? { expanded: true } : {}), large: true, composing: false,
-    target: effTopicId && effOnSend ? { targetKind: "file", topicId: effTopicId, ...(effConvId !== undefined ? { conversationId: effConvId } : {}), fileLabel: asset.name } : null,
-  });
+  const openLarge = () => {
+    if (inlineStage && ui.expanded) inlineStage.style.minHeight = inlineStage.offsetHeight + "px";
+    setUi((u) => ({
+      ...u, near: true, large: true, composing: false,
+      target: effTopicId && effOnSend ? { targetKind: "file", topicId: effTopicId, ...(effConvId !== undefined ? { conversationId: effConvId } : {}), fileLabel: asset.name } : null,
+    }));
+  };
   const closeLarge = () => {
     movePreview(mount, inlineStage);
+    if (inlineStage) inlineStage.style.removeProperty("min-height");
     setUi((u) => ({ ...u, large: false, composing: false, target: null }));
-    requestAnimationFrame(() => (isCompact ? refs.current.compact : refs.current.expand)?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
   };
-  const run = async (op: "open" | "browser" | "download") => {
-    if (refs.current.action) return;
-    const ctrl = new AbortController();
-    refs.current.action = ctrl;
-    setAction({ pending: op, error: "" });
-    try {
-      if (op === "download") await downloadFileAsset(asset, ctrl.signal);
-      else if (op === "browser" || (!desktop && html)) await openHtmlInBrowser(asset.id, ctrl.signal);
-      else await openFileInDefaultApp(asset.id, ctrl.signal);
-    } catch (e) {
-      if (!ctrl.signal.aborted) setAction({ error: e instanceof Error ? e.message : tr("文件操作失败，请重试", "File action failed. Please retry") });
-    } finally {
-      if (!ctrl.signal.aborted) {
-        setAction((a) => ({ ...a, pending: undefined }));
-        refs.current.action = undefined;
-      }
-    }
-  };
-
-  const ext = html ? "HTML" : (asset.name.includes(".") ? asset.name.split(".").at(-1)?.toUpperCase() : undefined);
-  const icon = <FileIcon file={asset} size={38} />;
-  const detail = (
-    <span className="flex min-w-20 flex-1 flex-col">
-      <span className="kulo-item-title kulo-chat-truncate" title={asset.name}>{asset.name}</span>
-      <span className="kulo-item-description">{[ext, formatAssetSize(asset.size)].filter(Boolean).join(" · ")}</span>
-    </span>
-  );
-  const busy = Boolean(action.pending);
-  const openBtn = (html || desktop) && (
-    <Button size="sm" variant="secondary" isDisabled={busy} isPending={action.pending === "open"} aria-label={desktop ? lbl("在默认应用打开", "Open in default app") : lbl("在浏览器打开", "Open in browser")} onPress={() => void run("open")}>
-      {desktop ? tr("默认应用打开", "Open in default app") : tr("浏览器打开", "Open in browser")}
-    </Button>
-  );
-  const dlBtn = (
-    <Button size="sm" variant="secondary" isDisabled={busy} isPending={action.pending === "download"} aria-label={lbl("下载文件", "Download file")} onPress={() => void run("download")}>
-      {tr("下载", "Download")}
-    </Button>
-  );
-  const errEl = action.error && <p className="kulo-artifact-error m-0 break-words px-4 py-2 text-sm text-danger" role="alert">{action.error}</p>;
-  const menuItems = [
-    isCompact && desktop && { id: "open", label: tr("默认应用打开", "Open in default app"), disabled: busy },
-    { id: "download", label: tr("下载文件", "Download file"), disabled: busy },
-    html && { id: "source", label: tr("查看源码", "View source"), disabled: false },
-    html && (desktop || isCompact) && { id: "browser", label: tr("在浏览器打开", "Open in browser"), disabled: busy },
-    { id: "collapse", label: ui.expanded ? tr("收起预览", "Collapse preview") : tr("展开预览", "Show preview"), disabled: false },
-  ].filter((i): i is { id: string; label: string; disabled: boolean } => Boolean(i));
-  const menu = previewable && (
-    <Dropdown>
-      <Button ref={(el) => void (refs.current.source = el)} size="sm" variant="ghost" isIconOnly aria-label={lbl("文件选项", "File options")}><KuloIcon name="more" size={16} /></Button>
-      <Dropdown.Popover>
-        <Dropdown.Menu aria-label={tr("文件选项", "File options")} onAction={(k) => (k === "source" ? setUi((u) => ({ ...u, source: true })) : k === "collapse" ? touch((u) => ({ expanded: !u.expanded })) : void run(k as "open" | "browser" | "download"))}>
-          {menuItems.map((i) => <Dropdown.Item key={i.id} id={i.id} isDisabled={i.disabled} textValue={i.label}><Label>{i.label}</Label></Dropdown.Item>)}
-        </Dropdown.Menu>
-      </Dropdown.Popover>
-    </Dropdown>
-  );
   const LazyPreview = kind ? LAZY_PREVIEWS[kind] : undefined;
+  const readLabel = reading.expanded ? tr("收起", "Collapse") : tr("展开", "Expand");
 
   return (
     <>
-      <Card ref={(el) => void (refs.current.root = el)} variant="secondary" className="kulo-chat-artifact" data-asset-id={asset.id} data-kind={kind ?? "file"} data-compact={isCompact || undefined}>
-        {isCompact ? (
-          <div className="kulo-artifact-compact-row flex min-w-0 flex-wrap items-center gap-2 p-2">
-            {previewable
-              ? <Button ref={(el) => void (refs.current.compact = el)} variant="ghost" className="kulo-artifact-compact-trigger flex h-auto min-w-0 flex-1 items-center justify-start gap-3 p-1 text-start" aria-label={lbl("预览文件", "Preview file")} onPress={() => openLarge(false)}>{icon}{detail}</Button>
-              : <div className="flex min-w-[140px] flex-1 items-center gap-3 p-1">{icon}{detail}</div>}
-            <div className="kulo-artifact-actions flex flex-wrap items-center gap-2">{previewable ? menu : <>{openBtn}{dlBtn}</>}</div>
+      <Card ref={root} variant="secondary" className="kulo-chat-artifact" data-asset-id={asset.id} data-kind={kind ?? "file"} data-compact={isCompact || undefined}>
+        <FileHeader asset={asset} onPreview={previewable ? openLarge : undefined} triggerRef={trigger} compact={isCompact}
+          {...(previewable && ui.expanded ? controls : {})} />
+        {previewable && <div className="kulo-artifact-inline-stage" ref={setInlineStage} hidden={!ui.expanded} />}
+        {previewable && ui.expanded && reading.overflow && (
+          <div className="kulo-artifact-collapsed">
+            <Button variant="ghost" size="sm" aria-expanded={reading.expanded}
+              aria-label={tr(`${readLabel}阅读：${asset.name}`, `${readLabel} reading: ${asset.name}`)} onPress={reading.toggle}>
+              {readLabel}<KuloIcon className="kulo-artifact-collapse-icon" name="chevron-down" size={16} />
+            </Button>
           </div>
-        ) : (
-          <Card.Header className="kulo-artifact-header flex min-w-0 flex-wrap items-center gap-2 px-4 py-3">
-            {icon}{detail}
-            <div className="kulo-artifact-actions flex flex-wrap items-center gap-2">
-              {previewable && <Button ref={(el) => void (refs.current.expand = el)} size="sm" variant="ghost" aria-label={lbl("放大预览", "Expand preview")} onPress={() => openLarge(true)}>{tr("放大", "Expand")}</Button>}
-              {openBtn}{(!previewable || (!desktop && !html)) && dlBtn}{menu}
-            </div>
-          </Card.Header>
-        )}
-        {!ui.large && errEl}
-        {previewable && <div className="kulo-artifact-inline-stage" ref={setInlineStage} hidden={!ui.expanded || ui.large} />}
-        {previewable && !ui.large && !isCompact && (
-          <Card.Footer className="kulo-artifact-collapsed justify-center border-t border-separator px-4 py-2">
-            {ui.expanded ? (
-              <Button variant="ghost" size="sm" aria-expanded={ui.reading} aria-label={ui.reading ? lbl("收起阅读", "Collapse reading") : lbl("展开阅读", "Expand reading")} onPress={() => touch((u) => ({ reading: !u.reading }))}>
-                <KuloIcon name={ui.reading ? "minimize" : "chevron-down"} size={16} />
-                {ui.reading ? tr("收起阅读", "Collapse reading") : tr("展开阅读", "Expand reading")}
-              </Button>
-            ) : (
-              <Button variant="ghost" size="sm" aria-label={lbl("展开预览", "Show preview")} onPress={() => touch({ expanded: true })}>{tr("展开预览", "Show preview")}</Button>
-            )}
-          </Card.Footer>
-        )}
-        {!previewable && (!isCompact || oversized) && (
-          <p className="kulo-artifact-unsupported kulo-item-description m-0 px-4 pb-3">
-            {oversized ? tr("文件超过 15 MB，请下载或使用默认应用打开", "File exceeds 15 MB. Download or open in default app.") : tr("此文件暂不支持内嵌预览", "Inline preview is unavailable for this file")}
-          </p>
         )}
       </Card>
-      {mount && previewable && createPortal(
-        !refs.current.opened ? <PreviewFeedback />
-          : LazyPreview ? <Suspense fallback={<PreviewFeedback />}><LazyPreview key={asset.id} asset={asset} onPreviewImage={onPreviewImage} /></Suspense>
-          : kind !== "html" ? <TextPreview key={asset.id} asset={asset} markdown={kind === "markdown"} />
-          : htmlRes.error ? (
-            <PreviewFeedback error={htmlRes.error} onRetry={() => {
-              setIframe((s) => ({ ...s, key: s.key + 1 }));
-              void htmlRes.reload();
-            }} />
-          ) : (
-            <>
-              {!iframe.loaded && <PreviewFeedback />}
-              {htmlRes.data && (
-                <iframe
-                  key={iframe.key} className="kulo-artifact-frame" title={lbl("预览", "Preview")}
-                  sandbox="allow-scripts allow-forms" referrerPolicy="no-referrer" src={htmlRes.data}
-                  onLoad={() => setIframe((s) => ({ ...s, loaded: true }))} onError={() => htmlRes.setError(tr("预览加载失败", "Failed to load preview"))}
-                />
-              )}
-            </>
-          ),
+      {mount && previewable && ui.near && createPortal(
+        LazyPreview ? <Suspense fallback={<PreviewFeedback />}><LazyPreview key={asset.id} asset={asset} onPreviewImage={onPreviewImage} /></Suspense>
+          : html ? <HtmlPreview key={asset.id} asset={asset} dark={dark} zoom={zoom} onHeight={reading.setHtmlHeight} />
+          : kind === "svg" ? <SvgPreview key={asset.id} asset={asset} />
+          : <TextPreview key={asset.id} asset={asset} kind={kind} />,
         mount,
       )}
-      <AppModal
-        open={ui.large} title={asset.name} size="cover" closeLabel={tr("关闭文件预览", "Close file preview")} onClose={closeLarge}
-        dismissable={!ui.composing} dialogClassName="flex h-full min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1"
+      {(ui.large || largeStage) && <AppModal
+        open={ui.large} title={<FileName name={asset.name} />} ariaLabel={asset.name} size="cover"
+        closeLabel={tr("关闭文件预览", "Close file preview")} onClose={closeLarge} returnFocusTo={trigger}
+        dismissable={!ui.composing} dialogClassName="kulo-file-dialog flex h-full min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1"
         footerClassName="flex flex-wrap items-end justify-between gap-2"
         footer={(
           <>
             {ui.target && effOnSend && <ModalFooterComposer target={ui.target} connected={effConnected} unavailableReason={effGetUnavailable?.(ui.target)} onExpandChange={(c) => setUi((u) => ({ ...u, composing: c }))} onSendToTopic={effOnSend} />}
-            {errEl}
-            <div className="kulo-artifact-actions ms-auto flex flex-wrap items-center gap-2">{openBtn}{dlBtn}</div>
+            {html && <Button ref={sourceTrigger} size="sm" variant="ghost" onPress={() => setUi(u => ({ ...u, source: true }))}>{tr("查看源码", "View source")}</Button>}
+            <FileActions asset={asset} {...controls} />
           </>
         )}
       >
         <div className="kulo-artifact-large-stage" ref={setLargeStage} />
-      </AppModal>
-      <AppModal
-        open={ui.source} title={asset.name} size="lg" closeLabel={tr("关闭源码", "Close source")}
-        onClose={() => {
-          setUi((u) => ({ ...u, source: false }));
-          requestAnimationFrame(() => refs.current.source?.focus({ preventScroll: true }));
-        }}
+      </AppModal>}
+      {html && ui.large && <AppModal
+        open={ui.source} title={<FileName name={asset.name} />} ariaLabel={asset.name} size="lg" closeLabel={tr("关闭源码", "Close source")}
+        onClose={() => setUi((u) => ({ ...u, source: false }))} returnFocusTo={sourceTrigger}
       >
         {sourceRes.error ? <PreviewFeedback error={sourceRes.error} onRetry={() => void sourceRes.reload()} />
           : sourceRes.data === null ? <PreviewFeedback loadingText={tr("正在读取源码", "Loading source")} />
           : <CodeBlock code={sourceRes.data} language="html" fileName={asset.name} />}
-      </AppModal>
+      </AppModal>}
     </>
   );
 }

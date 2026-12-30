@@ -91,6 +91,7 @@ const prefs = createDesktopPreferencesStore({
 const winState = createDesktopWindowStateStore({ dataDir, onLog: log });
 const fileActions = createDesktopFileActions({
   dataDir, connection: () => st.conn, openPath: (f) => shell.openPath(f), openExternal: (u) => shell.openExternal(u),
+  showItemInFolder: (file) => shell.showItemInFolder(file),
   chooseSavePath: async (name) => {
     const r = await dialog.showSaveDialog(reqWin(), { defaultPath: join(app.getPath("downloads"), name) });
     return r.canceled ? undefined : r.filePath;
@@ -672,6 +673,7 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
       ...ipcCtx, denied: "无法从此页面打开文件。",
       routes: [
         { channel: "kulo:open-file", fn: (_e, id, target) => fileActions.openFile(id, target) },
+        { channel: "kulo:reveal-file", min: 1, max: 1, fn: (_e, id) => fileActions.revealFile(id) },
         { channel: "kulo:save-file", fn: (_e, id) => fileActions.saveFile(id) },
         { channel: "kulo:save-protected-data", min: 3, max: 3, fn: (_e, kind, version, rotate) => fileActions.saveProtectedData(kind, version, rotate) },
         { channel: "kulo:ui-ready", fn: (e) => { uiReady.acknowledge(e.sender.id, e.senderFrame!.origin); } },

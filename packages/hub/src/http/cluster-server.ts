@@ -1,7 +1,7 @@
 import type http from "node:http";
 import { URL } from "node:url";
 import * as E from "@kulo/env";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { ClusterFenceMonitor, archiveDivergedHubForConflict, type ClusterPaths } from "../cluster-lifecycle.js";
 import { ClusterSyncHttpError, ClusterSyncService, ensureLocalClusterKeys } from "../cluster-sync.js";
 import { syncTlsIdentityToVault } from "../cluster-tls-identity.js";
@@ -9,9 +9,10 @@ import { compact } from "../core/validation.js";
 import { DeviceConnectionError, type DeviceInterconnectionManager } from "../devices.js";
 import { deviceUpdateOwner } from "../device-update-owner.js";
 import { DeviceUpdateCoordinator } from "../device-updates.js";
+import { StandbyUpgrades } from "../standby-upgrade.js";
 import type { KuloHub } from "../hub.js";
 import { MobileConnector } from "../mobile-connector.js";
-import { clusterEndpointCandidates } from "../public-endpoint-candidates.js";
+import { clusterEndpointCandidates, isDirectMobileEndpoint } from "../public-endpoint-candidates.js";
 import { PublicEndpointsService } from "../public-endpoints.js";
 import { RelayHubBridge } from "../public-endpoints.js";
 import type { KuloHubServerOptions } from "../server.js";
@@ -24,6 +25,7 @@ import { errMsg, onResponseClosed } from "./context.js";
 import type { MobileTransportObservation } from "../mobile-presence.js";
 import { ConnectorTransports } from "./connector-transport.js";
 import * as clusterRoutes from "./devices-cluster-routes.js";
+import { ClusterHandover, preparePrimaryDemotion } from "./cluster-handover.js";
 import type { DeviceSshRuntime } from "./device-ssh-routes.js";
 
 const NON_RETRYABLE = new Set(["connector_closed", "connector_not_built", "connector_listener_state_invalid", "connector_listener_changed"]);
@@ -153,7 +155,16 @@ export function createClusterServerRuntime(
     },
   });
 
-  const rawDeviceView = (origin = localOrigin(), id = devices.localNodeId) => devices.view(state.port, origin, id);
+  const rawDeviceView = (origin = localOrigin(), id = devices.localNodeId) => {
+    const view = devices.view(state.port, origin, id);
+    if (!view.enabled) return view;
+    // Recognize pinned invitations from this Hub without starting a listener on reads.
+    for (const entry of mobileConnector.activeStatus?.candidates ?? []) {
+      if (entry.route !== "lan" || !isDirectMobileEndpoint(entry) || view.hubUrls.includes(entry.origin)) continue;
+      if (P.classifyIpAddress(new URL(entry.origin).hostname) === "lan") view.hubUrls.push(entry.origin);
+    }
+    return view;
+  };
   const publicEndpoints = new PublicEndpointsService({
     onPublicForward: (socket) => transports.track(socket),
     devices, env: hub.envManager, connector: mobileConnector, ingress: publicIngress, getDeviceView: rawDeviceView,
@@ -195,6 +206,7 @@ export function createClusterServerRuntime(
     },
     onSyncStatus: (envId, status) => {
       devices.updateStandbySyncStatus(envId, status);
+      handover.observe(envId, status);
       const target = hub.memoryRuntime.builtinMemory.getClusterMeta().clearTargetEpoch;
       const ok = devices.hasRemoteStandbys() && devices.listRemoteStandbys().every((s) => {
         const st = devices.getStandbySyncStatus(s.id);
@@ -203,6 +215,11 @@ export function createClusterServerRuntime(
       if (ok) hub.memoryRuntime.builtinMemory.setReplicaClearConfirmed(true);
     },
     onPeerRegistered: (envId, descriptor) => {
+      handover.observe(envId);
+      if (devices.getStandbyRecord(envId)) {
+        const prior = devices.getStandbySyncStatus(envId);
+        devices.updateStandbySyncStatus(envId, { state: "pending", syncedAt: prior?.syncedAt, canPromote: false });
+      }
       devices.observeRegisteredEnv(descriptor);
       deviceUpdates.observePeerRegistered(envId, descriptor);
       void publicEndpoints.onPeerRegistered(envId).catch(reportPublicError);
@@ -226,15 +243,17 @@ export function createClusterServerRuntime(
     standbyCount: devices.listRemoteStandbys().length,
   };
 
-  const fenceMonitor = new ClusterFenceMonitor(compact({
+  const fenceInterval = serverOptions.clusterFenceIntervalMs ?? 15_000;
+  const fenceMonitor: ClusterFenceMonitor = new ClusterFenceMonitor(compact({
     getHubId: () => devices.hubId, getLocalNodeId: () => devices.localNodeId, getLocalEpoch: () => devices.clusterEpoch,
     getLocalPrimaryNodeId: () => devices.primaryNodeId, getPreferredPrimaryNodeId: () => devices.preferredPrimaryNodeId,
     getSelfClientToken: () => devices.getSelfDeviceRecord()?.clientToken,
     getRemoteClusterHubs: () => (isClusterActive() ? buildTopology().hubs : []),
+    onPrimaryCheck: () => handover.checkFailback(fenceInterval),
     onHigherAuthorityDetected: async ({ activePrimaryUrl, status }: { activePrimaryUrl: string; status: P.ClusterNodeStatus }) => {
       if (state.closing || !roleTransitions.canJoin) return;
       const primaryNodeId = status.primaryNodeId ?? status.nodeId;
-      const demotion = clusterRoutes.preparePrimaryDemotion({
+      const demotion = preparePrimaryDemotion({
         devices, hub, roleTransitions, clusterPaths, topology: buildTopology(), epoch: status.epoch, primaryNodeId,
         preferredPrimaryNodeId: status.preferredPrimaryNodeId ?? devices.preferredPrimaryNodeId,
         primaryUrl: activePrimaryUrl, peerRootDir: serverOptions.peerRootDir,
@@ -251,7 +270,7 @@ export function createClusterServerRuntime(
         void demotion.change.start();
       }
     },
-    intervalMs: serverOptions.clusterFenceIntervalMs,
+    intervalMs: fenceInterval,
   }));
 
   const isMobileConnector = (req: http.IncomingMessage): boolean => {
@@ -305,7 +324,8 @@ export function createClusterServerRuntime(
       }
       const isComputer = !device.deviceKind || device.deviceKind === "computer";
       const updateStatus = isComputer ? deviceUpdates.getDeviceStatus(device.id) : undefined;
-      return { ...device, publicAccessStatus: status, ...(updateStatus ? { updateStatus } : {}) };
+      return { ...device, publicAccessStatus: status, ...(updateStatus ? { updateStatus } : {}),
+        ...(isComputer && p.canManageStandby && standbyUpgrades.view(device)) };
     });
     const latestRelease = deviceUpdates.getLatestRelease();
     return {
@@ -329,7 +349,7 @@ export function createClusterServerRuntime(
     // Root tool configuration reads the local view before the WebSocket
     // registry finishes opening. Only client-specific lookups need it.
     const id = clientId ? state.resolvePrincipalForClient(clientId) : devices.localNodeId;
-    const hasControl = devices.isLocalPrincipal(id) || devices.isActivePairedPrincipal(id);
+    const hasControl = !devices.isSshPrincipal(id) && (devices.isLocalPrincipal(id) || devices.isActivePairedPrincipal(id));
     const desktop = hasControl && !devices.isSshPrincipal(id) && !devices.isMobilePrincipal(id);
     return buildView(id, { manage: desktop, known: true, canManageHub: hasControl, canManageStandby: desktop });
   };
@@ -368,6 +388,36 @@ export function createClusterServerRuntime(
     onLocalDesktopUpdate: serverOptions.onLocalDesktopUpdate,
     localMac: hub.config.customization?.macInventoryHash ? { inventoryHash: hub.config.customization.macInventoryHash, arch: process.arch } : undefined,
   });
+  const standbyUpgrades = new StandbyUpgrades({
+    stateDir: hub.config.stateDir, devices, env: hub.envManager, updates: deviceUpdates,
+    ssh: () => state.sshRuntime?.connector, routes: peerHubRoutes,
+    ensureDirect: () => mobileConnector.ensure(),
+    canChange: () => !state.closing && !hub.isHandoverBarrierActive,
+    guardTasks: id => guardRemote([id], false),
+    boot: async () => {
+      const keys = await ensurePrimaryClusterKeys();
+      return {
+        nodeId: devices.localNodeId === "local" ? E.readOrCreateNodeIdentity(clusterPaths.nodeIdentityPath) : devices.localNodeId,
+        standbyPublicKey: keys.x25519PublicKey, identityPublicKey: keys.ed25519PublicKey,
+        listenPort: state.port, origin: localOrigin(),
+      };
+    },
+    activated: async legacy => {
+      await hub.migrateLegacyLocalNode(legacy);
+      hub.setClusterHostContext({ localNodeId: devices.localNodeId, legacyLocalNodeId: devices.legacyLocalNodeId });
+      persistPrimaryClusterMembership();
+      clusterSync.start();
+      fenceMonitor.start();
+    },
+    refresh: () => {
+      broadcastClusterTopology();
+      if (devices.hasRemoteStandbys()) void clusterSync.triggerBaseline().catch(e => console.error("[ClusterSync] standby upgrade:", errMsg(e)));
+    },
+  });
+  const handover = new ClusterHandover({
+    hub, devices, roleTransitions, clusterSync, clusterPaths, fenceMonitor, standbyUpgrades, ensurePrimaryClusterKeys,
+    getActualPort: () => state.port, isClosing: () => state.closing, peerRootDir: serverOptions.peerRootDir,
+  });
   const revokeRelay = (id: string) => {
     if (devices.isLocalPrincipal(id)) return;
     publicEndpoints.disableRelayNode(id);
@@ -384,7 +434,9 @@ export function createClusterServerRuntime(
   const applyInterconnectionEnabled = async (enabled: boolean, force: boolean, deferListener = false) => {
     if (enabled === devices.enabled) return { changedListener: false };
     if (!enabled) {
+      standbyUpgrades.guard();
       await guardRemote(undefined, force);
+      standbyUpgrades.guard();
       for (const { id } of rawDeviceView().devices) revokeRelay(id);
     }
     devices.setEnabled(enabled);
@@ -405,7 +457,9 @@ export function createClusterServerRuntime(
     if (res.destroyed) rebind();
   };
   const performRemoveDevice = async (id: string, force: boolean) => {
+    standbyUpgrades.guard(id);
     await guardRemote([id], force);
+    standbyUpgrades.guard(id);
     revokeRelay(id);
     if (devices.getStandbyRecord(id)) hub.envManager.sendStandbyWipe(id, "device_removed");
     const unlinkedWatches = new Set(rawDeviceView().devices.filter((d) => d.companionDeviceId === id).map((d) => d.id));
@@ -418,6 +472,7 @@ export function createClusterServerRuntime(
     }
   };
   const prepareJoinPeer = async (input: P.DeviceChatInvitation, force: boolean, id?: string, rootDir?: string) => {
+    standbyUpgrades.guard();
     if (!roleTransitions.canJoin) throw new DeviceConnectionError("当前运行模式不支持直接切换接入其他主机。", 409);
     if (rawDeviceView().hubUrls.includes(input.hubUrl) || input.hubUrl === localOrigin() || input.hubUrl === `http://localhost:${state.port}`) {
       throw new DeviceConnectionError("这条邀请来自本机。请在要接入的另一台 Kulo 中发送。", 400, "device_self_join");
@@ -458,7 +513,7 @@ export function createClusterServerRuntime(
   });
 
   return {
-    devices, deviceUpdates, roleTransitions, clusterPaths, peerRootDir: serverOptions.peerRootDir,
+    devices, deviceUpdates, standbyUpgrades, handover, roleTransitions, clusterPaths, peerRootDir: serverOptions.peerRootDir,
     clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints, transports,
     getActualPort: () => state.port, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
     shouldRunMobileConnector, cancelMobileConnectorRestore, restoreMobileConnector, stopInterconnectionTransport,

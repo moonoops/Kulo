@@ -1,5 +1,8 @@
 /** Kulo's 24 × 24 outline glyphs; every path uses the shared 1.5px rounded stroke. */
 export const KULO_ICONS = {
+  "open-file": "M14 4h6v6m0-6L10 14M11 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-5",
+  "save-as": "M4 4h12l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4Zm4 0v6h7V4M8 20v-6h8v6",
+  "zoom-in": "M17 17l4 4M4 10.5a6.5 6.5 0 1 0 13 0 6.5 6.5 0 1 0-13 0M8 10.5h5m-2.5-2.5v5",
   "add": "M12 5v14M5 12h14",
   "chat-add": "M20.5 11.5v5a2 2 0 0 1-2 2H8l-4.5 3v-16a2 2 0 0 1 2-2h9M19 2.5v6M16 5.5h6",
   "send": "M12 20V4M5.5 10.5 12 4l6.5 6.5",

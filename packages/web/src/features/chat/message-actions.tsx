@@ -72,7 +72,7 @@ export function MessageReply({ reply, onNavigateReply }: { reply: ChatReplyRefer
 const MessageReplyContext = createContext<((excerpt: string) => void) | undefined>(undefined);
 export const useMessageReply = () => useContext(MessageReplyContext);
 
-const NON_QUOTE = "chat-code-toolbar chat-code-footer artifact-header artifact-compact-row artifact-collapsed artifact-feedback artifact-error artifact-unsupported pdf-toolbar pptx-toolbar xlsx-bar message-reply message-sources message-device-source message-footer selection-quote-bar bubble-sender bubble-time"
+const NON_QUOTE = "chat-code-toolbar chat-code-footer chat-playback-row artifact-header artifact-collapsed artifact-feedback artifact-error document-pager xlsx-bar message-reply message-sources message-device-source message-footer selection-quote-bar bubble-sender bubble-time"
   .split(" ").map((s) => `.kulo-${s}`).join(", ");
 const EXCLUDED = `${NON_QUOTE}, button, input, textarea, [role="dialog"], iframe`;
 const STRIP = `[aria-hidden="true"], ${NON_QUOTE}`;
@@ -190,8 +190,40 @@ function subscribeSelection(entry: SelectionEntry): () => void {
   };
 }
 
+export type WrapBubble = (content: ReactNode, copyText: string, last: boolean) => ReactNode;
+
+export function MessageActionTarget({ role, children, bubbleName, copyText, timestamp, actions, persistent, onInteract }: {
+  role: ChatDisplayItem["role"]; children: ReactNode; bubbleName?: string; copyText?: string;
+  timestamp?: ReturnType<typeof formatMessageTime>; actions?: ReactNode; persistent?: boolean;
+  onInteract?: (e: { currentTarget: EventTarget & HTMLElement; target: EventTarget }) => void;
+}) {
+  const [error, setError] = useState("");
+  const { copied, copy } = useClipboardCopy(setError);
+  return (
+    <div className="kulo-message-with-actions" data-role={role} {...(bubbleName ? bubbleActionEvents : undefined)}>
+      {children}
+      {(timestamp || copyText || actions) && (
+        <div className="kulo-message-footer" data-persistent={error || persistent ? true : undefined}>
+          {bubbleName && <span className="kulo-bubble-by">{bubbleName}</span>}
+          {timestamp && <time className="kulo-message-timestamp" dateTime={timestamp.dateTime} title={timestamp.title}>{timestamp.label}</time>}
+          {(copyText || actions) && (
+            <div className="kulo-message-actions" onPointerDownCapture={onInteract} onFocusCapture={onInteract}>
+              {copyText && <Button size="sm" variant="ghost" className="kulo-message-action" aria-label={tr("复制消息", "Copy message")} onPress={() => {
+                setError("");
+                copy(copyText);
+              }}><KuloIcon name="copy" size={12} />{copied ? tr("已复制", "Copied") : tr("复制", "Copy")}</Button>}
+              {actions}
+              {error && <span className="kulo-message-action-error" role="status">{error}</span>}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MessageActions({ item, children, onReply, onSideQuestion, showFooter = true, bubbleName }: {
-  item: ChatDisplayItem; children: ReactNode; onReply?: (reply: ChatReplyReference) => void;
+  item: ChatDisplayItem; children: ReactNode | ((wrapBubble: WrapBubble) => ReactNode); onReply?: (reply: ChatReplyReference) => void;
   onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; showFooter?: boolean; bubbleName?: string;
 }) {
   useI18n();
@@ -202,7 +234,6 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
   const selRef = useRef("");
   const [error, setError] = useState("");
   const [bar, setBar] = useState<SelectionQuoteBarPosition | null>(null);
-  const { copied, copy } = useClipboardCopy(setError);
   const quote = useMemo(() => messageQuote(item), [item]);
   const speechKey = `${item.role}:${item.id}:${quote.text}`;
   const speech = voice?.speech?.key === speechKey ? voice.speech : null;
@@ -230,11 +261,48 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
     fn(s);
   };
   const phase = speech?.phase;
+  const actions = showFooter && quote.text && (
+    <>
+      {item.role === "assistant" && voice?.snapshot?.tts.enabled && (
+        <Button
+          size="sm" variant="ghost" className="kulo-message-action" aria-busy={phase === "loading" || undefined}
+          aria-label={phase === "loading" ? tr("取消朗读", "Cancel reading") : phase === "playing" ? tr("停止朗读", "Stop reading") : tr("朗读消息", "Read message aloud")}
+          isDisabled={!voice.connected || voice.call.active}
+          onPress={() => {
+            if (speech && phase !== "error") return voice.stopSpeech();
+            setError("");
+            void voice.speak(quote.text, speechKey).catch((f: unknown) => setError(f instanceof Error ? f.message : tr("朗读失败，请重试", "Unable to read aloud. Please retry.")));
+          }}
+        >
+          {phase === "loading" ? <Spinner size="sm" className="kulo-message-action-icon" /> : <KuloIcon name="speaker" size={12} className="kulo-message-action-icon" />}
+          {phase === "loading" ? tr("取消", "Cancel") : phase === "playing" ? tr("停止", "Stop") : phase === "error" ? tr("重试朗读", "Retry reading") : tr("朗读", "Read aloud")}
+        </Button>
+      )}
+      {onReply && messageReply(item, quote.text) && (
+        <Button size="sm" variant="ghost" className="kulo-message-action" aria-label={tr("回复消息", "Reply to message")} onPress={() => {
+          const r = messageReply(item, selRef.current || quote.text, { excerpt: Boolean(selRef.current) });
+          if (r) onReply(r);
+        }}>{tr("回复", "Reply")}</Button>
+      )}
+      {discussion && <Button size="sm" variant="ghost" className="kulo-message-action"
+        onPress={() => discussion.open(selRef.current)}>{discussion.label}</Button>}
+      {(error || speech?.error) && <span className="kulo-message-action-error" role="status">{error || speech?.error}</span>}
+    </>
+  );
+
+  // Selection and reply identity span the message. Only its last block owns the message-wide actions.
+  const wrap: WrapBubble = (content, text, last) => (
+    <MessageActionTarget role={item.role} bubbleName={bubbleName} copyText={showFooter ? text : undefined}
+      timestamp={showFooter && last ? ts : undefined} actions={last && actions}
+      persistent={last && Boolean(error || speech)} onInteract={last ? remember : undefined}>
+      {content}
+    </MessageActionTarget>
+  );
 
   return (
     <MessageReplyContext.Provider value={onQuote}>
-      <div ref={root} className="kulo-message-with-actions" data-role={item.role} {...(bubbleName ? bubbleActionEvents : undefined)}>
-        {children}
+      <div ref={root} className="w-full min-w-0">
+        {typeof children === "function" ? children(wrap) : wrap(children, quote.text, true)}
         {bar && (onQuote || canSide) && typeof document !== "undefined" && createPortal(
           <div className="kulo-selection-quote-bar" data-placement={bar.placement} role="toolbar" aria-label={tr("引用选中内容", "Quote selection")} style={{ top: bar.top, left: bar.left }} onPointerDown={(e) => e.preventDefault()}>
             {onQuote && <Button size="sm" variant="secondary" aria-label={tr("引用选中文本", "Quote selected text")} onPress={() => useSel(onQuote)}>{tr("引用", "Quote")}</Button>}
@@ -247,44 +315,6 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
             )}
           </div>,
           document.body,
-        )}
-        {showFooter && (ts || quote.text) && (
-          <div className="kulo-message-footer" data-persistent={error || speech ? true : undefined}>
-            {bubbleName && <span className="kulo-bubble-by">{bubbleName}</span>}
-            {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
-            {quote.text && (
-              <div className="kulo-message-actions" onPointerDownCapture={remember} onFocusCapture={remember}>
-                <Button size="sm" variant="ghost" className="kulo-message-action" aria-label={tr("复制消息", "Copy message")} onPress={() => {
-                  setError("");
-                  copy(quote.text);
-                }}><KuloIcon name="copy" size={12} />{copied ? tr("已复制", "Copied") : tr("复制", "Copy")}</Button>
-                {item.role === "assistant" && voice?.snapshot?.tts.enabled && (
-                  <Button
-                    size="sm" variant="ghost" className="kulo-message-action" aria-busy={phase === "loading" || undefined}
-                    aria-label={phase === "loading" ? tr("取消朗读", "Cancel reading") : phase === "playing" ? tr("停止朗读", "Stop reading") : tr("朗读消息", "Read message aloud")}
-                    isDisabled={!voice.connected || voice.call.active}
-                    onPress={() => {
-                      if (speech && phase !== "error") return voice.stopSpeech();
-                      setError("");
-                      void voice.speak(quote.text, speechKey).catch((f: unknown) => setError(f instanceof Error ? f.message : tr("朗读失败，请重试", "Unable to read aloud. Please retry.")));
-                    }}
-                  >
-                    {phase === "loading" ? <Spinner size="sm" className="kulo-message-action-icon" /> : <KuloIcon name="speaker" size={12} className="kulo-message-action-icon" />}
-                    {phase === "loading" ? tr("取消", "Cancel") : phase === "playing" ? tr("停止", "Stop") : phase === "error" ? tr("重试朗读", "Retry reading") : tr("朗读", "Read aloud")}
-                  </Button>
-                )}
-                {onReply && messageReply(item, quote.text) && (
-                  <Button size="sm" variant="ghost" className="kulo-message-action" aria-label={tr("回复消息", "Reply to message")} onPress={() => {
-                    const r = messageReply(item, selRef.current || quote.text, { excerpt: Boolean(selRef.current) });
-                    if (r) onReply(r);
-                  }}>{tr("回复", "Reply")}</Button>
-                )}
-                {discussion && <Button size="sm" variant="ghost" className="kulo-message-action"
-                  onPress={() => discussion.open(selRef.current)}>{discussion.label}</Button>}
-                {(error || speech?.error) && <span className="kulo-message-action-error" role="status">{error || speech?.error}</span>}
-              </div>
-            )}
-          </div>
         )}
       </div>
     </MessageReplyContext.Provider>

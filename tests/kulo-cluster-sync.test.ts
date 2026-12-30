@@ -269,7 +269,7 @@ async function setupHealth(withSample = false) {
   return { ...c, ...cleared, ...rep, state };
 }
 
-function createManagedNode(name: string, standbyCapable: boolean) {
+function createManagedNode(name: string, standbyCapable: boolean, fenceIntervalMs = 5_000) {
   const n = initNode(`kulo-node-${name}-`);
   const prot = getClusterProtectedPaths(n.paths);
   let [hub, srv, peer, port] = [undefined as KuloHub | undefined, undefined as KuloHubServer | undefined, undefined as DevicePeerRuntime | undefined, 0];
@@ -286,7 +286,7 @@ function createManagedNode(name: string, standbyCapable: boolean) {
     });
     srv = await n.serve(hub, {
       host: "0.0.0.0", port, peerConfigPath: n.paths.peerConfigPath, peerRootDir: n.wsDir,
-      roleTransitions: roles, clusterSyncDebounceMs: 60, clusterSyncMaxDelayMs: 120, clusterFenceIntervalMs: 5_000,
+      roleTransitions: roles, clusterSyncDebounceMs: 60, clusterSyncMaxDelayMs: 120, clusterFenceIntervalMs: fenceIntervalMs,
     });
     port = srv.port;
   };
@@ -311,10 +311,10 @@ function createManagedNode(name: string, standbyCapable: boolean) {
   };
 }
 
-async function setupThree(names: [string, string, string]) {
+async function setupThree(names: [string, string, string], fenceIntervalMs?: number) {
   const ip = Object.values(os.networkInterfaces()).flat().find((e) => e && !e.internal && e.family === "IPv4")?.address;
   if (!ip) throw new Error("Requires a non-loopback IPv4 interface.");
-  const [a, b, c] = [createManagedNode(names[0], true), createManagedNode(names[1], true), createManagedNode(names[2], false)];
+  const [a, b, c] = [createManagedNode(names[0], true, fenceIntervalMs), createManagedNode(names[1], true, fenceIntervalMs), createManagedNode(names[2], false)];
   await a.startAsHub();
   const [locA, lanOrigA] = [locApi(a.port), `http://${ip}:${a.port}`];
   const lanA = api(lanOrigA);
@@ -877,6 +877,7 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
       [(await peer.triggerSync())?.pendingVaultEnvelope, ex(j(peer.replicaDir, "vault-envelope.enc")), readReplicaState(peer.replicaDir)?.pendingVaultEnvelope],
       [true, true, true],
     );
+    await rej(peer.syncForHandover(svc.currentGeneration), /密钥库已锁定/);
 
     c.s.keyStore.locked = false;
     writeJson(c.s.paths.clusterTransitionPath, {
@@ -987,6 +988,71 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
 });
 
 describe("3-node multi-hub warm-standby failover, pre-start fence, and zero-loss failback", () => {
+  it("automatically returns after a crash and temporary host restart, waiting for idle without a desktop request", async () => {
+    const { a, b, locA, cfgB } = await setupThree(["Original", "Temporary", "Client"], 300);
+    is((await locA.post(`${DEVS}/${cfgB.deviceId}/standby`, { enabled: true })).status, 200);
+    await waitSynced(locA, cfgB.deviceId);
+    await a.stop();
+    const locB = locApi(b.port);
+    has([200, 202], (await locB.post(`${DEVS}/promote`, {})).status);
+    await waitPrimary(b.port, 2);
+    await b.startAsHub();
+    const fence = await runPreStartFence(a.paths, { defaultRootDir: a.wsDir });
+    if (fence.action !== "start_peer") throw new Error("Expected returning host to be fenced");
+    const hub = b.hub!;
+    const busy = vi.spyOn(hub, "inspectActiveWorkForHandover").mockResolvedValue({
+      busy: true, activeTurns: 1, activeTickets: 0, activeVoiceCalls: 0, activeSettingsTurns: 0, activeMediaJobs: 0,
+    });
+    const abort = vi.spyOn(hub, "abortActiveWorkForHandover");
+    await a.startAsPeer(fence.peerConfig);
+    await a.peer!.ready;
+    await waitSynced(locB, fence.peerConfig.deviceId);
+    await poll(async () => busy.mock.calls.length > 0, 5_000);
+    is(abort.mock.calls.length, 0);
+    is(hub.isHandoverBarrierActive, false);
+    const created = await locB.post<{ id: string }>("/api/topics", { title: "Written while busy" });
+    const file = saveTxt(hub, "during-failover.txt", "return this file", cfgB.deviceId);
+    // Lose the signed decision once after it was durably recorded. The
+    // returning machine must not trust an unsigned response or open a writer.
+    const fetch = globalThis.fetch;
+    let receipts = 0;
+    let reserved = false;
+    const demote = vi.spyOn(b.roles, "demoteToPeer");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const r = await fetch(url, init);
+      if (String(url).endsWith("/api/cluster/sync/failback-commit") && r.ok) {
+        receipts++;
+        if (receipts === 1) {
+          reserved = hub.isHandoverBarrierActive && readPeerConfig(b.paths.peerConfigPath)?.cluster?.epoch === 3;
+          await r.body?.cancel();
+          return Response.json({ committed: init?.body });
+        }
+      }
+      return r;
+    });
+    busy.mockRestore();
+    await waitPrimary(a.port, 3);
+    eq([receipts, reserved, demote.mock.calls.length], [2, true, 1]);
+    is((await a.hub!.listTopics()).some(t => t.id === created.data.id), true);
+    is(rd(a.hub!.uploads.getUpload(file.id)!.filePath), "return this file");
+    await waitSynced(locA, cfgB.deviceId);
+    is(abort.mock.calls.length, 0);
+  }, 45_000);
+
+  it("leaves a planned move in place and keeps manual return available", async () => {
+    const { a, b, locA, cfgB } = await setupThree(["Home", "Planned", "Viewer"], 250);
+    is((await locA.post(`${DEVS}/${cfgB.deviceId}/standby`, { enabled: true })).status, 200);
+    await waitSynced(locA, cfgB.deviceId);
+    has([200, 202], (await locA.post("/api/cluster/handover", { targetNodeId: cfgB.deviceId })).status);
+    await waitPrimary(b.port, 2);
+    const locB = locApi(b.port);
+    const original = readPeerConfig(a.paths.peerConfigPath)!.deviceId;
+    await waitSynced(locB, original);
+    await new Promise(r => setTimeout(r, 900));
+    const status = await locB.get<ClusterLocalStatusView>(`${DEVS}/cluster-status`);
+    eq([status.data.role, status.data.epoch, status.data.failbackOffer?.preferredPrimaryNodeId], ["primary", 2, original]);
+  }, 45_000);
+
   it("runs full lifecycle: standby grant, sync, crash failover, fence demote, handover, revoke wipe", async () => {
     const { ip, a, b, locA, lanA, cfgB, cfgC } = await setupThree(["MacMini", "MacBook", "Workstation"]);
     const topicA = await locA.post<{ id: string }>("/api/topics", { title: "集群容灾验证会话" });
@@ -1037,12 +1103,10 @@ describe("3-node multi-hub warm-standby failover, pre-start fence, and zero-loss
     await a.startAsPeer(fence.peerConfig);
     await a.peer!.ready;
 
-    const failback = await poll(async () => {
-      const r = await locB.get<ClusterLocalStatusView>(`${DEVS}/cluster-status`);
-      return r.ok && r.data.failbackOffer?.ready ? r.data : false;
-    });
-    const prefId = readPeerConfig(a.paths.peerConfigPath)?.deviceId;
-    is(failback.failbackOffer?.preferredPrimaryNodeId, prefId);
+    const prefId = fence.peerConfig.deviceId;
+    await waitSynced(locB, prefId);
+    const failback = await locB.get<ClusterLocalStatusView>(`${DEVS}/cluster-status`);
+    is(failback.data.failbackOffer, undefined);
 
     has([200, 202], (await locB.post("/api/cluster/handover", { targetNodeId: prefId })).status);
     await waitPrimary(a.port, 3);
@@ -1067,6 +1131,8 @@ describe("3-node multi-hub warm-standby failover, pre-start fence, and zero-loss
     a.hub!.beginHandoverBarrier(10_000);
     const blocked = await locA.post<{ code?: string }>("/api/topics", { title: "blocked-during-handover" });
     eq([blocked.status, blocked.data.code], [503, "cluster_handover_in_progress"]);
+    const pairing = await locA.post<{ code?: string }>(`${DEVS}/pair`, {}, { token: null });
+    eq([pairing.status, pairing.data.code], [503, "cluster_handover_in_progress"]);
     a.hub!.releaseHandoverBarrier();
     eq([
       (await locA.post("/api/topics", { title: "restored-after-rollback" })).ok,

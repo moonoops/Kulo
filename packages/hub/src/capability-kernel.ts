@@ -5,6 +5,7 @@ import { canonicalFingerprint } from "./capability-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
 import type { DeviceAlertPermit, PrepareDeviceAlert } from "./device-alert.js";
 import type { KuloSearch } from "./search.js";
+import type { SkillRuntimeContext } from "./skill-runtime.js";
 import type { KuloSkills, ProjectableSkillBundle } from "./skills.js";
 import { validatePublicWebUrl } from "./web-content.js";
 
@@ -13,6 +14,8 @@ const DESKTOP_RO = new Set(["status", "snapshot", "close"]);
 const ANDROID_ACT_SET = new Set<string>(P.ANDROID_ACTIONS);
 const FORBIDDEN = new Set(["__proto__", "prototype", "constructor"]);
 const SKILL_MGMT_ACTIONS = new Set(["import", "enable", "disable", "update", "rollback", "remove"]);
+const publicSkill = ({ id, name, description, version, scope }: P.SkillRecord) =>
+  compact({ id, name, description, version, scope });
 const PRESENT_METHOD_MAP = {
   ui_show: "uiShow", ui_update: "uiUpdate", diagram: "diagram", publish_asset: "publishAsset",
   inspect_asset: "inspectAsset", synthesize_speech: "synthesizeSpeech", generate_image: "generateImage",
@@ -40,11 +43,8 @@ export interface CapabilityCallContext {
   androidCalls?: AndroidCalls; assertScope?: () => Promise<void>;
   executionMode?: P.ExecutionTrustMode; signal?: AbortSignal; callId?: string; desktopSessionId?: string;
   browserSessionId?: string;
-  skillRuntime?: {
-    platform?: string; capabilities: readonly string[]; reactWorkspace?: boolean;
-    executionDomain?: "computer" | "android"; mediaKinds?: readonly P.MediaKind[];
-    androidAvailable?: boolean; customizationEnabled?: boolean;
-  };
+  skillRuntime?: SkillRuntimeContext;
+  scopedChat?: boolean;
 }
 export interface CapabilityHandoffCardInput {
   ctx: CapabilityCallContext; target: P.ComputerUseTool; profileRef?: string;
@@ -52,7 +52,7 @@ export interface CapabilityHandoffCardInput {
 }
 export interface CapabilityHandoffCardResult { requestId?: string; cardId?: string; expiresAt?: number }
 export interface DesktopComputerUsePort {
-  execute(envId: string, request: P.ComputerUseRequest, signal?: AbortSignal): Promise<P.ComputerUseResult>;
+  execute(envId: string, request: P.ComputerUseRequest, signal?: AbortSignal, ctx?: CapabilityCallContext): Promise<P.ComputerUseResult>;
   isEnabled?: () => boolean; defaultEnvId?: () => string | undefined;
   onHandoff?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
 }
@@ -97,7 +97,6 @@ export interface LivingSummaryReadInput {
 export interface CapabilityKernelDeps {
   browserPool?: SharedBrowserPool; isBrowserEnabled?: () => boolean;
   resolveBrowserPool?: (ctx: CapabilityCallContext) => SharedBrowserPool;
-  browserSessionExecute?: (envId: string, request: P.ComputerUseRequest, ctx: CapabilityCallContext) => Promise<P.ComputerUseResult>;
   onHandoffCard?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
   computerUse?: DesktopComputerUsePort; defaultEnvId?: () => string | undefined;
   android?: AndroidCapabilityPort;
@@ -123,6 +122,14 @@ export interface CapabilityKernel {
   livingSummary(ctx: CapabilityCallContext, args: Record<string, unknown>): Promise<unknown>;
 }
 
+/** Native projection and MCP materialization must expose the same verified versions. */
+export async function workerSkillBundles(skills: NonNullable<CapabilityKernelDeps["skills"]>, runtime?: SkillRuntimeContext) {
+  if (!skills.catalog || !skills.listProjectableSkillBundles) return [];
+  const bundles = await skills.listProjectableSkillBundles();
+  const versions = new Map((await skills.catalog("worker", runtime)).map(s => [s.id, s.version]));
+  return bundles.filter(b => versions.get(b.id) === b.digest);
+}
+
 export class CapabilityKernelError extends Error {
   constructor(readonly code: string, message: string) { super(message); this.name = "CapabilityKernelError"; }
 }
@@ -140,7 +147,7 @@ const toJson = <T>(v: T): unknown => (v === undefined ? null : JSON.parse(JSON.s
 const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const ownerIdFor = (ctx: CapabilityCallContext) =>
   ctx.ownerId?.trim() || (ctx.ticketId ? `ticket:${ctx.ticketId}` : `main:${ctx.conversationId ?? 0}`);
-const desktopSessionId = (ctx: CapabilityCallContext) =>
+export const resolveDesktopSessionId = (ctx: CapabilityCallContext) => ctx.desktopSessionId ??
   `kulo-${sha(`${ctx.ticketId ?? `main:${ctx.conversationId ?? 0}`}:${ctx.conversationId ?? 0}:${ctx.runEpoch ?? 1}`).slice(0, 32)}`;
 
 export function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
@@ -223,7 +230,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
     input: { reason: string; url?: string; app?: string; profileRef?: string; cardId?: string },
   ) => {
     const ownerId = ownerIdFor(ctx);
-    const pool = deps.resolveBrowserPool?.(ctx) ?? deps.browserPool;
+    const pool = target === "browser" && !ctx.browserSessionId ? deps.resolveBrowserPool?.(ctx) ?? deps.browserPool : undefined;
     // SharedBrowserPool.beginHandoff defaults profileRef to "default" as const, narrowing its inferred parameter type.
     const handoff = target === "browser" && !ctx.browserSessionId
       ? pool!.beginHandoff(ownerId, input.profileRef as "default" | undefined, compact({ reason: input.reason, url: input.url, cardId: input.cardId }))
@@ -242,21 +249,25 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
 
   return {
     async browser(ctx, rawArgs) {
-      const pool = reqPort(deps.resolveBrowserPool?.(ctx) ?? deps.browserPool, "浏览器池未启用。");
       if (deps.isBrowserEnabled && !deps.isBrowserEnabled()) fail("capability_disabled", "浏览器操控已关闭，请在设置中开启。");
+      if (ctx.skillRuntime && !ctx.skillRuntime.capabilities.includes("agent-browser")) fail("capability_disabled", "当前设备未授权浏览器操控。");
       const args = assertSafeObject(rawArgs, "browser args"), action = reqStr(args.action, "action");
       const ownerId = ownerIdFor(ctx), profileRef = optStr(args.profile_ref ?? args.profileRef);
+      const pool = () => {
+        if (ctx.browserSessionId) fail("capability_forbidden", "独立浏览器会话不能操作共享租约。");
+        return reqPort(deps.resolveBrowserPool?.(ctx) ?? deps.browserPool, "浏览器池未启用。");
+      };
 
-      if (action === "acquire") return toJson({ lease: pool.acquire(ownerId, profileRef) });
-      if (action === "release") return toJson({ released: pool.release(ownerId, profileRef), profileRef: profileRef ?? "default" });
+      if (action === "acquire") return toJson({ lease: pool().acquire(ownerId, profileRef) });
+      if (action === "release") return toJson({ released: pool().release(ownerId, profileRef), profileRef: profileRef ?? "default" });
       if (action === "transfer") {
         if (ctx.readOnly) fail("capability_readonly", "只读模式下禁止转移浏览器租约。");
-        return toJson({ lease: pool.transfer(optStr(args.from_owner_id ?? args.fromOwnerId) ?? ownerId, reqStr(args.to_owner_id ?? args.toOwnerId, "to_owner_id"), profileRef) });
+        return toJson({ lease: pool().transfer(optStr(args.from_owner_id ?? args.fromOwnerId) ?? ownerId, reqStr(args.to_owner_id ?? args.toOwnerId, "to_owner_id"), profileRef) });
       }
       if (action === "complete_handoff") {
         if (ctx.readOnly) fail("capability_readonly", "只读模式下禁止完成人工接管。");
         const outcome = isRecord(args.outcome) ? args.outcome : optStr(args.outcome);
-        return toJson({ lease: pool.completeHandoff(reqStr(args.resume_token ?? args.resumeToken, "resume_token"), outcome as never) });
+        return toJson({ lease: pool().completeHandoff(reqStr(args.resume_token ?? args.resumeToken, "resume_token"), outcome as never) });
       }
       const steps = action === "batch" ? normalizeBrowserSteps(args.steps) : undefined;
       if (ctx.readOnly && !BROWSER_RO.has(action)) {
@@ -284,9 +295,9 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         steps, executionMode: ctx.executionMode,
       });
       if (!P.isComputerUseRequest(baseReq)) fail("invalid_arguments", "浏览器操作参数无效。");
-      const res = ctx.browserSessionId && deps.browserSessionExecute
-        ? await deps.browserSessionExecute(ctx.envId ?? deps.computerUse?.defaultEnvId?.() ?? deps.defaultEnvId?.() ?? "local", baseReq, ctx)
-        : await pool.execute(ownerId, compact({ ...baseReq, sessionId: undefined, profileRef }) as never, ctx.signal);
+      const res = ctx.browserSessionId
+        ? await reqPort(deps.computerUse, "浏览器会话未启用。").execute(reqPort(ctx.envId, "缺少浏览器设备。"), baseReq, ctx.signal, ctx)
+        : await pool().execute(ownerId, compact({ ...baseReq, sessionId: undefined, profileRef }) as never, ctx.signal);
       if (!ctx.readOnly && isRecord(res.data) && (res.data.handoffRequired === true || res.data.requiresHandoff === true || res.data.needsHuman === true)) {
         return triggerHandoff("browser", ctx, {
           reason: optStr(res.data.handoffReason ?? res.data.reason) ?? "页面需要人工完成验证或登录。",
@@ -299,6 +310,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
     async desktop(ctx, rawArgs) {
       const cu = reqPort(deps.computerUse, "桌面控制能力未启用。");
       if (cu.isEnabled && !cu.isEnabled()) fail("capability_disabled", "桌面操控已关闭，请在设置中开启。");
+      if (ctx.skillRuntime && !ctx.skillRuntime.capabilities.includes("agent-desktop")) fail("capability_disabled", "当前设备未授权桌面操控。");
       const args = assertSafeObject(rawArgs, "desktop args"), action = reqStr(args.action, "action");
       if (action === "permissions" || action === "permission-guide") fail("capability_forbidden", "系统权限须由用户在设置中检查和授权。");
       if (ctx.readOnly && !DESKTOP_RO.has(action)) fail("capability_readonly", "当前角色只读，仅允许执行桌面只读观察操作。");
@@ -312,14 +324,14 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       if (!envId) fail("capability_unavailable", "桌面控制缺少可用设备 envId。");
       const request = compact({
         tool: "desktop" as const, action,
-        sessionId: action === "status" ? undefined : (ctx.desktopSessionId ?? desktopSessionId(ctx)),
+        sessionId: action === "status" ? undefined : resolveDesktopSessionId(ctx),
         app: optStr(args.app), ref: optStr(args.ref),
         text: typeof args.text === "string" ? args.text : undefined,
         direction: optStr(args.direction), amount: optNum(args.amount),
         timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs), executionMode: ctx.executionMode,
       });
       if (!P.isComputerUseRequest(request)) fail("invalid_arguments", "桌面操作参数无效。");
-      return toJson({ envId, ...(await cu.execute(envId, request, ctx.signal)) });
+      return toJson({ envId, ...(await cu.execute(envId, request, ctx.signal, ctx)) });
     },
 
     async android(ctx, rawArgs) {
@@ -438,36 +450,42 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       const skills = reqPort(deps.skills, "Skill 服务未启用。");
       const args = assertSafeObject(rawArgs, "skill args"), action = reqStr(args.action, "action");
       const audience: P.SkillAudience = ctx.audience ?? (ctx.ticketId ? "worker" : "chat");
+      const limited = !!(ctx.scopedChat || ctx.ticketId);
+      if (ctx.scopedChat && !["list", "read", "inspect"].includes(action)) {
+        fail("capability_forbidden", "当前会话只能查看适用的技能。");
+      }
       if (action === "list") {
         const snap = await skills.snapshot();
-        const items = ctx.ticketId && skills.catalog
-          ? await skills.catalog(audience, ctx.skillRuntime as never)
-          : ctx.ticketId ? snap.skills.filter((s) => s.enabled && s.audiences.includes(audience)) : snap.skills;
+        const items = limited && skills.catalog
+          ? await skills.catalog(audience, ctx.skillRuntime)
+          : limited ? snap.skills.filter((s) => s.enabled && s.audiences.includes(audience)) : snap.skills;
         const scopeFilter = optStr(args.scope);
-        return toJson({ revision: snap.revision, skills: scopeFilter ? items.filter((s) => s.scope === scopeFilter) : items });
+        const selected = scopeFilter ? items.filter((s) => s.scope === scopeFilter) : items;
+        return toJson({ revision: snap.revision, skills: limited ? selected.map(publicSkill) : selected });
       }
       if (action === "read") {
         const id = reqStr(args.id, "id"), resource = optStr(args.resource) ?? "SKILL.md", version = optStr(args.version);
-        const content = await skills.read(id, resource, audience, version, ctx.skillRuntime as never);
-        const resources = skills.resources && resource === "SKILL.md"
-          ? await skills.resources(id, audience, version, ctx.skillRuntime as never).catch(() => undefined) : undefined;
+        const content = await skills.read(id, resource, audience, version, ctx.skillRuntime);
+        const resources = !ctx.scopedChat && skills.resources && resource === "SKILL.md"
+          ? await skills.resources(id, audience, version, ctx.skillRuntime).catch(() => undefined) : undefined;
         return toJson(compact({ id, resource, version, content, resources }));
       }
       if (action === "inspect") {
         const id = reqStr(args.id, "id"), version = optStr(args.version);
         const skill = skills.describe
-          ? await skills.describe(id, audience, version, ctx.skillRuntime as never)
+          ? await skills.describe(id, audience, version, ctx.skillRuntime)
           : (await skills.snapshot()).skills.find((s) => s.id === id);
-        if (!skill) fail("skill_not_found", `Skill '${id}' 不存在。`);
-        const resources = skills.resources ? await skills.resources(id, audience, version, ctx.skillRuntime as never) : undefined;
-        return toJson(compact({ skill, resources }));
+        if (!skill || (limited && (!skill.enabled || !skill.audiences.includes(audience)))) fail("skill_not_found", `Skill '${id}' 不存在。`);
+        const resources = !ctx.scopedChat && skills.resources ? await skills.resources(id, audience, version, ctx.skillRuntime) : undefined;
+        return toJson(compact({ skill: limited ? publicSkill(skill) : skill, resources }));
       }
       if (action === "list_bundles" || action === "materialize") {
         const id = optStr(args.id);
         if (action === "materialize" && deps.materializeSkill) return toJson(await deps.materializeSkill(ctx, compact({ id })));
-        const bundles: ProjectableSkillBundle[] = skills.listProjectableSkillBundles ? await skills.listProjectableSkillBundles() : [];
+        const bundles: ProjectableSkillBundle[] = ctx.ticketId
+          ? await workerSkillBundles(skills, ctx.skillRuntime) : await skills.listProjectableSkillBundles?.() ?? [];
         if (action === "materialize" && id) {
-          const content = await skills.read(id, "SKILL.md", audience, optStr(args.version), ctx.skillRuntime as never);
+          const content = await skills.read(id, "SKILL.md", audience, optStr(args.version), ctx.skillRuntime);
           return toJson({ id, bundle: bundles.find((b) => b.id === id) ?? null, content });
         }
         return toJson({ bundles: id ? bundles.filter((b) => b.id === id) : bundles });

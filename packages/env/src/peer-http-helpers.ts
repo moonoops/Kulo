@@ -183,16 +183,19 @@ export function offlineDeviceView(
     id: devId, name: cfg.name, kind: "reverse-ws", status, rootDir: cfg.rootDir,
     info, clusterRole: "peer", ...(cap !== undefined && { warmStandbyCapable: cap }),
   });
-  const mkSync = (state: ClusterSyncStatus["state"], syncedAt?: number, syncedGeneration?: number, error?: string): ClusterSyncStatus =>
-    ({ state, syncedAt, syncedGeneration, ...(error && { error }) });
   const devices: InterconnectedDevice[] = cl ? cl.hubs.map((h) => {
     const self = h.nodeId === devId, seen = o.obs.get(h.nodeId), ss = seen?.status;
+    const online = self || Boolean(seen && Date.now() - seen.observedAt < 30_000);
     const ds = self && o.standby ? o.sync
-      : ss?.syncState ? mkSync(ss.syncState, ss.syncedAt, ss.syncedGeneration)
-      : h.syncState ? mkSync(h.syncState, h.lastSyncedAt, h.syncedGeneration, h.syncError) : undefined;
+      : ss?.syncState ? {
+        state: ss.syncState, syncedAt: ss.syncedAt, syncedGeneration: ss.syncedGeneration,
+        canPromote: online && ss.canPromote === true && !ss.handoverInProgress && ss.role === "standby" &&
+          ss.nodeId === h.nodeId && ss.hubId === cl.hubId && ss.epoch === cl.epoch && ss.primaryNodeId === cl.primaryNodeId,
+      }
+      : h.syncState ? { state: h.syncState, syncedAt: h.lastSyncedAt, syncedGeneration: h.syncedGeneration, error: h.syncError } : undefined;
     return {
       id: h.nodeId, name: h.name, kind: h.role === "primary" ? "local" : "reverse-ws",
-      status: self || (seen && Date.now() - seen.observedAt < 30_000) ? "online" : "offline",
+      status: online ? "online" : "offline",
       ...(!self && seen && { lastSeenAt: seen.observedAt }),
       rootDir: self ? cfg.rootDir : "", ...(self && { info }),
       clusterRole: h.role, isPreferredPrimary: h.nodeId === cl.preferredPrimaryNodeId, warmStandbyCapable: true, ...(ds && { syncStatus: ds }),

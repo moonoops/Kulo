@@ -1,0 +1,21 @@
+.kulo-artifact-header {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  column-gap: var(--kulo-space-2); padding: 5px var(--kulo-space-2) 5px var(--kulo-space-3);
+  width: 100%; min-width: 0;
+}
+.kulo-file-identity, .kulo-file-name, .kulo-file-inspect, .kulo-artifact-actions { display: flex; align-items: center; min-width: 0; }
+.kulo-file-identity, .kulo-file-inspect { gap: var(--kulo-space-2); }
+.kulo-file-identity .kulo-file-inspect { min-width: 0; max-width: 100%; padding-inline: 0; flex-shrink: 1; justify-content: flex-start; }
+.kulo-file-name { overflow: hidden; white-space: nowrap; }
+.kulo-file-extension { flex: none; }
+.kulo-file-size { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.kulo-artifact-actions { flex: none; justify-content: flex-end; gap: 2px; }
+.kulo-artifact-header > .kulo-artifact-error { grid-column: 1 / -1; }
+@container (max-width: 410px) {
+  .kulo-artifact-header { padding-inline: var(--kulo-space-2) var(--kulo-space-1); column-gap: var(--kulo-space-1); }
+  .kulo-file-identity, .kulo-file-inspect { gap: var(--kulo-space-1); }
+  .kulo-artifact-actions { gap: 0; }
+}
+@media (pointer: coarse) {
+  .kulo-artifact-actions .button, .kulo-file-inspect { min-height: 44px; min-width: 44px; }
+}

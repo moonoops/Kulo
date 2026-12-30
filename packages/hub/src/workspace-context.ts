@@ -6,6 +6,7 @@ import { AssistantEntry, UserEntry, type EntryRecord, type LiveState } from "@ea
 import * as P from "@kulo/protocol";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
+import { scopedExecutionTool } from "./execution-capabilities.js";
 import { CoordinatorEventEntry, type KuloDurableState, WorkerRelayEntry } from "./state.js";
 import { sharedWorkspacePreferences, workspacePrivateNotes, workspaceReceiptText, workspaceWorkingMemory } from "./workspace-memory-projection.js";
 import { assertWorkspaceVoiceEnabled, isSystemSpecialist, isWorkspaceAgentEnabled, specialistPrompt } from "./workspace-system-agents.js";
@@ -164,9 +165,9 @@ export function workspaceProjectAllowed(t: P.TopicSummary | undefined, project?:
 const connectionTools = ["kulo_connections", "kulo_connection_use"];
 const scopedTools = new Set([
   ...connectionTools,
-  "web_search", "web_fetch", "kulo_tool_output_read", "kulo_history_search", "kulo_history_read", "kulo_expression",
+  "kulo_tool_output_read", "kulo_history_search", "kulo_history_read", "kulo_expression",
   "kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset",
-  "kulo_web", "kulo_present", "kulo_memory", "kulo_publish_asset",
+  "kulo_present", "kulo_memory", "kulo_publish_asset",
 ]);
 const projectTools = new Set([
   "read", "write", "edit", "kulo_task_board", "kulo_inspect_staged_diff", "kulo_apply_staged_changes",
@@ -200,7 +201,7 @@ export function workspaceToolAllowed(name: string, hasProjects: boolean, topic?:
   if (name === "kulo_customization") return direct === "evolver";
   if (planTools.has(name) || name === "kulo_schedule") return direct === "orchestrator" || topic?.id === "root";
   if (workTools.has(name)) return !isSystemSpecialist(direct ?? speakerId);
-  return scopedTools.has(name) || (hasProjects && projectTools.has(name));
+  return scopedExecutionTool(name, direct) || scopedTools.has(name) || (hasProjects && projectTools.has(name));
 }
 export function workspaceTools<T extends { name: string }>(t: P.TopicSummary | undefined, tools: T[]): T[] {
   if (t?.id === "root") return tools.filter(tool => tool.name !== "kulo_watch");
@@ -208,8 +209,8 @@ export function workspaceTools<T extends { name: string }>(t: P.TopicSummary | u
   return tools.filter(tool => workspaceToolAllowed(tool.name, !!(t.projectId || t.collaboration?.directories?.length), t));
 }
 
-// Scoped conversations cannot load arbitrary deferred tools through tool_search.
-// Pin only tools the current runtime actually offers to this conversation.
+// Discovery is scoped to the already authorized tools. Pin only those needed
+// immediately, including for specialists without discovery.
 export function workspacePreloads(t: P.TopicSummary | undefined): ReadonlySet<string> {
   const c = t?.collaboration;
   if (!c || t?.id === "root") return new Set();

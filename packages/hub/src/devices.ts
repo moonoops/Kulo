@@ -18,6 +18,13 @@ const NATIVE = "native-device";
 const OBSERVATION_INTERVAL_MS = 60_000;
 const TOO_MANY = "待接入设备过多，请先取消未使用的接入。";
 const INV_BAD = "device_invitation_invalid";
+interface ClusterBootstrap {
+  nodeId: string; standbyPublicKey: string; identityPublicKey: string; listenPort?: number;
+}
+interface StandbyHostBootstrap extends ClusterBootstrap { listenPort: number; origin: string }
+interface SshStandbyCandidate {
+  standbyPublicKey: string; identityPublicKey: string; listenPort: number; envToken: string;
+}
 const liveMobile = (i: MP.StoredMobileInvitation, now: number) => now < (i.binding?.recoveryExpiresAt ?? i.expiresAt);
 function mobileInput<T>(fn: () => T): T {
   try { return fn(); } catch (e) { if (e instanceof MP.MobilePairingValidationError) H.devErr(e.message, e.status, e.code); throw e; }
@@ -39,7 +46,7 @@ export class DeviceInterconnectionManager {
     (id) => this.isPersonalClient(id) ? this.hubId : undefined,
     (id, closing) => this.#observeMobile(id, closing),
   );
-  isPersonalClient(id: string) { return this.isLocalPrincipal(id) || (this.isActivePairedPrincipal(id) && !this.isSshPrincipal(id)); }
+  isPersonalClient(id: string) { return !this.isSshPrincipal(id) && (this.isLocalPrincipal(id) || this.isActivePairedPrincipal(id)); }
 
   constructor(stateDir: string, env: EnvManager, legacyEnabled = false) {
     this.#file = path.join(stateDir, "devices.json");
@@ -62,6 +69,7 @@ export class DeviceInterconnectionManager {
   get clusterEpoch() { return this.#s.clusterEpoch ?? 1; }
   get primaryNodeId() { return this.#s.primaryNodeId ?? this.localNodeId; }
   get preferredPrimaryNodeId() { return this.#s.preferredPrimaryNodeId ?? this.primaryNodeId; }
+  get failoverFromNodeId() { return this.#s.failoverFromNodeId; }
   get identityPublicKey() { return this.#s.identityPublicKey; }
   get localMobileSpkiSHA256() { return this.#s.localNodeId ? this.getSelfDeviceRecord()?.mobileSpkiSHA256 : this.#s.mobileSpkiSHA256; }
   get savedMobileConnectorTransport(): { spkiSHA256: string; candidates: P.MobileConnectionCandidate[] } | undefined {
@@ -97,7 +105,11 @@ export class DeviceInterconnectionManager {
     return [this.#approvalSession, this.clusterEpoch, device.mobile.invitationId, device.pairedAt].join(".");
   }
   isMobilePrincipal(id: string) { return Boolean(this.#active(id)?.mobile); }
-  isSshPrincipal(id: string) { return this.#active(id)?.kind === "ssh"; }
+  // This predicate is used by access checks, including when a headless standby is now the primary.
+  isSshPrincipal(id: string) {
+    const d = this.isLocalPrincipal(id) ? this.getSelfDeviceRecord() : this.#active(id);
+    return !!d && CS.restrictedClusterDevice(d);
+  }
   #isStandby = (d: CS.StoredDevice) => Boolean(d.standby && this.#remote(d));
   hasRemoteStandbys() { return this.#s.devices.some(this.#isStandby); }
   listRemoteStandbys() { return this.#s.devices.filter(this.#isStandby).sort((a, b) => (a.standbyPriority ?? 999) - (b.standbyPriority ?? 999)); }
@@ -109,22 +121,25 @@ export class DeviceInterconnectionManager {
   getStandbySyncStatus(id: string) { const s = this.#syncs.get(id); return s && { ...s }; }
 
   findSshDevicesByConnectionId(cid: string) {
-    return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isCredentialDeviceSshRecord(d.ssh) && d.ssh.connectionId === cid).map(({ id, name }) => ({ id, name }));
+    return this.#s.devices.filter((d) => !this.isRevoked(d.id) && CS.sshConnectionBinding(d) === cid).map(({ id, name }) => ({ id, name }));
   }
   findSshDevicesByLocalHost(alias: string, sshSourceDeviceId?: string) {
     const source = sshSourceDeviceId !== undefined && this.isLocalPrincipal(sshSourceDeviceId) ? undefined : sshSourceDeviceId;
-    return this.#s.devices.filter((d) => !this.isRevoked(d.id) && d.ssh && isLocalConfigDeviceSshRecord(d.ssh)
-      && d.ssh.sshSourceDeviceId === source && d.ssh.sshConfigHost === alias).map(({ id, name }) => ({ id, name }));
+    return this.#s.devices.filter((d) => {
+      const host = CS.sshHostBinding(d);
+      return !this.isRevoked(d.id) && host && host.sshConfigHost === alias && host.sshSourceDeviceId === source;
+    }).map(({ id, name }) => ({ id, name }));
   }
   findSshResolvedHost(deviceId: string) {
     const d = this.#find(deviceId);
-    return d?.ssh && isLocalConfigDeviceSshRecord(d.ssh) ? d.ssh.resolvedHost : undefined;
+    return d && CS.sshHostBinding(d)?.resolvedHost;
   }
   hasMobileClients() {
     const now = Date.now();
     return this.#s.devices.some((d) => Boolean(d.pairedAt && d.mobile) && !this.isRevoked(d.id)) || Boolean(this.#s.mobileInvitations?.some((i) => liveMobile(i, now)));
   }
-  hasPairedComputers() { return this.#s.devices.some((d) => this.#remote(d) && !d.mobile && d.kind !== "ssh"); }
+  // The HTTPS connector serves direct headless peers too, regardless of their management rights.
+  hasPairedComputers() { return this.#s.devices.some((d) => this.#remote(d) && !d.mobile && d.kind === "reverse-ws"); }
   listMobileDeviceIds() { return this.enabled ? this.#s.devices.filter((d) => this.#remote(d) && d.mobile).map((d) => d.id) : []; }
   hasPendingComputerInvitations() { return this.enabled && [...this.#invites.values()].some((i) => i.expiresAt > Date.now()); }
   isLocalPublicAccessEnabled() { return CS.localPublicAccessConfig(this.#s)?.enabled === true; }
@@ -207,6 +222,12 @@ export class DeviceInterconnectionManager {
   }
   authenticateClient(token: string | undefined) { return this.#auth(token, "clientToken"); }
   authenticateEnv(token: string | undefined) { return this.#auth(token, "envToken"); }
+  authenticateRelayEnv(token: string | undefined) {
+    if (!this.enabled || !token || token.length > 8192) return;
+    // Only the relay can reconnect with the previous credential while the new host takes ownership.
+    return this.authenticateEnv(token) ?? this.#s.devices.find((d) => this.#remote(d) &&
+      d.sshStandbyUpgrade && H.equalSecret(token, d.sshStandbyUpgrade.previous.envToken))?.id;
+  }
 
   chatMessageSource(id: string): ChatMessageSource | undefined {
     if (this.isLocalPrincipal(id)) {
@@ -222,7 +243,7 @@ export class DeviceInterconnectionManager {
     return this.#s.localName ?? (local?.name && local.name !== `Local (${host})` ? local.name : host);
   }
 
-  ensureClusterBootstrap(i: { nodeId: string; standbyPublicKey: string; identityPublicKey: string; listenPort?: number }) {
+  #prepareClusterBootstrap(i: ClusterBootstrap) {
     if (!H.NODE_ID_RE.test(i.nodeId) || i.nodeId === "local") H.devErr("节点标识无效。");
     if (!H.BASE64URL_KEY_RE.test(i.standbyPublicKey) || !H.BASE64URL_KEY_RE.test(i.identityPublicKey)) H.devErr("集群节点密钥格式无效。");
     const s = { ...this.#s, devices: this.#s.devices.map((d) => (d.id === i.nodeId ? { ...d } : d)) };
@@ -239,7 +260,10 @@ export class DeviceInterconnectionManager {
       syncToken: self?.syncToken ?? H.secret(), standbyPublicKey: i.standbyPublicKey,
       identityPublicKey: i.identityPublicKey, ...(i.listenPort && { listenPort: i.listenPort }),
     };
-    if (!self) s.devices.push((self = compact({ id: i.nodeId, kind: "reverse-ws" as const, rootDir: envs.find((e) => e.kind === "local")?.rootDir ?? "", envToken: H.secret(), clientToken: H.secret(), standbyPriority: 0, ...shared })));
+    if (!self) s.devices.push((self = {
+      id: i.nodeId, kind: "reverse-ws", clusterManagementRole: "owner-interactive",
+      rootDir: envs.find(e => e.kind === "local")?.rootDir ?? "", envToken: H.secret(), clientToken: H.secret(), standbyPriority: 0, ...shared,
+    }));
     else Object.assign(self, shared);
     if (newlyBootstrapped) {
       if (s.localPublicAccess) self.publicAccess = s.localPublicAccess;
@@ -248,21 +272,94 @@ export class DeviceInterconnectionManager {
       delete s.localPublicAccess;
     }
     delete s.mobileSpkiSHA256; delete s.mobileDirectEndpoints;
+    return { s, selfRecord: self, newlyBootstrapped };
+  }
+
+  #commitClusterBootstrap(s: CS.DeviceState) {
     this.#commit(s);
-    this.#e.setLocalEnvId(i.nodeId); this.#e.setDeviceDisplayName(i.nodeId, displayName);
-    return { legacyLocalNodeId: s.legacyLocalNodeId!, selfRecord: self, newlyBootstrapped };
+    this.#e.setLocalEnvId(s.localNodeId!);
+    this.#e.setDeviceDisplayName(s.localNodeId!, s.localName);
+  }
+
+  ensureClusterBootstrap(i: ClusterBootstrap) {
+    const { s, selfRecord, newlyBootstrapped } = this.#prepareClusterBootstrap(i);
+    this.#commitClusterBootstrap(s);
+    return { legacyLocalNodeId: s.legacyLocalNodeId!, selfRecord, newlyBootstrapped };
+  }
+
+  // Called synchronously inside the Env handoff barrier. Only the caller may
+  // retire the old socket, install the new credential and publish the topology.
+  upgradeSshStandby(deviceId: string, operationId: string, candidate: SshStandbyCandidate, boot: StandbyHostBootstrap) {
+    const old = this.#active(deviceId);
+    if (!this.enabled || !old || old.kind !== "ssh" || old.standby || old.mobile ||
+        !(isCredentialDeviceSshRecord(old.ssh) || isLocalConfigDeviceSshRecord(old.ssh))) {
+      H.devErr("SSH 设备已断开或绑定已变更，请重新检查设备。", 409, "standby_ssh_binding_changed");
+    }
+    if (boot.nodeId === deviceId || (this.#s.localNodeId && boot.nodeId !== this.#s.localNodeId) ||
+        (!this.#s.localNodeId && this.#find(boot.nodeId)) ||
+        typeof operationId !== "string" || !H.NODE_ID_RE.test(operationId) || operationId === "local" || !H.isPort(candidate.listenPort) ||
+        ![candidate.standbyPublicKey, candidate.identityPublicKey, candidate.envToken].every((v) => typeof v === "string" && H.BASE64URL_KEY_RE.test(v)) ||
+        this.#s.devices.some(d => [d.envToken, d.clientToken, d.syncToken, d.sshStandbyUpgrade?.previous.envToken].includes(candidate.envToken))) {
+      H.devErr("备用主机交接信息无效。", 400, "standby_invalid_candidate");
+    }
+    const { s } = this.#prepareClusterBootstrap(boot);
+    const { ssh, pairingRecovery: _recovery, error: _error, ...preserved } = old;
+    const syncToken = H.secret();
+    const device: CS.StoredDevice = {
+      ...preserved, kind: "reverse-ws", clusterManagementRole: "headless-restricted", standby: true, syncToken,
+      standbyPriority: this.#nextPriority(deviceId), standbyPublicKey: candidate.standbyPublicKey,
+      identityPublicKey: candidate.identityPublicKey, listenPort: candidate.listenPort, envToken: candidate.envToken,
+      urls: H.resolveDeviceHubUrls(old.info?.ips ?? [], candidate.listenPort, old.urls),
+      ...(isCredentialDeviceSshRecord(ssh) ? { upgradedFromSshConnectionId: ssh.connectionId } : { upgradedFromSshHost: ssh }),
+      sshStandbyUpgrade: { operationId, previous: old },
+    };
+    s.devices = s.devices.map(d => d.id === deviceId ? device : d);
+    this.#commitClusterBootstrap(s);
+    this.#syncs.set(deviceId, { state: "pending" });
+    return { device, legacyLocalNodeId: s.legacyLocalNodeId!, syncToken };
+  }
+
+  getSshStandbyOperation(id: string) { return this.#active(id)?.sshStandbyUpgrade?.operationId; }
+  listSshStandbyOperations() {
+    return this.#s.devices.flatMap(d => d.sshStandbyUpgrade && this.#remote(d)
+      ? [{ deviceId: d.id, operationId: d.sshStandbyUpgrade.operationId }] : []);
+  }
+  getSshStandbyRollback(id: string, operationId: string) {
+    const op = this.#active(id)?.sshStandbyUpgrade;
+    return op && op.operationId === operationId ? structuredClone(op.previous) : undefined;
+  }
+  finalizeSshStandby(id: string, operationId: string) {
+    const op = this.#active(id)?.sshStandbyUpgrade;
+    if (!op || op.operationId !== operationId) return false;
+    this.#patch(id, ({ sshStandbyUpgrade: _op, ...d }) => d);
+    return true;
+  }
+  rollbackSshStandby(id: string, operationId: string) {
+    const prev = this.getSshStandbyRollback(id, operationId);
+    if (!prev) return false;
+    // Do not undo concurrent renames or public relay settings.
+    this.#patch(id, (d) => ({ ...prev, name: d.name, publicAccess: d.publicAccess, lastSeenAt: d.lastSeenAt }));
+    this.#syncs.delete(id);
+    this.#e.setDeviceCredential(id, prev.envToken);
+    return true;
+  }
+
+  #nextPriority(id: string) {
+    const prios = this.#s.devices.filter((x) => x.id !== id && x.id !== this.#s.localNodeId && x.standby).map((x) => x.standbyPriority ?? 1);
+    return prios.length ? Math.max(...prios) + 1 : 1;
   }
 
   setDeviceStandby(
     deviceId: string, enabled: boolean,
-    boot: { nodeId: string; standbyPublicKey: string; identityPublicKey: string; listenPort: number; origin: string },
+    boot: StandbyHostBootstrap,
   ): { device: CS.StoredDevice; topology: P.ClusterTopology; legacyLocalNodeId?: string; syncToken?: string } {
     if (!this.enabled) H.devErr("请先开启设备互联。", 409);
     if (this.isLocalPrincipal(deviceId)) H.devErr("当前主设备已是主机，无需设为备用主机。", 400);
     const d = this.#active(deviceId);
     if (!d) H.devErr("找不到已配对的设备。", 404);
     if (d.mobile) H.devErr("手机设备不能设为备用主机。", 400);
-    if (d.kind === "ssh") H.devErr("SSH 接入设备不支持设为备用主机。", 400);
+    if (d.kind === "ssh") H.devErr("请先在 SSH 设备菜单中选择「升级为备用主机」。", 409, "standby_upgrade_required");
+    if (d.sshStandbyUpgrade) H.devErr("备用主机正在交接，请稍后重试。", 409, "standby_upgrade_busy");
     let legacyLocalNodeId: string | undefined;
     if (enabled) {
       const env = this.#e.getEnvDescriptor(deviceId);
@@ -271,15 +368,15 @@ export class DeviceInterconnectionManager {
       const pubKey = env.standbyPublicKey ?? d.standbyPublicKey;
       if (!pubKey || !H.BASE64URL_KEY_RE.test(pubKey)) H.devErr("该设备尚未准备好同步密钥，请重启该设备的 Kulo 后重试。", 409, "standby_key_missing");
       legacyLocalNodeId = this.ensureClusterBootstrap(boot).legacyLocalNodeId;
-      const prios = this.#s.devices.filter((x) => x.id !== deviceId && x.id !== this.#s.localNodeId && x.standby).map((x) => x.standbyPriority ?? 1);
       Object.assign(d, compact({
-        standby: true, standbyPriority: d.standbyPriority && d.standbyPriority > 0 ? d.standbyPriority : (prios.length ? Math.max(...prios) + 1 : 1),
+        standby: true, standbyPriority: d.standbyPriority && d.standbyPriority > 0 ? d.standbyPriority : this.#nextPriority(deviceId),
         syncToken: d.syncToken ?? H.secret(), standbyPublicKey: pubKey, identityPublicKey: env.identityPublicKey,
         listenPort: env.listenPort, info: env.info && H.parseDeviceInfo(env.info),
       }));
       if (d.listenPort || d.urls) d.urls = H.resolveDeviceHubUrls(d.info?.ips ?? [], d.listenPort, d.urls);
       this.#syncs.set(deviceId, { state: "pending" });
     } else {
+      if (deviceId === this.#s.failoverFromNodeId) delete this.#s.failoverFromNodeId;
       d.standby = false; delete d.standbyPriority; delete d.syncToken; delete d.standbyPublicKey; this.#syncs.delete(deviceId);
     }
     this.#save();
@@ -305,6 +402,9 @@ export class DeviceInterconnectionManager {
     const pref = this.preferredPrimaryNodeId;
     if (!this.#s.localNodeId || pref === this.primaryNodeId) return;
     const rec = this.getStandbyRecord(pref), sync = rec && this.#e.getEnvDescriptor(pref)?.online ? this.#syncs.get(pref) : undefined;
+    // Only offer manual return on planned switches and older peers. "Later"
+    // would be misleading while the recovered host is scheduled to take over.
+    if (this.failoverFromNodeId && (pref !== this.failoverFromNodeId || sync?.canPromote !== undefined)) return;
     if (rec && sync?.state === "synced") return { preferredPrimaryNodeId: pref, preferredPrimaryName: rec.name, syncedAt: sync.syncedAt, ready: true };
   }
 
@@ -351,7 +451,10 @@ export class DeviceInterconnectionManager {
     const hubUrl = H.normalizedHubUrl(i.hubUrl, i.allowLoopback), id = randomUUID(), deviceId = `device-${randomBytes(8).toString("hex")}`;
     const token = H.secret(), expiresAt = Date.now() + 10 * 60_000, rootDir = i.rootDir === undefined || i.rootDir === "" ? "~/Kulo" : i.rootDir;
     if (!H.isSafePath(rootDir, /[\x00-\x1f]/)) H.devErr("工作目录无效。");
-    this.#s.devices.push({ id: deviceId, name: H.deviceName(i.name, "新设备"), kind: i.kind ?? "reverse-ws", rootDir, envToken: H.secret(), clientToken: H.secret() });
+    this.#s.devices.push({
+      id: deviceId, name: H.deviceName(i.name, "新设备"), kind: i.kind ?? "reverse-ws", rootDir, envToken: H.secret(), clientToken: H.secret(),
+      clusterManagementRole: i.kind === "ssh" ? "headless-restricted" : "owner-interactive",
+    });
     this.#invites.set(id, { deviceId, tokenHash: H.digest(token), hubUrl, expiresAt });
     this.#save();
     return { invitation: { id, deviceId, expiresAt, ...P.formatDeviceInstallerInstructions({ hubUrl, inviteToken: token }) }, inviteToken: token };
@@ -468,7 +571,8 @@ export class DeviceInterconnectionManager {
     const mobileInvitations = s.mobileInvitations?.filter((i) => i.deviceId !== id && (i.binding || i.companionDeviceId !== id));
     const legacyNames = s.legacyNames && { ...s.legacyNames };
     if (legacyNames) delete legacyNames[id];
-    this.#commit({ ...s, devices, revokedIds: [...new Set([...(s.revokedIds ?? []), id])], mobileInvitations, legacyNames });
+    this.#commit({ ...s, devices, failoverFromNodeId: s.failoverFromNodeId === id ? undefined : s.failoverFromNodeId,
+      revokedIds: [...new Set([...(s.revokedIds ?? []), id])], mobileInvitations, legacyNames });
     this.#syncs.delete(id);
     for (const [k, inv] of this.#invites) if (inv.deviceId === id) this.#invites.delete(k);
     this.mobilePresence.remove(id);
@@ -478,8 +582,12 @@ export class DeviceInterconnectionManager {
 
   recordSsh(record: DeviceSshRecord) {
     if (!H.isValidStoredDeviceSshRecord(record)) H.devErr("SSH 设备连接记录无效。");
-    if (!this.#find(record.deviceId)) H.devErr("SSH 设备配对记录不存在。", 404);
-    this.#patch(record.deviceId, d => ({ ...d, ssh: record }));
+    const device = this.#find(record.deviceId);
+    if (!device) H.devErr("SSH 设备配对记录不存在。", 404);
+    if (device.mobile || device.standby || device.upgradedFromSshConnectionId || device.upgradedFromSshHost) {
+      H.devErr("设备角色已变更，无法绑定 SSH。", 409, "standby_ssh_binding_changed");
+    }
+    this.#patch(record.deviceId, d => ({ ...d, kind: "ssh", ssh: record, clusterManagementRole: "headless-restricted" }));
   }
   setError(id: string, msg: string) { const d = this.#find(id); if (d) { d.error = msg; this.#save(); } }
   #observe(envs: P.EnvNodeDescriptor[]) { if (CS.observeDeviceHeartbeats(this.#s, envs)) this.#save(); }

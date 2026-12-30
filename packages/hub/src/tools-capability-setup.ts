@@ -430,6 +430,7 @@ async function recordSkillRead(id: string, api: ToolExecutionApi, ctx: Context) 
 
 export function createSkillToolsExtension(opts: SkillToolsOptions) {
   const renderSkills = async (api: PromptInput, ctx: Context) => {
+    if (api.agent.tools && !api.agent.tools.some(t => t.name === "kulo_skill_read")) return "";
     const audience = await opts.audience(api), rt = await skillRuntime(opts, audience, undefined, api, ctx);
     let skills = await opts.get().catalog(audience, rt);
     if (audience === "settings") {

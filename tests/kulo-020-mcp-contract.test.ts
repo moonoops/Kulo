@@ -131,12 +131,15 @@ afterEach(() => vi.restoreAllMocks());
 describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
   it("counts only enabled MCP argument failures, keeps their error format, and permits corrected calls", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
+    const onCorrection = vi.fn();
     const mcp = await startMainBrainMcp({
       runId: "run", taskId: "task", runEpoch: 1, cwd: useTempDir(), conversationId: 1, turnToken: "fixture",
-      enabledTools: ["kulo_dispatch", "kulo_memory"], handler,
+      enabledTools: ["kulo_dispatch", "kulo_memory"], handler, onCorrection,
     });
     registerCleanup(() => mcp.close());
-    const { call } = mcpClient(mcp.server.url, mcp.server.headers[0]!.value);
+    const { call, rpc } = mcpClient(mcp.server.url, mcp.server.headers[0]!.value);
+    const init = (await rpc("initialize")).body.result as { instructions: string };
+    expect(init.instructions).not.toMatch(/kulo_tasks|approve_permission|kulo_life|health_status/);
     for (let i = 1; i <= 13; i++) {
       const disabled = await call("kulo_tasks", { action: "stop" });
       expect(disabled.error?.code).toBe(-32602);
@@ -158,6 +161,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect(handler).not.toHaveBeenCalled();
     expect((await call("kulo_dispatch", { goal: "review" })).json).toEqual({ ok: true });
     expect(handler).toHaveBeenCalledTimes(1);
+    expect(onCorrection.mock.calls).toEqual(Array(12).fill(["kulo_memory", "history_search_missing_query"]));
   });
 
   it("treats only the exact empty history search cursor as a first page and preserves filters", async () => {
@@ -205,6 +209,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       s.externalClients = {
         "antigravity:local": {
           id: "antigravity:local", kind: "antigravity", envId: "local", executable: process.execPath,
+          // Exercise Kulo web through the MCP contract.
+          capabilityHints: { nativeWebSearch: false },
           models: [{ id: "gemini-4-neon", name: "Neon", isDefault: true }], verifiedAt: 1, updatedAt: 1,
         },
       };
@@ -303,6 +309,11 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     });
     registerCleanup(() => mbMcp.close());
     const cli = mcpClient(mbMcp.server.url, mbMcp.server.headers[0]!.value);
+    const init = (await cli.rpc("initialize")).body.result as { instructions: string };
+    expect(init.instructions).toContain("transfer(task_id,mode=supervisor|owner,member_id?)");
+    expect(init.instructions).toMatch(/\[KULO_EXTERNAL_PERMISSION\].*approve_permission/);
+    expect(init.instructions).toMatch(/\[KULO_HOST_ACTION_REQUEST\].*decide_host_action/);
+    expect(init.instructions).toContain("health_status for Apple Health and ha_status for Home Assistant");
     expect(await cli.list()).toEqual([...MAIN_BRAIN_MCP_TOOL_NAMES]);
 
     fetchSpy.mockResolvedValueOnce({ status: 200, text: "x".repeat(48000) + "END" } as never);
@@ -312,7 +323,15 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const read = "kulo_tool_output_read", reference = { archive_id: large.json.archive_id };
     expect((await cli.call(read, { ...reference, start_line: 201 })).json).toMatchObject({ status: "ok", text: expect.stringContaining("END") });
     expect((await cli.call(read, { tool_call_id: large.json.tool_call_id, start_line: 2, end_line: 2 })).json.text).toBe("x".repeat(240));
-    for (const args of [{}, { ...reference, tool_call_id: "ambiguous" }, { ...reference, max_bytes: 65537 }, { ...reference, conversation_id: 2 }]) {
+    for (const [args, correction] of [
+      [{}, "missing_output_id"],
+      [{ ...reference, tool_call_id: large.json.tool_call_id }, "multiple_output_ids"],
+    ] as const) {
+      expect((await cli.call(read, args)).result).toMatchObject({
+        isError: true, structuredContent: { code: "invalid_arguments", side_effect: false, correction },
+      });
+    }
+    for (const args of [{ ...reference, max_bytes: 65537 }, { ...reference, conversation_id: 2 }, { ...reference, file_path: "other" }]) {
       expect((await cli.call(read, args)).error?.code).toBe(-32602);
     }
 

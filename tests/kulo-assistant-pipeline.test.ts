@@ -82,7 +82,7 @@ import { bufferedTestStream, spyAmbientCompletion } from "./helpers/ambient-stre
 import { createTestVault, makeAssistantEvent, makeConnectorBatch,
   makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
-import { configureFauxBackground, createHubFixture, textTurn as txt,
+import { configureFauxBackground, createHubFixture, disableQuietHours, textTurn as txt,
   toolTurn as call } from "./helpers/hub-harness.js";
 import { connectWsClient, createMockHttpServer, listenServer,
   type TestWsClient } from "./helpers/net-ws-harness.js";
@@ -830,7 +830,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const harness = await Harness.open(new MemoryStorage(),
       { models: createModels(), registry: createRegistry() }, BG);
     await commitAsst(harness, (doc) => Object.assign(doc,
-      { enabled: true, homeAssistant: { enabled: true },
+      { enabled: true, homeAssistant: { enabled: true }, quietHours: { ...P.defaultQuietHours(), enabled: false },
       lark: { enabled: true, selectedProfiles: ["default"] } }));
     registerCleanup(() => harness.close(BG));
     const listItems = async () => selectActiveAssistantItems((await snapAsst(harness))?.items, Date.now());
@@ -972,6 +972,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
           : phase === 4 ? call("bash",
             { command: "echo user_ok" }) : txt("完成");}),
     ]), { wake: true, enableLocalEnv: true })).hub;
+    await disableQuietHours(hub);
     memberId = (await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: null })).id;
     const notes: P.MainSessionNotificationEvent[] = [];
     hub.subscribe({ onNotification: (e) => notes.push(e) });
@@ -1010,6 +1011,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const h2 = (await openAsstHub(mkFaux(Array.from({ length: 24 },
       () => () => txt("ok"))),
       { wake: true })).hub;
+    await disableQuietHours(h2);
     const n2: P.MainSessionNotificationEvent[] = [];
     h2.subscribe({ onNotification: (e) => n2.push(e) });
     const execWake = h2.assistantProactiveWake.executeWake.bind(h2.assistantProactiveWake);
@@ -1106,8 +1108,9 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     expect(created.activeSources).toBeTruthy();
 
     await h3.configureAssistantNotifications({ unmuteApp: LARK });
+    const utcTime = (minutes: number) => new Date(now + minutes * 60_000).toISOString().slice(11, 16);
     await h3.assistantWatchRules.setQuietHours({ enabled: true, mode: "strict", revision: 0,
-      start: "00:00", end: "23:59", timezone: "UTC" });
+      start: utcTime(-30), end: utcTime(30), timezone: "UTC" });
     const s3 = fastSorter(h3);
     const n3: P.MainSessionNotificationEvent[] = [];
     h3.subscribe({ onNotification: (e) => n3.push(e) });
@@ -1468,7 +1471,7 @@ describe("Home Assistant LAN security, curation, registries, automations, sentin
       baseUrl?: string } = { enabled: false };
     let allowAnnounce = async () => true;
     let prepareDeviceAlert: import("../packages/hub/src/device-alert.js").PrepareDeviceAlert | undefined;
-    let haNow = new Date("2026-11-21T14:00:00+08:00").getTime();
+    let haNow = new Date(2026, 10, 21, 14, 0).getTime();
     const ha = reg(new HomeAssistantService({vault: makeVault(dir, "ha-key"), canAnnounce: () => allowAnnounce(),
       get prepareDeviceAlert() { return prepareDeviceAlert; },
       ledger, stateDir: dir,

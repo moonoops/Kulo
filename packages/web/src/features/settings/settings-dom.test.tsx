@@ -38,6 +38,7 @@ afterEach(async () => {
 afterAll(() => dom.teardown());
 
 const lan = "http://192.168.1.10:7788", direct = "https://host.example:7790", relayUrl = "https://relay.example:7790";
+const secureLan = "https://192.168.1.10:7789";
 const pubOn = { enabled: true, port: 7790 };
 const primary = makeDevice({ id: "host", name: "主机 A", kind: "local", rootDir: "/host" });
 const relay = makeDevice({ id: "relay", name: "VPS", kind: "ssh", rootDir: "/relay", publicRelayCapable: true });
@@ -93,8 +94,7 @@ function mobileInvite(id: string, candidates: P.PeerConnectionEndpoint[] = endpo
   };
 }
 
-function cmdInvite(url: string) {
-  const pinned = url === direct || url === relayUrl;
+function cmdInvite(url: string, pinned = url === direct || url === relayUrl || url === secureLan) {
   const input = {
     hubUrl: url, inviteToken: "offline-fixture-invitation-token", ...(pinned && { spkiSHA256: "a".repeat(64) }),
   };
@@ -331,6 +331,30 @@ describe("PublicAccessModal & device management DOM", () => {
     danger.mockRestore();
   });
 
+  it("rejects unpinned LAN invitations from older hosts and regenerates a compact invitation", async () => {
+    const issue = seq(cmdInvite(secureLan, false), cmdInvite(secureLan));
+    const reqs = mockHttp({
+      "GET /api/mobile/connection": () => connView(endpoints),
+      "GET /api/mobile/push/config": () => offlinePush,
+      "GET /api/mobile/cloud/p2p/config": () => p2pOff,
+      "POST /api/mobile/invitations": () => mobileInvite("qr-lan"),
+      [invUrl("qr-lan")]: {},
+      "POST /api/devices/invitations": issue,
+      "DELETE /api/devices/invitations/computer": {},
+    });
+    await mount(<AddDeviceModal open view={devices([primary], { hubUrls: [secureLan, lan] })} onClose={vi.fn()} onRefresh={vi.fn()} />);
+    await click("运行命令", '[role="tab"]');
+    mo(reqs.find((r) => r.key === "POST /api/devices/invitations")?.body, { hubUrl: secureLan, requirePinned: true });
+    expect(alertEl(dlg()).textContent).toContain("缺少主机公钥指纹");
+    expect(find("复制命令", "button")).toBeUndefined();
+    expect(reqs.some((r) => r.key === "DELETE /api/devices/invitations/computer")).toBe(true);
+    await click("生成接入命令", "button", dlg());
+    expect(named("设备接入命令", "pre").textContent).toBe(cmdInvite(secureLan).joinInstruction);
+    await press(qa('button[aria-haspopup="listbox"]', dlg()).find((b) => b.textContent?.includes("已安装 Kulo"))!);
+    await click("Windows PowerShell", '[role="option"]', named("命令格式", '[role="listbox"]'));
+    expect(named("设备接入命令", "pre").textContent).toBe(cmdInvite(secureLan).windowsCommand);
+  });
+
   it("auto-generates command, pins address in More options, and picks local ~/.ssh hosts with inline trust & auth fallback", async () => {
     const mobileMocks = {
       "GET /api/mobile/connection": () => connView(endpoints),
@@ -341,15 +365,17 @@ describe("PublicAccessModal & device management DOM", () => {
     };
     const reqs = mockHttp({
       ...mobileMocks,
-      "POST /api/devices/invitations": (b?: Record<string, unknown>) => cmdInvite(String(b?.hubUrl ?? lan)),
+      "POST /api/devices/invitations": (b?: Record<string, unknown>) => cmdInvite(b?.hubUrl === lan && b.requirePinned ? secureLan : String(b?.hubUrl ?? lan)),
       "DELETE /api/devices/invitations/computer": {},
     });
     await mount(<AddDeviceModal open view={devices([directHost, publicRelay])} onClose={vi.fn()} onRefresh={vi.fn()} />);
     await click("运行命令", '[role="tab"]');
-    expect(reqs.some((r) => r.key === "POST /api/devices/invitations" && (r.body as Record<string, unknown>)?.hubUrl === lan)).toBe(true);
+    mo(reqs.find((r) => r.key === "POST /api/devices/invitations")?.body, { hubUrl: lan, requirePinned: true });
+    expect(named("设备接入命令", "pre").textContent).toBe(cmdInvite(secureLan).joinInstruction);
+    expect(dlg().textContent).toContain(secureLan);
     await click("更多选项", "button", dlg());
     const selects = qa('button[aria-haspopup="listbox"]', named("添加设备", '[role="dialog"]'));
-    await press(selects.find((b) => b.textContent?.includes(lan))!);
+    await press(selects.find((b) => b.textContent?.includes("192.168.1.10"))!);
     await click(`公网中继 · VPS · ${relayUrl}`, '[role="option"]', named("主机地址", '[role="listbox"]'));
     expect(reqs.some((r) => r.key === "POST /api/devices/invitations" && (r.body as Record<string, unknown>)?.hubUrl === relayUrl && (r.body as Record<string, unknown>)?.requirePinned === true)).toBe(true);
     const formats = qa('button[aria-haspopup="listbox"]', named("添加设备", '[role="dialog"]'));

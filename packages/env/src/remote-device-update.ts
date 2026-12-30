@@ -23,6 +23,7 @@ import {
   resolveHostUpdateTarget,
 } from "./release-updater.js";
 import { launchHeadlessRestarter } from "./headless-restart.js";
+import { headlessServiceName } from "./standby-unit.js";
 import { installHeadlessRuntimeRelease, readHeadlessLaunch } from "./release-apply.js";
 
 const execFileAsync = promisify(execFile);
@@ -46,7 +47,9 @@ export function detectRuntimeInstallMode(fromMetaUrl = import.meta.url): Detecte
   } catch {
     return { mode: "unknown" };
   }
-  for (let i = 0; i < 8; i += 1) {
+  // Node resolves the CLI symlink into app/node_modules/.pnpm/<pkg>/node_modules/@kulo/cli/dist.
+  // The signed release directory is the eighth parent of that dist directory.
+  for (let i = 0; i <= 8; i += 1) {
     const bundleMeta = path.join(cur, "runtime", "bundle.json");
     const appDir = path.join(cur, "app");
     if (existsSync(bundleMeta) && existsSync(appDir)) {
@@ -270,7 +273,7 @@ async function requestHeadlessRestart(opts: HeadlessRestartOptions, target: Awai
   const parentPid = opts.parentPid ?? process.pid;
   if (process.platform === "linux" && process.env.INVOCATION_ID) {
     // INVOCATION_ID can also belong to an unrelated unit. Do not restart another host.
-    const service = "kulo-host.service";
+    const service = headlessServiceName(opts.installRoot);
     const command = (args: string[]) => execFileAsync("systemctl", ["--user", ...args, service], { timeout: 10_000 });
     const owner = await command(["show", "--property=MainPID", "--value"]).catch(cause => {
       throw new Error("无法核对 Kulo 服务的进程，未提交重启。", { cause });

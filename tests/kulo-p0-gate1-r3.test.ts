@@ -484,7 +484,7 @@ describe("Astra Gate 1 R3 (#81) — All 8 Residual Counterexamples", () => {
 
   it("Row 11 (MF-10): preserves Apple Health one-shot reminders while AppleHealthService is in 'health_starting' and recovers them once health service finishes starting", async () => {
     const now = Date.now();
-    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => txt("ok") });
+    const { hub } = await createHubFixture({ quietHours: false, enableLocalEnv: false, respond: () => txt("ok") });
     const rootConv = hub.rootConversation, rootCid = Number(rootConv.id);
     const healthDir = useTempDir("row11-health-boot-");
 
@@ -990,7 +990,7 @@ describe("Astra Gate 1 R4 (#88) — All 5 Residual Counterexamples", () => {
     const wakeId = "wake-r4-row11-real-boot", recKey = proactiveDeliveryKey(wakeId, "root", 1);
 
     // Session 1: persist pending Apple Health proactive delivery + SQLite delivered event log, then close cleanly.
-    const fx1 = await createHubFixture({ config: { stateDir, identityDir }, enableLocalEnv: false, respond: () => txt("ok") });
+    const fx1 = await createHubFixture({ quietHours: false, config: { stateDir, identityDir }, enableLocalEnv: false, respond: () => txt("ok") });
     await fx1.hub.appleHealth.start(ownerCfg);
     const epoch = fx1.hub.appleHealth.getClearState().clearEpoch;
     const rootCid = Number(fx1.hub.rootConversation.id);

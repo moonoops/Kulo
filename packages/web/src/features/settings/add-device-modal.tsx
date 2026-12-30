@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Spinner, Tabs, toast } from "@heroui/react";
+import { parseStandaloneDeviceInvitation } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { AppModal, FoldSection, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
@@ -26,13 +27,13 @@ const statusRow = (label: string, right?: ReactNode) => (
 );
 
 type ModalState = {
-  mode: string; platform: string; hubUrl: string; customAddr: boolean; name: string; picker: SshPickerState; rootDir: string;
-  cancelling: boolean; p2pRev: number; inv?: P.DeviceInvitation; sshDevId?: string;
+  mode?: string; platform?: string; hubUrl: string; customAddr: boolean; name: string; picker: SshPickerState; rootDir: string;
+  cancelling: boolean; p2pRev: number; inv?: P.DeviceInvitation & { hubUrl: string }; sshDevId?: string;
   job?: P.DeviceSshOnboardingJob; mobileDevId?: string; busy?: string; error?: string;
   trustPrompt?: LocalSshTrustPrompt; authFallbackHost?: P.LocalSshConfigHost;
 };
 const initState = (view: P.DeviceInterconnectionView, hubUrl = ""): ModalState => ({
-  mode: "mobile", platform: "posix", hubUrl, customAddr: !hubUrl, name: "", picker: initialSshPicker(view), rootDir: "",
+  hubUrl, customAddr: !hubUrl, name: "", picker: initialSshPicker(view), rootDir: "",
   cancelling: false, p2pRev: 0,
 });
 const PANEL_CLS = "m-0 pt-4 kulo-form-stack";
@@ -42,10 +43,10 @@ const PRE_CLS = [
 ].join(" ");
 
 export function AddDeviceModal({
-  open, view, pollError, connections, connectionsLoading = false, connectionsError, onConnectionsRefresh, verifiedHubCredential,
+  open, reconnectSsh, view, pollError, connections, connectionsLoading = false, connectionsError, onConnectionsRefresh, verifiedHubCredential,
   onOpenSshCredentials, onMobilePushSaved, onClose, onRefresh,
 }: {
-  open: boolean; view: P.DeviceInterconnectionView; pollError?: string; connections?: P.ConnectionWorkspaceSnapshot | null;
+  open: boolean; reconnectSsh?: boolean; view: P.DeviceInterconnectionView; pollError?: string; connections?: P.ConnectionWorkspaceSnapshot | null;
   verifiedHubCredential?: P.ConnectionRecordView; connectionsError?: string | null; onConnectionsRefresh?: () => void;
   connectionsLoading?: boolean; onOpenSshCredentials?: (a: "create" | "verify", prefill?: SshCredentialPrefill) => void;
   onMobilePushSaved?: () => void; onClose: () => void; onRefresh: () => Promise<void>;
@@ -64,7 +65,8 @@ export function AddDeviceModal({
   const patch = (next: Partial<ModalState>) => setS((c) => ({ ...c, ...next }));
 
   const sshSupported = view.sshSupported !== false;
-  const mode = !sshSupported && s.mode === "ssh" ? "mobile" : s.mode;
+  const tab = s.mode ?? (reconnectSsh ? "ssh" : "mobile");
+  const mode = !sshSupported && tab === "ssh" ? "mobile" : tab;
   const jobRunning = isJobActive(s.job);
   const addresses = deviceInvitationAddresses(view);
   const targetId = mode === "command" ? s.inv?.deviceId : mode === "mobile" ? s.mobileDevId : s.sshDevId;
@@ -73,7 +75,7 @@ export function AddDeviceModal({
   const expired = Boolean(s.inv) && now >= s.inv!.expiresAt && !connected;
   const trimmedUrl = s.hubUrl.trim();
   const origin = shareableInvitationOrigin(trimmedUrl);
-  const selectedAddr = addresses.find((a) => a.url === origin);
+  const selectedAddr = s.customAddr && origin?.startsWith("http:") ? undefined : addresses.find((a) => a.url === origin);
   const addrValid = s.customAddr ? Boolean(origin) : Boolean(selectedAddr);
 
   const picker = useAddDeviceSsh(view, open && mode === "ssh", s.picker, connections?.connections);
@@ -141,7 +143,10 @@ export function AddDeviceModal({
       return;
     }
     r.autoTriedUrl = undefined;
-    setS(initState(view, addresses[0]?.url ?? ""));
+    const initial = initState(view, addresses[0]?.url ?? "");
+    // A command-paired computer has no known SSH binding. Don't suggest a different machine.
+    if (reconnectSsh) initial.picker.key = "";
+    setS(initial);
     setNow(Date.now());
     if (!sshSupported || view.canManageHub === false) return;
     const ctrl = (r.jobsReq = new AbortController());
@@ -164,7 +169,7 @@ export function AddDeviceModal({
       r.poll?.abort();
       r.req?.abort();
     };
-  }, [open]);
+  }, [open, reconnectSsh]);
 
   useEffect(() => {
     if (!open || !verifiedHubCredential) return;
@@ -229,26 +234,23 @@ export function AddDeviceModal({
       }
     }
   };
-  const generate = (overrideUrl?: string) => {
+  const generate = () => {
     if (s.busy) return;
-    const url = (overrideUrl ?? s.hubUrl).trim();
-    const effOrigin = shareableInvitationOrigin(url);
-    const effAddr = addresses.find((a) => a.url === effOrigin);
-    const valid = s.customAddr ? Boolean(effOrigin) : Boolean(effAddr);
-    if (!valid) return patch({ error: t("请选择或输入其他设备可访问的 HTTP 或 HTTPS 地址。", "Select or enter an HTTP or HTTPS URL reachable by other devices.") });
-    const pin = effAddr?.requirePinned || (effOrigin !== undefined && r.pinned === effOrigin);
-    r.autoTriedUrl = url;
+    if (!addrValid) return patch({ error: t("请选择或输入其他设备可访问的 HTTP 或 HTTPS 地址。", "Select or enter an HTTP or HTTPS URL reachable by other devices.") });
+    const pin = selectedAddr?.requirePinned || (origin !== undefined && r.pinned === origin);
+    r.autoTriedUrl = trimmedUrl;
     void runReq("invite", t("生成接入命令失败", "Failed to generate connection command"), async (ctrl) => {
       await revokeInvite();
       patch({ inv: undefined });
-      const next = await deviceApi.invite(url, s.name.trim() || undefined, ctrl.signal, pin ? { requirePinned: true } : undefined);
+      const next = await deviceApi.invite(trimmedUrl, s.name.trim() || undefined, ctrl.signal, pin ? { requirePinned: true } : undefined);
       if (ctrl.signal.aborted) return;
       r.inv = next;
-      if (pin && !next.joinInstruction) {
+      const parsed = next.joinInstruction ? parseStandaloneDeviceInvitation(next.joinInstruction) : undefined;
+      if (pin && !parsed?.spkiSHA256) {
         await revokeInvite();
-        throw new Error(t("主机未返回钉扎邀请，请更新主机后重试。", "Update the host to generate a pinned invitation."));
+        throw new Error(t("接入命令缺少主机公钥指纹，请更新主机后重新生成。", "The invitation lacks a host key fingerprint. Update the host and generate a new invitation."));
       }
-      patch({ inv: next });
+      patch({ inv: { ...next, hubUrl: parsed?.hubUrl ?? trimmedUrl } });
       setNow(Date.now());
       await onRefresh();
     });
@@ -257,7 +259,7 @@ export function AddDeviceModal({
   useEffect(() => {
     if (!open || mode !== "command" || s.customAddr || !addrValid || s.inv || s.busy || s.error) return;
     if (r.autoTriedUrl === trimmedUrl) return;
-    generate(trimmedUrl);
+    generate();
   }, [open, mode, s.customAddr, addrValid, trimmedUrl, s.inv, s.busy, s.error]);
 
   const startSshTarget = (targetSel: P.DeviceSshAddRequest) => {
@@ -316,7 +318,8 @@ export function AddDeviceModal({
   };
 
   const busy = Boolean(s.busy || s.trustPrompt?.trusting), offerPin = s.inv ? Boolean(s.inv.joinInstruction) : Boolean(selectedAddr?.requirePinned);
-  const format = s.platform === "kulo" && !offerPin ? "posix" : s.platform;
+  const preferred = s.platform ?? (selectedAddr?.lan ? "kulo" : "posix");
+  const format = preferred === "kulo" && !offerPin ? "posix" : preferred;
   const command = format === "kulo" ? s.inv?.joinInstruction : format === "windows" ? s.inv?.windowsCommand : s.inv?.command;
   const waiting = Boolean(targetId) && !connected && !expired && !target?.error;
   const sshLocked = busy || jobRunning || Boolean(s.sshDevId);
@@ -454,7 +457,7 @@ export function AddDeviceModal({
             {s.inv && (
               <div className="min-w-0 overflow-hidden rounded-[14px] border border-border bg-surface-secondary">
                 <div className="flex min-h-11 items-center justify-between gap-3 border-b border-separator py-1 pr-2 pl-4 text-xs text-muted">
-                  <span className="truncate">{trimmedUrl || t("接入命令", "Connection command")}</span>
+                  <span className="truncate">{s.inv.hubUrl}</span>
                   {!expired && actionBtn(<><KuloIcon name="refresh" size={14} />{t("重新生成", "Regenerate")}</>, () => generate(), { isDisabled: busy, isPending: s.busy === "invite" })}
                 </div>
                 <pre className={PRE_CLS} tabIndex={0} aria-label={t("设备接入命令", "Device connection command")}>{command}</pre>

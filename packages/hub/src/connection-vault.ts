@@ -120,7 +120,7 @@ class MacConnectionKeyStore implements ConnectionVaultKeyStore {
 }
 
 // Fixed code; only non-secret namespace and operation arrive on stdin.
-const WINDOWS_KEYSTORE_SCRIPT = String.raw`
+export const WINDOWS_KEYSTORE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -TypeDefinition @'
@@ -156,7 +156,9 @@ public static class KuloVaultCredential {
   $req = [Console]::In.ReadToEnd() | ConvertFrom-Json
   if ($req.namespace -notmatch '^[a-f0-9]{64}$') { exit 12 }
   $key = [KuloVaultCredential]::Get([string]$req.namespace, [bool]$req.create)
-  [Console]::Out.Write([Convert]::ToBase64String($key)); [Array.Clear($key, 0, $key.Length); exit 0
+  try { [Console]::Out.Write([Convert]::ToBase64String($key)) }
+  finally { [Array]::Clear($key, 0, $key.Length) }
+  exit 0
 } catch { exit 12 }
 `;
 

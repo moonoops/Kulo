@@ -265,8 +265,10 @@ export class ActiveComputerHandoffTracker {
     timer.unref();
     this.#byTicket.set(entry.ticketId, { ...entry, timer });
   }
-  get(ticketId: string): ActiveComputerHandoff | undefined {
+  get(ticketId: string, target?: Pick<ActiveComputerHandoff, "tool" | "sessionId">): ActiveComputerHandoff | undefined {
     const e = this.#byTicket.get(ticketId);
+    // A single Worker run can use the same session ID for both tools.
+    if (e && target && (target.tool !== e.tool || target.sessionId !== e.sessionId)) return;
     return e && Date.now() < e.expiresAt ? e : undefined;
   }
   hasActiveHandoff(ticketId: string, sessionId?: string): boolean {

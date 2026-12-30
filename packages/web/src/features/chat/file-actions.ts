@@ -19,6 +19,7 @@ export interface DesktopFileBridge {
   systemPermissions?: DesktopSystemPermissionBridge;
   pickDirectory?(options?: { defaultPath?: string }): Promise<string | null>;
   openFile(assetId: string, target: "default" | "browser"): Promise<void>;
+  revealFile?(assetId: string): Promise<void>;
   saveFile(assetId: string): Promise<"saved" | "canceled">;
   saveProtectedData?(kind: "key" | "backup", version: string, rotate: boolean): Promise<"saved" | "canceled">;
 }
@@ -26,7 +27,7 @@ declare global {
   interface Window { kuloDesktop?: DesktopFileBridge }
 }
 
-export type FilePreviewKind = "html" | "pdf" | "markdown" | "text" | "docx" | "xlsx" | "pptx";
+export type FilePreviewKind = "html" | "pdf" | "markdown" | "text" | "docx" | "xlsx" | "pptx" | "svg" | "csv";
 export const MAX_TEXT_PREVIEW_BYTES = 256 << 10;
 export const MAX_OFFICE_PREVIEW_BYTES = 15 << 20;
 const OFFICE_MIMES: Record<string, "docx" | "xlsx" | "pptx"> = {
@@ -41,6 +42,8 @@ export function filePreviewKind(asset: Pick<ChatAttachment, "name" | "mimeType">
   const mime = asset.mimeType.split(";", 1)[0]!.trim().toLowerCase();
   const ext = asset.name.split(".").at(-1)?.toLowerCase() ?? "";
   if (isHtmlArtifact(asset)) return "html";
+  if (mime === "image/svg+xml" || ext === "svg") return "svg";
+  if (mime === "text/csv" || mime === "text/tab-separated-values" || ext === "csv" || ext === "tsv") return "csv";
   if (mime === "application/pdf" || ext === "pdf") return "pdf";
   if (OFFICE_MIMES[mime]) return OFFICE_MIMES[mime];
   if (ext === "docx" || ext === "xlsx" || ext === "pptx") return ext;
@@ -53,7 +56,7 @@ export const isOversizedOfficeFile = (a: Pick<ChatAttachment, "name" | "mimeType
   isOfficePreviewKind(filePreviewKind(a)) && Number.isFinite(a.size) && a.size > MAX_OFFICE_PREVIEW_BYTES;
 
 export class BinaryPreviewLimitError extends Error {
-  constructor(readonly maxBytes: number, message = "文件超过 15 MB，请下载或使用默认应用打开") {
+  constructor(readonly maxBytes: number, message = "文件超过 15 MB，请另存为或使用默认应用打开") {
     super(message);
     this.name = "BinaryPreviewLimitError";
   }
@@ -180,7 +183,7 @@ export async function openFileInDefaultApp(assetId: string, sig?: AbortSignal): 
   fileAssetUrl(assetId);
   sig?.throwIfAborted();
   const desktop = desktopFileBridge();
-  if (!desktop) throw new Error(tr("请下载文件后用默认应用打开", "Download the file to open it in your default app"));
+  if (!desktop) throw new Error(tr("请先另存为，再用默认应用打开", "Save the file first to open it in your default app"));
   await desktop.openFile(assetId, "default");
 }
 export async function openHtmlInBrowser(assetId: string, sig?: AbortSignal): Promise<void> {

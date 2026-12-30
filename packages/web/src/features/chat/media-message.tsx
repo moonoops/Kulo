@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type SyntheticEvent } from "react";
-import { Button, Card, Disclosure, Link, ListBox, Select, Slider } from "@heroui/react";
+import { Button, Card, Disclosure, Dropdown, Label, Slider, Spinner, Tooltip } from "@heroui/react";
 import { isHtmlArtifact, type ChatAttachment } from "@kulo/protocol";
 import { resolveAssetUrl } from "../../kulo-api";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { AssetImageGallery, FileMessage, safeContentUrl, type PreviewableImage } from "./asset-preview";
-import { FileIcon } from "./file-icon";
+import { FileHeader } from "./file-header";
 import { InlineDiagram } from "./inline-diagram";
 import { listenAll } from "./message-motion";
 import "./chat-content.css";
@@ -54,8 +54,8 @@ export function formatMediaTime(sec: number): string {
   const t = Math.floor(sec), h = Math.floor(t / 3600), m = Math.floor(t / 60), s = String(t % 60).padStart(2, "0");
   return h ? `${h}:${String(m % 60).padStart(2, "0")}:${s}` : `${m}:${s}`;
 }
-export function handleArrowSeek(e: { key: string; preventDefault(): void }, time: number, seek: (next: number) => void): boolean {
-  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return false;
+export function handleArrowSeek(e: Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "preventDefault">, time: number, seek: (next: number) => void): boolean {
+  if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return false;
   e.preventDefault();
   seek(time + (e.key === "ArrowRight" ? 5 : -5));
   return true;
@@ -66,9 +66,6 @@ export const MediaSlider = ({ label, max = 1, step, value, onChange, disabled, c
   <Slider aria-label={label} minValue={0} maxValue={max} step={step} value={value} onChange={onChange} isDisabled={disabled} className={className}>
     <Slider.Track><Slider.Fill /><Slider.Thumb /></Slider.Track>
   </Slider>
-);
-export const DownloadLink = ({ href, download, className, label }: { href: string; download?: string; className: string; label: string }) => (
-  <Link href={href} download={download} target="_blank" rel="noopener noreferrer" className={className}>{label}</Link>
 );
 export interface MediaPlaybackState {
   loaded: boolean; playing: boolean; buffering: boolean; time: number;
@@ -158,13 +155,19 @@ export function MediaMessage({ asset, conversationKey, onPreviewImage, localPrev
   localPreview?: boolean; defaultExpanded?: boolean; compact?: boolean; fallbackText?: string;
 }) {
   useI18n();
-  if (asset.kind === "image") return <AssetImageGallery assets={[asset]} onPreviewImage={onPreviewImage} />;
+  if (asset.kind === "image") return <AssetImageGallery compact={compact || localPreview} assets={[asset]} onPreviewImage={onPreviewImage} />;
   if (asset.kind === "file" && asset.presentation === "diagram" && isHtmlArtifact(asset)) return <InlineDiagram asset={asset} fallbackText={fallbackText} />;
   if (asset.kind !== "audio" && asset.kind !== "video") return <FileMessage asset={asset} defaultExpanded={defaultExpanded} compact={compact} onPreviewImage={onPreviewImage} />;
   return <PlayableMedia asset={asset} convKey={conversationKey} localPreview={localPreview} />;
 }
 
-const GhostBtn = (p: ComponentProps<typeof Button>) => <Button variant="ghost" size="sm" {...p} />;
+function GhostBtn(props: ComponentProps<typeof Button>) {
+  const button = <Button variant="ghost" size="sm" {...props} />;
+  const label = props["aria-label"];
+  return props.isIconOnly && label
+    ? <Tooltip delay={400}>{button}<Tooltip.Content>{label}</Tooltip.Content></Tooltip>
+    : button;
+}
 
 function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment; convKey?: string; localPreview: boolean }) {
   const vid = asset.kind === "video";
@@ -175,13 +178,13 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
   const set = (p: Partial<typeof ui>) => setUi((c) => ({ ...c, ...p }));
   const { mediaRef, source, pb, patchPb, toggle, seek: rawSeek, retry, mediaEvents } = useMediaPlayback<HTMLVideoElement & HTMLAudioElement>(asset, convKey, {
     localPreview, notAllowedMsg: tr("请再次点击播放", "Click play again"),
-    loadErrorMsg: tr("无法播放，可重试或下载原文件", "Unable to play. Retry or download the original file."),
+    loadErrorMsg: tr("无法播放此媒体", "Unable to play this media"),
   });
-  const dur = pb.nativeDuration ?? asset.duration ?? 0;
+  const dur = pb.nativeDuration ?? (asset.duration && Number.isFinite(asset.duration) && asset.duration > 0 ? asset.duration : 0);
   const seek = (v: number | number[]) => rawSeek(v, dur);
   const ratio = pb.width > 0 && pb.height > 0 ? pb.width / pb.height : 16 / 9;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const m = mediaRef.current;
     if (!m) return set({ ok: true });
     set({ ok: true, pip: vid && Boolean(document.pictureInPictureEnabled && m.requestPictureInPicture), fs: vid && Boolean(document.fullscreenEnabled && m.requestFullscreen) });
@@ -222,7 +225,7 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
     }
   };
   const rates = [...new Set([...RATES, ui.rate])].sort((a, b) => +a - +b);
-  const style = vid ? ({ "--kulo-media-width": `${ratio < 1 ? Math.max(200, Math.round(400 * ratio)) : 480}px` } as CSSProperties) : undefined;
+  const style = vid ? ({ "--kulo-media-width": `${ratio < 1 ? Math.max(200, Math.round(400 * ratio)) : 640}px` } as CSSProperties) : undefined;
   const speedAria = tr("播放速度", "Playback speed");
   const trn = asset.transcript;
   const togglePip = () => {
@@ -237,79 +240,103 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
     set({ native: true });
     return mediaRef.current!.requestFullscreen();
   }, tr("无法进入全屏", "Unable to enter full screen"), () => set({ native: false }));
+  const playable = Boolean(source) && !(pb.error && pb.errorKind === "media");
+  const custom = ui.ok && playable && !ui.native;
+  const playLabel = pb.playing ? tr("暂停", "Pause") : tr("播放", "Play");
+  const toggleMute = () => {
+    if (mediaRef.current) applyVol(mediaRef.current, undefined, true);
+  };
 
   return (
-    <Card variant="secondary" className={`kulo-chat-media ${vid ? "kulo-chat-video" : "kulo-chat-audio"}`} style={style}>
+    <Card variant="secondary" className={`kulo-chat-media ${vid ? "kulo-chat-video" : "kulo-chat-audio"}`} style={style} data-asset-id={asset.id}>
+      <FileHeader asset={asset} localPreview={localPreview} />
       {vid && (
-        <div className="kulo-chat-video-stage" style={{ aspectRatio: String(ratio) }}>
+        <div className="kulo-chat-video-stage" style={{ aspectRatio: String(ratio) }} hidden={!playable}>
           <video
-            ref={mediaRef} src={source} poster={poster} preload="metadata" playsInline controls={!ui.ok || ui.native} aria-label={asset.name} tabIndex={0} {...evs}
+            ref={mediaRef} src={source} poster={poster} preload="metadata" playsInline controls={!ui.ok || ui.native}
+            aria-label={asset.name} tabIndex={0} {...evs}
+            onClick={custom ? toggle : undefined}
+            aria-keyshortcuts={custom ? "Space Enter k ArrowLeft ArrowRight" : undefined}
             onKeyDown={(e) => {
-              if (ui.ok && !ui.native && !handleArrowSeek(e, pb.time, seek) && (e.key === " " || e.key === "k")) {
+              if (!custom || e.metaKey || e.altKey || e.ctrlKey || e.nativeEvent.isComposing) return;
+              if (!handleArrowSeek(e, pb.time, seek) && (e.key === " " || e.key === "k" || e.key === "Enter")) {
                 e.preventDefault();
-                toggle();
+                if (!e.repeat) toggle();
               }
             }}
           >
             {captions.map((c) => <track key={c.url} kind="captions" src={resolveAssetUrl(c.url)} label={c.label} srcLang={c.language} />)}
           </video>
+          {custom && (
+            <span className="kulo-chat-video-overlay" aria-hidden="true" data-visible={!pb.playing || pb.buffering || undefined}>
+              {pb.buffering ? <Spinner size="md" color="current" /> : <KuloIcon name="play" size={28} fill="currentColor" />}
+            </span>
+          )}
         </div>
       )}
-      <Card.Header className="kulo-chat-media-header">
-        <FileIcon file={asset} size={36} />
-        <div className="kulo-chat-media-heading">
-          <span className="kulo-chat-media-kind">{vid ? tr("视频", "Video") : tr("音频", "Audio")}</span>
-          <Card.Title className="kulo-chat-media-title kulo-chat-truncate">{asset.name}</Card.Title>
-        </div>
-        {source && <DownloadLink href={source} download={asset.name} className="kulo-chat-download-link" label={tr("下载", "Download")} />}
-      </Card.Header>
       <Card.Content className="kulo-chat-media-content">
         {!vid && <audio ref={mediaRef} src={source} preload="metadata" controls={!ui.ok} hidden={ui.ok} aria-label={asset.name} {...evs} />}
-        {ui.ok && (
-          <>
-            <div className="kulo-chat-playback-row">
-              <Button variant="primary" isIconOnly aria-label={pb.playing ? tr("暂停", "Pause") : tr("播放", "Play")} isDisabled={!source} onPress={toggle}>
-                <KuloIcon name={pb.playing ? "pause" : "play"} size={22} />
-              </Button>
-              <div className="kulo-chat-timeline">
-                <MediaSlider
-                  label={vid ? tr("视频播放位置", "Video playback position") : tr("音频播放位置", "Audio playback position")}
-                  max={dur || 1} step={0.1} value={Math.min(pb.time, dur || 1)} onChange={seek} disabled={!pb.loaded || !dur} className="kulo-chat-seek"
-                />
-                <div className="kulo-chat-time-row">
-                  <span>{formatMediaTime(pb.time)}</span>
-                  <span role={pb.buffering ? "status" : undefined}>{pb.buffering ? tr("缓冲中", "Buffering") : dur > 0 ? formatMediaTime(dur) : "--:--"}</span>
-                </div>
-              </div>
+        {custom && (
+          <div className="kulo-chat-playback-row" role="group" aria-label={asset.name}>
+            <GhostBtn isIconOnly aria-label={playLabel} aria-busy={pb.buffering || undefined}
+              onPress={toggle} onKeyDown={(e) => handleArrowSeek(e, pb.time, seek)}>
+              {pb.buffering && !vid ? <Spinner size="sm" /> : <KuloIcon name={pb.playing ? "pause" : "play"} fill="currentColor" strokeWidth={pb.playing ? 3.5 : 1.5} />}
+            </GhostBtn>
+            <div className="kulo-chat-timeline">
+              <MediaSlider
+                label={vid ? tr("视频播放位置", "Video playback position") : tr("音频播放位置", "Audio playback position")}
+                max={dur || 1} step={0.1} value={Math.min(pb.time, dur || 1)} onChange={seek} disabled={!pb.loaded || !dur} className="kulo-chat-seek"
+              />
+              <span className="kulo-chat-elapsed" role="timer" aria-live="off">{formatMediaTime(pb.time)} / {dur > 0 ? formatMediaTime(dur) : "--:--"}</span>
             </div>
-            <div className="kulo-chat-media-options">
-              <Select aria-label={speedAria} value={ui.rate} variant="primary" className="kulo-chat-rate" onChange={(v) => {
-                if (v === null) return;
-                set({ rate: String(v) });
-                if (mediaRef.current) mediaRef.current.playbackRate = Number(v);
-              }}>
-                <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
-                <Select.Popover>
-                  <ListBox aria-label={speedAria}>
-                    {rates.map((v) => <ListBox.Item key={v} id={v} textValue={`${v}×`} className="kulo-chat-rate-option">{v}×<ListBox.ItemIndicator /></ListBox.Item>)}
-                  </ListBox>
-                </Select.Popover>
-              </Select>
-              <div className="kulo-chat-volume">
-                <GhostBtn aria-label={ui.vol === 0 ? tr("取消静音", "Unmute") : tr("静音", "Mute")} aria-pressed={ui.vol === 0} onPress={() => mediaRef.current && applyVol(mediaRef.current, undefined, true)}>
-                  {ui.vol === 0 ? tr("静音", "Mute") : tr("音量", "Volume")}
-                </GhostBtn>
-                <MediaSlider label={tr("音量", "Volume")} step={0.01} value={ui.vol} onChange={(v) => mediaRef.current && applyVol(mediaRef.current, Array.isArray(v) ? v[0]! : v)} />
-              </div>
-              {vid && (
-                <div className="kulo-chat-actions kulo-chat-video-actions">
-                  {captions.length > 0 && <GhostBtn aria-pressed={ui.cc} onPress={() => set({ cc: !ui.cc })}>{tr("字幕", "Captions")}</GhostBtn>}
-                  {ui.pip && <GhostBtn isDisabled={!pb.loaded} aria-pressed={ui.inPip} onPress={togglePip}>{ui.inPip ? tr("退出画中画", "Exit picture in picture") : tr("画中画", "Picture in picture")}</GhostBtn>}
-                  {ui.fs && <GhostBtn isDisabled={!pb.loaded} onPress={enterFs}>{tr("全屏", "Full screen")}</GhostBtn>}
-                </div>
-              )}
+            <div className="kulo-chat-volume">
+              <GhostBtn isIconOnly aria-label={ui.vol === 0 ? tr("取消静音", "Unmute") : tr("静音", "Mute")} aria-pressed={ui.vol === 0}
+                aria-keyshortcuts="ArrowUp ArrowDown" onPress={toggleMute}
+                onKeyDown={(e) => {
+                  if (!mediaRef.current || e.altKey || e.metaKey || e.ctrlKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+                  e.preventDefault();
+                  applyVol(mediaRef.current, Math.max(0, Math.min(1, ui.vol + (e.key === "ArrowUp" ? 0.05 : -0.05))));
+                }}>
+                {ui.vol > 0 ? <KuloIcon name="speaker" /> : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4 9h3l4-3v12l-4-3H4V9ZM15 9l6 6m0-6-6 6" />
+                  </svg>
+                )}
+              </GhostBtn>
+              <MediaSlider label={tr("音量", "Volume")} step={0.01} value={ui.vol} onChange={(v) => mediaRef.current && applyVol(mediaRef.current, Array.isArray(v) ? v[0]! : v)} />
             </div>
-          </>
+            <Dropdown>
+              <Button variant="ghost" size="sm" className="kulo-chat-rate" aria-label={`${speedAria} ${ui.rate}×`}>{ui.rate}×</Button>
+              <Dropdown.Popover placement="top end">
+                <Dropdown.Menu aria-label={speedAria} selectionMode="single" selectedKeys={new Set([ui.rate])}
+                  onAction={(v) => { if (mediaRef.current) mediaRef.current.playbackRate = Number(v); }}>
+                  {rates.map((v) => (
+                    <Dropdown.Item key={v} id={v} textValue={`${v}×`} className="kulo-chat-rate-option">
+                      <Dropdown.ItemIndicator /><Label>{v}×</Label>
+                    </Dropdown.Item>
+                  ))}
+                </Dropdown.Menu>
+              </Dropdown.Popover>
+            </Dropdown>
+            {vid && captions.length > 0 && (
+              <GhostBtn isIconOnly aria-label={tr("字幕", "Captions")} aria-pressed={ui.cc} onPress={() => set({ cc: !ui.cc })}>
+                <KuloIcon name="captions" strokeWidth={ui.cc ? 2.5 : 1.5} />
+              </GhostBtn>
+            )}
+            {ui.pip && (
+              <GhostBtn isIconOnly isDisabled={!pb.loaded} aria-pressed={ui.inPip} onPress={togglePip}
+                aria-label={ui.inPip ? tr("退出画中画", "Exit picture in picture") : tr("画中画", "Picture in picture")}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="2" /><rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor" />
+                </svg>
+              </GhostBtn>
+            )}
+            {ui.fs && (
+              <GhostBtn isIconOnly isDisabled={!pb.loaded} aria-label={tr("全屏", "Full screen")} onPress={enterFs}>
+                <KuloIcon name="maximize" />
+              </GhostBtn>
+            )}
+          </div>
         )}
         {(!source || pb.error) && (
           <div className="kulo-chat-media-error" role="status">

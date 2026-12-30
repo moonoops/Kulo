@@ -43,7 +43,7 @@ export function fileIconType({ kind, name, mimeType }: IconFile): FileType {
     const preview = filePreviewKind({ name, mimeType });
     if (preview) return ({
       docx: "document", xlsx: "spreadsheet", pptx: "presentation",
-      html: "code", pdf: "pdf", markdown: "markdown", text: "text",
+      html: "code", pdf: "pdf", svg: "image", csv: "spreadsheet", markdown: "markdown", text: "text",
     } as const)[preview];
   }
   return "file";

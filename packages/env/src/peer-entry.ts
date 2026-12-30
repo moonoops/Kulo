@@ -99,9 +99,14 @@ async function main() {
     let gone = false, checkCommit: (() => void) | undefined, closing = false;
     if (staged && process.connected) process.once("disconnect", () => { gone = true; checkCommit?.(); });
     const entryPath = fileURLToPath(import.meta.url);
+    const releasePid = () => {
+      try { if (fs.readFileSync(pidFile, "utf8") === String(process.pid)) fs.rmSync(pidFile); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.warn("无法清理设备客户端进程记录。"); }
+    };
     const rt = await startDevicePeer(cfg, {
       onLog: (m) => console.log(m),
       updateMode: "peer-bundle",
+      onStandbyRetired: (error) => { releasePid(); process.exit(error ? 1 : 0); },
       onRemoteUpdate: async (request, ctx) => {
         if (request.mode !== "peer-bundle") {
           return { status: "failed", errorCode: "update_unsupported", error: "轻量节点仅支持同步主机运行包。" };
@@ -118,7 +123,7 @@ async function main() {
           onStatus: ctx.reportStatus,
           closeRuntime: async () => {
             await ctx.closePeer();
-            try { if (fs.readFileSync(pidFile, "utf8") === String(process.pid)) fs.rmSync(pidFile); } catch {}
+            releasePid();
           },
         }).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : "节点远程升级失败。";
@@ -132,7 +137,7 @@ async function main() {
     const close = async () => {
       if (closing) return; closing = true;
       await rt.close();
-      try { if (fs.readFileSync(pidFile, "utf8") === String(process.pid)) fs.rmSync(pidFile); } catch {}
+      releasePid();
     };
     for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => { void close().then(() => process.exit(0)); });
     checkCommit = () => { const c = readPeerConfig(cfgPath); if (c?.deviceId !== cfg.deviceId || c.clientToken !== cfg.clientToken) void close().then(() => process.exit(1)); };

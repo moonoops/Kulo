@@ -264,7 +264,9 @@ pnpm --filter @kulo/env exec agent-browser install
 | [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P connection signaling service (Cloudflare Workers or Node.js 22) |
 | [`packages/push-relay`](packages/push-relay) | Apache-2.0 | Encrypted blind push relay service (Cloudflare Workers, Node.js 22, or Docker) |
 
-Run the full verification suite before opening a PR (typecheck, build, and tests):
+On macOS, use the official standalone Node.js distribution for the full suite (CI uses 22.24.0). Isolation and recovery tests copy Node to a temporary directory, where binaries that depend on libraries in their installation directory can fail to start.
+
+Run the full verification suite before opening a PR (typecheck, build, and tests).
 
 ```sh
 pnpm typecheck && pnpm build && pnpm test

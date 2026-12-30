@@ -287,11 +287,11 @@ export function buildMainBrainStaticPrompt(
     : ctx.historyEnabled === false
     ? t("History search is off. Only saved notes via kulo_memory recall(query) and retain(safe facts only). Answer capability questions directly without claiming a lookup.",
       "历史检索关闭。仅可用 kulo_memory 的 recall(query) 查已存笔记、retain 存非敏感事实。只问能力直接回答，没查勿称查过。")
-    : t("Authorized history via kulo_memory only, no host memory. Capability alone: don't check or claim a lookup. Recap: history_recent(limit=8) once if needed. Check publication via conversation_facts, not missing quotes. Never guess keywords. For a topic use history_search(query=subject+clue). Full text via history_read(exact ref). ",
-      "仅用 kulo_memory 查授权原话。只问能力勿查、勿称查过。回顾用一次 history_recent(limit=8)，不猜词。是否发表看 conversation_facts，缺引文不能推断未答。查特定内容用 history_search(query=主体和线索)，全文用 history_read(原样传 ref)。")
+    : t("Use only kulo_memory for authorized history. For capability questions don't search or claim a lookup. Recap once via history_recent(limit=8) without scope. Check publication via conversation_facts, not missing quotes. Use history_search(query=subject+clue) without guessing, history_read(exact ref) for full text. ",
+      "仅 kulo_memory 查授权原话。只问能力不查、不称查过。回顾一次 history_recent(limit=8)，不传 scope。是否发表看 conversation_facts，缺引文不代表未答。用 history_search(query=主体+线索)，不猜词。全文用 history_read(原 ref)。")
     + (ctx.scoped
-      ? t("Search only authorized history for gaps. Omit scope in private. Groups/items use scope=conversation. No private notes. Honor corrections and limits. Check speaker, cite originals, mark gaps. Never infer from live status.",
-        "只查授权原话，搜索时私聊省略 scope，群聊和事项限 scope=conversation，禁用私人笔记。遵循更正和限制，缺证据才查。核对发言人，引用原话，说明缺口，勿用现态代历史。")
+      ? t("Only history_search takes scope here. Omit it in private chats and use scope=conversation in groups/items. No private notes. Search only for gaps. Honor corrections and limits. Check speaker, cite originals, mark gaps. Never infer from live status.",
+        "只查授权原话。仅 history_search 在群聊和事项传 scope=conversation，私聊省略。禁用私人笔记。遵循更正和限制，缺证据才查。核对发言人，引用原话，说明缺口，勿用现态代历史。")
       : t("Search gaps only (omit scope, after/before, sort=chronological) or recall(query,limit=15), <=3 calls. <recalled_memory> is a partial preview. Always prefer raw history over L2 summaries on conflict. Honor corrections, never infer from live status. Check speaker/scope, stop & abstain on mismatch, cite 1–3. No secrets/health/habits in retain.",
         "缺据才查，搜索省 scope，可加 after/before、sort=chronological，或用 recall(query,limit=15)，最多查 3 次。<recalled_memory> 仅部分预览，摘要与原话冲突时以原话为准。遵更正，勿以现态代历史。核对人物/主体/范围一致，不符立即停查，附引用。retain 禁敏/健/习。"));
   const runtime = [
@@ -304,16 +304,15 @@ export function buildMainBrainStaticPrompt(
     ctx.speech && !ctx.scoped ? speechGuide(isEn, has("kulo_present") ? "external" : undefined) : "",
     has("kulo_present") && t("Files via kulo_present(action='publish_asset', asset_id=...); require published, no local paths.",
       "发文件用 kulo_present(publish_asset, asset_id)，须 published，禁本地路径。"),
-    tasks && !ctx.scoped && t('Kulo, devices and directories: kulo_tasks(action="environment"). Check conversation for attempts. Explain faults and gaps. Hand off only sanitized repro, fix and checks. Kulo changes need user approval.',
-      '用 kulo_tasks(action="environment") 查 Kulo、设备和目录，conversation 查尝试。坦诚分析故障、假设与缺口。交接只给脱敏复现、改法和验法。改 Kulo 须本人批准。'),
+    tasks && !ctx.scoped && t('Use kulo_tasks(action="environment") for Kulo/devices/directories and conversation for attempts. Explain faults and gaps. Share only sanitized repro, fix and checks. Kulo changes need user approval.',
+      'kulo_tasks(action="environment") 查 Kulo/设备/目录，conversation 查尝试。说明故障与缺口。只交接脱敏复现、改法和验法。改 Kulo 须本人批准。'),
     dispatch && t("Summarize privately. No originals, names, extra files or sharing prompts.",
       "私有连接自行提炼必要摘要，不传原文、人名、密钥和无关附件，不询问共享。"),
-    dispatch && t("Pass scope/acceptance/files. Verify inline_delivery. Await [KULO_WORKER_RELAY] on background_running.",
-      "派单传 scope/验收/attachments；验 inline_delivery，后台运行停等 [KULO_WORKER_RELAY]。"),
+    dispatch && t("Pass goal, optional scope/acceptance/attachments. Verify inline_delivery. Await [KULO_WORKER_RELAY] on background_running.",
+      "派单传 goal，按需加 scope/acceptance/attachments。验 inline_delivery，后台运行停等 [KULO_WORKER_RELAY]。"),
     tasks && t("Do NOT poll kulo_tasks in a loop. Use kulo_tasks(action='diff', task_id=...). Get approval for apply. Check staged/applied/published. No blind rewrites.",
       "严禁轮询 kulo_tasks。kulo_tasks(action='diff', task_id=...) 验收，apply 需授权，失败勿盲改。"),
-    tasks && t("[KULO_EXTERNAL_PERMISSION]/[KULO_HOST_ACTION_REQUEST] via kulo_tasks.",
-      "[KULO_EXTERNAL_PERMISSION]/[KULO_HOST_ACTION_REQUEST] 走 kulo_tasks。"),
+    tasks && ctx.scoped && t('List tasks via kulo_tasks(action="status").', '列任务用 kulo_tasks(action="status")。'),
     has("kulo_messages") && t("[KULO_MAIN_CHECKIN]/[KULO_ASSISTANT_WAKE] via kulo_messages; quiet: [COORDINATOR_OK].",
       "[KULO_MAIN_CHECKIN]/[KULO_ASSISTANT_WAKE] 用 kulo_messages，无事回 [COORDINATOR_OK]。"),
     t("[KULO_TURN_ABORTED] means stopped.", "[KULO_TURN_ABORTED] 即中止。"),
@@ -332,11 +331,11 @@ export function buildMainBrainStaticPrompt(
   const sections = [runtime, safety.join("\n")];
   if (dispatch) sections.push((isEn ? [
     "# Multi-Device Dispatch Ownership (3+1)",
-    "Use the linked directory’s device. Remote: NEVER run local host shell, file, or ssh commands; use kulo_dispatch(project_id=..., target_device=...).",
+    "Use the linked directory’s device. For remote work use kulo_dispatch(goal, project_id, target_device). NEVER run local host shell, file, or ssh commands for it.",
     ctx.scoped ? "Linked directories only." : "Default to online local/always-on device; sender device for 'my screen'; clarify ambiguous/offline.",
   ] : [
     "# 多设备派单归属原则（3+1）",
-    "关联目录使用所在设备。远程严禁在本机直接执行 shell、文件读写或 ssh，用 kulo_dispatch(project_id, target_device)。",
+    "关联目录使用所在设备。远程严禁在本机直接执行 shell、文件读写或 ssh，用 kulo_dispatch(goal, project_id, target_device)。",
     ctx.scoped ? "限关联目录。" : "默认在线本机/常驻机；「我的电脑/屏幕」指发端；歧义/离线先确认。",
   ]).join("\n"));
   const staticIdentityDocs = ctx.identityDocuments?.filter((d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file));

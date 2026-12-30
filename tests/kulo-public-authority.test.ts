@@ -396,6 +396,48 @@ describe("connection HTTP routes & device state", () => {
   const routes = () => ep("routes");
   const rejCode = (r: ReturnType<typeof ep>, body: Rec, code: string) => rej(r.call(invPath, body), { code });
 
+  it("binds every LAN invitation format to the current connector, even without public access", async () => {
+    const r = routes(), lan = "https://192.168.1.10:7789";
+    vi.spyOn(r.devs, "hasPublicOrRelayAccessConfigured").mockReturnValue(false);
+    vi.spyOn(r.devs, "localHubUrls").mockReturnValue([hubUrl]);
+    for (const body of [{ hubUrl: lan + "/" }, { hubUrl: lan, requirePinned: true }, { hubUrl, requirePinned: true }]) {
+      const { code, payload } = await r.call<P.DeviceInvitation>(invPath, { ...body, spkiSHA256: remotePeer.mobileSpkiSHA256 });
+      eq([code, payload.joinInstruction?.startsWith("KULO-JOIN/2 ")], [201, true]);
+      const parsed = P.parseDeviceJoinInput(payload.joinInstruction!);
+      has(parsed, { hubUrl: lan, spkiSHA256: pin, hubId: r.devs.hubId });
+      for (const text of [payload.command, payload.windowsCommand, payload.agentInstructions]) {
+        const p = P.parseDeviceJoinInput(text);
+        eq([p.hubUrl, p.spkiSHA256, p.inviteToken === parsed.inviteToken], [lan, pin, true]);
+      }
+      is(r.devs.pair({ inviteToken: parsed.inviteToken, info: baseInfo }).hubUrl, lan);
+    }
+    const chat = await r.call("/api/devices/chat-invitations", { hubId: r.devs.hubId, enable: false });
+    has(P.parseDeviceJoinInput(chat.payload.instruction), { hubUrl: lan, spkiSHA256: pin, hubId: r.devs.hubId });
+    const v6 = "https://[fd12::1]:7789";
+    r.statusFn.mockResolvedValueOnce({ ...r.status, candidates: [{ route: "lan", origin: v6 }] });
+    const { payload } = await r.call<P.DeviceInvitation>(invPath, { hubUrl: "https://[fd12:0::1]:7789/" });
+    has(P.parseDeviceJoinInput(payload.windowsCommand), { hubUrl: v6, spkiSHA256: pin });
+  });
+
+  it("never assigns the host pin to another LAN host, port, or stale address", async () => {
+    const r = routes(), lan = "https://192.168.1.10:7789";
+    vi.spyOn(r.devs, "localHubUrls").mockReturnValue([hubUrl]);
+    for (const url of ["https://192.168.1.11:7789", "https://192.168.1.10:7791", "http://192.168.1.10:8888"]) {
+      await rejCode(r, { hubUrl: url, requirePinned: true, spkiSHA256: pin }, "device_address_unavailable");
+    }
+    r.statusFn.mockResolvedValueOnce({ ...r.status, candidates: [{ route: "lan", origin: lan, tlsPinned: false }] });
+    await rejCode(r, { hubUrl: lan, requirePinned: true }, "device_address_unavailable");
+    r.statusFn.mockResolvedValueOnce({ ...r.status, spkiSHA256: "" });
+    await rejCode(r, { hubUrl: lan }, "connector_invalid_status");
+    r.statusFn.mockResolvedValueOnce({ ...r.status, hubId: "other-hub" });
+    await rejCode(r, { hubUrl: lan }, "connector_invalid_status");
+    r.statusFn.mockResolvedValueOnce({ ...r.status, candidates: [] });
+    await rejCode(r, { hubUrl, requirePinned: true }, "device_address_unavailable");
+    is(r.devs.hasPendingComputerInvitations(), false);
+    const { payload } = await r.call<P.DeviceInvitation>(invPath, { hubUrl: "https://192.168.1.11:8443", spkiSHA256: pin });
+    is(P.parseDeviceJoinInput(payload.command).spkiSHA256, undefined);
+  });
+
   it("issues pinned/offline installers, chat invites & relays", async () => {
     await runSeq([["HTTPS://HUB.Example.:7790/", origin, undefined], ["https://RELAY.example:7790/", relayCand.origin, true]] as const, async ([sub, exp, reqPin]) => {
       const { call, svc, devs } = routes();

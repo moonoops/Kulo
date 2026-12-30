@@ -8,13 +8,14 @@ import { Connection, localDaemon } from "@earendil-works/pi-env";
 import type { WebSocket } from "ws";
 import * as P from "@kulo/protocol";
 import { buildNodeCapabilities, createLocalEnvServices, executeLocalProjectAction, recoverLocalEnvServices, type LocalEnvServices } from "./agent-stream-spawn.js";
+import { setDeviceCredential, tryRetireSshPeer } from "./bridge-credentials.js";
 import {
   createBridgeExecutionEnv, createBridgeWorkerExecutionEnv, invalidateAllWorkerConnections,
   pickBridgeDefaultWorkerEnvId, releaseBridgeWorkerEnv, retireIdleWorkerConnections, scopeHostActionForTarget,
 } from "./bridge-execution-env.js";
 import {
   abortPeerStreamsIfOffline, attachBridgeRelaySocket, attachEnvWebSocket, BridgeRelayControl, cancelNotifications,
-  dispatchConnectorBatch, displayDescriptor, endComputerPreview, failEnvChannels, isExclusiveCredential, sendExternalAgentRequest, teardownPeer,
+  dispatchConnectorBatch, displayDescriptor, endComputerPreview, failEnvChannels, sendExternalAgentRequest, teardownPeer,
   type BridgeRpcChannels, type BridgeState, type ConnectorHandlers, type EnvClusterHandlers,
   type NotificationClassifier, type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
 } from "./bridge-ws.js";
@@ -146,6 +147,7 @@ export class EnvManager {
   setClusterHandlers(h?: EnvClusterHandlers): void { this.#s.cluster = h; }
   setConnectorHandlers(h?: ConnectorHandlers): void { this.#s.connectors = h; }
   sendRelayConfig(id: string, d: P.HubRelayConfigDirective): boolean { return this.#s.relay.sendConfig(id, d); }
+  getRelayStatus(id: string): P.EnvRelayStatusReport | undefined { return this.#s.relay.status(id); }
   requestPublicProbe(id: string, req: P.HubPublicProbeRequest): Promise<P.EnvPublicProbeResult> { return this.#s.relay.requestProbe(id, req); }
   setExternalAgentToolHandler(h: ExternalAgentToolHandler | undefined): void {
     this.#s.extTool = h;
@@ -356,18 +358,9 @@ export class EnvManager {
     }, this.#o.pingIntervalMs ?? 15_000).unref();
   }
 
-  setDeviceCredential(id: string, token: string): void {
-    const s = this.#s;
-    if (!ENV_ID_RE.test(id) || id === "local" || this.isLocalEnv(id) || /\s/.test(token) || !isExclusiveCredential(s, id, token)) throw new Error("Invalid device credential");
-    const prev = s.deviceTokens.get(id) ?? this.#o.envTokens?.[id];
-    s.deviceTokens.set(id, token);
-    if (prev === undefined || sameToken(prev, token)) return;
-    failEnvChannels(s, id, "credential");
-    const p = s.peers.get(id);
-    if (!p) return;
-    s.relay.disconnect(p.ws, "Device credential changed");
-    p.descriptor.online = false;
-    closeWs(p.ws, 4001, "Device credential changed");
+  setDeviceCredential(id: string, token: string): void { setDeviceCredential(this.#s, id, token); }
+  tryRetireSshPeer(id: string, newEnvToken: string, grant: () => undefined): boolean {
+    return tryRetireSshPeer(this.#s, id, newEnvToken, grant);
   }
   isNodeCredential(token: string): boolean {
     return [...Object.values(this.#o.envTokens ?? {}), ...this.#s.deviceTokens.values()].some((c) => sameToken(token, c));

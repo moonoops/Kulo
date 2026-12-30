@@ -580,6 +580,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     models.setProvider(faux.provider);
 
     const { hub } = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-p0c-b4-", models, modelId: "faux-b4",
       config: { model: { defaultProvider: "openai", defaultModel: "faux-b4", baseUrl: "http://127.0.0.1:9/v1" } },
     });
@@ -1067,6 +1068,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     models.setProvider(faux.provider);
 
     const { hub } = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-gate1-mf09-", models, modelId: "faux-g1-wake",
       config: { model: { defaultProvider: "openai", defaultModel: "faux-g1-wake", baseUrl: "http://127.0.0.1:9/v1" } },
     });
@@ -1632,7 +1634,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
 
   it("Astra #74 residual counterexamples (MF-04/05, MF-09, MF-10 TOCTOU & Apple Health source routing, MF-11 agy->Pi switch, separated watermark rebuild & 1025-pub single-turn advance)", async () => {
     const now = Date.now();
-    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => txt("ok") });
+    const { hub } = await createHubFixture({ quietHours: false, enableLocalEnv: false, respond: () => txt("ok") });
     const rootConv = hub.rootConversation;
     const rootCid = Number(rootConv.id);
 

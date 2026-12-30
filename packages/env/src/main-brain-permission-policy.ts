@@ -5,7 +5,7 @@ import {
   type ExecutionTrustMode, type ExternalAgentKind, type MainBrainPosture,
 } from "@kulo/protocol";
 import { isProtectedAcpPath, resolveAcpPath } from "./external-agent-drivers.js";
-import { MAIN_BRAIN_MCP_SERVER_NAME, mainBrainReadInputHint, normalizeMainBrainMemoryArgs, validateMainBrainToolArguments } from "./loopback-mcp-server.js";
+import { MAIN_BRAIN_MCP_SERVER_NAME, mainBrainLocalCorrection, normalizeMainBrainMemoryArgs, validateMainBrainToolArguments } from "./loopback-mcp-server.js";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 
 /**
@@ -207,17 +207,23 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   // agy 1.6 wraps MCP calls as "execute". Never let this wrapper fall through to native command approvals.
   if (r.kind === "antigravity" && r.toolName === "call_mcp_tool") {
     const raw = obj(r.rawInput), name = str(raw.ToolName);
-    const args = normalizeMainBrainMemoryArgs(name, raw.Arguments);
     const once = r.choices.filter(c => c.kind === "allow_once");
     const id = pickPermissionChoice(once, true);
     if (r.toolKind !== "execute" || r.locations?.length || r.title !== `MCP Tool ${name}` ||
         raw.ServerName !== MAIN_BRAIN_MCP_SERVER_NAME || Object.keys(raw).length !== 3 ||
-        (!validateMainBrainToolArguments(name, args) && !mainBrainReadInputHint(name, args)) ||
+        !MAIN_BRAIN_MCP_TOOL_NAMES.some(tool => tool === name) ||
         (r.enabledMcpTools !== undefined && !r.enabledMcpTools.includes(name)) ||
         !id || r.choices.filter(c => c.id === id).length !== 1) {
       return decide(false, "other", "unverified MCP request or no single-use grant", true);
     }
-    return { allow: true, category: "kulo_tool", reason: "Kulo MCP tool", hardRedline: false, choiceId: id };
+    const args = normalizeMainBrainMemoryArgs(name, raw.Arguments);
+    const valid = validateMainBrainToolArguments(name, args);
+    // A single-use choice reaches the loopback tool. It revalidates and returns
+    // a correction locally for invalid input, without invoking the Hub.
+    if (!valid && !mainBrainLocalCorrection(name, args)) {
+      return decide(false, "other", `unrecognized arguments for ${name}`, true);
+    }
+    return { allow: true, category: "kulo_tool", reason: valid ? "Kulo MCP tool" : "Kulo MCP input correction", hardRedline: false, choiceId: id };
   }
   if (isAllowedMainBrainPermission(r.title, r.toolName)) return decide(true, "kulo_tool", "Kulo MCP tool");
   if (r.posture !== "federated_os") {

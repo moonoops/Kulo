@@ -402,6 +402,7 @@ export async function installHeadlessRuntimeRelease(opts: {
   expectedArchive: { size: number; sha256: string };
   version: string;
   installRoot: string;
+  signal?: AbortSignal;
 }, handoff?: (selected: RuntimeSelection) => Promise<void>): Promise<{ versionDir: string; currentLink: string; previousTarget?: string }> {
   if (typeof opts.version !== "string" || !parseReleaseSemver(opts.version)) throw new Error("运行时版本号无效。");
   if (typeof opts.archivePath !== "string" || !opts.archivePath.trim()) throw new Error("更新包路径无效。");
@@ -431,13 +432,18 @@ export async function installHeadlessRuntimeRelease(opts: {
     await fsp.chmod(stagedArchive, 0o600);
     await verifyArchiveDigest(stagedArchive, expected);
     try {
-      await execFileAsync("tar", ["-xzf", stagedArchive, "-C", stageDir], { timeout: 120_000 });
+      await execFileAsync("tar", ["-xzf", stagedArchive, "-C", stageDir], {
+        timeout: 120_000, signal: opts.signal,
+        // The SSH user's TAR_OPTIONS and PATH must not override extraction policy.
+        ...(process.platform === "linux" && { env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } }),
+      });
     } finally {
       await fsp.rm(stagedArchive, { force: true });
     }
     const items = await fsp.readdir(stageDir, { withFileTypes: true });
     const unpacked = items.length === 1 && items[0]!.isDirectory() ? path.join(stageDir, items[0]!.name) : stageDir;
     const checked = await verifyHeadlessRuntime(unpacked, opts.version);
+    opts.signal?.throwIfAborted();
     const previous = previousDir ? await verifyPreviousRuntime(previousDir) : undefined;
     if (previous && previous.dataVersion !== checked.dataVersion) {
       throw new Error("新旧版本的数据格式不兼容，已保留当前版本。");

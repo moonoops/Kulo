@@ -46,6 +46,8 @@ it("keeps a delivered quote distinguishable from a notice without persisting its
 
 it("does not count an empty-history notice as a quote or remove it from the model request", async () => {
   const { hub, fact, scripted } = await fixture();
+  // Finish initial indexing before checking the result of an empty search.
+  await hub.memoryRuntime.builtinMemory.history.drain();
   await sendAndWait(hub, "请查找关于苍鹭岛航道的原话", { requestId: "absent" });
   expect(await fact("absent")).toMatchObject({ attempts: [
     { model: { recall: { history: "notice" }, context: { historyQuote: false } } },

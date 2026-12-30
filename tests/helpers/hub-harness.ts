@@ -61,6 +61,8 @@ export interface HubFixtureOptions extends ScriptedHandlers {
   withTitleRouter?: boolean;
   authToken?: string;
   enableLocalEnv?: boolean;
+  /** Opt in only for tests that expect immediate delivery regardless of the host clock. */
+  quietHours?: false;
   config?: KuloHubConfigOverrides;
   hubInit?: Omit<KuloHubInitOptions, "config" | "models" | "providerId">;
   http?: boolean | KuloHubServerOptions;
@@ -251,6 +253,12 @@ export function createHubApiClient(baseUrl: string, defaultToken = HUB_TEST_ADMI
   };
 }
 
+export async function disableQuietHours(hub: KuloHub) {
+  const { quietHours } = await hub.assistantWatchRules.list();
+  if (!quietHours) throw new Error("Missing effective quiet hours in test Hub");
+  if (quietHours.enabled) await hub.assistantWatchRules.setQuietHours({ ...quietHours, enabled: false });
+}
+
 export async function createHubFixture(options: HubFixtureOptions = {}) {
   const dir = useTempDir(options.prefix ?? "kulo-hub-", { autoCleanup: options.autoCleanup });
   const stateDir = options.config?.stateDir ?? path.join(dir, "state");
@@ -323,6 +331,7 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
     }
     return { server, api: api! };
   };
+  if (options.quietHours === false) await disableQuietHours(hub);
   if (options.http) await startHttpServer(typeof options.http === "object" ? options.http : {});
 
   return {

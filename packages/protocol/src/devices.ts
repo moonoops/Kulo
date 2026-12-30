@@ -178,6 +178,11 @@ export const OFFICIAL_TURN_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export interface DeviceTransport {
   transportRoute?: ConnectionRoute; relayNodeId?: string; p2pPath?: "direct" | "turn"; turnPolicyMode?: TurnPolicyMode;
 }
+export interface StandbyUpgradeStatus {
+  operationId: string;
+  phase: "preparing" | "downloading" | "verifying" | "probing" | "waiting" | "switching" | "failed" | "cancelled";
+  error?: string;
+}
 export interface InterconnectedDevice extends DeviceTransport {
   id: string; name: string; kind: "local" | "reverse-ws" | "ssh"; deviceKind?: DeviceClientKind;
   readonly companionDeviceId?: string; readonly connectionMode?: DeviceConnectionMode;
@@ -186,6 +191,7 @@ export interface InterconnectedDevice extends DeviceTransport {
   status: "pending" | "online" | "offline"; rootDir: string; info?: DeviceSystemInfo;
   lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; sshSourceDeviceId?: string; clusterRole?: ClusterRole;
   isPreferredPrimary?: boolean; warmStandbyCapable?: boolean; syncStatus?: ClusterSyncStatus;
+  standbyUpgradeCapable?: boolean; standbyUpgrade?: StandbyUpgradeStatus;
   publicAccess?: NodePublicAccessConfig; publicAccessStatus?: PublicAccessRuntimeStatus; publicRelayCapable?: boolean;
   kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
   remoteUpdateCapable?: boolean; updateStatus?: import("./release-updates.js").DeviceRemoteUpdateStatus;

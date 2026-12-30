@@ -1,0 +1,42 @@
+@reference "../../kulo.css";
+
+.kulo-document-pages {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0;
+  max-height: inherit; overflow: hidden; background: var(--surface); color: var(--foreground);
+}
+.kulo-document-scroll {
+  @apply scrollbar;
+  position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto;
+}
+.kulo-document-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.kulo-document-scroll:has(.kulo-artifact-feedback[role="status"]) { flex-basis: var(--kulo-last-page-height, auto); }
+.kulo-document-sheet { min-width: 0; min-height: 0; }
+.kulo-document-pages:not([data-paged="pdf"]) .kulo-document-sheet { zoom: var(--kulo-file-zoom, 1); }
+/* Reserve the same stage across slides. Images shrink before a long slide needs to scroll. */
+.kulo-document-pages[data-paged="pptx"]:has(.kulo-document-pager) .kulo-document-scroll {
+  container-type: size; flex-basis: clamp(336px, 56.25cqi, 680px);
+}
+.kulo-document-pages[data-paged="pptx"]:has(.kulo-document-pager) .kulo-pptx-slide {
+  margin-block: 0; height: 100cqh; justify-content: safe center;
+}
+.kulo-pptx-slide > :is(.kulo-office-image, .kulo-office-image-button) {
+  align-self: center; min-height: min(100px, 28cqi);
+}
+.kulo-document-pager {
+  display: flex; flex-wrap: wrap; flex: none; align-items: center; justify-content: space-between;
+  gap: var(--kulo-space-1); padding: 2px var(--kulo-space-2); border-top: 1px solid var(--separator);
+}
+.kulo-document-page-buttons { display: flex; align-items: center; gap: var(--kulo-space-1); margin-inline-start: auto; }
+@media (pointer: coarse) {
+  .kulo-document-pager .button { min-height: 44px; min-width: 44px; }
+}
+@keyframes kulo-document-turn {
+  from { opacity: .5; translate: var(--kulo-slide-in, 12px) 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .kulo-document-scroll[data-turn="back"] { --kulo-slide-in: -12px; }
+  :root:not([data-reduce-motion="true"]) .kulo-document-scroll[data-turn] :is(.kulo-pptx-slide, .kulo-docx-paper, .kulo-pdf-page[aria-busy="false"]) {
+    animation: kulo-document-turn 160ms ease-out;
+  }
+}

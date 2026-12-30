@@ -141,8 +141,8 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_customization", "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
-// Native sessions cache the tool schema, including private source proposal actions.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 18;
+// Native sessions cache MCP schemas and descriptions, including action-specific input rules.
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 19;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 

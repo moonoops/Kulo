@@ -244,7 +244,7 @@ describe("P0 cross-slice integration seams (P0-A ↔ P0-B ↔ P0-C)", () => {
   }, 20_000);
 
   it("3. reconciles active rule deliveries idempotently on hub.assistantCoordinator.start() and revokes deleted rules without leaking notifications or stuck receipts", async () => {
-    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => textTurn("ok") });
+    const { hub } = await createHubFixture({ quietHours: false, enableLocalEnv: false, respond: () => textTurn("ok") });
     const notifications: MainSessionNotificationEvent[] = [];
     hub.subscribe({ onNotification: (ev) => notifications.push(ev) });
 

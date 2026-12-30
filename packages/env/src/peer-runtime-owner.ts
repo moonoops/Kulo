@@ -101,12 +101,12 @@ export class DevicePeerOwner {
 
 export const claimDevicePeer = (cfg: DevicePeerConfig, cfgPath: string, authToken?: string) => new DevicePeerOwner(cfg, cfgPath, authToken);
 
-export async function discoverDevicePeer(cfg: DevicePeerConfig, localToken?: string, cfgPath = getPeerConfigPath()) {
+export async function discoverDevicePeer(cfg: DevicePeerConfig, localToken?: string, cfgPath = getPeerConfigPath(), timeoutMs?: number) {
   const insts = peerInstances(cfg, cfgPath), tok = localToken?.trim() || undefined;
   const stable = insts.length > 1 ? insts[0]!.files.name : undefined;
   const route = tok ? `/_kulo/instance?peerCredential=${hintOf(cfg.clientToken, tok)}` : "/_kulo/instance";
   for (const inst of insts) {
-    const found = await discoverLocalInstance(inst.files, route, tok ?? inst.token);
+    const found = await discoverLocalInstance(inst.files, route, tok ?? inst.token, timeoutMs);
     if (!found) continue;
     if (stable && "peerScope" in found.status && found.status.peerScope !== stable) throw new Error("本机设备客户端正在使用其他主脑或工作目录。");
     return found;

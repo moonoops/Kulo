@@ -25,6 +25,8 @@
   border-radius: 1px;
   pointer-events: none;
 }
+/* A native drag cancelled with Escape may end without a final dragleave. */
+.kulo-sidebar-order:not(:has(> [data-dragging])) > .kulo-sidebar-drop { display: none; }
 .kulo-sidebar-drop[data-drop-target] { background: var(--accent); }
 .kulo-sidebar-drop:first-child { top: 2px; }
 .kulo-sidebar-drop:last-child { bottom: 2px; }

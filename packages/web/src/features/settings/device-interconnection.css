@@ -64,6 +64,18 @@
 }
 .kulo-topology-edge > span { position: relative; z-index: 1; padding-inline: 5px; background: var(--plot-bg); text-align: center; }
 .kulo-topology-branch[data-active="true"] > .kulo-topology-edge { color: var(--highlight); }
+.kulo-topology-branch[data-sync] > .kulo-topology-edge {
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  justify-items: center;
+}
+.kulo-topology-plot > .kulo-topology-branches > [data-sync] > .kulo-topology-edge { gap: var(--kulo-space-2); }
+.kulo-topology-plot > .kulo-topology-branches > [data-sync] > .kulo-topology-edge > span { background: transparent; }
+.kulo-topology-branch[data-sync] > .kulo-topology-edge > :first-child { align-self: end; }
+.kulo-topology-branch[data-sync] > .kulo-topology-edge > :last-child { align-self: start; }
+.kulo-topology-sync { display: inline-flex; align-items: center; gap: var(--kulo-space-1); }
+[data-sync="synced"] > .kulo-topology-edge > .kulo-topology-sync { color: color-mix(in oklab, var(--success) 60%, var(--foreground)); }
+[data-sync="error"] > .kulo-topology-edge > .kulo-topology-sync { color: color-mix(in oklab, var(--danger) 75%, var(--foreground)); }
 .kulo-topology-branch .kulo-topology-branches { gap: 0; }
 .kulo-topology-branch .kulo-topology-branches .kulo-topology-edge { min-height: 42px; }
 .kulo-topology-branch .kulo-topology-branches:has(> :nth-child(2)) { padding-inline-start: var(--kulo-space-4); }
@@ -139,7 +151,6 @@
   .kulo-node-name { grid-area: 1 / 2; }
   .kulo-node-meta > .truncate { grid-area: 2 / 2; }
   .kulo-node-meta .kulo-node-status { grid-area: 1 / 3 / 4; }
-  .kulo-topology-node > div > div:last-child:not(.kulo-node-meta) { grid-area: 3 / 2; }
   .kulo-topology-node > .mc-icon { width: 32px; height: 32px; }
   .kulo-topology-inspector { padding: 20px; }
   .kulo-device-detail-head { gap: var(--kulo-space-3); }

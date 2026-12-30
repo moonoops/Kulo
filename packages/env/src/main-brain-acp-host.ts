@@ -439,6 +439,7 @@ export async function launchMainBrainAcpTurn(
     runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
     conversationId: mb.conversationId, turnToken: mb.turnToken, redact,
     handler: (inv) => { assertWorkspace?.(); return toolHandler(inv); },
+    onCorrection: (tool, code) => o.event("state", `MCP input correction tool=${tool} code=${code}`),
     ...(enabledTools ? { enabledTools } : {}),
   };
   const mcp = await startMainBrainMcp(mcpOpts);

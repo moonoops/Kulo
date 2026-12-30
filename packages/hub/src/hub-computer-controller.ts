@@ -60,8 +60,8 @@ const HANDOFF_OPTIONS = [
   { id: "confirm", label: "已完成，请继续", tone: "primary" as const },
   { id: "cancel", label: "跳过并停止", tone: "secondary" as const, action: "stop" as const },
 ];
-const formatHandoff = (h: Readonly<ActiveComputerHandoff> | undefined, active: boolean, tool: ToolKind) =>
-  active && h ? compact({ requestId: h.requestId, cardId: h.cardId, reason: h.reason, target: h.tool, expiresAt: h.expiresAt, url: h.url, app: h.app, interactive: tool === "browser" }) : undefined;
+const formatHandoff = (h: Readonly<ActiveComputerHandoff> | undefined) =>
+  h && compact({ requestId: h.requestId, cardId: h.cardId, reason: h.reason, target: h.tool, expiresAt: h.expiresAt, url: h.url, app: h.app, interactive: h.tool === "browser" });
 
 /** Owns browser/desktop computer-use sessions, human handoff cards, live previews, and idle orchestrator sessions. */
 export class HubComputerController {
@@ -87,9 +87,7 @@ export class HubComputerController {
     const extension = createComputerUseExtension({
       scope: (api, tool) => c.#resolveScope(api, tool ?? "browser"),
       execute: (envId, req, signal) => {
-        if (req.tool === "browser" ? !c.#settings.browserEnabled : !c.#settings.desktopEnabled) {
-          throw new Error(`${req.tool === "browser" ? "浏览器" : "桌面"}操控已关闭，请在「工具与技能 → 电脑操控」中开启。`);
-        }
+        c.#assertEnabled(req.tool);
         return c.#env.requestComputerUse(envId, req, signal);
       },
       sessionOpened: (scope, tool, sid) => c.#onSessionOpened(scope, tool, sid),
@@ -135,7 +133,14 @@ export class HubComputerController {
     else this.#inFlight.set(tid, next);
     return true;
   }
+  #enabled(tool: ToolKind) {
+    return tool === "browser" ? this.#settings.browserEnabled : this.#settings.desktopEnabled;
+  }
+  #assertEnabled(tool: ToolKind) {
+    if (!this.#enabled(tool)) throw new Error(`${tool === "browser" ? "浏览器" : "桌面"}操控已关闭，请在「工具与技能 → 电脑操控」中开启。`);
+  }
   #envWithCap(envId: string, tool: ToolKind) {
+    if (!this.#enabled(tool)) return;
     const env = this.#env.getEnvDescriptor(envId);
     return env?.online && env.capabilities.includes(`agent-${tool}`) ? env : undefined;
   }
@@ -295,25 +300,24 @@ export class HubComputerController {
       const env = this.#envWithCap(s.envId, s.tool);
       const originTid = ticket ? (ticket.originTopicId ?? "root") : undefined;
       const originTopic = originTid ? state?.topics?.[originTid] : undefined;
-      const h = this.#handoffs.get(s.ticketId);
-      const active = Boolean(h?.sessionId === s.sessionId && ticket?.status === "waiting" && ticket.waiting?.reason === "user");
+      const handoff = ticket?.status === "waiting" && ticket.waiting?.reason === "user" ? this.#handoffs.get(s.ticketId, s) : undefined;
       if (
         !ticket || ticket.id !== s.ticketId || ticket.envId !== s.envId || !originTopic || originTopic.deletedAt ||
         (!all && originTid !== topicId) || !env ||
-        (!active && (ticket.status !== "running" || ticket.runEpoch !== s.runEpoch || (scope?.subagent && scope.subagent.state !== "running")))
+        (!handoff && (ticket.status !== "running" || ticket.runEpoch !== s.runEpoch || (scope?.subagent && scope.subagent.state !== "running")))
       ) continue;
-      views.push(compact({ id: previewHash(key), ticketId: ticket.id, tool: s.tool, envId: env.id, deviceName: env.name, title: ticket.title, app: s.app, handoff: formatHandoff(h, active, s.tool) }));
+      views.push(compact({ id: previewHash(key), ticketId: ticket.id, tool: s.tool, envId: env.id, deviceName: env.name, title: ticket.title, app: s.app, handoff: formatHandoff(handoff) }));
     }
     for (const e of this.#orch.values()) {
       const topic = state?.topics?.[e.topicId];
       const env = this.#envWithCap(e.envId, e.tool);
       if (!topic || topic.deletedAt || (!all && e.topicId !== topicId) || !env) continue;
       const hKey = chatHandoffKey(e.topicId, e.tool, e.envId);
-      const h = this.#handoffs.get(hKey);
+      const h = this.#handoffs.get(hKey, e);
       views.push(compact({
         id: previewHash(chatPreviewKey(e.topicId, e.tool, e.sessionId)), ticketId: hKey, tool: e.tool, envId: env.id,
         deviceName: env.name, title: topic.title?.trim() || (e.tool === "browser" ? "主对话浏览器" : "主对话桌面"),
-        app: e.app, handoff: formatHandoff(h, h?.sessionId === e.sessionId, e.tool),
+        app: e.app, handoff: formatHandoff(h),
       }));
     }
     return views.slice(0, 16);
@@ -372,8 +376,8 @@ export class HubComputerController {
     const view = (await this.listComputerPreviews(topicId)).find((i) => i.id === id);
     if (!view?.handoff?.interactive || view.tool !== "browser") return false;
     const s = this.#findPreviewTarget(id);
-    return Boolean(s && this.#handoffs.hasActiveHandoff(s.handoffKey, s.sessionId)) &&
-      this.#env.sendComputerPreviewInput(s!.envId, { tool: "browser", sessionId: s!.sessionId }, event);
+    if (s?.tool !== "browser" || !this.#settings.browserEnabled || !this.#handoffs.get(s.handoffKey, s)) return false;
+    return this.#env.sendComputerPreviewInput(s.envId, { tool: "browser", sessionId: s.sessionId }, event);
   }
 
   async #requestHandoff(
@@ -396,6 +400,7 @@ export class HubComputerController {
     }
     const topicId = chat ? chatTopic(scope.ticketId) : (ticket!.originTopicId ?? "root");
     const originConvId = chat ? scope.conversationId : (ticket!.originConversationId ?? rt.getRootConversationId());
+    this.#assertEnabled(input.target);
     const envDesc = this.#envWithCap(scope.envId, input.target);
     if (!envDesc) throw new Error(chat ? "目标设备离线或未开启浏览器操控能力。" : "目标设备离线或未开启对应电脑操控能力。");
     if (chat) {
@@ -514,11 +519,11 @@ export class HubComputerController {
 
   #ticketCloseTasks(ticketId: string, strict: boolean, options: { park?: boolean; inheritedBrowserSession?: InheritedBrowserSession } = {}) {
     if (!options.park) this.#handoffs.clear(ticketId);
-    const sessions = [...this.#sessions].filter(([, s]) => s.ticketId === ticketId && !(options.park && this.#handoffs.hasActiveHandoff(ticketId, s.sessionId)));
+    const sessions = [...this.#sessions].filter(([, s]) => s.ticketId === ticketId && !(options.park && this.#handoffs.get(ticketId, s)));
     const matched = new Set(sessions.map(([k]) => k));
     const closeInherited = async (inh: InheritedBrowserSession) => {
       const key = sessKey(ticketId, "browser", inh.sessionId);
-      if (matched.has(key) || this.#closed.has(key) || (options.park && this.#handoffs.hasActiveHandoff(ticketId, inh.sessionId))) return;
+      if (matched.has(key) || this.#closed.has(key) || (options.park && this.#handoffs.get(ticketId, { tool: "browser", sessionId: inh.sessionId }))) return;
       await this.#closeTicketSession(ticketId, key, inh.envId, "browser", inh.sessionId, strict);
     };
     const tasks = sessions.map(([k, s]) => this.#closeTicketSession(ticketId, k, s.envId, s.tool, s.sessionId, strict));
@@ -579,27 +584,25 @@ export class HubComputerController {
     this.#tombstones.clear();
   }
 
-  /** Ensures an active or inherited external ticket browser session is tracked for previews and cleanup. */
-  ensureTicketBrowserSession(ticket: Readonly<TicketRecord>, runEpoch: number, sessionId: string, envId: string): void {
-    if (ticket.inheritedBrowserSession?.sessionId === sessionId) {
+  /** Bind external calls to the same preview, handoff and cleanup lifecycle as built-in tasks. */
+  ensureTicketSession(ticket: Readonly<TicketRecord>, tool: ToolKind, sessionId: string, app?: string): void {
+    if (tool === "browser" && ticket.inheritedBrowserSession?.sessionId === sessionId) {
       const entry = this.#hydrateInherited(ticket, ticket.workerConversationId);
-      if (entry) entry.runEpoch = runEpoch;
+      if (entry) entry.runEpoch = ticket.runEpoch;
       return;
     }
-    if (!this.#sessions.has(sessKey(ticket.id, "browser", sessionId))) {
-      this.#trackSession(compact({
-        ticketId: ticket.id, envId, tool: "browser" as const, sessionId,
-        conversationId: ticket.workerConversationId, runEpoch,
-      }));
-    }
+    const previous = this.#sessions.get(sessKey(ticket.id, tool, sessionId));
+    this.#trackSession(compact({
+      ticketId: ticket.id, envId: ticket.envId, tool, sessionId, app: app ?? previous?.app,
+      conversationId: ticket.workerConversationId, runEpoch: ticket.runEpoch,
+    }));
   }
 
-  /** Marks an external ticket browser session closed and clears any persisted inherited reference. */
-  async markTicketBrowserClosed(ticketId: string, sessionId: string): Promise<void> {
-    const key = sessKey(ticketId, "browser", sessionId);
+  async markTicketSessionClosed(ticketId: string, tool: ToolKind, sessionId: string): Promise<void> {
+    const key = sessKey(ticketId, tool, sessionId);
     this.#sessions.delete(key);
     this.#closed.add(key);
-    await this.#clearPersistedInherited(ticketId, sessionId);
+    if (tool === "browser") await this.#clearPersistedInherited(ticketId, sessionId);
   }
 
   /** Requests an interactive human handoff card and waits on a worker-scoped ticket session. */

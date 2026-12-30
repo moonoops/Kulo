@@ -301,6 +301,7 @@ function siblingArtifactUrl(feedUrl: string, tag: string, name: string): string 
 export async function fetchVerifiedReleaseFeed(opts: {
   feedUrls: readonly string[];
   trustedKeys: Readonly<Record<string, string>>;
+  requireStable?: boolean;
   fetch?: typeof fetch;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -319,7 +320,13 @@ export async function fetchVerifiedReleaseFeed(opts: {
       });
       const rawSigText = (await readBoundedBytes(sigRes.response, MAX_SIG_BYTES, opts.signal)).toString("utf8");
       verifyReleaseFeedSignature(rawFeedBytes, rawSigText, opts.trustedKeys);
-      const feed = validateReleaseFeed(JSON.parse(rawFeedBytes.toString("utf8")), { allowLocalHttp: opts.allowLocalHttp });
+      const raw = JSON.parse(rawFeedBytes.toString("utf8"));
+      const feed = validateReleaseFeed(raw, { allowLocalHttp: opts.allowLocalHttp });
+      // Existing signed latest.json files identify their channel by the release tag.
+      if (opts.requireStable && ((raw.channel !== undefined && raw.channel !== "stable") ||
+          feed.tag !== `v${feed.version}` || !/^\d+\.\d+\.\d+$/.test(feed.version))) {
+        throw new Error("备用主机只接受正式发布的稳定版本。");
+      }
       return { feedUrl, feed };
     } catch (err) {
       if (opts.signal?.aborted) throw err;

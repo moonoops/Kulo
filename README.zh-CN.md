@@ -264,7 +264,9 @@ pnpm --filter @kulo/env exec agent-browser install
 | [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P 穿透建连服务（支持 Cloudflare Workers 与 Node.js 22 独立部署） |
 | [`packages/push-relay`](packages/push-relay) | Apache-2.0 | 脱敏加密推送中继服务（支持 Cloudflare Workers、Node.js 22 与 Docker） |
 
-提交改动前请运行完整检查（类型检查、全仓构建与测试套件）：
+在 macOS 上运行全仓测试时，请使用 Node.js 官方独立发行版（CI 使用 22.24.0）。隔离实验和恢复测试会把 Node 复制到临时目录，依赖安装目录中动态库的版本可能无法启动。
+
+提交改动前请运行完整检查，包括类型检查、全仓构建与测试套件。
 
 ```sh
 pnpm typecheck && pnpm build && pnpm test

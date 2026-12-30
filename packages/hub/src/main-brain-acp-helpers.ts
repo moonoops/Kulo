@@ -83,9 +83,7 @@ export interface MainBrainSettingsSlice {
   presentation?: { agentName?: string; userName?: string; language?: string };
   getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
   getSkillBundlePaths?: (kind: P.ExternalAgentKind) => Promise<string[]>;
-  resolveEnabledMcpTools?: (opts: {
-    kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints;
-  }) => string[];
+  resolveEnabledMcpTools?: (opts: import("./execution-capabilities.js").MainBrainToolSelection) => string[];
 }
 
 export interface QueuedTurn extends MainBrainEnqueueInput {

@@ -55,7 +55,7 @@ describe("chat file actions, classification & preview utilities", () => {
     await downloadFileAsset(asset);
     vi.runAllTimers();
     expect([anchor.download, revoke.mock.calls[0]]).toEqual(["方案.pptx", ["blob:dl"]]);
-    await expect(openFileInDefaultApp(asset.id)).rejects.toThrow("请下载文件");
+    await expect(openFileInDefaultApp(asset.id)).rejects.toThrow("请先另存为");
 
     const tab = { opener: {}, closed: false, location: { replace: vi.fn() }, close: vi.fn() };
     vi.stubGlobal("window", { open: vi.fn(() => tab) });
@@ -75,6 +75,7 @@ describe("chat file actions, classification & preview utilities", () => {
       ["a.html", "text/html", "html"], ["a.txt", "text/html", "text"], ["a.html", OCT, undefined],
       ["a.PDF", OCT, "pdf"], ["a", "application/pdf", "pdf"], ["a.docx", OCT, "docx"],
       ["a.XLSX", OCT, "xlsx"], ["a.pptx", OCT, "pptx"], ["a.md", OCT, "markdown"],
+      ["a.svg", OCT, "svg"], ["a", "image/svg+xml", "svg"], ["a.csv", "text/csv", "csv"], ["a.tsv", OCT, "csv"],
       ["a.json", "application/json", "text"], ["a.py", OCT, "text"], ["a.doc", OCT, undefined], ["a.zip", OCT, undefined],
     ];
     for (const [name, mimeType, exp] of kinds) expect([filePreviewKind({ name, mimeType }),

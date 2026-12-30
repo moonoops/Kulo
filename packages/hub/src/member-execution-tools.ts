@@ -10,6 +10,7 @@ import type { TicketRecord, WorkerReportRecord } from "@kulo/protocol";
 import { optStr, reqStr, strEnum, textToolResult, toolErrorResult, toolObj } from "./core/tool-helpers.js";
 import { asRecord, compact } from "./core/validation.js";
 import { checkedExecutionPath, executionFileInfo } from "./execution-files.js";
+import { executionToolNames, hasExecutionGrant } from "./execution-capabilities.js";
 import { memberRequestId, memberResponse, type MemberRequests } from "./member-observation.js";
 import type { KuloProjects } from "./projects.js";
 import { containsToolOverflowMarker, spillOversizedReport } from "./report-overflow.js";
@@ -19,6 +20,7 @@ import * as S from "./state.js";
 import { cloneDurable, sha256Hex } from "./ticket-card-view.js";
 import { assertTicketProjectAuthorized, hasHardExecuteRedline, isInsideDir, pathApiForPlatform } from "./ticket-dispatch.js";
 import { currentReviewSource } from "./ticket-review-source.js";
+import { isToolSurfaceAllowed, type ToolSurfaceRuntimeState } from "./tool-surface.js";
 import type { ContentToolsOptions } from "./tools-content.js";
 import type { KuloUploadStore } from "./uploads.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
@@ -33,6 +35,8 @@ type MemberExecutionOptions = {
   projects(): KuloProjects;
   connections?: ConnectionToolController;
   connectionScopeCurrent?(t: Ticket): boolean;
+  sharedTools: readonly ToolRegistration[];
+  computerSurface(t: Ticket): ToolSurfaceRuntimeState;
   envManager: EnvManager;
   uploads: KuloUploadStore;
   publishAsset: NonNullable<ContentToolsOptions["publishAsset"]>;
@@ -131,9 +135,10 @@ function joinedOriginals(t: Ticket, command: string, platform?: string) {
   return files.size > 1 ? files : undefined;
 }
 
-export function memberToolNames(t: Ticket, sandboxed: boolean) {
+export function memberToolNames(t: Ticket, sandboxed: boolean, surface?: MemberExecutionOptions["computerSurface"]) {
+  const m = t.memberExecution;
   const allowed = new Set(["kulo_report"]);
-  if (t.memberExecution?.previewOnly) {
+  if (m?.previewOnly) {
     if (t.projectId) allowed.add("read");
     return allowed;
   }
@@ -142,7 +147,14 @@ export function memberToolNames(t: Ticket, sandboxed: boolean) {
     allowed.add("kulo_connections");
     allowed.add("kulo_connection_use");
   }
-  if (t.memberExecution?.sourceEntryId && !t.parentTicketId && !t.schedule) allowed.add("kulo_service");
+  if (m?.sourceEntryId && !t.parentTicketId && !t.schedule) allowed.add("kulo_service");
+  // Built-in runs must have a matching frozen sandbox grant for this epoch.
+  if (surface && sandboxed && !t.externalExecution && hasExecutionGrant(t)) {
+    const runtime = { ...surface(t), hasScratch: !!t.scratchDir };
+    for (const name of executionToolNames) {
+      if (isToolSurfaceAllowed(name, runtime)) allowed.add(name);
+    }
+  }
   if (t.projectId || t.scratchDir) allowed.add("read");
   if (t.scratchDir || (t.projectId && !t.readOnly)) {
     allowed.add("write");
@@ -185,8 +197,13 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
       const { t, state, pending } = await activeMember(tx, api.conversationId, opts);
       if (name === "kulo_publish_asset" && pending.runEpoch === t.runEpoch && pending.missing?.length) throw new Error(missingMaterials);
       const mode = state.ticketExecutionModes?.[t.id];
-      const allowed = memberToolNames(t, mode?.runEpoch === t.runEpoch && mode.mode === "sandboxed");
-      if (!allowed.has(name) || (t.latestReport && t.latestReport.state !== "progress")) throw new MemberExpired();
+      const allowed = memberToolNames(t, mode?.runEpoch === t.runEpoch && mode.mode === "sandboxed",
+        executionToolNames.has(name) ? opts.computerSurface : undefined);
+      if (t.latestReport && t.latestReport.state !== "progress") throw new MemberExpired();
+      if (!allowed.has(name)) {
+        if (executionToolNames.has(name)) throw new Error("当前任务或目标设备已不再提供此工具。");
+        throw new MemberExpired();
+      }
       return cloneDurable(t);
     }, ctx);
   }
@@ -274,13 +291,16 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         description: "Stage a generated file from this task for review. pending_review is not a delivery receipt.",
         parameters: toolObj({ path: reqStr("Path of an output file."), name: optStr(), mime_type: optStr(), caption: optStr() }),
       } : {}),
-      replay: name === "read" || name === "kulo_tool_output_read" || name === "kulo_publish_asset" ? "safe" : "unsafe",
+      replay: executionToolNames.has(name) ? tool.replay :
+        name === "read" || name === "kulo_tool_output_read" || name === "kulo_publish_asset" ? "safe" : "unsafe",
       execute: async (args, api, ctx) => {
         let required: string | undefined;
         try {
           const t = await check(api, ctx, name);
           await assertTicketProjectAuthorized(opts.projects(), opts.envManager, t, ctx);
-          if (name === "kulo_tool_output_read" || name === "kulo_connections" || name === "kulo_connection_use") return await tool.execute(args, api, ctx);
+          if (executionToolNames.has(name) || name === "kulo_tool_output_read" || name === "kulo_connections" || name === "kulo_connection_use") {
+            return await tool.execute(args, api, ctx);
+          }
           const a = asRecord(args) ?? {};
           const platform = opts.envManager.getEnvDescriptor(t.envId)?.platform;
           if (name === "read") required = requiredFile(t, a.path, platform);
@@ -399,7 +419,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
 
   const connections = opts.connections ? createConnectionTools(opts.connections, "worker").filter(tool => tool.name !== "kulo_connection_request") : [];
   return defineExtension({
-    name: "kulo-member-execution", tools: [report, ...connections],
+    name: "kulo-member-execution", tools: [report, ...connections, ...opts.sharedTools],
     hooks: [hook(GenerationTask, {
       beforeRequest: async ({ messages }, api, ctx) => {
         try {
@@ -449,6 +469,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         }, ctx);
       },
     })],
-    wraps: ["read", "write", "edit", "bash", "kulo_tool_output_read", "kulo_publish_asset", ...connections.map(t => t.name)].map(wrap),
+    wraps: ["read", "write", "edit", "bash", "kulo_tool_output_read", "kulo_publish_asset",
+      ...connections.map(t => t.name), ...executionToolNames].map(wrap),
   });
 }

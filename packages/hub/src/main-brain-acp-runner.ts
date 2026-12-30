@@ -481,7 +481,7 @@ export class MainBrainAcpRunner {
       if (stopped()) return;
       const resolveMcpFn = this.#d.resolveEnabledMcpTools ?? settings.resolveEnabledMcpTools;
       const surface = resolveMcpFn
-        ? resolveMcpFn({ kind: client.kind, posture, capabilityHints: client.capabilityHints }).filter((t) => (P.MAIN_BRAIN_MCP_TOOL_NAMES as readonly string[]).includes(t))
+        ? resolveMcpFn({ envId: client.envId, kind: client.kind, posture, capabilityHints: client.capabilityHints }).filter((t) => (P.MAIN_BRAIN_MCP_TOOL_NAMES as readonly string[]).includes(t))
         : undefined;
       const enabledMcpTools = externalChatTools(surface ?? P.MAIN_BRAIN_MCP_TOOL_NAMES, profile.scoped, !!projects.length, profile.toolTopic, profile.author?.id);
       a.enabledTools = enabledMcpTools;

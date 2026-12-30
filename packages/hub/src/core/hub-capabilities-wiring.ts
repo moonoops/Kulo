@@ -10,8 +10,9 @@ import { createDiagramPublisher, inspectAssetContent } from "../asset-publicatio
 import { prepareAttachmentPublication } from "../attachment-delivery.js";
 import { matchesReportUpload, submittedReportForReview } from "../assistant-ticket-access.js";
 import { arbitrateCapabilities } from "../capability-arbitrator.js";
+import { computerAccess, type MainBrainToolSelection } from "../execution-capabilities.js";
 import {
-  CapabilityKernelError, createCapabilityKernel, type CapabilityCallContext, type CapabilityKernel,
+  CapabilityKernelError, createCapabilityKernel, resolveDesktopSessionId, workerSkillBundles, type CapabilityCallContext, type CapabilityKernel,
 } from "../capability-kernel.js";
 import type { AppleHealthService } from "../connectors/apple-health-service.js";
 import type { AppleHealthQueryAction } from "../connectors/apple-health-store.js";
@@ -73,16 +74,14 @@ export interface HubCapabilityAssemblyDeps {
 
 export interface HubCapabilityAssembly {
   livingSummary: LivingSummaryService;
-  sharedBrowserPool: SharedBrowserPool;
+  closeBrowserPools(): Promise<void>;
   capabilityKernel: CapabilityKernel;
   mainBrainCapabilities: MainBrainCapabilitiesDeps;
   externalWorkerCapabilities: ExternalCapabilityRuntime;
-  resolveMainBrainMcpTools(opts: {
-    kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints;
-  }): string[];
+  resolveMainBrainMcpTools(opts: MainBrainToolSelection): string[];
   resolveExternalWorkerMcpTools(ticket: Readonly<P.TicketRecord>): string[];
   isExternalWorkerToolAllowed(ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName): boolean;
-  getSkillBundlePathsForAgent(kind: P.ExternalAgentKind): Promise<string[]>;
+  getSkillBundlePathsForAgent(kind: P.ExternalAgentKind, ticket?: Readonly<P.TicketRecord>): Promise<string[]>;
   getCapabilityFlags(ticket?: Readonly<P.TicketRecord>): { browserPoolEnabled: boolean; desktopEnabled: boolean; androidAvailable: boolean };
   commitProposedFacts(
     ticket: Readonly<P.TicketRecord>, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context,
@@ -180,13 +179,6 @@ function parseCardActions(raw: unknown): P.UiActionDefinition[] {
   });
 }
 
-function capCtxFromMain(src: MainBrainCapabilitySource): CapabilityCallContext {
-  return compact({
-    scope: "main" as const, conversationId: src.conversationId, topicId: src.topicId, inputEntryId: src.inputEntryIds.at(-1),
-    envId: src.envId, ownerId: `main:${src.conversationId}`, callId: src.callId, audience: "chat" as const,
-  });
-}
-
 function capCtxFromWorker(
   s: ExternalAgentToolScope,
   t: Readonly<P.TicketRecord> | undefined,
@@ -194,7 +186,7 @@ function capCtxFromWorker(
   return compact({
     scope: "worker" as const, conversationId: t?.originConversationId ?? t?.workerConversationId,
     workerConversationId: t?.workerConversationId, topicId: t?.originTopicId, ticketId: s.taskId, taskId: s.taskId,
-    runId: s.runId, runEpoch: s.runEpoch, envId: t?.inheritedBrowserSession?.envId ?? s.envId, projectId: t?.projectId,
+    runId: s.runId, runEpoch: s.runEpoch, envId: s.envId, projectId: t?.projectId,
     readOnly: t ? P.isEffectiveExternalReadOnly(t) : true, ownerId: `ticket:${s.taskId}`, audience: "worker" as const,
     androidDeviceIds: t ? androidTargetsOf(t) : [], browserSessionId: t?.inheritedBrowserSession?.sessionId,
     callId: s.callId, androidCalls: s.androidCalls,
@@ -287,17 +279,14 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     };
   };
 
-  const sharedBrowserPool = new SharedBrowserPool({
-    port: {
-      request: (req: P.ComputerUseRequest, sig?: AbortSignal) =>
-        d.envManager.requestComputerUse(d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId, req, sig),
-    },
-  });
+  // Pin each lease to a device even if the default worker changes mid-turn.
   const browserPoolsByEnv = new Map<string, SharedBrowserPool>();
-  const poolForEnv = (envId?: string): SharedBrowserPool => {
-    const defaultEnvId = d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId;
-    const targetEnvId = envId?.trim() || defaultEnvId;
-    if (targetEnvId === defaultEnvId) return sharedBrowserPool;
+  const closeBrowserPools = async () => {
+    await Promise.all([...browserPoolsByEnv.values()].map(pool => pool.closeAll()));
+    browserPoolsByEnv.clear();
+  };
+  const poolForEnv = (envId?: string) => {
+    const targetEnvId = envId?.trim() || d.envManager.pickDefaultWorkerEnvId() || d.envManager.localEnvId;
     let pool = browserPoolsByEnv.get(targetEnvId);
     if (!pool) {
       pool = new SharedBrowserPool({
@@ -407,27 +396,14 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   };
 
   const capKernel = createCapabilityKernel({
-    browserPool: sharedBrowserPool,
     resolveBrowserPool: (ctx) => poolForEnv(ctx.envId),
-    browserSessionExecute: async (envId, req, ctx) => {
-      if (ctx.ticketId && ctx.browserSessionId && ctx.runEpoch !== undefined) {
-        const snap = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT).catch(() => undefined);
-        const ticket = snap?.tickets[ctx.ticketId];
-        if (ticket) d.computer.ensureTicketBrowserSession(ticket, ctx.runEpoch, ctx.browserSessionId, envId);
-      }
-      const res = await d.envManager.requestComputerUse(envId, req, ctx.signal);
-      if (req.action === "close" && res.ok && ctx.ticketId && ctx.browserSessionId) {
-        await d.computer.markTicketBrowserClosed(ctx.ticketId, ctx.browserSessionId);
-      }
-      return res;
-    },
     isBrowserEnabled: () => d.computer.settings.browserEnabled,
     onHandoffCard: async ({ ctx, target, profileRef, reason, url, app }) => {
       if (ctx.ticketId && ctx.runEpoch !== undefined) {
         const envId = ctx.envId ?? d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId;
-        const sessionId = ctx.browserSessionId
-          ?? (target === "browser" ? poolForEnv(envId).getLease(profileRef)?.sessionId : ctx.desktopSessionId)
-          ?? computerUseSessionId({ ticketId: ctx.ticketId, conversationId: ctx.conversationId ?? 0, runEpoch: ctx.runEpoch });
+        const sessionId = target === "desktop" ? resolveDesktopSessionId(ctx)
+          : ctx.browserSessionId ?? poolForEnv(envId).getLease(profileRef)?.sessionId
+            ?? computerUseSessionId({ ticketId: ctx.ticketId, conversationId: ctx.conversationId ?? 0, runEpoch: ctx.runEpoch });
         return d.computer.requestExternalTicketHandoff(
           { ticketId: ctx.ticketId, runEpoch: ctx.runEpoch, envId }, { target, sessionId, reason, url, app },
           ctx.callId ?? "handoff", BACKGROUND_CONTEXT,
@@ -449,7 +425,18 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       return card ? { cardId: card.cardId } : undefined;
     },
     computerUse: {
-      execute: (envId, req, sig) => d.envManager.requestComputerUse(envId, req, sig),
+      execute: async (envId, req, sig, ctx) => {
+        const sid = "sessionId" in req && req.sessionId;
+        if (ctx?.ticketId && sid) {
+          const snap = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
+          const t = snap?.tickets[ctx.ticketId];
+          if (!t || t.status !== "running" || t.waiting || t.runEpoch !== ctx.runEpoch || t.envId !== envId) return forbid("电脑任务执行资格已失效。");
+          d.computer.ensureTicketSession(t, req.tool, sid, "app" in req ? req.app : undefined);
+        }
+        const res = await d.envManager.requestComputerUse(envId, req, sig);
+        if (ctx?.ticketId && sid && req.action === "close" && res.ok) await d.computer.markTicketSessionClosed(ctx.ticketId, req.tool, sid);
+        return res;
+      },
       isEnabled: () => d.computer.settings.desktopEnabled,
       defaultEnvId: () => d.envManager.pickDefaultWorkerEnvId() ?? d.envManager.localEnvId,
     },
@@ -509,7 +496,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       },
     },
     skills: d.skills, proposeSkill: d.proposeSkill, search: d.search,
-    allowPrivateWebFetch: (ctx) => d.settingsStore.getExecutionTrustMode() === "trusted" && ctx.executionMode !== "sandboxed",
+    allowPrivateWebFetch: (ctx) => d.settingsStore.getExecutionTrustMode() === "trusted" && ctx.executionMode === "trusted" && ctx.envId === d.envManager.localEnvId,
     readLivingSummary: (inp, ctx) => livingSummary.readForScope(inp, summaryGuard(ctx, false)),
     writeLivingSummary: async (inp, ctx) => {
       if (hasAppleHealthPrivateMarkers(inp.summary) || (inp.section && hasAppleHealthPrivateMarkers(inp.section))) {
@@ -673,6 +660,26 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     kind: "orchestrator" as const, conversationId: src.conversationId, isSettings: false,
   });
 
+  const deviceFor = (id: string) => d.envManager.getEnvDescriptor?.(id) ?? d.envManager.listEnvs().find(e => e.id === id);
+  const deviceContext = (envId: string, tools?: readonly string[], ticket?: Readonly<P.TicketRecord>, frozen?: P.ExecutionTrustMode) => {
+    const device = deviceFor(envId), access = computerAccess(device, d.computer.settings, ticket);
+    const available = (name: string) => !tools || tools.includes(name);
+    const capabilities = access.capabilities.filter(c =>
+      (c !== "agent-browser" || available("kulo_browser")) && (c !== "agent-desktop" || available("kulo_desktop")));
+    const executionMode = P.resolveEffectiveExecutionMode({
+      hubTrustMode: device?.online ? P.stricterExecutionTrustMode(d.settingsStore.getExecutionTrustMode(), frozen) : "sandboxed",
+      descriptor: device, isLocal: envId === d.envManager.localEnvId,
+    });
+    return { executionMode, skillRuntime: {
+      platform: device?.platform, capabilities, executionDomain: ticket?.executionDomain ?? "computer" as const,
+      androidAvailable: available("kulo_android") && (ticket ? !!androidTargetsOf(ticket).length : !!listOnlineAndroids().length),
+    } };
+  };
+  const capCtxFromMain = (src: MainBrainCapabilitySource): CapabilityCallContext => compact({
+    scope: "main" as const, conversationId: src.conversationId, topicId: src.topicId, inputEntryId: src.inputEntryIds.at(-1),
+    envId: src.envId, ownerId: `main:${src.conversationId}`, callId: src.callId, audience: "chat" as const,
+    scopedChat: !!src.scopedTools, ...deviceContext(src.envId, src.scopedTools ?? src.enabledTools, undefined, src.scopedTools ? "sandboxed" : undefined),
+  });
   const mainBrainCapabilities: MainBrainCapabilitiesDeps = {
     browser: (src, args) => capKernel.browser(capCtxFromMain(src), args),
     desktop: (src, args) => capKernel.desktop(capCtxFromMain(src), args),
@@ -759,38 +766,54 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     },
   };
 
-  const getCapabilityFlags = (ticket?: Readonly<P.TicketRecord>) => ({
-    browserPoolEnabled: d.computer.settings.browserEnabled,
-    desktopEnabled: d.computer.settings.desktopEnabled,
-    androidAvailable: ticket ? androidTargetsOf(ticket).length > 0 : listOnlineAndroids().length > 0,
-  });
+  const getCapabilityFlags = (ticket?: Readonly<P.TicketRecord>) => {
+    const access = ticket ? computerAccess(deviceFor(ticket.envId), d.computer.settings, ticket) : d.computer.settings;
+    return { browserPoolEnabled: access.browserEnabled, desktopEnabled: access.desktopEnabled,
+      androidAvailable: ticket ? androidTargetsOf(ticket).length > 0 : listOnlineAndroids().length > 0 };
+  };
 
+  const workerContext = async (s: ExternalAgentToolScope, tool: "browser" | "desktop" | "skill" | "web") => {
+    const st = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), t = st?.tickets[s.taskId];
+    if (!t || t.status !== "running" || t.waiting || t.envId !== s.envId || t.runEpoch !== s.runEpoch) return forbid("任务执行资格已失效。");
+    if (t.externalExecution || t.memberExecution) assertExternalAgentScope(s, st?.tickets);
+    const mode = st?.ticketExecutionModes?.[t.id];
+    const member = t.memberExecution && t.memberExecution.memberId !== "kulo";
+    const frozen = member || mode?.runEpoch !== t.runEpoch ? "sandboxed" : mode.mode;
+    const tools = resolveExternalWorkerMcpTools(t);
+    if (!tools.includes(`kulo_${tool}`)) return forbid("本次任务无权使用此工具。");
+    const ctx = { ...capCtxFromWorker(s, t), ...deviceContext(s.envId, tools, t, frozen) };
+    if (tool === "browser") {
+      if (t.inheritedBrowserSession && t.inheritedBrowserSession.envId !== s.envId) return forbid("浏览器会话不属于本次执行设备。");
+      // Leave a verified manual transfer intact. Otherwise keep the member's
+      // session separate from the shared profile and stable across handoffs.
+      if (member && !ctx.browserSessionId) ctx.browserSessionId = computerUseSessionId({ ticketId: t.id, conversationId: t.workerConversationId, runEpoch: 1 });
+    }
+    return ctx;
+  };
   const externalWorkerCapabilities: ExternalCapabilityRuntime = {
-    browser: async (s, args) => capKernel.browser(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
-    desktop: async (s, args) => capKernel.desktop(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
+    browser: async (s, args) => capKernel.browser(await workerContext(s, "browser"), args),
+    desktop: async (s, args) => capKernel.desktop(await workerContext(s, "desktop"), args),
     android: async (s, args) => {
       const ticket = assertExternalAgentScope(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets);
       return capKernel.android({ ...capCtxFromWorker(s, ticket), envId: s.envId }, args);
     },
-    skill: async (s, args) => capKernel.skill(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
-    web: async (s, args) => capKernel.web(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
+    skill: async (s, args) => capKernel.skill(await workerContext(s, "skill"), args),
+    web: async (s, args) => capKernel.web(await workerContext(s, "web"), args),
     livingSummary: async (s, args) => {
       const ticket = assertExternalAgentScope(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets);
       return capKernel.livingSummary({ ...capCtxFromWorker(s, ticket), envId: s.envId }, args);
     },
   };
 
-  const resolveMainBrainMcpTools = (opts: {
-    kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints;
-  }) => {
-    const flags = getCapabilityFlags();
+  const resolveMainBrainMcpTools = (opts: MainBrainToolSelection) => {
+    const access = computerAccess(deviceFor(opts.envId), d.computer.settings);
     const hints = opts.capabilityHints ?? DEFAULT_HINTS_BY_KIND[opts.kind];
     return arbitrateCapabilities({
       kind: opts.kind, posture: opts.posture, scope: "main",
       httpMcp: hints?.httpMcp, nativeWebSearch: hints?.nativeWebSearch, nativeBrowser: hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
-        browserEnabled: flags.browserPoolEnabled, desktopEnabled: flags.desktopEnabled, androidOnline: flags.androidAvailable,
+        browserEnabled: access.browserEnabled, desktopEnabled: access.desktopEnabled, androidOnline: !!listOnlineAndroids().length,
         memoryEnabled: d.memoryRuntime.builtinMemory.isEffectiveActive(), customizationEnabled: d.customizationEnabled,
         hasConnections: true, allowCollab: false, hasSkills: true,
       },
@@ -829,8 +852,10 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   const isExternalWorkerToolAllowed = (ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName) =>
     resolveExternalWorkerMcpTools(ticket).includes(toolName);
 
-  const getSkillBundlePathsForAgent = async (kind: P.ExternalAgentKind) => {
-    const bundles = await d.skills.listProjectableSkillBundles();
+  const getSkillBundlePathsForAgent = async (kind: P.ExternalAgentKind, ticket?: Readonly<P.TicketRecord>) => {
+    const bundles = ticket
+      ? await workerSkillBundles(d.skills, deviceContext(ticket.envId, resolveExternalWorkerMcpTools(ticket), ticket).skillRuntime)
+      : await d.skills.listProjectableSkillBundles();
     if (bundles.length) void d.skills.recordSyncedAgents(bundles.map((b) => b.id), [kind]).catch(() => {});
     return bundles.map((b) => b.sourceDir);
   };
@@ -853,7 +878,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   };
 
   return {
-    livingSummary, sharedBrowserPool, capabilityKernel: capKernel, mainBrainCapabilities, externalWorkerCapabilities,
+    livingSummary, closeBrowserPools, capabilityKernel: capKernel, mainBrainCapabilities, externalWorkerCapabilities,
     resolveMainBrainMcpTools, resolveExternalWorkerMcpTools, isExternalWorkerToolAllowed,
     getSkillBundlePathsForAgent, getCapabilityFlags, commitProposedFacts,
   };

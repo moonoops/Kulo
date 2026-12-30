@@ -466,7 +466,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     rt.closeHealthBridge, () => hub.connectionManager.closeAsync(), () => hub.envManager.setAndroidNotificationClassifier(undefined),
     () => hub.envManager.setConnectorHandlers(undefined), () => hub.haLanAudio.clear(), () => rt.topics.closeTitles(),
     () => rt.computer.closeAllHandoffs(), () => rt.topics.drainPendingActivity(), ...rt.watchdog.drainDetachers(),
-    () => hub.settingsAssistant.close(), () => rt.capAssembly?.sharedBrowserPool.closeAll(),
+    () => hub.settingsAssistant.close(), () => rt.capAssembly?.closeBrowserPools(),
   ];
   for (const step of teardownSteps) {
     await finish(step);

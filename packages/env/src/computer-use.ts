@@ -38,12 +38,14 @@ type DesktopSession = { app: string; windowId?: string; refs: Set<string>; readO
 // Only the owner may operate Kulo's own control surfaces. Bind this to
 // the observed application, never to a window title or a button's text.
 const OWNER_APPS = new Set(["kulo", "io.kulo.desktop", "kulo-owner-auth", "io.kulo.owner-auth"]);
-function desktopReadOnlyReason(requested: string, observed: unknown) {
-  if (typeof observed !== "string" || !observed.trim()) return "桌面快照没有标明实际应用，只能查看。";
-  const owner = [requested, observed].some(app => {
-    const name = app.trim().toLowerCase().split(/[\\/]/).filter(Boolean).at(-1);
-    return name && OWNER_APPS.has(name.replace(/\.(app|exe)$/, ""));
-  });
+const bidiApp = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+function desktopReadOnlyReason(app: unknown) {
+  if (typeof app !== "string" || !app.trim() || /[\x00-\x1f]/.test(app) || bidiApp.test(app)) {
+    return "桌面快照没有标明实际应用，只能查看。";
+  }
+  const parts = app.trim().toLowerCase().split(/[\\/]/).filter(Boolean);
+  const owner = parts.some((name, i) => (i === parts.length - 1 || name.endsWith(".app"))
+    && OWNER_APPS.has(name.replace(/\.(app|exe)$/, "")));
   return owner ? "Kulo 和本人确认窗口只能查看。可提交变更建议，由本人核对并决定。" : undefined;
 }
 
@@ -132,7 +134,7 @@ export class ComputerUseService {
   #sysChrome(sel: ManagedBrowserExecutable): boolean {
     return this.#plat === "darwin" && (!sel.executablePath || sel.executablePath.includes("/Google Chrome.app/"));
   }
-  #dropDesktop(id: string): void { rmTree(this.#p("desktop", "sessions", id)); this.#d.delete(id); }
+  #dropDesktop(id: string): void { this.#d.delete(id); rmTree(this.#p("desktop", "sessions", id)); }
 
   capabilities(): string[] {
     if (!SUPPORTED_PLATFORMS.has(this.#plat)) return [];
@@ -180,7 +182,7 @@ export class ComputerUseService {
           : isB ? await this.#execBrowser(req, active, sig) : await this.#execDesktop(req, active, sig);
         return isComputerUseResult(val, req) ? val : err("INVALID_TOOL_OUTPUT", "Invalid native output");
       } catch (e) {
-        if (!isB && req.action === "snapshot") this.#pv.clearDesktop(req.sessionId, "unavailable");
+        if (!isB && (req.action === "snapshot" || req.action === "wait")) this.#pv.clearDesktop(req.sessionId, "unavailable");
         if (sid) {
           const s = isB ? this.#b.get(sid) : this.#d.get(sid);
           s?.refs.clear();
@@ -472,10 +474,22 @@ export class ComputerUseService {
   async #execDesktop(req: Extract<ComputerUseRequest, { tool: "desktop"; sessionId: string }>, active: () => boolean, sig: AbortSignal): Promise<ComputerUseResult> {
     const { action, sessionId } = req;
     if (action === "close") { this.#pv.close({ tool: "desktop", sessionId }); this.#dropDesktop(sessionId); return this.#ok(req, { closed: true }); }
-    if (/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(req.app)) return this.#err(req, "INVALID_INPUT", "Invalid bidi characters");
-    if (this.#mode(req) !== "trusted" && this.#plat === "darwin" && isBlockedMacosDesktopApp(req.app)) {
-      return this.#err(req, "APPLICATION_CONNECTION_REQUIRED", "Use kulo_connection_use for Messages/Mail");
-    }
+    const deny = (code: string, message: string) => {
+      this.#pv.clearDesktop(sessionId, "unavailable");
+      this.#dropDesktop(sessionId);
+      return this.#err(req, code, message);
+    };
+    const sandboxed = this.#mode(req) !== "trusted";
+    const checkApp = (app: unknown) => {
+      if (!sandboxed) return;
+      if (desktopReadOnlyReason(app)) return deny("DESKTOP_ACCESS_DENIED", "未能确认可访问的目标应用。");
+      if (this.#plat === "darwin" && typeof app === "string" && isBlockedMacosDesktopApp(app)) {
+        return deny("APPLICATION_CONNECTION_REQUIRED", "Use kulo_connection_use for Messages/Mail");
+      }
+    };
+    if (bidiApp.test(req.app)) return deny("INVALID_INPUT", "Invalid bidi characters");
+    const blocked = checkApp(req.app);
+    if (blocked) return blocked;
     if ("text" in req && Buffer.byteLength(req.text) > 10_000) return this.#err(req, "INVALID_INPUT", "Desktop text exceeds 10,000 bytes");
     const isSnap = action === "snapshot" || action === "wait", s = this.#d.get(sessionId);
     if (!isSnap && s?.app === req.app && s.readOnlyReason) return this.#err(req, "DESKTOP_READ_ONLY", s.readOnlyReason);
@@ -502,7 +516,13 @@ export class ComputerUseService {
       return native.failure;
     }
     if (isSnap) {
-      const snapshot = asRecord(native.data), readOnlyReason = desktopReadOnlyReason(req.app, snapshot?.app);
+      // The frontmost app can change while the driver waits. Validate the
+      // observed target before publishing any tree, refs or preview binding.
+      const snapshot = asRecord(native.data);
+      const observed = typeof snapshot?.app === "string" && snapshot.app.trim().toLowerCase() !== "frontmost" ? snapshot.app : undefined;
+      const denied = checkApp(observed);
+      if (denied) return denied;
+      const readOnlyReason = sandboxed ? undefined : desktopReadOnlyReason(observed) ?? desktopReadOnlyReason(req.app);
       const id = asRecord(snapshot?.window)?.id;
       const windowId = typeof id === "string" && id.length > 0 && id.length <= 256 && !/[\x00-\x1f]/.test(id) ? id : undefined;
       this.#d.set(sessionId, { app: req.app, ...defined({ windowId, readOnlyReason }),

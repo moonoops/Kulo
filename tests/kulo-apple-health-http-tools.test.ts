@@ -91,7 +91,7 @@ import {
   makeHealthBatch, makeHealthBatchV2, makePairedPeer, writeDevicesJson,
 } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
-import { configureFauxBackground, createHubFixture, toolTurn } from "./helpers/hub-harness.js";
+import { configureFauxBackground, createHubFixture, disableQuietHours, toolTurn } from "./helpers/hub-harness.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
 import {
   createClusterSyncFixture, createNativePushFixture, makeApnsE2eeKey, makeApnsGrant, openPushPayload,
@@ -760,6 +760,7 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     const wake = vi.spyOn(AssistantProactiveWakeService.prototype, "executeWake");
     const s = await openServer({ compaction: true, act: true });
     const { hub, provider, owner } = s;
+    await disableQuietHours(hub);
     const [phone, ld, topic] = [s.ios(), dayStr(-3), await hub.createTopic("Training")];
     const conv = (await hub.harness.conversation(topic.conversationId as ConversationId, BG))!;
     const chat = async (m: string) => (await hub.sendUserMessage(m, { topicId: topic.id })).wait(BG);
@@ -856,6 +857,7 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     async () => {
     const s = await openServer({ xunji: true, act: true, bfDays: 4 });
     const { hub, provider, owner, net } = s;
+    await disableQuietHours(hub);
     const phone = s.ios();
     const putX = await phone.put("/training-sources/xunji?v=2", { protocolVersion: 2, apiKey: XKEY });
     mo(P.XunjiSyncStatusSchema.parse(putX.body), { configured: true, boundOrigin: XUNJI_DEFAULT_BASE_URL });

@@ -183,7 +183,8 @@ describe("KuloComposer voice call and device join actions", () => {
 
     const errs: Array<[number, string | undefined, object, string?]> = [
       [403, "device_invitation_invalid", { phase: "blocked" }],
-      [503, "device_host_unreachable", { phase: "retry" }],
+      [503, "device_host_unreachable", { phase: "retry", message: "主机拒绝连接" }, "主机拒绝连接"],
+      [409, "device_tls_error", { phase: "blocked", message: "主机公钥指纹与邀请不符" }, "主机公钥指纹与邀请不符"],
       [409, "local_tasks_running", { phase: "conflict" }],
       [404, "role_transition_unconfirmed", { phase: "retry", unconfirmed: true }],
       [429, undefined, { phase: "retry", message: "配额已满" }, "配额已满"],
@@ -374,7 +375,7 @@ describe("MessageContent, markdown, media, and response merging", () => {
     const quote = messageQuote(merged[0]!);
     eq([quote.attachments, messageReply(merged[0]!, quote.text)], [[htmlAtt, img], { messageId: 2, role: "assistant", text: quote.text }]);
     const out = ssr(<ConnectedMessageContent item={merged[0]!} onReply={noop} />);
-    eq([out.match(/<time\b/g)?.length, out.includes(">02:24</time>"), out.indexOf("HTML") < out.indexOf("预览")], [1, true, true]);
+    eq([out.match(/<time\b/g)?.length, out.includes(">02:24</time>"), out.includes(">HTML</p>") && out.indexOf(">HTML</p>") < out.indexOf(">预览</p>")], [1, true, true]);
 
     for (const role of ["user", "relay", "system_note"] as const) {
       const sep: proto.ChatDisplayItem = { id: 3, role, responseId: 1, text: "界" };

@@ -1,11 +1,15 @@
 /* Only prose shrinks to its contents. Rich blocks keep the full column. */
+.kulo-chat-row .kulo-message-with-actions[data-role="user"] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
 .kulo-chat-row .kulo-message-with-actions[data-role="user"]:has(.kulo-chat-user-text) {
   width: fit-content;
   max-width: min(92%, 620px);
-  margin-inline-start: auto;
 }
 .kulo-chat-row .kulo-message-with-actions .kulo-chat-user-text { max-width: 100%; }
-.kulo-chat-row .kulo-message-with-actions[data-role="assistant"]:has(.kulo-assistant-bubble):not(:has(.kulo-chat-breakout, .kulo-chat-content-presence + .kulo-chat-content-presence, .kulo-message-sources, .kulo-message-motion)) {
+.kulo-chat-row .kulo-message-with-actions[data-role="assistant"]:has(> .kulo-assistant-bubble) {
   width: fit-content;
   max-width: min(100%, 660px);
 }
@@ -20,7 +24,7 @@
 }
 .kulo-chat-row-body { container-type: inline-size; }
 .kulo-chat-row .kulo-message-with-actions { position: relative; }
-.kulo-chat-row .kulo-message-with-actions > .kulo-message-footer {
+.kulo-chat-row .kulo-message-with-actions[data-role] > .kulo-message-footer {
   position: absolute;
   z-index: 2;
   inset-block-end: calc(100% + 5px);
@@ -30,6 +34,7 @@
   margin: 0;
   padding: 4px 7px;
   flex-direction: row;
+  user-select: none;
   pointer-events: none;
   opacity: 0;
   border-radius: 12px;
@@ -45,14 +50,19 @@
 .kulo-chat-row .kulo-message-footer .kulo-bubble-by { margin-inline-start: 4px; }
 .kulo-chat-row .kulo-message-footer .kulo-message-actions { color: var(--foreground); }
 @media (hover: hover) and (pointer: fine) {
-  .kulo-chat-row .kulo-message-with-actions:hover > .kulo-message-footer { opacity: 1; pointer-events: auto; }
+  .kulo-chat-row .kulo-message-with-actions:is(:hover, :has(:focus-visible)) > .kulo-message-footer { opacity: 1; pointer-events: auto; }
 }
-.kulo-chat-row .kulo-message-with-actions:focus-within > .kulo-message-footer,
+@media (hover: none), (pointer: coarse) {
+  .kulo-chat-row .kulo-message-with-actions:focus-within > .kulo-message-footer { opacity: 1; pointer-events: auto; }
+}
 .kulo-chat-row .kulo-message-with-actions > .kulo-message-footer[data-persistent] {
   opacity: 1;
   pointer-events: auto;
 }
 .kulo-chat-row .kulo-message-with-actions > .kulo-message-footer[data-placement="below"] { inset-block-end: auto; top: calc(100% + 5px); }
+.kulo-chat-row .kulo-message-footer[data-placement="side"]:has(.kulo-message-action-error) {
+  max-width: calc(100cqi - 100% - 8px);
+}
 .kulo-chat-row .kulo-message-with-actions[data-role="assistant"] > .kulo-message-footer[data-placement="side"] {
   inset-inline-start: calc(100% + 7px); inset-block-end: 4px;
 }

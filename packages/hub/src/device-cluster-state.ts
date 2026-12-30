@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import * as P from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 import * as H from "./device-helpers.js";
-import { isCredentialDeviceSshRecord, isLocalConfigDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
+import { isCredentialDeviceSshRecord, isLocalConfigDeviceSshRecord, type LocalConfigDeviceSshRecord, type StoredDeviceSshRecord } from "./device-ssh.js";
 import { isStoredMobileIdentity, isStoredMobileInvitation, type StoredMobileIdentity, type StoredMobileInvitation } from "./mobile-pairing.js";
 import type { MobilePresenceRegistry } from "./mobile-presence.js";
 import { isDirectMobileEndpoint, orderedCandidates, standbyEndpoints } from "./public-endpoint-candidates.js";
@@ -13,6 +13,9 @@ export interface StoredMobileTransport { mobileSpkiSHA256?: string; mobileDirect
 export interface StoredDevice extends StoredMobileTransport {
   id: string; name: string; kind: "reverse-ws" | "ssh"; rootDir: string; envToken: string; clientToken: string;
   pairedAt?: number; info?: P.DeviceSystemInfo; lastSeenAt?: number; ssh?: StoredDeviceSshRecord; error?: string;
+  clusterManagementRole?: "owner-interactive" | "headless-restricted";
+  upgradedFromSshConnectionId?: string; upgradedFromSshHost?: LocalConfigDeviceSshRecord;
+  sshStandbyUpgrade?: { operationId: string; previous: StoredDevice };
   mobile?: StoredMobileIdentity; readonly companionDeviceId?: string;
   pairingRecovery?: { proofHash: string; hubUrl: string; expiresAt: number };
   standby?: boolean; standbyPriority?: number; syncToken?: string; standbyPublicKey?: string;
@@ -22,6 +25,7 @@ export interface StoredDevice extends StoredMobileTransport {
 export interface DeviceState extends StoredMobileTransport {
   version: 1; hubId: string; enabled: boolean; localName?: string; localNodeId?: string; legacyLocalNodeId?: string;
   clusterEpoch?: number; primaryNodeId?: string; preferredPrimaryNodeId?: string; identityPublicKey?: string;
+  failoverFromNodeId?: string;
   localPublicAccess?: P.NodePublicAccessConfig; mobileEndpointSnapshot?: { revision: number; digest: string };
   legacyNames?: Record<string, string>; devices: StoredDevice[]; revokedIds?: string[]; mobileInvitations?: StoredMobileInvitation[];
 }
@@ -34,16 +38,40 @@ const relayCap = (e?: P.EnvNodeDescriptor) => e?.executionKind !== "native-devic
 const devView = (d: P.InterconnectedDevice) => compact({ ...d } as Record<string, unknown>) as unknown as P.InterconnectedDevice;
 const CORRUPT = "设备互联配置已损坏，请检查 devices.json。";
 
+// The transport changes twice during promotion and demotion. Neither change grants owner rights.
+export function restrictedClusterDevice(d: Partial<Pick<StoredDevice, "kind" | "ssh" | "upgradedFromSshConnectionId" | "upgradedFromSshHost" | "clusterManagementRole">>) {
+  return d.kind === "ssh" || !!d.ssh || !!d.upgradedFromSshConnectionId || !!d.upgradedFromSshHost ||
+    (d.clusterManagementRole !== undefined && d.clusterManagementRole !== "owner-interactive");
+}
+export const sshHostBinding = (d: StoredDevice) => isLocalConfigDeviceSshRecord(d.ssh) ? d.ssh : d.upgradedFromSshHost;
+export const sshConnectionBinding = (d: StoredDevice) => isCredentialDeviceSshRecord(d.ssh) ? d.ssh.connectionId : d.upgradedFromSshConnectionId;
+
 export function validMobileTransport(r: StoredMobileTransport) {
   const ep = r.mobileDirectEndpoints;
   return (r.mobileSpkiSHA256 === undefined || P.isValidSpkiSha256(r.mobileSpkiSHA256)) &&
     (ep === undefined || (P.isValidSpkiSha256(r.mobileSpkiSHA256) && Array.isArray(ep) && ep.every(isDirectMobileEndpoint)));
 }
 
-function isValidDevice(d: StoredDevice) {
+function validUpgrade(d: StoredDevice): boolean {
+  const { upgradedFromSshConnectionId: cid, upgradedFromSshHost: host, sshStandbyUpgrade: upgrade } = d;
+  if (d.clusterManagementRole !== undefined && d.clusterManagementRole !== "headless-restricted" && d.clusterManagementRole !== "owner-interactive") return false;
+  if (cid === undefined && host === undefined) return upgrade === undefined;
+  if (d.kind !== "reverse-ws" || d.mobile || d.ssh || (host !== undefined && cid !== undefined)) return false;
+  if (cid !== undefined && !isCredentialDeviceSshRecord({ connectionId: cid })) return false;
+  if (host !== undefined && (!isLocalConfigDeviceSshRecord(host) || !H.isValidStoredDeviceSshRecord(host) || host.deviceId !== d.id)) return false;
+  if (upgrade === undefined) return true;
+  const old = upgrade?.previous;
+  return !!old && isNodeId(upgrade.operationId) && !!d.standby && !!d.syncToken &&
+    old.kind === "ssh" && !old.mobile && !old.standby && old.id === d.id && old.pairedAt === d.pairedAt &&
+    old.envToken !== d.envToken && old.clientToken === d.clientToken && old.sshStandbyUpgrade === undefined && isValidDevice(old) &&
+    sshConnectionBinding(old) === cid && sshHostBinding(old)?.sshConfigHost === host?.sshConfigHost &&
+    sshHostBinding(old)?.sshSourceDeviceId === host?.sshSourceDeviceId;
+}
+
+function isValidDevice(d: StoredDevice): boolean {
   const rec = d.pairingRecovery;
   return isNodeId(d.id) && isStr(d.envToken) && isStr(d.clientToken) && d.envToken !== d.clientToken &&
-    (d.mobile === undefined || isStoredMobileIdentity(d.mobile)) &&
+    validUpgrade(d) && (d.mobile === undefined || isStoredMobileIdentity(d.mobile)) &&
     (d.companionDeviceId === undefined || (d.mobile?.platform === "watchos" && typeof d.companionDeviceId === "string" && H.NODE_ID_RE.test(d.companionDeviceId) && d.companionDeviceId !== d.id)) &&
     (d.standby === undefined || typeof d.standby === "boolean") &&
     (d.syncToken === undefined || (isStr(d.syncToken) && !/\s/.test(d.syncToken))) &&
@@ -58,7 +86,7 @@ export function validateStoredDeviceState(s: DeviceState): boolean {
   const snap = s.mobileEndpointSnapshot;
   return s.version === 1 && typeof s.hubId === "string" && typeof s.enabled === "boolean" && Array.isArray(s.devices) &&
     (s.localName === undefined || H.isDeviceName(s.localName)) &&
-    ![s.localNodeId, s.legacyLocalNodeId, s.primaryNodeId, s.preferredPrimaryNodeId].some((id) => id !== undefined && !isNodeId(id)) &&
+    ![s.localNodeId, s.legacyLocalNodeId, s.primaryNodeId, s.preferredPrimaryNodeId, s.failoverFromNodeId].some((id) => id !== undefined && !isNodeId(id)) &&
     (s.clusterEpoch === undefined || isPosInt(s.clusterEpoch)) && isOptKey(s.identityPublicKey) && validMobileTransport(s) &&
     (snap === undefined || (!!snap && isPosInt(snap.revision) && P.isValidSpkiSha256(snap.digest))) &&
     (s.legacyNames === undefined || (isRecord(s.legacyNames) && !Object.entries(s.legacyNames).some(([id, n]) => !H.isLegacyEnvId(id) || !H.isDeviceName(n)))) &&
@@ -85,8 +113,14 @@ export function readStoredPublicAccess(v: unknown): P.NodePublicAccessConfig {
 export function deviceStateForStorage(s: DeviceState): DeviceState {
   const local = s.localNodeId;
   if (!local) return s;
-  return { ...s, devices: s.devices.map(d => d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && d.ssh.sshSourceDeviceId === undefined
-    ? { ...d, ssh: { ...d.ssh, sshSourceDeviceId: local } } : d) };
+  return { ...s, devices: s.devices.map(d => {
+    const host = sshHostBinding(d);
+    if (!host || host.sshSourceDeviceId !== undefined) return d;
+    const ssh = { ...host, sshSourceDeviceId: local };
+    if (d.ssh) return { ...d, ssh };
+    const op = d.sshStandbyUpgrade;
+    return { ...d, upgradedFromSshHost: ssh, ...(op && { sshStandbyUpgrade: { ...op, previous: { ...op.previous, ssh } } }) };
+  }) };
 }
 
 export function loadOrInitDeviceState(file: string, legacyEnabled: boolean): DeviceState {
@@ -95,7 +129,11 @@ export function loadOrInitDeviceState(file: string, legacyEnabled: boolean): Dev
   if (!validateStoredDeviceState(s)) throw new Error(CORRUPT);
   if (s.localPublicAccess !== undefined) s.localPublicAccess = readStoredPublicAccess(s.localPublicAccess);
   for (const d of s.devices) {
-    if (s.localNodeId && d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && d.ssh.sshSourceDeviceId === s.localNodeId) delete d.ssh.sshSourceDeviceId;
+    if (!d.mobile) d.clusterManagementRole = restrictedClusterDevice(d) ? "headless-restricted" : "owner-interactive";
+    for (const rec of [d, d.sshStandbyUpgrade?.previous]) {
+      const host = rec && sshHostBinding(rec);
+      if (s.localNodeId && host?.sshSourceDeviceId === s.localNodeId) delete host.sshSourceDeviceId;
+    }
     if (d.publicAccess !== undefined) d.publicAccess = readStoredPublicAccess(d.publicAccess);
     if (d.mobile && !d.mobile.platform) d.mobile = { ...d.mobile, platform: P.resolveMobileDeviceKind(d.info?.platform) };
   }
@@ -139,7 +177,7 @@ export function buildDeviceClusterTopology(
   })];
   standbys.forEach((s, i) => {
     const env = envMap.get(s.id), sync = syncs.get(s.id);
-    const urls = H.resolveDeviceHubUrls(env?.info?.ips ?? s.info?.ips ?? [], env?.listenPort ?? s.listenPort, s.urls);
+    const urls = H.resolveDeviceHubUrls(env?.info?.ips ?? s.info?.ips ?? [], s.sshStandbyUpgrade ? s.listenPort : env?.listenPort ?? s.listenPort, s.urls);
     const endpoints = s.mobileSpkiSHA256 ? standbyEndpoints(s.publicAccess, env?.publicIps ?? [], urls, s.mobileDirectEndpoints) : undefined;
     hubs.push(compact({
       nodeId: s.id, name: s.name, role: "standby" as const, priority: i + 1, urls: urls.slice(0, 64),
@@ -183,6 +221,7 @@ export function buildClusterDeviceViews(
     ...recs.map((d) => {
       const env = envMap.get(d.id), pres = d.mobile && d.pairedAt ? presenceReg?.view(d.id) : undefined;
       const info = env?.online ? env.info ?? d.info : d.info ?? env?.info, sb = Boolean(d.standby);
+      const ssh = sshHostBinding(d);
       const source = pres?.online && (pres.transportRoute || pres.viaCompanion) ? pres : env;
       return devView({
         id: d.id, name: d.name, kind: d.kind, companionDeviceId: d.companionDeviceId, connectionMode: pres?.connectionMode,
@@ -192,8 +231,8 @@ export function buildClusterDeviceViews(
         rootDir: env?.rootDir ?? d.rootDir, info: info && H.parseDeviceInfo(info),
         lastSeenAt: latestObservation(pres?.lastSeenAt, env?.lastSeenAt, d.lastSeenAt),
         error: d.error || undefined,
-        sshConnectionId: d.ssh && isCredentialDeviceSshRecord(d.ssh) ? d.ssh.connectionId : undefined,
-        ...(d.ssh && isLocalConfigDeviceSshRecord(d.ssh) && { sshConfigHost: d.ssh.sshConfigHost, sshSourceDeviceId: d.ssh.sshSourceDeviceId }),
+        sshConnectionId: sshConnectionBinding(d),
+        ...(ssh && { sshConfigHost: ssh.sshConfigHost, sshSourceDeviceId: ssh.sshSourceDeviceId }),
         clusterRole: sb ? "standby" : "peer", isPreferredPrimary: d.id === preferredId,
         warmStandbyCapable: Boolean(!d.mobile && d.kind !== "ssh" && (env?.capabilities.includes(P.WARM_STANDBY_CAPABILITY) || d.standbyPublicKey)),
         publicRelayCapable: !d.mobile && relayCap(env), publicAccess: d.publicAccess && { ...d.publicAccess },
@@ -234,7 +273,7 @@ export function observeDeviceHeartbeats(state: DeviceState, envs: readonly P.Env
       if (env.kuloVersion !== undefined) set(d, "kuloVersion", env.kuloVersion);
       if (env.updateMode !== undefined) set(d, "updateMode", env.updateMode);
     }
-    if (env.listenPort !== undefined) set(d, "listenPort", env.listenPort);
+    if (env.listenPort !== undefined && !d.sshStandbyUpgrade) set(d, "listenPort", env.listenPort);
     if (!d.standby && env.standbyPublicKey) set(d, "standbyPublicKey", env.standbyPublicKey);
     if (!d.standby && env.identityPublicKey) set(d, "identityPublicKey", env.identityPublicKey);
     if (env.online && d.pairedAt && !d.mobile && !state.revokedIds?.includes(d.id) && env.executionKind !== "native-device" &&

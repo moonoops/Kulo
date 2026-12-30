@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, toast } from "@heroui/react";
+import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { UserAvatar } from "../../components/user-avatar";
@@ -9,13 +9,12 @@ import { KuloComposer, type DraftAttachment, type PreviewableImage } from "../..
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
-import { BubbleTime, bubbleActionEvents } from "../chat/bubble-meta";
+import { BubbleTime } from "../chat/bubble-meta";
 import { resolveChatGroupFlags, splitBubbleMarkdownSegments } from "../chat/chat-bubble-layout";
 import { useChatDisplayPreferences } from "../chat/chat-display-preferences";
 import { ConversationScene } from "../chat/conversation-scene";
 import { useConversationFocus } from "../chat/use-conversation-focus";
-import { formatMessageTime } from "../chat/message-actions";
-import { useClipboardCopy } from "../chat/message-motion";
+import { formatMessageTime, MessageActionTarget } from "../chat/message-actions";
 import { SenderAvatar } from "../chat/sender-avatar";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
 import { personalBotDisplayName, personalBotMessageStatusLabel } from "./personal-bot-catalog";
@@ -65,10 +64,8 @@ function PersonalBotMessageRow({
   onHandOffToKulo: (prompt: string) => void;
 }) {
   const { t } = useI18n();
-  const { copied, copy } = useClipboardCopy((message) => toast.danger(message));
   const ts = formatMessageTime(msg.createdAt);
   const clock = bubbleMode && !hasNextSame && ts && <BubbleTime label={ts.label} />;
-  const events = bubbleMode ? bubbleActionEvents : undefined;
 
   if (msg.direction === "system") {
     return (
@@ -82,7 +79,7 @@ function PersonalBotMessageRow({
     const name = userName || t("我", "Me");
     const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
     const userContent = (
-      <div {...events} className="kulo-message-with-actions" data-role="user">
+      <MessageActionTarget role="user" bubbleName={bubbleMode ? name : undefined} copyText={msg.text} timestamp={ts}>
         <div className="kulo-chat-content" data-role="user">
           <div className="flex w-full max-w-full flex-col items-end gap-1">
             <div className="mc-user-message kulo-chat-user-text">{msg.text}{clock}</div>
@@ -98,27 +95,7 @@ function PersonalBotMessageRow({
             )}
           </div>
         </div>
-        {(ts || msg.text) && (
-          <div className="kulo-message-footer">
-            {bubbleMode && <span className="kulo-bubble-by">{name}</span>}
-            {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
-            {msg.text && (
-              <div className="kulo-message-actions">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="kulo-message-action"
-                  aria-label={t("复制消息", "Copy message")}
-                  onPress={() => copy(msg.text)}
-                >
-                  <KuloIcon name="copy" size={12} />
-                  {copied ? t("已复制", "Copied") : t("复制", "Copy")}
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      </MessageActionTarget>
     );
     return (
       <div
@@ -139,102 +116,89 @@ function PersonalBotMessageRow({
   }
 
   const copyPayload = msg.title ? `${msg.title}\n\n${msg.text}` : msg.text;
-  const bubbleSegments = bubbleMode ? splitBubbleMarkdownSegments(msg.text) : null;
-  const firstProseIndex = bubbleSegments ? bubbleSegments.findIndex((s) => s.kind === "prose") : -1;
-
+  const segments = bubbleMode ? splitBubbleMarkdownSegments(msg.text) : null;
+  // A title preceding a full-width block gets its own bubble.
+  if (segments && msg.title && segments[0]?.kind !== "prose") segments.unshift({ kind: "prose", text: "" });
+  const handoff = copyPayload && (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="kulo-message-action"
+      aria-label={t("转交 Kulo", "Send to Kulo")}
+      onPress={() => onHandOffToKulo(
+        t(
+          `来自 ${botName}${msg.title ? `（${msg.title}）` : ""} 的内容，请帮我跟进处理：\n\n${msg.text}`,
+          `From ${botName}${msg.title ? ` (${msg.title})` : ""} — please follow up:\n\n${msg.text}`,
+        ),
+      )}
+    >
+      {t("转交 Kulo", "Send to Kulo")}
+    </Button>
+  );
+  const content = (
+    <div className="kulo-chat-content" data-role="assistant">
+      {segments ? (
+        <div className="kulo-chat-bubble-stack">
+          {segments.map((seg, idx) => {
+            const title = idx === 0 ? msg.title : undefined;
+            const last = idx === segments.length - 1;
+            return (
+              <MessageActionTarget key={idx} role="assistant" bubbleName={botName}
+                copyText={[title, seg.text].filter(Boolean).join("\n\n")} timestamp={last ? ts : undefined} actions={last && handoff}>
+                <div className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+                  {title && <h3 className={seg.text ? "kulo-section-title kulo-assistant-bubble-title" : "kulo-section-title m-0"}>{title}</h3>}
+                  {seg.text && <KuloMarkdown text={seg.text} onPreviewImage={onPreviewImage} />}
+                  {last && seg.kind === "prose" && !msg.artifacts?.length && !msg.actionUrl && clock}
+                </div>
+              </MessageActionTarget>
+            );
+          })}
+        </div>
+      ) : (
+        <>
+          {msg.title && <h3 className="kulo-section-title m-0">{msg.title}</h3>}
+          <KuloMarkdown text={msg.text} onPreviewImage={onPreviewImage} />
+        </>
+      )}
+      {msg.artifacts && msg.artifacts.length > 0 && (
+        <div className="kulo-personal-bot-artifacts">
+          {msg.artifacts.map((art, idx) => (
+            art.url ? (
+              <a
+                key={`${art.name}-${idx}`}
+                href={art.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="kulo-chat-prose-link text-xs"
+              >
+                {art.name}
+              </a>
+            ) : (
+              <span key={`${art.name}-${idx}`} className="text-xs text-muted">{art.name}</span>
+            )
+          ))}
+        </div>
+      )}
+      {msg.actionUrl && (
+        <div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onPress={() => window.open(msg.actionUrl, "_blank", "noopener,noreferrer")}
+          >
+            {t("去处理", "Open")}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
   const botArticle = (
     <article className="flex w-full min-w-0 flex-col gap-2.5">
-      <div {...events} className="kulo-message-with-actions" data-role="assistant">
-        <div className="kulo-chat-content" data-role="assistant">
-          {bubbleSegments ? (
-            <div className="kulo-chat-bubble-stack">
-              {msg.title && firstProseIndex !== 0 && (
-                <div className="kulo-assistant-bubble">
-                  <h3 className="kulo-section-title m-0">{msg.title}</h3>
-                </div>
-              )}
-              {bubbleSegments.map((seg, idx) => (
-                <div key={`${msg.id}:seg:${idx}`} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
-                  {idx === 0 && seg.kind === "prose" && msg.title && (
-                    <h3 className="kulo-section-title kulo-assistant-bubble-title">{msg.title}</h3>
-                  )}
-                  <KuloMarkdown text={seg.text} onPreviewImage={onPreviewImage} />
-                  {idx === bubbleSegments.length - 1 && seg.kind === "prose" && !msg.artifacts?.length && !msg.actionUrl && clock}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <>
-              {msg.title && <h3 className="kulo-section-title m-0">{msg.title}</h3>}
-              <KuloMarkdown text={msg.text} onPreviewImage={onPreviewImage} />
-            </>
-          )}
-          {msg.artifacts && msg.artifacts.length > 0 && (
-            <div className="kulo-personal-bot-artifacts">
-              {msg.artifacts.map((art, idx) => (
-                art.url ? (
-                  <a
-                    key={`${art.name}-${idx}`}
-                    href={art.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="kulo-chat-prose-link text-xs"
-                  >
-                    {art.name}
-                  </a>
-                ) : (
-                  <span key={`${art.name}-${idx}`} className="text-xs text-muted">{art.name}</span>
-                )
-              ))}
-            </div>
-          )}
-          {msg.actionUrl && (
-            <div>
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={() => window.open(msg.actionUrl, "_blank", "noopener,noreferrer")}
-              >
-                {t("去处理", "Open")}
-              </Button>
-            </div>
-          )}
-        </div>
-        {(ts || copyPayload) && (
-          <div className="kulo-message-footer">
-            {bubbleMode && <span className="kulo-bubble-by">{botName}</span>}
-            {ts && <time className="kulo-message-timestamp" dateTime={ts.dateTime} title={ts.title}>{ts.label}</time>}
-            {copyPayload && (
-              <div className="kulo-message-actions">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="kulo-message-action"
-                  aria-label={t("复制消息", "Copy message")}
-                  onPress={() => copy(copyPayload)}
-                >
-                  <KuloIcon name="copy" size={12} />
-                  {copied ? t("已复制", "Copied") : t("复制", "Copy")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="kulo-message-action"
-                  aria-label={t("转交 Kulo", "Send to Kulo")}
-                  onPress={() => onHandOffToKulo(
-                    t(
-                      `来自 ${botName}${msg.title ? `（${msg.title}）` : ""} 的内容，请帮我跟进处理：\n\n${msg.text}`,
-                      `From ${botName}${msg.title ? ` (${msg.title})` : ""} — please follow up:\n\n${msg.text}`,
-                    ),
-                  )}
-                >
-                  {t("转交 Kulo", "Send to Kulo")}
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      {segments?.length ? content : (
+        <MessageActionTarget role="assistant" bubbleName={bubbleMode ? botName : undefined} copyText={copyPayload} timestamp={ts} actions={handoff}>
+          {content}
+        </MessageActionTarget>
+      )}
     </article>
   );
 

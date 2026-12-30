@@ -1,18 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import type http from "node:http";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as E from "@kulo/env";
 import * as P from "@kulo/protocol";
 import {
-  clearConflictBackupNotice, probeRemoteClusterNode, readConflictBackupNotice,
+  clearConflictBackupNotice, readConflictBackupNotice,
   type ClusterFenceMonitor, type ClusterPaths,
 } from "../cluster-lifecycle.js";
 import { ClusterSyncHttpError, type ClusterSyncService } from "../cluster-sync.js";
-import { CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_PUSH_V2_FILES, readApnsDevicesVersion } from "../cluster-sync-extras.js";
-import { clusterNodeUrls, fetchClusterNode } from "../cluster-sync-extras.js";
-import { buildDemotedPeerConfig, syncTlsIdentityToVault } from "../cluster-tls-identity.js";
+import type { ClusterHandover } from "./cluster-handover.js";
 import type { CloudP2pCoordinator } from "../cloud-p2p-coordinator.js";
 import { KuloHttpError } from "../core/errors.js";
 import { readRawBody, type HttpMethod, type RoutePathPattern } from "../core/http-router.js";
@@ -21,9 +18,10 @@ import type { DeviceSshConnector } from "../device-ssh.js";
 import { finishSshPairing, type DeviceSshJobManager } from "../device-ssh-jobs.js";
 import { DeviceConnectionError, normalizedHubUrl, type DeviceInterconnectionManager } from "../devices.js";
 import type { DeviceUpdateCoordinator } from "../device-updates.js";
+import type { StandbyUpgrades } from "../standby-upgrade.js";
 import type { KuloHub } from "../hub.js";
 import type { MobileConnector } from "../mobile-connector.js";
-import { clusterEndpointCandidates } from "../public-endpoint-candidates.js";
+import { clusterEndpointCandidates, isDirectMobileEndpoint } from "../public-endpoint-candidates.js";
 import type { PublicEndpointsService } from "../public-endpoints.js";
 import {
   createHubRouter, decodeUriParam, errMsg, isJsonSyntaxError, jsonResponse, onResponseClosed,
@@ -103,34 +101,9 @@ export function createPeerRouteUpdates() {
   };
 }
 
-export function preparePrimaryDemotion(input: {
-  devices: DeviceInterconnectionManager; hub: KuloHub; roleTransitions: E.DeviceRoleTransitions;
-  clusterPaths: ClusterPaths; topology: P.ClusterTopology; epoch: number;
-  primaryNodeId: string; preferredPrimaryNodeId: string; primaryUrl: string; peerRootDir?: string;
-}) {
-  const { devices, hub, roleTransitions, clusterPaths, topology, epoch, primaryNodeId, preferredPrimaryNodeId, primaryUrl } = input;
-  const selfRec = devices.getSelfDeviceRecord();
-  if (!selfRec?.syncToken) return undefined;
-  const hubs = topology.hubs.map((h) => ({
-    ...h, role: (h.nodeId === primaryNodeId ? "primary" : "standby") as "primary" | "standby",
-    priority: h.nodeId === primaryNodeId ? 0 : Math.max(1, h.priority),
-  }));
-  const selfTokens = { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken };
-  const change = roleTransitions.demoteToPeer(buildDemotedPeerConfig({
-    deviceId: devices.localNodeId, name: selfRec.name, hubUrl: primaryUrl, selfTokens,
-    rootDir: selfRec.rootDir || input.peerRootDir || hub.config.localEnvRoot || hub.config.stateDir,
-    cluster: { ...topology, epoch, primaryNodeId, preferredPrimaryNodeId, updatedAt: Date.now(), hubs },
-    publicAccess: devices.getNodePublicAccess(devices.localNodeId),
-    standbyPublicKey: selfRec.standbyPublicKey, identityPublicKey: selfRec.identityPublicKey,
-  }));
-  const saveMembership = () => E.saveClusterMembership(clusterPaths.clusterMembershipPath, {
-    version: 1, hubId: devices.hubId, nodeId: devices.localNodeId, myRole: "standby",
-    epoch, primaryNodeId, preferredPrimaryNodeId, selfTokens, hubs, updatedAt: Date.now(),
-  });
-  return { change, saveMembership };
-}
-
 export interface DevicesClusterRoutesDeps {
+  handover: ClusterHandover;
+  standbyUpgrades: StandbyUpgrades;
   devices: DeviceInterconnectionManager; deviceUpdates: DeviceUpdateCoordinator; sshDevices: DeviceSshConnector; sshJobs?: DeviceSshJobManager;
   localSshHosts?: LocalSshHostsController;
   mobileConnector: MobileConnector;
@@ -151,7 +124,7 @@ export interface DevicesClusterRoutesDeps {
 
 type PreAuthDeps = Pick<
   DevicesClusterRoutesDeps,
-  "devices" | "clusterSync" | "clusterNonceGuard" | "getActualPort" | "isClusterActive" | "ensurePrimaryClusterKeys"
+  "devices" | "clusterSync" | "handover" | "clusterNonceGuard" | "getActualPort" | "isClusterActive" | "ensurePrimaryClusterKeys"
 > & {
   hub: KuloHub; isClosing: () => boolean;
   restoreMobileConnector: () => Promise<void> | undefined;
@@ -176,6 +149,7 @@ async function runSyncEndpoint(c: PreAuthCtx, run: (nodeId: string, nonce: strin
   if (!devices.getStandbyRecord(parsed.nodeId)) return jsonResponse(403, { error: "该设备未获授权或已取消备用主机资格。", code: "standby_revoked" });
   const auth = verifyClusterAuth(c.req, c.pathname, clusterNonceGuard, (id) => devices.resolveSyncSecret(id), rawBody);
   if (!auth.ok) return jsonResponse(401, { error: "Unauthorized", code: auth.reason });
+  if (devices.getSshStandbyOperation(auth.nodeId)) return jsonResponse(409, { error: "备用主机正在交接。", code: "standby_upgrade_busy" });
   await c.deps.ensurePrimaryClusterKeys();
   return run(auth.nodeId, auth.nonce, rawBody);
 }
@@ -188,6 +162,7 @@ const syncRoute = (
 const preAuthRouter = createHubRouter<PreAuthCtx>([
   ["POST", "/api/devices/pair", async (c) => {
     const { devices } = c.deps;
+    if (c.deps.hub.isHandoverBarrierActive) devErr("主机正在切换，请稍候。", 503, "cluster_handover_in_progress");
     if (!isRecord(c.body)) devErr("配对请求无效。");
     const paired = devices.pair(c.body);
     await c.deps.restoreMobileConnector();
@@ -208,6 +183,16 @@ const preAuthRouter = createHubRouter<PreAuthCtx>([
       handoverInProgress: c.deps.hub.isHandoverBarrierActive, identityPublicKey: devices.identityPublicKey,
     }) satisfies P.ClusterNodeStatus;
   }],
+  syncRoute("POST", P.FAILBACK_COMMIT_PATH, async (c, nodeId, nonce, raw) => {
+    const claim = raw?.toString("utf8");
+    const { devices, handover } = c.deps;
+    const secret = devices.resolveSyncSecret(nodeId);
+    if (!claim || !secret || !handover.commitFailback(nodeId, claim)) return jsonResponse(409, { code: "failback_expired", error: "回切请求已失效。" });
+    const { header } = E.createClusterAuthHeader({
+      secret, nodeId: devices.localNodeId, method: "ACK", pathWithQuery: P.FAILBACK_COMMIT_PATH, body: nonce + claim,
+    });
+    return { receipt: header };
+  }),
   syncRoute("GET", "/api/cluster/sync/manifest", (c, n, nonce) => c.deps.clusterSync.serveManifest(n, nonce)),
   syncRoute("POST", "/api/cluster/sync/sqlite-pages", (c, n, nonce, raw) => {
     let body: { generation?: unknown; db?: unknown; pages?: unknown };
@@ -244,7 +229,7 @@ const mobileEntryRouter = createHubRouter<MobileEntryCtx>([
   ["GET", "/api/devices/peer-routes", async (c) => {
     const { req, res, pathname, deps } = c;
     const pathWithQuery = req.url ?? pathname;
-    const isPairedPc = (id: string) => !deps.devices.isSshPrincipal(id) && !deps.devices.isMobilePrincipal(id);
+    const isPairedPc = (id: string) => deps.devices.getDeviceRecord(id)?.kind === "reverse-ws" && !deps.devices.isMobilePrincipal(id);
     let secret: string | undefined;
     const auth = verifyClusterAuth(req, pathname, deps.clusterNonceGuard, (id) => isPairedPc(id) ? (secret = deps.devices.resolveClientSecret(id)) : undefined);
     if (!auth.ok || !secret) devErr("请使用已配对电脑的凭据。", 401, "unauthorized");
@@ -326,115 +311,47 @@ function devRow(
 
 async function computerInvitationTarget(c: DeviceCtx, rawUrl: unknown, requirePinned = false) {
   const { devices, publicEndpoints } = c.deps;
-  const hubUrl = normalizedHubUrl(rawUrl);
-  let origin: string | undefined;
-  if (hubUrl.startsWith("https://") && devices.hasPublicOrRelayAccessConfigured()) {
-    const target = new URL(hubUrl);
+  const hubUrl = normalizedHubUrl(rawUrl), target = new URL(hubUrl);
+  const lan = P.classifyIpAddress(target.hostname) === "lan";
+  // Only a Hub-advertised HTTP address may select its same-interface HTTPS listener.
+  // An explicit HTTPS origin must match the connector, including the port.
+  const upgrade = lan && requirePinned && target.protocol === "http:" && localView(c.deps).hubUrls.includes(hubUrl);
+  const local = lan && (target.protocol === "https:" || upgrade);
+  let external = false;
+  if (!lan && target.protocol === "https:" && devices.hasPublicOrRelayAccessConfigured()) {
     target.hostname = target.hostname.replace(/\.+$/u, "");
     const view = localView(c.deps);
     for (const d of view.devices) publicEndpoints.getNodeStatus(d.id, view);
-    if (publicEndpoints.routeForOrigin(target.origin)) origin = target.origin;
+    external = Boolean(publicEndpoints.routeForOrigin(target.origin));
   }
-  if (origin) {
-    const status = await c.deps.mobileConnector.status();
-    if (!P.isValidSpkiSha256(status.spkiSHA256)) devErr("未能获取主脑的 TLS 身份指纹。", 503, "connector_invalid_status");
-    const { candidates, hubName } = publicEndpoints.buildMobileMetadata(status);
-    if (candidates.some((x) => x.origin === origin && (x.route === "public" || x.route === "relay") && x.tlsPinned !== false)) {
-      return { hubUrl: origin, spkiSHA256: status.spkiSHA256, hubName: c.hub.connectionManager.redact(hubName) };
+  if (local || external) {
+    const known = local && devices.savedMobileConnectorTransport?.candidates.some((x) => x.origin === hubUrl);
+    const status = await c.deps.mobileConnector.status().catch((error: unknown) => {
+      if (!local || !(error instanceof DeviceConnectionError)) throw error;
+      devErr("主机的局域网安全连接暂不可用，请检查设备互联后重试。", 503, error.code);
+    });
+    if (status.hubId !== devices.hubId || !P.isValidSpkiSha256(status.spkiSHA256)) {
+      devErr("无法确认主机的公钥指纹，请在主机上检查设备互联。", 503, "connector_invalid_status");
     }
+    const { candidates, hubName } = publicEndpoints.buildMobileMetadata(status);
+    const endpoint = candidates.find((x) => local
+      ? x.route === "lan" && isDirectMobileEndpoint(x) && (upgrade ? new URL(x.origin).hostname === target.hostname : x.origin === hubUrl)
+      : (x.route === "public" || x.route === "relay") && x.tlsPinned !== false && x.origin === target.origin);
+    if (endpoint) return { hubUrl: endpoint.origin, spkiSHA256: status.spkiSHA256, hubName: c.hub.connectionManager.redact(hubName) };
+    if (local && !requirePinned && !known && !status.candidates.some((x) => x.origin === hubUrl)) return { hubUrl };
   } else if (!requirePinned) return { hubUrl };
-  devErr("所选公网入口已不可用，请刷新地址后重试。", 409, "device_address_unavailable");
+  devErr(lan ? "所选局域网安全地址已不可用，请刷新地址后重试。" : "所选公网入口已不可用，请刷新地址后重试。", 409, "device_address_unavailable");
 }
 
 async function runClusterHandover(c: HubRouteCtx<DeviceCtx>) {
-  const d = c.deps;
-  const { devices, roleTransitions, clusterSync, fenceMonitor, clusterPaths } = d;
   assertPerm(c.authority.canManageStandby, "请通过受信任的 Kulo 交互客户端执行主机切换。", "handover_control_required");
-  if (!roleTransitions.canJoin) devErr("当前运行模式不支持切换主机。", 409, "handover_unsupported");
-  const raw = typeof c.body.targetNodeId === "string" ? c.body.targetNodeId.trim() : "";
-  const targetNodeId = raw || (devices.preferredPrimaryNodeId !== devices.primaryNodeId ? devices.preferredPrimaryNodeId : "");
-  if (!targetNodeId || devices.isLocalPrincipal(targetNodeId)) devErr("请选择要切换的目标备用主机。", 400, "invalid_handover_target");
-  const targetRec = devices.getStandbyRecord(targetNodeId);
-  if (!targetRec?.syncToken) devErr("目标设备不是已启用的备用主机。", 404, "standby_not_found");
-  const targetEnv = c.hub.envManager.getEnvDescriptor(targetNodeId);
-  if (!targetEnv?.online) devErr("目标备用主机当前离线，无法无损切换。", 409, "standby_offline");
-  const supportsPushV2 = targetEnv.capabilities?.includes(CLUSTER_PUSH_V2_CAPABILITY);
-  const pushUpgrade = () => new DeviceConnectionError("目标备用主机版本过旧，不支持新版推送与外部通知同步，请升级后重试。", 409, "standby_capability_required");
-  if (!supportsPushV2 && [...new Set([clusterPaths.hubStateDir, c.hub.config.stateDir])].some(
-    (dir) => CLUSTER_PUSH_V2_FILES.some((n) => fs.lstatSync(path.join(dir, n), { throwIfNoEntry: false })) || readApnsDevicesVersion(path.join(dir, "apns-devices.json")) === 2,
-  )) throw pushUpgrade();
-  if (!targetEnv.capabilities?.includes(P.BUILTIN_MEMORY_SYNC_CAPABILITY)) devErr("目标备用主机版本过旧，不支持内置记忆同步，请升级后重试。", 409, "standby_capability_required");
-  const port = d.getActualPort();
-  const topology = devices.buildClusterTopology(port, c.requestOrigin(c.req));
-  const targetHub = topology.hubs.find((h) => h.nodeId === targetNodeId);
-  const targetUrls = targetHub ? clusterNodeUrls(targetHub) : [];
-  if (!targetHub || !targetUrls.length) devErr("未找到目标备用主机的可访问地址。", 409, "standby_address_unavailable");
-  const activeWork = await c.hub.inspectActiveWorkForHandover();
-  if (activeWork.busy && c.body.force !== true) return jsonResponse(409, { error: "当前有正在进行的对话或任务，是否停止并切换主机？", code: "handover_busy", ...activeWork });
-  if (activeWork.busy) await c.hub.abortActiveWorkForHandover(10_000);
-  await d.ensurePrimaryClusterKeys();
-  if (c.hub.isHandoverBarrierActive) devErr("主机正在切换，请稍候。", 409, "cluster_handover_in_progress");
-  const selfRec = devices.getSelfDeviceRecord();
-  if (!selfRec?.syncToken) devErr("本机缺少集群同步凭证，无法切回。", 500, "handover_self_credentials_missing");
-  syncTlsIdentityToVault(clusterPaths.hubStateDir, clusterPaths.dataDir, devices.hubId);
-  const targetEpoch = devices.clusterEpoch + 1;
-  const primaryUrl = devices.localHubUrls(port, c.requestOrigin(c.req))[0] ?? `http://127.0.0.1:${port}`;
-  fenceMonitor.pause();
-  c.hub.beginHandoverBarrier(null);
-  let confirmed = false;
-  try {
-    const finalManifest = await clusterSync.flushNow();
-    if (!supportsPushV2 && finalManifest.requiredCapabilities?.includes(CLUSTER_PUSH_V2_CAPABILITY)) throw pushUpgrade();
-    const acceptPath = "/_kulo/cluster/handover-accept";
-    const acceptBody = JSON.stringify({ hubId: devices.hubId, targetEpoch, finalGeneration: finalManifest.generation, primaryUrl });
-    const accepted = await E.probeUrlsHappyEyeballs(targetUrls, async (origin, signal) => {
-      const { header } = E.createClusterAuthHeader({ secret: targetRec.syncToken!, nodeId: devices.localNodeId, method: "POST", pathWithQuery: acceptPath, body: acceptBody });
-      const r = await fetchClusterNode(`${origin}${acceptPath}`, {
-        method: "POST", headers: { "content-type": "application/json", [E.CLUSTER_AUTH_HEADER]: header }, body: acceptBody, signal,
-      }, targetHub.spkiSHA256, targetHub.nodeId);
-      if (!r.ok) throw new Error((await r.text().catch(() => "")) || `HTTP ${r.status}`);
-      return origin;
-    }, { timeoutMs: 25_000, staggerMs: 150 }).catch(() => devErr("目标备用主机未能完成切回前同步，原主机已恢复服务。", 502, "handover_accept_failed"));
-    let newPrimaryUrl = accepted.url;
-    let activeEpoch = targetEpoch;
-    for (const deadline = Date.now() + 15_000; Date.now() < deadline; ) {
-      try {
-        const active = await E.probeUrlsHappyEyeballs([accepted.url, ...targetUrls], async (origin, signal) => {
-          const st = await probeRemoteClusterNode(origin, devices.localNodeId, selfRec.clientToken, signal, targetHub);
-          if (st?.hubId !== devices.hubId || st.role !== "primary" || !st.active || st.epoch < targetEpoch) throw new Error("目标主机尚未激活。");
-          return st.epoch;
-        }, { timeoutMs: 2_500 });
-        newPrimaryUrl = active.url;
-        activeEpoch = active.value;
-        confirmed = true;
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 250));
-      }
-    }
-    if (!confirmed) devErr("目标主机启动确认超时，原主机已恢复服务。", 504, "handover_activation_timeout");
-    const demotion = preparePrimaryDemotion({
-      devices, hub: c.hub, roleTransitions, clusterPaths, topology, epoch: activeEpoch,
-      primaryNodeId: targetNodeId, preferredPrimaryNodeId: devices.preferredPrimaryNodeId, primaryUrl: newPrimaryUrl, peerRootDir: d.peerRootDir,
-    })!;
-    fenceMonitor.stop();
-    const startDemote = onResponseClosed(c.res, () => setTimeout(() => void demotion.change.start(), 25));
-    try {
-      demotion.saveMembership();
-      c.hub.envManager.broadcastClusterHandover({
-        hubId: devices.hubId, epoch: activeEpoch, newPrimaryNodeId: targetNodeId,
-        newPrimaryUrls: [newPrimaryUrl, ...targetUrls.filter((u) => u !== newPrimaryUrl)],
-      });
-      await clusterSync.close();
-      c.sendJson(202, { ok: true, targetNodeId, newPrimaryUrl, epoch: activeEpoch, receipt: demotion.change.receipt });
-    } finally {
-      if (c.res.destroyed) startDemote();
-    }
-  } catch (error) {
-    if (!confirmed) c.hub.releaseHandoverBarrier();
-    if (d.isClusterActive()) fenceMonitor.start();
-    throw error;
-  }
+  const id = typeof c.body.targetNodeId === "string" ? c.body.targetNodeId.trim() : "";
+  const result = await c.deps.handover.manual(id, c.requestOrigin(c.req), c.body.force === true);
+  if (result.busy) return jsonResponse(409, { error: "当前有正在进行的对话或任务，是否停止并切换主机？", code: "handover_busy", ...result });
+  const { change, ...payload } = result;
+  const start = onResponseClosed(c.res, () => setTimeout(() => void change.start(), 25));
+  try { c.sendJson(202, { ...payload, receipt: change.receipt }); }
+  finally { if (c.res.destroyed) start(); }
 }
 
 const DEVICE_ID_RE = /^\/api\/devices\/(?!chat-invitations$|role-transition$|join$|invitations$|ssh$|cluster-status$|cluster-conflict-notice$|peer-routes$|pair$|check-updates$|peer-bundle$|peer-deps\.cjs$)([^/]+)$/;
@@ -516,7 +433,8 @@ const deviceRouter = createHubRouter<DeviceCtx>([
     const lv = localView(c.deps);
     if (!lv.hubUrls[0]) devErr("未找到其他设备可访问的本机网络地址。", 409, "device_address_unavailable");
     if (!devices.enabled) await setInterconnectionFromHttp(c.res, true);
-    const target = await computerInvitationTarget(c, lv.hubUrls[0]);
+    const url = lv.hubUrls[0];
+    const target = await computerInvitationTarget(c, url, P.classifyIpAddress(new URL(url).hostname) === "lan");
     const { invitation, inviteToken } = devices.createInvitation({ hubUrl: target.hubUrl });
     return jsonResponse(201, {
       instruction: P.formatDeviceChatInvitation({ ...target, inviteToken, hubId: devices.hubId, hubName: c.hub.connectionManager.redact(lv.hubName) }),
@@ -625,11 +543,35 @@ const deviceRouter = createHubRouter<DeviceCtx>([
   }, { guard: "manage", json: "any", maxBytes: 4 * 1024 }),
   devRow("POST", "/api/devices/:targetId/update", async (c) => {
     const targetId = decodeUriParam(c.params.targetId!, () => new KuloHttpError(400, "invalid_device", "设备标识无效。"));
+    c.deps.standbyUpgrades.guard(targetId);
     const res = await c.deps.deviceUpdates.triggerDeviceUpdate(targetId, { force: c.body.force === true, signal: c.signal });
     return { ok: true, ...res, view: sshView(c) };
   }, { guard: "manage", json: "obj", maxBytes: 4 * 1024 }),
+  devRow("POST", "/api/devices/:targetId/standby-upgrade", c => {
+    const id = c.params.targetId!;
+    if (c.authority.authSource !== "bearer" || c.parsedUrl.search || !c.authority.principalId) devErr("请通过受信任的 Kulo 客户端操作。", 403);
+    const keys = Object.keys(c.body);
+    if (!keys.length) c.deps.standbyUpgrades.start(id, c.authority.principalId);
+    else if (keys.length === 2 && c.body.cancel === true && typeof c.body.operationId === "string") {
+      c.deps.standbyUpgrades.cancel(id, c.body.operationId);
+    } else devErr("备用主机升级参数无效。");
+    return sshView(c);
+  }, { guard: "standby", enabled: true, json: "obj", maxBytes: 1024 }),
+  devRow("POST", "/api/devices/standby-bootstrap.mjs", c => {
+    const a = c.authority;
+    if (a.authSource !== "bearer" || !a.principalId || !a.isSshPrincipal || c.parsedUrl.search) devErr("无效的安装请求。", 403);
+    const body = c.deps.standbyUpgrades.bundle(a.principalId, c.body);
+    writeResponse(c.res, 200, { "content-type": "application/javascript", "cache-control": "no-store",
+      "x-content-type-options": "nosniff", "content-length": body.length }, body);
+  }, { enabled: true, json: "obj", maxBytes: 1024 }),
+  devRow("POST", E.STANDBY_CONTROL, c => {
+    const a = c.authority;
+    if (a.authSource !== "bearer" || !a.principalId || !a.isSshPrincipal || c.parsedUrl.search) devErr("无效的交接请求。", 403);
+    return c.deps.standbyUpgrades.control(a.principalId, c.body, a.isVerifiedMobileConnector);
+  }, { enabled: true, json: "obj", maxBytes: 4096 }),
   devRow("POST", "/api/devices/:targetId/standby", async (c) => {
     const d = c.deps;
+    d.standbyUpgrades.guard(c.params.targetId!);
     const { devices } = d;
     if (typeof c.body.enabled !== "boolean") devErr("备用主机开关参数无效。");
     const keys = await d.ensurePrimaryClusterKeys();

@@ -41,8 +41,48 @@ export function normalizePeerHubUrl(v: string): string {
   }
   return u.origin;
 }
-export const deviceHostUnreachable = () => coded("暂时无法连接主机，请检查网络后重试。", "device_host_unreachable");
+export const deviceHostUnreachable = (message = "暂时无法连接主机，请检查网络后重试。") => coded(message, "device_host_unreachable");
 export const invalidDeviceInvitation = () => coded("配对凭证已失效，请在目标主机重新复制邀请。", "device_invitation_invalid");
+const tlsError = (message: string) => coded(message, "device_tls_error");
+const pinMismatch = () => tlsError("主机公钥指纹与邀请不符，已停止连接。请核对主机后重新生成接入命令。");
+const invalidHostResponse = () => deviceHostUnreachable("主机返回的数据无效，请核对主机地址和 Kulo 版本。");
+
+// Native fetch wraps connection errors in a TypeError. Pinned TLS reports them directly.
+// Only expose local messages, never remote response text or raw errors containing credentials.
+function peerRequestError(error: unknown) {
+  if (!isRec(error)) return deviceHostUnreachable();
+  const cause = isRec(error.cause) ? error.cause : error;
+  const code = cause.code ?? error.code;
+  if (error.name === "TimeoutError" || cause.name === "TimeoutError" ||
+      code === "ETIMEDOUT" || code === "kulo_tls_timeout" || (typeof code === "string" && /^UND_ERR_\w+_TIMEOUT$/.test(code))) {
+    return deviceHostUnreachable("连接主机超时，请确认主机在线并检查网络。");
+  }
+  switch (code) {
+    case "DEPTH_ZERO_SELF_SIGNED_CERT": case "SELF_SIGNED_CERT_IN_CHAIN":
+      return tlsError("主机使用自签名证书，接入命令缺少公钥指纹。请在主机上重新生成接入命令。");
+    case "kulo_spki_mismatch": return pinMismatch();
+    case "kulo_cert_expired": case "CERT_HAS_EXPIRED": case "CERT_NOT_YET_VALID":
+      return tlsError("主机证书已过期或尚未生效，请检查两台设备的时间和主机证书。");
+    case "kulo_spki_invalid": case "kulo_cert_missing": case "kulo_cert_eku": case "ERR_TLS_CERT_ALTNAME_INVALID":
+    case "UNABLE_TO_VERIFY_LEAF_SIGNATURE": case "UNABLE_TO_GET_ISSUER_CERT": case "UNABLE_TO_GET_ISSUER_CERT_LOCALLY":
+    case "CERT_UNTRUSTED": case "CERT_REVOKED":
+      return tlsError("主机证书验证失败，请核对主机地址和证书。");
+    case "ECONNREFUSED": return deviceHostUnreachable("主机拒绝连接，请确认主机已开启设备互联并核对端口。");
+    case "ENETUNREACH": case "EHOSTUNREACH": return deviceHostUnreachable("主机网络不可达，请检查网络连接和主机地址。");
+    case "ENOTFOUND": case "EAI_AGAIN": return deviceHostUnreachable("无法解析主机地址，请检查主机名和网络连接。");
+  }
+  if (typeof code === "string" && /^(?:ERR_SSL_|ERR_TLS_|kulo_tls_)/.test(code)) {
+    return tlsError("无法与主机建立安全连接，请核对 HTTPS 地址和端口。");
+  }
+  return deviceHostUnreachable();
+}
+
+function peerHttpError(status: number) {
+  if (status === 404) return deviceHostUnreachable("找不到主机的设备接口（HTTP 404），请核对主机地址和 Kulo 版本。");
+  if (status === 429) return deviceHostUnreachable("请求过于频繁（HTTP 429），请稍后重试。");
+  if (status >= 500) return deviceHostUnreachable(`主机服务暂时不可用（HTTP ${status}），请稍后重试。`);
+  return deviceHostUnreachable(`主机未接受请求（HTTP ${status}），请检查主机的设备互联设置。`);
+}
 
 export function fetchPeerHub(url: URL | string, init: RequestInit, spki?: string, nodeId?: string): Promise<Response> {
   return spki !== undefined && new URL(url).protocol === "https:"
@@ -52,10 +92,10 @@ export function fetchPeerHub(url: URL | string, init: RequestInit, spki?: string
 export async function authenticatedPeerHub(c: DevicePeerConfig, ms: number, spki = c.hubSpkiSHA256) {
   const res = await fetchPeerHub(new URL("/api/devices", c.hubUrl), {
     redirect: "error", headers: { authorization: `Bearer ${c.clientToken}` }, signal: AbortSignal.timeout(ms),
-  }, spki, c.cluster?.primaryNodeId).catch(() => { throw deviceHostUnreachable(); });
+  }, spki, c.cluster?.primaryNodeId).catch((e: unknown) => { throw peerRequestError(e); });
   if (res.status === 401 || res.status === 403) throw invalidDeviceInvitation();
-  if (!res.ok) throw deviceHostUnreachable();
-  const d: unknown = await res.json().catch(() => { throw deviceHostUnreachable(); }), exp = peerScopeHubId(c);
+  if (!res.ok) throw peerHttpError(res.status);
+  const d: unknown = await res.json().catch((e: unknown) => { throw e instanceof SyntaxError ? invalidHostResponse() : peerRequestError(e); }), exp = peerScopeHubId(c);
   if (!isRec(d) || d.role !== "joined" || d.currentDeviceId !== c.deviceId || typeof d.hubId !== "string" ||
       (exp !== undefined && d.hubId !== exp) || !Array.isArray(d.hubUrls) || !d.hubUrls.every((u) => typeof u === "string")) {
     throw invalidDeviceInvitation();
@@ -197,22 +237,25 @@ async function pairDevice(o: PairOpts, save: (c: DevicePeerConfig) => void) {
     }, spkiSHA256);
     return { res, text: await res.text() };
   };
-  const { res, text } = await send()
-    .catch((e: unknown) => (signal.aborted || !(e instanceof TypeError) ? Promise.reject(e) : send()))
-    .catch(() => { throw deviceHostUnreachable(); });
-  if (!res.ok) {
-    let detail: unknown, code: unknown; try { ({ error: detail, code } = JSON.parse(text)); } catch {}
-    if (code === "device_invitation_invalid" || res.status === 401 || res.status === 410) throw invalidDeviceInvitation();
-    if (res.status === 404 || res.status === 429 || res.status >= 500) throw deviceHostUnreachable();
-    throw new Error(typeof detail === "string" && detail
-      ? detail.replaceAll(attemptKey, "[已隐藏]").replaceAll(inviteToken, "[已隐藏]") : `设备配对失败（${res.status}）。`);
+  const { res, text } = await send().catch((e: unknown) => {
+    const failure = peerRequestError(e);
+    if (signal.aborted || !(e instanceof TypeError) || failure.code === "device_tls_error") throw failure;
+    return send().catch((retryError: unknown) => { throw peerRequestError(retryError); });
+  });
+  let raw: unknown;
+  try { raw = JSON.parse(text); }
+  catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    if (res.ok) throw invalidHostResponse();
   }
-  const raw: unknown = JSON.parse(text);
+  if (!res.ok) {
+    if ((isRec(raw) && raw.code === "device_invitation_invalid") || res.status === 401 || res.status === 410) throw invalidDeviceInvitation();
+    throw peerHttpError(res.status);
+  }
   const cfg = valid(isRec(raw) ? { hubSpkiSHA256: spkiSHA256, ...raw, ...(rootDir && { rootDir }) } : raw);
   if (cfg.hubUrl !== hubUrl) throw new Error("主脑返回了不同的服务地址，已停止保存。");
-  if ((spkiSHA256 !== undefined && cfg.hubSpkiSHA256 !== spkiSHA256) || (hubId && peerScopeHubId(cfg) && hubId !== peerScopeHubId(cfg))) {
-    throw invalidDeviceInvitation();
-  }
+  if (spkiSHA256 !== undefined && cfg.hubSpkiSHA256 !== spkiSHA256) throw pinMismatch();
+  if (hubId && peerScopeHubId(cfg) && hubId !== peerScopeHubId(cfg)) throw invalidDeviceInvitation();
   save(cfg); rm(attFile);
   return cfg;
 }

@@ -740,9 +740,12 @@ describe("macOS signing, channels, Mach-O UUIDs, and packaging scripts", () => {
       /\b(IfFileExists\b[^\n]*\s|Goto\s+)[+-]\d+/.test(nsi),
       execCount >= 2, (nsi.match(/\bPop \$0\b/g) ?? []).length >= execCount,
       nsi.indexOf('SetOutPath "$INSTDIR"') < nsi.indexOf('File /r "${SOURCE_DIR}\\*.*"'),
-      /dist\/desktop\/\*?-Setup-\*\.exe[^\n]*\n\s*cp -f "\$f" dist\/release-upload\//.test(wfYml),
-      wfYml.includes("build-windows-preview:"),
-    ], [false, true, true, true, false, true]);
+    ], [false, true, true, true]);
+    for (const s of [
+      "platform: win32", 'extra_flags: "--require-installer"', "pnpm test tests/kulo-windows-keystore.test.ts",
+      "Smoke-test NSIS silent install and uninstall", "verifyRelease failed on installed Windows payload",
+      'Copy-Item -LiteralPath $setup.FullName, "$($setup.FullName).sha256" -Destination dist/release-upload',
+    ]) has(wfYml, s);
   });
 
   nativeIt("produces a codesign-verifiable macOS binary after LC_UUID rewrite", async () => {
@@ -1658,7 +1661,7 @@ describe("desktop file actions, directory picker, and UI failure monitoring", ()
         vi.fn<(u: string) => Promise<void>>(async () => {}),
         vi.fn<(n: string) => Promise<string | undefined>>(async () => undefined),
       ];
-      const svc = createDesktopFileActions({ dataDir: dir, connection: () => conn, fetch: req, openPath, openExternal, chooseSavePath });
+      const svc = createDesktopFileActions({ dataDir: dir, connection: () => conn, fetch: req, openPath, openExternal, showItemInFolder: vi.fn(), chooseSavePath });
       registerCleanup(() => svc.close());
       return {
         dir, bytes, meta, req, openPath, openExternal, chooseSavePath, svc,
@@ -1719,7 +1722,7 @@ describe("desktop file actions, directory picker, and UI failure monitoring", ()
     const ef = mkFiles("installer.command", "text/plain");
     for (const v of ["/etc/passwd", "../a.pptx", "https://ex/f", { id }]) await rej(ef.open(v), "文件标识");
     for (const [fx, mode, msg, before] of [
-      [ef, "shell", "打开方式"], [ef, "default", "先下载"], [f, "browser", "先下载"],
+      [ef, "shell", "打开方式"], [ef, "default", "先另存为"], [f, "browser", "先另存为"],
       [f, "default", "默认应用", () => f.openPath.mockResolvedValueOnce("No app")],
       [f, "default", "文件已变化", () => (f.meta.size = (f.meta.size as number) + 1)],
       [f, "default", "后台连接已变化", () => {

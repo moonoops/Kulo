@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { bundledPnpm, checkPnpmPin } from "../../hub/src/pnpm-toolchain.ts";
-import { generatedFiles, generatedInputs, generatedRecord, macHelper } from "../../env/scripts/generated-runtime.mjs";
+import { generatedFiles, generatedInputs, generatedRecord, macHelper, peerBundles, standbyTrustBanner } from "../../env/scripts/generated-runtime.mjs";
 import {
   pruneAgentDesktopBinaries, pruneBundledPlatformPackages,
   pruneNodeModulesBuildArtifacts, stripForeignConnectorBinaries,
@@ -330,7 +330,7 @@ async function runtimeDistFiles(pkg, name, plat) {
       check(current.inputs === recorded.inputs, error);
       for (const [rel, hash] of Object.entries(current.outputs)) {
         check(recorded.outputs?.[rel] === hash, error);
-        if (rel === "peer.mjs" || plat === "darwin") expected.set(rel, hash);
+        if (peerBundles.includes(rel) || plat === "darwin") expected.set(rel, hash);
       }
     }
     return expected;
@@ -653,9 +653,10 @@ export async function prepareRuntimePayload(stage, opts = {}) {
     ...["dist/main.js", "dist/runtime.js", "dist/preload.cjs", "web/dist/index.html", "assets/kulo-icon.png", "assets/kulo.ico",
       ...TRAY_TEMPLATES, ...TRAY_THEMED, ...TRAY_BADGES].map((r) => st(r)),
     hb("dist/customization-probe.js"), hb("dist/skills/diagram-design/scripts/check-diagram.mjs"), hb("scripts/voice-asr-worker.cjs"),
-    ev("dist/peer.mjs"), ev("bin/stdio-relay.mjs"), join(cli, "dist/bin.js"), join(cli, "dist/headless-host.js"),
+    ...peerBundles.flatMap(file => [ev("dist", file), resolve(hub, "../env/dist", file)]),
+    ev("bin/stdio-relay.mjs"), join(cli, "dist/bin.js"), join(cli, "dist/headless-host.js"),
     ...(plat === "darwin" ? [
-      resolve(hub, "../env/dist/peer.mjs"), ev(`dist/${CLEANUP_BIN}`),
+      ev(`dist/${CLEANUP_BIN}`),
       hb("native/kulo-vault-keychain.c"), hb("dist/kulo-native-applications"),
     ] : []),
   ];
@@ -674,6 +675,20 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   if (!isWin(plat)) await assertClosedLinks(stage);
 }
 
+// CI and --update-trust-file can provide pins after the workspace build. Replace
+// the reserved header on checked staged copies before signing the app manifest.
+export async function sealPeerTrust(appDir, trust) {
+  const env = await pkgRoot(createRequire(join(appDir, "package.json")), "@kulo/env");
+  check(contained(await fs.realpath(appDir), env), "设备运行包目录位于安装包外。");
+  const header = standbyTrustBanner(trust);
+  for (const bundle of peerBundles) {
+    const file = join(env, "dist", bundle);
+    const src = await fs.readFile(file, "utf8"), nl = src.indexOf("\n");
+    check(nl > 0 && src.startsWith("const KULO_STANDBY_TRUST = "), "设备运行包缺少发布信任配置入口，请重新构建。");
+    if (src.slice(0, nl) !== header) await writeAtomic(file, header + src.slice(nl));
+  }
+}
+
 export async function preparePackagedStage(appDir, runtimeDir, opts) {
   const { platform, appId = APP_ID, updateTrustFile, requireConnector, verifyConnectorManifest, archiveSource = true, extraBundle = {} } = opts;
   await prepareRuntimePayload(appDir, {
@@ -682,7 +697,9 @@ export async function preparePackagedStage(appDir, runtimeDir, opts) {
     verifyConnectorManifest: Boolean(verifyConnectorManifest ?? true),
   });
   if (updateTrustFile) {
-    await writeLine(join(appDir, "kulo-update-trust.json"), await readUpdateTrustFile(updateTrustFile), isWin(platform) ? undefined : { mode: 0o644 });
+    const trust = await readUpdateTrustFile(updateTrustFile);
+    await sealPeerTrust(appDir, trust);
+    await writeLine(join(appDir, "kulo-update-trust.json"), trust, isWin(platform) ? undefined : { mode: 0o644 });
   }
   const nodePath = await portableNode(runtimeDir, { platform });
   await prepareRecoveryRuntime(appDir, runtimeDir, { platform });

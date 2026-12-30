@@ -8,7 +8,7 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { deviceAddresses, errText, isPrimaryDevice } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
 import type { DesktopUpdaterState } from "./desktop-updater";
-import { buildTopology, deviceTime, hardwareModel, nodeRole, routeLabel, syncLabel, systemName, type DeviceBranch } from "./device-topology-model";
+import { buildTopology, deviceTime, hardwareModel, nodeRole, routeLabel, standbySyncState, standbyUpgradeLabel, syncLabel, systemName, type DeviceBranch, type StandbySyncState } from "./device-topology-model";
 import { TopologyLines } from "./device-topology-lines";
 import { ActionMenu } from "./model-selection-fields";
 import { publicAccessBadge } from "./public-access-modal";
@@ -196,23 +196,32 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
   const primary = isPrimaryDevice(d);
   const standby = !primary && d.clusterRole === "standby";
   const online = d.status === "online";
-  const candidate = standby && view.hubError ? failover?.candidates.find((c) => c.nodeId === d.id && c.canPromote && c.reachable) : undefined;
-  const canStandby = Boolean(view.canManageStandby && !view.hubError);
+  const upgrade = d.standbyUpgrade;
+  const upgrading = !!upgrade && upgrade.phase !== "failed" && upgrade.phase !== "cancelled";
+  const candidate = standby && !upgrading && view.hubError ? failover?.candidates.find((c) => c.nodeId === d.id && c.canPromote && c.reachable) : undefined;
+  const canStandby = Boolean(view.canManageStandby && !view.hubError && !upgrading);
   const canManage = view.canManageHub ?? true;
-  const updateUi = isComputer ? resolveComputerUpdateUi(d, view, primary, canManage, desktopUpdater) : undefined;
+  const updateUi = isComputer ? resolveComputerUpdateUi(d, view, primary, canManage && !upgrading, desktopUpdater) : undefined;
+  const canUpgrade = view.enabled && canStandby && !primary && !standby && isComputer && !d.warmStandbyCapable && !updateUi?.phaseText;
+  const reconnectSsh = canUpgrade && !d.standbyUpgradeCapable && canManage && view.sshSupported !== false && d.kind === "reverse-ws" &&
+    !d.sshConnectionId && !d.sshConfigHost && info?.platform.toLowerCase() === "linux" &&
+    (!d.updateMode || d.updateMode === "unknown" || d.updateMode === "peer-bundle");
   const canPublic = Boolean(view.canManagePublicAccess) && (primary || (isComputer && (d.publicRelayCapable || d.publicAccess?.enabled)));
   const pubSt = d.publicAccess?.enabled && (primary || online) ? d.publicAccessStatus : undefined;
   const badge = publicAccessBadge(pubSt, primary);
-  const syncSt = standby && !view.hubError ? d.syncStatus?.state : undefined;
+  const syncSt = standbySyncState(d, view);
   const baseItems: Array<{ id: string; label: string; separatorBefore?: boolean }> = [
     ...(canManage ? [{ id: "rename", label: t("重命名", "Rename") }] : []),
     ...(updateUi?.canTriggerMenu ? [{ id: "update", label: updateUi.btnLabel }] : []),
     ...(canPublic ? [{ id: "public-access", label: primary ? t("公网直连设置", "Public connection settings") : t("公网中继设置", "Public relay settings") }] : []),
+    ...(canUpgrade && online && d.standbyUpgradeCapable ? [{ id: "upgrade-standby", label: upgrade?.phase === "failed"
+      ? t("重试升级为备用主机", "Retry standby upgrade") : t("升级为备用主机", "Upgrade to standby host") }] : []),
+    ...(reconnectSsh ? [{ id: "reconnect-ssh", label: t("通过 SSH 重新接入", "Pair again via SSH") }] : []),
     ...(!primary && !standby && canStandby && online && d.warmStandbyCapable ? [{ id: "set-standby", label: t("设为备用主机", "Set as standby host") }] : []),
     ...(standby && canStandby && online ? [{ id: "handover", label: t("切换为主机", "Switch to host") }] : []),
     ...(standby && canStandby ? [{ id: "unset-standby", label: t("取消备用主机", "Remove standby role") }] : []),
   ];
-  const menuItems = baseItems.length && !primary && canManage
+  const menuItems = baseItems.length && !primary && canManage && !upgrading
     ? [...baseItems, { id: "remove", label: t("移除设备", "Remove device"), separatorBefore: true }] : baseItems;
   const paired = kind === "watchos" && d.companionDeviceId ? view.devices.find((x) => x.id === d.companionDeviceId) : undefined;
   const model = hardwareModel(d);
@@ -231,6 +240,17 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
     </div>
   );
   const specs: [string, ReactNode][] = [
+    [t("备用主机", "Standby host"), upgrade && !view.hubError && upgrade.phase !== "failed" && (
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <span role="status">{standbyUpgradeLabel(upgrade.phase)}</span>
+        {upgrading && upgrade.phase !== "switching" && view.canManageStandby && (
+          <Button size="sm" variant="tertiary" isDisabled={busy} onPress={() => onAction(d, "cancel-standby-upgrade")}
+            aria-label={t(`取消升级「${d.name}」`, `Cancel upgrade for ${d.name}`)}>
+            {t("取消升级", "Cancel upgrade")}
+          </Button>
+        )}
+      </div>
+    )],
     [t("最后在线", "Last online"), <span className="tabular-nums">{online && !d.lastSeenAt ? t("当前在线", "Online now") : deviceTime(d.lastSeenAt)}</span>],
     [t("设备型号", "Model"), model ? <span title={model.code}>{model.label}</span> : unavailable],
     [t("操作系统", "OS"), systemName(d) || unavailable],
@@ -241,7 +261,7 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
     [t("连接方式", "Connection"), routeLabel(d, view)],
     [t("接入方式", "Paired via"), d.kind === "ssh" && "SSH"],
     [t("关联 iPhone", "Paired iPhone"), paired?.name],
-    [t("同步状态", "Sync status"), syncSt && syncLabel(syncSt)],
+    [t("同步状态", "Sync status"), syncSt && <span role="status" className={syncSt === "error" ? "text-danger" : undefined}>{syncLabel(syncSt)}</span>],
     [t("上次同步", "Last sync"), standby && !!d.syncStatus?.syncedAt && <span className="tabular-nums">{deviceTime(d.syncStatus.syncedAt)}</span>],
     [t("公网入口", "Public access"), badge && statusChip(badge.label, badge.color)],
     [online ? t("IP 地址", "IP addresses") : t("上次 IP", "Last IP"), !!info?.ips.length && <DeviceAddresses device={d} />],
@@ -260,10 +280,13 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
       {candidate && onPromote && (
         <Button variant="primary" isDisabled={busy} onPress={() => onPromote(candidate)}>{t("切为主机", "Switch to host")}</Button>
       )}
+      {!view.hubError && upgrade?.phase === "failed" && (
+        <p role="alert" className="break-words text-xs text-danger">{standbyUpgradeLabel(upgrade.phase)}{upgrade.error}</p>
+      )}
       <dl className="kulo-device-specs">
         {specs.map(([label, value]) => value ? <div key={label}><dt>{label}</dt><dd>{value}</dd></div> : null)}
       </dl>
-      {[d.error, isComputer && updateUi?.updateError, standby && d.syncStatus?.state === "error" && d.syncStatus.error,
+      {[d.error, isComputer && updateUi?.updateError, syncSt === "error" && d.syncStatus?.error,
         pubSt?.state === "unreachable" && pubSt.error].map((msg, i) => (
         msg && <p key={i} role="alert" className="break-words text-xs text-danger">{msg}</p>
       ))}
@@ -285,11 +308,10 @@ interface TreeContext {
   select: (id: string) => void;
 }
 
-function DeviceNode({ device: d, ctx }: { device: Device; ctx: TreeContext }) {
+function DeviceNode({ device: d, ctx, sync }: { device: Device; ctx: TreeContext; sync?: StandbySyncState }) {
   const description = useId();
   const { selected, view } = ctx;
   const role = nodeRole(d, view);
-  const sync = !view.hubError && d.clusterRole === "standby" && d.syncStatus?.state;
   const seen = d.status === "offline" && d.lastSeenAt && t("最后在线 ", "Last online ") + deviceTime(d.lastSeenAt, true);
   const subtitle = role || seen || systemName(d) || t("设备", "Device");
   const link = routeLabel(d, view);
@@ -303,7 +325,7 @@ function DeviceNode({ device: d, ctx }: { device: Device; ctx: TreeContext }) {
           <span className="truncate" title={subtitle}>{subtitle}</span>
           <Presence device={d} />
         </div>
-        {sync && <div className={sync === "error" ? "text-xs text-danger" : "text-xs text-muted"}>{syncLabel(sync)}</div>}
+        {sync && <span className="sr-only">{t("同步状态", "Sync status")} {syncLabel(sync)}</span>}
       </div>
       <Button variant="ghost" className="kulo-topology-select" aria-label={t("查看" + d.name + "详情", "View details for " + d.name)}
         aria-describedby={description} aria-pressed={selected === d} aria-controls={ctx.detailsId} onPress={() => ctx.select(d.id)} />
@@ -313,14 +335,23 @@ function DeviceNode({ device: d, ctx }: { device: Device; ctx: TreeContext }) {
 
 function Branches({ nodes, ctx }: { nodes: DeviceBranch[]; ctx: TreeContext }) {
   return <div className="kulo-topology-branches">
-    {nodes.map(({ device, children }) => (
-      <div key={device.id} className="kulo-topology-branch" data-active={ctx.path.includes(device)}
-        data-connected={device.status === "online" && !ctx.view.hubError && ctx.view.enabled}>
-        <div className="kulo-topology-edge"><span>{routeLabel(device, ctx.view)}</span></div>
-        <DeviceNode device={device} ctx={ctx} />
-        {children.length > 0 && <Branches nodes={children} ctx={ctx} />}
-      </div>
-    ))}
+    {nodes.map(({ device, children }) => {
+      const sync = standbySyncState(device, ctx.view);
+      return (
+        <div key={device.id} className="kulo-topology-branch" data-active={ctx.path.includes(device)} data-sync={sync}
+          data-connected={device.status === "online" && !ctx.view.hubError && ctx.view.enabled}>
+          <div className="kulo-topology-edge" aria-hidden="true">
+            <span>{routeLabel(device, ctx.view)}</span>
+            {sync && <span className="kulo-topology-sync">
+              <KuloIcon name={sync === "synced" ? "check-circle" : sync === "error" ? "error" : "refresh"} size={14} />
+              {syncLabel(sync)}
+            </span>}
+          </div>
+          <DeviceNode device={device} ctx={ctx} sync={sync} />
+          {children.length > 0 && <Branches nodes={children} ctx={ctx} />}
+        </div>
+      );
+    })}
   </div>;
 }
 

@@ -26,6 +26,9 @@ export async function makeRuntimeTarball(
     await fsp.mkdir(path.dirname(path.join(root, file)), { recursive: true });
     await fsp.writeFile(path.join(root, file), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   }
+  await fsp.writeFile(path.join(root, "runtime/bundle.json"), JSON.stringify({
+    appId: "io.kulo.desktop", kind: "headless-runtime", platform: "linux", arch: process.arch, appVersion: version,
+  }));
   writeReleaseManifest(appDir, await createReleaseManifest(appDir, { kind: "custom", version, platform: "linux", dataVersion }));
   const tarPath = path.join(tmp, `${rootName}.tar.gz`);
   await promisify(execFile)("tar", ["-czf", tarPath, "-C", stage, rootName]);

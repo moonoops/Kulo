@@ -1,17 +1,17 @@
 import { Button, Disclosure } from "@heroui/react";
-import { useState, type KeyboardEvent } from "react";
+import { useState } from "react";
 import type { ChatAttachment } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import type { PreviewableImage } from "./asset-preview";
+import { DocumentPages } from "./document-pages";
 import {
   BlobUrlRegistry, clampInt, fetchOfficeArchive, isXmlTrue, OfficeArchive, OfficePreviewError,
   parseRelationships, relPath, resolveRelImage, xAttrAt, xChild, xDesc, xKidsAt, xmlAttr,
   xmlEffectiveChildren as kids, xmlLocalName, xPath, xText, type ResolvedOfficeImage,
 } from "./office-archive";
 import {
-  OfficeImage, OfficeNotice, OfficePagerToolbar, OfficeTable, PreviewFeedback,
-  useOfficeLightbox, useOfficeLoad, usePageScrollReset,
+  OfficeImage, OfficeNotice, OfficeTable, PreviewFeedback, useOfficeLightbox, useOfficeLoad,
 } from "./office-preview-shell";
 import "./chat-ui.css";
 
@@ -167,7 +167,6 @@ export class PptxDeckSession {
 export default function PptxPreview({ asset, onPreviewImage }: { asset: ChatAttachment; onPreviewImage?: (image: PreviewableImage) => void }) {
   useI18n();
   const [page, setPage] = useState(1);
-  const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const { data: session, error, setError, retry } = useOfficeLoad(
     [asset.id],
     async (sig, reg) => {
@@ -181,35 +180,16 @@ export default function PptxPreview({ asset, onPreviewImage }: { asset: ChatAtta
     (sig) => session!.loadSlide(page - 1, sig),
     { enabled: Boolean(session), fallbackError: tr("幻灯片加载失败", "Unable to load slide"), onError: setError },
   );
-  usePageScrollReset(container, page);
   const openLightbox = useOfficeLightbox(slide?.images, onPreviewImage);
   if (error) return <PreviewFeedback error={error.message} retryable={error.retryable} onRetry={retry} />;
   if (!session) return <PreviewFeedback loadingText={tr("正在加载幻灯片", "Loading presentation")} />;
 
   const total = session.meta.slideCount;
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    if ((e.key === "ArrowLeft" && page > 1) || (e.key === "ArrowRight" && page < total)) {
-      e.preventDefault();
-      const step = e.key === "ArrowLeft" ? -1 : 1;
-      setPage((cur) => Math.max(1, Math.min(total, cur + step)));
-    }
-  };
-
   return (
-    <div ref={setContainer} className="min-w-0 outline-none" role="region" aria-label={tr(`演示文稿第 ${page} 页`, `Slide ${page}`)} tabIndex={0} onKeyDown={onKeyDown}>
-      <OfficePagerToolbar
-        ariaLabel={tr("幻灯片翻页控制", "Slide navigation")}
-        className="kulo-pptx-toolbar sticky top-0 z-[2] flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface p-2"
-        controlsClassName="kulo-pptx-controls flex items-center gap-1" labelClassName="text-xs text-muted tabular-nums whitespace-nowrap"
-        page={page} total={total} prevLabel={tr("上一页", "Previous slide")} nextLabel={tr("下一页", "Next slide")}
-        pageLabel={tr(`第 ${page} 页 / 共 ${total} 页`, `Slide ${page} / ${total}`)} onPage={setPage}
-        right={session.meta.truncatedSlides && (
-          <span className="text-xs text-muted tabular-nums whitespace-nowrap">{tr(`仅预览前 ${total} 页`, `First ${total} slides`)}</span>
-        )}
-      />
-      {loading || !slide ? <PreviewFeedback loadingText={tr("正在加载幻灯片", "Loading slide")} /> : (
-        <article className="kulo-pptx-slide kulo-office-card mx-auto my-4 flex flex-col gap-4 rounded-xl border border-border bg-surface">
+    <DocumentPages kind="pptx" label={tr(`演示文稿第 ${page} 页`, `Slide ${page}`)} page={page} total={total} onPage={setPage}
+      controls={session.meta.truncatedSlides && <span className="text-xs text-muted">{tr(`仅预览前 ${total} 页`, `First ${total} slides`)}</span>}>
+      {loading || !slide || slide.number !== page ? <PreviewFeedback loadingText={tr("正在加载幻灯片", "Loading slide")} /> : (
+        <article className="kulo-pptx-slide kulo-office-card mx-auto flex flex-col gap-4">
           {(slide.title || slide.subtitle) && (
             <header className="flex flex-col gap-1 border-b border-separator pb-3">
               {slide.title && <h3 className="m-0 break-words text-lg font-semibold text-foreground">{slide.title}</h3>}
@@ -250,6 +230,6 @@ export default function PptxPreview({ asset, onPreviewImage }: { asset: ChatAtta
           )}
         </article>
       )}
-    </div>
+    </DocumentPages>
   );
 }

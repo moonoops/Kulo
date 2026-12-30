@@ -132,3 +132,9 @@ export {
 } from "./shell-output.js";
 
 export { BEFORE_DISPATCH, NATIVE_ERRORS, NativeApplicationFailure, executeNative, isNativeWrite, probeNative } from "./connectors/native-applications.js";
+export { StandbyService } from "./standby-service.js";
+export {
+  type CandidateTask, type StandbyProbe, type StandbyReply, type UpgradeTask,
+  STANDBY_CONTROL, STANDBY_READY, standbyProof, standbyRequest,
+} from "./standby-exchange.js";
+export { closeServer, listenServer, readPrivateJson, safeTokenEqual, writePrivateJsonAtomic } from "./platform-fs.js";

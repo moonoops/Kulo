@@ -2,6 +2,7 @@ import { AgentDoc, defineExtension, type ConversationId, type Extension, type To
 import * as P from "@kulo/protocol";
 import { requestsChatAttachment } from "./attachment-request.js";
 import { kset } from "./capability-helpers.js";
+import { executionToolNames } from "./execution-capabilities.js";
 import { compact, isRecord, readNonEmptyString as nonEmpty } from "./core/validation.js";
 
 export type ToolSurfaceAudience = "chat" | "settings" | "computer-worker" | "computer-subagent" | "android-worker" | "android-subagent";
@@ -13,7 +14,7 @@ export interface ToolSurfaceRuntimeState {
   memoryEnabled: boolean; sharedMemoryEnabled: boolean;
   ttsEnabled: boolean; webSearchAvailable: boolean; customizationEnabled: boolean;
   deviceInviteAvailable: boolean; computerUseBrowserEnabled?: boolean; computerUseDesktopEnabled?: boolean;
-  executionTrustMode?: P.ExecutionTrustMode; readOnly?: boolean; allowSubagents?: boolean;
+  executionTrustMode?: P.ExecutionTrustMode; readOnly?: boolean; allowSubagents?: boolean; hasScratch?: boolean;
   settingsModule?: P.SettingsAssistantModule; settingsActive?: boolean;
   hasStagedDeviceJoin?: boolean; assistantActive?: boolean; androidTargets?: readonly P.EnvNodeDescriptor[];
 }
@@ -262,7 +263,8 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("kulo_ui_show", O, R, "w"), od("kulo_ui_update", "w"), t("kulo_ui_diagram", CH, D, "w"),
   t("kulo_publish_asset", OC, E, { category: "write", target: "file" }, { tierFor: (s) => (s.audience === "chat" || isComp(s.audience) ? D : E) }),
   t("kulo_inspect_asset", O, R, "r", kw("查看附件 检查图片 预览产物 审查素材")),
-  t("kulo_skill_read", ALL, R, { category: "read", target: "id" }), t("kulo_skill_materialize", C, D),
+  t("kulo_skill_read", ALL, R, { category: "read", target: "id" }),
+  t("kulo_skill_materialize", C, D, undefined, { requires: s => s.hasScratch !== false }),
   ...g(pfx("kulo_project", "s _conversations _history"), O, D, "pr"),
   ...g([...pfx("kulo_project_", "create update delete restore"), ...pfx("kulo_conversation_", "rename move restore")], O, D, "pw"),
   t("kulo_history_search", O, R, { category: "read", target: "query" }, kw("搜索聊天记录 查找历史对话 以前说过的话 回忆原文")),
@@ -353,6 +355,24 @@ export function assertUniqueExtensionTools(extensions: readonly { name: string; 
       owners.set(tool.name, ext.name);
     }
   }
+}
+
+/** Reuse the registered tools, without inheriting the main conversation's hooks. */
+export function collectExecutionTools(extensions: readonly Pick<Extension, "tools">[]): readonly ToolRegistration[] {
+  const tools = new Map<string, ToolRegistration>();
+  for (const ext of extensions) for (const tool of ext.tools ?? []) {
+    if (!executionToolNames.has(tool.name)) continue;
+    if (tools.has(tool.name)) throw new Error(`Duplicate execution tool '${tool.name}'.`);
+    const entry = reqEntry(tool.name);
+    if (!entry.audiences.includes("computer-worker") || (entry.tier === D) !== Boolean(tool.deferred)) {
+      throw new Error(`Inconsistent execution tool surface for '${tool.name}'.`);
+    }
+    tools.set(tool.name, tool);
+  }
+  for (const name of executionToolNames) {
+    if (!tools.has(name)) throw new Error(`Missing execution tool '${name}'.`);
+  }
+  return [...tools.values()];
 }
 
 export function isToolSurfaceAllowed(name: string, state: S): boolean {

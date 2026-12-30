@@ -65,6 +65,8 @@ export function createHostController(cfg: {
   let clusterP: Promise<{ mod: ClusterMod; paths: ClusterPaths; protectedPaths: string[] }> | undefined;
   const log = cfg.onLog ?? ((m: string) => console.log(m));
   const install = cfg.envMod.detectRuntimeInstallMode(import.meta.url);
+  const webDistDir = cfg.webDistDir ?? (install.mode === "headless-runtime" && install.appRoot
+    ? path.join(install.appRoot, "web", "dist") : undefined);
   // Protect the installation across upgrades and role changes, including the
   // selector for the next launch. Keep workspace and private data separate.
   const managedProgramPaths = install.mode === "headless-runtime" && install.installRoot ? [install.installRoot] : [];
@@ -156,7 +158,7 @@ export function createHostController(cfg: {
           onSettled: release,
         },
         ...(port !== undefined ? { port } : {}), ...(cfg.allowRoleSwitch ? { roleTransitions: roles } : {}),
-        ...(h ? { webDistDir: cfg.webDistDir, peerConfigPath: cfg.peerConfigPath, peerRootDir: h.workspaceDir } : {}),
+        ...(h ? { webDistDir, peerConfigPath: cfg.peerConfigPath, peerRootDir: h.workspaceDir } : {}),
       });
       cfg.onPort?.(nextServer.port);
       hub = nextHub; server = nextServer; port = nextServer.port;
@@ -172,7 +174,7 @@ export function createHostController(cfg: {
     const { mod, paths, protectedPaths } = await ensureCluster();
     await closeActive(false);
     peer = await cfg.envMod.startDevicePeer(peerCfg, {
-      runtimeOwner: owner, publicIngress, port, authToken: token, webDistDir: cfg.webDistDir,
+      runtimeOwner: owner, publicIngress, port, authToken: token, webDistDir,
       ...(cfg.hosted ? { configPath: cfg.peerConfigPath } : {}),
       protectedPaths: [cfg.stateDir, ...protectedPaths, ...managedProgramPaths], standbyHost: mod.createStandbyHostBridge({ paths }),
       ...(cfg.allowRoleSwitch ? { roleTransitions: roles } : {}), onLog: log,
@@ -263,13 +265,16 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
 }
 
 export async function runHeadlessHostCli(args: readonly string[], fallbackWebDistDir?: string): Promise<HeadlessHostHandle> {
-  const f = parseCliArgs(args, ["data-dir", "port", "host", "web-dir", "key-file"], ["no-local-env"]);
+  const f = parseCliArgs(args, ["data-dir", "port", "host", "web-dir", "key-file", "standby-candidate"], ["no-local-env"]);
   const port = f.str("port") !== undefined ? Number.parseInt(f.str("port")!, 10) : undefined;
-  const handle = await startHeadlessHost({
+  const start = (override?: number) => startHeadlessHost({
     dataDir: f.str("data-dir"), host: f.str("host"), keyFile: f.str("key-file"),
-    ...(port !== undefined && Number.isInteger(port) ? { port } : {}),
+    ...(override ? { port: override } : port !== undefined && Number.isInteger(port) ? { port } : {}),
     webDistDir: f.str("web-dir") ?? fallbackWebDistDir, noLocalEnv: f.has("no-local-env"),
   });
+  const candidate = f.str("standby-candidate");
+  const handle = candidate === undefined ? await start() : await (await import("./standby-candidate.js"))
+    .startStandbyCandidate(candidate, f.str("data-dir"), fileURLToPath(import.meta.url), start);
   onSignal(() => { void handle.close().then(() => process.exit(0), () => process.exit(1)); });
   return handle;
 }

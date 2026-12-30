@@ -5,7 +5,7 @@ import { AssistantDoc, recordWatchRulesTriggeredInDoc } from "../packages/hub/sr
 import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { createHubFixture, lastUserText } from "./helpers/hub-harness.js";
+import { createHubFixture, disableQuietHours, lastUserText } from "./helpers/hub-harness.js";
 import { installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { waitFor } from "./helpers/temp-env.js";
 
@@ -97,6 +97,7 @@ describe("backstage owner turn admission and settlement", () => {
 
   it("uses the existing failure path if the ACP relay is unavailable, without exposing its prompt", async () => {
     const f = await fixture({ acp: true });
+    await disableQuietHours(f.hub);
     const h = await f.hub.harness.commit(f.submit, BG);
     expect(h?.contextOnly).toBe(true);
     expect(await f.service.continueOwner({ ...h!, acpRelay: undefined })).toBe(false);

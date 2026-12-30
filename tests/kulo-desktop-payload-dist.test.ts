@@ -128,7 +128,7 @@ describe("desktop workspace output", () => {
 
   it("rejects an old peer after a source or dependency change, and detects jointly replaced outputs", async () => {
     const { src, pkg, out, dist, record, build, prune } = fixture("env");
-    for (const dir of [out, dist]) writeTree(dir, { "peer.mjs": "peer", "macos-worker-cleanup": "helper" });
+    for (const dir of [out, dist]) writeTree(dir, { "peer.mjs": "peer", "standby-bootstrap.mjs": "bootstrap", "macos-worker-cleanup": "helper" });
     record();
     writeFile(j(pkg, "src/main.ts"), "export const current = 2;");
     build();
@@ -140,7 +140,7 @@ describe("desktop workspace output", () => {
       await expect(prune()).rejects.toThrow(/生成物.*重新构建/);
       record();
     }
-    for (const file of ["peer.mjs", "macos-worker-cleanup"]) {
+    for (const file of ["peer.mjs", "standby-bootstrap.mjs", "macos-worker-cleanup"]) {
       for (const dir of [out, dist]) writeFile(j(dir, file), "old");
       await expect(prune()).rejects.toThrow(/生成物.*重新构建/);
       record();
@@ -148,14 +148,16 @@ describe("desktop workspace output", () => {
     await prune("linux");
     expect(fs.existsSync(j(dist, "macos-worker-cleanup"))).toBe(false);
     expect(fs.existsSync(j(dist, "peer.mjs"))).toBe(true);
+    expect(fs.existsSync(j(dist, "standby-bootstrap.mjs"))).toBe(true);
   });
 
   it("retains the bundled Env peer and recovery executable, and checks deployment boundaries", async () => {
     const { src, pkg, out, stage, dist, record, prune } = fixture("env");
-    for (const dir of [out, dist]) writeTree(dir, { "peer.mjs": "peer", "macos-worker-cleanup": "helper" });
+    for (const dir of [out, dist]) writeTree(dir, { "peer.mjs": "peer", "standby-bootstrap.mjs": "bootstrap", "macos-worker-cleanup": "helper" });
     record();
     await prune();
     expect(fs.readFileSync(j(dist, "peer.mjs"), "utf8")).toBe("peer");
+    expect(fs.readFileSync(j(dist, "standby-bootstrap.mjs"), "utf8")).toBe("bootstrap");
     expect(fs.readFileSync(j(dist, "macos-worker-cleanup"), "utf8")).toBe("helper");
     await expect(pruneWorkspaceDist(stage, pkg, src, "env")).rejects.toThrow("清理范围");
     fs.renameSync(dist, j(stage, "old-dist"));

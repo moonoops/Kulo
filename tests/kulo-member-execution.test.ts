@@ -77,7 +77,10 @@ describe("independent API member execution", () => {
     expect(extractSystemText(ctx)).toContain(grant.instructions);
     expect(allUserText(ctx)).toContain(request.goal);
     expect(JSON.stringify(ctx)).not.toContain(grant.memory);
-    expect([...collectContextTools(ctx)].sort()).toEqual(["edit", "kulo_publish_asset", "kulo_report", "kulo_tool_output_read", "read", "write"]);
+    expect([...collectContextTools(ctx)].sort()).toEqual([
+      "edit", "kulo_publish_asset", "kulo_report", "kulo_skill_read", "kulo_tool_output_read", "read", "tool_search", "web_fetch",
+      ...(hub._rt.webSearchAvailable ? ["web_search"] : []), "write",
+    ]);
     expect((await hub.dispatchTicket(job)).id).toBe(card.id);
     expect(attempts(fx)).toHaveLength(1);
   });

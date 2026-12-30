@@ -1,4 +1,4 @@
-import type { ClusterSyncState, DeviceInterconnectionView as View, InterconnectedDevice as Device } from "@kulo/protocol";
+import type { ClusterSyncState, DeviceInterconnectionView as View, InterconnectedDevice as Device, StandbyUpgradeStatus } from "@kulo/protocol";
 import { deviceDisplayKind } from "../../components/device-identity";
 import { getLanguage, translate as t } from "../../kulo-i18n";
 import { appleDeviceModel } from "./apple-device-models";
@@ -45,12 +45,36 @@ export function deviceTime(at?: number, compact = false) {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())} ${zone}`;
 }
 
-export function syncLabel(state: ClusterSyncState) {
+export type StandbySyncState = Exclude<ClusterSyncState, "pending">;
+
+export function standbySyncState(d: Device, view: View): StandbySyncState | undefined {
+  if (!view.enabled || view.hubError || d.status !== "online" || isPrimaryDevice(d) || d.clusterRole !== "standby") return;
+  const s = d.syncStatus;
+  if (s?.state === "error" || s?.vaultPending) return "error";
+  // Older peers do not report promotion readiness. Only trust evidence of a
+  // committed snapshot, including while the next increment is in flight.
+  const committed = s && s.state !== "pending" && (s.syncedGeneration ?? 0) > 0 && (s.syncedAt ?? 0) > 0;
+  return (s?.canPromote ?? committed) ? "synced" : "syncing";
+}
+
+export function syncLabel(state: StandbySyncState) {
   switch (state) {
-    case "synced": return t("已同步", "Synced");
+    case "synced": return t("已完成", "Complete");
     case "syncing": return t("同步中", "Syncing");
-    case "error": return t("同步异常", "Sync error");
-    case "pending": return t("待同步", "Pending sync");
+    case "error": return t("失败", "Failed");
+  }
+}
+
+export function standbyUpgradeLabel(phase: StandbyUpgradeStatus["phase"]) {
+  switch (phase) {
+    case "preparing": return t("正在准备", "Preparing");
+    case "downloading": return t("正在下载", "Downloading");
+    case "verifying": return t("正在校验", "Verifying");
+    case "probing": return t("正在验证连接", "Checking connection");
+    case "waiting": return t("等待任务完成", "Waiting for tasks");
+    case "switching": return t("正在切换", "Switching over");
+    case "failed": return t("备用主机升级失败。", "Standby upgrade failed. ");
+    case "cancelled": return t("升级已取消", "Upgrade cancelled");
   }
 }
 

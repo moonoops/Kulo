@@ -58,7 +58,7 @@ export interface HubRouterHandle<TBase extends HubRouterBase> { handle(ctx: TBas
 const senders = new WeakMap<ServerResponse, NonNullable<HubRouterBase["sendJson"]>>();
 const noop = () => {};
 const defaultErr = () => new KuloHttpError(400, "invalid_request", "请求参数无效。");
-const JOIN_CODES = new Set(["device_invitation_invalid", "device_host_unreachable", "local_tasks_running", "role_switch_busy"]);
+const JOIN_CODES = new Set(["device_invitation_invalid", "device_host_unreachable", "device_tls_error", "local_tasks_running", "role_switch_busy"]);
 const HTTP_ERRS = [KuloHttpError, SideQuestionError, McpAppError, ClusterSyncHttpError, ConversationQueryError] as const;
 
 function wrapRow<TBase extends HubRouterBase>(fn: (c: HubRouteCtx<TBase>) => unknown, opts?: HubRouteOpts) {

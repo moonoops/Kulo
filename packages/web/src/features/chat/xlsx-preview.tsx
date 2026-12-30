@@ -1,5 +1,5 @@
 import { Tabs } from "@heroui/react";
-import { useState } from "react";
+import { useState, useRef } from "react";
 import type { ChatAttachment } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import {
@@ -7,32 +7,16 @@ import {
   xAttrAt, xChild, xKidsAt, xmlAttr, xmlEffectiveChildren as kids, xmlLocalName,
 } from "./office-archive";
 import { OfficeNotice, PreviewFeedback, useOfficeLoad } from "./office-preview-shell";
+import { MAX_XLSX_COLS, MAX_XLSX_ROWS, PreviewTable, type Cell, type CellKind, type SheetData, type SheetPositions } from "./table-preview";
+export { MAX_XLSX_COLS, MAX_XLSX_ROWS, columnIndexToLabel } from "./table-preview";
 import "./chat-ui.css";
 
 const MAX_SHEETS = 20;
-export const MAX_XLSX_ROWS = 500;
-export const MAX_XLSX_COLS = 50;
 const MAX_MERGES = 2_000;
-type CellKind = "empty" | "text" | "number" | "boolean" | "error" | "formula";
-type Cell = { text: string; kind: CellKind; align: "left" | "right" | "center"; formula?: string; rowSpan: number; colSpan: number };
-type SheetData = {
-  index: number; name: string; rows: (Cell | null)[][]; renderedRows: number; renderedCols: number;
-  totalRows: number; totalCols: number; truncatedRows: boolean; truncatedCols: boolean; hasHeaderRow: boolean; hasUncalculatedFormulas: boolean;
-};
 type StyleFmt = { numFmtId: number; formatCode?: string };
 
 const isDateId = (id: number) => (id >= 14 && id <= 22) || (id >= 27 && id <= 36) || (id >= 45 && id <= 47) || (id >= 50 && id <= 58);
 const isTimeId = (id: number) => (id >= 18 && id <= 21) || (id >= 45 && id <= 47);
-
-export function columnIndexToLabel(index: number): string {
-  let n = index + 1;
-  let out = "";
-  while (n > 0) {
-    out = String.fromCharCode(65 + ((n - 1) % 26)) + out;
-    n = Math.floor((n - 1) / 26);
-  }
-  return out;
-}
 
 function parseCellRef(ref: string): { row: number; col: number } | undefined {
   const m = /^([A-Za-z]{1,4})(\d{1,7})$/.exec(ref.trim());
@@ -246,14 +230,14 @@ export class XlsxWorkbookSession {
   }
 }
 
-const BAR = "kulo-xlsx-bar flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2";
-
 export default function XlsxPreview({ asset }: { asset: ChatAttachment }) {
   useI18n();
+  const positions = useRef<SheetPositions>(new Map());
   const [activeIndex, setActiveIndex] = useState(0);
   const { data: session, error, setError, retry } = useOfficeLoad(
     [asset.id],
     async (sig) => {
+      positions.current.clear();
       setActiveIndex(0);
       return XlsxWorkbookSession.open(await fetchOfficeArchive(asset.id, sig), undefined, sig);
     },
@@ -269,93 +253,44 @@ export default function XlsxPreview({ asset }: { asset: ChatAttachment }) {
 
   const meta = sheet && (
     <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
-      <span>{tr(`${sheet.totalRows} 行 × ${sheet.totalCols} 列`, `${sheet.totalRows} × ${sheet.totalCols}`)}</span>
+      <span className="kulo-sheet-dimensions">{tr(`${sheet.totalRows} 行 × ${sheet.totalCols} 列`, `${sheet.totalRows} × ${sheet.totalCols}`)}</span>
       {sheet.hasUncalculatedFormulas && <span>· {tr("含未计算公式", "Uncalculated formulas")}</span>}
       {session.meta.truncatedSheets && <span>· {tr(`仅展示前 ${session.meta.sheets.length} 个工作表`, `First ${session.meta.sheets.length} sheets`)}</span>}
     </div>
   );
   const body = loading || !sheet ? <PreviewFeedback loadingText={tr("正在加载工作表", "Loading worksheet")} />
-    : !sheet.renderedRows || !sheet.renderedCols ? <p className="m-0 px-4 py-6 text-center text-sm text-muted">{tr("空工作表", "Empty worksheet")}</p>
-    : (
-      <>
-        <div className="kulo-xlsx-scroll scrollbar min-h-0 min-w-0 flex-1 overflow-auto bg-surface" role="region" aria-label={sheet.name} tabIndex={0}>
-          <table className="kulo-xlsx-table">
-            <thead>
-              <tr>
-                <th scope="col" className="kulo-xlsx-axis kulo-xlsx-axis--corner" aria-label={tr("行号", "Row")} />
-                {Array.from({ length: sheet.renderedCols }, (_, col) => (
-                  <th key={col} scope="col" className="kulo-xlsx-axis kulo-xlsx-axis--col">{columnIndexToLabel(col)}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {sheet.rows.map((row, rIdx) => {
-                const hdr = sheet.hasHeaderRow && rIdx === 0;
-                const Tag = hdr ? "th" : "td";
-                return (
-                  <tr key={rIdx}>
-                    <th scope="row" className="kulo-xlsx-axis kulo-xlsx-axis--row">{rIdx + 1}</th>
-                    {row.map((cell, cIdx) => {
-                      if (!cell) return null;
-                      const cls = [
-                        "kulo-xlsx-cell", hdr && "kulo-table-header bg-surface-secondary",
-                        !hdr && cell.align === "right" && "text-right tabular-nums whitespace-nowrap",
-                        !hdr && cell.align === "center" && "text-center whitespace-nowrap",
-                        cell.kind === "formula" && "font-mono text-muted", cell.kind === "error" && "text-danger",
-                      ].filter(Boolean).join(" ");
-                      return (
-                        <Tag key={cIdx} scope={hdr ? "col" : undefined} title={cell.formula} className={cls} rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined} colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}>
-                          {cell.text}
-                        </Tag>
-                      );
-                    })}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {(sheet.truncatedRows || sheet.truncatedCols) && (
-          <OfficeNotice>
-            {tr(`仅预览前 ${sheet.renderedRows} 行 × ${sheet.renderedCols} 列（共 ${sheet.totalRows} 行 × ${sheet.totalCols} 列），完整数据请下载或在默认应用打开。`, `Showing first ${sheet.renderedRows} × ${sheet.renderedCols} of ${sheet.totalRows} × ${sheet.totalCols}. Download or open in default app for the full sheet.`)}
-          </OfficeNotice>
-        )}
-      </>
-    );
+    : <PreviewTable key={sheet.index} sheet={sheet} positions={positions.current} />;
 
+  if (session.meta.sheets.length === 1) return (
+    <>
+      {body}
+      {sheet?.hasUncalculatedFormulas && <OfficeNotice>{tr("含未计算公式", "Uncalculated formulas")}</OfficeNotice>}
+    </>
+  );
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-      {session.meta.sheets.length === 1 ? (
-        <>
-          <div className={BAR}><span className="text-sm font-semibold text-foreground">{session.meta.sheets[0]!.name}</span>{meta}</div>
-          {body}
-        </>
-      ) : (
-        <Tabs
-          selectedKey={String(activeIndex)}
-          onSelectionChange={(k) => {
-            const n = Number(k);
-            if (Number.isInteger(n) && n >= 0 && n < session.meta.sheets.length) setActiveIndex(n);
-          }}
-          className="flex min-h-0 w-full min-w-0 flex-1 flex-col"
-        >
-          <div className={BAR}>
-            <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
-              <Tabs.List aria-label={tr("工作表", "Worksheets")} className="w-max">
-                {session.meta.sheets.map((item) => (
-                  <Tabs.Tab key={item.index} id={String(item.index)} className="w-auto shrink-0 whitespace-nowrap">{item.name}<Tabs.Indicator /></Tabs.Tab>
-                ))}
-              </Tabs.List>
-            </Tabs.ListContainer>
-            {meta}
-          </div>
-          {session.meta.sheets.map((item) => (
-            <Tabs.Panel key={item.index} id={String(item.index)} className="flex min-h-0 w-full min-w-0 flex-1 flex-col p-0">
-              {item.index === activeIndex ? body : null}
-            </Tabs.Panel>
-          ))}
-        </Tabs>
-      )}
-    </div>
+    <Tabs
+      selectedKey={String(activeIndex)}
+      onSelectionChange={(k) => {
+        const n = Number(k);
+        if (Number.isInteger(n) && n >= 0 && n < session.meta.sheets.length) setActiveIndex(n);
+      }}
+      className="flex min-h-0 w-full min-w-0 flex-auto flex-col"
+    >
+      <div className="kulo-xlsx-bar">
+        <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
+          <Tabs.List aria-label={tr("工作表", "Worksheets")} className="w-max">
+            {session.meta.sheets.map((item) => (
+              <Tabs.Tab key={item.index} id={String(item.index)} className="w-auto shrink-0 whitespace-nowrap">{item.name}<Tabs.Indicator /></Tabs.Tab>
+            ))}
+          </Tabs.List>
+        </Tabs.ListContainer>
+        {meta}
+      </div>
+      {session.meta.sheets.map((item) => (
+        <Tabs.Panel key={item.index} id={String(item.index)} className="flex min-h-0 w-full min-w-0 flex-auto flex-col p-0">
+          {item.index === activeIndex ? body : null}
+        </Tabs.Panel>
+      ))}
+    </Tabs>
   );
 }

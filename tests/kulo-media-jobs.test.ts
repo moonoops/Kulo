@@ -40,7 +40,7 @@ import {
 } from "../packages/hub/src/uploads.js";
 import { CAT_APPEARANCES, CAT_SHEET_URLS, getCatAppearanceCrop } from "../packages/web/src/components/cat-catalog";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
-import { collectContextTools, createHubFixture, isOrchestratorContext, lastUserText,
+import { collectContextTools, createHubFixture, disableQuietHours, isOrchestratorContext, lastUserText,
   reportTurn, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus } from "./helpers/hub-harness.js";
 import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
@@ -663,6 +663,7 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     const base = await imageServer({ [FLARE]: {}, [SUN]: { gate: g2.promise },
       "gpt-image-1.5": { gate: g3.promise, status: 400 } });
     const f = await relayHub();
+    await disableQuietHours(f.hub);
     const [c1, c2, c3] = await addCaps(f.hub, base, [["c1", "Flare", FLARE],
       ["c2", "Sunburst", SUN], ["c3", "Third", "gpt-image-1.5"]]);
     let ph = 0;

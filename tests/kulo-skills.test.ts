@@ -233,21 +233,26 @@ afterEach(() => {
 
 describe("managed skills, presets & direct HTTP", () => {
   it("bounds skill descriptions by the selected model's window and the 5k cap without hiding names", async () => {
-    const f = await skFx();
+    let skills!: KuloSkills;
+    const windows = new Map([["small", 8_000], ["large", 500_000]]);
+    const ext = createSkillToolsExtension({
+      get: () => skills, audience: () => "chat", contextWindow: ({ modelId }) => windows.get(modelId),
+    });
+    const f = await skFx({ ext });
+    skills = f.skills;
     const seed = (await f.skills.catalog("chat"))[0]!;
     const catalog = Array.from({ length: 40 }, (_, index) => ({
       ...seed, id: `id-${index}`, name: `Skill ${index}`, description: '测"\n'.repeat(20),
     }));
     vi.spyOn(f.skills, "catalog").mockResolvedValue(catalog);
-    const windows = new Map([["small", 8_000], ["large", 500_000]]);
-    const ext = createSkillToolsExtension({
-      get: () => f.skills, audience: () => "chat", contextWindow: ({ modelId }) => windows.get(modelId),
-    });
-    const root = await f.harness.root(BG);
+    const root = await f.harness.root(BG, { agent: { extensions: [ext] } });
+    const agent = await root.agent(BG);
+    const api = { conversationId: root.id, shown: {}, env: undefined, read: f.harness };
+    await expect(ext.renderSkills({ ...api, agent: { ...agent, tools: [] } }, BG)).resolves.toBe("");
+    expect(f.skills.catalog).not.toHaveBeenCalled();
     for (const [modelId, cap] of [["small", 160], ["large", 5_000]] as const) {
       const rendered = await ext.renderSkills({
-        conversationId: root.id, agent: { ...await root.agent(BG), model: { provider: "openai", modelId } },
-        shown: {}, env: undefined, read: f.harness,
+        ...api, agent: { ...agent, model: { provider: "openai", modelId } },
       }, BG);
       const rows = rendered.split("\n").slice(1).map(line => JSON.parse(line));
       expect(rows.map(({ id, name, version }) => [id, name, version]))

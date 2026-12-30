@@ -96,7 +96,7 @@ type ConfirmDlg =
   | { kind: "update-force"; device: P.InterconnectedDevice; error?: string }
   | { kind: "update-desktop-restart"; device: P.InterconnectedDevice; version: string; error?: string };
 type Dialog =
-  | ConfirmDlg | { kind: "add" | "join" } | { kind: "public"; id: string }
+  | ConfirmDlg | { kind: "add" | "join" | "reconnect-ssh" } | { kind: "public"; id: string }
   | { kind: "rename"; device: P.InterconnectedDevice; name: string; error?: string };
 const isConfirmDlg = (d?: Dialog): d is ConfirmDlg =>
   Boolean(d && (d.kind === "disable" || d.kind === "leave" || d.kind === "remove" || d.kind === "unset-standby" || d.kind === "update-force" || d.kind === "update-desktop-restart"));
@@ -263,6 +263,12 @@ export function MachinesModule({
         triggerRemoteUpdate(d, false);
       },
       "public-access": () => setDlg({ kind: "public", id: d.id }),
+      "reconnect-ssh": () => setDlg({ kind: "reconnect-ssh" }),
+      "upgrade-standby": () => void applyOp("upgrade-standby", () => deviceApi.upgradeStandby(d.id)),
+      "cancel-standby-upgrade": () => {
+        const id = d.standbyUpgrade?.operationId;
+        if (id) void applyOp("cancel-standby-upgrade", () => deviceApi.cancelStandbyUpgrade(d.id, id));
+      },
       "set-standby": () => setStandby(d, true),
       "unset-standby": () => setDlg({ kind: "unset-standby", device: d }),
       handover: () => onRequestHandover?.(d.id, d.name),
@@ -358,7 +364,8 @@ export function MachinesModule({
           {view.enabled && canShowHost && isCurComp && <ApnsPushSection key={`apns/${view.hubId}/${view.currentDeviceId}`} refreshRevision={pushRev} />}
           {canShowHost && (!curDev || isCurComp) && <PushChannelsSection key={`${view.hubId}/${view.currentDeviceId}`} />}
           <AddDeviceFlow key={`${view.hubId}/${view.primaryNodeId}/${view.currentDeviceId}`}
-            open={dlg?.kind === "add"} view={view} pollError={loadErr ?? undefined} connections={connections} connectionsLoading={connectionsLoading}
+            open={dlg?.kind === "add" || dlg?.kind === "reconnect-ssh"} reconnectSsh={dlg?.kind === "reconnect-ssh"}
+            view={view} pollError={loadErr ?? undefined} connections={connections} connectionsLoading={connectionsLoading}
             connected={connected} connectionsError={connectionsError} onConnectionsRefresh={onConnectionsRefresh}
             onMobilePushSaved={bumpPush} onRefresh={async () => { await refresh(); }}
             onClose={() => {

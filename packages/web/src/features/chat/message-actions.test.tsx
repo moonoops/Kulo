@@ -120,7 +120,7 @@ it("selection quote bar and chrome ignore", () => {
   chk("首行", layer, [rc(120, 20, 100, 18)], pos("首行", 170, 46, "below"));
   chk("隐藏", inS, [rc(80, 90, 200, 20)], null);
   chk("可见", inS, [rc(440, 220, 200, 20)], pos("可见", 490, 212, "above"));
-  for (const cls of ["artifact-header", "artifact-compact-row", "artifact-collapsed", "pdf-toolbar", "pptx-toolbar", "xlsx-bar"]) {
+  for (const cls of ["artifact-header", "artifact-collapsed", "artifact-feedback", "artifact-error", "document-pager", "xlsx-bar", "chat-playback-row"]) {
     chk("第 1 页", node([`kulo-${cls}`], root), [rc(100, 100, 120, 20)], null);
   }
 });

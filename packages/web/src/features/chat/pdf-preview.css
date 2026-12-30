@@ -1,12 +1,15 @@
 @reference "../../kulo.css";
 
-.kulo-pdf-preview { min-width: 0; }
-.kulo-pdf-toolbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--kulo-control-gap); padding: var(--kulo-space-2); background: var(--surface); border-bottom: 1px solid var(--border); }
-.kulo-pdf-controls { display: flex; align-items: center; gap: var(--kulo-space-1); }
-.kulo-pdf-page-label { font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); white-space: nowrap; }
-.kulo-pdf-page-scroll { @apply scrollbar; min-width: 0; overflow-x: auto; }
-.kulo-pdf-page { position: relative; width: max-content; min-height: 160px; color-scheme: only light; background: Canvas; }
+[data-paged="pdf"] :is(.kulo-document-scroll, .kulo-document-sheet) { display: flex; flex-direction: column; }
+[data-paged="pdf"] .kulo-document-sheet { flex: 1 1 auto; }
+.kulo-pdf-controls { display: flex; align-items: center; }
+.kulo-pdf-viewport { position: relative; flex: 1 1 auto; min-height: 0; width: 100%; }
+.kulo-pdf-page { position: absolute; inset-inline: 0; top: 0; width: max-content; margin-inline: auto; color-scheme: only light; background: Canvas; }
 .kulo-pdf-page > canvas { display: block; }
+.kulo-artifact-live-preview[data-paper="dark"] .kulo-pdf-night {
+  position: absolute; inset: 0; pointer-events: none;
+  background: Canvas; opacity: .9; mix-blend-mode: difference;
+}
 .kulo-pdf-rendering { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--foreground); background: var(--surface); }
 /* PDF.js owns the original document's glyph geometry, independent of application UI type. */
 .kulo-pdf-text-layer { position: absolute; inset: 0; overflow: clip; text-align: initial; line-height: 1; letter-spacing: normal; word-spacing: normal; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; caret-color: CanvasText; --scale-round-x: 1px; --scale-round-y: 1px; --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }

@@ -11,6 +11,7 @@ import {
   buildLocalSshArgs, classifyLocalSshFailure, localSshProcessEnv, resolveExplicitSshConfigPath, resolveLocalSshHost, type ResolvedLocalSshHost,
 } from "./ssh-config-discovery.js";
 import { UPGRADE_PEER_REMOTE, runLegacySshPeerUpgrade } from "./device-ssh-update.js";
+import { START_STANDBY_REMOTE } from "./standby-launch.js";
 import type { PeerSshOnboarding, PeerSshTarget, PeerSshTunnel } from "./device-ssh-source.js";
 
 export const MANAGED_NODE_VERSION = "22.24.0";
@@ -820,6 +821,30 @@ export class DeviceSshConnector {
     t.stopped = true;
     this.#kill(t);
     this.#t.delete(id);
+  }
+
+  async launchStandby(
+    req: Omit<import("@kulo/env").UpgradeTask, "tunnel"> & { bootstrapSha256: string; downloadTicket: string; rollback?: boolean },
+    signal: AbortSignal,
+  ) {
+    const t = this.#t.get(req.deviceId);
+    if (this.#closed || !t || t.stopped || t.paused || !t.connected || t.record.remoteShell) {
+      fail("请确认设备的 SSH 连接在线后重试。", "device_offline", 409);
+    }
+    const r = t.record;
+    const target: SshTarget = isCredentialDeviceSshRecord(r)
+      ? { kind: "credential", cred: await this.o.credentials.resolveForRestore(r.connectionId) }
+      : await this.#resolveConfig(r.sshConfigHost, r.sshSourceDeviceId, signal);
+    signal.throwIfAborted();
+    if (this.#t.get(req.deviceId) !== t || !t.connected) fail("SSH 连接已变化，请重试。", "device_offline", 409);
+    const cmd = buildRemoteNodeBase64Command(r.remoteNodePath, START_STANDBY_REMOTE);
+    const payload = { ...req, tunnel: "http://127.0.0.1:" + r.remotePort };
+    const result = await this.#runSsh(target, cmd, {
+      timeoutMs: 100_000, input: JSON.stringify(payload) + "\n", rawInput: true, signal,
+    });
+    if (result.exitCode !== 0 || !result.stdout.includes("KULO-STANDBY-LAUNCHED")) {
+      fail("无法启动备用主机安装程序，请检查 SSH 连接和设备配对状态。", "standby_launch_failed", 409);
+    }
   }
 
   async upgradeLegacyPeer(

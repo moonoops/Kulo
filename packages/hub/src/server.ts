@@ -275,6 +275,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   const closeStreams = async () => {
     state.closing = true;
     cluster.peerRouteUpdates.close();
+    cluster.standbyUpgrades.close();
     wsHub.closeStreams();
     pushWiring.close();
     hub.envManager.setClusterHandlers(undefined);

@@ -38,29 +38,29 @@ describe("message artifacts", () => {
 
   it("renders HTML/Office/binary controls, desktop actions, oversized fallback, and CSP", () => {
     has(render(<FileMessage asset={html} />), "card--secondary", 'data-kind="html"', "放大预览：报告.html",
-      "在浏览器打开：报告.html", "文件选项：报告.html");
+      "在浏览器打开：报告.html", "另存为：报告.html");
     for (const [name, mimeType] of [["包.zip", "application/zip"], ["旧.doc", OCT]] as const) {
       const bin = render(<FileMessage asset={mk({ name, mimeType })} />);
-      has(bin, `下载文件：${name}`);
-      lacks(bin, "放大");
+      has(bin, `另存为：${name}`);
+      lacks(bin, "放大", "下载", "展开阅读", "此文件暂不支持内嵌预览", "kulo-artifact-inline-stage");
     }
     expect(msg("assistant", [html, mk({ id: "s2", name: "二.html" })]).match(/class="kulo-artifact-inline-stage"/g)).toHaveLength(2);
     const uZip = msg("user", [mk({ id: "z1", name: "包.zip", mimeType: "application/zip" })]);
-    has(uZip, "下载文件：包.zip");
+    has(uZip, "另存为：包.zip");
     lacks(uZip, "此文件暂不支持内嵌预览");
     has(render(<UserAttachmentList attachments={[mk({ id: "p2", name: "手册.pdf", mimeType: "application/pdf" })]} />),
       "预览文件：手册.pdf");
     has(render(<FileMessage asset={html} defaultExpanded={false} />), 'class="kulo-artifact-inline-stage" hidden=""',
-      "展开预览：报告.html");
+      "放大预览：报告.html");
 
-    vi.stubGlobal("window", { kuloDesktop: { openFile: vi.fn(), saveFile: vi.fn() } });
-    has(render(<FileMessage asset={mk({ name: "方案.zip", mimeType: "application/zip" })} />), "在默认应用打开：方案.zip", "下载文件：方案.zip");
+    vi.stubGlobal("window", { kuloDesktop: { openFile: vi.fn(), revealFile: vi.fn(), saveFile: vi.fn() } });
+    has(render(<FileMessage asset={mk({ name: "方案.zip", mimeType: "application/zip" })} />), "在默认应用打开：方案.zip", "在 Finder 中显示：方案.zip", "另存为：方案.zip");
     has(render(<FileMessage asset={mk({ name: "方案.pptx", mimeType: OCT })} />), 'data-kind="pptx"', "放大预览：方案.pptx");
     const deskH = render(<FileMessage asset={html} />);
     has(deskH, "在默认应用打开：报告.html");
     lacks(deskH, 'aria-label="在浏览器打开：报告.html"');
     const huge = render(<FileMessage asset={mk({ name: "大图.pptx", mimeType: OCT, size: MAX_OFFICE_PREVIEW_BYTES + 1024 })} />);
-    has(huge, "文件超过 15 MB", "在默认应用打开：大图.pptx");
+    has(huge, 'data-compact="true"', "在默认应用打开：大图.pptx", "另存为：大图.pptx");
     lacks(huge, "kulo-artifact-inline-stage");
 
     expect([isHtmlArtifact(mk({ name: "INDEX.HTM", mimeType: "text/html; charset=utf-8" })),
@@ -73,14 +73,15 @@ describe("message artifacts", () => {
   it.each([
     ["报告.html", "text/html", "html", "code"], ["报告.pdf", "application/pdf", "pdf", "pdf"],
     ["说明.md", "text/markdown", "markdown", "markdown"], ["记录.txt", "text/plain", "text", "text"],
+    ["风景.svg", "image/svg+xml", "svg", "image"], ["数据.csv", "text/csv", "csv", "spreadsheet"],
     ["报表.xlsx", `${O}spreadsheetml.sheet`, "xlsx", "spreadsheet"],
     ["汇报.pptx", `${O}presentationml.presentation`, "pptx", "presentation"],
     ["纪要.docx", `${O}wordprocessingml.document`, "docx", "document"],
   ])("renders %s inline for the assistant and compact for the user without nested buttons", (name, mimeType, kind, icon) => {
     const asset = mk({ id: `a-${kind}`, name, mimeType });
     const aM = msg("assistant", [asset]);
-    has(aM, `data-kind="${kind}"`, `data-file-type="${icon}"`, `放大预览：${name}`, `展开阅读：${name}`);
-    lacks(aM, 'data-compact="true"', 'class="kulo-artifact-inline-stage" hidden=""');
+    has(aM, `data-kind="${kind}"`, `data-file-type="${icon}"`, `放大预览：${name}`, `另存为：${name}`);
+    lacks(aM, "下载", "展开阅读", 'data-compact="true"', 'class="kulo-artifact-inline-stage" hidden=""');
     const uM = msg("user", [asset]);
     has(uM, 'data-compact="true"', `data-file-type="${icon}"`, 'class="kulo-artifact-inline-stage" hidden=""', `预览文件：${name}`);
     lacks(uM, `展开阅读：${name}`);

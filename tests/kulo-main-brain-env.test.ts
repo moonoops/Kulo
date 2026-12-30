@@ -162,6 +162,74 @@ const mcpTxt = (res?: Record<string, unknown>) => (
       "";
 
 describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
+  it("corrects invalid read parameters in one Antigravity turn and persists only one diagnostic per hint", async () => {
+    const pending = def<FakeAcpTurnContext>();
+    const acp = createFakeAcpPipe({ onTurn: turn => pending.resolve(turn) });
+    const calls: MainBrainMcpInvocation[] = [];
+    const svc = mkSvc(td("kulo-input-correction-"), acp, async inv => {
+      calls.push(inv);
+      return { ok: true };
+    });
+    const req = runReq("main-brain-conv-7", "input-corrections", 7, "turn-7", "Check the results", "/");
+    await svc.request(req);
+    const turn = await pending.promise;
+    let id = 0;
+    const invoke = async (name: string, args: Record<string, unknown>) => {
+      const toolCallId = `read-${++id}`;
+      acp.emit({
+        jsonrpc: "2.0", id: toolCallId, method: "session/request_permission",
+        params: {
+          sessionId: turn.sessionId,
+          toolCall: { toolCallId, kind: "execute", name: "call_mcp_tool", title: `MCP Tool ${name}`,
+            rawInput: { ServerName: "kulo-brain", ToolName: name, Arguments: args } },
+          options: [{ optionId: "once", kind: "allow_once", name: "Allow once" },
+            { optionId: "deny", kind: "reject_once", name: "Deny" }],
+        },
+      });
+      const permission = await wf(() => acp.sent.find(m => m.id === toolCallId));
+      expect(permission.result).toMatchObject({ outcome: { outcome: "selected", optionId: "once" } });
+      return (await turnMcp(turn, id, name, args)).body.result;
+    };
+    const mistakes = [
+      ["kulo_tasks", { action: "list" }, "list_instead_of_status", /action.*status/],
+      ["kulo_memory", { action: "history_recent", scope: "conversation", limit: 8 }, "history_recent_scope", /history_recent.*limit.*scope/],
+      ["kulo_tool_output_read", { file_path: "/private/sample-not-for-logs/output.txt" }, "file_path_instead_of_id", /archive_id.*tool_call_id/],
+      ["kulo_memory", { action: "history_search", query: "sample-not-for-logs", offset: 3 }, "history_search_offset", /cursor/],
+      ["kulo_life", { action: "status" }, "ambiguous_status", /health_status.*ha_status/],
+      ["kulo_dispatch", { task: "sample-not-for-logs", target_device: "laptop", scope: "summary" }, "task_instead_of_goal", /No task was dispatched.*goal/],
+    ] as const;
+    for (const [name, args, code, message] of mistakes) {
+      const reply = await invoke(name, args);
+      expect(reply).toMatchObject({ isError: true, structuredContent: {
+        code: "invalid_arguments", tool: name, side_effect: false, correction: code,
+      }, content: [{ type: "text", text: expect.stringMatching(message) }] });
+      expect(JSON.stringify(reply)).not.toContain("sample-not-for-logs");
+    }
+    expect(calls).toHaveLength(0);
+    const corrected = [
+      ["kulo_tasks", { action: "status" }],
+      ["kulo_memory", { action: "history_recent", limit: 8 }],
+      ["kulo_tool_output_read", { archive_id: "from-receipt" }],
+    ] as const;
+    for (const [name, args] of corrected) expect(await invoke(name, args)).not.toHaveProperty("isError", true);
+    expect(calls.map(c => [c.name, c.args])).toEqual(corrected);
+    done(turn, "Here are the results.");
+    const { run } = await waitRun(svc, req.requestId);
+    expect(run.text).toBe("Here are the results.");
+    expect(acp.seenPrompts).toHaveLength(1);
+    const events = run.events.filter(e => e.type === "state").map(e => e.text);
+    expect(events.filter(t => t.startsWith("MCP input correction "))).toEqual(
+      mistakes.map(([tool, , code]) => `MCP input correction tool=${tool} code=${code}`),
+    );
+    expect(events.join("\n")).not.toMatch(/Blocked main-brain permission|sample-not-for-logs/);
+    const file = fs.readdirSync(svc.rootDir).find(f => /^[a-f\d]{64}\.json$/.test(f))!;
+    const saved = await wf(() => {
+      const receipt = JSON.parse(fs.readFileSync(path.join(svc.rootDir, file), "utf8"));
+      return receipt.run.state === "completed" && receipt.run.events;
+    });
+    expect(saved).toEqual(run.events);
+  });
+
   it("isolates member workspaces and refuses to resume another member's native transcript", async () => {
     const root = td("kulo-member-native-");
     const handlers: Record<string, () => { sessionId: string }> = {};

@@ -8,6 +8,7 @@ import { ConnectionVaultError, LocalConnectionVault, createStandbyVaultNamespace
 import { SerialQueue, writeFileAtomic, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { copyDataKey, registerDataKey } from "./core/protected-sqlite.js";
+import type { DeviceState } from "./device-cluster-state.js";
 import * as S from "./cluster-sync-extras.js";
 
 export * from "./cluster-sync-extras.js";
@@ -38,6 +39,22 @@ const dbDirty = (db: S.ClusterSyncSqliteDbName): DirtyKind => db === "kulo.sqlit
 const sameHealth = (a?: S.AppleHealthClusterMeta, b?: S.AppleHealthClusterMeta) =>
   a?.sha256 === b?.sha256 && a?.clearTargetEpoch === b?.clearTargetEpoch && a?.clearedAt === b?.clearedAt && a?.schemaVersion === b?.schemaVersion;
 const syncQs = (path: string, q: Record<string, string | number>) => `${path}?${new URLSearchParams(Object.entries(q).map(([k, v]): [string, string] => [k, String(v)]))}`;
+
+// Rollback material belongs exclusively to the Hub doing the SSH cutover.
+// Other standbys keep the relay binding, but cannot promote an unconfirmed host.
+function replicaDevices(src: string) {
+  const bytes = fs.readFileSync(src);
+  let state: DeviceState;
+  try { state = JSON.parse(bytes.toString("utf8")); } catch { fail("设备配置损坏，无法生成备用快照。"); }
+  if (!state.devices?.some(d => d.sshStandbyUpgrade)) return bytes;
+  for (const d of state.devices) if (d.sshStandbyUpgrade) {
+    delete d.sshStandbyUpgrade;
+    delete d.syncToken;
+    delete d.standbyPriority;
+    d.standby = false;
+  }
+  return JSON.stringify(state);
+}
 
 export interface ClusterSyncServiceOptions {
   stateDir: string; getHubId: () => string; getPrimaryNodeId: () => string; getClusterEpoch: () => number;
@@ -182,6 +199,9 @@ export class ClusterSyncService {
       const abs = S.safeResolveUnder(isUp ? this.#o.stateDir : join(snap.dir, "files"), q.relPath), st = S.lstat(abs);
       if (!st) syncErr(404, "sync_file_not_found", "同步文件已不存在。");
       if (!st.isFile() || st.isSymbolicLink()) syncErr(403, "invalid_sync_file", "不允许同步符号链接或非普通文件。");
+      if (q.relPath === "devices.json" && S.readNoFollow<DeviceState>(abs)?.devices?.some(d => d.id === nodeId && d.kind === "ssh")) {
+        syncErr(410, "generation_expired", "该同步快照生成于 SSH 交接前，请重新获取清单。");
+      }
       const off = q.offset ?? 0;
       if (!S.isNonNegInt(off) || off > st.size) syncErr(416, "invalid_range", "文件偏移超出范围。");
       const len = Math.max(0, Math.min(q.length ?? st.size - off, CLUSTER_SYNC_UPLOAD_CHUNK_BYTES, st.size - off));
@@ -294,7 +314,9 @@ export class ClusterSyncService {
     const out: S.ClusterSyncFileEntry[] = [], sd = this.#o.stateDir;
     const copy = (rel: string, src: string, mode?: number) => {
       const dst = S.safeResolveUnder(filesDir, rel);
-      S.mkdir700(dirname(dst)); fs.copyFileSync(src, dst);
+      S.mkdir700(dirname(dst));
+      if (rel === "devices.json") writeFileAtomic(dst, replicaDevices(src), { mode: 0o600 });
+      else fs.copyFileSync(src, dst);
       if (mode !== undefined) fs.chmodSync(dst, mode);
       out.push({ path: rel, ...S.sha256File(dst) });
     };
@@ -447,6 +469,7 @@ export class StandbyReplicator {
     }
     if (!s) fail("切回前同步未能完成，请重试。");
     if (s.generation < minGen) fail(`同步代次落后（本地 ${s.generation} < 目标 ${minGen}）。`);
+    if (s.pendingVaultEnvelope) fail(LOCKED_VAULT_MSG);
     if (!s.uploadsComplete) fail("附件同步未完成，无法无损切回。");
     return s;
   }

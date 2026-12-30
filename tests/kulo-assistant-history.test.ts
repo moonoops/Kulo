@@ -26,7 +26,7 @@ const openLedger = (stateDir: string, fileName?: string) => {
 };
 
 async function setup() {
-  const { hub, startHttpServer } = await createHubFixture({ enableLocalEnv: false });
+  const { hub, startHttpServer } = await createHubFixture({ quietHours: false, enableLocalEnv: false });
   await hub.harness.commit(async (tx) => {
     (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["office"] };
   }, BG);

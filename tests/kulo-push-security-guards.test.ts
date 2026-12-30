@@ -33,6 +33,7 @@ import { NativeTestNetwork } from "../packages/push-relay/test/native-network.js
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createSelfSignedTlsMaterial, stubMockMobileConnector } from "./helpers/push-harness.js";
+import { disableQuietHours } from "./helpers/hub-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
@@ -765,6 +766,7 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
   }
 
   it("rejects protected channel destinations without touching disk and delivers webhooks despite corrupt listener.json", async () => {
+    await disableQuietHours(f.hub);
     const connDir = path.join(f.dir, "mobile-connect");
     fs.mkdirSync(connDir, { recursive: true });
     fs.writeFileSync(path.join(connDir, "listener.json"), "stale listener state");

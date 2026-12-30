@@ -117,12 +117,14 @@ export function useContentMotion(ref: RefObject<HTMLElement | null>, { present, 
   }, [present, animateEntry, animateExit, reduced, ref]);
 }
 
-export function ContentPresence({ present = true, animateEntry = false, animateExit = true, onExited, children }: {
+export function ContentPresence({ present = true, animateEntry = false, animateExit = true, onExited, children, mergedReplyIds }: {
   present?: boolean; animateEntry?: boolean; animateExit?: boolean; onExited?: () => void; children: ReactNode;
+  mergedReplyIds?: readonly number[];
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useContentMotion(ref, { present, animateEntry, animateExit, onExited });
-  return createElement("div", { ref, className: "kulo-chat-content-presence", "data-exiting": !present || undefined, "aria-hidden": !present || undefined, inert: !present || undefined }, children);
+  return createElement("div", { ref, className: "kulo-chat-content-presence", "data-merged-reply-ids": present ? mergedReplyIds?.join(" ") : undefined,
+    "data-exiting": !present || undefined, "aria-hidden": !present || undefined, inert: !present || undefined }, children);
 }
 
 export function useContentResize(ref: RefObject<HTMLElement | null>, changeKey: string | boolean): () => void {

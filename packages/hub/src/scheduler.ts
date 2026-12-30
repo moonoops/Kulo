@@ -58,7 +58,7 @@ export interface WorkerTicketTaskDependencies {
   hasTicketConnections?: (ticket: RO) => boolean; isExternalMemoryEnabled?: () => boolean;
   getExternalMemoryMode?: () => "builtin" | "none";
   resolveMemberAgent?: (assistant: P.TopicAssistant) => Pick<AgentChange, "model" | "thinkingLevel">;
-  memberExtensions?: () => readonly Extension[];
+  memberExtensions?: (ticket: RO, sandboxed: boolean) => { extensions: readonly Extension[]; names: Set<string> };
   prepareBuiltInStagedWorkspace?: TAsync<{ stagedCwd: string; reused: boolean; warnings?: string[] }>;
   prepareWorkerCollaborationContext?: TAsync<{ boardContext?: string; reviewContext?: string; reviewMaterialized?: MaterializedExternalAttachment[] }>;
   inspectBuiltInStagedDiff?: TAsync<P.StagedWorkspaceDiffSummary | undefined>;

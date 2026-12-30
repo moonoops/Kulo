@@ -34,6 +34,7 @@ import { createPinnedHttpsAgent } from "./pinned-tls.js";
 import { closeServer, errMsg, listenServer, tryJson } from "./platform-fs.js";
 import { PublicIngressManager } from "./public-ingress.js";
 import { RelayServer, type WsRelayTarget } from "./relay-server.js";
+import { SSH_PEER_RETIRED } from "./rpc-channel.js";
 
 const LOCAL_PATHS = new Set([
   "/api/devices/join", "/api/devices/leave", "/api/devices/role-transition",
@@ -59,6 +60,7 @@ export interface StandbyHostBridge {
   syncForHandover(i: SyncBase & { targetGeneration: number }): Promise<void>;
   getSyncStatus(): ClusterSyncStatus; canPromote(): boolean;
   resolveClusterClientSecret(id: string): string | undefined; resolveClusterSyncSecret(id: string): string | undefined;
+  canManageStandby?(id: string): boolean;
   isRevokedDevice(id: string): boolean;
   preparePromotion(i: { targetEpoch: number; reason: "failover" | "handover" }): Promise<void>;
   readConflictNotice?(): ClusterConflictBackupNotice | null; clearConflictNotice?(): void;
@@ -80,6 +82,7 @@ export interface StartDevicePeerOptions {
   failoverProbeIntervalMs?: number; failoverOfflineThresholdMs?: number; failoverMinFailedRounds?: number;
   resumeGraceMs?: number; proxyConnectTimeoutMs?: number; onLog?: (message: string) => void;
   updateMode?: DeviceUpdateMode;
+  onStandbyRetired?: (error?: unknown) => void;
   headlessReceipt?: HeadlessReleaseReceipt;
   macInventoryHash?: string;
   onRemoteUpdate?: (
@@ -120,7 +123,7 @@ async function listenDevicePeer(
     httpAgent: new http.Agent({ keepAlive: true }),
     httpsRoute: undefined as unknown as { origin: string; spkiSHA256?: string; agent: https.Agent },
     dialGen: 0, port: 0, listenHost: (standby && initCfg.standby?.enabled ? "0.0.0.0" : "127.0.0.1") as "127.0.0.1" | "0.0.0.0",
-    rebindQ: Promise.resolve(), initReady: false, closed: false, prom: false,
+    rebindQ: Promise.resolve(), initReady: false, closed: false, prom: false, retiring: false,
     rErr: undefined as string | undefined, retryT: undefined as NodeJS.Timeout | undefined,
     readyProbe: undefined as Promise<void> | undefined, retries: 0, resumeUntil: 0,
     probeInFlight: undefined as Promise<void> | undefined, syncSt: standby?.getSyncStatus(),
@@ -144,6 +147,15 @@ async function listenDevicePeer(
   const findHub = (id?: string) => st.cfg.cluster?.hubs.find((e) => e.nodeId === id);
   const isStandby = () => Boolean(standby && st.cfg.standby?.enabled);
   const curSync = () => standby?.getSyncStatus() ?? st.syncSt;
+  const withReadiness = (s: ClusterSyncStatus): ClusterSyncStatus => ({
+    ...s, canPromote: Boolean(isStandby() && !st.closed && !st.prom && roles.canLeave &&
+      findHub(st.cfg.deviceId)?.role === "standby" && (!st.act.nodeId || st.act.nodeId === st.cfg.cluster?.primaryNodeId) &&
+      standby?.canPromote()),
+  });
+  const localSync = () => {
+    const s = curSync();
+    return s && withReadiness(s);
+  };
   const isOnline = () => agent.registered && !st.rErr;
   const makeHttps = () => {
     const pin = st.hub.protocol === "https:" ? st.act.spkiSHA256 : undefined;
@@ -221,13 +233,17 @@ async function listenDevicePeer(
     const cl = st.cfg.cluster;
     if (!cl || (st.act.nodeId && cl.primaryNodeId !== st.act.nodeId)) return;
     const pri = findHub(cl.primaryNodeId);
+    const syncToken = st.cfg.standby.syncToken;
     standby.configureStandby({
       hubId: cl.hubId, nodeId: st.cfg.deviceId, primaryUrl: st.hub.origin, primaryNodeId: cl.primaryNodeId,
       primarySpkiSHA256: st.act.spkiSHA256, ...(pri?.identityPublicKey && { primaryIdentityPublicKey: pri.identityPublicKey }),
-      epoch: cl.epoch, syncToken: st.cfg.standby.syncToken,
+      epoch: cl.epoch, syncToken,
       onStatus: (s) => {
+        const current = st.cfg.cluster;
+        if (st.closed || !isStandby() || st.cfg.standby?.syncToken !== syncToken ||
+            current?.hubId !== cl.hubId || current.epoch !== cl.epoch || current.primaryNodeId !== cl.primaryNodeId) return;
         st.syncSt = s;
-        agent?.sendSyncStatus(s);
+        agent.sendSyncStatus(withReadiness(s));
       },
       onRevoked: () => void revokeStandby("standby_revoked_by_primary"),
     });
@@ -357,11 +373,12 @@ async function listenDevicePeer(
   const clusterCtrl = createPeerClusterController({
     st, ep, roles, standby, nonceGuard, observed, probeMs, offMs, minFails,
     isRegistered: () => agent.registered, isStandby, isOnline, canUpgrade, curSync,
+    hasActiveExecution: () => agent.hasActiveExecution,
     switchPrimary, switchRouteOrigin, probeConnection,
   });
-  const localClusterStatus = () => localClusterView(st.cfg, st.hub, isStandby(), isOnline(), clusterCtrl.offer, curSync(), standby?.readConflictNotice?.() ?? null);
+  const localClusterStatus = () => localClusterView(st.cfg, st.hub, isStandby(), isOnline(), clusterCtrl.offer, localSync(), standby?.readConflictNotice?.() ?? null);
   const offlineView = (reason: string, local: boolean) => offlineDeviceView(st.cfg, st.hub, reason, local, {
-    standby: isStandby(), hasStandby: Boolean(standby), sync: curSync(), obs: observed, canSwitch: roles.canLeave, urls: ep.currentPrimaryUrls(), failover: clusterCtrl.offer,
+    standby: isStandby(), hasStandby: Boolean(standby), sync: localSync(), obs: observed, canSwitch: roles.canLeave, urls: ep.currentPrimaryUrls(), failover: clusterCtrl.offer,
   });
 
   const isSameHub = async (input: DeviceChatInvitation) => {
@@ -578,7 +595,16 @@ async function listenDevicePeer(
       const urls = newPrimaryUrls.filter(Boolean);
       if (urls.length) void ep.probeClusterNode(urls, st.cfg.clientToken, undefined, { nodeId: nid }).then(({ url }) => switchPrimary(url, nid), () => switchPrimary(urls[0]!, nid));
     },
-    onConnectionStateChange: (reg) => (reg ? clusterCtrl.resetFail() : sec.cancel()),
+    onConnectionStateChange: (reg, code) => {
+      if (reg) return clusterCtrl.resetFail();
+      sec.cancel();
+      if (code !== SSH_PEER_RETIRED || opts.updateMode !== "peer-bundle" || st.closed) return;
+      st.retiring = true;
+      void closePeer().then(() => opts.onStandbyRetired?.(), (e) => {
+        log(errMsg(e, "原设备服务未能完整关闭。"));
+        opts.onStandbyRetired?.(e);
+      });
+    },
     ...(opts.updateMode !== undefined && { updateMode: opts.updateMode }),
     ...(opts.headlessReceipt && { headlessReceipt: opts.headlessReceipt }),
     ...(opts.macInventoryHash && { macInventoryHash: opts.macInventoryHash }),
@@ -645,6 +671,12 @@ async function listenDevicePeer(
   const ready = agent.start().then(probeSharedUi);
   ready.catch((e: unknown) => { if (!st.closed) recordErr(e); });
 
+  const closeRelay = async () => {
+    if (st.retiring) await st.relay?.retireForStandby();
+    else if (st.prom && opts.publicIngress) await st.relay?.handOffToHub();
+    else await st.relay?.close({ keepListening: true });
+    if (!opts.publicIngress) await st.ingress?.stop();
+  };
   const closePeer = () => (st.closing ??= (async () => {
     st.closed = true;
     sec.cancel();
@@ -660,9 +692,7 @@ async function listenDevicePeer(
     for (const s of sockets) s.destroy();
     server.closeAllConnections?.();
     const res = await Promise.allSettled([
-      standby?.close(), st.stPending,
-      Promise.resolve(st.prom && opts.publicIngress ? st.relay?.handOffToHub() : st.relay?.close({ keepListening: true })).then(() => (!opts.publicIngress ? st.ingress?.stop() : undefined)),
-      agent.stop(), closeServer(server),
+      standby?.close(), st.stPending, closeRelay(), agent.stop(), closeServer(server),
     ]);
     try {
       unpubRt?.();

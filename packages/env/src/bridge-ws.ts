@@ -195,6 +195,7 @@ function readProbeResult(m: P.EnvPublicProbeResult): P.EnvPublicProbeResult | un
 export class BridgeRelayControl {
   readonly #probes = new PendingRpcChannel<P.EnvPublicProbeResult, { configRevision: number; origin: string }>();
   readonly #wsIds = new WeakMap<WebSocket, number>();
+  readonly #bindings = new WeakMap<WebSocket, { revision: number; expires: number; port: number; status?: P.EnvRelayStatusReport }>();
   #nextId = 1;
   constructor(private readonly currentSocket: (id: string) => WebSocket | undefined, private readonly onStatus: (id: string, st: P.EnvRelayStatusReport) => void) {}
   #key(ws: WebSocket, reqId: string) {
@@ -204,7 +205,24 @@ export class BridgeRelayControl {
   }
   sendConfig(id: string, dir: P.HubRelayConfigDirective) {
     const ws = this.currentSocket(id);
-    return Boolean(ws && tryOk(() => ws.send(JSON.stringify({ ...dir, type: "hub.relay_config" }))));
+    if (!ws || !tryOk(() => ws.send(JSON.stringify({ ...dir, type: "hub.relay_config" })))) return false;
+    const old = this.#bindings.get(ws);
+    if (!dir.enabled) this.#bindings.delete(ws);
+    else if (old?.revision === dir.configRevision && old.port === dir.listenPort && old.expires > Date.now()) old.expires = dir.leaseExpiresAt;
+    else this.#bindings.set(ws, { revision: dir.configRevision, expires: dir.leaseExpiresAt, port: dir.listenPort });
+    return true;
+  }
+  status(id: string) {
+    const ws = this.currentSocket(id);
+    const binding = ws && this.#bindings.get(ws);
+    return binding?.status && binding.expires > Date.now() ? structuredClone(binding.status) : undefined;
+  }
+  canRetire(ws: WebSocket) {
+    const binding = this.#bindings.get(ws);
+    if (!binding) return true;
+    const st = binding.status;
+    return binding.expires > Date.now() && st?.state === "listening" && st.activeConnections === 0 &&
+      st.listenPort === binding.port && !!st.backhaulMode;
   }
   async requestProbe(envId: string, req: P.HubPublicProbeRequest): Promise<P.EnvPublicProbeResult> {
     const ws = this.currentSocket(envId);
@@ -226,7 +244,10 @@ export class BridgeRelayControl {
     if (this.currentSocket(id) !== ws) return;
     if (msg.type === "env.relay_status") {
       const st = readRelayStatus(msg);
-      return st ? this.onStatus(id, st) : void closeWs(ws, 4002, "Invalid relay status");
+      if (!st) return void closeWs(ws, 4002, "Invalid relay status");
+      const binding = this.#bindings.get(ws);
+      if (binding?.revision === st.configRevision) binding.status = st;
+      return this.onStatus(id, st);
     }
     const key = this.#key(ws, msg.requestId);
     const e = this.#probes.match(key, id, ws);

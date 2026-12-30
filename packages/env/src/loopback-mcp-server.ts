@@ -5,56 +5,21 @@ import {
   CUSTOMIZATION_TOOL_DESCRIPTION, WEB_CUSTOMIZATION_ACTIONS, type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj, RunawayTrajectory } from "./external-agent-rpc.js";
+import { endpointInputCorrection, localInputCorrection, memoryScopeField, type InputCorrection } from "./main-brain-input-corrections.js";
+import { A, B, E, I, O, S, advertisedSchema, validBySchema, type SchemaField } from "./mcp-input-schema.js";
 import { closeServer, listenServer, readBoundedBody, safeTokenEqual, tryJson } from "./platform-fs.js";
 export { readBoundedBody, safeTokenEqual } from "./platform-fs.js";
 
 const BODY_LIMIT = 256 * 1024;
 const RESULT_LIMIT = 128 * 1024;
 
-interface SchemaField {
-  type: string; description?: string; minLength?: number; maxLength?: number;
-  minimum?: number; maximum?: number; minItems?: number; maxItems?: number; enum?: readonly string[];
-  items?: SchemaField; properties?: Record<string, SchemaField>;
-  required?: readonly string[]; additionalProperties?: boolean;
-  if?: { properties: { action: { const: string } } };
-  then?: { required: string[]; properties: { query: { pattern: string } } };
-}
 interface McpToolDef<N extends string = string> {
   readonly name: N; readonly description: string; readonly inputSchema: SchemaField;
   readonly annotations: { readonly readOnlyHint?: boolean; readonly openWorldHint: false };
 }
 
-const S = (maxLength: number, minLength = 1): SchemaField => ({ type: "string", minLength, maxLength });
-const I = (minimum: number, maximum: number): SchemaField => ({ type: "integer", minimum, maximum });
-const B = (): SchemaField => ({ type: "boolean" });
-const E = (values: readonly string[]): SchemaField => ({ type: "string", enum: values });
-const O = (properties: Record<string, SchemaField>, required: readonly string[] = []): SchemaField =>
-  ({ type: "object", properties, required, additionalProperties: false });
-const A = (items: SchemaField, maxItems = 16, minItems = 0): SchemaField =>
-  ({ type: "array", ...(minItems > 0 ? { minItems } : {}), maxItems, items });
 const T = <N extends string>(name: N, description: string, inputSchema: SchemaField, readOnlyHint: boolean): McpToolDef<N> =>
   ({ name, description, inputSchema, annotations: { readOnlyHint, openWorldHint: false } });
-
-function validBySchema(v: unknown, f: SchemaField, noNull: boolean): boolean {
-  if (f.type === "string") {
-    return typeof v === "string" && (!noNull || !v.includes("\0")) &&
-      v.length >= (f.minLength ?? 0) && v.length <= (f.maxLength ?? 65_536) && (!f.enum || f.enum.includes(v));
-  }
-  if (f.type === "integer" || f.type === "number") {
-    return typeof v === "number" && (f.type === "integer" ? Number.isSafeInteger(v) : Number.isFinite(v)) &&
-      v >= (f.minimum ?? Number.MIN_SAFE_INTEGER) && v <= (f.maximum ?? Number.MAX_SAFE_INTEGER);
-  }
-  if (f.type === "boolean") return typeof v === "boolean";
-  if (f.type === "array" && f.items) {
-    return Array.isArray(v) && v.length >= (f.minItems ?? 0) && v.length <= (f.maxItems ?? 16) &&
-      v.every((x) => validBySchema(x, f.items!, noNull));
-  }
-  if (f.type === "object" && f.properties) {
-    return isObj(v) && (f.required ?? []).every((k) => Object.hasOwn(v, k)) &&
-      Object.entries(v).every(([k, val]) => !FORBIDDEN.has(k) && Object.hasOwn(f.properties!, k) && validBySchema(val, f.properties![k]!, noNull));
-  }
-  return false;
-}
 
 function hasForbiddenKeys(v: unknown): boolean {
   for (const stack: unknown[] = [v]; stack.length;) {
@@ -74,10 +39,13 @@ export interface LoopbackMcpServer<N extends string = string> {
   port: number; close(): Promise<void>;
 }
 
+type OnCorrection = (tool: string, code: string) => void;
+
 async function startLoopbackMcp<N extends string>(cfg: {
   serverName: N; label: string; instructions: string; tools: readonly McpToolDef[];
   normalizeArgs?: (name: string, args: unknown) => unknown;
-  invalidArgsHint?: (name: string, args: unknown) => string | undefined;
+  invalidArgsHint?: (name: string, args: unknown) => InputCorrection | undefined;
+  onCorrection?: OnCorrection;
   validateArgs: (name: string, args: unknown) => args is Record<string, unknown>;
   invoke: (name: string, args: Record<string, unknown>, callId?: string) => Promise<unknown>;
   redact?: (text: string) => string; requestTimeoutMs: number;
@@ -209,8 +177,12 @@ async function startLoopbackMcp<N extends string>(cfg: {
       const data = { code: "invalid_arguments", tool: name, side_effect: false };
       trajectory.recordPrepared(prepared, { result: data, failed: true });
       const hint = cfg.invalidArgsHint?.(name, args);
-      const text = [hint ?? `Invalid ${name} arguments. Check required fields and omit unused options.`, trajectory.takeReminder()].filter(Boolean).join("\n");
-      if (hint) return reply({ isError: true, structuredContent: data, content: [{ type: "text", text }] });
+      const text = [hint?.text ?? `Invalid ${name} arguments. Check required fields and omit unused options.`, trajectory.takeReminder()].filter(Boolean).join("\n");
+      if (hint) {
+        // Count only hints delivered by this tool endpoint, never ACP permission previews.
+        cfg.onCorrection?.(name, hint.code);
+        return reply({ isError: true, structuredContent: { ...data, correction: hint.code }, content: [{ type: "text", text }] });
+      }
       return fail(-32602, text, data);
     }
     const respond = (text: string, result: unknown, failed: boolean, isError = false) => {
@@ -302,7 +274,7 @@ const browserStepSchema = O({
   timeout_ms: I(100, 15_000), mode: E(SNAP_MODES),
 }, ["action"]);
 
-const makeBrowserTool = () => T("kulo_browser", "Shared browser.", O({
+const makeBrowserTool = () => T("kulo_browser", "Browser.", O({
   action: E(["status", "open", "snapshot", "get-url", "get-text", "click", "fill", "type", "set-value", "read_all", "scroll", "wait", "back", "forward", "batch", "close", "handoff"]),
   ...readAllFields, profile_ref: S(64), url: S(4096), ref: S(64), text: S(20_000, 0), direction: E(DIRS),
   amount: I(1, 4000), timeout_ms: I(100, 15_000), snapshot: B(), snapshot_mode: E(SNAP_MODES),
@@ -321,7 +293,7 @@ const makeAndroidTool = () => T("kulo_android", "Inspect or control paired Andro
   direction: E(DIRS), query: S(1000), image: B(), marks: B(), reason: S(500),
 }, ["action"]), false);
 
-const makeSkillTool = (actions: readonly string[]) => T("kulo_skill", "Kulo skills.", O({
+const makeSkillTool = (actions: readonly string[]) => T("kulo_skill", "Skills.", O({
   action: E(actions), id: S(160), resource: S(512), version: S(64), source: S(2048),
   audiences: A(E(["settings", "chat", "worker"]), 3), scope: E(["global", "project"]),
 }, ["action"]), false);
@@ -403,7 +375,7 @@ const serviceTool = T("kulo_service", "Request a scoped service in the original 
 // Keep wire names recognizable for older nodes, without offering a callable
 // schema even if a stale run still asks to enable these tools.
 const retired = <N extends ExternalAgentMcpToolName>(name: N) => ["retired", T(name, "Retired tool.", O({}), true)] as const;
-const outputReadTool = T("kulo_tool_output_read", "archive_id|tool_call_id, cached lines 1-based inclusive.", O({
+const outputReadTool = T("kulo_tool_output_read", "One archive_id or tool_call_id, never a path. Lines 1..N.", O({
   archive_id: S(512), tool_call_id: S(512), start_line: I(1, Number.MAX_SAFE_INTEGER), end_line: I(1, Number.MAX_SAFE_INTEGER), max_bytes: I(1, 65536),
 }), true);
 const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
@@ -430,7 +402,7 @@ const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpTo
   kulo_browser: ["browser", makeBrowserTool()],
   kulo_desktop: ["desktop", makeDesktopTool()],
   kulo_android: ["android", makeAndroidTool()],
-  kulo_skill: ["skill", makeSkillTool(["list", "read", "materialize"])],
+  kulo_skill: ["skill", makeSkillTool(["list", "read", "inspect", "materialize"])],
   kulo_web: ["web", makeWebTool()],
   kulo_living_summary: ["living", T("kulo_living_summary", "Read or update the rolling task living summary.", O({
     action: E(["read", "update", "append"]), summary: S(16_000),
@@ -493,6 +465,7 @@ export interface MainBrainMcpInvocation extends MainBrainMcpScope {
 export interface MainBrainMcpOptions extends MainBrainMcpScope {
   handler: (inv: MainBrainMcpInvocation) => Promise<unknown>; redact?: (t: string) => string;
   enabledTools?: readonly string[];
+  onCorrection?: OnCorrection;
 }
 export type MainBrainMcpServer = LoopbackMcpServer<typeof MAIN_BRAIN_MCP_SERVER_NAME>;
 
@@ -506,6 +479,7 @@ const LIFE_ACTIONS = [
   "ha_propose_delete_automation", "ha_restore_automation", "ha_announce", "expression_set",
 ] as const;
 
+const recentFields: readonly string[] = ["action", "limit"];
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_service: serviceTool,
   kulo_tool_output_read: outputReadTool,
@@ -525,15 +499,15 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "Set action. history_recent(limit?) once/chat,history_search(query,cursor?),history_read(ref),recall(query|date range),retain(content,no secrets/health). Max 3-4 calls.", O({
+  kulo_memory: T("kulo_memory", "history_recent(limit?) no scope,history_search(query),history_read(ref),recall(query|dates),retain(content,no secrets/health). 3-4 calls.", O({
     action: E(["recall", "retain", "history_recent", "history_search", "history_read"]),
     query: { ...S(3000, 0), description: "Nonblank for search." },
     content: S(16_000), budget: E(["low", "mid", "high"]),
-    after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
+    after: S(64), before: S(64), limit: I(1, 20), scope: memoryScopeField,
     mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
     ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Kulo-only member_id+assignment_versions. Default now. Keep task_id. End on background_running.", O({
+  kulo_dispatch: T("kulo_dispatch", "goal required. Kulo-only member_id+assignment_versions. Keep task_id. End on background_running.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), member_id: S(200), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64),
     task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
@@ -544,7 +518,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_watch: T("kulo_watch", WORKSPACE_WATCH_DESCRIPTION, O({
     action: E(["watch", "cancel"]), ref: S(256), after: I(0, Number.MAX_SAFE_INTEGER), note: S(500),
   }, ["action", "ref"]), false),
-  kulo_tasks: T("kulo_tasks", "conversation: reply status. transfer(mode=supervisor|owner,member_id?), approve_permission(run_epoch,permission_id,mode,choice_id).", O({
+  kulo_tasks: T("kulo_tasks", "status lists tasks. conversation checks replies.", O({
     action: E(["status", "conversation", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members", "transfer"]), limit: I(1, 20),
     task_id: S(120), member_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
@@ -595,7 +569,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_browser: makeBrowserTool(),
   kulo_desktop: makeDesktopTool(),
   kulo_android: makeAndroidTool(),
-  kulo_skill: makeSkillTool(["list", "read", "materialize", "import", "enable", "disable", "update", "rollback", "remove"]),
+  kulo_skill: makeSkillTool(["list", "read", "inspect", "materialize", "import", "enable", "disable", "update", "rollback", "remove"]),
   kulo_connections: T("kulo_connections", "Connections.", O({
     action: E(["list", "use", "decide", "grant", "describe"]),
     connection_id: S(256), operation: E(["ssh", "http", "app", "mcp"]),
@@ -620,21 +594,6 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     duration_seconds: I(1, 60), count: I(1, 10),
   }, ["action"]), false),
 };
-// Only compact the model-facing copy. Keep types, enums, required keys, nested shapes,
-// array/page limits and common text budgets. mainValidators retains every bound.
-function advertisedSchema(field: SchemaField, name?: string): SchemaField {
-  const out = { ...field };
-  if (out.type === "string") {
-    if (name !== "execute_at") delete out.minLength;
-    if (!["code", "content", "ref", "text"].includes(name ?? "")) delete out.maxLength;
-  }
-  if (name !== "repeat_every_seconds" && (out.minimum === 0 || out.minimum === 1)) delete out.minimum;
-  if (out.required?.length === 0) delete out.required;
-  if (out.maximum === Number.MAX_SAFE_INTEGER) delete out.maximum;
-  if (out.items) out.items = advertisedSchema(out.items);
-  if (out.properties) out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, f]) => [k, advertisedSchema(f, k)]));
-  return out;
-}
 const mainValidators = new Map<string, SchemaField>(MAIN_BRAIN_MCP_TOOL_NAMES.map(n => [n, MAIN_BRAIN_SPEC_MAP[n].inputSchema]));
 export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
   MAIN_BRAIN_MCP_TOOL_NAMES.map(name => {
@@ -644,6 +603,8 @@ export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
       inputSchema.properties!.limit = tool.inputSchema.properties!.limit!;
       inputSchema.if = { properties: { action: { const: "history_search" } } };
       inputSchema.then = { required: ["query"], properties: { query: { pattern: "\\S" } } };
+      inputSchema.else = { if: { properties: { action: { const: "history_recent" } } },
+        then: { propertyNames: { enum: recentFields } } };
     }
     // MCP defaults readOnlyHint to false. Keep explicit read-only annotations and the closed-world hint.
     const annotations = tool.annotations.readOnlyHint ? tool.annotations : { openWorldHint: false as const };
@@ -659,83 +620,8 @@ export function normalizeMainBrainMemoryArgs(name: string, args: unknown): unkno
   return page;
 }
 
-// An ACP denial ends some clients' turns. A recognized read-only input mistake can
-// instead receive a local error. Never forward these requests or discard their filters.
-const readMistakeSchema = O({
-  action: E(["recall", "history_search"]), query: S(3000, 0), query_text: S(1024), scope: MAIN_BRAIN_SPEC_MAP.kulo_memory.inputSchema.properties!.scope!,
-  after: S(64), before: S(64), date: S(64), since: S(64), until: S(64), limit: I(1, 20),
-  role: E(["user", "assistant"]), budget: E(["low", "mid", "high"]),
-  sort: E(["relevance", "chronological", "newest"]), sort_by: S(32), offset: I(0, Number.MAX_SAFE_INTEGER),
-  mode: E(["phrase", "keywords"]), cursor: S(1024),
-}, ["action"]);
-const readLimitMistake = O({
-  action: E(["history_read"]), ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER),
-  limit: I(1, 6000), length: I(1, 6000), maxChars: I(1, 6000),
-}, ["action", "ref"]);
-const readRefMistake = O({
-  action: E(["history_read"]), id: S(64), source_ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
-}, ["action"]);
-export function memoryReadInputHint(name: string, args: unknown): string | undefined {
-  if (name !== "kulo_memory" || !isObj(args)) return;
-  if (Object.keys(args).length === 0) {
-    return 'No memory was read or written. Set action explicitly. If history is enabled, use {"action":"history_recent"} for a recap of this chat or action=history_search with query for a topic. Otherwise answer from context. Do not repeat earlier work.';
-  }
-  if (args.action === undefined && nonBlank(args.query)
-    && Object.keys(args).every(k => ["query", "limit", "sort", "after", "before"].includes(k))
-    && [args.after, args.before].every(x => x === undefined || (typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)))
-    && validateMainBrainToolArguments(name, { ...args, action: "history_search" })) {
-    return "No search was run. Supply action=history_search for original messages, or action=recall for summaries.";
-  }
-  if (args.action === "history_read" && validBySchema(args, readRefMistake, true)
-    && (args.id === undefined) !== (args.source_ref === undefined) && parseHistoryCitationRef(args.id ?? args.source_ref)) {
-    return "No history was read. Send the exact source identifier as ref, with optional offset and max_chars.";
-  }
-  if (args.action === "history_read" && parseHistoryCitationRef(args.ref) && validBySchema(args, readLimitMistake, true)
-    && ["limit", "length", "maxChars"].filter(k => Object.hasOwn(args, k)).length === 1) {
-    return "No history was read. Retry history_read with the exact ref, optional offset and max_chars (1–6000) only.";
-  }
-  if (!validBySchema(args, readMistakeSchema, true)) return;
-  if (args.query_text !== undefined) {
-    if (args.action !== "history_search" || !nonBlank(args.query_text)) return;
-    return "No search was run. Send a single query field for the search text. Omit query_text.";
-  }
-  if (args.offset !== undefined) {
-    if (args.action !== "history_search") return;
-    return "No search was run. Repeat the same history_search with cursor=nextCursor from the previous result, without offset.";
-  }
-  if (args.sort === "newest" || args.sort_by !== undefined) {
-    if (args.action !== "history_search") return;
-    return "No search was run. Use only sort=relevance or sort=chronological (oldest first). Omit sort_by.";
-  }
-  if (args.date !== undefined || args.since !== undefined || args.until !== undefined) {
-    return "No search was run. Use after and before (YYYY-MM-DD) for dates. For one day set both to that day.";
-  }
-  if (args.action === "history_search" && !nonBlank(args.query)) {
-    return "No search was run. history_search requires a nonempty query. For an explicit recap of this chat use history_recent with only limit. For capability questions answer without a lookup.";
-  }
-}
-
-export function mainBrainReadInputHint(name: string, args: unknown): string | undefined {
-  if (name === "kulo_tasks" && isObj(args) && (args.action === "inspect" || args.action === "diff")
-    && (args.task_id === undefined || (typeof args.task_id === "string" && !args.task_id.trim()))
-    && Object.keys(args).every(k => ["action", "task_id", "file_path"].includes(k))
-    && validBySchema({ ...args, task_id: "_" }, mainValidators.get(name)!, true)) {
-    return "No task was read. Copy task_id from the dispatch receipt or kulo_tasks(action='status') and retry this lookup. Do not repeat the work.";
-  }
-  return memoryReadInputHint(name, args);
-}
-
-function mainBrainInvalidInputHint(name: string, args: unknown): string | undefined {
-  if (isObj(args) && name === "kulo_tasks" && typeof args.action === "string" && ["steer", "stop", "apply", "approve_permission", "transfer"].includes(args.action) && !nonBlank(args.task_id)) {
-    return "No action taken. This operation requires the exact task_id from the current event, dispatch receipt or kulo_tasks(action='status').";
-  }
-  if (isObj(args) && name === "kulo_dispatch" && Object.hasOwn(args, "workspace_dir")) {
-    return "No action taken. Use project_id for an authorized directory. Never pass a raw path.";
-  }
-  if (isObj(args) && name === "kulo_dispatch" && ["agent", "role", "model_id", "model_override", "provider_override"].some(k => Object.hasOwn(args, k))) {
-    return "No action taken. Use your own configured model. Only Kulo may select a member_id from kulo_tasks(action='members'). If unavailable, explain why and stop.";
-  }
-  return mainBrainReadInputHint(name, args);
+export function mainBrainLocalCorrection(name: string, args: unknown): InputCorrection | undefined {
+  return localInputCorrection(name, args, mainValidators.get(name), validateMainBrainToolArguments);
 }
 
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
@@ -744,7 +630,7 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   if (name === "kulo_batch_read") return nonBlank(value.code) && Buffer.byteLength(String(value.code)) <= 16384;
   if (name === "kulo_evolve" && value.include_delivery_replies !== undefined && value.action !== "observe") return false;
   if (name === "kulo_memory") {
-    if (value.action === "history_recent") return Object.keys(value).every(k => k === "action" || k === "limit");
+    if (value.action === "history_recent") return Object.keys(value).every(k => recentFields.includes(k));
     if (value.action === "history_read") return !!parseHistoryCitationRef(value.ref)
       && Object.keys(value).every(k => ["action", "ref", "offset", "max_chars"].includes(k));
     if (value.ref !== undefined || value.offset !== undefined || value.max_chars !== undefined) return false;
@@ -871,13 +757,16 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
   const allowSet = o.enabledTools !== undefined ? new Set(o.enabledTools) : undefined;
   const tools = allowSet ? MAIN_BRAIN_MCP_TOOLS.filter((t) => allowSet.has(t.name)) : MAIN_BRAIN_MCP_TOOLS;
   const enabledNames = new Set<string>(tools.map((t) => t.name));
+  const instructions = [
+    tools.length ? `Kulo main-brain controls: ${tools.map(t => t.name).join(", ")}.` : "Kulo main-brain controls: none enabled.",
+    enabledNames.has("kulo_tasks") && "kulo_tasks supports transfer(task_id,mode=supervisor|owner,member_id?). For [KULO_EXTERNAL_PERMISSION] use approve_permission with the supplied task_id, run_epoch and permission_id. Only mode=decide requires choice_id. For [KULO_HOST_ACTION_REQUEST] use decide_host_action(request_id,decision).",
+    enabledNames.has("kulo_life") && "kulo_life uses health_status for Apple Health and ha_status for Home Assistant.",
+  ].filter(Boolean).join("\n");
   return startLoopbackMcp({
-    serverName: MAIN_BRAIN_MCP_SERVER_NAME, label: "main-brain",
-    instructions: tools.length
-      ? `Kulo main-brain controls: ${tools.map((t) => t.name).join(", ")}.`
-      : "Kulo main-brain controls: none enabled.",
+    serverName: MAIN_BRAIN_MCP_SERVER_NAME, label: "main-brain", instructions,
     tools, redact: o.redact, requestTimeoutMs: 90_000,
-    normalizeArgs: normalizeMainBrainMemoryArgs, invalidArgsHint: mainBrainInvalidInputHint,
+    normalizeArgs: normalizeMainBrainMemoryArgs, onCorrection: o.onCorrection,
+    invalidArgsHint: (name, args) => mainBrainLocalCorrection(name, args) ?? endpointInputCorrection(name, args),
     validateArgs: (name, args): args is Record<string, unknown> =>
       enabledNames.has(name) && validateMainBrainToolArguments(name, args),
     invoke: (name, args, callId) => o.handler({

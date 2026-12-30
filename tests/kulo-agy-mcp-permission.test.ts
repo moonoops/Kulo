@@ -17,6 +17,65 @@ const request: MainBrainPermissionRequest = {
 };
 
 describe("Antigravity 1.6 structured MCP permission", () => {
+  it("keeps local correction behind the same tool, caller and one-time permission checks", () => {
+    for (const [tool, args] of [
+      ["kulo_tasks", { action: "list" }],
+      ["kulo_tasks", { action: "list", limit: 5 }],
+      ["kulo_tasks", { action: "status", limit: 10 }],
+      ["kulo_tasks", { action: "conversation", limit: 21 }],
+      ["kulo_memory", { action: "history_recent", scope: "conversation", limit: 8 }],
+      ["kulo_memory", { action: "history_read", ref: "a".repeat(40), scope: "conversation" }],
+      ["kulo_tool_output_read", { file_path: "/tmp/output.txt", start_line: 1, end_line: 4 }],
+      ["kulo_tool_output_read", { archive_id: "a", tool_call_id: "b" }],
+      ["kulo_tool_output_read", {}],
+      ["kulo_life", { action: "status" }],
+      ["kulo_dispatch", { task: "review", scope: "summary", target_device: "laptop" }],
+    ] as const) {
+      const input = { ...rawInput, ToolName: tool, Arguments: args };
+      const req = { ...request, title: `MCP Tool ${tool}`, enabledMcpTools: [tool], rawInput: input };
+      expect(decideMainBrainPermission(req)).toMatchObject({
+        allow: true, choiceId: once.id, reason: "Kulo MCP input correction",
+      });
+      for (const override of [
+        { enabledMcpTools: [] }, { choices: [always, reject] }, { choices: [once, once, reject] },
+        { rawInput: { ...input, ServerName: "foreign" } }, { title: "other" }, { toolKind: "edit" },
+        { locations: ["/tmp/file"] }, { rawInput: { ...input, extra: "value" } },
+        { rawInput: { ...input, Arguments: { ...args, command: "other" } } },
+      ]) {
+        expect(decideMainBrainPermission({ ...req, ...override })).toMatchObject({
+          allow: false, choiceId: reject.id, hardRedline: true,
+        });
+      }
+    }
+  });
+
+  it("never interprets mixed or privileged input as a local correction", () => {
+    for (const [tool, args] of [
+      ["kulo_tasks", { action: "list", task_id: "t" }],
+      ["kulo_tasks", { action: "list", decision: "approve" }],
+      ["kulo_tasks", { action: "list", permission_id: "id" }],
+      ["kulo_memory", { action: "history_recent", scope: "personal" }],
+      ["kulo_memory", { action: "history_recent", scope: "conversation", conversationId: 42 }],
+      ["kulo_memory", { action: "history_recent", scope: "conversation", query: "other" }],
+      ["kulo_tool_output_read", { file_path: "file", archive_id: "other" }],
+      ["kulo_tool_output_read", { file_path: "file", tool_call_id: "other" }],
+      ["kulo_tool_output_read", { file_path: "bad\0path" }],
+      ["kulo_tool_output_read", { file_path: ["file"] }],
+      ["kulo_tool_output_read", { file_path: "file", start_line: 5, end_line: 3 }],
+      ["kulo_tool_output_read", { conversation_id: 1 }],
+      ["kulo_tool_output_read", { tool_call_id: "a", archive_id: "b", max_bytes: 65537 }],
+      ["kulo_life", { action: "status", params_json: "{}" }],
+      ["kulo_dispatch", { task: "work", member_id: "other" }],
+      ["kulo_dispatch", { task: "work", goal: "other" }],
+      ["kulo_dispatch", { task: "work", workspace_dir: "/tmp" }],
+    ] as const) {
+      expect(decideMainBrainPermission({
+        ...request, enabledMcpTools: [tool], title: `MCP Tool ${tool}`,
+        rawInput: { ...rawInput, ToolName: tool, Arguments: args },
+      })).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
+    }
+  });
+
   it("selects a one-off grant for a tool advertised by this conversation", () => {
     for (const enabledMcpTools of [request.enabledMcpTools, undefined]) {
       expect(decideMainBrainPermission({ ...request, enabledMcpTools })).toMatchObject({

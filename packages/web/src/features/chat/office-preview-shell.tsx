@@ -1,7 +1,6 @@
 import { Button, Spinner } from "@heroui/react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { translate as tr } from "../../kulo-i18n";
-import { KuloIcon } from "../../kulo-icon";
 import type { ImagePreviewSource, PreviewableImage, PreviewSize } from "./asset-preview";
 import { BlobUrlRegistry, normalizeOfficeError, type OfficePreviewError, type ResolvedOfficeImage } from "./office-archive";
 
@@ -10,14 +9,6 @@ export function resetPdfPageScroll(page: Pick<HTMLElement, "scrollTop" | "scroll
   for (const el of [page, page.closest<HTMLElement>(".kulo-artifact-live-preview")]) {
     if (el) Object.assign(el, { scrollTop: 0, scrollLeft: 0 });
   }
-}
-
-export function usePageScrollReset(el: HTMLElement | null, page: number): void {
-  const prev = useRef(page);
-  useLayoutEffect(() => {
-    resetPdfPageScroll(el, prev.current, page);
-    prev.current = page;
-  }, [el, page]);
 }
 
 export function useElementSize(el: HTMLElement | null): PreviewSize {
@@ -81,20 +72,6 @@ export const OfficeTable = <C extends { rowSpan: number; colSpan: number }>({ ro
         ))}
       </tbody>
     </table>
-  </div>
-);
-
-export const OfficePagerToolbar = (p: {
-  ariaLabel: string; className: string; controlsClassName: string; labelClassName: string;
-  page: number; total: number; prevLabel: string; nextLabel: string; pageLabel: string; onPage: (next: number) => void; right?: ReactNode;
-}) => (
-  <div className={p.className} aria-label={p.ariaLabel}>
-    <div className={p.controlsClassName}>
-      <Button size="sm" variant="ghost" isIconOnly aria-label={p.prevLabel} isDisabled={p.page <= 1} onPress={() => p.onPage(Math.max(1, p.page - 1))}><KuloIcon name="arrow-left" size={16} /></Button>
-      <span className={p.labelClassName} aria-live="polite">{p.pageLabel}</span>
-      <Button size="sm" variant="ghost" isIconOnly aria-label={p.nextLabel} isDisabled={p.page >= p.total} onPress={() => p.onPage(Math.min(p.total, p.page + 1))}><KuloIcon name="chevron-right" size={16} /></Button>
-    </div>
-    {p.right}
   </div>
 );
 

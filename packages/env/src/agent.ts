@@ -22,7 +22,7 @@ import { type ExternalAgentService, isExternalAgentRequest, type ExternalAgentTo
 import { canonicalExecutionPath, requireManagedWriteProtection, type WorkerSandbox } from "./isolation.js";
 import {
   AbortableTaskMap, after, clearTimer, errMsg, HEX_32_RE, isOpenWs, mainScopeMeta,
-  PendingRpcChannel, sendWsJson, tryCall, WsStreamMux, type HubMsg,
+  PendingRpcChannel, sendWsJson, SSH_PEER_RETIRED, tryCall, WsStreamMux, type HubMsg,
 } from "./rpc-channel.js";
 
 const IMMEDIATE_CLOSE = new Set([1000, 4001, 4002, 4003]);
@@ -260,6 +260,11 @@ export class KuloEnvAgent {
       life.abort();
       if (ws !== this.#s.ws) return;
       const { wasReg } = this.#resetConn(false, false);
+      if (wasReg && code === SSH_PEER_RETIRED && this.#o.pairedDevice && this.#o.updateMode === "peer-bundle" && this.#o.onConnectionStateChange) {
+        this.#s.stopped = true;
+        this.#o.onConnectionStateChange(false, code);
+        return;
+      }
       if (this.#s.stopped || IMMEDIATE_CLOSE.has(code) || this.#o.reconnect === false || !this.#s.resumeOn || this.#graceMs() <= 0) void this.#suspend();
       else this.#startGrace();
       if (this.#s.stopped) return;

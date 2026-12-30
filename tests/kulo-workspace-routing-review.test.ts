@@ -15,7 +15,7 @@ const lookup = '{"outcome":"needs_evidence","requests":[{"op":"search","query":"
 const marker = "蓝莓箱原来归我，现已交接。";
 
 async function setup({ kulo = true, grant = true } = {}) {
-  const { hub, scripted } = await createHubFixture({ fallback: "收到。" });
+  const { hub, scripted } = await createHubFixture({ fallback: "收到。", quietHours: false });
   await configureFauxBackground(hub);
   await hub.harness.commit(async tx => {
     await setSubconsciousRuntimeModeInTx(tx, "active");

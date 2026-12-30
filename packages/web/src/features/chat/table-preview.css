@@ -1,0 +1,12 @@
+@reference "../../kulo.css";
+.kulo-xlsx-scroll { @apply scrollbar; flex: 1 1 auto; min-height: 0; min-width: 0; overflow: auto; }
+.kulo-xlsx-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.kulo-xlsx-scroll[data-pannable] { cursor: grab; }
+.kulo-xlsx-scroll[data-dragging] { cursor: grabbing; user-select: none; }
+.kulo-xlsx-scroll .kulo-xlsx-table { zoom: var(--kulo-file-zoom, 1); }
+.kulo-xlsx-bar { order: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--kulo-space-2); min-width: 0; flex: none; padding: var(--kulo-space-1) var(--kulo-space-2); }
+@container (max-width: 380px) { .kulo-xlsx-bar .kulo-sheet-dimensions { display: none; } }
+@keyframes kulo-sheet-in { from { opacity: .55; transform: translateY(3px); } }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .kulo-xlsx-scroll { animation: kulo-sheet-in 150ms ease-out; }
+}

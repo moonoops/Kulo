@@ -558,7 +558,7 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
 
 describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
   it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 13-tool MCP budget", async () => {
-    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(18);
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(19);
     const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
     const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
     const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));

@@ -56,6 +56,18 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(main).toContain("kulo_tool_output_read");
     expect(JSON.stringify(minimal).length).toBeLessThanOrEqual(15_900);
     const schema = (name: string) => minimal.find(t => t.name === name)!.inputSchema;
+    expect(minimal.find(t => t.name === "kulo_tasks")!.description).toContain("status lists tasks");
+    expect(schema("kulo_tasks").properties!.action!.enum).not.toContain("list");
+    expect(minimal.find(t => t.name === "kulo_tool_output_read")!.description).toMatch(/archive_id or tool_call_id.*never a path/);
+    expect(schema("kulo_tool_output_read").properties).not.toHaveProperty("file_path");
+    for (const language of ["zh", "en"]) {
+      const soul = KULO_IDENTITY_TEMPLATES["SOUL.md"];
+      const prompt = buildMainBrainStaticPrompt({
+        agentName: "Kulo", kind: "antigravity", language, posture: "isolated_brain",
+        enabledMcpTools: main, identityDocuments: [{ file: "SOUL.md", text: soul }],
+      });
+      expect(prompt).toContain(soul.trim());
+    }
     expect(schema("kulo_batch_read")).toMatchObject({ required: ["code"], properties: { code: { type: "string", maxLength: 16_384 } } });
     const browser = schema("kulo_browser");
     for (const level of [browser, browser.properties!.steps!.items!]) {

@@ -180,13 +180,16 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
   const [rendered, setRendered] = useState<{ rows: typeof messages; id?: number }>();
   useEffect(() => {
     const node = scrollRef?.current;
-    if (!reply || !node) { setRendered(undefined); return; }
-    const index = messages.lastIndexOf(reply);
+    if (!node) { setRendered(undefined); return; }
+    // Keep covered rows known but unread. On refocus only a new batch needs
+    // the temporary badge deferral while we measure the viewport.
+    const index = reply ? messages.lastIndexOf(reply) : -1;
     const measure = () => {
-      const id = visibleReplyIds(messages, node, index).at(-1);
+      const id = index >= 0 ? visibleReplyIds(messages, node, index).at(-1) : undefined;
       setRendered(prev => prev?.rows === messages && prev.id === id ? prev : { rows: messages, id });
     };
     measure();
+    if (!reply) return;
     node.addEventListener("scroll", measure);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
     observer?.observe(node);

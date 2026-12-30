@@ -1,4 +1,4 @@
-import type { ChatDisplayItem, SpeechSegment } from "@kulo/protocol";
+import { isUserFacingAssistantMessage, type ChatDisplayItem, type SpeechSegment } from "@kulo/protocol";
 import { sameResponseAuthor } from "./chat-bubble-layout";
 
 export const sameSpeechSegment = (a?: SpeechSegment, b?: SpeechSegment) =>
@@ -21,8 +21,12 @@ export function visibleReplyIds(rows: readonly ChatDisplayItem[], scroller: HTML
   for (let i = index; i >= 0 && visible.length < 3; i--) {
     const row = rows[i]!;
     if (i !== index && (!last.speech || row.role !== "assistant" || row.speech?.groupId !== last.speech.groupId || !sameResponseAuthor(row.author, last.author))) break;
-    if (row.delivery || !Number.isSafeInteger(row.id) || row.id <= 0) continue;
-    const rect = scroller.querySelector<HTMLElement>(`[data-role="assistant"][data-message-id="${row.id}"]`)?.getBoundingClientRect();
+    if (row.delivery || !Number.isSafeInteger(row.id) || row.id <= 0 || !isUserFacingAssistantMessage(row)) continue;
+    // A merged row keeps its first content ID for navigation. Its last content
+    // group must be visible before acknowledging a later publication in that row.
+    const rect = scroller.querySelector<HTMLElement>(
+      `[data-role="assistant"][data-message-id="${row.id}"], [data-merged-reply-ids~="${row.id}"]`,
+    )?.getBoundingClientRect();
     if (rect && rect.width > 0 && rect.height > 0 && rect.right > viewport.left && rect.left < viewport.right
       && Math.min(rect.bottom, bottom) - Math.max(rect.top, top) >= Math.min(rect.height, 20)) visible.push(row.id);
   }

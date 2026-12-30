@@ -7,6 +7,10 @@ import { count as nonnegativeInt } from "./zod-common.js";
 
 export const CLUSTER_FAILOVER_CAPABILITY = "cluster-failover-v1" as const;
 export const WARM_STANDBY_CAPABILITY = "warm-standby-v1" as const;
+export const FAILBACK_COMMIT_PATH = "/api/cluster/sync/failback-commit";
+export function failbackClaim(hubId: string, targetId: string, epoch: number, generation: number, decisionId: string) {
+  return JSON.stringify([hubId, targetId, epoch, generation, decisionId]);
+}
 export const BUILTIN_MEMORY_SYNC_CAPABILITY = "builtin-memory-v1" as const;
 
 export type ClusterRole = "primary" | "standby" | "peer";
@@ -22,6 +26,8 @@ export const isAuthorityHigher = (candidate: AuthorityTuple, current: AuthorityT
 
 export interface ClusterSyncStatus {
   state: ClusterSyncState; syncedAt?: number; syncedGeneration?: number; latestGeneration?: number;
+  /** The last committed replica can still take over during an incremental sync. */
+  canPromote?: boolean;
   pendingUploadFiles?: number; pendingUploadBytes?: number; vaultPending?: boolean; error?: string;
 }
 export interface ClusterHubEndpoint {
@@ -68,7 +74,7 @@ export function isValidClusterOrigin(raw: unknown): raw is string {
 }
 
 const ClusterSyncStatusSchema = z.object({
-  state: syncStateSchema, syncedAt: safeNonnegInt.optional(), syncedGeneration: safeNonnegInt.optional(), latestGeneration: safeNonnegInt.optional(),
+  state: syncStateSchema, canPromote: z.boolean().optional(), syncedAt: safeNonnegInt.optional(), syncedGeneration: safeNonnegInt.optional(), latestGeneration: safeNonnegInt.optional(),
   pendingUploadFiles: safeNonnegInt.optional(), pendingUploadBytes: safeNonnegInt.optional(), vaultPending: z.boolean().optional(), error: z.string().max(1000).optional(),
 });
 const ClusterHubEndpointSchema = z.object({

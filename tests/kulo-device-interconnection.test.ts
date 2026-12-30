@@ -22,7 +22,7 @@ import { ContentPublicationEntry, type ContentPublicationData } from "../package
 import { makePeerConfig, makeUiFormCard } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import {
-  allToolResults, collectContextTools, createHubApiClient, createHubFixture,
+  allToolResults, collectContextTools, createHubApiClient, createHubFixture, disableQuietHours,
     createProjectAndDispatch,
   createScriptedModels, extractSkillCatalog, seedKuloTicket, textTurn, toolResultText,
   toolTurn, waitForTicketStatus, waitForTopicSettled, type ScriptedFn, type ScriptedHandler,
@@ -31,7 +31,7 @@ import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectHubWs, connectWsClient, createMockHttpServer, startEnvAgent,
   waitWsClosed, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
-import { stubCleanHubEnv as stubCleanEnv } from "./helpers/push-harness.js";
+import { resolveMobileConnectorBinary, stubCleanHubEnv as stubCleanEnv, stubMockMobileConnector } from "./helpers/push-harness.js";
 import { createDeferred, createGate, readJson, registerCleanup, stubEnv, TINY_PNG,
   TINY_PNG_B64, useTempDir, waitFor, writeFile, writeJson } from "./helpers/temp-env.js";
 
@@ -150,6 +150,11 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
     const f = await mkHub({ bindHost: false });
     const route = `${DEV}/chat-invitations`;
     const view = await f.devView();
+    const lan = `https://${new URL(view.hubUrls[0]!).hostname}:44321`;
+    stubMockMobileConnector({
+      hubId: view.hubId, spkiSHA256: "a".repeat(64), candidates: [{ route: "lan", origin: lan }],
+      tailscale: { mode: "unavailable", state: "unavailable", loginAvailable: false },
+    });
     const copy = { hubId: view.hubId, enable: true };
     await f.check([
       ["POST", route, 401, copy, NO_TOK], ["POST", route, 409, { ...copy, hubId: "other" }],
@@ -172,9 +177,10 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
     const inv1 = await f.api.post<{ instruction: string; expiresAt: number }>(route, copy);
     const p1 = parseStandaloneDeviceInvitation(inv1.data.instruction)!;
     eq([inv1.status, inv1.headers.get("cache-control"), p1.hubId, p1.hubName,
-      view.hubUrls.includes(p1.hubUrl), inv1.data.expiresAt > Date.now() + 9 * 60_000],
-      [201, "no-store", view.hubId, "工作主脑", true, true]);
+      p1.hubUrl, p1.spkiSHA256, inv1.data.expiresAt > Date.now() + 9 * 60_000],
+      [201, "no-store", view.hubId, "工作主脑", lan, "a".repeat(64), true]);
     await waitFor(() => f.srv.host === "0.0.0.0");
+    is((await f.devView()).hubUrls.includes(p1.hubUrl), true);
     await each(["install.sh", "install.ps1", "peer.mjs"], async (sc) => {
       const r = await f.api.get<string>(`/connect/${sc}`, NO_TOK);
       eq([r.status, r.headers.get("cache-control"), r.text.length > 100], [200, "no-store", true]);
@@ -267,8 +273,54 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
     ]);
   });
 
+  it.skipIf(!fs.existsSync(resolveMobileConnectorBinary()))("pairs a desktop through the real LAN TLS connector and issues another invitation from that peer", async () => {
+    const host = await mkHub({ bindHost: "127.0.0.1", serverOpts: {
+      mobileConnector: { binaryPath: resolveMobileConnectorBinary(), systemTailscaleOrigins: [], enableTailscale: false },
+      onJoinPeer: () => { throw new Error("self join"); },
+    } });
+    const view = await host.enable();
+    const invite = await host.api.post<DeviceInvitation>(`${DEV}/invitations`, { hubUrl: view.hubUrls[0], requirePinned: true });
+    is(invite.status, 201);
+    const first = parseDeviceJoinInput(invite.data.joinInstruction!);
+    is(first.hubUrl.startsWith("https://"), true);
+    is(first.spkiSHA256?.length, 64);
+    is(await host.st("POST", `${DEV}/join`, { input: invite.data.joinInstruction }), 400);
+
+    const dir = useTempDir("kulo-lan-join-"), configPath = j(dir, "peer", "connection.json");
+    let peer!: Awaited<ReturnType<typeof startDevicePeer>>;
+    const roles = new DeviceRoleTransitions({ configPath, rootDir: j(dir, "workspace"), startPeer: async (config) => {
+      peer = await startDevicePeer(config, { port: 0, configPath });
+      registerCleanup(() => peer.close());
+      return peer;
+    } });
+    const client = await mkHub({ bindHost: "127.0.0.1", serverOpts: { roleTransitions: roles } });
+    const join = async (input: string) => {
+      const r = await client.api.post<{ id: string }>(`${DEV}/join`, { input });
+      is(r.status, 202);
+      await waitFor(() => roles.lookup(r.data.id)?.status !== "switching", 15_000);
+      return (await client.api.get(`${DEV}/role-transition?id=${r.data.id}`)).data;
+    };
+    mo(await join(`${first.hubUrl} ${first.inviteToken}`), { status: "failed", code: "device_tls_error", error: expect.stringContaining("自签名") });
+    mo(await join(`${first.hubUrl} ${first.inviteToken} ${"0".repeat(64)}`), { status: "failed", code: "device_tls_error", error: expect.stringContaining("指纹") });
+    is(readPeerConfig(configPath), null);
+    mo(await join(invite.data.windowsCommand), { status: "ready" });
+    const saved = readPeerConfig(configPath)!;
+    eq([saved.hubUrl, saved.hubSpkiSHA256, peer.getActiveHubUrl(), host.hasEnv(saved.deviceId, true)],
+      [first.hubUrl, first.spkiSHA256, first.hubUrl, true]);
+    const api = createHubApiClient(peer.url, peer.authToken);
+    const joined = (await api.get<DeviceInterconnectionView>(DEV)).data;
+    eq([joined.role, joined.hubId, joined.hubUrls[0]], ["joined", view.hubId, first.hubUrl]);
+    const next = await api.post<DeviceInvitation>(`${DEV}/invitations`, { hubUrl: joined.hubUrls[0] });
+    is(next.status, 201);
+    for (const value of [next.data.command, next.data.windowsCommand, next.data.joinInstruction!]) {
+      const p = parseDeviceJoinInput(value);
+      eq([p.hubUrl, p.spkiSHA256, p.inviteToken !== first.inviteToken], [first.hubUrl, first.spkiSHA256, true]);
+    }
+  });
+
   it("syncs shared Hub chat/tasks over real peer runtime, revokes on delete & survives restart", async () => {
     const f = await mkHub();
+    await disableQuietHours(f.hub);
     await f.enable();
     const { config } = await f.pair();
     const cfgFile = j(f.dir, "peer-config/connection.json");

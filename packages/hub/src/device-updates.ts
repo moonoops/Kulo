@@ -108,6 +108,28 @@ export class DeviceUpdateCoordinator {
     return this.#latestRelease ? { ...this.#latestRelease } : undefined;
   }
 
+  isUpdating(id: string) {
+    const status = this.getDeviceStatus(id);
+    return this.#admitting.has(id) || Boolean(status && isActiveUpdatePhase(status.state));
+  }
+
+  async standbyRelease(arch: string, signal: AbortSignal): Promise<string> {
+    // This transaction is cancellable independently of ordinary device updates.
+    const root = this.#resolveTrustRoot();
+    const trust = root && await E.loadReleaseUpdateTrust(root, { allowLocalHttp: this.#o.allowLocalUpdateHttp });
+    if (!trust) throw new KuloHttpError(409, "update_unconfigured", "请使用已配置正式签名发布源的主机版本。");
+    const { feed } = await E.fetchVerifiedReleaseFeed({
+      feedUrls: trust.feedUrls, trustedKeys: trust.keys, fetch: this.#o.updateFetch,
+      signal, allowLocalHttp: this.#o.allowLocalUpdateHttp, requireStable: true,
+    });
+    const artifact = feed.artifacts.find(a => a.kind === "headless-runtime" && a.platform === "linux" &&
+      a.arch === arch && a.target === `linux-${arch}-runtime` && a.name === `Kulo-Runtime-${P.KULO_VERSION}-linux-${arch}.tar.gz`);
+    if (!artifact || feed.version !== P.KULO_VERSION) {
+      throw new KuloHttpError(409, "standby_release_missing", "暂未找到与主机版本一致的 Linux 运行包，请检查主机更新。");
+    }
+    return artifact.sha256;
+  }
+
   #unavailable(id: string) {
     const slot = this.#loaded.get(id);
     if (slot) slot.unavailable = true;

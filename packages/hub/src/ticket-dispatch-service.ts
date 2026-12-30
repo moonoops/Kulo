@@ -309,7 +309,11 @@ export class TicketDispatchService {
     const priorTurns = modelDispatch && !recTicket
       ? await this.#recentPriorUserTurns(p.originConversationId, ctx, p.originToolTaskId, normTurn, new Set(inputs.map((e) => e.id)))
       : [];
-    const activeBrowserEnv = p.inheritBrowserSession && !originIsSettings ? d.computerTransfer?.activeOrchestratorBrowserEnvId(originTopicId) : undefined;
+    // A model can request a fresh browser for another member, never transfer
+    // its own session to them. Preserve explicit transfers by the owner.
+    const canInheritBrowser = !originIsSettings && member.memberExecution.scope === "private" &&
+      (TD.isTrustedManualDispatch(p) || (member.memberExecution.mode === "self" && member.memberExecution.memberId === "kulo"));
+    const activeBrowserEnv = p.inheritBrowserSession && canInheritBrowser ? d.computerTransfer?.activeOrchestratorBrowserEnvId(originTopicId) : undefined;
     const explicitId = originTopic?.collaboration?.kind === "direct" && rawSender.text && !recTicket
       ? explicitMemberProject(rawSender.text, await d.projects.list(ctx), isLocal) : undefined;
     if (explicitId && !p.projectId) p = { ...p, projectId: explicitId };
@@ -402,7 +406,7 @@ export class TicketDispatchService {
       ? memberModelProof(clients?.[clientId!], mb, targetDesc) : undefined;
     const bReq = p.inheritBrowserSession === true ? {
       requested: true,
-      candidate: !originIsSettings ? d.computerTransfer?.inspectOrchestratorBrowserForTransfer(originTopicId, targetEnvId) : undefined,
+      candidate: canInheritBrowser ? d.computerTransfer?.inspectOrchestratorBrowserForTransfer(originTopicId, targetEnvId) : undefined,
       hasSameTurnBrowserCall: modelDispatch && p.originToolTaskId !== undefined ? await this.#hasSameTurnBrowserCall(originConvId, p.originToolTaskId, ctx) : false,
     } : undefined;
 
@@ -557,7 +561,7 @@ export class TicketDispatchService {
         writeConflictExists: transferConflict, targetDevicesOnline: TD.areTicketDevicesOnline(candWrite, getEnv),
       });
       const bDec = bReq?.requested ? BT.evaluateBrowserSessionTransferEligibility({
-        requested: true, isOrchestratorCaller: S.isOrchestratorConversation(originConvId, st) && !isSetOrigin,
+        requested: true, isOrchestratorCaller: canInheritBrowser && S.isOrchestratorConversation(originConvId, st) && !isSetOrigin,
         executionDomain, isExternalAgent: Boolean(extBind), isScheduled: executeAt !== undefined,
         workerEffectiveMode: effExecMode, isReadOnly, targetEnvId,
         candidate: bReq.candidate, hasSameTurnBrowserCall: bReq.hasSameTurnBrowserCall, hasImmediateWorkerSlot: hasSlot,

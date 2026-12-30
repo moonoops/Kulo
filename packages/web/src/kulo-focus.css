@@ -12,4 +12,11 @@
     }
   }
   .kulo-ui .kulo-agent-profile-overview { --tw-ring-inset: inset; }
+  .kulo-ui .kulo-sidebar-entry :is(.kulo-personal-bot-select, .kulo-topic-select) {
+    --tw-ring-inset: inset;
+    --ring-offset-width: 0px;
+  }
+  .kulo-ui [data-pointer-drag-focus] :is(.kulo-personal-bot-select, .kulo-topic-select) {
+    --tw-ring-color: transparent;
+  }
 }

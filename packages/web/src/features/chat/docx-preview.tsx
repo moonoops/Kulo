@@ -1,7 +1,8 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import type { ChatAttachment } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import type { PreviewableImage } from "./asset-preview";
+import { DocumentPages } from "./document-pages";
 import {
   BlobUrlRegistry, clampInt, fetchOfficeArchive, OfficeArchive, OfficePreviewError, parseRelationships,
   relPath, resolveRelImage, safeOfficeExternalUrl, xAttrAt, xChild, xDesc, xmlAttr,
@@ -17,14 +18,14 @@ const SKIP_INLINE = new Set(["pPr", "del", "moveFrom", "bookmarkStart", "bookmar
 type Role = "title" | "subtitle" | "h1" | "h2" | "h3" | "body";
 type DocxInlineRun =
   | { kind: "text"; text: string; bold?: boolean; italic?: boolean; underline?: boolean; strike?: boolean; code?: boolean; highlight?: boolean; vertAlign?: "superscript" | "subscript"; href?: string }
-  | { kind: "break" }
+  | { kind: "break"; page?: boolean }
   | { kind: "image"; image: ResolvedOfficeImage; alt: string };
 interface DocxParagraphBlock {
   kind: "paragraph"; role: Role; align?: "center" | "right";
   list?: { ordered: boolean; level: number; ordinal?: number }; shaded?: boolean; runs: DocxInlineRun[];
 }
 type Cell = { paragraphs: DocxParagraphBlock[]; rowSpan: number; colSpan: number; isHeader: boolean; shaded?: boolean };
-type Block = DocxParagraphBlock | { kind: "table"; rows: (Cell | null)[][] } | { kind: "page-break" };
+type Block = DocxParagraphBlock | { kind: "table"; rows: (Cell | null)[][] };
 type Style = { role: Role; align?: "center" | "right"; bold?: boolean; italic?: boolean; numId?: string; ilvl?: number };
 
 const toggleOn = (el?: Element) => (el ? !["0", "false", "none"].includes(xmlAttr(el, "val")?.toLowerCase() ?? "") : undefined);
@@ -122,7 +123,7 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
       ...(inh.href ? { href: inh.href } : {}),
     };
     const runs: DocxInlineRun[] = [];
-    let canMerge = false, hasPageBreak = false;
+    let canMerge = false;
     const pushText = (text: string) => {
       if (!text) return;
       const last = runs.at(-1);
@@ -136,11 +137,8 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
       const name = xmlLocalName(c);
       if (name === "t" || name === "tab") pushText(name === "tab" ? "    " : (c.textContent ?? ""));
       else if (name === "br" || name === "cr") {
-        if (xmlAttr(c, "type")?.toLowerCase() === "page") hasPageBreak = true;
-        else {
-          runs.push({ kind: "break" });
-          canMerge = false;
-        }
+        runs.push({ kind: "break", page: xmlAttr(c, "type")?.toLowerCase() === "page" });
+        canMerge = false;
       } else if (name === "drawing" || name === "pict") {
         const docPr = xDesc(c, "docPr")[0];
         for (const blip of xDesc(c, "blip")) {
@@ -152,7 +150,7 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
         }
       }
     }
-    return { runs, hasPageBreak };
+    return runs;
   };
 
   const parseParagraph = async (pEl: Element, inTable = false) => {
@@ -177,15 +175,12 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
       list = { ordered, level, ...(ordinal !== undefined ? { ordinal } : {}) };
     } else if (!inTable && role !== "body") counters.clear();
     const runs: DocxInlineRun[] = [];
-    let hasPageBreak = false;
     const walk = async (box: Element, href?: string): Promise<void> => {
       for (const c of kids(box)) {
         const name = xmlLocalName(c);
         if (SKIP_INLINE.has(name)) continue;
         if (name === "r") {
-          const parsed = await parseRun(c, { bold: style?.bold, italic: style?.italic, href });
-          if (parsed.hasPageBreak) hasPageBreak = true;
-          runs.push(...parsed.runs);
+          runs.push(...await parseRun(c, { bold: style?.bold, italic: style?.italic, href }));
         } else if (name === "hyperlink") {
           const rel = rels.get(xRel(c, "id") ?? "");
           await walk(c, (rel?.external ? safeOfficeExternalUrl(rel.target) : undefined) ?? href);
@@ -194,9 +189,10 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
       }
     };
     await walk(pEl);
-    if (!runs.some((r) => r.kind === "image" || (r.kind === "text" && r.text.trim().length > 0))) return { paragraph: undefined, hasPageBreak };
-    return { paragraph: { kind: "paragraph" as const, role, ...(align ? { align } : {}), ...(list ? { list } : {}), ...(shaded ? { shaded: true } : {}), runs }, hasPageBreak };
+    return { kind: "paragraph" as const, role, ...(align ? { align } : {}), ...(list ? { list } : {}), ...(shaded ? { shaded: true } : {}), runs };
   };
+
+  const hasContent = (runs: DocxInlineRun[]) => runs.some((r) => r.kind === "image" || (r.kind === "text" && r.text.trim()));
 
   const parseTable = async (tblEl: Element) => {
     const rows: (Cell | null)[][] = [];
@@ -218,7 +214,7 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
           const paragraphs: DocxParagraphBlock[] = [];
           for (const p of kids(tc, "p")) {
             const parsed = await parseParagraph(p, true);
-            if (parsed.paragraph) paragraphs.push(parsed.paragraph);
+            if (hasContent(parsed.runs)) paragraphs.push(parsed);
           }
           const cell: Cell = { paragraphs, rowSpan: 1, colSpan, isHeader, ...(isShaded(xPath(tcPr, "shd")) ? { shaded: true } : {}) };
           if (vVal === "restart") activeV.set(col, cell);
@@ -233,7 +229,13 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
   };
 
   const blocks: Block[] = [];
+  const pageStarts = [0];
   let truncatedBlocks = false;
+  const newPage = () => { if (blocks.length > pageStarts.at(-1)!) pageStarts.push(blocks.length); };
+  const push = (block: Block) => {
+    if (blocks.length === MAX_DOCX_BLOCKS) truncatedBlocks = true;
+    else blocks.push(block);
+  };
   const walkBody = async (box: Element): Promise<void> => {
     for (const c of kids(box)) {
       if (blocks.length >= MAX_DOCX_BLOCKS) {
@@ -243,15 +245,31 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
       const name = xmlLocalName(c);
       if (name === "p") {
         const parsed = await parseParagraph(c, false);
-        if (parsed.paragraph) blocks.push(parsed.paragraph);
-        if (parsed.hasPageBreak && blocks.length > 0 && blocks.length < MAX_DOCX_BLOCKS) blocks.push({ kind: "page-break" });
+        if (toggleOn(xPath(c, "pPr", "pageBreakBefore"))) newPage();
+        // Hard breaks can occur mid-run. Don't promote soft wrapping or table breaks to pages.
+        let fragment: DocxInlineRun[] = [];
+        const flush = () => {
+          if (hasContent(fragment)) {
+            push({ ...parsed, runs: fragment });
+            delete parsed.list;
+          }
+          fragment = [];
+        };
+        for (const run of parsed.runs) {
+          if (run.kind === "break" && run.page) {
+            flush();
+            newPage();
+          } else fragment.push(run);
+        }
+        flush();
       } else if (name === "tbl") {
         const tbl = await parseTable(c);
-        if (tbl) blocks.push(tbl);
+        if (tbl) push(tbl);
       } else if (name === "sdt" && xChild(c, "sdtContent")) await walkBody(xChild(c, "sdtContent")!);
     }
   };
   await walkBody(body);
+  if (pageStarts.length > 1 && pageStarts.at(-1) === blocks.length) pageStarts.pop();
 
   const readSec = async (tag: string) => {
     const path = relPath(rels, xPath(body, "sectPr", tag));
@@ -260,7 +278,7 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
     return text ? text.slice(0, 240) : undefined;
   };
   const [headerText, footerText] = await Promise.all([readSec("headerReference"), readSec("footerReference")]);
-  return { ...(headerText ? { headerText } : {}), ...(footerText ? { footerText } : {}), blocks, truncatedBlocks, images, omittedImages: Math.max(0, media.omittedCount - omittedBefore) };
+  return { ...(headerText ? { headerText } : {}), ...(footerText ? { footerText } : {}), blocks, pageStarts, truncatedBlocks, images, omittedImages: Math.max(0, media.omittedCount - omittedBefore) };
 }
 
 function renderRun(run: DocxInlineRun, key: number, openLightbox?: (i: ResolvedOfficeImage) => void): ReactNode {
@@ -274,7 +292,7 @@ function renderRun(run: DocxInlineRun, key: number, openLightbox?: (i: ResolvedO
   if (run.strike) node = <del>{node}</del>;
   if (run.vertAlign === "superscript") node = <sup>{node}</sup>;
   else if (run.vertAlign === "subscript") node = <sub>{node}</sub>;
-  if (run.highlight) node = <mark className="rounded bg-surface-secondary px-0.5">{node}</mark>;
+  if (run.highlight) node = <mark className="rounded bg-surface-secondary px-0.5 text-foreground">{node}</mark>;
   if (run.href) node = <a className="kulo-chat-prose-link" href={run.href} target="_blank" rel="noopener noreferrer">{node}</a>;
   return <Fragment key={key}>{node}</Fragment>;
 }
@@ -297,6 +315,7 @@ function renderParagraph(b: DocxParagraphBlock, key: number, openLightbox?: (i: 
 
 export default function DocxPreview({ asset, onPreviewImage }: { asset: ChatAttachment; onPreviewImage?: (image: PreviewableImage) => void }) {
   useI18n();
+  const [page, setPage] = useState(1);
   const { data: doc, error, retry } = useOfficeLoad(
     [asset.id],
     async (sig, reg) => parseDocxArchive(await fetchOfficeArchive(asset.id, sig), reg, undefined, sig),
@@ -306,28 +325,32 @@ export default function DocxPreview({ asset, onPreviewImage }: { asset: ChatAtta
   if (error) return <PreviewFeedback error={error.message} retryable={error.retryable} onRetry={retry} />;
   if (!doc) return <PreviewFeedback loadingText={tr("正在加载文档", "Loading document")} />;
 
+  const blocks = doc.blocks.slice(doc.pageStarts[page - 1], doc.pageStarts[page]);
+  const paper = (
+    <article className="kulo-docx-paper kulo-office-card mx-auto flex flex-col gap-3 bg-surface" aria-label={asset.name}>
+      {doc.headerText && <p className="m-0 break-words border-b border-separator pb-2 text-xs text-muted">{doc.headerText}</p>}
+      {!blocks.length ? (
+        <p className="m-0 px-4 py-6 text-center text-sm text-muted">{tr("空文档", "Empty document")}</p>
+      ) : blocks.map((block, i) => (
+        block.kind === "paragraph" ? renderParagraph(block, i, openLightbox)
+          : (
+            <OfficeTable
+              key={i} rows={block.rows} isHeader={(c) => c.isHeader} isShaded={(c) => Boolean(c.shaded)}
+              renderCell={(c) => c.paragraphs.map((p, j) => renderParagraph(p, j, openLightbox))}
+            />
+          )
+      ))}
+      {doc.omittedImages > 0 && <OfficeNotice>{tr("部分图片超出预览体积预算已省略。", "Some images were omitted to stay within preview limits.")}</OfficeNotice>}
+      {doc.truncatedBlocks && page === doc.pageStarts.length && (
+        <OfficeNotice>{tr(`仅预览前 ${MAX_DOCX_BLOCKS} 个内容块，可打开原文件查看全文。`, `Showing the first ${MAX_DOCX_BLOCKS} blocks. Open the original for the full document.`)}</OfficeNotice>
+      )}
+      {doc.footerText && <p className="m-0 break-words border-t border-separator pt-2 text-xs text-muted">{doc.footerText}</p>}
+    </article>
+  );
+  if (doc.pageStarts.length === 1) return <div className="kulo-docx-preview">{paper}</div>;
   return (
-    <div className="kulo-docx-preview bg-surface-secondary p-4">
-      <article className="kulo-docx-paper kulo-office-card mx-auto flex flex-col gap-3 rounded-xl border border-border bg-surface" aria-label={asset.name}>
-        {doc.headerText && <p className="m-0 break-words border-b border-separator pb-2 text-xs text-muted">{doc.headerText}</p>}
-        {!doc.blocks.length ? (
-          <p className="m-0 px-4 py-6 text-center text-sm text-muted">{tr("空文档", "Empty document")}</p>
-        ) : doc.blocks.map((block, i) => (
-          block.kind === "page-break" ? <hr key={i} className="my-3 h-px border-0 border-t border-dashed border-border" />
-            : block.kind === "paragraph" ? renderParagraph(block, i, openLightbox)
-            : (
-              <OfficeTable
-                key={i} rows={block.rows} isHeader={(c) => c.isHeader} isShaded={(c) => Boolean(c.shaded)}
-                renderCell={(c) => c.paragraphs.map((p, j) => renderParagraph(p, j, openLightbox))}
-              />
-            )
-        ))}
-        {doc.omittedImages > 0 && <OfficeNotice>{tr("部分图片超出预览体积预算已省略。", "Some images were omitted to stay within preview limits.")}</OfficeNotice>}
-        {doc.truncatedBlocks && (
-          <OfficeNotice>{tr(`仅预览前 ${doc.blocks.length} 个内容块，完整文档请下载或在默认应用打开。`, `Showing first ${doc.blocks.length} blocks. Download or open in default app for the full document.`)}</OfficeNotice>
-        )}
-        {doc.footerText && <p className="m-0 break-words border-t border-separator pt-2 text-xs text-muted">{doc.footerText}</p>}
-      </article>
-    </div>
+    <DocumentPages kind="docx" label={tr(`文档第 ${page} 页`, `Document page ${page}`)} page={page} total={doc.pageStarts.length} onPage={setPage}>
+      {paper}
+    </DocumentPages>
   );
 }

@@ -97,7 +97,7 @@ export class PublicIngressManager {
   clearTarget(owner?: PublicIngressHandler) { this.#detach(owner, false); }
   clearLocalHubTarget() { this.#detach("local-hub", false); }
   releaseIdleListener() { return this.#unbind("idle", true); }
-  stopAccepting(owner: PublicIngressHandler) { this.#detach(owner, true); return this.#unbind(owner, false); }
+  stopAccepting(owner: PublicIngressHandler, waitForDrain = false) { this.#detach(owner, true); return this.#unbind(owner, waitForDrain); }
   retainRelayForPromotion(h: PublicIngressHandler, onRetire: () => void) {
     if (this.#route?.mode !== "relay" || this.#route.handler !== h) return onRetire();
     this.#route.onRetire = onRetire; this.#owner = undefined;

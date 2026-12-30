@@ -19,7 +19,7 @@ const info: DeviceSystemInfo = { platform: "darwin", model: "MacBook Pro", formF
   hostname: "", arch: "arm64", cpu: "Apple M5", memoryBytes: 16 * 1024 ** 3, ips: ["192.0.2.7", "2001:db8::1", "192.0.2.7"] };
 const host = makeDevice({ id: "host", name: "Host", info, clusterRole: "primary" });
 const peer = (id: string, props: Partial<InterconnectedDevice> = {}) => makeDevice({ name: id, id, kind: "reverse-ws", ...props });
-const standby = peer("Mini", { clusterRole: "standby", transportRoute: "lan", syncStatus: { state: "synced", syncedAt: 1771234000000 } });
+const standby = peer("Mini", { clusterRole: "standby", transportRoute: "lan", syncStatus: { state: "synced", syncedGeneration: 4, syncedAt: 1771234000000 } });
 const relay = peer("VPS", { kind: "ssh", transportRoute: "public", publicRelayCapable: true });
 const phone = peer("iPhone", { deviceKind: "ios", transportRoute: "tailscale" });
 const watch = peer("Watch", { deviceKind: "watchos", companionDeviceId: phone.id, viaCompanion: true, lastSeenAt: 1771234000000,
@@ -55,7 +55,7 @@ describe("device topology", () => {
   it("keeps the selected Watch across reroutes, detaches and expiry, without inferring via pairing", async () => {
     const devices = [host, phone, watch, standby];
     await show(makeDeviceView(devices));
-    expect(edges()).toEqual(["局域网直连", "Tailscale", "经 iPhone 中继"]);
+    expect(edges()).toEqual(["局域网直连已完成", "Tailscale", "经 iPhone 中继"]);
     expect(qa('[role="listitem"]')).toHaveLength(4);
     await click("查看Watch详情");
     expect(details().textContent).toContain("watchOS 26.2");
@@ -114,7 +114,7 @@ describe("device topology", () => {
     await show(makeDeviceView([host, standby, phone]), action);
     expect(named(standby.name, '[role="listitem"]').textContent).toContain("备用主机");
     await click("查看Mini详情");
-    expect(details().textContent).toContain("已同步");
+    expect(details().textContent).toContain("已完成");
     expect(details().textContent).toContain(model.deviceTime(standby.syncStatus!.syncedAt));
     await click("Mini操作");
     await click("切换为主机", '[role="menuitem"]');
@@ -129,6 +129,41 @@ describe("device topology", () => {
     expect(qa(".kulo-topology-lines")).toHaveLength(0);
     expect(qa('[role="listitem"]')).toHaveLength(2);
     expect(qa("button", details())).toHaveLength(0);
+  });
+
+  it("keeps standby sync on its own branch while it also relays a phone", async () => {
+    const current = { ...standby, transportRoute: "tailscale" as const, publicRelayCapable: true };
+    const relayed = { ...phone, transportRoute: "relay" as const, relayNodeId: current.id };
+    const render = (syncStatus: InterconnectedDevice["syncStatus"]) => show(makeDeviceView(
+      [host, { ...current, syncStatus }, relayed, watch, peer("Other", { transportRoute: "lan" })],
+      { currentDeviceId: current.id },
+    ));
+    await render({ state: "pending" });
+    expect(edges()).toEqual(["Tailscale同步中", "公网中继", "经 iPhone 中继", "局域网直连"]);
+    expect(qa(".kulo-topology-branch[data-sync]")).toHaveLength(1);
+    expect(qa(".kulo-topology-lines path").filter((p) => (p.getAttribute("d")?.match(/M/g)?.length ?? 0) > 1)).toHaveLength(1);
+    const increment = { state: "syncing", syncedGeneration: 4, syncedAt: 1771234000000, latestGeneration: 5, pendingUploadFiles: 3 } as const;
+    for (const status of [{ ...increment, canPromote: true }, increment, { ...increment, state: "synced" as const }]) {
+      await render(status);
+      expect(edges()[0]).toBe("Tailscale已完成");
+      expect(details().textContent).toContain("已完成");
+      expect(details().textContent).not.toContain("同步中");
+    }
+    await render({ ...increment, canPromote: false });
+    expect(edges()[0]).toBe("Tailscale同步中");
+    await render({ ...increment, state: "synced", canPromote: false });
+    expect(edges()[0]).not.toContain("已完成");
+    await render({ state: "syncing", syncedGeneration: 0 });
+    expect(edges()[0]).toBe("Tailscale同步中");
+    await render({ ...increment, canPromote: true, state: "error", error: "无法连接主机" });
+    expect(edges()[0]).toBe("Tailscale失败");
+    expect(q('[role="alert"]', details()).textContent).toBe("无法连接主机");
+    await render({ ...increment, vaultPending: true });
+    expect(edges()[0]).toBe("Tailscale失败");
+    await show(makeDeviceView([host, { ...current, status: "offline" }], { currentDeviceId: current.id }));
+    expect(edges()).toEqual(["已断开"]);
+    expect(details().textContent).toContain("上次同步");
+    expect(details().textContent).not.toContain("已完成");
   });
 
   it("shows Kulo version and upgrade controls for computers only, never mobile or watch", async () => {

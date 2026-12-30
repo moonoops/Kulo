@@ -57,6 +57,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     let backstageCallCount = 0;
     const seenPrompts: string[] = [];
     const fx = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-p2p3-wake-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: (req) => {
         const full = JSON.stringify(req);
@@ -201,6 +202,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
   it("2. Passive wake bridge & right-rail noise reduction: silent_decided & attach_next return 'skipped' (zero fake 'woken' HA voice trigger), 0 foreground entries, and right-rail projection deduplicates FYI spam", async () => {
     let nextVerdict: Record<string, unknown> = { outcome: "silent_decided", disposition: "record", whyEvidence: "群内闲聊无需打扰", whyDelivery: "静默消化" };
     const fx = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-p2p3-rail-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: (req) => {
         const full = JSON.stringify(req);
@@ -703,6 +705,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       whyEvidence: "监控告警解除", whyDelivery: "影响下一步发布节奏",
     };
     const fx = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-r5-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: async (req) => {
         const full = JSON.stringify(req);
@@ -1456,6 +1459,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     let boardSchemaProps: Record<string, unknown> | undefined;
 
     const fx = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-r8-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: async (req) => {
         const full = JSON.stringify(req);
@@ -1764,6 +1768,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const wakeReplies = new Map<string, () => Promise<Record<string, unknown>> | Record<string, unknown>>();
 
     const fx = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-r9-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: async (req) => {
         const full = JSON.stringify(req);
@@ -2171,6 +2176,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const wakeReplies = new Map<string, () => Promise<Record<string, unknown>> | Record<string, unknown>>();
 
     const fx = await createHubFixture({
+      quietHours: false,
       prefix: "kulo-r10-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
       respond: async (req) => {
         const full = JSON.stringify(req);

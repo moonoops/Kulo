@@ -1,4 +1,5 @@
 import type * as P from "@kulo/protocol";
+import { executionCapabilities } from "./execution-capabilities.js";
 
 export interface CapabilityArbitrationResult {
   enabledMcpTools: string[];
@@ -86,22 +87,15 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
   enable("kulo_tool_output_read");
 
   // 2. Shared Capability Ports (Browser / Desktop / Android / Skill / Connections / Web / Present)
-  if (!input.host.browserEnabled) {
-    suppress("kulo_browser", "host_disabled");
-  } else if (input.nativeBrowser === true && input.posture === "federated_os") {
-    suppress("kulo_browser", "native_browser");
-  } else {
-    enable("kulo_browser");
+  for (const capability of executionCapabilities) {
+    if (!capability.mcp) continue;
+    const reason = capability.suppress?.(input);
+    if (reason) suppress(capability.mcp, reason);
+    else enable(capability.mcp);
   }
-
-  if (input.host.desktopEnabled) enable("kulo_desktop");
-  else suppress("kulo_desktop", "host_disabled");
 
   if (input.host.androidOnline) enable("kulo_android");
   else suppress("kulo_android", "android_offline");
-
-  if (input.host.hasSkills) enable("kulo_skill");
-  else suppress("kulo_skill", "no_skills");
 
   if (input.host.hasConnections) {
     enable("kulo_connections");
@@ -110,11 +104,6 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
     suppress("kulo_connections", "no_connections");
     if (!isMain) suppress("kulo_connection_use", "no_connections");
   }
-
-  const effectiveNativeWebSearch = input.nativeWebSearch === true
-    && !(isMain && input.posture === "isolated_brain" && input.kind !== "antigravity" && input.kind !== "hermes");
-  if (effectiveNativeWebSearch) suppress("kulo_web", "native_web_search");
-  else enable("kulo_web");
 
   if (isMain) enable("kulo_present");
   else suppress("kulo_present", "main_only");

@@ -212,6 +212,18 @@ export class RelayServer {
     this.#ing.retainRelayForPromotion(b.handle, () => { if (this.#active === b || this.#pending === b) void this.#stop(true); });
     return Promise.resolve();
   }
+  /** Release the port for another process while draining any clients that
+   * arrived between the last idle report and the retirement frame. */
+  async retireForStandby(): Promise<void> {
+    this.#closed = true;
+    this.#clearPending();
+    const b = this.#active;
+    if (!b) return this.#stop(false);
+    this.#active = undefined;
+    this.#release(b, true);
+    await this.#ing.stopAccepting(b.handle, true);
+    for (const bh of this.#draining.keys()) this.#endDrain(bh);
+  }
   close({ keepListening = false }: { keepListening?: boolean } = {}): Promise<void> { this.#closed = true; return this.#stop(keepListening); }
 
   async #stop(keep: boolean) {

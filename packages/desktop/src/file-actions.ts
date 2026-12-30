@@ -9,21 +9,74 @@ import {
   htmlArtifactBrowserDocument, htmlDiagramBrowserDocument, isHtmlArtifact,
 } from "@kulo/protocol";
 import { localHttpOrigin } from "./desktop-config.js";
-import { ensurePrivateDir, isTrustedFileActionSender, safeDesktopChmod, writeSecureFileAsync } from "./desktop-fs.js";
+import { ensurePrivateDir, hasDesktopForbiddenPosixPermissions, isTrustedFileActionSender, safeDesktopChmod, writeSecureFileAsync } from "./desktop-fs.js";
 
 export { isTrustedFileActionSender };
 export interface DesktopFileConnection { url: string; token: string }
 interface FileMeta { id: string; name: string; size: number; mimeType: string; kind: string; presentation?: "voice" | "diagram" }
-interface PreparedFile { metadata: FileMeta; bytes: Buffer; connection: DesktopFileConnection }
+interface PreparedFile { metadata: FileMeta; connection: DesktopFileConnection; read(etag?: string): Promise<Buffer | undefined> }
+interface OpenCopy { file: string; size: number; etag: string; digest: string }
 
 const ASSET_ID = /^att_[a-z0-9_]{6,48}$/;
 const DOC_EXTS = new Set(
-  ".ppt .pptx .odp .key .doc .docx .odt .rtf .pages .xls .xlsx .ods .numbers .csv .tsv .pdf .txt .md .markdown .log .json .jsonl .yaml .yml .xml .png .jpg .jpeg .webp .gif .bmp .tif .tiff .heic .mp3 .wav .m4a .aac .ogg .opus .flac .aiff .mp4 .webm .mov .mkv .zip".split(" "),
+  ".ppt .pptx .odp .key .doc .docx .odt .rtf .pages .xls .xlsx .ods .numbers .csv .tsv .pdf .txt .md .markdown .log .json .jsonl .yaml .yml .toml .xml .png .jpg .jpeg .webp .gif .bmp .tif .tiff .heic .avif .mp3 .wav .m4a .aac .ogg .opus .flac .aiff .mp4 .webm .mov .mkv .m4v .zip .7z .rar .tar .gz .tgz .xz .bz2".split(" "),
 );
 function fail(ok: unknown, msg: string): asserts ok { if (!ok) throw new Error(msg); }
 function sanitizeName(v: string) {
   const clean = v.replace(/[/\\\x00-\x1f\x7f<>:"|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, ""), ext = extname(clean);
-  return `${Array.from(clean.slice(0, clean.length - ext.length)).slice(0, 120).join("") || "file"}${ext.slice(0, 20)}`;
+  const suffix = Array.from(ext).slice(0, 20).join("");
+  const stem = Array.from(clean.slice(0, clean.length - ext.length)).slice(0, 120);
+  while (Buffer.byteLength(stem.join("") + suffix) > 255) stem.pop();
+  return (stem.join("") || "file") + suffix;
+}
+
+// Reveal can materialize files that are deliberately ineligible for Open.
+// Keep scripts, installers and shortcuts inert in the file manager, too.
+const ACTIVE_EXTS = new Set(
+  ".command .action .app .workflow .scpt .scptd .applescript .pkg .mpkg .dmg .sh .bash .zsh .fish .py .rb .pl .php .js .mjs .cjs .exe .msi .bat .com .cmd .ps1 .vbs .vbe .wsf .hta .scr .pif .lnk .url .webloc .website .scf .library-ms .desktop .appimage .jar".split(" "),
+);
+function displayName(m: FileMeta) {
+  const name = sanitizeName(m.name), ext = extname(name).toLowerCase();
+  const inertSuffix = ACTIVE_EXTS.has(ext) || ((ext === ".html" || ext === ".htm") && !isHtmlArtifact(m));
+  return inertSuffix ? sanitizeName(name + ".file") : name;
+}
+
+// Only hand an inert image or a sandboxed document to the OS. Save As always
+// reads the original asset, never this potentially edited display copy.
+function displayBytes(m: FileMeta, source: Buffer): Buffer {
+  if (isHtmlArtifact(m)) {
+    const diagram = m.presentation === "diagram";
+    const doc = (diagram ? htmlDiagramBrowserDocument : htmlArtifactBrowserDocument)(source.toString("utf8"), m.name);
+    // Local files have no HTTP headers. The iframe already applies sandbox,
+    // which is not a valid directive in a meta policy.
+    const policy = (diagram ? HTML_DIAGRAM_BROWSER_CSP : HTML_ARTIFACT_BROWSER_CSP).replace(/; sandbox[^;]*/, "");
+    fail(doc.includes("<head>"), "无法创建隔离预览。");
+    return Buffer.from(doc.replace("<head>", `<head><meta http-equiv="Content-Security-Policy" content="${policy}">`));
+  }
+  if (extname(sanitizeName(m.name)).toLowerCase() === ".svg") {
+    return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%"><image width="100%" height="100%" href="data:image/svg+xml;base64,${source.toString("base64")}"/></svg>`);
+  }
+  return source;
+}
+
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+async function unmodified(copy: OpenCopy) {
+  try {
+    const dir = await fs.lstat(dirname(copy.file));
+    if (!dir.isDirectory() || hasDesktopForbiddenPosixPermissions(dir)) return false;
+    const s = await fs.lstat(copy.file);
+    if (!s.isFile() || s.nlink !== 1 || s.size !== copy.size || hasDesktopForbiddenPosixPermissions(s)) return false;
+    if (process.platform !== "win32" && process.getuid && (s.uid !== process.getuid() || dir.uid !== process.getuid() || (s.mode & 0o111) !== 0)) return false;
+    const h = await fs.open(copy.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const hash = createHash("sha256");
+      for await (const chunk of h.createReadStream({ end: copy.size - 1, autoClose: false })) hash.update(chunk);
+      return hash.digest("hex") === copy.digest;
+    } finally { await h.close(); }
+  } catch (err) {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes((err as NodeJS.ErrnoException).code ?? "")) return false;
+    throw err;
+  }
 }
 async function readBounded(res: Response, limit: number) {
   fail(res.body, "文件读取失败。");
@@ -131,9 +184,12 @@ async function writeProtectedData(res: Response, target: string, key: boolean, c
 
 export function createDesktopFileActions(opts: {
   dataDir: string; connection(): DesktopFileConnection | undefined; fetch?: typeof fetch;
+  showItemInFolder(file: string): void;
   openPath(file: string): Promise<string>; openExternal(url: string): Promise<void>; chooseSavePath(name: string): Promise<string | undefined>;
 }) {
   const reqFn = opts.fetch ?? fetch, docs = new Map<string, { file: string; size: number; csp: string }>();
+  const copies = new Map<string, OpenCopy>();
+  let cacheConnection: DesktopFileConnection | undefined;
   const shutdown = new AbortController();
   let server: Server | undefined, previewOrigin: Promise<string> | undefined, closed = false;
   const assertConn = (c: DesktopFileConnection) => fail(!closed && opts.connection() === c, "后台连接已变化，请重试。");
@@ -144,9 +200,13 @@ export function createDesktopFileActions(opts: {
     fail(!closed && conn, "后台尚未就绪，请稍后重试。");
     const origin = localHttpOrigin(conn.url);
     fail(origin, "后台文件地址无效。");
-    const init: RequestInit = { headers: { Authorization: `Bearer ${conn.token}` }, redirect: "error", signal: AbortSignal.timeout(60_000) };
-    const fetchUp = async (suf: string, errMsg: string) => {
-      const r = await reqFn(new URL(`/api/uploads/${value}${suf}`, origin), init);
+    const fetchUp = async (suf: string, errMsg: string, etag?: string) => {
+      assertConn(conn);
+      const r = await reqFn(new URL(`/api/uploads/${value}${suf}`, origin), {
+        headers: { Authorization: `Bearer ${conn.token}`, ...(etag ? { "If-None-Match": etag } : {}) },
+        redirect: "error", signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(60_000)]),
+      });
+      if (etag && r.status === 304 && r.headers.get("etag") === etag) return r;
       fail(r.ok, r.status === 404 ? "文件已不可用。" : errMsg);
       return r;
     };
@@ -162,21 +222,47 @@ export function createDesktopFileActions(opts: {
       "文件信息无效。",
     );
     assertConn(conn);
-    const fileRes = await fetchUp("", "文件读取失败，请重试。"), len = fileRes.headers.get("content-length");
-    fail(len === null || (/^\d+$/.test(len) && Number(len) === m.size), "文件已变化，请重新加载。");
-    const bytes = await readBounded(fileRes, m.size);
-    fail(bytes.length === m.size, "文件读取中断，请重试。");
-    assertConn(conn);
-    return { metadata: m, bytes, connection: conn };
+    return { metadata: m, connection: conn, async read(etag) {
+      const fileRes = await fetchUp("", "文件读取失败，请重试。", etag);
+      assertConn(conn);
+      if (fileRes.status === 304) return undefined;
+      const len = fileRes.headers.get("content-length");
+      fail(len === null || (/^\d+$/.test(len) && Number(len) === m.size), "文件已变化，请重新加载。");
+      const bytes = await readBounded(fileRes, m.size);
+      fail(bytes.length === m.size, "文件读取中断，请重试。");
+      assertConn(conn);
+      return bytes;
+    } };
   }
-  async function cachedFile(file: PreparedFile, bytes = file.bytes) {
+  async function cachedFile(file: PreparedFile, browser: boolean): Promise<OpenCopy> {
+    const m = file.metadata;
+    if (cacheConnection !== file.connection) {
+      copies.clear();
+      docs.clear();
+      cacheConnection = file.connection;
+    }
     const root = join(opts.dataDir, "artifacts");
     await ensurePrivateDir(root, "文件缓存目录不可用。");
-    const dir = await fs.mkdtemp(join(root, `${file.metadata.id}-`));
+    const key = JSON.stringify([m.id, m.name, m.size, m.mimeType, m.presentation, browser]);
+    const prior = copies.get(key);
+    // Reauthorize via the Hub even on a hit. Its original-resource ETag is
+    // the quoted SHA-256 of the original, not the sandboxed display copy.
+    const data = await file.read(prior?.etag);
+    const received = data && digest(data);
+    if (prior && (!data || prior.etag === `"${received}"`) && await unmodified(prior)) return prior;
+    const source = data ?? await file.read();
+    fail(source, "文件读取失败，请重试。");
+    const hash = received ?? digest(source);
+    const bytes = displayBytes(m, source);
+    const dir = await fs.mkdtemp(join(root, `${m.id}-`));
     await safeDesktopChmod(dir, 0o700);
-    const target = join(dir, sanitizeName(file.metadata.name));
+    const target = join(dir, displayName(m));
     await fs.writeFile(target, bytes, { flag: "wx", mode: 0o600 });
-    return target;
+    assertConn(file.connection);
+    const copy = { file: target, size: bytes.length, etag: `"${hash}"`, digest: source === bytes ? hash : digest(bytes) };
+    copies.set(key, copy);
+    if (copies.size > 128) copies.delete(copies.keys().next().value!);
+    return copy;
   }
   function browserOrigin() {
     if (closed) return Promise.reject(new Error("文件预览已关闭。"));
@@ -184,7 +270,7 @@ export function createDesktopFileActions(opts: {
       const hostOf = () => { const a = server?.address(); return a && typeof a === "object" ? `127.0.0.1:${a.port}` : undefined; };
       server = createServer(async (req, res) => {
         const host = hostOf();
-        const html = req.url && host !== undefined && req.headers.host === host ? docs.get(req.url) : undefined;
+        const html = req.url && host !== undefined && req.headers.host === host && cacheConnection === opts.connection() ? docs.get(req.url) : undefined;
         if (!html || (req.method !== "GET" && req.method !== "HEAD")) { res.writeHead(404); res.end(); return; }
         let h: Awaited<ReturnType<typeof fs.open>> | undefined;
         try {
@@ -212,26 +298,40 @@ export function createDesktopFileActions(opts: {
     async openFile(id: unknown, target: unknown) {
       fail(target === "default" || target === "browser", "文件打开方式无效。");
       const file = await prepare(id), name = sanitizeName(file.metadata.name);
-      if (isHtmlArtifact(file.metadata)) {
+      const html = isHtmlArtifact(file.metadata), ext = extname(name).toLowerCase();
+      const svg = ext === ".svg" && file.metadata.mimeType === "image/svg+xml";
+      fail(html || (target === "default" && (svg || DOC_EXTS.has(ext))), "此文件请先另存为，再选择应用打开。");
+      const cached = await cachedFile(file, target === "browser");
+      assertConn(file.connection);
+      if (target === "browser") {
         const origin = await browserOrigin(), route = `/${randomBytes(24).toString("hex")}/${encodeURIComponent(name)}`;
         const diagram = file.metadata.presentation === "diagram";
-        const html = Buffer.from((diagram ? htmlDiagramBrowserDocument : htmlArtifactBrowserDocument)(file.bytes.toString("utf8"), file.metadata.name));
-        docs.set(route, { file: await cachedFile(file, html), size: html.length, csp: diagram ? HTML_DIAGRAM_BROWSER_CSP : HTML_ARTIFACT_BROWSER_CSP });
         assertConn(file.connection);
+        docs.set(route, { file: cached.file, size: cached.size, csp: diagram ? HTML_DIAGRAM_BROWSER_CSP : HTML_ARTIFACT_BROWSER_CSP });
+        if (docs.size > 128) docs.delete(docs.keys().next().value!);
         try { await opts.openExternal(`${origin}${route}`); } catch { docs.delete(route); throw new Error("无法打开浏览器，请检查系统默认浏览器。"); }
         return;
       }
-      fail(target !== "browser" && DOC_EXTS.has(extname(name).toLowerCase()), "此文件请先下载后打开。");
-      const cached = await cachedFile(file);
-      assertConn(file.connection);
-      fail(!(await opts.openPath(cached)), "无法打开文件，请检查系统默认应用。");
+      fail(!(await opts.openPath(cached.file)), "无法打开文件，请检查系统默认应用。");
+    },
+    async revealFile(id: unknown): Promise<void> {
+      const file = await prepare(id);
+      try {
+        const cached = await cachedFile(file, false);
+        assertConn(file.connection);
+        opts.showItemInFolder(cached.file);
+      } catch {
+        // Native errors can contain private paths. Keep them out of renderer IPC.
+        throw new Error("无法打开所在文件夹，请重试。");
+      }
     },
     async saveFile(id: unknown): Promise<"saved" | "canceled"> {
       const file = await prepare(id), target = await opts.chooseSavePath(sanitizeName(file.metadata.name));
       if (!target) return "canceled";
       fail(isAbsolute(target), "保存位置无效。");
-      assertConn(file.connection);
-      await writeSecureFileAsync(target, file.bytes, { prefix: "kulo-save", invalidTarget: "保存位置不是普通文件。", checkUid: false });
+      const bytes = await file.read();
+      fail(bytes, "文件读取失败，请重试。");
+      await writeSecureFileAsync(target, bytes, { prefix: "kulo-save", invalidTarget: "保存位置不是普通文件。", checkUid: false });
       return "saved";
     },
     async saveProtectedData(kind: unknown, version: unknown, rotate: unknown): Promise<"saved" | "canceled"> {
@@ -287,7 +387,7 @@ export function createDesktopFileActions(opts: {
     },
     async close() {
       shutdown.abort();
-      closed = true; docs.clear();
+      closed = true; docs.clear(); copies.clear(); cacheConnection = undefined;
       const cur = server; server = undefined;
       if (!cur) return;
       cur.closeAllConnections();

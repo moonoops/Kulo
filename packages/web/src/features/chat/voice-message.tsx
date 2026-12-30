@@ -5,7 +5,8 @@ import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { voiceApi } from "../voice/voice-api";
 import { useVoiceWorkspace } from "../voice/voice-context";
-import { DownloadLink, formatMediaTime, handleArrowSeek, MediaSlider, useMediaPlayback } from "./media-message";
+import { FileActions } from "./file-header";
+import { formatMediaTime, handleArrowSeek, MediaSlider, useMediaPlayback } from "./media-message";
 import { useClipboardCopy } from "./message-motion";
 import "../voice/voice.css";
 import "./voice-message.css";
@@ -111,7 +112,7 @@ export function VoiceMessage({ asset, conversationKey: convKey }: { asset: ChatA
                   label={tr("语音播放位置", "Voice playback position")} max={dur.seconds || 1} step={0.1}
                   value={Math.min(pb.time, dur.seconds || 1)} onChange={seek} disabled={!pb.loaded || !dur.seconds} className="kulo-voice-seek"
                 />
-                {source && <DownloadLink href={source} download={asset.name} className="kulo-voice-download" label={tr("下载语音", "Download voice message")} />}
+                {source && <FileActions asset={asset} saveOnly />}
                 {(voice?.snapshot?.asr.enabled || ts.text) && (
                   <Button size="sm" variant="ghost" isDisabled={ts.busy || (!ts.text && !voice?.connected)} onPress={() => void showTranscript()}>
                     {ts.busy && <Spinner size="sm" />}{tsBtn}
@@ -163,7 +164,7 @@ export function VoiceMessage({ asset, conversationKey: convKey }: { asset: ChatA
           {source && (
             <>
               <Button variant="ghost" size="sm" onPress={() => retry(true)}>{tr("重试", "Retry")}</Button>
-              <DownloadLink href={source} download={asset.name} className="kulo-voice-download" label={tr("下载", "Download")} />
+              <FileActions asset={asset} saveOnly />
             </>
           )}
         </div>

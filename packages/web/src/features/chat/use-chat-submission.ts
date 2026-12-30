@@ -110,7 +110,7 @@ export function deviceJoinFeedback(err: unknown, token?: string): { phase: JoinP
   if (err instanceof KuloApiError) {
     if (err.code === "local_tasks_running") return { phase: "conflict", message: hide(err.message) };
     if (err.code === "device_invitation_invalid") return { phase: "blocked", message: t("邀请已失效，请在主 Kulo 重新复制。", "This invitation is invalid or expired. Copy a new one from the host Kulo.") };
-    if (err.code === "device_host_unreachable") return { phase: "retry", message: t("连不上目标主机，请确认主 Kulo 在线后重试。", "The host is unreachable. Check that the host Kulo is online and retry.") };
+    if (err.code === "device_tls_error") return { phase: "blocked", message: hide(err.message) };
     if (err.code === "role_transition_unconfirmed") return { phase: "retry", message: hide(err.message), unconfirmed: true };
   }
   return {

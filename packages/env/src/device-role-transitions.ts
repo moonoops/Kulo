@@ -12,7 +12,7 @@ interface RoleRuntime {
 }
 interface CurrentPeer { config: DevicePeerConfig; isSameHub(): Promise<boolean> }
 
-const PUBLIC_CODES = new Set(["local_tasks_running", "device_invitation_invalid", "device_host_unreachable"]);
+const PUBLIC_CODES = new Set(["local_tasks_running", "device_invitation_invalid", "device_host_unreachable", "device_tls_error"]);
 const err409 = (m: string, code?: string) => Object.assign(new Error(m), { status: 409, ...(code && { code }) });
 const pubCode = (e: unknown) => { const c = (e as { code?: unknown })?.code; return typeof c === "string" && PUBLIC_CODES.has(c) ? c : undefined; };
 

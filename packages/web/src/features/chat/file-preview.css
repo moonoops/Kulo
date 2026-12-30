@@ -1,0 +1,69 @@
+@reference "../../kulo.css";
+
+.kulo-chat-artifact {
+  container-type: inline-size;
+  width: 100%; min-width: 0; gap: 0; padding: 0; overflow: hidden;
+  border: 1px solid var(--kulo-card-edge);
+  border-radius: var(--kulo-card-radius);
+  box-shadow: none;
+}
+.kulo-chat-artifact[data-compact="true"] { width: min(100%, 390px); }
+.kulo-artifact-inline-stage { min-width: 0; border-top: 1px solid var(--separator); }
+.kulo-artifact-live-preview, .kulo-image-paper {
+  color-scheme: only light;
+  --surface: color-mix(in srgb, CanvasText 1%, Canvas);
+  --foreground: CanvasText;
+  --background: var(--surface);
+  --surface-secondary: color-mix(in srgb, CanvasText 4%, Canvas);
+  --surface-tertiary: color-mix(in srgb, CanvasText 9%, Canvas);
+  --muted: color-mix(in srgb, CanvasText 62%, Canvas);
+  --border: color-mix(in srgb, CanvasText 15%, Canvas);
+  --separator: var(--border);
+  --segment: var(--surface);
+  --segment-foreground: var(--foreground);
+  --default: var(--surface-tertiary);
+  --default-foreground: var(--foreground);
+  --accent-soft-foreground: LinkText;
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-surface: var(--surface);
+  --color-surface-secondary: var(--surface-secondary);
+  color: var(--foreground); background: var(--surface);
+}
+:is(.kulo-artifact-live-preview, .kulo-image-paper)[data-paper="dark"] { color-scheme: only dark; }
+.kulo-artifact-live-preview[data-paper="dark"] .kulo-chat-code-token { color: var(--code-token-dark, var(--foreground)); }
+.kulo-artifact-live-preview[data-paper="light"] .kulo-chat-code-token { color: var(--code-token-light, var(--foreground)); }
+.kulo-artifact-live-preview {
+  @apply scrollbar;
+  position: relative; width: 100%; min-width: 0;
+  max-height: var(--kulo-reading-limit, min(60dvh, 560px)); overflow: auto;
+}
+.kulo-artifact-live-preview[data-reading="expanded"] { max-height: var(--kulo-reading-height); }
+.kulo-artifact-live-preview:is([data-kind="xlsx"], [data-kind="csv"], [data-kind="pdf"], [data-kind="pptx"], :has(> [data-paged])) {
+  display: flex; flex-direction: column; max-height: min(68dvh, 680px); overflow: hidden;
+}
+.kulo-artifact-live-preview[data-kind="html"] { overflow: hidden; }
+.kulo-artifact-frame { display: block; width: 100%; height: var(--kulo-reading-height, min(60dvh, 560px)); max-height: inherit; border: 0; color-scheme: inherit; background: Canvas; }
+.kulo-artifact-live-preview > :is(.kulo-artifact-text, .kulo-docx-preview) { zoom: var(--kulo-file-zoom, 1); }
+.kulo-artifact-svg { display: block; width: calc(100% * var(--kulo-file-zoom, 1)); max-width: none; height: auto; margin: auto; }
+.kulo-artifact-feedback {
+  display: flex; align-items: center; justify-content: center; gap: var(--kulo-control-gap);
+  min-height: 56px; padding: var(--kulo-space-3);
+  font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); color: var(--muted);
+}
+.kulo-artifact-frame + .kulo-artifact-feedback { position: absolute; inset: 0; background: var(--surface); }
+.kulo-artifact-large-stage, .kulo-artifact-large-stage > .kulo-artifact-live-preview[data-kind] { width: 100%; height: 100%; min-height: 0; max-height: none; }
+.kulo-artifact-large-stage .kulo-artifact-frame { height: 100%; }
+.kulo-artifact-collapsed { display: flex; justify-content: center; border-top: 1px solid var(--separator); }
+.kulo-artifact-collapse-icon { transform: rotate(0); }
+.kulo-artifact-collapsed [aria-expanded="true"] .kulo-artifact-collapse-icon { transform: rotate(180deg); }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .kulo-artifact-inline-stage [data-foldable] { transition: max-height 210ms cubic-bezier(.2,.7,.2,1); }
+  :root:not([data-reduce-motion="true"]) .kulo-artifact-collapse-icon { transition: transform 180ms ease; }
+}
+@media (pointer: coarse) {
+  .kulo-artifact-collapsed .button, .kulo-artifact-feedback .button { min-height: 44px; min-width: 44px; }
+}
+
+.kulo-chat-artifact[data-kind="image"] { width: min(100%, 420px); }
+.kulo-file-dialog .modal__heading { min-width: 0; max-width: 100%; }

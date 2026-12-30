@@ -10,7 +10,7 @@ describe("personal Hub read positions", () => {
   it("shares visible progress while a group is busy and only notifies for the later answer", async () => {
     const gate = createGate();
     let turns = 0;
-    const f = await createHubFixture({ http: true, respond: async (_, context) => {
+    const f = await createHubFixture({ quietHours: false, http: true, respond: async (_, context) => {
       if (context.role === "ambient") return "test";
       if (++turns === 1) return fauxAssistantMessage([
         fauxText("checking"), fauxToolCall("kulo_status", { action: "environment" }),

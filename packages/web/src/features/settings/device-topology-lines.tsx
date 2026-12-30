@@ -29,7 +29,11 @@ function plotLinks(svg: SVGSVGElement, plot: HTMLElement) {
         const dir = Math.sign(to.cy - y);
         const r = Math.min(15, Math.abs(to.cy - y) / 2);
         const start = stacked ? "M" + x + " " + y : "M" + from.right + " " + y + " H" + x;
-        d = start + " V" + (to.cy - r * dir) + " Q" + x + " " + to.cy + " " + (x + r) + " " + to.cy + " H" + to.x;
+        d = start + " V" + (to.cy - r * dir) + " Q" + x + " " + to.cy + " " + (x + r) + " " + to.cy;
+        // Split only the final leg. The trunk can also carry ordinary devices.
+        d += target.hasAttribute("data-sync")
+          ? ` l4 -2 H${to.x} M${x + r} ${to.cy} l4 2 H${to.x}`
+          : " H" + to.x;
       } else if (targets.length === 1) {
         d = "M" + to.cx + " " + from.bottom + " V" + to.y;
       } else {
@@ -64,7 +68,7 @@ export function TopologyLines() {
     const observer = new MutationObserver((mutations) => {
       if (mutations.some((m) => m.target !== svg && !svg.contains(m.target))) bind();
     });
-    observer.observe(plot, { childList: true, subtree: true, attributeFilter: ["data-active", "data-connected"] });
+    observer.observe(plot, { childList: true, subtree: true, attributeFilter: ["data-active", "data-connected", "data-sync"] });
     return () => { observer.disconnect(); resize.disconnect(); };
   }, []);
   return <svg ref={ref} className="kulo-topology-lines" aria-hidden="true">

@@ -15,7 +15,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { isExternalAgentRequest } from "../packages/env/src/external-agents.js";
 import { createCodexHubFixture } from "./helpers/acp-harness.js";
 import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
-import { allToolResultsText, collectContextTools, createHubFixture, extractSystemText, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
+import { allToolResultsText, collectContextTools, createHubFixture, disableQuietHours, extractSystemText, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const owner = vi.hoisted(() => vi.fn(async (_review: { diff: string; scope: { operation: string; sourceDigest: string } }) => true));
@@ -358,6 +358,7 @@ describe("background access and intake", () => {
 
   it("rejects impersonated sources, surfaces storage exhaustion once and never acknowledges unwritten events", async () => {
     const { hub } = await fixture();
+    await disableQuietHours(hub);
     const onNotification = vi.fn();
     hub.subscribe({ onNotification });
     const full = Object.assign(Error("disk full"), { code: "SQLITE_FULL" });

@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
+import { Component, Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
 import { Button, Input } from "@heroui/react";
 import {
   getMessageParts, messagePartFallback, type ChatAttachment, type ChatDisplayItem,
@@ -18,7 +18,7 @@ import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import { CodeBlock } from "./code-block";
 import { MemberEffortMenu } from "./effort-menu";
 import { MediaMessage } from "./media-message";
-import { formatMessageTime, MessageActions, MessageReply } from "./message-actions";
+import { formatMessageTime, MessageActions, MessageReply, type WrapBubble } from "./message-actions";
 import { MessageSources } from "./message-sources";
 import { deviceInvitationCopies, type IssuedInvitation } from "./use-chat-submission";
 import { ContentPresence } from "./message-motion";
@@ -109,8 +109,8 @@ function ResolvedAssets({ parts, conversationKey, onPreviewImage, role }: {
   const fallbackByAsset = new Map(parts.filter((p) => p.fallbackText).map((p) => [p.assetId, p.fallbackText!]));
   return (
     <>
-      {parts[0]?.type === "image" ? <AssetImageGallery assets={assets} onPreviewImage={onPreviewImage} /> : assets.map((asset) => (
-        role === "user" && asset.kind === "audio" && asset.presentation === "voice"
+      {parts[0]?.type === "image" ? <AssetImageGallery compact={role === "user"} assets={assets} onPreviewImage={onPreviewImage} /> : assets.map((asset) => (
+        asset.kind === "audio" && asset.presentation === "voice"
           ? <VoiceMessage key={asset.id} asset={asset} conversationKey={conversationKey} />
           : <MediaMessage key={asset.id} asset={asset} conversationKey={conversationKey} onPreviewImage={onPreviewImage} defaultExpanded={role !== "user"} compact={role === "user"} fallbackText={fallbackByAsset.get(asset.id)} />
       ))}
@@ -153,16 +153,20 @@ function MentionedText({ text, mentions, readOnly }: { text: string; mentions: N
   return nodes;
 }
 
-export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, bubbleSender, bubbleTime, deliveryFailure }: {
-  bubbleSender?: ReactNode; bubbleTime?: ReactNode; deliveryFailure?: ReactNode;
-  item: ChatDisplayItem; readOnly?: boolean; workspaceGroup?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
+export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, wrapBubble, bubbleSender, bubbleTime, deliveryFailure }: {
+  bubbleSender?: ReactNode; bubbleTime?: ReactNode; deliveryFailure?: ReactNode; wrapBubble?: WrapBubble;
+  item: ChatDisplayItem & { mergedMessageIds?: readonly number[] }; readOnly?: boolean; workspaceGroup?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
   renderUiPart?: (part: Extract<MessagePart, { type: "ui" }>) => ReactNode;
   renderMcpAppPart?: (part: Extract<MessagePart, { type: "mcp-app" }>) => ReactNode;
   renderDeviceInvitation?: (part: Extract<MessagePart, { type: "device-invitation" }>) => ReactNode;
   conversationKey?: string; animateEntry?: boolean; onNavigateReply?: (messageId: number) => void; bubbleMode?: boolean;
 }) {
   useI18n();
-  const groups = useMemo(() => groupMessageParts(stableUserParts(item, getMessageParts(item))), [item.id, item.role, item.requestId, item.text, item.parts, item.attachments]);
+  const groups = useMemo(() => {
+    const grouped = groupMessageParts(stableUserParts(item, getMessageParts(item)));
+    if (!bubbleMode || item.role !== "assistant") return grouped;
+    return grouped.filter(({ parts: [part] }) => part?.type !== "markdown" || part.text.trim());
+  }, [bubbleMode, item.id, item.role, item.requestId, item.text, item.parts, item.attachments]);
   const scope = `${conversationKey ?? ""}:${item.role === "user" && item.requestId ? `request:${item.requestId}` : item.id}`;
   const toRows = (enter: boolean): ContentRow[] => groups.map((group) => ({ group, present: true, animateEntry: enter }));
   const [snap, setSnap] = useState(() => ({ scope, rows: toRows(animateEntry) }));
@@ -170,32 +174,17 @@ export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage,
   const [highlightedSourceUrl, setHighlightedSourceUrl] = useState<string | undefined>();
   const sources = item.role === "assistant" && item.sources?.length ? item.sources : undefined;
   const rows = snap.scope === scope ? snap.rows : toRows(false);
+  const inlineTime = !sources && item.sourceDeviceKind !== "watchos" && bubbleTime;
 
-  const renderGroup = (group: ContentGroup) => {
+  const renderPart = (group: ContentGroup) => {
     const part = group.parts[0]!;
-    const last = group === groups.at(-1) && !sources && item.sourceDeviceKind !== "watchos";
     if (part.type === "markdown") {
       if (item.role === "user") return (
         <div className="mc-user-message kulo-chat-user-text">
           {workspaceGroup && item.workspaceMentions?.length && part.text === item.text
-            ? <MentionedText text={part.text} mentions={item.workspaceMentions} readOnly={readOnly} /> : part.text}{last && bubbleTime}
+            ? <MentionedText text={part.text} mentions={item.workspaceMentions} readOnly={readOnly} /> : part.text}{group === groups.at(-1) && inlineTime}
         </div>
       );
-      if (bubbleMode && item.role === "assistant") {
-        const segments = splitBubbleMarkdownSegments(part.text);
-        if (!segments.length) return null;
-        return (
-          <div className="kulo-chat-bubble-stack">
-            {segments.map((seg, idx) => (
-              <div key={`${part.partId}:seg:${idx}`} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
-                {group === groups[0] && idx === 0 && !item.replyTo && bubbleSender}
-                <KuloMarkdown text={seg.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />
-                {last && idx === segments.length - 1 && seg.kind === "prose" && bubbleTime}
-              </div>
-            ))}
-          </div>
-        );
-      }
       return <KuloMarkdown text={part.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />;
     }
     if (part.type === "code") return <CodeBlock code={part.code} language={part.language} fileName={part.fileName} />;
@@ -205,14 +194,46 @@ export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage,
     return <ResolvedAssets parts={group.parts as AssetPart[]} conversationKey={conversationKey} onPreviewImage={onPreviewImage} role={item.role} />;
   };
 
+  const renderBlock: WrapBubble = (node, text, last) => {
+    const content = <ContentBoundary fallback={text}>{node}</ContentBoundary>;
+    return wrapBubble ? wrapBubble(content, text, last) : content;
+  };
+
+  const renderGroup = (group: ContentGroup) => {
+    const part = group.parts[0]!;
+    const lastGroup = group === groups.at(-1);
+    if (!bubbleMode || item.role !== "assistant" || part.type !== "markdown") {
+      return renderBlock(renderPart(group), group.parts.map(messagePartFallback).filter(Boolean).join("\n\n"), lastGroup);
+    }
+    const segments = splitBubbleMarkdownSegments(part.text);
+    if (!segments.length) return null;
+    return (
+      <div className="kulo-chat-bubble-stack">
+        {segments.map((seg, idx) => {
+          const last = lastGroup && idx === segments.length - 1;
+          const content = (
+            <div className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
+              {group === groups[0] && idx === 0 && !item.replyTo && bubbleSender}
+              <KuloMarkdown text={seg.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />
+              {last && seg.kind === "prose" && inlineTime}
+            </div>
+          );
+          return <Fragment key={idx}>{renderBlock(content, seg.text, last)}</Fragment>;
+        })}
+      </div>
+    );
+  };
+
   return (
     <div className="kulo-chat-content" data-role={item.role}>
       {(item.replyTo || groups[0]?.parts[0]?.type !== "markdown") && bubbleSender}
       {item.replyTo && <MessageReply reply={item.replyTo} onNavigateReply={onNavigateReply} />}
       {rows.map((row) => (
-        <ContentPresence key={row.group.id} present={row.present} animateEntry={row.animateEntry} onExited={() => setSnap((prev) => ({ ...prev, rows: prev.rows.filter((c) => c.group.id !== row.group.id || c.present) }))}>
+        <ContentPresence key={row.group.id} present={row.present} animateEntry={row.animateEntry}
+          mergedReplyIds={item.role === "assistant" && row.group === groups.at(-1) ? item.mergedMessageIds : undefined}
+          onExited={() => setSnap((prev) => ({ ...prev, rows: prev.rows.filter((c) => c.group.id !== row.group.id || c.present) }))}>
           {row.group === groups.at(-1) && deliveryFailure}
-          <ContentBoundary fallback={row.group.parts.map(messagePartFallback).join("\n\n")}>{renderGroup(row.group)}</ContentBoundary>
+          {renderGroup(row.group)}
         </ContentPresence>
       ))}
       {item.role === "user" && item.sourceDeviceKind === "watchos" && <WatchMessageSourceBadge />}
@@ -311,19 +332,20 @@ export function ConnectedMessageContent({ connected = true, readOnly, conversati
   onReply?: (reply: ChatReplyReference) => void; onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply?: (messageId: number) => void;
 }) {
   const stamp = bubbleMode && !contentOnly && !trailingContent && !hasNextSame && formatMessageTime(rest.item.createdAt);
-  const content = (
+  const content = (wrapBubble?: WrapBubble) => <>
     <MessageContent
-      {...rest} readOnly={readOnly} conversationKey={conversationKey} bubbleMode={bubbleMode}
+      {...rest} readOnly={readOnly} conversationKey={conversationKey} bubbleMode={bubbleMode} wrapBubble={wrapBubble}
       bubbleTime={stamp && <BubbleTime label={stamp.label} />}
       renderDeviceInvitation={readOnly ? undefined : (p) => <DeviceInvitationCopy key={`${deliveryScope ?? ""}:${conversationKey}:${p.hubId}`} hubId={p.hubId} hubName={p.hubName} partId={p.partId} connected={connected} deliveryScope={deliveryScope} />}
       renderUiPart={(p) => <ConnectedCard part={p} readOnly={readOnly} connected={connected} conversationKey={conversationKey} onPreviewImage={rest.onPreviewImage} onAdjust={onAdjust} />}
       renderMcpAppPart={readOnly ? undefined : (p) => <McpAppFrame key={p.partId} partId={p.partId} mcpApp={p.mcpApp} fallbackText={p.fallbackText} connected={connected} conversationKey={conversationKey} />}
     />
-  );
-  return contentOnly ? <>{content}{trailingContent}</> : (
+    {trailingContent}
+  </>;
+  return contentOnly ? content() : (
     <MessageActions item={rest.item} bubbleName={bubbleMode ? bubbleName : undefined}
       onReply={readOnly ? undefined : onReply} onSideQuestion={readOnly ? undefined : onSideQuestion} showFooter={!trailingContent}>
-      {content}{trailingContent}
+      {bubbleMode ? content : content()}
     </MessageActions>
   );
 }

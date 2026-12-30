@@ -92,6 +92,8 @@ export interface MainBrainScheduleTurn {
 export interface MainBrainCapabilitySource {
   progressEvidence?: import("./work-progress-evidence.js").ProgressEvidence;
   relayRequestId?: string;
+  enabledTools?: readonly string[];
+  scopedTools?: readonly string[];
   assistant?: TopicAssistant;
   conversationId: number;
   topicId: string;

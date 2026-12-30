@@ -15,7 +15,7 @@ function actions(req: typeof fetch, url = "http://127.0.0.1:3789", dataDir = use
   const chooseSavePath = vi.fn<(name: string) => Promise<string | undefined>>();
   const svc = createDesktopFileActions({
     dataDir, connection: () => conn, fetch: req, chooseSavePath,
-    openPath: async () => "", openExternal: async () => {},
+    openPath: async () => "", openExternal: async () => {}, showItemInFolder: vi.fn(),
   });
   registerCleanup(() => svc.close());
   return { chooseSavePath, save: svc.saveProtectedData, swap: () => { conn = { ...conn }; }, dataDir };

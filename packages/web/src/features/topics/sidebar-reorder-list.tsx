@@ -22,6 +22,7 @@ export function SidebarReorderList({ label, className, rows, onReorder, emptySta
   const { t } = useI18n();
   const source = useRef("");
   const allowDrag = useRef(false);
+  const [pointerDragFocus, setPointerDragFocus] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const { canMove, gapFor } = sidebarDropSlots(rows);
   const { dragAndDropHooks } = useDragAndDrop({
@@ -42,13 +43,20 @@ export function SidebarReorderList({ label, className, rows, onReorder, emptySta
     renderDropIndicator: target => <DropIndicator target={target} className="kulo-sidebar-drop" />,
   });
 
-  return <nav aria-label={label} className={className}
+  // GridList restores keyboard-style focus even after a native pointer drop.
+  // Reordering can briefly blur the moved button before dragend.
+  return <nav aria-label={label} className={className} data-pointer-drag-focus={pointerDragFocus || undefined}
     onFocusCapture={event => setRenaming(event.target.matches(".kulo-topic-rename"))}
+    onBlurCapture={() => { if (!source.current) setPointerDragFocus(false); }}
+    onKeyDownCapture={() => setPointerDragFocus(false)}
     onPointerDownCapture={event => {
       allowDrag.current = event.target instanceof Element &&
         !!event.target.closest("[data-movable] :is(.kulo-topic-select, .kulo-personal-bot-select)");
     }}
-    onDragStartCapture={event => { if (!allowDrag.current) event.preventDefault(); }}>
+    onDragStartCapture={event => {
+      if (!allowDrag.current) event.preventDefault();
+      else setPointerDragFocus(true);
+    }}>
     {!rows.length ? emptyState : (
       <GridList aria-label={label} className="kulo-sidebar-order" keyboardNavigationBehavior={renaming ? "tab" : "arrow"}
         selectionMode="none" dragAndDropHooks={dragAndDropHooks}>

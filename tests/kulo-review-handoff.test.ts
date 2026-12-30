@@ -17,7 +17,7 @@ const silent = { outcome: "silent_decided", disposition: "record", whyEvidence: 
 const owner = { outcome: "prepared", disposition: "wake_owner", whyEvidence: "尚未完成", whyDelivery: "请已有负责人继续" };
 async function setup(...answers: object[]) {
   const calls: string[] = [];
-  const { hub } = await createHubFixture({ provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+  const { hub } = await createHubFixture({ quietHours: false, provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
     respond: req => { calls.push(JSON.stringify(req)); return textTurn(JSON.stringify(answers.shift() ?? silent)); } });
   vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
   await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
