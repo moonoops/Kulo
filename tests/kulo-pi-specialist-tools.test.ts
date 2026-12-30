@@ -29,6 +29,7 @@ import { digest, planSourceCandidate } from "../scripts/evolver/source-candidate
 import { baseline } from "./helpers/evolver-delivery-guidance.js";
 import { scriptedDelivery } from "./helpers/scripted-delivery.js";
 import { useTempDir, waitFor, writeTree } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 async function fixture(withWebSource = false) {
   const capture = vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler");
@@ -59,9 +60,9 @@ async function fixture(withWebSource = false) {
   const plan = await pin("orchestrator"), review = await pin("evolver");
   let current: MockExternalRunHelpers | undefined;
   installMockExternalWorker(hub, { kind: "pi", confirmSelectedModel: true, onRun: run => { current = run; } });
-  const ask = async (topicId: string, text: string, attachments?: ChatAttachment[]) => {
+  const ask = async (topicId: string, text: string, attachments?: ChatAttachment[], selected?: typeof review) => {
     current = undefined;
-    await hub.sendUserMessage(text, { topicId, ...(attachments && { attachments, principalId: "local" }) });
+    await hub.sendUserMessage(text, { topicId, ...selected && picked(text, selected), ...(attachments && { attachments, principalId: "local" }) });
     const active = await waitFor(() => current, 4000);
     const { taskId, requestId, mainBrain, runEpoch } = active.req;
     const { conversationId, turnToken } = mainBrain!;
@@ -578,7 +579,7 @@ describe("Pi specialist private tools", () => {
     expect(prepare).toHaveBeenCalledTimes(1);
     await query.finish();
     const group = await legacyPlanTopic(hub, "讨论草稿", [plan.id, review.id]);
-    const g = await ask(group.id, "@Evolver 说说刚才的方案");
+    const g = await ask(group.id, "@Evolver 说说刚才的方案", undefined, review);
     expect(g.tools).not.toContain("kulo_customization");
     await expect(g.call("kulo_customization", input)).rejects.toMatchObject({ code: "workspace_scope_denied" });
     await expect(g.call("kulo_customization", { action: "trial", request: JSON.stringify({ asset_id: "fixture", cases: [1] }) }))
@@ -622,7 +623,7 @@ describe("Pi specialist private tools", () => {
     await e.finish();
     await expect(e.call("kulo_evolve", { action: "status" })).rejects.toThrow();
     const group = await legacyPlanTopic(hub, "复盘讨论", [plan.id, review.id]);
-    const g = await ask(group.id, "@Evolver 帮我检查分拣记录");
+    const g = await ask(group.id, "@Evolver 帮我检查分拣记录", undefined, review);
     expect(g.tools).not.toContain("kulo_evolve");
     expect(g.tools).not.toContain("kulo_service");
     await expect(g.call("kulo_evolve", { action: "status" })).rejects.toMatchObject({ code: "workspace_scope_denied" });

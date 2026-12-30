@@ -5,11 +5,12 @@ import { describe, expect, it } from "vitest";
 import { chatWorkspaceMentions } from "../packages/hub/src/chat-submissions.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { readWorkspaceRequest, verifyWorkspaceReferences } from "../packages/hub/src/workspace-assignment-intent.js";
+import { readWorkspaceRequest } from "../packages/hub/src/workspace-assignment-intent.js";
 import { readWorkspaceAuthor, workspaceAuthor } from "../packages/hub/src/workspace-context.js";
 import { createHubFixture, sendAndWait, waitForTopicSettled, type HubFixture } from "./helpers/hub-harness.js";
 import { installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 const draft = (name: string) => ({ name, memory: "", instructions: "" });
 const models = [{ id: "test-model", reasoning: true }];
@@ -36,9 +37,9 @@ describe("chat records the effort and addressees selected for this turn", () => 
       mentions: [{ id: "*", name: "all", start: 0, end: 4 }],
     } }, "@all")).toBeUndefined();
     const text = "📦 @Cafe\u0301 请回答", cafe = { id: "helper", name: "Café" };
-    const parsed = readWorkspaceRequest(text, [cafe]);
+    expect(readWorkspaceRequest(text, [cafe]).mentions).toEqual([]);
     const workspaceMentions = [{ ...cafe, start: text.indexOf("@"), end: text.indexOf(" 请回答") }];
-    verifyWorkspaceReferences({ workspaceMentions }, 1, parsed);
+    const parsed = readWorkspaceRequest(text, [cafe], workspaceMentions);
     expect(chatWorkspaceMentions({ workspaceGroup: true, workspaceAssignment: parsed }, text)).toEqual(workspaceMentions);
   });
 
@@ -65,7 +66,7 @@ describe("chat records the effort and addressees selected for this turn", () => 
       id, name, start: text.indexOf(token), end: text.indexOf(token) + token.length,
     });
     const mentions = [mention(a, "＠CODER"), mention(b, "@Designer")];
-    const opts = { topicId: item.id, requestId: "group-opinions", workspaceMentions: [mentions[1]!] };
+    const opts = { topicId: item.id, requestId: "group-opinions", workspaceMentions: mentions };
     try {
       await hub.sendUserMessage(text, opts);
       await waitFor(() => calls.length >= 1);
@@ -89,12 +90,14 @@ describe("chat records the effort and addressees selected for this turn", () => 
       { id: a.id, thinkingLevelOverride: "high" }, { id: b.id, thinkingLevelOverride: "low" },
     ];
     expect(replies(initial.messages)).toMatchObject(independent ? expected.reverse() : expected);
-    await sendAndWait(hub, "@所有人 各自说说意见", { topicId: item.id });
+    const everyone = "@Coder @Designer @Kulo 请共同讨论方案。";
+    const selected = picked(everyone, a, b, mainMember);
+    await sendAndWait(hub, everyone, { topicId: item.id, ...selected });
     const next = await waitForTopicSettled(hub, item.id, v => replies(v.messages).length === 5);
     expect(calls).toEqual(["high", "low", undefined, "medium", undefined]);
     expect(replies(next.messages)[2]).not.toHaveProperty("thinkingLevelOverride");
     expect(replies(next.messages)[3]).toMatchObject({ id: b.id, thinkingLevelOverride: "medium" });
-    expect(next.messages.find(m => m.text.startsWith("@所有人"))).not.toHaveProperty("workspaceMentions");
+    expect(next.messages.find(m => m.text === everyone)?.workspaceMentions).toEqual(selected.workspaceMentions);
     await ws.saveAgent({ ...a, name: "Editor" });
     await hub.sendUserMessage(text, opts);
     const history = await hub.getTopicHistory(item.id, before(next.messages));
@@ -147,7 +150,8 @@ describe("chat records the effort and addressees selected for this turn", () => 
     const executions: MockExternalRunHelpers[] = [];
     installMockExternalWorker(hub, { kind: "pi", confirmSelectedModel: true, onRun: h => { executions.push(h); } });
     await setLevel(hub, group.id, member.id, "low");
-    await hub.sendUserMessage("@Coder 第一条", { topicId: group.id });
+    const send = (text: string) => hub.sendUserMessage(text, { topicId: group.id, ...picked(text, member) });
+    await send("@Coder 第一条");
     const first = await waitFor(() => executions[0]);
     expect(first.req.thinkingLevel).toBe("low");
     await setLevel(hub, group.id, member.id, "high");
@@ -155,7 +159,7 @@ describe("chat records the effort and addressees selected for this turn", () => 
     first.emitText("第一条答复");
     first.finish();
     await waitForTopicSettled(hub, group.id);
-    await hub.sendUserMessage("@Coder 第二条", { topicId: group.id });
+    await send("@Coder 第二条");
     const second = await waitFor(() => executions[1]);
     expect(second.req.thinkingLevel).toBe("high");
     await setLevel(hub, group.id, member.id, null);

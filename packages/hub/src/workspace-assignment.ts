@@ -139,7 +139,7 @@ function policyFor(st: State, cid: number, source: Source, actor?: string): Poli
   if (!actor || (snap && !snap.recipients.includes(actor))) return blocked("原消息所属成员已改变，请重新确认。");
   const text = source.text ?? "";
   if (greetingOnly(text)) return blocked("这是问候，直接回复，不派工。");
-  const parsed = snap ? undefined : readWorkspaceRequest(text, Object.values(st.workspaceAgents ?? {}), false);
+  const parsed = snap ? undefined : readWorkspaceRequest(text, Object.values(st.workspaceAgents ?? {}));
   // A question sent to a specific running ticket can refine its deliverable.
   // It cannot create work, restart a settled task or change the recipient.
   if (asRecord(source.data)?.workspaceAnswer || (parsed && (parsed.revoking || parsed.memory || parsed.missing ||
@@ -270,7 +270,7 @@ export function prepareWorkspaceAssignment(st: State, cid: number, req: Workspac
   return compact({ snapshot, names, changes, intent, note, specialistBindings: bindings.length ? bindings : undefined });
 }
 
-// A direct @all handoff uses the previous speaker's own ticket. A Kulo
+// An ordered group handoff uses the previous speaker's own ticket. A Kulo
 // delegation or another conversation's work cannot satisfy that dependency.
 export function orderedWorkspaceTickets(st: State, source: EntryRecord, cursor: number, speakerId: string) {
   const snap = readSnapshot(source.data);

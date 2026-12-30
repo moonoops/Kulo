@@ -36,6 +36,40 @@ it.each([
 });
 
 describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
+  it("keeps literal @ text separate from a chosen addressee across iOS and Android sends, retries and snapshots", async () => {
+    const f = await openWatchTestHub();
+    registerCleanup(f.close);
+    const a = await f.hub.collaboration.saveAgent({ name: "Astra", instructions: "", memory: "" });
+    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id], adminId: "kulo" });
+    const content = "📩 后面没有再@你了。@Astra 和 @Astra";
+    const selected = [{ id: a.id, name: a.name, start: content.lastIndexOf("@"), end: content.length }];
+    const android = await f.pairAndroid();
+    const command = (body: object, token: string) => f.request("/api/client/commands", "POST", body, token);
+    for (const [sourceDeviceKind, origin, peer] of [["ios", f.phone, android], ["android", android, f.phone]] as const) {
+      for (const kind of ["private", "typed", "picked"] as const) {
+        const topicId = kind === "private" ? "root" : group.id;
+        const requestId = sourceDeviceKind + "-" + kind;
+        const message = { type: "chat.send", topicId, requestId, content,
+          expectedWorkspaceRevision: topicId === group.id ? group.collaboration!.revision : undefined,
+          workspaceMentions: kind === "picked" ? selected : undefined };
+        const submitted = await command(message, origin.clientToken);
+        expect(submitted.status, JSON.parse(submitted.data).code).toBe(200);
+        const replay = await command(message, origin.clientToken);
+        expect(JSON.parse(replay.data).ack).toMatchObject({ deduplicated: true });
+        if (kind === "typed") {
+          const changed = await command({ ...message, workspaceMentions: selected }, origin.clientToken);
+          expect(JSON.parse(changed.data).code).toBe("request_intent_conflict");
+        }
+        await waitForTopicSettled(f.hub, topicId, v => v.messages.at(-2)?.requestId === requestId && v.messages.at(-1)?.role === "assistant");
+        const sync = await command({ type: "topic.select", topicId, requestId: "sync-" + requestId }, peer.clientToken);
+        const rows = JSON.parse(sync.data).snapshot.messages;
+        expect(rows.at(-2)).toMatchObject({ role: "user", requestId, sourceDeviceKind, text: content });
+        expect(rows.at(-2).workspaceMentions).toEqual(message.workspaceMentions);
+        if (topicId === group.id) expect(rows.at(-1).author.id).toBe(kind === "picked" ? a.id : "kulo");
+      }
+    }
+  }, 20_000);
+
   it("honors a phone's forget request on the second reader, the next model request and pending shares", async () => {
     const f = await openWatchTestHub();
     registerCleanup(f.close);
@@ -207,7 +241,7 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
     const f = await openWatchTestHub();
     registerCleanup(f.close);
     const a = await f.hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: null });
-    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id] });
+    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id], adminId: a.id });
     const command = async (body: object) => {
       const response = await f.request("/api/client/commands", "POST", body);
       expect(response.status, JSON.parse(response.data).code).toBe(200);
@@ -217,11 +251,12 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
       const { snapshot } = await command({ type: "topic.select", topicId, requestId: "select-" + topicId });
       expect(snapshot.activeTopicId).toBe(topicId);
       const requestId = "watch-" + topicId;
-      await command({ type: "chat.send", topicId, requestId, content: "@Coder check the layout",
+      await command({ type: "chat.send", topicId, requestId, content: "@Kulo check the layout",
         expectedConversationId: snapshot.activeConversationId });
       await vi.waitFor(async () => {
         const view = await f.hub.getTopicView(topicId);
         expect(view.messages).toContainEqual(expect.objectContaining({ role: "user", sourceDeviceKind: "watchos", requestId }));
+        expect(view.messages.find(m => m.requestId === requestId)?.workspaceMentions).toBeUndefined();
         expect(view.messages).toContainEqual(expect.objectContaining({
           role: "assistant", author: expect.objectContaining({ id: a.id, name: "Coder" }),
         }));

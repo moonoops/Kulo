@@ -33,7 +33,7 @@ export async function workspaceQuestion(
   tx: Tx, st: Readonly<KuloDurableState>, cid: ConversationId, text: string, reply?: P.ChatReplyReference,
 ): Promise<WorkspaceQuestion | undefined> {
   if (reply && (reply.role !== "assistant" || reply.messageId < 1)) return;
-  if (!reply && (text.length > 240 || !shortAnswer.test(text.trim()) || /[@＠?？]|以后|今后|另外|顺便|改口|转交|委托|取消分工/u.test(text))) return;
+  if (!reply && (text.length > 240 || !shortAnswer.test(text.trim()) || /[?？]|以后|今后|另外|顺便|改口|转交|委托|取消分工/u.test(text))) return;
   const entry = reply ? await tx.entry(reply.messageId as EntryId)
     : (await tx.scanEntries({ conversationId: cid, order: "descending" }, 24)).items
       .find(e => AssistantEntry.is(e) || KuloUserEntry.is(e) || WorkspaceReceived.is(e) || UserEntry.is(e));

@@ -4,6 +4,7 @@ export interface DesktopNotificationPayload {
   title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string; force?: boolean; soundOverride?: boolean;
 }
 export interface RenderedDesktopNotificationPayload extends DesktopNotificationPayload { silent: boolean }
+type NotificationHandle = { close(): void };
 type UrgentClaim = { eventId: string; topicId: string; eligible: () => boolean };
 const urgentId = /^quiet-urgent:[a-f0-9]{64}$/;
 
@@ -90,12 +91,14 @@ export function createDesktopNotifications(opts: {
   isSupported: () => boolean; isWindowFocused: () => boolean; getPreferences?: () => { enabled: boolean; sound: boolean };
   authorize: (deliver: () => boolean, urgent?: UrgentClaim) => boolean | Promise<boolean>;
   coalesceMs?: number; soundCooldownMs?: number; now?: () => number;
-  showNotification: (payload: RenderedDesktopNotificationPayload, onClick: () => void) => void;
+  showNotification: (payload: RenderedDesktopNotificationPayload, onClick: () => void,
+    track: (notification: NotificationHandle) => () => void) => void;
   onFocusWindow: (topicId?: string, eventId?: string) => void;
 }) {
   const seen = new Set<string>();
   const pending = new Map<string, { timer: ReturnType<typeof setTimeout>; eventId?: string }>();
   const checking = new Set<DesktopNotificationPayload>();
+  const displayed = new Map<NotificationHandle, string | undefined>();
   const coalesceMs = opts.coalesceMs ?? 1_200, cooldownMs = opts.soundCooldownMs ?? 3_000, now = opts.now ?? Date.now;
   let lastSoundAt = -Infinity, disposed = false;
   const canDeliver = (p: DesktopNotificationPayload) => {
@@ -109,7 +112,10 @@ export function createDesktopNotifications(opts: {
     const ts = now(), wantsSound = prefs.sound || (p.soundOverride === true && (prefs.enabled || p.force === true));
     const silent = !wantsSound || (!p.force && ts - lastSoundAt < cooldownMs);
     if (!silent) lastSoundAt = ts;
-    opts.showNotification({ ...p, silent }, () => opts.onFocusWindow(p.topicId, p.eventId));
+    opts.showNotification({ ...p, silent }, () => opts.onFocusWindow(p.topicId, p.eventId), notification => {
+      displayed.set(notification, p.eventId);
+      return () => displayed.delete(notification);
+    });
     return true;
   };
   const request = (p: DesktopNotificationPayload) => {
@@ -127,6 +133,12 @@ export function createDesktopNotifications(opts: {
       pending.delete(key);
     }
     for (const p of checking) if (!eventId || p.eventId === eventId) checking.delete(p);
+    // A reconnect or quiet-hours update only invalidates pending deliveries.
+    // An explicit read can also retract an already displayed notification.
+    if (eventId) for (const [notification, id] of displayed) if (id === eventId) {
+      displayed.delete(notification);
+      notification.close();
+    }
   };
   return {
     notify(raw: unknown) {
@@ -143,6 +155,6 @@ export function createDesktopNotifications(opts: {
     },
     cancel,
     reset() { cancel(); seen.clear(); },
-    dispose() { disposed = true; cancel(); },
+    dispose() { disposed = true; cancel(); displayed.clear(); },
   };
 }

@@ -23,7 +23,10 @@ import { isActiveRootConversation, KuloStateDoc } from "../state.js";
 import { confirmUnrequestedPublicationQuotaInTx, filterRightRailCandidates, getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc, type SubconsciousRuntimeMode } from "../subconscious-tending.js";
 import { ContentPublicationEntry, type ContentPublicationData } from "../ui-cards.js";
 import { deferProactiveDeliveryForQuietWindowInTx } from "../work-continuity.js";
-import { executeWorkHandoffInTx } from "../work-handoff.js";
+import {
+  directMemberOfTopic, executeWorkHandoffInTx, findTicketWorkGrant, isWorkGrantLiveInDocs, lookupGrantAlias,
+  WorkHandoffDoc, type KuloBackstageWakeEvent,
+} from "../work-handoff.js";
 import { memberGrantKey } from "../workspace-binding.js";
 import { KuloHttpError } from "./errors.js";
 import { compact } from "./validation.js";
@@ -390,6 +393,23 @@ export async function bindBackstageWhyRefsInTx(
   await settleTaskWithLeaseInTx(txWithPub, { candidateKey: p.taskCandidateKey, publicationRef: p.pubRef, expectedLeaseToken: p.expectedLeaseToken, now: p.now });
 }
 
+// Callback targets may refer to a ticket or a topic. Resolve the owner and the
+// original audience together, using the same live grants as work handoff.
+export async function backstageWorkTarget(tx: Tx, event: KuloBackstageWakeEvent) {
+  const [state, doc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkHandoffDoc)]);
+  const { targetKey: key, targetKind: kind } = event;
+  const ticket = key && kind !== "topic" ? state.tickets?.[key.replace(/^ticket:/, "")] : undefined;
+  const grant = ticket ? findTicketWorkGrant(doc, ticket) : lookupGrantAlias(doc, key, kind)?.grant;
+  if (grant && (!isWorkGrantLiveInDocs(doc, state, await tx.doc(AssistantDoc), grant)
+    || (grant.ownerId !== "kulo" && !grant.supervisors.includes("kulo")))) return;
+  const origin = ticket?.originConversationId;
+  const topicId = grant?.topicId ?? ticket?.originTopicId ?? (origin != null ? state.conversationToTopic?.[String(origin)] : undefined)
+    ?? (kind === "topic" || key?.startsWith("topic:") ? key?.replace(/^topic:/, "") : !key && !kind ? "root" : undefined);
+  if (!topicId || (origin != null && !grant && state.topics?.[topicId]?.conversationId !== origin)) return;
+  const ownerId = grant?.ownerId ?? ticket?.memberExecution?.memberId ?? directMemberOfTopic(state, topicId) ?? "kulo";
+  return { topicId, ownerId, generation: grant?.generation, authEpoch: grant?.authEpoch };
+}
+
 export async function deferRequestedBackstageInTx(
   tx: Tx, p: { idemp: string; entryId: string; topicId: string; convId: number; title: string; summary: string; rawSummary: string; quietEndsAt: number | null; redact: (s: string) => string; now: number },
 ) {
@@ -398,7 +418,7 @@ export async function deferRequestedBackstageInTx(
   const recKey = existing?.key ?? (await admitProactiveDeliveryInTx(tx, { wakeId: p.idemp, target: p.topicId, conversationId: p.convId, generation: await allocateProactiveGenerationInTx(tx, p.idemp, p.topicId), track: "requested", situationId: p.idemp, situationKey: `backstage:${p.idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title: p.title, summary: p.summary, preExistingOwed: true, ruleIds: [], requestId: `kulo:backstage:${p.idemp}`, createdAt: p.now, updatedAt: p.now })).key;
   await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey, now: p.now, quietEndsAt: p.quietEndsAt });
   await settleBackstageReviewTaskInTx(tx, { candidateKey: p.entryId, now: p.now });
-  await executeWorkHandoffInTx(tx, { id: p.entryId, key: p.idemp, disposition: "record", summary: p.rawSummary, redact: p.redact, now: p.now });
+  await executeWorkHandoffInTx(tx, { id: p.entryId, key: p.idemp, topicId: p.topicId, conversationId: p.convId, disposition: "record", summary: p.rawSummary, redact: p.redact, now: p.now });
 }
 
 export async function resetBackstageReviewTaskInHarness(
@@ -423,14 +443,16 @@ export async function holdBackstageReviewTaskInFlight(
 ): Promise<string | undefined> {
   const snap = await harness.snapshot(BackstageBudgetDoc, BG);
   const cur = snap?.reviewTasks?.[candKey];
+  if (verdict.leaseToken && cur?.leaseToken && cur.leaseToken !== verdict.leaseToken) return verdict.leaseToken;
   if (cur?.status === "in_flight" && cur.deliveryRecordKey === recKey && cur.leaseToken
-      && cur.lastOutcome === verdict.reviewOutcome && cur.draftText === verdict.draftText
+      && cur.lastOutcome === verdict.reviewOutcome && cur.lastDisposition === verdict.disposition && cur.draftText === verdict.draftText
       && Date.now() - (cur.updatedAt ?? 0) < 30_000) {
     return cur.leaseToken;
   }
   return harness.commit(async (tx) => {
     const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
     const t = b.reviewTasks?.[candKey];
+    if (verdict.leaseToken && t?.leaseToken && t.leaseToken !== verdict.leaseToken) return verdict.leaseToken;
     if (!t || t.status === "settled") return t?.leaseToken;
     const leaseToken = t.leaseToken ?? verdict.leaseToken ?? fallbackLeaseToken;
     Object.assign(t, compact({
@@ -550,6 +572,7 @@ export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBac
   const fallbackCandKey = `wake:assistant_wake:${rec.wakeId}`;
   const found = budgetDoc.reviewTasks?.[fallbackCandKey] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
     Boolean(t && (t.deliveryRecordKey === rec.key || (t.wakeId === rec.wakeId && t.topicId === rec.target))));
+  if (found?.status === "retry_pending" && found.resumeAt && found.resumeAt > now) return { kind: "active" as const };
   if (found && found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < backstageReviewLeaseMs(found)) {
     return { kind: "active" as const };
   }
@@ -568,6 +591,7 @@ export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBac
   const effSources = (found && found.status !== "settled" && found.usedEvidenceSources?.length ? found.usedEvidenceSources : undefined) ?? curRec.deferredUsedEvidenceSources ?? [];
   const effEvIds = (found && found.status !== "settled" && found.usedEvidenceEventIds?.length ? found.usedEvidenceEventIds : undefined) ?? curRec.deferredSupplementaryEventIds ?? [];
   if (found) {
+    delete found.resumeAt;
     Object.assign(found, { leaseToken: recoveryLeaseToken, status: "in_flight" as const, updatedAt: Math.max(found.updatedAt ?? 0, now) });
   } else {
     (budgetDoc.reviewTasks ??= {})[candKey] = compact({

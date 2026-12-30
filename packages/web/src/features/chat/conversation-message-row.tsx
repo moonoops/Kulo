@@ -1,10 +1,9 @@
-import { Fragment, memo, useEffect, useMemo, useState, type ReactNode, type RefObject } from "react";
+import { Fragment, memo, useEffect, useMemo, useState, type ReactNode, type RefCallback, type RefObject } from "react";
 import { Chip, Disclosure, Spinner } from "@heroui/react";
 import {
   getMessageParts, isReplyFailureNotice, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
   type LiveStreamState, type ToolActionStatus, type TopicSummary, type UiCardSnapshot, type UiValues, type WorkspaceLiveTurn,
 } from "@kulo/protocol";
-import { CatAvatar } from "../../components/cat-avatar";
 import type { CatAppearance } from "../../components/cat-catalog";
 import { useCatPreferences } from "../../components/cat-preferences";
 import { UserAvatar } from "../../components/user-avatar";
@@ -22,7 +21,8 @@ import { FailedMessageActions, UserDeliveryStatus, visibleChatDeliveryLabel } fr
 import { canEditMemberEffort, MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel } from "./live-status";
 import { MessageReply } from "./message-actions";
-import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
+import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage, useReducedContentMotion } from "./message-motion";
+import { ReplyCatAvatar } from "./reply-cat-avatar";
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
 import { useReplyMotion, type ReplyReveal } from "./reply-motion";
 import { recoveryTarget, ReplySourceAction, type RetryOf, UnconfirmedReply } from "./reply-status";
@@ -256,6 +256,7 @@ export interface ConversationMessageRowProps extends RowSharedProps {
   resumingPaused: boolean; liveBusy: boolean; isLiveTurn: boolean; activeToolIds?: ReadonlySet<string>; trailingContent?: ReactNode;
   bubbleMode?: boolean; group?: boolean; continued?: boolean; hasNextSame?: boolean;
   agentAvatar?: CatAppearance; agentAnimated?: boolean; userAvatar?: UserAvatarValue; userName?: string;
+  avatarFollow?: RefCallback<HTMLDivElement>; avatarFrom?: "thinking" | "speaking";
 }
 
 const isVisibleRow = (item: ChatViewItem, showProcess: boolean): boolean => {
@@ -265,7 +266,8 @@ const isVisibleRow = (item: ChatViewItem, showProcess: boolean): boolean => {
   return Boolean(item.text || item.parts?.length || item.attachments?.length || (showProcess && (item.thinking || item.toolCalls?.length)));
 };
 
-function AssistantRow({ children, author, fallback, name, continued, hasNextSame, group, readOnly }: {
+function AssistantRow({ children, author, fallback, name, continued, hasNextSame, group, readOnly, avatarFollow }: {
+  avatarFollow?: RefCallback<HTMLDivElement>;
   children: ReactNode; author?: ChatDisplayItem["author"]; fallback: ReactNode;
   name: string; continued?: boolean; hasNextSame?: boolean; group?: boolean; readOnly?: boolean;
 }) {
@@ -275,7 +277,7 @@ function AssistantRow({ children, author, fallback, name, continued, hasNextSame
   const avatar = author && (author.avatar || author.id !== "kulo")
     ? <WorkspaceAvatar agentId={author.id} avatar={author.avatar} name={by} size={40} /> : fallback;
   return (
-    <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
+    <div ref={hasNextSame ? undefined : avatarFollow} className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
       {editable && !hasNextSame
         ? <MemberEffortMenu agentId={author.id} className="kulo-chat-row-avatar kulo-chat-member-avatar">{avatar}</MemberEffortMenu>
         : <SenderAvatar name={by} spacer={hasNextSame}>{avatar}</SenderAvatar>}
@@ -290,15 +292,17 @@ function WorkspaceStream({ turn, source, quote, control, animate, shared }: {
   const cat = useCatPreferences();
   const sender = <GroupSender author={turn.author} name={shared.agentName} readOnly={shared.readOnly} />;
   const original = quote ? workspaceReplySource(source) : undefined;
-  const { waitRef, streamReveal } = useReplyMotion(turn.workspaceTurnId, undefined, turn);
+  const reduced = useReducedContentMotion();
+  const { waitRef, streamReveal, avatar } = useReplyMotion(turn.workspaceTurnId, undefined, turn, { followAvatar: !reduced });
   if (!shared.connected && !turn.streamingText) {
     return <div data-workspace-turn={turn.workspaceTurnId}><UnconfirmedReply name={turn.author.name} /></div>;
   }
   return (
     <div data-role="assistant" data-workspace-turn={turn.workspaceTurnId} className="kulo-message-target">
       <AssistantRow author={turn.author} name={shared.agentName} group readOnly={shared.readOnly}
-        fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
-          state={!shared.connected ? "offline" : turn.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
+        avatarFollow={avatar?.follow}
+        fallback={<ReplyCatAvatar appearance={cat.appearance} animated={cat.animated && !reduced}
+          state={!shared.connected ? "offline" : turn.streamingText ? "speaking" : "thinking"} />}>
         {original && <MessageReply reply={original} onNavigateReply={shared.onNavigateReply} />}
         <div className="flex min-w-0 max-w-full items-end gap-1">
           <MessageMotion as="article" className="min-w-0 max-w-full" scopeKey={turn.streamingText ? "reply" : "waiting"}
@@ -332,7 +336,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
     );
     const body = (
       <MessageMotion className="w-full" scopeKey={motionKey} animateEntry={animateEntry}>
-        <ConnectedMessageContent {...contentProps} bubbleName={name} deliveryFailure={failure} />
+        <ConnectedMessageContent {...contentProps} workspaceGroup={p.group} bubbleName={name} deliveryFailure={failure} />
       </MessageMotion>
     );
     const delivery = !failed && p.deliveryStatus && (
@@ -403,8 +407,9 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
     >
       {bubbleMode ? (
         <AssistantRow author={item.author} name={p.agentName} continued={continued} hasNextSame={hasNextSame} group={p.group} readOnly={p.readOnly}
-          fallback={<CatAvatar appearance={p.agentAvatar ?? "auto"} animated={Boolean(isLiveTurn && p.agentAnimated)}
-            state={isLiveTurn ? "speaking" : "idle"} className="kulo-chat-cat-avatar" />}>
+          avatarFollow={p.avatarFollow}
+          fallback={<ReplyCatAvatar appearance={p.agentAvatar ?? "auto"} animated={Boolean(p.agentAnimated)}
+            from={p.avatarFrom} state={isLiveTurn ? "speaking" : "idle"} />}>
           {article}
         </AssistantRow>
       ) : article}
@@ -440,7 +445,8 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
   const active = !turns && !viewingHistory && live.busy && !live.voiceDelegation;
   const echo = active && live.streamingText && last?.role === "system_note"
     ? responseMessages.findLast(item => !isReplyFailureNotice(item)) : last;
-  const motion = useReplyMotion(tid, last, active ? live : undefined, echo);
+  const reduced = useReducedContentMotion();
+  const motion = useReplyMotion(tid, last, active ? live : undefined, { echo, followAvatar: bubbleMode && !reduced });
   const unconfirmed = !shared.connected && Boolean(motion.visible);
   const showLiveReply = Boolean(motion.visible && (shared.connected || live.streamingText));
   const liveId = showLiveReply ? liveResponseMessageId(responseMessages, live) : undefined;
@@ -497,8 +503,9 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
         className="kulo-message-target"
       >
         <AssistantRow author={live.author} name={shared.agentName} {...groupMeta.liveFlags} group={group} readOnly={shared.readOnly}
-          fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
-            state={!shared.connected ? "offline" : live.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
+          avatarFollow={motion.avatar?.follow}
+          fallback={<ReplyCatAvatar appearance={cat.appearance} animated={cat.animated && !reduced}
+            state={!shared.connected ? "offline" : live.streamingText ? "speaking" : "thinking"} />}>
           {liveInner}
         </AssistantRow>
       </div>
@@ -527,6 +534,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     const isLive = Boolean(member || (shared.connected && asst && proc && item.toolCalls?.length && showLiveReply && sameResponseAuthor(item.author, live.author) && sameSpeechSegment(item.speech, live.speech)
       && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id)))));
     const g = groupMeta.byItem.get(item);
+    const finishedAvatar = item === last ? motion.finishedAvatar : undefined;
     const day = bubbleMode && g ? conversationDay(item.createdAt) : undefined;
     const showDay = day && day !== lastDay && (group || lastDay || day !== conversationDay(deliveryStatusNow));
     if (day) lastDay = day;
@@ -544,7 +552,9 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
           isLiveTurn={isLive} activeToolIds={member ? new Set(member.activeTools.map(tool => tool.callId)) : isLive ? toolIds : undefined}
           trailingContent={user ? workspace?.bySource.get(item.id)?.map(status) : asst && item.id === liveId ? liveInner : undefined}
           bubbleMode={bubbleMode} group={group} continued={g?.continued} hasNextSame={g?.hasNextSame}
-          agentAvatar={cat.appearance} agentAnimated={cat.animated}
+          avatarFollow={item.id === liveId ? motion.avatar?.follow : finishedAvatar?.motion.finish}
+          avatarFrom={isLive ? undefined : finishedAvatar?.from}
+          agentAvatar={cat.appearance} agentAnimated={cat.animated && !reduced}
           userAvatar={userProfile.userAvatar} userName={userProfile.userName}
         />
       </Fragment>

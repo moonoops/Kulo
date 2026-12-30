@@ -136,7 +136,7 @@ describe.skipIf(!hasWatchTestConnector)("paired Watch delivery receipts", () => 
     registerCleanup(f.close);
     const android = await f.pairAndroid();
     const coder = await f.hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: null });
-    const room = await f.hub.collaboration.saveTopic({ title: "Test", members: ["kulo", coder.id] });
+    const room = await f.hub.collaboration.saveTopic({ title: "Test", members: ["kulo", coder.id], adminId: coder.id });
     for (const viaPhone of [false, true]) {
       const requestId = viaPhone ? "relay-first" : "direct-first";
       const command = { type: "chat.send", topicId: room.id, requestId, content: "@Coder review", whenBusy: "followUp",
@@ -161,6 +161,7 @@ describe.skipIf(!hasWatchTestConnector)("paired Watch delivery receipts", () => 
         const messages = view.messages.filter(m => m.requestId === requestId && m.role === "user");
         expect(messages).toHaveLength(1);
         expect(messages[0]).toMatchObject({ sourceDeviceKind: "watchos" });
+        expect(messages[0]?.workspaceMentions).toBeUndefined();
         expect(view.messages.filter(m => m.role === "assistant" && m.author?.id === coder.id)).toHaveLength(viaPhone ? 2 : 1);
       }, { timeout: 8_000 });
     }

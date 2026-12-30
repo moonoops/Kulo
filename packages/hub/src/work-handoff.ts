@@ -180,7 +180,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   };
 
   if (input.disposition === "record") {
-    const entry: WorkMaintenanceLogEntry = { id: input.id?.trim() || `maint-${now}-${Math.random().toString(36).slice(2, 8)}`, key: input.key, summary: safeSummary, disposition: "record", at: now };
+    const entry: WorkMaintenanceLogEntry = compact({ topicId: input.topicId, conversationId: input.conversationId, id: input.id?.trim() || `maint-${now}-${Math.random().toString(36).slice(2, 8)}`, key: input.key, summary: safeSummary, disposition: "record" as const, at: now });
     handoffDoc.maintenanceLog = [...handoffDoc.maintenanceLog.filter((e) => e.id !== entry.id), entry].slice(-MAX_MAINTENANCE_LOG);
     return compact({ disposition: "record" as const, digestedEntry: entry, ...(await captureOwedPatch(input.situationKey ?? input.key)) });
   }

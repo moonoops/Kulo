@@ -22,7 +22,7 @@ export type CloudP2pRouteContext = BasePushCtx;
 export type PushChannelRouteContext = BasePushCtx;
 export interface ApnsRouteDeps {
   runtime: Pick<ApnsPushRuntime, "store" | "ready" | "reloadFromDisk" | "isDeviceOnline" | "isDeviceActivelyForeground" | "sendTestPush"> &
-    Partial<Pick<ApnsPushRuntime, "getDeviceRouteLabel" | "onPushRegistrationRemoved" | "setWorkspaceReplySupport">>;
+    Partial<Pick<ApnsPushRuntime, "getDeviceRouteLabel" | "onPushRegistrationRemoved" | "setWorkspaceReplySupport" | "setReadPositionSupport">>;
   requireMobileConnector(req: IncomingMessage): void;
   mobileTestRequests: Map<string, number>;
   onConfigUpdated?(): void | Promise<void>;
@@ -159,6 +159,7 @@ const apnsRouter = createHubRouter<ApnsCtx>([
     const input = parseSchema(v2 ? P.MobilePushRegisterV2WireRequestSchema : P.MobilePushRegisterWireRequestSchema, body, apnsBad);
     const result = P.MobilePushRegisterResponseSchema.parse(await rt.store.registerDevice(c.deviceId, input, { protocolVersion: v2 ? 2 : 1 }, v2 ? () => pushRoute(rt, c.deviceId) : undefined));
     rt.setWorkspaceReplySupport?.(c.deviceId, v2 && c.parsedUrl.searchParams.get("workspaceReplies") === "1");
+    rt.setReadPositionSupport?.(c.deviceId, v2 && c.parsedUrl.searchParams.get("readPositions") === "1");
     return result;
   }),
   apns("DELETE", `${MP}/register`, false, async (c, { rt }) => {
@@ -170,6 +171,7 @@ const apnsRouter = createHubRouter<ApnsCtx>([
     const v2 = c.req.headers["x-kulo-push-protocol"] === "2";
     const status = P.MobilePushStatusViewSchema.parse(rt.store.getStatus(c.deviceId, { protocolVersion: v2 ? 2 : 1, activeRoute: v2 ? pushRoute(rt, c.deviceId) : undefined }));
     rt.setWorkspaceReplySupport?.(c.deviceId, v2 && c.parsedUrl.searchParams.get("workspaceReplies") === "1");
+    rt.setReadPositionSupport?.(c.deviceId, v2 && c.parsedUrl.searchParams.get("readPositions") === "1");
     return status;
   }),
   apns("POST", `${MP}/test`, (c) => !c.authority.isMobilePrincipal, async (c, { rt, body, owner }) => {

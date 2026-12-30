@@ -21,6 +21,7 @@ export type TopicTitleJob = {
   failure?: { code: "thinking_configuration" | "provider_error" | "invalid_response" | "generation_error"; message: string };
 };
 export type WorkspaceReplyEffort = Pick<P.WorkspaceAuthor, "id" | "thinkingLevelOverride" | "thinkingLevelLabel"> & { thinkingLevel: P.ThinkingEffort };
+export type WorkspacePassage = { id: number; offset: number; length: number; preview?: true };
 export type KuloDurableState = {
   workspaceMemory?: import("./workspace-memory-state.js").WorkspaceMemoryState;
   workspaceAssignments?: import("./workspace-assignment.js").WorkspaceAssignmentState;
@@ -35,6 +36,7 @@ export type KuloDurableState = {
   workspaceReplies?: Rec<{
     author: P.WorkspaceAuthor; remaining: string[]; revision: number; sourceSubmissionId: number; cursor: number;
     remainingEfforts?: WorkspaceReplyEffort[];
+    passages?: WorkspacePassage[];
   }>;
   nextTicketNumber: number; tickets: Rec<T>; commandIndex: Rec; processedCommands?: Rec<ProcessedCommandEntry>;
   chatRequestTargets?: Rec; pausedChats?: Rec<D.InputSubmissionDraft[]>; conversationToTicket: Rec;
@@ -325,20 +327,30 @@ export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).redu
   ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
 export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => t.assistant || t.collaboration ? clone(t) : { ...t })
   .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
-export function summarizeTopicPreview(ms: readonly { role?: string; text?: string; createdAt?: number; voiceSummary?: P.VoiceCallSummaryView }[], max = 140) {
+type PreviewMessage = Pick<P.ChatDisplayItem, "role" | "text" | "createdAt" | "voiceSummary" | "attachments" | "parts" | "delivery">;
+export type TopicPreview = { preview: string; at?: number; lastAssistantMessageAt?: number };
+export function summarizeTopicPreview(ms: readonly PreviewMessage[], max = 140): TopicPreview | undefined {
+  // A preview may describe the user's next question even when the previous
+  // reply is still unread. A single outgoing row must never advance its time.
+  const reply = ms.findLast(m => !m.delivery && P.isUserFacingAssistantMessage(m));
+  const lastAssistantMessageAt = reply?.createdAt ?? 0;
   for (let i = ms.length - 1; i >= 0; i--) {
     const m = ms[i];
     if (!m || (m.role !== "assistant" && m.role !== "user" && !m.voiceSummary)) continue;
-    const c = (m.text ?? "").replace(/```[\s\S]*?```/g, " [code] ").replace(/[#>*_`~]+/g, " ").replace(/\s+/g, " ").trim();
+    const raw = m.text.trim() || (m === reply ? m.attachments?.[0]?.name || "[content]" : "");
+    const c = raw.replace(/```[\s\S]*?```/g, " [code] ").replace(/[#>*_`~]+/g, " ").replace(/\s+/g, " ").trim();
     if (!c) continue;
     const preview = c.length > max ? `${c.slice(0, max - 1).trimEnd()}…` : c;
-    return compact({ preview, at: typeof m.createdAt === "number" && m.createdAt > 0 ? m.createdAt : undefined });
+    return compact({ preview, at: typeof m.createdAt === "number" && m.createdAt > 0 ? m.createdAt : undefined, lastAssistantMessageAt });
   }
 }
-export function applyTopicPreview(t: P.TopicSummary, lt: { preview: string; at?: number } | undefined, fbAt: number) {
+export function applyTopicPreview(t: P.TopicSummary, lt: TopicPreview | undefined, fbAt: number) {
   if (!lt) return false;
   const at = lt.at ?? fbAt;
-  if (t.lastMessagePreview === lt.preview && (t.lastMessageAt ?? 0) >= at) return false;
+  const replyAt = lt.lastAssistantMessageAt;
+  const advanced = replyAt !== undefined && replyAt > (t.lastAssistantMessageAt ?? -1);
+  if (advanced) t.lastAssistantMessageAt = replyAt;
+  if (t.lastMessagePreview === lt.preview && (t.lastMessageAt ?? 0) >= at) return advanced;
   t.lastMessagePreview = lt.preview;
   t.lastMessageAt = Math.max(t.lastMessageAt ?? 0, at);
   return true;

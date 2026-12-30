@@ -167,7 +167,7 @@ export class MainConversationArchiveService {
             id: archivedTopicId, conversationId: oldId, title: archiveTitle(now, titles),
             createdAt: root.createdAt, updatedAt: now, archived: true, archivedFromRoot: true,
             assistant: root.assistant ?? assistant, assistantRevision: root.assistantRevision,
-            lastMessagePreview: root.lastMessagePreview, lastMessageAt: root.lastMessageAt,
+            lastMessagePreview: root.lastMessagePreview, lastMessageAt: root.lastMessageAt, lastAssistantMessageAt: root.lastAssistantMessageAt,
           });
 
           for (const tid of oldTids) { const t = state.tickets[tid]; if (t) { t.originTopicId = archivedTopicId; t.originConversationId ??= oldId; } }
@@ -188,7 +188,7 @@ export class MainConversationArchiveService {
           delete root.assistantRevision;
           if (assistant) root.assistant = assistant;
           else delete root.assistant;
-          delete root.lastMessagePreview; delete root.lastMessageAt;
+          delete root.lastMessagePreview; delete root.lastMessageAt; root.lastAssistantMessageAt = 0;
           state.topics.root = root;
           state.conversationToTopic[oldKey] = archivedTopicId;
           state.conversationToTopic[String(newConvId)] = "root";

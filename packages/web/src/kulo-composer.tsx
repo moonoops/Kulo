@@ -3,10 +3,11 @@ import {
   type ClipboardEvent, type ComponentProps, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject,
 } from "react";
 import { Button, Dropdown, Label, ProgressBar, Spinner, TextArea, Tooltip } from "@heroui/react";
-import { parseBtwCommand, redactSecrets, type ChatAttachment, type ChatReplyReference } from "@kulo/protocol";
+import { parseBtwCommand, redactSecrets, type ChatAttachment, type ChatReplyReference, type TopicCollaboration } from "@kulo/protocol";
 import { useFocusRing } from "react-aria";
 import { AssetImageGallery, AssetPreview, formatAssetSize, resolveImageThumbUrl, type PreviewableImage } from "./features/chat/asset-preview";
 import { useComposerMentions } from "./features/chat/composer-mentions";
+import type { DraftChange, DraftMention } from "./features/chat/workspace-draft";
 import { DirectEffortMenu } from "./features/chat/effort-menu";
 import { chooseAIButton, FirstChatAIButton, type FirstChatSetup } from "./features/chat/first-chat-ai";
 import { FileIcon } from "./features/chat/file-icon";
@@ -244,7 +245,8 @@ export function useTopicAttachments() {
 
 export interface KuloComposerProps {
   chatEfforts?: boolean;
-  draftText: string; draftRevision?: number; onDraftTextChange: (next: string) => void;
+  draftText: string; draftRevision?: number; onDraftTextChange: DraftChange;
+  draftMentions?: DraftMention[]; mentionGroup?: TopicCollaboration;
   attachments: readonly DraftAttachment[]; onEnqueueFiles: (files: FileList | File[]) => void;
   onRemoveAttachment: (localId: string) => void; onRetryAttachment?: (localId: string) => void;
   onCancelAttachment?: (localId: string) => void; onPreviewImage?: (image: PreviewableImage) => void;
@@ -281,17 +283,23 @@ export function KuloComposer(p: KuloComposerProps) {
   const inputRef = p.textareaRef ?? localRef;
 
   const [draft, setDraft] = useState(p.draftText);
+  const [draftMentions, setDraftMentions] = useState(p.draftMentions);
   const [ui, setUi] = useState<{ drag: boolean; prep: boolean; err?: string; choosing?: boolean }>({ drag: false, prep: false });
-  const rt = useRef({ synced: { t: p.draftText, r: p.draftRevision, k: p.conversationKey }, onChange: p.onDraftTextChange, dragDepth: 0, composing: false, callOp: 0, draft });
-  Object.assign(rt.current, { onChange: p.onDraftTextChange, draft });
+  const rt = useRef({ synced: { t: p.draftText, r: p.draftRevision, k: p.conversationKey }, onChange: p.onDraftTextChange, dragDepth: 0, composing: false, callOp: 0, draft, draftMentions });
+  Object.assign(rt.current, { onChange: p.onDraftTextChange, draft, draftMentions });
   if (rt.current.synced.t !== p.draftText || rt.current.synced.r !== p.draftRevision || rt.current.synced.k !== p.conversationKey) {
+    const reset = rt.current.synced.r !== p.draftRevision || rt.current.synced.k !== p.conversationKey || draft !== p.draftText;
     rt.current.synced = { t: p.draftText, r: p.draftRevision, k: p.conversationKey };
     if (draft !== p.draftText) setDraft(p.draftText);
+    if (reset && draftMentions !== p.draftMentions) setDraftMentions(p.draftMentions);
   }
-  const updateDraft = (next: string) => {
+  const updateDraft: DraftChange = (next, picks) => {
     rt.current.draft = next;
+    rt.current.draftMentions = picks?.length ? picks : undefined;
     setDraft(next);
-    rt.current.onChange(next);
+    setDraftMentions(rt.current.draftMentions);
+    if (picks?.length) rt.current.onChange(next, picks);
+    else rt.current.onChange(next);
   };
   const [shownDraft, joining] = [p.deviceJoin?.preview ?? draft, p.deviceJoin?.phase === "joining"];
   const { chatFontSize } = useKuloAppearance();
@@ -311,7 +319,7 @@ export function KuloComposer(p: KuloComposerProps) {
 
   const voice = useVoiceRecorder(p.conversationKey, p.onTranscribeVoice, (text) => {
     const cur = rt.current.draft;
-    updateDraft(`${cur}${cur && !/\s$/.test(cur) ? "\n" : ""}${text}`);
+    updateDraft(`${cur}${cur && !/\s$/.test(cur) ? "\n" : ""}${text}`, rt.current.draftMentions);
     focusInput();
   });
   const [isRec, isTrans] = [voice.phase === "recording", voice.phase === "transcribing"];
@@ -362,7 +370,7 @@ export function KuloComposer(p: KuloComposerProps) {
 
   const voiceTimeId = useId();
   const chatEfforts = !!p.chatEfforts && !voiceActive && !p.deviceJoin && !configure && !parseBtwCommand(shownDraft).matched;
-  const mentions = useComposerMentions(chatEfforts, inputRef, shownDraft, updateDraft, p.conversationKey);
+  const mentions = useComposerMentions(chatEfforts, inputRef, shownDraft, updateDraft, p.conversationKey, draftMentions, p.mentionGroup, p.draftRevision);
   const discardVoice = () => {
     voice.discard();
     requestAnimationFrame(() => micRef.current?.focus({ preventScroll: true }));

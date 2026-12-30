@@ -46,7 +46,7 @@ type Topic = P.TopicSummary;
 type Msg = P.ChatDisplayItem;
 type Live = P.LiveStreamState;
 type State = S.KuloDurableState;
-type Preview = { preview: string; at?: number };
+type Preview = S.TopicPreview;
 function fail(s: number, c: string, m: string, d?: { activeTickets?: string[] }): never {
   throw new ProjectError(s, c, m, d);
 }
@@ -678,6 +678,7 @@ export class HubTopicManager {
     const notif = detectMainSessionNotification({
       topicId: c.topicId, topicTitle: c.topicId === "root" ? undefined : this.#tc.get(c.topicId),
       previous: c.notificationBaseline, messages, live: c.live, deferReplyNotification: this.#d.hasPendingMediaRelay?.(cid) ?? false, redact: this.#red,
+      isToolStep: id => { const e = v.entries.findLast(row => +row.id === id); return !!e && D.AssistantEntry.is(e) && !isNonToolCallAssistantEntry(e); },
     });
     c.notificationBaseline = notif.next;
     const dec = notif.event && !g.isRecovering()
@@ -732,6 +733,8 @@ export class HubTopicManager {
     return topics.map((t) => {
       const c = this.#pc.get(t.id);
       if (!c) return t;
+      if (c.lastAssistantMessageAt !== undefined && c.lastAssistantMessageAt > (t.lastAssistantMessageAt ?? -1))
+        t = { ...t, lastAssistantMessageAt: c.lastAssistantMessageAt };
       const diff = (t.lastMessageAt ?? 0) - (c.at ?? 0);
       if (t.lastMessagePreview && (diff > 0 || (diff === 0 && c.preview !== HEALTH_SUMMARY))) return t;
       return { ...t, lastMessagePreview: c.preview, ...(c.at ? { lastMessageAt: c.at } : {}) };

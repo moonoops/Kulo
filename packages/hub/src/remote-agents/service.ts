@@ -385,8 +385,8 @@ export class RemoteAgentService {
     return updatePersonalBotFlow(this.chat, this.#botPorts(), accountId, patch, ctx);
   }
 
-  sendPersonalBotMessage(accountId: string, text: string, ctx: Context = BG) {
-    return sendPersonalBotMessageFlow(this.chat, this.#botPorts(), accountId, text, ctx);
+  sendPersonalBotMessage(accountId: string, text: string, markRead = true, ctx: Context = BG) {
+    return sendPersonalBotMessageFlow(this.chat, this.#botPorts(), accountId, text, markRead, ctx);
   }
 
   async saveVaultCredential(ref: string, fields: Record<string, string>): Promise<void> {

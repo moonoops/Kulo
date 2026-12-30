@@ -9,6 +9,7 @@ import { workspaceMemoryForExecution, workspaceMemoryGrantCurrent } from "../pac
 import { allToolResultsText, createHubFixture, extractSystemText, lastUserText, reportTurn, sendAndWait, textTurn, toolTurn } from "./helpers/hub-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 const api = { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } satisfies P.TopicAssistant;
 const other = { ...api, defaultModel: "second-model" };
@@ -32,9 +33,9 @@ async function setup() {
   const group = await hub.collaboration.saveTopic({ title: "产品", members: [coder.id, designer.id] });
   const current = async () => (await hub.collaboration.listAgents()).find(a => a.id === coder.id)!;
   const state = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!;
-  async function say(topicId: string, text: string, requestId = randomUUID()) {
+  async function say(topicId: string, text: string, selected?: P.WorkspaceAuthor, requestId = randomUUID()) {
     const length = prompts.length;
-    await sendAndWait(hub, text, { topicId, requestId });
+    await sendAndWait(hub, text, { topicId, requestId, ...selected && picked(text, selected) });
     await waitFor(async () => prompts.length > length && !(await hub.getTopicView(topicId, BG)).live.busy, 6500);
     return prompts.at(-1)!;
   }
@@ -83,7 +84,7 @@ describe("workspace memory", () => {
   });
 
   it.each(["root", "direct"])("uses only Coder's relevant work habits learned via %s", async source => {
-    const { hub, coder, group, say, state, current, scripted } = await setup();
+    const { hub, coder, designer, group, say, state, current, scripted } = await setup();
     const id = source === "root" ? "root" : coder.topicId;
     const receipt = await say(id, (source === "root" ? "告诉 Coder，" : "") + rule);
     expect(receipt).toContain("Committed for this user message");
@@ -95,15 +96,15 @@ describe("workspace memory", () => {
     const unrelated = await say(id, "私事标记-西瓜灯笼");
     expect(unrelated).not.toContain("Committed for this user message");
     await hub.collaboration.saveAgent({ ...await current(), assistant: other });
-    const groupPrompt = await say(group.id, "@Coder " + question);
+    const groupPrompt = await say(group.id, "@Coder " + question, coder);
     expect(scripted!.calls.at(-1)?.modelId).toBe(other.defaultModel);
     expect(groupPrompt).toContain("进首页那一下不算");
     expect(groupPrompt).not.toContain("私聊手填旧记录");
     expect(groupPrompt).not.toContain("私事标记-西瓜灯笼");
     const item = await hub.collaboration.saveTopic({ title: "开关", parentId: group.id });
-    expect(await say(item.id, "@Designer " + question)).not.toContain("进首页那一下不算");
-    expect(await say(item.id, "@Coder 讲个故事")).not.toContain("进首页那一下不算");
-    expect(await say(item.id, "@Coder " + question)).toContain("进首页那一下不算");
+    expect(await say(item.id, "@Designer " + question, designer)).not.toContain("进首页那一下不算");
+    expect(await say(item.id, "@Coder 讲个故事", coder)).not.toContain("进首页那一下不算");
+    expect(await say(item.id, "@Coder " + question, coder)).toContain("进首页那一下不算");
     const projected = workspaceMemoryForExecution(await state(), coder.id, question, true);
     expect(projected.text).toContain("进首页那一下不算");
     expect(projected.text).not.toMatch(/私事标记|私聊手填|告诉 Coder/);
@@ -113,7 +114,7 @@ describe("workspace memory", () => {
   it("deduplicates admission, rejects stale edits and masks a forgotten input but preserves visible history", async () => {
     const { hub, coder, say, current, state } = await setup();
     const requestId = randomUUID();
-    await say(coder.topicId, "以后写报告用中文；以后比较流程把节省的点击数写在标题里。", requestId);
+    await say(coder.topicId, "以后写报告用中文；以后比较流程把节省的点击数写在标题里。", undefined, requestId);
     await sendAndWait(hub, "以后写报告用中文；以后比较流程把节省的点击数写在标题里。", { topicId: coder.topicId, requestId });
     const saved = await current();
     expect(saved.memory).toContain("中文");
@@ -161,18 +162,18 @@ describe("workspace memory", () => {
     const { hub, coder, group, say, current, state } = await setup();
     const memory = hub.memoryRuntime.builtinMemory;
     await say(coder.topicId, rule);
-    await say(group.id, "@Coder " + question);
+    await say(group.id, "@Coder " + question, coder);
     expect((await state()).workspaceMemory?.recipients).toContain(group.conversationId);
     await memory.setEnabled(false, (await memory.getStateView()).revision);
-    expect(await say(group.id, "@Coder " + question)).not.toContain("进首页那一下不算");
+    expect(await say(group.id, "@Coder " + question, coder)).not.toContain("进首页那一下不算");
     await say(coder.topicId, "以后写报告只用法文。");
     expect((await current()).memory).not.toContain("法文");
     await memory.setEnabled(true, (await memory.getStateView()).revision);
-    expect(await say(group.id, "@Coder " + question)).toContain("进首页那一下不算");
+    expect(await say(group.id, "@Coder " + question, coder)).toContain("进首页那一下不算");
     await memory.clearAll({ confirm: true, expectedEpoch: memory.getCurrentEpochs().clearTargetEpoch, operationId: randomUUID() });
     expect((await state()).workspaceMemory).toBeUndefined();
     expect((await current()).memory).toEqual("");
-    expect(await say(group.id, "@Coder " + question)).not.toContain("进首页那一下不算");
+    expect(await say(group.id, "@Coder " + question, coder)).not.toContain("进首页那一下不算");
     expect((await hub.getTopicView(coder.topicId, BG)).messages.some(m => m.text?.includes("进首页那一下不算"))).toBe(true);
   });
 
@@ -212,9 +213,9 @@ describe("workspace memory", () => {
     const model = hub.getSettingsView().blocks.model;
     await hub.updateSettingsBlock("model", model.revision, { ...model.value, mainBrain: assistant.mainBrain }, BG);
     await hub.collaboration.saveAgent({ ...coder, assistant });
-    const native = async (topicId: string, text: string) => {
+    const native = async (topicId: string, text: string, selected?: P.WorkspaceAuthor) => {
       const index = runs.length;
-      await hub.sendUserMessage(text, { topicId, requestId: randomUUID() }, BG);
+      await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...selected && picked(text, selected) }, BG);
       await waitFor(async () => {
         const view = await hub.getTopicView(topicId, BG);
         return !view.live.busy && view.messages.some(m => m.text === "native answer " + (index + 1));
@@ -223,10 +224,10 @@ describe("workspace memory", () => {
     };
     expect((await native(coder.topicId, rule)).mainBrain?.sessionSeed).toContain("Committed for this user message");
     await native(coder.topicId, "请记住，我的画室代号是木星灯塔。");
-    const shared = await native(group.id, "@Coder " + question);
+    const shared = await native(group.id, "@Coder " + question, coder);
     expect(shared.mainBrain?.sessionSeed).toContain("进首页那一下不算");
     expect(JSON.stringify(shared)).not.toMatch(/私聊手填|木星灯塔/);
     await hub.collaboration.saveAgent({ ...await current(), assistant: api });
-    expect(await say(group.id, "@Coder " + question)).toContain("进首页那一下不算");
+    expect(await say(group.id, "@Coder " + question, coder)).toContain("进首页那一下不算");
   });
 });

@@ -11,6 +11,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 async function fixture() {
   const capture = vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler");
@@ -44,16 +45,18 @@ async function fixture() {
     await expect(tool(r, "kulo_watch", { action: "watch", ref, after })).resolves.toMatchObject({ status: "watching" });
     return ref;
   };
-  return { hub, scripted, a, b, topic, runs, tool, watch };
+  const send = (text: string, target: typeof a, topicId = topic.id) =>
+    hub.sendUserMessage(text, { topicId, ...picked(text, target) });
+  return { hub, scripted, a, b, topic, runs, tool, watch, send };
 }
 
 it("runs two ACP members of one group independently and keeps their tool authority and authors separate", async () => {
-  const { hub, a, b, topic, runs, tool, watch } = await fixture();
+  const { hub, a, b, topic, runs, tool, watch, send } = await fixture();
   const view = () => hub.getTopicView(topic.id, BG);
   try {
-    await hub.sendUserMessage("@Amia 确认车次", { topicId: topic.id });
+    await send("@Amia 确认车次", a);
     const first = await waitFor(() => runs[0]);
-    await hub.sendUserMessage("@Neon 准备清单", { topicId: topic.id });
+    await send("@Neon 准备清单", b);
     const second = await waitFor(() => runs[1]);
     const mainBrain = second.req.mainBrain!;
     const cid = mainBrain.conversationId;
@@ -96,15 +99,15 @@ it("runs two ACP members of one group independently and keeps their tool authori
 });
 
 it("routes an ACP member's automatic input independently of a concurrent API member", async () => {
-  const { hub, scripted, b, runs } = await fixture();
+  const { hub, scripted, b, runs, send } = await fixture();
   const api = await hub.collaboration.saveAgent({ name: "Ena", memory: "", instructions: "" });
   const group = await hub.collaboration.saveTopic({ title: "出行", members: [api.id, b.id] });
   const started = createGate(), release = createGate();
   scripted!.setHandlers({ orchestrator: [async () => { started.resolve(); await release.promise; return "人数已核实"; }] });
   try {
-    await hub.sendUserMessage("@Ena 核实人数", { topicId: group.id });
+    await send("@Ena 核实人数", api, group.id);
     await started.promise;
-    await hub.sendUserMessage("@Neon 安排订票", { topicId: group.id });
+    await send("@Neon 安排订票", b, group.id);
     const lane = await waitFor(() => runs[0]);
     const cid = lane.req.mainBrain!.conversationId;
     const state = await hub.harness.snapshot(KuloStateDoc, BG);
@@ -119,12 +122,12 @@ it("routes an ACP member's automatic input independently of a concurrent API mem
 });
 
 it("keeps an ACP watch silent and resumes the same member on the public answer", async () => {
-  const { hub, a, b, topic, runs, watch } = await fixture();
+  const { hub, a, b, topic, runs, watch, send } = await fixture();
   const view = () => hub.getTopicView(topic.id, BG);
   try {
-    await hub.sendUserMessage("@Amia 确认车次", { topicId: topic.id });
+    await send("@Amia 确认车次", a);
     const first = await waitFor(() => runs[0]);
-    await hub.sendUserMessage("@Neon 按车次安排接站", { topicId: topic.id });
+    await send("@Neon 按车次安排接站", b);
     const second = await waitFor(() => runs[1]);
     const cid = second.req.mainBrain!.conversationId;
     await watch(second);

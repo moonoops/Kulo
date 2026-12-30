@@ -3,6 +3,7 @@ import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { makeLiveState, makeTopic, noop, stubStorage } from "../../../test/helpers/fixtures";
 import { ConversationMessageList, KuloLiveWaitRow } from "./conversation-message-row";
+import { StreamingMessage } from "./message-motion";
 
 const dom = createDomHarness();
 const a = { id: "a", name: "Echo" };
@@ -114,8 +115,10 @@ describe("bubble groups and response handoff", () => {
     animations.length = 0;
     await mount([], stream);
     expect(animations).toHaveLength(0);
+    expect(one(".kulo-stream-delta")?.textContent).toBe("好了");
     await mount([reply], stream);
     expect(one(".kulo-streaming-message")).toBeNull();
+    expect(one(".kulo-stream-delta")).toBeNull();
     expect(document.querySelectorAll(".kulo-assistant-bubble")).toHaveLength(1);
     expect(animations.some(a => a.frames[0]?.transform)).toBe(false);
     await mount([reply], { ...waiting, activeTools: [{ name: "read", callId: "1" }] });
@@ -129,5 +132,101 @@ describe("bubble groups and response handoff", () => {
     expect(one(".kulo-streaming-message .kulo-bubble-sender")?.textContent).toBe("Echo");
     await mount([reply], { ...waiting, responseId: 8, retrying: { attempt: 1, at: now } });
     expect(one(".kulo-live-wait-pill")?.textContent).toContain("重试");
+  });
+
+  it("keeps the previous face until a new one arrives, without replaying on each chunk", async () => {
+    const faces = () => Array.from(document.querySelectorAll(".kulo-chat-cat-avatar"), el => el.getAttribute("data-state"));
+    await mount([], waiting);
+    const thinking = one(".kulo-chat-cat-avatar");
+    expect(faces()).toEqual(["thinking"]);
+    await mount([], { ...waiting, streamingText: "准备" });
+    expect(faces()).toEqual(["speaking", "thinking"]);
+    expect(one('[data-state="thinking"].kulo-chat-cat-avatar')).toBe(thinking);
+    const speaking = one(".kulo-chat-cat-avatar");
+    await mount([], { ...waiting, streamingText: reply.text });
+    expect(one(".kulo-chat-cat-avatar")).toBe(speaking);
+    await mount([reply], makeLiveState());
+    expect(faces()).toEqual(["idle", "speaking"]);
+    expect(document.querySelectorAll(".kulo-chat-row-avatar")).toHaveLength(1);
+  });
+
+  it("does not replay a previous face when motion is re-enabled after a reply", async () => {
+    document.documentElement.dataset.reduceMotion = "true";
+    await mount([], waiting);
+    await mount([], { ...waiting, streamingText: reply.text });
+    expect(one(".kulo-reply-cat")).toBeNull();
+    await mount([reply], makeLiveState());
+    delete document.documentElement.dataset.reduceMotion;
+    await mount([reply], makeLiveState());
+    expect(document.querySelectorAll(".kulo-chat-cat-avatar")).toHaveLength(1);
+    expect(one(".kulo-chat-cat-avatar")?.getAttribute("data-state")).toBe("idle");
+  });
+});
+
+describe("incremental reply text", () => {
+  const render = (text: string, bubbleMode = false) => dom.mount(<StreamingMessage text={text} bubbleMode={bubbleMode} />);
+
+  it.each([false, true])("keeps the prefix and recent chunks stable, even in a burst (bubble %s)", async bubble => {
+    const start = "我看过**报告**，";
+    await render(start, bubble);
+    expect(one(".kulo-stream-delta")).toBeNull();
+    const bold = one("strong");
+    await render(start + "有两点", bubble);
+    const added = one(".kulo-stream-delta");
+    expect(added?.textContent).toBe("有两点");
+    let text = start + "有两点建议";
+    await render(text, bubble);
+    expect(one(".kulo-stream-delta")).toBe(added);
+    for (let i = 0; i < 20; i++) await render(text += "嗯", bubble);
+    expect(one("strong")).toBe(bold);
+    expect(one("p")?.textContent).toBe(text.replaceAll("**", ""));
+    expect(document.querySelectorAll(".kulo-stream-delta").length).toBeLessThanOrEqual(4);
+    await render("更正后的正文", bubble);
+    expect(one(".kulo-stream-delta")).toBeNull();
+    expect(animations).toHaveLength(0);
+  });
+
+  it("fades a new list once and only its appended item or text afterwards", async () => {
+    const list = "行李\n\n- 雨伞\n- 水";
+    await render("行李");
+    await render(list);
+    expect(animations.map(a => a.node.tagName)).toEqual(["UL"]);
+    animations.length = 0;
+    await render(list + "壶");
+    expect(one("li:last-child .kulo-stream-delta")?.textContent).toBe("壶");
+    expect(animations).toHaveLength(0);
+    await render(list + "壶\n- 钥匙");
+    expect(animations.map(a => a.node.textContent)).toEqual(["钥匙"]);
+  });
+
+  it("picks up after formatting without splitting a joined emoji", async () => {
+    await render("**出发**");
+    const bold = one("strong");
+    await render("**出发**吧 👩");
+    expect(one("strong")).toBe(bold);
+    expect(one(".kulo-stream-delta")?.textContent).toBe("吧 👩");
+    await render("**出发**吧 👩‍💻");
+    expect(one(".kulo-stream-delta")).toBeNull();
+    expect(one("p")?.textContent).toBe("出发吧 👩‍💻");
+  });
+
+  it("bounds catch-up work and leaves all received paragraphs readable", async () => {
+    await render("开始");
+    await render("开始" + "\n\n正文".repeat(60));
+    expect(document.querySelectorAll("p")).toHaveLength(61);
+    expect(animations).toHaveLength(4);
+    expect(animations.every(a => a.node.tagName === "P")).toBe(true);
+  });
+
+  it("shows full snapshots, rewrites and reduced-motion updates without replay", async () => {
+    await render("第一段\n\n下一段");
+    await render("全新内容\n\n替换\n\n最后");
+    expect(animations).toHaveLength(0);
+    document.documentElement.dataset.reduceMotion = "true";
+    await render("全新内容\n\n替换\n\n最后一句");
+    await render("全新内容\n\n替换\n\n最后一句\n\n完成");
+    expect(one(".kulo-stream-delta")).toBeNull();
+    expect(one(".kulo-chat-markdown")?.textContent).toContain("最后一句");
+    expect(animations).toHaveLength(0);
   });
 });

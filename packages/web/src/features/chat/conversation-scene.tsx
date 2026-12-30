@@ -7,7 +7,7 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { useKeyedAction } from "../../lib/async-hooks";
 import { KuloIcon } from "../../kulo-icon";
 import { getReducedContentMotion, listenAll, useClipboardCopy, useReducedContentMotion } from "./message-motion";
-import { chatDeliveryLabel, legacyInvitationCode, type ChatViewItem, type PendingSubmissionBackup, type SubmissionState } from "./reliable-outbox";
+import { chatDeliveryLabel, legacyInvitationCode, legacyMentionCode, type ChatViewItem, type PendingSubmissionBackup, type SubmissionState } from "./reliable-outbox";
 import { ReplySourceAction } from "./reply-status";
 import "./chat-ui.css";
 import "./conversation-outline.css";
@@ -55,7 +55,7 @@ export function FailedMessageActions(p: {
   const preview = p.item.text.trim() || p.item.attachments?.[0]?.name || t("附件消息", "Attachment message");
   const name = preview.slice(0, 24);
   const label = t(`发送失败：${name}`, `Sending failed: ${name}`);
-  const canRetry = backup.errorCode !== "request_intent_conflict" && backup.errorCode !== legacyInvitationCode;
+  const canRetry = backup.errorCode !== "request_intent_conflict" && backup.errorCode !== legacyInvitationCode && backup.errorCode !== legacyMentionCode;
   const resend = t("重发", "Resend"), edit = t("编辑", "Edit"), remove = t("删除", "Delete");
   return (
     <span className="kulo-chat-send-failure">
@@ -439,7 +439,7 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
         {(centered || departing) && (
           <div ref={headingRef} className="kulo-conversation-welcome" data-kulo-navigation-key={conversationKey} data-exiting={!centered || undefined} aria-hidden={!centered || undefined}>
             <h2 className="kulo-page-title">
-              {welcomeTitle ?? <img className="kulo-conversation-wordmark" src={wordmarkUrl} alt="Kulo" draggable={false} />}
+              {welcomeTitle ?? <img className="kulo-conversation-wordmark" src={wordmarkUrl} alt="KULO.DEV" draggable={false} />}
             </h2>
           </div>
         )}

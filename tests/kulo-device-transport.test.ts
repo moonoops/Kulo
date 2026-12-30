@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { Socket } from "node:net";
 import { describe, expect, it } from "vitest";
+import type { WebSocket } from "ws";
 import { ConnectorTransports } from "../packages/hub/src/http/connector-transport.js";
 import { MobilePresenceRegistry, MOBILE_PRESENCE_LEASE_MS } from "../packages/hub/src/mobile-presence.js";
 
@@ -83,6 +84,28 @@ describe("current device transport observations", () => {
       expect(() => reg.observePresence("phone", { watchLinkState: { ...state, deviceInfo } })).toThrow();
     }
     expect(reg.view("watch")).toBeUndefined();
+  });
+
+  it("confirms an unresolved relay once, ignoring conflicts, closed sockets and superseded source tuples", () => {
+    const tracker = new ConnectorTransports(), confirmed: string[] = [];
+    const source = { address: "fd00::9", port: 41000 };
+    const watch = (label: string) => {
+      const ws = new EventEmitter() as WebSocket;
+      tracker.watchRelay(ws, { "x-kulo-connector-route": "unknown", "x-kulo-connector-source-ip": source.address,
+        "x-kulo-connector-source-port": String(source.port) }, (id) => confirmed.push(`${label}:${id}`));
+      return ws;
+    };
+    watch("closed").emit("close");
+    tracker.confirmRelays([source], () => "gateway");
+    const old = watch("old");
+    watch("new");
+    old.emit("close");
+    tracker.confirmRelays([{ ...source, address: "fd00::8" }], () => "other");
+    tracker.confirmRelays([source], () => undefined);
+    expect(confirmed).toEqual([]);
+    tracker.confirmRelays([source], () => "gateway");
+    tracker.confirmRelays([source], () => "replacement");
+    expect(confirmed).toEqual(["new:gateway"]);
   });
 
   it("only accepts P2P path evidence for P2P streams and ties forwarded sockets to their lifetimes", () => {

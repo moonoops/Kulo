@@ -15,12 +15,12 @@ import { consumeReplyDraft, type ReplyDrafts } from "./message-actions";
 import { getFrozenTargetUnavailableReason, resolveModalComposerRoute, type ModalFooterComposerTarget } from "./modal-footer-composer";
 import type { CheckChatTarget } from "./project-delivery";
 import {
-  consumePersistedDraft, newDeliveryId, redactChatInvitation, submissionKey,
+  newDeliveryId, redactChatInvitation, submissionKey,
   type PendingSubmissionBackup, type ReliableOutboxMetadata, type ReliableOutboxRecord, type SubmissionBackupInput,
 } from "./reliable-outbox";
 import { resolveFailedChatRetryEnvelope } from "./target-device-menu";
 import { transcribeVoiceRecording, type TranscribeVoice } from "./voice-recorder";
-import { verifyDraftTargets, workspaceDraft, type WorkspaceDraft } from "./workspace-draft";
+import { verifyDraftTargets, workspaceDraft, type DraftMention, type WorkspaceDraft } from "./workspace-draft";
 
 export interface IssuedInvitation { instruction: string; expiresAt: number }
 type CopyState = { status: "idle" | "copying" | "copied" } | { status: "manual"; invitation: IssuedInvitation } | { status: "failed"; message: string };
@@ -204,7 +204,7 @@ export function useChatDeviceJoin(opts: {
 }
 
 export interface UseChatSubmissionParams {
-  workspaceAgents?: readonly Pick<WorkspaceAgent, "id" | "name" | "enabled">[]; onEdit?: (text: string) => void;
+  workspaceAgents?: readonly Pick<WorkspaceAgent, "id" | "name" | "enabled">[];
   connected: boolean; outboxReady: boolean; deliveryScope?: string; clientId: string;
   activeTopicId: string; activeTopic?: TopicSummary; topics?: readonly TopicSummary[]; rootConversationId?: number; workspaceTurnId?: string;
   projectedTicketId?: string; projectedTicketRef: MutableRefObject<string | undefined>;
@@ -212,7 +212,7 @@ export interface UseChatSubmissionParams {
   topicDrafts: TopicDraftStore; currentDraftKey: string; currentConversationDraftKey: string;
   currentDraft?: string; getCurrentDraft?: () => string; currentReply?: ChatReplyReference; currentAttachments: DraftAttachment[];
   draftEditRevisionRef: MutableRefObject<number>;
-  editingSubmissionRef: MutableRefObject<Map<string, { id: string; sequence: number; scope: string; workspace?: WorkspaceDraft }>>;
+  editingSubmissionRef: MutableRefObject<Map<string, { id: string; sequence: number; scope: string }>>;
   selectedTargetDeviceId: string; persistedTargetDeviceId: string;
   topicTargetOverrides: Record<string, string>; setTopicTargetOverrides: Dispatch<SetStateAction<Record<string, string>>>;
   waitForPendingTargetDevice?: (topicId: string) => Promise<void>;
@@ -220,7 +220,8 @@ export interface UseChatSubmissionParams {
   viewingHistory: boolean; clearMessageWindow: () => void;
   captureSeenSpeech?: () => number[];
   nearBottomRef: MutableRefObject<boolean>; setShowToBottom: Dispatch<SetStateAction<boolean>>;
-  setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>; setReplyDrafts: Dispatch<SetStateAction<ReplyDrafts>>;
+  getCurrentMentions?: () => DraftMention[] | undefined;
+  consumeDraft: (key: string, text: string) => void; setReplyDrafts: Dispatch<SetStateAction<ReplyDrafts>>;
   removeAttachment: (draftKey: string, localId: string) => void;
   setActionError: Dispatch<SetStateAction<string | null>>; clearError: () => void;
   closeProjection: () => void; selectTopic: (topicId: string) => void;
@@ -254,13 +255,6 @@ const draftMeta = (topicId: string, rawUserText: string, draftKey = composerDraf
   ({ topicId, draftKey, rawUserText, draftAttachments });
 
 export function useChatSubmission(p: UseChatSubmissionParams) {
-  const drafts = useRef(new Map<string, WorkspaceDraft>());
-  const previous = () => drafts.current.get(p.currentDraftKey) ?? p.editingSubmissionRef.current.get(p.currentDraftKey)?.workspace;
-  const onDraftTextChange = (text: string) => {
-    if (!p.projectedTicketId && text) drafts.current.set(p.currentDraftKey, workspaceDraft(text, p.activeTopic, p.workspaceAgents, previous()));
-    else drafts.current.delete(p.currentDraftKey);
-    p.onEdit?.(text);
-  };
   const refs = useRef({ flight: false, intent: undefined as string | undefined, resuming: new Set<string>() });
   const [resumingQueuedTopic, setResumingQueuedTopic] = useState<string>();
   const { setActionError, enqueueWs, waitForQueuedAck } = p;
@@ -274,8 +268,7 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     return topic.id;
   };
   const clearDraft = (key: string, text: string, reply?: ChatReplyReference, atts: DraftAttachment[] = []) => {
-    if (p.getCurrentDraft?.() === text) drafts.current.delete(key);
-    p.setComposerDrafts((cur) => consumePersistedDraft(cur, key, text));
+    p.consumeDraft(key, text);
     p.setReplyDrafts((cur) => consumeReplyDraft(cur, key, reply));
     atts.forEach((a) => p.removeAttachment(key, a.localId));
   };
@@ -328,6 +321,7 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     p.clearError();
     const srcReply = isDraft ? p.currentReply : undefined;
     const liveDraft = isDraft ? (p.getCurrentDraft?.() ?? p.currentDraft ?? "") : "";
+    const mentions = isDraft && !p.projectedTicketId ? p.getCurrentMentions?.() : undefined;
     // Attribution is a local preview until the Hub resolves the source message.
     const reference = srcReply && { ...srcReply };
     if (reference) delete reference.authorName;
@@ -367,8 +361,8 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     };
     const sendChat = (topicId: string, text: string, expectedConversationId?: number, targetDeviceId?: string) => {
       const topic = topicId === p.activeTopicId ? p.activeTopic : p.topics?.find(t => t.id === topicId);
-      const prior = isDraft && !p.projectedTicketId && topicId === p.activeTopicId ? previous() : undefined;
-      const workspace = verifyDraftTargets(workspaceDraft(text, topic, p.workspaceAgents, prior), topic, p.workspaceAgents);
+      const draft = mentions?.length ? workspaceDraft(content, topic, mentions) : workspaceDraft(text, topic);
+      const workspace = verifyDraftTargets(draft, topic, p.workspaceAgents);
       return dispatchSubmissionWithAck({ ...draftMeta(topicId, text, composerDraftKey(topicId), readyDrafts), state: "sending", envelope: chatEnv(topicId, text, { expectedConversationId, replyTo, seenSpeechIds, attachments, targetDeviceId,
         workspace, expectedAssistantRevision: topic?.assistantRevision ?? 0,
       }) });
@@ -438,7 +432,7 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       const text = label ? t(`[关于文件「${label}」]\n${raw}`, `[About file "${label}"]\n${raw}`) : raw;
       const topic = p.topics?.find(t => t.id === topicId);
       return { envelope: chatEnv(topicId, text, { expectedConversationId: target.conversationId, expectedAssistantRevision: topic?.assistantRevision ?? 0,
-        workspace: verifyDraftTargets(workspaceDraft(text, topic, p.workspaceAgents), topic, p.workspaceAgents) }), metadata: draftMeta(topicId, text) };
+        workspace: verifyDraftTargets(workspaceDraft(text, topic), topic, p.workspaceAgents) }), metadata: draftMeta(topicId, text) };
     });
   const steerFrozenTicket = async (target: ModalFooterComposerTarget, rawText: string) => {
     if (resolveModalComposerRoute(target, "message") === "send_to_topic") return sendToFrozenTopic(target, rawText);
@@ -448,5 +442,5 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       return { envelope: steerEnv(target.ticketId!, raw), metadata: draftMeta(topicId, raw, composerDraftKey(topicId, target.ticketId)) };
     });
   };
-  return { resumingQueuedTopic, dispatchSubmissionWithAck, resumeQueuedMessages, submitMessage, sendToFrozenTopic, steerFrozenTicket, transcribeVoice, onDraftTextChange };
+  return { resumingQueuedTopic, dispatchSubmissionWithAck, resumeQueuedMessages, submitMessage, sendToFrozenTopic, steerFrozenTicket, transcribeVoice };
 }

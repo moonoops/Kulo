@@ -6,6 +6,7 @@ import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 const defaultModel = "shared-chat", defaultProvider = "api-shared";
 const assistant = (thinkingLevel: string) => ({ defaultProvider, defaultModel, thinkingLevel });
@@ -62,7 +63,8 @@ it("sends independent effort levels on the same model in direct and group chats,
 
   const check = async (topicId: string, ...levels: string[]) => {
     const start = requests.length;
-    await sendAndWait(hub, levels.length === 1 ? "你好" : "@所有人 每人说一句", { topicId });
+    const text = topicId === group.id ? "@Kulo @Evolver @Coder 每人说一句" : "你好";
+    await sendAndWait(hub, text, { topicId, ...topicId === group.id && picked(text, ...members) });
     const view = await waitForTopicSettled(hub, topicId, () => requests.length >= start + levels.length);
     expect(view.live.runFailure).toBeUndefined();
     if (topicId === group.id) {

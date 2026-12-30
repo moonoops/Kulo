@@ -22,7 +22,7 @@ import { restoreReplyDraft, type ReplyDrafts } from "../chat/message-actions";
 import { listenAll, useLiveResponseEntryMotion, useMessageEntryMotion } from "../chat/message-motion";
 import { checkChatTarget, composerProjectBinding, type CheckChatTarget } from "../chat/project-delivery";
 import {
-  consumedOutboxReceipts, mergeChatSubmissions, newDeliveryId, outboxSubmissions,
+  consumePersistedDraft, consumedOutboxReceipts, mergeChatSubmissions, newDeliveryId, outboxSubmissions,
   restoreDraftAttachments, splitChatTimeline, submissionKey, type PendingSubmissionBackup, type ReliableOutboxRecord,
 } from "../chat/reliable-outbox";
 import { useTargetDeviceSelection } from "../chat/target-device-menu";
@@ -32,7 +32,7 @@ import { cardAdjustmentDraft } from "../genui/card-value-summary";
 import { hasBlockingOverlay } from "../shortcuts/shortcuts";
 import { composerDraftKey, conversationTaskOwner, isConversationUpdate, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
 import { conversationViewKey, TopicDraftStore } from "../topics/topic-drafts";
-import type { WorkspaceDraft } from "../chat/workspace-draft";
+import { editMentions, restoreMentions, type DraftChange, type DraftMention } from "../chat/workspace-draft";
 import { singleWorkspaceReply, type WorkspaceControl } from "../chat/workspace-live";
 import { focusRef, type HubConnection, type ShellNavState } from "./use-workbench-state";
 
@@ -244,12 +244,12 @@ export function useConversationState(
   const [showToBottom, setShowToBottom] = useState(false);
 
   const navReq = useRef<AbortController | null>(null);
-  const editRevRef = useRef(0), editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string; workspace?: WorkspaceDraft }>());
+  const editRevRef = useRef(0), editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
   const chatNavRef = useRef(false), skipAnchorRef = useRef(false), nearBottomRef = useRef(true), scrollLatestRef = useRef(false);
   const rt = useRef({
     timer: undefined as ReturnType<typeof setTimeout> | undefined, view: "", scope, firstScope: undefined as string | undefined,
     drafts: {} as Record<string, string>, topics: [] as TopicSummary[], draftKey: "", canJoin: false, joinDraft: "", hasAttachments: false,
-    draftBindings: new Map<string, string | null>(), binding: null as string | null,
+    draftBindings: new Map<string, string | null>(), binding: null as string | null, mentions: new Map<string, DraftMention[]>(),
     prevRootConv: undefined as number | undefined, rotOutbox: new Set<string>(),
   });
   rt.current.scope = scope;
@@ -352,8 +352,20 @@ export function useConversationState(
     setDraftRev((v) => v + 1);
   }, []);
   const inviteDraft = (v: string, k: string, ok: boolean) => (ok && !editSubRef.current.has(k) && parseStandaloneDeviceInvitation(v) ? v : "");
-  const editDraft = (val: string, force: boolean) => {
+  const setMentions = (key: string, picks?: DraftMention[]) => {
+    if (picks?.length) rt.current.mentions.set(key, picks);
+    else rt.current.mentions.delete(key);
+  };
+  const consumeDraft = (key: string, text: string) => {
+    const current = rt.current.drafts;
+    const next = consumePersistedDraft(current, key, text);
+    if (current === next) return;
+    setMentions(key, editMentions(rt.current.mentions.get(key), 0, text.length, -text.length));
+    setDrafts(next);
+  };
+  const editDraft = (val: string, force: boolean, picks?: DraftMention[]) => {
     const k = rt.current.draftKey;
+    setMentions(k, picks);
     editRevRef.current++;
     if (val) rt.current.draftBindings.set(k, rt.current.binding);
     else if (!rt.current.hasAttachments) rt.current.draftBindings.delete(k);
@@ -365,9 +377,11 @@ export function useConversationState(
   const getCurrentDraft = useCallback(() => rt.current.drafts[rt.current.draftKey] ?? "", []);
   const setCurrentDraft = useCallback((v: string | ((cur: string) => string)) => {
     const k = rt.current.draftKey;
-    editDraft(typeof v === "function" ? v(rt.current.drafts[k] ?? "") : v, true);
+    const prior = rt.current.drafts[k] ?? "";
+    const next = typeof v === "function" ? v(prior) : v;
+    editDraft(next, true, typeof v === "function" && next.startsWith(prior.trimEnd()) ? rt.current.mentions.get(k) : undefined);
   }, [setDrafts]);
-  const onDraftChange = useCallback((v: string) => editDraft(v, false), []);
+  const onDraftChange = useCallback<DraftChange>((v, picks) => editDraft(v, false, picks), []);
 
   const atts = useTopicAttachments();
   const curAtts = atts.getAttachments(draftKey);
@@ -589,10 +603,10 @@ export function useConversationState(
     const key = scopedKey(sub.draftKey, sub.outboxScope);
     const id = submissionKey(sub);
     if (isEditingSubmission(sub)) return focusRef(composerRef);
-    const workspace = sub.envelope.type === "chat.send" ? {
-      workspaceMentions: sub.envelope.workspaceMentions, expectedWorkspaceRevision: sub.envelope.expectedWorkspaceRevision,
-    } : undefined;
-    editSubRef.current.set(key, { id, sequence: sub.localSequence, scope: sub.outboxScope, workspace });
+    if (sub.envelope.type === "chat.send") {
+      setMentions(key, restoreMentions(sub.rawUserText, sub.envelope, rt.current.drafts[key] ?? "", rt.current.mentions.get(key)));
+    }
+    editSubRef.current.set(key, { id, sequence: sub.localSequence, scope: sub.outboxScope });
     editRevRef.current++;
     setDrafts((c) => restoreComposerDraft(c, key, sub.rawUserText));
     setReplyDrafts((c) => restoreReplyDraft(c, key, sub.envelope.replyTo));
@@ -744,13 +758,13 @@ export function useConversationState(
     submissionSlice: {
       connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics, checkTarget,
       rootConversationId: rootConvId, workspaceTurnId: live.workspaceTurnId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,
-      getCurrentDraft,
+      getCurrentDraft, getCurrentMentions: () => rt.current.mentions.get(draftKey),
       currentReply: reply, currentAttachments: curAtts, draftEditRevisionRef: editRevRef, editingSubmissionRef: editSubRef,
       selectedTargetDeviceId: targetDevice.selectedTargetDeviceId, persistedTargetDeviceId: targetDevice.persistedTargetDeviceId,
       topicTargetOverrides: targetDevice.topicTargetOverrides, setTopicTargetOverrides: targetDevice.setTopicTargetOverrides,
       waitForPendingTargetDevice: targetDevice.waitForPendingTargetDevice, viewingHistory, clearMessageWindow: clearWindow,
       captureSeenSpeech: () => visibleSpeechIds(respMsgs, scrollRef.current),
-      nearBottomRef, setShowToBottom, setComposerDrafts: setDrafts, setReplyDrafts,
+      nearBottomRef, setShowToBottom, consumeDraft, setReplyDrafts,
       removeAttachment: atts.removeAttachment, setActionError, clearError: hub.clearError, selectTopic,
       enqueueWs: hub.enqueueWs, retryQueuedWs: hub.retryQueuedWs, waitForQueuedAck: hub.waitForQueuedAck,
       discardFailedWs: hub.discardFailedWs, sendWsWithAck: hub.sendWsWithAck, deviceJoin, onSideQuestionSubmit: sideQuestion.openFromBtw,
@@ -758,6 +772,7 @@ export function useConversationState(
     composerProps: {
       isSendDisabled: !hub.settings,
       textareaRef: composerRef, draftText: draft, draftRevision: draftRev, replyTo: reply, onCancelReply: () => setReply(undefined),
+      draftMentions: rt.current.mentions.get(draftKey), mentionGroup: activeTopic?.collaboration,
       onDraftTextChange: onDraftChange, attachments: curAtts, checkVoiceTarget: checkComposer,
       onEnqueueFiles: (files: FileList | File[]) => {
         if (!rt.current.draftBindings.has(draftKey)) rt.current.draftBindings.set(draftKey, rt.current.binding);

@@ -5,6 +5,7 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createHubFixture, respond, transportFixture } from "./helpers/hub-harness.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 async function group(respond: NonNullable<Parameters<typeof createHubFixture>[0]>["respond"]) {
   const fixture = await createHubFixture({ respond });
@@ -12,8 +13,8 @@ async function group(respond: NonNullable<Parameters<typeof createHubFixture>[0]
   const a = await hub.collaboration.saveAgent({ name: "Amia", instructions: "alpha-speaker", memory: "alpha-secret" });
   const b = await hub.collaboration.saveAgent({ name: "Neon", instructions: "beta-speaker", memory: "beta-secret" });
   const topic = await hub.collaboration.saveTopic({ title: "报名", members: [a.id, b.id] });
-  const send = (content: string, requestId = randomUUID(), whenBusy: "steer" | "followUp" = "steer") =>
-    hub.deliverClientMessage({ type: "chat.send", content, requestId, topicId: topic.id, whenBusy });
+  const send = (content: string, members: (typeof a)[], requestId = randomUUID(), whenBusy: "steer" | "followUp" = "steer") =>
+    hub.deliverClientMessage({ type: "chat.send", content, requestId, topicId: topic.id, whenBusy, ...picked(content, ...members) });
   return { ...fixture, a, b, topic, send, view: () => hub.getTopicView(topic.id, BG) };
 }
 
@@ -30,12 +31,13 @@ describe("independent group conversations", () => {
     const neon = await hub.collaboration.saveAgent({ name: "Neon", instructions: "", memory: "PrivateNote-765" });
     const topic = await hub.collaboration.saveTopic({ title: "展览", members: ["kulo", neon.id] });
     const view = () => hub.getTopicView(topic.id, BG);
-    const send = (content: string) => hub.deliverClientMessage({ type: "chat.send", content, requestId: randomUUID(), topicId: topic.id });
+    const send = (content: string, target: typeof mainMember) =>
+      hub.deliverClientMessage({ type: "chat.send", content, requestId: randomUUID(), topicId: topic.id, ...picked(content, target) });
     const input = (call: number) => JSON.parse(captures[call - 1]!.requestJson!).input;
     try {
-      await send("@Kulo 核对展览名单");
+      await send("@Kulo 核对展览名单", mainMember);
       await held.promise;
-      await send("@Neon 准备入场提示");
+      await send("@Neon 准备入场提示", neon);
       await waitFor(async () => (await view()).messages.some(m => m.author?.id === neon.id && m.text === "Done 3"));
       expect(JSON.stringify(input(3))).toContain("核对展览名单");
       expect(JSON.stringify(input(3))).not.toMatch(/Thought-[12]|call_[12]/);
@@ -47,7 +49,7 @@ describe("independent group conversations", () => {
       expect(input(i).slice(0, input(prev).length)).toEqual(input(prev));
       expect(JSON.stringify(input(i))).not.toMatch(/Done 3|入场提示|Thought-3|PrivateNote-765/);
     }
-    await send("@Kulo 你看到 Neon 的答复了吗");
+    await send("@Kulo 你看到 Neon 的答复了吗", mainMember);
     await waitFor(() => captures.length === 9);
     expect(JSON.stringify(input(9))).toContain("Done 3");
   });
@@ -62,10 +64,10 @@ describe("independent group conversations", () => {
     });
     const id = randomUUID();
     try {
-      await send("@Amia 核实到场人数");
+      await send("@Amia 核实到场人数", [a]);
       await first.promise;
-      await send("@Neon 写签到提示", id);
-      await send("@Neon 写签到提示", id);
+      await send("@Neon 写签到提示", [b], id);
+      await send("@Neon 写签到提示", [b], id);
       await waitFor(async () => (await view()).messages.some(m => m.text === "请出示报名码"));
       expect(calls).toHaveLength(2);
       expect(calls[1]).toContain("核实到场人数");
@@ -86,7 +88,7 @@ describe("independent group conversations", () => {
       return "签到处在一楼";
     });
     try {
-      await send("@Amia 核实人数，@Neon 写一句签到提示");
+      await send("@Amia 核实人数，@Neon 写一句签到提示", [a, b]);
       await waitFor(async () => (await view()).messages.some(m => m.author?.id === b.id));
       expect((await view()).live.author?.id).toBe(a.id);
     } finally { gate.resolve(); }
@@ -97,16 +99,18 @@ describe("independent group conversations", () => {
 
   it("keeps a referenced agent as context without reassigning their ongoing work", async () => {
     const gate = createGate(), calls: string[] = [];
-    const { send, view, b } = await group(async ctx => {
+    const { send, view, a, b } = await group(async ctx => {
       calls.push(JSON.stringify(ctx.messages));
       if (calls.length === 1) { await gate.promise; return "36人"; }
       return "我核算费用";
     });
     try {
-      await send("@Amia 核实人数");
+      await send("@Amia 核实人数", [a]);
       await waitFor(() => calls.length);
-      await send("@Neon 等 @Amia 那份人数出来算午餐费");
+      const text = "@Neon 等 @Amia 那份人数出来算午餐费";
+      await send(text, [b]);
       await waitFor(async () => (await view()).messages.some(m => m.author?.id === b.id));
+      expect((await view()).messages.find(m => m.text === text)?.workspaceMentions).toEqual(picked(text, b).workspaceMentions);
     } finally { gate.resolve(); }
     await waitFor(async () => !(await view()).live.busy);
     expect(calls).toHaveLength(2);
@@ -121,8 +125,8 @@ describe("independent group conversations", () => {
       return fauxAssistantMessage("", { stopReason: "aborted" });
     });
     try {
-      await send("@Amia 核实人数");
-      await send("@Neon 审阅报名表", randomUUID(), "followUp");
+      await send("@Amia 核实人数", [a]);
+      await send("@Neon 审阅报名表", [b], randomUUID(), "followUp");
       const turns = await waitFor(async () => {
         const active = (await view()).live.workspaceTurns;
         return active?.length === 2 && active;
@@ -139,7 +143,7 @@ describe("independent group conversations", () => {
 
   it("restores the original request when the first member retries while the second is still running", async () => {
     const gate = createGate(), fail = createGate(), started = createGate();
-    const { hub, topic, send, view, a } = await group(async (_, call) => {
+    const { hub, topic, send, view, a, b } = await group(async (_, call) => {
       if (call.index === 0) {
         await fail.promise;
         return fauxAssistantMessage([], { stopReason: "error", errorMessage: "403: temporarily disabled" });
@@ -149,8 +153,8 @@ describe("independent group conversations", () => {
     });
     const state = async () => (await hub.harness.snapshot(KuloStateDoc, BG))?.workspaceRuns?.[topic.conversationId];
     try {
-      await send("@Amia 核实人数");
-      await send("@Neon 写签到提示");
+      await send("@Amia 核实人数", [a]);
+      await send("@Neon 写签到提示", [b]);
       await started.promise;
       fail.resolve();
       const failed = await waitFor(async () => (await view()).live.workspaceTurns?.find(t => t.author.id === a.id && t.runFailure));
@@ -171,8 +175,8 @@ describe("independent group conversations", () => {
       return "恢复后交付";
     });
     try {
-      await send("@Amia 核实人数");
-      await send("@Neon 检查报名表");
+      await send("@Amia 核实人数", [a]);
+      await send("@Neon 检查报名表", [b]);
       const failed = await waitFor(async () => (await view()).live.workspaceTurns?.find(t => t.author.id === b.id && t.runFailure), 5000);
       const retry = () => hub.deliverClientMessage({ type: "chat.retry", requestId: randomUUID(), topicId: topic.id,
         expectedConversationId: topic.conversationId, expectedWorkspaceTurnId: failed.workspaceTurnId });

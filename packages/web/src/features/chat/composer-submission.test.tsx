@@ -6,6 +6,7 @@ import { makeSettings, makeTopic, noop } from "../../../test/helpers/fixtures";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { KuloComposer, type DraftAttachment } from "../../kulo-composer";
 import { setLanguage } from "../../kulo-i18n";
+import { CollaborationContext } from "../collaboration/context";
 import { useConversationState } from "../shell/use-conversation-state";
 import type { HubConnection } from "../shell/use-workbench-state";
 import { ConversationMessageList } from "./conversation-message-row";
@@ -187,7 +188,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
       const member = topics.find(t => t.id === "team")?.collaboration?.members[1];
       const sub = useChatSubmission({
-        ...conv.submissionSlice, onEdit: conv.composerProps.onDraftTextChange,
+        ...conv.submissionSlice,
         ...(opts.captureSeenSpeech ? { captureSeenSpeech: opts.captureSeenSpeech } : {}),
         workspaceAgents: member ? [{ id: member, name: "Coder" }, { id: "kulo", name: "Kulo" }] : [],
         ...(opts.onSideQuestionSubmit ? { onSideQuestionSubmit: opts.onSideQuestionSubmit } : {}),
@@ -202,7 +203,14 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       convApi = conv;
       subApi = sub;
 
-      return <>
+      const group = activeTopicId === "team";
+      return <CollaborationContext.Provider value={{
+        available: true, agents: [], reload: vi.fn(), editAgent: noop, editTopic: noop, openTopic: noop,
+        efforts: { busy: false, select: noop, view: { topicId: activeTopicId, groupId: group ? "team" : undefined, revision: "1",
+          members: [{ id: "kulo", name: "Kulo" }, ...(member && group ? [{ id: member, name: "Coder" }] : [])]
+            .map(m => ({ ...m, defaultLevel: "high", options: [{ id: "low" }, { id: "high" }] })),
+        } },
+      }}>
         <div ref={chatScrollRef} className="mc-chat-scroll" onScroll={conv.onScroll}>
           <div key={conv.streamKey} className="kulo-conversation-stream">
             {opts.renderMessages && <ConversationMessageList {...conv.msgListProps} topic={conv.submissionSlice.activeTopic}
@@ -215,15 +223,14 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         </div>
         <KuloComposer
           {...conv.composerProps}
-          onDraftTextChange={sub.onDraftTextChange}
           connected
           canQueueMessages
           allowVoice={false}
           busy={hub.live.busy} onAbort={conv.abort}
-          conversationKey="topic:root:1"
+          chatEfforts conversationKey={activeTopicId}
           onSubmit={() => void sub.submitMessage()}
         />
-      </>;
+      </CollaborationContext.Provider>;
     }
 
     await dom.mount(<Harness />);
@@ -234,10 +241,11 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       return el!;
     };
 
-    const typeText = async (value: string) => {
+    const typeText = async (value: string, caret = value.length) => {
       const el = textarea();
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
+        Object.assign(el, { selectionStart: caret, selectionEnd: caret });
         el.dispatchEvent(new Event("input", { bubbles: true }));
       });
     };
@@ -536,6 +544,8 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     const h = await mountWorkbench({ member: "coder", live: { ...a, workspaceTurns: [a, b, failed] } });
     expect(h.getConv().abort).toBeUndefined();
     expect(dom.q('[aria-label="停止生成"]')).toBeNull();
+    await h.typeText("@");
+    await dom.click("Coder", '[role="option"]');
     await h.typeText("@Coder 再核一下报名人数");
     await h.pressEnter();
     expect(h.enqueued[0]?.envelope).toMatchObject({ type: "chat.send", topicId: "team", workspaceMentions: [{ id: "coder" }] });
@@ -575,19 +585,85 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     });
   });
 
-  it("pins group mentions to UTF-16 positions and the membership at composition", async () => {
+  it("sends the same literal @text in a group and in private without assigning a member", async () => {
+    const h = await mountWorkbench({ member: "original" });
+    const text = "@Coder 我没再@你了，@全员 me@Coder.net";
+    await h.typeText(text);
+    expect(dom.q(".kulo-mention-label")).toBeNull();
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({ content: text, expectedWorkspaceRevision: 1 });
+    expect(h.enqueued[0]?.envelope).not.toHaveProperty("workspaceMentions");
+    await act(async () => h.getConv().openTopic("root"));
+    await h.typeText("@");
+    expect(dom.q('[role="listbox"]')).toBeNull();
+    await h.typeText(text);
+    await h.pressEnter();
+    expect(h.enqueued[1]?.envelope).toMatchObject({ topicId: "root", content: text });
+    expect(h.enqueued[1]?.envelope).not.toHaveProperty("workspaceMentions");
+  });
+
+  it("pins only picked group mentions to UTF-16 positions and the membership at composition", async () => {
     const h = await mountWorkbench({ member: "original", captureSeenSpeech: () => [11] });
-    await h.typeText("  👋 @Kulo 让 ＠Coder 再看看 ");
+    await h.typeText("  👋 @");
+    await dom.click("Kulo", '[role="option"]');
+    await h.typeText("  👋 @Kulo 让 ＠");
+    await dom.click("Coder", '[role="option"]');
+    await h.typeText("  👋 @Kulo 让 @Coder 再看看 @Coder ");
+    await act(async () => h.getConv().openTopic("root"));
+    expect(dom.q(".kulo-mention-label")).toBeNull();
+    await act(async () => h.getConv().openTopic("team"));
+    expect(dom.qa(".kulo-mention-label").map(el => el.textContent)).toEqual(["@Kulo", "@Coder"]);
     await h.pressEnter();
     expect(h.enqueued[0]?.envelope).not.toHaveProperty("seenSpeechIds");
     expect(h.enqueued[0]?.envelope).toMatchObject({
-      type: "chat.send", topicId: "team", content: "👋 @Kulo 让 ＠Coder 再看看", expectedWorkspaceRevision: 1,
+      type: "chat.send", topicId: "team", content: "👋 @Kulo 让 @Coder 再看看 @Coder", expectedWorkspaceRevision: 1,
       workspaceMentions: [{ id: "kulo", name: "Kulo", start: 3, end: 8 }, { id: "original", name: "Coder", start: 11, end: 17 }],
     });
+    expect(dom.q(".kulo-mention-label")).toBeNull();
+    await h.typeText("  👋 @Kulo 让 @Coder 再看看 @Coder ");
+    await h.pressEnter();
+    expect(h.enqueued[1]?.envelope).not.toHaveProperty("workspaceMentions");
+  });
+
+  it("restores a failed explicit mention before a new draft with another pick and identically typed names", async () => {
+    const record = failedGroupSend(4, "@Coder @Coder");
+    if (record.envelope.type !== "chat.send") throw new Error("bad fixture");
+    const picked = { id: "original", name: "Coder", start: 7, end: 13 };
+    record.envelope.expectedWorkspaceRevision = 1;
+    record.envelope.workspaceMentions = [picked];
+    const h = await mountWorkbench({ member: "original", initialOutbox: [record], renderMessages: true });
+    expect(dom.qa(".kulo-chat-mention-label").map(el => el.textContent)).toEqual(["@Coder"]);
+    await h.typeText("@");
+    await dom.click("Kulo", '[role="option"]');
+    const [item] = h.getConv().msgListProps.pendingSubmissions;
+    await act(async () => h.getConv().recoverSub(item!));
+    expect(h.textarea().value).toBe("@Coder @Coder\n@Kulo");
+    expect(dom.qa(".kulo-mention-label").map(el => el.textContent)).toEqual(["@Coder", "@Kulo"]);
+    await h.typeText("  @Coder @Coder\n@Kulo", 2);
+    await h.typeText("  @Coder @Coder\n@Kulo  ");
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({
+      content: "@Coder @Coder\n@Kulo", workspaceMentions: [picked, { id: "kulo", name: "Kulo", start: 14, end: 19 }],
+    });
+    expect(h.enqueued[0]?.metadata).toMatchObject({ replacesFailed: { id: record.id, sequence: 4, scope: record.scope } });
+  });
+
+  it("drops a deleted pick and does not revive it when the identical name is typed", async () => {
+    const h = await mountWorkbench({ member: "original" });
+    await h.typeText("@");
+    await dom.click("Coder", '[role="option"]');
+    await h.typeText("@Cder ", 2);
+    await h.typeText("@Coder ", 3);
+    expect(dom.q(".kulo-mention-label")).toBeNull();
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({ content: "@Coder" });
+    expect(h.enqueued[0]?.envelope).not.toHaveProperty("workspaceMentions");
   });
 
   it("keeps a draft local if a member is deleted and replaced under the same name", async () => {
     const h = await mountWorkbench({ member: "original" });
+    await h.typeText("@");
+    await dom.click("Coder", '[role="option"]');
     await h.typeText("@Coder 检查");
     await h.replaceMember("replacement");
     await h.typeText("@Coder 检查设置");
@@ -596,6 +672,8 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     expect(h.textarea().value).toBe("@Coder 检查设置");
     expect(h.getActionError()).toContain("重新点名");
     await h.typeText("检查设置");
+    await h.typeText("@");
+    await dom.click("Coder", '[role="option"]');
     await h.typeText("@Coder 检查设置");
     await h.pressEnter();
     expect(h.enqueued[0]?.envelope).toMatchObject({

@@ -11,23 +11,21 @@
 .kulo-conversation-wordmark {
   display: block;
   margin-inline: auto;
-  width: clamp(150px, min(45%, 38vh), 310px);
-  max-width: 100%;
+  width: min(422px, 70%, 65vh);
   height: auto;
   max-height: max(0px, calc(var(--kulo-intro-room, 100vh) - var(--kulo-wordmark-gap) - 12px));
-  aspect-ratio: 67 / 25;
+  aspect-ratio: 422 / 88;
   object-fit: contain;
   user-select: none;
 }
 
-.light .kulo-conversation-wordmark { filter: brightness(.76) saturate(1.2); }
+.light .kulo-conversation-wordmark { filter: invert(1); }
 
 @media (max-width: 680px) {
   .kulo-conversation-scene[data-wordmark] .kulo-conversation-welcome { --kulo-wordmark-gap: 28px; }
-  .kulo-conversation-wordmark { width: clamp(145px, min(53%, 32vh), 217px); }
 }
 
 @media (max-height: 420px) {
   .kulo-conversation-scene[data-wordmark] .kulo-conversation-welcome { --kulo-wordmark-gap: 10px; }
-  .kulo-conversation-wordmark { width: min(150px, 36vh); }
+  .kulo-conversation-wordmark { max-width: 211px; }
 }

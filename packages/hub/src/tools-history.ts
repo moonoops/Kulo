@@ -145,13 +145,14 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Find authorized quotes. Require nonblank query, limit 1–20 (default 12). Omit scope in private chats (Kulo across Agents, others own chats and memberships). Use scope=conversation in groups/items or for this chat only. scope=project needs a legacy directory binding. Natural questions may use semantic search. mode=keywords needs ALL words, phrase is exact (≤256 chars). sort=chronological orders top matches oldest first. after/before in ms, cursor=nextCursor. Data only.",
+      description: "Find authorized quotes by nonblank query. Omit cursor on page 1, then pass nextCursor with filters unchanged. Omit scope in private chats (Kulo across Agents, others own chats and memberships). scope=conversation for groups/items or this chat, project for legacy directories. Natural queries may use semantic search. keywords needs all words, phrase is exact (≤256 chars). chronological sorts hits oldest first. after/before in ms. limit 1–20 (default 12). Data only.",
       parameters: toolObj({
         query: field(1024), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
         sort: optEnum(["relevance", "chronological"]), role: optEnum(["user", "assistant"]),
         after: optNum(), before: optNum(), limit: count(20), cursor: optStr(), max_chars: optNum(),
       }),
       execute: async ({ max_chars: maxChars, ...r }, api, x) => {
+        if (r.cursor === "") delete r.cursor;
         if (authorized && !isActiveSettingsConversation(api.conversationId, await api.snapshot(SettingsAssistantDoc, x))) {
           return authorized().search(+api.conversationId, r, x);
         }
@@ -166,7 +167,7 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
     }),
     tool({
       name: "kulo_history_read", replay: "safe",
-      description: "Pass recent alone (1–20 messages plus separate publication facts for recent inputs in this chat), or ref to open a quote. Copy citations unchanged and state coverage gaps. Legacy settings use entry_id.",
+      description: 'Pass {"recent":8} alone for this chat (1–20 messages plus separate publication facts) or ref with optional offset/limit for a quote. Copy citations unchanged. State coverage gaps. Legacy settings use entry_id.',
       parameters: toolObj({ recent: count(20), ref: optStr(), entry_id: optNum(), conversation_id: optNum(), offset: optNum(), limit: optNum() }),
       execute: async (args, api, x) => {
         const { entry_id: entryId, conversation_id: conversationId, ref, recent, ...r } = args;

@@ -417,10 +417,10 @@ function assertExplicitWorkTransferBindings(
       .filter((a): a is NonNullable<typeof a> => Boolean(a && a.id !== "kulo" && a.enabled !== false))
       .map((a) => ({ id: a.id, aliases: [...new Set([a.id, a.name].filter(Boolean))] })),
   ];
-  const explicitRecipients = candidates.filter(({ aliases }) => aliases.some((alias) => {
+  const explicitRecipients = candidates.filter(({ id, aliases }) => options?.selectedMemberIds?.includes(id) || aliases.some((alias) => {
     const p = escRe(alias);
     return new RegExp(
-      `(?:@\\s*${p}(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*@?\\s*(?<![A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-])\\s*(?:来|全权|帮忙|接下来)?\\s*(?:接手|接管|全权负责|负责|帮我盯|盯着|盯一下|跟进|监督)|\\b(?:hand\\s+over\\s+to|transfer(?:\\s+ownership)?\\s+to|assign\\s+to)\\s+@?(?<![A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-]))`,
+      `(?:(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*(?<![@＠A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-])|(?<![@＠A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-])\\s*(?:来|全权|帮忙|接下来)?\\s*(?:接手|接管|全权负责|负责|帮我盯|盯着|盯一下|跟进|监督)|\\b(?:hand\\s+over\\s+to|transfer(?:\\s+ownership)?\\s+to|assign\\s+to)\\s+(?<![@＠A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-]))`,
       "iu",
     ).test(clean);
   })).map((c) => c.id);
@@ -500,7 +500,7 @@ function assertExplicitWorkTransferBindings(
   }
   const matchedCatalog = catalog.filter((item) =>
     item.id.length >= 2 && item.id !== "root" && !agentAliasLower.has(item.id.toLowerCase())
-    && new RegExp(`(?<![A-Za-z0-9_:-])${escRe(item.id)}(?![A-Za-z0-9_-])`, "u").test(noCode));
+    && new RegExp(`(?<![@＠A-Za-z0-9_:-])${escRe(item.id)}(?![A-Za-z0-9_-])`, "u").test(noCode));
   const dedupCatalog = matchedCatalog.filter((item) =>
     !matchedCatalog.some((other) => other !== item && other.id.length > item.id.length && other.id.includes(item.id)));
   for (const hit of dedupCatalog) addRef(hit.id, hit.kind);
@@ -546,7 +546,7 @@ function assertExplicitWorkTransferBindings(
   }
   const ownerMentions = candidates.filter((c) =>
     c.id !== "kulo" && c.id !== cleanTarget
-    && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(clean)));
+    && c.aliases.some((a) => new RegExp(`(?<![@＠A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(clean)));
   if (ownerMentions.length > 1) {
     throw scheduleAuthorityDenied("用户原话提及了多个归属成员，无法唯一确定移交目标。");
   }
@@ -648,6 +648,7 @@ function assertExplicitWorkTransferBindings(
 }
 
 export interface ValidateWorkTransferOptions {
+  selectedMemberIds?: readonly string[];
   userText?: string; targetKey?: string; kind?: "ticket" | "goal" | "topic"; topicId?: string;
   projectId?: string | null; ownerId?: string; ownerSource?: WorkOwnerSource; ownerGrantRevision?: number;
   grantedByEntryId?: number; revision?: number; now?: number;

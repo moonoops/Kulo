@@ -2,7 +2,7 @@ import type { ThreadProjectionFields } from "./thread-ledger.js";
 import type {
   AgentExpressionState, ChatAttachment, ChatDisplayItem, ChatReplyReference, EnvNodeDescriptor,
   KuloSettingsView, LiveStreamState, MainSessionNotificationEvent, SlotSummary, TicketCardView,
-  TicketClosureKind, TicketRecord, TopicActivity, TopicSummary,
+  TicketClosureKind, TicketRecord, TopicActivity, TopicSummary, WorkspaceMention,
 } from "./domain.js";
 import type {
   ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing, ProjectEnvRequest, ProjectView,
@@ -45,7 +45,7 @@ export function getMessageParts(item: Pick<ChatDisplayItem, "id" | "role" | "tex
 }
 
 /** Thinking and tool traces are execution history, even when the reader opts to display them. */
-export function isUserFacingAssistantMessage(item: ChatDisplayItem): boolean {
+export function isUserFacingAssistantMessage(item: Pick<ChatDisplayItem, "role" | "text" | "attachments" | "parts">): boolean {
   if (item.role !== "assistant") return false;
   if (item.text.trim() || item.attachments?.length) return true;
   return !!item.parts?.some(p => p.type === "markdown" ? p.text.trim().length > 0 : p.type === "code" ? p.code.trim().length > 0 : true);
@@ -154,7 +154,7 @@ export type ClientToHubMessage =
   | { type: "settings.assistant.action"; actionId: string; decision: SettingsAssistantDecision; clientId: string; error?: string; expectedTopicId?: string | null; requestId?: string }
   | { type: "topic.select"; topicId: string; selectionVersion?: number; requestId?: string }
   | { type: "topic.read"; topicId: string; readAt: number; requestId?: string }
-  | { type: "chat.send"; content: string; seenSpeechIds?: number[]; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; workspaceMentions?: { id: string; name: string; start: number; end: number }[]; expectedWorkspaceRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
+  | { type: "chat.send"; content: string; seenSpeechIds?: number[]; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; workspaceMentions?: WorkspaceMention[]; expectedWorkspaceRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
   | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string; originDeviceId?: string }
   | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string;
       retryOf?: { sourceMessageId: number; failureTaskId: number } }
@@ -204,7 +204,7 @@ export type HubToClientMessage =
     })
   | { type: "hub.topics"; topics: TopicSummary[] }
   | { type: "hub.projects"; projects: ProjectView[] }
-  | { type: "hub.topic_activity"; topicId: string; activity: TopicActivity }
+  | { type: "hub.topic_activity"; topicId: string; conversationId?: number; activity: TopicActivity }
   | { type: "hub.notification"; event: MainSessionNotificationEvent }
   | { type: "hub.push_config_updated"; updatedAt?: number; pushRelayEnabled?: boolean; directReady?: boolean }
   | { type: "hub.cloud_p2p_updated"; enabled: boolean; signalOrigin?: string; hubGrantReady: boolean; roomId?: string; roomEpoch?: number; updatedAt?: number }

@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import { CONNECTION_ROUTE_PRIORITY as PRIO, isPeerConnectionEndpoint, isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
+import { isPeerConnectionEndpoint, isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
 import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, createClusterAuthHeader, ID_RE, parseClusterAuthHeader } from "./cluster-security.js";
-import type { createPeerEndpointSelector, PeerRouteTarget } from "./endpoint-selector.js";
+import { routeTier, type createPeerEndpointSelector, type PeerRouteTarget } from "./endpoint-selector.js";
 import { fetchPeerHub, sha256Json } from "./peer-config.js";
 import { fwdHeaders, jsonReply } from "./peer-http-helpers.js";
 
@@ -108,7 +108,7 @@ export function createPeerSecureRouteSync(ep: ReturnType<typeof createPeerEndpoi
       const secure = ep.currentPrimaryUrls().filter((o) => {
         const c = ep.primaryTargetForOrigin(o);
         return o.startsWith("https:") && Boolean(c) && c!.spkiSHA256 === pin && c!.tlsPinned !== false &&
-          PRIO[c!.route] <= PRIO[prev.route] && !ep.cooldown.isCoolingDown(o);
+          routeTier(c!) <= routeTier(prev) && !ep.cooldown.isCoolingDown(o);
       });
       const res = secure.length ? await ep.probeClusterNode(secure, cfg.clientToken, signal, { nodeId: prev.nodeId }).catch(() => undefined) : undefined;
       const target = res?.status.active ? ep.primaryTargetForOrigin(res.url) : undefined;

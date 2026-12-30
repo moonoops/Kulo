@@ -6,6 +6,7 @@ import type { AmbientModelService } from "../ambient-model-service.js";
 import { admitEventReceipts, admitRules, claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified, releaseProactiveNotificationSendLease, settleEventReceipts, type ProactiveNotificationIdentity } from "../assistant-delivery.js";
 import type { AssistantLedger } from "../assistant-ledger.js";
 import { collectIncomingMessageIds } from "../assistant-matter.js";
+import type { OwnerSubmission } from "../assistant-owner-submit.js";
 import type { AssistantProactiveWakeService, ExecuteProactiveWakeInput, ExecuteProactiveWakeOutcome } from "../assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, mergeOutgoingResolutionIntoSituationInDoc, plainJson, recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, upsertAssistantCardInDoc } from "../assistant-state.js";
 import { filterAuthorizedRecordedRuleIds, hasAuthorizedQuietExemptRecordedRule, pruneSurvivingRecordedRules } from "../assistant-send-lease.js";
@@ -15,6 +16,7 @@ import { DeliveryReceiptDoc } from "../delivery-receipts.js";
 import { advanceHubGoalWaveStep, BACKUP_RESTORE_PAUSE_REASON, cancelFrozenPendingWakeInTx, createGoalWavePlanInTx, GoalConvergenceDoc, isLiveGoalAuthValidInTx, reconcileGoalConvergenceOnStartup, reconfirmRestoredGoalInTx, reconfirmRestoredWakeInTx, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, type CreateGoalWavePlanInput, type ExternalEffectVerificationOutcome, type FreezableGoalRecord, type FreezableWorkContinuityState, type ReconcileGoalConvergenceResult, type StepRunnerOutput } from "../goal-convergence.js";
 import { PROACTIVE_PREFERENCES_FILE, readIdentityContext, type KuloIdentityFiles } from "../identity-files.js";
 import type { PlanAuthority } from "../ongoing-plan.js";
+import { canReadPersonalDigests } from "../personal-evidence-scope.js";
 import { filterForgottenMarkdown, findMatchingForgottenTerm } from "../personality.js";
 import { PersonalityDoc } from "../personality-doc.js";
 import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, enqueuePrivateAttachNextInTx, ProactiveDeliveryDoc, resolveDeliveryObligationId, settleProactiveDeliveryInTx, type EnqueuePrivateAttachNextInput } from "../proactive-delivery.js";
@@ -22,12 +24,12 @@ import { computeQuietHoursEndAfter, evaluateEffectiveQuietWindow } from "../quie
 import { resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "../settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc } from "../state.js";
-import { aggregateSignalCoverage, assessSourceCoverage, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, runL1SubconsciousTendingPass, snapshotObservedConnectorEpochs, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode, type WorkPackEvidenceItem } from "../subconscious-tending.js";
+import { aggregateSignalCoverage, assessSourceCoverage, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, snapshotObservedConnectorEpochs, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode } from "../subconscious-tending.js";
 import type { KuloUploadStore } from "../uploads.js";
 import { assertGoalAuthorityCurrent, ensureWorkContinuityState, registerCheckBackScheduleListener, resolveGoalInContinuityDoc, WorkContinuityDoc } from "../work-continuity.js";
 import { ensureWorkHandoffState, executeWorkHandoffInTx, isMaintenanceRecordDigested, resolveProactivePreferencesTextInTx, WorkHandoffDoc, type KuloBackstageWakeEvent, type ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import {
-  areUsedSourcesValidInDocs, bindBackstageWhyRefsInTx, buildSuppEpochsMap, checkBackstageReadyAndAuthorized,
+  areUsedSourcesValidInDocs, backstageWorkTarget, bindBackstageWhyRefsInTx, buildSuppEpochsMap, checkBackstageReadyAndAuthorized,
   claimExpiredBackstageDraftInTx, clearDeferredBackstageDraftOnRec, collectBackstageForgottenTerms,
   collectSupplementaryEventIds, configureBackstageInTx, deferRequestedBackstageInTx,
   findReusableBackstageDeliveryInDoc, hasExplicitBackstageConfigIntent, holdBackstageReviewTaskInFlight,
@@ -37,11 +39,10 @@ import {
   type CapturedEvidenceSource, type EvidenceItemWithEvents, type RecoverableBackstageDeliveryRec,
 } from "./hub-superagent-helpers.js";
 import { compact } from "./validation.js";
+import { createIdleReviewService } from "./hub-idle-review.js";
 import { createPersonalFollowupRuntime } from "./hub-personal-followup.js";
 
 export { checkBackstageReadyAndAuthorized, configureBackstageInTx, hasExplicitBackstageConfigIntent, inspectDirectBackstageGrant, projectRightRailAssistantItems };
-
-const QUIET_IDLE_DELAY_MS = 45_000;
 
 export interface SuperagentToolInput {
   action:
@@ -85,7 +86,7 @@ export interface HubSuperagentAssembly {
 
 export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubSuperagentAssembly {
   const { stateDir, harness, ambientModel, assistantLedger, identityFiles, uploads, proactiveWake, checkBackRuntime, redactAsst } = deps;
-  let lastForegroundAt: number | undefined, quietTimer: ReturnType<typeof setTimeout> | null = null, closed = false;
+  let closed = false;
   observeAssistantConnectorEpochs(harness);
   void harness.snapshot(AssistantDoc, BG).then((a) => { if (!closed && a) observeAssistantConnectorEpochs(harness, a); }).catch(() => {});
   let extVerifier: ((probe: ExternalEffectProbe) => Promise<ExternalEffectVerificationOutcome>) | undefined = (p) => verifyExternalEffectInHub(harness, p, BG);
@@ -121,13 +122,15 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     isConnectorEnabled: async (src) => src.toLowerCase().startsWith("kulo:") || (!isHealthAppId(src) && isAssistantAppActive(await harness.snapshot(AssistantDoc, BG), src) && (deps.isSourceLive ? await deps.isSourceLive(src) : true)),
     fetchAuthorizedEvidence: async (req) => {
       if (req.sourceApp && isHealthAppId(req.sourceApp)) return { authorized: false, reason: "private_health_excluded" };
-      const [asst0, st0] = await Promise.all([harness.snapshot(AssistantDoc, BG), harness.snapshot(KuloStateDoc, BG)]), tp0 = req.topicId === "root" ? st0?.topics?.root : st0?.topics?.[req.topicId];
-      if ((req.topicId !== "root" && (!tp0 || tp0.deletedAt !== undefined || tp0.archived)) || computeProactiveAuthEpoch(asst0, st0, req.topicId, req.sourceApp) !== req.authEpoch) return { authorized: false, reason: "auth_epoch_changed" };
+      const [asst0, st0] = await Promise.all([harness.snapshot(AssistantDoc, BG), harness.snapshot(KuloStateDoc, BG)]);
+      if (!canReadPersonalDigests(st0, req)) return { authorized: false, reason: "evidence_scope_unauthorized" };
+      if (computeProactiveAuthEpoch(asst0, st0, req.topicId, req.sourceApp) !== req.authEpoch) return { authorized: false, reason: "auth_epoch_changed" };
       const preObsAtStart = snapshotObservedConnectorEpochs(harness, asst0);
       const reqApps = req.query.sourceApps?.filter(Boolean), allowedApps = reqApps?.filter((a) => !isHealthAppId(a) && isAssistantAppActive(asst0, a));
       if (reqApps?.length && !allowedApps?.length) return { authorized: false, reason: "evidence_source_unauthorized" };
       const found = await assistantLedger.searchDigests({ query: req.query.query, appId: allowedApps?.length === 1 ? allowedApps[0] : undefined, sinceMs: Date.now() - 72 * 3_600_000, limit: Math.min(12, req.maxItems * 2) });
       const [asst, st, personal] = await Promise.all([harness.snapshot(AssistantDoc, BG), harness.snapshot(KuloStateDoc, BG), harness.snapshot(PersonalityDoc, BG)]);
+      if (!canReadPersonalDigests(st, req)) return { authorized: false, reason: "evidence_scope_unauthorized" };
       if (computeProactiveAuthEpoch(asst, st, req.topicId, req.sourceApp) !== req.authEpoch) return { authorized: false, reason: "auth_epoch_changed" };
       const postObsAtEnd = snapshotObservedConnectorEpochs(harness, asst);
       const terms = collectBackstageForgottenTerms(personal, req.projectId);
@@ -215,7 +218,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       deliveryStatus?: string; outcomeReason?: string;
     };
     evalNow?: number;
-  }): Promise<{ kind: "skipped" | "fenced" | "quiet_deferred" } | { kind: "published"; text: string; survivingRules: string[]; identity: ProactiveNotificationIdentity }> => {
+  }): Promise<{ kind: "skipped" | "fenced" | "quiet_deferred" } | { kind: "owner"; handoff: OwnerSubmission } | { kind: "published"; text: string; survivingRules: string[]; identity: ProactiveNotificationIdentity }> => {
+    const ownerConv = p.decision.disposition === "wake_owner" ? await proactiveWake.ownerConversation(p.topicId, p.convId) : undefined;
     const primarySourceLive = !p.sourceApp || p.sourceApp.toLowerCase().startsWith("kulo:") || !deps.isSourceLive
       ? true
       : Boolean(await deps.isSourceLive(p.sourceApp));
@@ -312,8 +316,29 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, now, survivingRules, p.wakeId);
           return { kind: "skipped" as const };
         }
+        if (res.disposition === "wake_owner") {
+          if (!curTask || curRec.submissionId !== undefined) return { kind: "fenced" as const };
+          purgeWakeAttachNextInDoc(deliveryDoc as never);
+          clearDeferredBackstageDraftOnRec(curRec);
+          const ready = !effQuiet.quiet && !budgetDoc.localOnly && deps.canMutateState() && !deps.sleepActive?.()
+            && (await tx.doc(SubconsciousTendingDoc)).mode === "active";
+          const handoff = ready ? await proactiveWake.submitOwnerInTx(tx, ownerConv, curRec, survivingRules, res, now) : undefined;
+          if (!handoff) {
+            const reason = effQuiet.quiet ? "owner_quiet_deferred" : "owner_not_admitted";
+            Object.assign(curRec, { reviewOutcome: "pending", disposition: "wake_owner", outcomeReason: reason, updatedAt: now });
+            if (p.track === "requested" || curRec.preExistingOwed) curRec.deliveryStatus = "owed";
+            Object.assign(curTask, { status: "retry_pending", retryable: true, outcomeReason: reason, updatedAt: now });
+            if (effQuiet.quiet && quietEndsAt && quietEndsAt > now) curTask.resumeAt = quietEndsAt;
+            else delete curTask.resumeAt;
+            budgetDoc.revision++;
+            return curTask.resumeAt ? { kind: "quiet_deferred" as const } : { kind: "skipped" as const };
+          }
+          await settleTaskWithLeaseInTx(tx, { candidateKey: p.taskCandKey, expectedLeaseToken: p.expectedLeaseToken, outcomeReason: "owner_submitted", now });
+          return { kind: "owner" as const, handoff };
+        }
         const isAttachNext = res.disposition === "attach_next";
-        if ((res.reviewOutcome === "silent_decided" && !isAttachNext) || (!isAttachNext && !res.draftText?.trim())) {
+        const deferredPublication = res.outcomeReason === "proactive_preferences_quiet_hours";
+        if (!isAttachNext && (res.reviewOutcome === "silent_decided" || !res.draftText?.trim() || (res.disposition !== "deliver" && !deferredPublication))) {
           purgeWakeAttachNextInDoc(deliveryDoc as never);
           clearDeferredBackstageDraftOnRec(curRec);
           await settleProactiveDeliveryInTx(tx, p.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: curRec.preExistingOwed ? "owed" : "none", outcomeReason: res.outcomeReason ?? "silent_decided", notificationPending: false, now });
@@ -443,6 +468,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       decision: { reviewOutcome: claimed.reviewOutcome, disposition: claimed.disposition, draftText: claimed.draftText, whyEvidence: claimed.whyEvidence, whyDelivery: claimed.whyDelivery },
       evalNow: now,
     });
+    if (stage.kind === "owner") return proactiveWake.continueOwner(stage.handoff);
     if (stage.kind === "quiet_deferred") { await proactiveWake.syncQuietResumeTimer(false); return true; }
     if (stage.kind === "published") {
       deps.refreshTopic(rec.target);
@@ -463,7 +489,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       ensureWorkContinuityState(cont); ensureWorkHandoffState(handoff);
       const pw = handoff.pendingWakes?.[idemp] as { backupFrozen?: boolean } | undefined;
       if ((ev as { backupFrozen?: boolean }).backupFrozen || pw?.backupFrozen || Boolean(conv.frozenPendingWakes?.[idemp])) return null;
-      const goal = ev.targetKey ? resolveGoalInContinuityDoc(cont, ev.targetKey) : undefined;
+      const goal = ev.targetKey && ev.targetKind !== "ticket" && ev.targetKind !== "topic" ? resolveGoalInContinuityDoc(cont, ev.targetKey) : undefined;
       const fGoal = goal as FreezableGoalRecord | undefined, fCont = cont as FreezableWorkContinuityState;
       const cbMatch = /^checkback:(.+):([1-9]\d*)$/.exec(ev.key);
       const cb = cbMatch?.[1] ? cont.checkBacks[cbMatch[1]] : undefined;
@@ -471,9 +497,13 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           || (goal && (conv.backupFrozen || fCont.backupRestoreFrozen) && goal.status === "paused" && !fGoal?.reconfirmedByEntryId)) {
         return null;
       }
-      const rawTid = goal?.topicId ?? (ev.targetKind === "topic" && ev.targetKey ? ev.targetKey.replace(/^topic:/, "") : "root");
-      const topicId = st.topics?.[rawTid] && !st.topics[rawTid]!.deletedAt && !st.topics[rawTid]!.archived ? rawTid : "root";
-      return { goalId: goal?.id, ownerId: goal?.owner ?? "kulo", goalTitle: goal?.assistantDistillation.slice(0, 80), topicId, convId: st.topics?.[topicId]?.conversationId ?? deps.getRootConversationId(), projectId: goal?.projectId ?? st.topics?.[topicId]?.projectId ?? null };
+      if (ev.targetKind === "goal" && !goal) return null;
+      const target = goal ? { topicId: goal.topicId, ownerId: goal.owner, generation: goal.generation, authEpoch: goal.authEpoch }
+        : await backstageWorkTarget(tx, ev);
+      if (!target) return null;
+      const topic = st.topics?.[target.topicId];
+      if (!topic || topic.deletedAt != null || topic.archived || topic.archivedFromRoot) return null;
+      return { ...target, goalId: goal?.id, goalTitle: goal?.assistantDistillation.slice(0, 80), convId: topic.conversationId, projectId: goal?.projectId ?? topic.projectId ?? null };
     }, BG);
     if (!pre) return false;
     const requested = Boolean(ev.priority || ev.key.startsWith("checkback:") || pre.goalId), track = requested ? ("requested" as const) : ("unrequested" as const);
@@ -501,7 +531,11 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       return false;
     }
     const hadPriorFp = budgetSnap?.lastInputFingerprints?.[entryId];
-    const unsettledPriorRun = Boolean(budgetSnap?.reviewTasks?.[entryId] && !isMaintenanceRecordDigested(handoffSnap, idemp));
+    const prior = budgetSnap?.reviewTasks?.[entryId];
+    if (isMaintenanceRecordDigested(handoffSnap, idemp)) return true;
+    if (prior?.lastDisposition === "wake_owner" && prior.outcomeReason === "owner_not_admitted"
+      && (pre.ownerId === "kulo" || pre.topicId === "root")) return false;
+    const unsettledPriorRun = Boolean(prior);
     const capturedSupp: CapturedEvidenceSource[] = [];
     let review;
     try {
@@ -519,7 +553,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       if (review.reviewOutcome !== "cancelled") await resetReviewTaskRetryPending(entryId, hadPriorFp, review.outcomeReason ?? review.reviewOutcome);
       return false;
     }
-    await holdBackstageReviewTaskInFlight(harness, entryId, undefined, review);
+    if (review.outcomeReason === "lease_fenced") return false;
+    const lease = await holdBackstageReviewTaskInFlight(harness, entryId, undefined, review);
     const usedSources = mergeUsedEvidenceSources(review, capturedSupp, "kulo:backstage");
     const suppEvs = collectSupplementaryEventIds(review, capturedSupp);
     const suppEpochs = buildSuppEpochsMap(usedSources, "kulo:backstage");
@@ -535,13 +570,21 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         if (!deps.canMutateState() || !(await deps.validateWakeTargetLiveInTx(tx, guard))) return { kind: "blocked" as const };
         const [st, asstDoc, personalDoc, delivDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc), tx.doc(ProactiveDeliveryDoc)]);
         ensureAssistantState(asstDoc);
+        const task = (await tx.doc(BackstageBudgetDoc)).reviewTasks?.[entryId];
+        if (lease && (task?.leaseToken !== lease || task.status === "settled")) return { kind: "fenced" as const };
+        const target = st.topics?.[pre.topicId], goal = pre.goalId && (await tx.doc(WorkContinuityDoc)).goals[pre.goalId];
+        const live = pre.goalId ? (goal && { generation: goal.generation, ownerId: goal.owner, topicId: goal.topicId, authEpoch: goal.authEpoch })
+          : await backstageWorkTarget(tx, ev);
+        if (!target || target.deletedAt != null || target.archived || target.archivedFromRoot || target.conversationId !== pre.convId
+          || !live || live.generation !== pre.generation || live.ownerId !== pre.ownerId || live.topicId !== pre.topicId
+          || live.authEpoch !== pre.authEpoch) return { kind: "blocked" as const };
         const now = Date.now(), terms = collectBackstageForgottenTerms(personalDoc, pre.projectId);
         if (!suppEventsAlive || !usedSourcesLive || !areUsedSourcesValidInDocs(harness, usedSources, asstDoc, st, pre.topicId)) {
           await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, outcomeReason: "supplementary_evidence_revoked", now });
           return { kind: "blocked" as const };
         }
         if ([review.draftText, title, ev.summary, review.whyDelivery, review.whyEvidence].some((t) => Boolean(t && findMatchingForgottenTerm(t, terms)))) {
-          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: "[已撤销]", redact: redactAsst, now });
+          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, topicId: pre.topicId, conversationId: pre.convId, disposition: "record", summary: "[已撤销]", redact: redactAsst, now });
           await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, outcomeReason: "forgotten_term_revoked", now });
           return { kind: "done" as const };
         }
@@ -563,6 +606,11 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           const inDoc = delivDoc.attachNext?.[String(pre.convId)]?.find((x) => x.id === enqueued.id);
           if (inDoc) Object.assign(inDoc, extra, suppEvs.allIds.length ? { sourceEventIds: suppEvs.allIds } : {});
         };
+        if (review.disposition === "wake_owner" && (pre.ownerId === "kulo" || pre.topicId === "root" || effQuiet.quiet)) {
+          // No automatic foreground turn is authorized for this isolated callback.
+          // Keep the parent wake pending. Never publish or attach its internal brief.
+          return { kind: "pending_owner" as const };
+        }
         if (track === "requested" && (review.deliveryStatus === "deferred" || review.outcomeReason === "proactive_preferences_quiet_hours" || effQuiet.quiet)) {
           await deferRequestedBackstageInTx(tx, { idemp, entryId, topicId: pre.topicId, convId: pre.convId, title, summary: body || title, rawSummary: ev.summary, quietEndsAt, redact: redactAsst, now });
           return { kind: "quiet_deferred" as const };
@@ -583,23 +631,30 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           }
           if (gate.finalDisposition === "attach_next") {
             await enqueueBackstageAttachInTx(draftClean);
-            await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: ev.summary, redact: redactAsst, now });
+            await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, topicId: pre.topicId, conversationId: pre.convId, disposition: "record", summary: ev.summary, redact: redactAsst, now });
             await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, now });
             return { kind: "done" as const };
           }
         }
         if (review.disposition === "wake_owner" && pre.ownerId !== "kulo" && pre.topicId !== "root") {
           const kuloCaller = resolveScheduleCallerFromState(st, { conversationId: st.topics?.root?.conversationId ?? deps.getRootConversationId(), topicId: "root", isAutomaticTurn: false });
-          await executeWorkHandoffInTx(tx, { key: `${idemp}:owner`, disposition: "wake_owner", ownerId: pre.ownerId, topicId: pre.topicId, targetKey: pre.goalId ? `goal:${pre.goalId}` : ev.targetKey, targetKind: pre.goalId ? "goal" : ev.targetKind, caller: kuloCaller, priority: requested, summary: body || ev.summary, deferCallbacks: true, redact: redactAsst, now });
-          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: ev.summary, redact: redactAsst, now });
+          // The action question is independent of whether there is a draft.
+          // Keep the original request and leave space in the mailbox for both.
+          const summary = [ev.summary.slice(0, 320), review.whyDelivery.slice(0, 300), draftClean ?? review.whyEvidence].filter(Boolean).join(" · ");
+          await executeWorkHandoffInTx(tx, {
+            key: `${idemp}:owner`, disposition: "wake_owner", ownerId: pre.ownerId, topicId: pre.topicId,
+            targetKey: pre.goalId ? `goal:${pre.goalId}` : ev.targetKey, targetKind: pre.goalId ? "goal" : ev.targetKind,
+            caller: kuloCaller, priority: requested, summary, deferCallbacks: true, redact: redactAsst, now,
+          });
+          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, topicId: pre.topicId, conversationId: pre.convId, disposition: "record", summary: ev.summary, redact: redactAsst, now });
           await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, now });
           return { kind: "forwarded_owner_wake" as const };
         }
-        if ((review.disposition === "attach_next" || review.disposition === "wake_owner") && body) {
+        if (review.disposition === "attach_next" && body) {
           const gate = await evaluateUnrequestedDeliveryGateInTx(tx, { key: idemp, wakeId: idemp, situationKey: sitKey, goalId: pre.goalId, topicId: pre.topicId, conversationId: pre.convId, projectId: pre.projectId, track, title, summary: body, worthMentioningReason: review.whyEvidence, changesNextAction: true, timelyNow: true, preferredDisposition: "attach_next", proactivePreferencesText: prefsText, executeHandoff: false, redact: redactAsst, now });
           if (gate.finalDisposition === "attach_next" || gate.finalDisposition === "deliver") await enqueueBackstageAttachInTx(body);
         }
-        await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: ev.summary, redact: redactAsst, now });
+        await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, topicId: pre.topicId, conversationId: pre.convId, disposition: "record", summary: ev.summary, redact: redactAsst, now });
         await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, now });
         return { kind: "done" as const };
       }, BG);
@@ -607,7 +662,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       if (err instanceof QuotaConfirmAbortError) {
         await harness.commit(async (tx) => {
           const now = Date.now();
-          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: ev.summary, redact: redactAsst, now });
+          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, topicId: pre.topicId, conversationId: pre.convId, disposition: "record", summary: ev.summary, redact: redactAsst, now });
           await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, outcomeReason: "quota_confirm_rejected", now });
         }, BG);
         stage = { kind: "done" as const };
@@ -615,6 +670,11 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         await resetReviewTaskRetryPending(entryId, hadPriorFp, "handoff_commit_rolled_back");
         throw err;
       }
+    }
+    if (stage.kind === "fenced") return false;
+    if (stage.kind === "pending_owner") {
+      await resetReviewTaskRetryPending(entryId, hadPriorFp, "owner_not_admitted");
+      return false;
     }
     if (stage.kind === "blocked") {
       await resetReviewTaskRetryPending(entryId, hadPriorFp, "target_blocked_before_commit");
@@ -727,6 +787,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         : sent === "quiet_deferred" ? { status: "fallback_notified", topicId, reason: "quiet_hours_deferred" } : { status: "skipped" };
     }
 
+    if (res.outcomeReason === "lease_fenced") return { status: "skipped" };
     const usedWakeSources = mergeUsedEvidenceSources(res, capturedWakeSupp, input.digest.appId);
     const suppWakeEvs = collectSupplementaryEventIds(res, capturedWakeSupp);
     const cleanEvIds = input.events.map((e) => e.id).filter(Boolean);
@@ -749,6 +810,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       cleanEvIds, verMap, usedWakeSources, suppWakeEvs, liveReply, coverage: cov, decision: res,
     });
 
+    if (pubStage.kind === "owner") return await proactiveWake.continueOwner(pubStage.handoff)
+      ? { status: "woken", topicId, wakeId, deliveredRuleIds: [...pubStage.handoff.ruleIds] } : { status: "skipped" };
     if (pubStage.kind === "quiet_deferred") { await proactiveWake.syncQuietResumeTimer(false); return { status: "skipped" }; }
     if (pubStage.kind !== "published") return { status: "skipped" };
     deps.refreshTopic(topicId);
@@ -756,33 +819,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     return notifRes === "confirmed" ? { status: "woken", topicId, wakeId, deliveredRuleIds: pubStage.survivingRules } : { status: "skipped" };
   };
 
-  const runQuietSubconsciousPass: HubSuperagentAssembly["runQuietSubconsciousPass"] = async (opts = {}, ctx = BG) => {
-    if (closed || !deps.canMutateState() || deps.sleepActive?.()) return undefined;
-    if ((await harness.snapshot(SubconsciousTendingDoc, ctx))?.mode !== "active") return undefined;
-    const now = opts.now ?? Date.now(), recent = await assistantLedger.recentDigests({ sinceMs: now - 12 * 3_600_000, limit: 12 });
-    const incrementalEvidence: WorkPackEvidenceItem[] = recent.items.filter((d) => !isHealthAppId(d.appId)).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, summary: d.digest, occurredAt: d.createdAt, watermark: String(d.id) }));
-    return runL1SubconsciousTendingPass(harness, { ambientModel, topicId: opts.topicId, goalId: opts.goalId, incrementalEvidence, identityDir: deps.getIdentityDir(), redact: redactAsst, executeHandoff: true, isForegroundBusy: deps.isForegroundBusy, lastForegroundActivityAt: lastForegroundAt, minQuietGapMs: opts.minQuietGapMs, now }, ctx);
-  };
-  const pendingTopics = new Set<string>();
-  const maybeScheduleQuietTending = (topicId = "root") => {
-    if (closed || !deps.canMutateState()) return;
-    void Promise.all([harness.snapshot(SubconsciousTendingDoc, BG), harness.snapshot(AssistantDoc, BG)]).then(([td, ad]) => {
-      if (closed || td?.mode !== "active" || !ad || ad.backgroundModel.mode === "off") return;
-      pendingTopics.add(topicId);
-      if (quietTimer) return;
-      quietTimer = setTimeout(async () => {
-        quietTimer = null;
-        const topics = [...pendingTopics];
-        pendingTopics.clear();
-        for (const id of topics) {
-          if (closed) break;
-          try { await runQuietSubconsciousPass({ topicId: id }); }
-          catch { if (!closed) console.warn("[Kulo] Quiet tending failed"); }
-        }
-      }, QUIET_IDLE_DELAY_MS);
-      quietTimer.unref?.();
-    }).catch(() => { if (!closed) console.warn("[Kulo] Could not schedule quiet tending"); });
-  };
+  const idle = createIdleReviewService(deps, resolveEffectiveBackstageHost);
 
   const handleTool: HubSuperagentAssembly["handleTool"] = async (inp, ctx = BG) => {
     if (inp.action === "explain_proactive_why") return { why: await harness.commit(async (tx) => plainJson(await explainProactiveWhyInTx(tx, { candidateKey: inp.candidateKey, deliveryKey: inp.deliveryKey, publicationRef: inp.publicationRef, topicId: inp.topicId, conversationId: inp.conversationId, projectId: inp.projectId, redact: redactAsst })), ctx) };
@@ -829,10 +866,14 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
 
   return {
     startPersonalFollowups: personal.start, runPersonalFollowupPass: personal.flush,
-    backstageHost, handleKuloBackstageWake, executeCoordinatorWake, noteForegroundActivity: (now = Date.now()) => { lastForegroundAt = now; personal.noteForegroundActivity(now); },
-    maybeScheduleQuietTending, runQuietSubconsciousPass, explainProactiveWhy: (q, ctx = BG) => harness.commit(async (tx) => plainJson(await explainProactiveWhyInTx(tx, { ...q, redact: q.redact ?? redactAsst })), ctx),
-    reconcileStartup: (o, ctx = BG) => reconcileGoalConvergenceOnStartup(harness, { stateDir, unverifiedReplica: o?.unverifiedReplica, assistantLedger, uploads, redact: redactAsst, isSourceLive: deps.isSourceLive, verifyExternalEffect: o?.verifyExternalEffect ?? extVerifier }, ctx),
+    backstageHost, handleKuloBackstageWake, executeCoordinatorWake, noteForegroundActivity: (now = Date.now()) => { idle.noteActivity(now); personal.noteForegroundActivity(now); },
+    maybeScheduleQuietTending: idle.schedule, runQuietSubconsciousPass: idle.run, explainProactiveWhy: (q, ctx = BG) => harness.commit(async (tx) => plainJson(await explainProactiveWhyInTx(tx, { ...q, redact: q.redact ?? redactAsst })), ctx),
+    reconcileStartup: async (o, ctx = BG) => {
+      const result = await reconcileGoalConvergenceOnStartup(harness, { stateDir, unverifiedReplica: o?.unverifiedReplica, assistantLedger, uploads, redact: redactAsst, isSourceLive: deps.isSourceLive, verifyExternalEffect: o?.verifyExternalEffect ?? extVerifier }, ctx);
+      if (!o?.unverifiedReplica) idle.resume();
+      return result;
+    },
     setExternalEffectVerifier: (fn) => { extVerifier = fn ?? ((p) => verifyExternalEffectInHub(harness, p, BG)); }, setWaveStepRunner: (fn) => { waveRunner = fn; }, handleTool,
-    close: () => { closed = true; personal.close(); commitObs?.detach(); unsubHighwater(); if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; } },
+    close: () => { closed = true; personal.close(); commitObs?.detach(); unsubHighwater(); idle.close(); },
   };
 }

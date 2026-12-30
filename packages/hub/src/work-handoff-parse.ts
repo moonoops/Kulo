@@ -1,6 +1,6 @@
 import { UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { KuloUserEntry } from "./chat-submissions.js";
+import { chatWorkspaceMentions, KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord } from "./core/validation.js";
 import {
@@ -407,6 +407,18 @@ export interface NaturalTurnGoalCandidate {
   assistantDistillation: string;
 }
 
+// A handoff needs its own explicit transfer instruction. Only the verified
+// group selections in that same entry can supply an @ addressee.
+export function selectedTransferMembers(state: Readonly<KuloDurableState>, topicId: string, entry: EntryRecord) {
+  const scope = state.topics?.[topicId]?.collaboration;
+  if (!scope || scope.kind === "direct" || topicId === "root" || !KuloUserEntry.is(entry)) return [];
+  const selections = chatWorkspaceMentions(entry.data, entry.data.text) ?? [];
+  if (selections.some(m => !scope.members.includes(m.id))) {
+    throw new KuloHttpError(409, "workspace_mention_changed", "成员已变更，请核对后重新点名。");
+  }
+  return [...new Set(selections.map(m => m.id))];
+}
+
 export function resolveNaturalTurnWorkTransferPlan(
   stateDoc: Readonly<KuloDurableState>,
   goalsMap: Readonly<Record<string, NaturalTurnGoalCandidate>>,
@@ -420,17 +432,20 @@ export function resolveNaturalTurnWorkTransferPlan(
   const text = extractUserEntryPlainText(userEntry).trim(), mode = text ? classifyExplicitWorkTransferText(text) : null;
   if (!mode) return undefined;
 
-  const namedMembers = Object.values(stateDoc.workspaceAgents ?? {}).filter((a) =>
-    Boolean(a && a.id !== "kulo" && a.enabled !== false && new RegExp(`(?:@\\s*(?:${escRe(a.name)}|${escRe(a.id)})(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*@?\\s*(?:${escRe(a.name)}|${escRe(a.id)})(?![A-Za-z0-9_-]))`, "iu").test(text)));
-  if (namedMembers.length > 1) return undefined;
-  const targetAgentId = namedMembers.length === 1 ? namedMembers[0]!.id
-    : /(?:@\s*kulo(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\s*@?\s*kulo(?![A-Za-z0-9_-])|\bkulo\b\s*(?:来|全权)?(?:接手|接管|负责))/iu.test(text) ? "kulo"
-    : /(?:(?:你|由你)(?:来)?(?:接手|接管|全权负责|负责)|帮我(?:盯|跟进|监督)|\b(?:you\s+own|take\s+over|keep\s+an\s+eye\s+on|supervise)\b)/iu.test(text)
+  const selected = selectedTransferMembers(stateDoc, caller.topicId, userEntry);
+  const speech = stripFencedCodeAndBlockquotes(text).replace(/`[^`]*`|[“「『"][^”」』"]*[”」』"]/g, " ");
+  const namedMembers = Object.values(stateDoc.workspaceAgents ?? {}).filter(a =>
+    a && a.id !== "kulo" && a.enabled !== false && new RegExp(`(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*(?:${escRe(a.name)}|${escRe(a.id)})(?![A-Za-z0-9_-])`, "iu").test(speech));
+  const recipients = new Set([...selected, ...namedMembers.map(m => m.id)]);
+  if (/(?:转交给?|移交给?|交由|改由|交给|让|请)\s*kulo(?![A-Za-z0-9_-])|(?<![@＠\w-])kulo\b\s*(?:来|全权)?(?:接手|接管|负责)/iu.test(speech)) recipients.add("kulo");
+  if (recipients.size > 1) return undefined;
+  const targetAgentId = recipients.size ? [...recipients][0]
+    : /(?:(?:你|由你)(?:来)?(?:接手|接管|全权负责|负责)|帮我(?:盯|跟进|监督)|\b(?:you\s+own|take\s+over|keep\s+an\s+eye\s+on|supervise)\b)/iu.test(speech)
       ? (caller.topicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, caller.topicId)) : undefined;
   if (!targetAgentId) return undefined;
 
   const matchIds = <T extends { id: string }>(items: readonly T[]): T[] => {
-    const hits = items.filter((it) => it.id.length >= 2 && new RegExp(`(?<![A-Za-z0-9_-])${escRe(it.id)}(?![A-Za-z0-9_-])`, "u").test(text));
+    const hits = items.filter((it) => it.id.length >= 2 && new RegExp(`(?<![@＠A-Za-z0-9_-])${escRe(it.id)}(?![A-Za-z0-9_-])`, "u").test(text));
     return hits.filter((it) => !hits.some((o) => o !== it && o.id.length > it.id.length && o.id.includes(it.id)));
   };
   const openTickets = Object.values(stateDoc.tickets ?? {}).filter((t) => t.status !== "closed");
@@ -444,7 +459,7 @@ export function resolveNaturalTurnWorkTransferPlan(
   if (mTickets.length > 1 || mGoals.length > 1 || mTopics.length > 1) return undefined;
   const mTicket = mTickets[0], mGoal = mGoals[0], mTopic = mTopics[0];
   const noCode = stripFencedCodeAndBlockquotes(text).trim();
-  const ownerScanText = noCode.replace(/`[^`]*`/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " ");
+  const ownerScanText = speech;
   const allAgents = [
     { id: "kulo", aliases: [...new Set(["kulo", stateDoc.workspaceAgents?.kulo?.name ?? "Kulo"].filter(Boolean))] },
     ...Object.values(stateDoc.workspaceAgents ?? {})
@@ -483,7 +498,7 @@ export function resolveNaturalTurnWorkTransferPlan(
   if (!targetSpec && (explicitPrefixed.length === 0 || explicitScopeTopicId !== undefined) && !mTicket && !mGoal) {
     const ownerMentions = allAgents.filter((c) =>
       c.id !== "kulo" && c.id !== targetAgentId
-      && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(ownerScanText)));
+      && c.aliases.some((a) => new RegExp(`(?<![@＠A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(ownerScanText)));
     const allWork: KnownWorkTransferTarget[] = [
       ...openTickets.filter((t) => t.status !== "stopped").map((t) => {
         const tid = topicOfTicket(t);
@@ -523,7 +538,7 @@ export function resolveNaturalTurnWorkTransferPlan(
         targetSpec = { targetKey: `${cands[0]!.kind}:${cands[0]!.id}`, kind: cands[0]!.kind, topicId: cands[0]!.topicId };
       }
     }
-    if (!targetSpec && (mode === "owner" || targetAgentId !== caller.callerId || namedMembers.length > 0 || /@\s*kulo(?![A-Za-z0-9_-])/iu.test(text))) {
+    if (!targetSpec && (mode === "owner" || targetAgentId !== caller.callerId || recipients.size > 0)) {
       throw new KuloHttpError(409, "unmatched_transfer_target", "用户原话未指定匹配的目标 ID、明确当前任务指代词或正向匹配标题，拒绝盲目移交无关工单。");
     }
   }

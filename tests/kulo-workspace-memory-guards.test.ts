@@ -27,8 +27,8 @@ function fixture() {
     collaboration: { kind: "topic", members: ["c", "d"], revision: 1 } };
   st.conversationToTopic!["4"] = "group";
   let sid = 0;
-  const send = async (text: string, cid = 2, authorId = cid === 1 ? "kulo" : "c", excluded = false) => (await prepareWorkspaceMemoryInTx(tx, st, {
-    cid, authorId, text, excluded, redact: s => s.replaceAll("synthetic-credential", "redacted"),
+  const send = async (text: string, cid = 2, authorId = cid === 1 ? "kulo" : "c", excluded = false, selection?: import("@kulo/protocol").WorkspaceMention) => (await prepareWorkspaceMemoryInTx(tx, st, {
+    cid, authorId, text, excluded, selection, redact: s => s.replaceAll("synthetic-credential", "redacted"),
   }))(++sid);
   const project = (id = "c", query = request) => workspaceWorkingMemory(st, id, query, true);
   return { st, mem, personality, send, project };
@@ -92,6 +92,18 @@ describe("workspace memory authorization and versioning", () => {
     expect(project()).toContain("进首页那一下不算");
     revokeWorkspaceSources(st, [1]);
     expect(project()).toBe("");
+  });
+
+  it("requires a verified leading group selection for @-addressed memory changes", async () => {
+    const { send, st } = fixture();
+    const text = "@Coder " + rule;
+    await send(text, 2);
+    await send("告诉 " + text, 1);
+    await send("告诉 ＠所有人 " + rule, 1);
+    await send(text, 4);
+    expect(st.workspaceMemory?.entries ?? []).toEqual([]);
+    await send(text, 4, "c", false, { id: "c", name: "Coder", start: 0, end: 6 });
+    expect(st.workspaceMemory?.entries).toMatchObject([{ owner: "c", kind: "work" }]);
   });
 
   it("never lets another member, an untrusted source or a question create a rule", async () => {

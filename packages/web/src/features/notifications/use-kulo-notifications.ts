@@ -4,7 +4,7 @@ import { QUIET_HOURS_CHANGED } from "../../kulo-api-rest";
 import { translate as t } from "../../kulo-i18n";
 import { chatProjectBinding, type ChatRoutes } from "../chat/project-delivery";
 import type { HubConnection } from "../shell/use-workbench-state";
-import { createNotificationBadges, replyPosition } from "./notification-badges";
+import { createNotificationBadges, readThrough, replyPosition, validPosition, type NotificationReadState } from "./notification-badges";
 import { createNotificationPermission } from "./notification-permission";
 import { useNotificationPreferences } from "./notification-preferences";
 import { formatMainSessionNotification } from "./session-notification-format";
@@ -115,10 +115,10 @@ function playChime() {
 function deliverBrowserNotification(
   p: { title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string },
   opts: { sound: boolean; permit: () => boolean; onOpen?: (topicId: string, eventId?: string) => void },
-): boolean {
-  if (!opts.permit() || typeof Notification === "undefined" || Notification.permission !== "granted") return false;
+): Notification | undefined {
+  if (!opts.permit() || typeof Notification === "undefined" || Notification.permission !== "granted") return;
   if (p.eventId) {
-    if (!remember(claimed, p.eventId)) return false;
+    if (!remember(claimed, p.eventId)) return;
     getChannel()?.postMessage({ eventId: p.eventId });
   }
   try {
@@ -129,8 +129,8 @@ function deliverBrowserNotification(
       n.close();
     };
     if (opts.sound && opts.permit()) playChime();
-    return true;
-  } catch { return false; }
+    return n;
+  } catch { return; }
 }
 
 const isBg = () => typeof document !== "undefined" && (document.hidden || !document.hasFocus());
@@ -143,7 +143,7 @@ export function notificationDestinations(read: ReadRoutes) {
   const seen = new Map<string, string>();
   const fingerprint = (id: string) => {
     const routes = read(), topic = routes.topics.find((tp) => tp.id === id);
-    if (!routes.connected || !routes.subscriptionsReady || !routes.deliveryScope || !topic || !Number.isSafeInteger(topic.conversationId)) return;
+    if (!routes.connected || !routes.subscriptionsReady || !routes.deliveryScope || !topic || topic.draft || !Number.isSafeInteger(topic.conversationId)) return;
     try {
       return JSON.stringify([routes.deliveryScope, id, topic.conversationId, topic.targetDeviceId, chatProjectBinding(routes, { topicId: id })]);
     } catch (error) {
@@ -167,13 +167,14 @@ export function notificationDestinations(read: ReadRoutes) {
   };
 }
 
-export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopic }: {
+export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopic, localReadAt, deferredTopicId }: NotificationReadState & {
   agentName: string; onOpenTopic: (topicId: string, current: () => boolean) => void;
 }): void {
   const { subscribeNotification, readChatRoutes } = hub;
   const { preferences, isDesktop, ready } = useNotificationPreferences();
-  const latest = useRef({ preferences, agentName, onOpenTopic, ready });
-  latest.current = { preferences, agentName, onOpenTopic, ready };
+  const current = { preferences, agentName, onOpenTopic, ready, localReadAt, deferredTopicId, scope: hub.deliveryScope, topics: hub.topics };
+  const latest = useRef(current);
+  latest.current = current;
   const sync = useRef<(() => void) | null>(null);
   useEffect(() => {
     let iconPermission: (() => boolean) | undefined;
@@ -182,10 +183,14 @@ export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopi
     const invalidateNative = (change: number | string | null) => {
       void window.kuloDesktop?.invalidateNotifications?.(change).catch((e: unknown) => console.warn("[KuloNotify] Cancel failed", e));
     };
+    const reads = (routes: ReturnType<HubConnection["readChatRoutes"]>): NotificationReadState | undefined => {
+      const local = latest.current;
+      if (local.scope === routes.deliveryScope && local.topics === routes.topics) return local;
+    };
     const refreshUnread = () => {
       const routes = readChatRoutes();
-      badge.sync(routes, false);
-      badge.sync(routes, latest.current.preferences.badge);
+      badge.clearDisplay();
+      badge.sync(routes, latest.current.preferences.badge, reads(routes));
     };
     const permission = createNotificationPermission(readChatRoutes, refreshUnread);
     const publishBadge = (count: number) => {
@@ -202,55 +207,89 @@ export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopi
       });
     });
     const destinations = notificationDestinations(readChatRoutes);
-    const queued = new Map<string, { topicId: string; at?: number }>();
+    const queued = new Map<string, { topicId: string; at?: number; pendingAt?: number; dedupeKey?: string; notification?: Notification }>();
+    const dismiss = (id: string) => {
+      const item = queued.get(id);
+      if (!item) return;
+      queued.delete(id);
+      if (item.notification) item.notification.close?.();
+      else invalidateNative(id);
+    };
     let scope = readChatRoutes().deliveryScope;
     let watching = false;
     const changed = (event: Event) => {
       const policy: unknown = (event as CustomEvent).detail;
       if (!permission.invalidate(policy)) return;
-      queued.clear();
       invalidateNative(isEffectiveQuietHours(policy) ? policy.revision : null);
       refreshUnread();
     };
     window.addEventListener(QUIET_HOURS_CHANGED, changed);
     sync.current = () => {
       const routes = readChatRoutes();
-      if (scope !== routes.deliveryScope || !routes.connected || !routes.subscriptionsReady) {
+      const online = routes.connected && routes.subscriptionsReady && !!routes.deliveryScope;
+      if (scope !== routes.deliveryScope || !online) {
         permission.invalidate();
-        queued.clear();
-        destinations.clear();
+        if (scope !== routes.deliveryScope) {
+          for (const id of queued.keys()) dismiss(id);
+          destinations.clear();
+        }
         invalidateNative(null);
+        browser?.set(0);
         scope = routes.deliveryScope;
         watching = false;
       }
-      if (!watching && routes.connected && routes.subscriptionsReady && scope) {
+      if (!watching && online) {
         // Hub may suppress all notification frames overnight. Still re-evaluate
         // the true unread badge at the end of the quiet period.
         watching = true;
         void permission.check();
       }
-      for (const [id, { topicId, at }] of queued) {
-        if (!destinations.current(topicId, id) || (at !== undefined && (routes.topicReadAt?.[topicId] ?? 0) >= at)) {
-          queued.delete(id);
-          invalidateNative(id);
-        }
+      const local = reads(routes);
+      if (online) for (const [id, item] of queued) {
+        const { topicId, pendingAt } = item;
+        if (pendingAt !== undefined) item.at ??= replyPosition({ topicId, kind: "reply_completed", createdAt: pendingAt }, routes);
+        const at = item.at ?? pendingAt;
+        if (!destinations.current(topicId, id) || (at !== undefined && readThrough(routes, topicId, local) >= at)) dismiss(id);
       }
-      badge.sync(routes, latest.current.preferences.badge);
+      badge.sync(routes, latest.current.preferences.badge, local);
     };
     const open = (id: string, eventId?: string) => {
       latest.current.onOpenTopic(id, () => destinations.current(id, eventId));
+    };
+    const deliver = (msg: { title: string; body: string; eventId: string; topicId: string; dedupeKey?: string },
+      permit: () => boolean, at?: number, pendingAt?: number) => {
+      const { eventId, topicId, dedupeKey } = msg;
+      // Both browser tags and native debounce windows replace the prior item.
+      // A delayed reply still counts, but must not replace a newer notification.
+      if (at !== undefined && dedupeKey) for (const item of queued.values()) {
+        if (item.topicId === topicId && item.dedupeKey === dedupeKey && item.at !== undefined && item.at >= at) return;
+      }
+      if (isDesktop) {
+        queued.set(eventId, { topicId, at, pendingAt, dedupeKey });
+        void window.kuloDesktop?.notify?.(msg).catch((e: unknown) => console.warn("[KuloNotify] Desktop notification failed", e));
+      } else {
+        const notification = deliverBrowserNotification(msg, { permit, sound: latest.current.preferences.sound, onOpen: open });
+        if (!notification) return;
+        queued.set(eventId, { topicId, at, pendingAt, dedupeKey, notification });
+        notification.onclose = () => {
+          if (queued.get(eventId)?.notification === notification) queued.delete(eventId);
+        };
+      }
+      if (queued.size > 200) dismiss(queued.keys().next().value!);
     };
     const onActive = () => { if (!isBg()) badge.activate(); };
     window.addEventListener("focus", onActive);
     document.addEventListener("visibilitychange", onActive);
     const unsubDesk = window.kuloDesktop?.onNotificationOpen?.(({ topicId, eventId }) => open(topicId, eventId));
     const unsubHub = subscribeNotification((ev) => {
-      if (typeof ev.id !== "string" || !ev.id) return;
+      if (!ev || typeof ev.id !== "string" || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(ev.id) || !validPosition(ev.createdAt) ||
+          (ev.messageAt !== undefined && !validPosition(ev.messageAt)) ||
+          !["reply_completed", "assistant_alert", "attention_required", "run_failed"].includes(ev.kind)) return;
       const bg = isBg();
       const force = ev.breakthroughForeground === true;
       // The cursor frame may precede this event in the same render batch.
       const routes = readChatRoutes();
-      const { topicReadAt, topics, deliveryScope } = routes;
+      const { topics, deliveryScope } = routes;
       if (ev.id.startsWith("quiet-urgent:")) {
         const eventId = ev.id, topicId = ev.topicId, at = ev.messageAt ?? ev.createdAt;
         if (!/^quiet-urgent:[a-f0-9]{64}$/.test(eventId) || ev.kind !== "assistant_alert" || (!isDesktop && claimed.has(eventId)) ||
@@ -260,7 +299,7 @@ export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopi
           const current = readChatRoutes();
           const topic = current.topics.find(item => item.id === topicId);
           return !!topic && !topic.deletedAt && !topic.archived && !topic.draft && !!current.topicReadAt &&
-            (current.topicReadAt[topicId] ?? 0) < at && destinations.current(topicId, eventId) &&
+            readThrough(current, topicId, reads(current)) < at && destinations.current(topicId, eventId) &&
             latest.current.ready && latest.current.preferences.enabled && isBg() &&
             (isDesktop ? !!window.kuloDesktop?.notify : typeof Notification !== "undefined" &&
               Notification.permission === "granted");
@@ -269,35 +308,32 @@ export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopi
         void permission.check({ eventId, topicId, desktop: isDesktop, eligible }).then(permit => {
           if (!permit?.()) return;
           const msg = { title: "Kulo", body: t("有一件需要尽快处理的事。", "Something needs your attention soon."), eventId, topicId };
-          if (isDesktop) {
-            queued.set(eventId, { topicId, at });
-            if (queued.size > 200) queued.delete(queued.keys().next().value!);
-            void window.kuloDesktop?.notify?.(msg).catch((e: unknown) => console.warn("[KuloNotify] Desktop notification failed", e));
-          } else deliverBrowserNotification(msg, { permit, sound: latest.current.preferences.sound, onOpen: open });
+          deliver(msg, permit, at);
         });
         return;
       }
       const at = replyPosition(ev, routes);
-      if (at !== undefined && (topicReadAt?.[ev.topicId] ?? 0) >= at) return;
+      if (at !== undefined && readThrough(routes, ev.topicId, reads(routes)) >= at) return;
       if (!bg && !force && at === undefined) return;
       if (!destinations.capture(ev.topicId, ev.id)) return;
       const topic = topics.find((t) => t.id === ev.topicId);
       void permission.check().then(permit => {
         if (!permit?.() || !destinations.current(ev.topicId, ev.id)) return;
-        if (at !== undefined && (readChatRoutes().topicReadAt?.[ev.topicId] ?? 0) >= at) return;
+        const current = readChatRoutes();
+        const position = at ?? replyPosition(ev, current);
+        const pendingAt = current.topicReadAt && ev.kind === "reply_completed" && position === undefined ? ev.createdAt : undefined;
+        const upperBound = position ?? pendingAt;
+        if (upperBound !== undefined && readThrough(current, ev.topicId, reads(current)) >= upperBound) return;
         const { preferences: prefs, agentName: name } = latest.current;
         const background = bg && isBg();
-        if (topic && prefs.badge && (background || at !== undefined)) badge.receive(deliveryScope, topic, at);
+        if (topic && prefs.badge && pendingAt === undefined && (background || position !== undefined)) badge.receive(deliveryScope, topic, position);
         if (!prefs.enabled || (!background && !force) || !permit()) return;
         const msg = formatMainSessionNotification(ev, { topics, agentName: name });
-        if (isDesktop) {
-          queued.set(ev.id, { topicId: ev.topicId, at });
-          if (queued.size > 200) queued.delete(queued.keys().next().value!);
-          void window.kuloDesktop?.notify?.(msg).catch((e: unknown) => console.warn("[KuloNotify] Desktop notification failed", e));
-        } else deliverBrowserNotification(msg, { permit, sound: prefs.sound, onOpen: open });
+        deliver(msg, permit, position, pendingAt);
       });
     });
     return () => {
+      for (const id of queued.keys()) dismiss(id);
       destinations.clear();
       permission.dispose();
       invalidateNative(null);
@@ -312,5 +348,6 @@ export function useKuloNotifications(hub: HubConnection, { agentName, onOpenTopi
   }, [isDesktop, subscribeNotification, readChatRoutes]);
   useEffect(() => {
     sync.current?.();
-  }, [isDesktop, subscribeNotification, readChatRoutes, preferences.badge, hub.connected, hub.deliveryScope, hub.subscriptionsReady, hub.topics, hub.topicReadAt]);
+  }, [isDesktop, subscribeNotification, readChatRoutes, preferences.badge, hub.connected, hub.deliveryScope, hub.subscriptionsReady,
+    hub.topics, hub.projects, hub.topicReadAt, hub.topicActivities, localReadAt, deferredTopicId]);
 }

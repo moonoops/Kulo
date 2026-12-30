@@ -726,7 +726,7 @@ function dispatchEnvMsg(
 
 export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.DeviceTransport) {
   // Only the accepting server can supply route evidence, never an env.register frame.
-  const transport = observed?.transportRoute ? pickDefined(observed, ["transportRoute", "relayNodeId", "p2pPath"]) : undefined;
+  let transport: P.DeviceTransport | undefined = observed?.transportRoute ? pickDefined(observed, ["transportRoute", "relayNodeId", "p2pPath"]) : undefined;
   const conn = { envId: null as string | null, lease: undefined as string | undefined };
   const activePeer = (touch = true): RemoteWsPeer | undefined => {
     if (s.closed || !conn.envId) return undefined;
@@ -798,4 +798,15 @@ export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.D
       s.notifyChange();
     });
   });
+  // A forwarding report can arrive on the relay's control channel before or
+  // after registration. Bind it to this socket, never just to the device ID.
+  return (relayNodeId: string) => {
+    if (transport || s.closed || !isOpenWs(ws)) return;
+    transport = { transportRoute: "relay", relayNodeId };
+    const peer = activePeer(false);
+    if (peer) {
+      peer.transport = transport;
+      s.notifyChange();
+    }
+  };
 }

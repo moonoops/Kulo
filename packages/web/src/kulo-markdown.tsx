@@ -9,6 +9,7 @@ import { AssetImage, safeContentUrl, type PreviewableImage } from "./features/ch
 import { indexMessageSources, remarkSourceCitations, safeSourceUrl, shouldRenderCitationPill, type IndexedWebSource } from "./features/chat/citation-sources";
 import { MemorySourceCitation } from "./features/chat/memory-source";
 import { CodeBlock } from "./features/chat/code-block";
+import { streamingProse } from "./features/chat/streaming-prose";
 import { translate as tr, useI18n } from "./kulo-i18n";
 import "./features/chat/chat-content.css";
 
@@ -108,15 +109,16 @@ const MemoChunk = memo(({ text, remarkPlugins, components }: {
   text: string; remarkPlugins: ComponentProps<typeof Markdown>["remarkPlugins"]; components: Components;
 }) => <Markdown skipHtml remarkPlugins={remarkPlugins} urlTransform={markdownUrlTransform} components={components}>{text}</Markdown>);
 
-export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highlightedSourceUrl, onHighlightSource, onPreviewImage, streaming = false }: {
+export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highlightedSourceUrl, onHighlightSource, onPreviewImage, streaming = false, animateStream = false }: {
   text: string; sources?: readonly WebSource[]; highlightedSourceUrl?: string;
-  onHighlightSource?: (url?: string) => void; onPreviewImage?: (image: PreviewableImage) => void; streaming?: boolean;
+  onHighlightSource?: (url?: string) => void; onPreviewImage?: (image: PreviewableImage) => void; streaming?: boolean; animateStream?: boolean;
 }) {
   const { language } = useI18n();
   const sourceMap = useMemo(() => new Map(indexMessageSources(sources).map((i) => [i.url, i] as const)), [sources]);
   const highlightCtx = useMemo(() => ({ highlightedSourceUrl, onHighlightSource }), [highlightedSourceUrl, onHighlightSource]);
   const remarkPlugins = useMemo(() => (sourceMap.size ? [...BASE_PLUGINS, remarkSourceCitations(sourceMap)] : BASE_PLUGINS), [sourceMap]);
   const components: Components = useMemo(() => ({
+    ...(animateStream && streamingProse),
     pre: ({ node, children }) => {
       const code = node?.children.find((c) => c.type === "element" && c.tagName === "code");
       if (!code || code.type !== "element") return <pre>{children}</pre>;
@@ -145,7 +147,7 @@ export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highligh
       return <blockquote className={/🧠/.test(content) ? "kulo-chat-memory-callout" : undefined}>{children}</blockquote>;
     },
     input: ({ checked }) => <span className="kulo-chat-task-mark" role="img" aria-label={checked ? tr("已完成", "Complete") : tr("未完成", "Incomplete")}>{checked ? "☑" : "☐"}</span>,
-  }), [onPreviewImage, language, sourceMap]);
+  }), [onPreviewImage, language, sourceMap, animateStream]);
 
   const blocks = useMemo(() => (streaming ? (splitStreamingMarkdownBlocks(text) ?? [text]) : null), [streaming, text]);
   if (!text) return null;

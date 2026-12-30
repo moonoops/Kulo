@@ -511,6 +511,40 @@ describe("signed route updates and live standalone computer subscriptions", () =
     return { peer, reqs, reg, saved: () => peerConfig.readPeerConfig(file) };
   }
 
+  it("moves the paired peer once after sustained wins despite repeated topology updates, and persists the verified path", async () => {
+    const endpoints = [relay, tsEp], cluster = topo(origPin, endpoints);
+    const { reg, peer, saved } = await regPeer(relay, new Map(endpoints.map((e) => [e.origin, origPin])), { cluster, hubEndpoints: endpoints });
+    const fetch = vi.mocked(peerConfig.fetchPeerHub);
+    const respond = fetch.getMockImplementation()!;
+    let fast = tsEp.origin;
+    fetch.mockImplementation(async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, new URL(args[0]).origin === fast ? 100 : 600));
+      return respond(...args);
+    });
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    try {
+      reg.onHubRegistration!({ hubId: pushHubId });
+      const check = async (wait: number, expected: string) => {
+        await vi.advanceTimersByTimeAsync(wait);
+        reg.onClusterTopology!(cluster);
+        await Promise.resolve();
+        const probe = peer.probeUpgradeNow();
+        await vi.advanceTimersByTimeAsync(700);
+        await probe;
+        eq([peer.getActiveHubUrl(), saved()?.hubUrl], [expected, expected]);
+      };
+      await check(60_000, relay.origin);
+      await check(60_000, relay.origin);
+      await check(60_000, tsEp.origin);
+      reg.onHubRegistration!({ hubId: pushHubId });
+      fast = relay.origin;
+      await check(15_000, tsEp.origin);
+      await check(15_000, tsEp.origin);
+      await check(15_000, tsEp.origin);
+      is(fetch.mock.calls.length, 6);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("refreshes plaintext with cluster pin, rotates pin on relay, and holds standalone relay until upgrade probe", async () => {
     f.publish([tsEp], origPin);
     const w1 = f.nextWait("waiting");

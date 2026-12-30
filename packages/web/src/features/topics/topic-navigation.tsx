@@ -1,12 +1,16 @@
 import { memo } from "react";
 import { Button, Checkbox } from "@heroui/react";
-import type { WorkspaceAgent } from "@kulo/protocol";
+import type { PersonalBridgeAccountView, WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
 import { useCollaboration } from "../collaboration/context";
+import { personalBotDisplayName } from "../personal-bots/personal-bot-catalog";
+import { PersonalBotSidebarRow } from "../personal-bots/personal-bot-sidebar-list";
 import type { SidebarSharedProps } from "../projects/project-model";
 import { WorkspaceAvatar } from "../settings/workspace-avatar";
+import { applySidebarOrder, useSidebarOrder } from "./sidebar-order";
+import { SidebarReorderList } from "./sidebar-reorder-list";
 import { TopicAvatar } from "./topic-avatar";
 import { ErrAlert, icon, TopicRow, type TopicRowProps } from "./topic-row";
 import { mergeSavedTopic } from "./topic-tree";
@@ -14,21 +18,24 @@ import "./topic-navigation.css";
 
 const sidebarAvatarSize = 32;
 
-export function AgentNavigation({ agents, activeId, activity, notices }: {
+export function AgentNavigation({ agents, activeId, activity, notices, scope, bots, selectedBotId, connected, onSelectBot, onUpdateBot }: {
   notices?: ReadonlyMap<string, { attentionCount: number; failureCount: number }>;
   agents: WorkspaceAgent[]; activeId: string; activity: SidebarSharedProps["topicActivity"];
+  scope?: string; bots?: readonly PersonalBridgeAccountView[]; selectedBotId?: string | null; connected: boolean;
+  onSelectBot?: (accountId: string) => void;
+  onUpdateBot?: (accountId: string, patch: { displayName?: string; avatarUrl?: string }) => Promise<unknown>;
 }) {
   const { t } = useI18n();
   const { editAgent, openTopic } = useCollaboration();
-  return <nav className="kulo-personal-bot-sidebar" aria-label={t("内置 Agent", "Agents")}>
-    {agents.map((agent) => {
-      const selected = activeId === agent.topicId;
-      const unread = activity?.[agent.topicId]?.unread;
-      const notice = notices?.get(agent.topicId);
-      const failed = !!notice?.failureCount;
-      const waiting = !!notice?.attentionCount;
-      return <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true"
-        key={agent.id} data-selected={selected || undefined}>
+  const order = useSidebarOrder("agents", scope);
+  const rows = agents.map((agent) => {
+    const selected = activeId === agent.topicId;
+    const unread = activity?.[agent.topicId]?.unread;
+    const notice = notices?.get(agent.topicId);
+    const failed = !!notice?.failureCount;
+    const waiting = !!notice?.attentionCount;
+    return { id: `agent:${agent.id}`, label: agent.name, content: (
+      <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true" data-selected={selected || undefined}>
         <Button variant="ghost" className="kulo-personal-bot-select" onPress={() => openTopic(agent.topicId)}
           aria-current={selected ? "page" : undefined}
           aria-label={failed ? t(`${agent.name}，有任务失败`, `${agent.name}, failed task`)
@@ -42,9 +49,18 @@ export function AgentNavigation({ agents, activeId, activity, notices }: {
           <Button size="sm" isIconOnly variant="ghost" onPress={() => editAgent(agent.id)}
             aria-label={t(`${agent.name} 设置`, `${agent.name} settings`)}>{icon("settings", 16)}</Button>
         </div>
-      </div>;
-    })}
-  </nav>;
+      </div>
+    ) };
+  });
+  if (onSelectBot) for (const bot of bots ?? []) {
+    rows.push({ id: `bot:${bot.accountId}`, label: personalBotDisplayName(bot), content: (
+      <PersonalBotSidebarRow bot={bot} connected={connected} selected={selectedBotId === bot.accountId}
+        onSelect={() => onSelectBot(bot.accountId)} onUpdateBot={onUpdateBot} />
+    ) });
+  }
+  if (!rows.length) return null;
+  return <SidebarReorderList label={t("Agent 列表", "Agents")} rows={applySidebarOrder(rows, order.ids)} onReorder={order.save}
+    className="kulo-personal-bot-sidebar scrollbar max-h-[35%] min-h-0 overflow-y-auto" />;
 }
 
 type TreeRowProps = TopicRowProps & {

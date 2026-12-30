@@ -18,6 +18,7 @@ import {
 import {
   allToolResults, createHubFixture, reportTurn, sendAndWait, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";
+import { mainMember, picked } from "./selected-mentions.js";
 import { waitFor } from "./helpers/temp-env.js";
 import { installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 
@@ -180,19 +181,19 @@ describe("explicit work status across conversations", () => {
     expect(job.memberExecution?.memberId).toBe(coder.id);
     const workerCallCount = () => scripted!.calls.filter(c => c.role === "worker").length;
     const before = workerCallCount();
-    const api = async (text: string, topicId = "root") => {
+    const api = async (text: string, topicId = "root", target?: typeof mainMember) => {
       let result = "";
       scripted!.setHandlers({ orchestrator: [toolTurn("kulo_status", { action: "status" }), ctx => {
         result = toolResultText(allToolResults(ctx, "kulo_status").at(-1));
         return "收到";
       }] });
-      await sendAndWait(hub, text, { topicId });
+      await sendAndWait(hub, text, { topicId, ...(target && picked(text, target)) });
       await waitFor(async () => !!result && !(await hub.getTopicView(topicId, BG)).live.busy);
       return result;
     };
     const question = "Coder 昨天为什么这么设计，做完了吗？";
     expect(await api(question, designer.topicId)).not.toContain(marker);
-    expect(await api("@Kulo " + question, group.id)).not.toContain(marker);
+    expect(await api("@Kulo " + question, group.id, mainMember)).not.toContain(marker);
     let active: MockExternalRunHelpers | undefined;
     if (engine === "acp") {
       const client = mockChatClient("antigravity");

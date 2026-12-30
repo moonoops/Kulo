@@ -218,43 +218,55 @@ export function MessageMotion({ animateEntry = false, scopeKey, reveal, classNam
 }
 
 const STREAM_CONTAINERS = new Set(["UL", "OL", "BLOCKQUOTE"]);
+const MAX_BLOCK_FADES = 4;
 
 export function StreamingMessage({ text, onPreviewImage, bubbleMode = false, bubbleSender }: { bubbleSender?: ReactNode; text: string; onPreviewImage?: (image: PreviewableImage) => void; bubbleMode?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
-  const rt = useRef({ seen: new WeakSet<Element>(), running: new Set<Animation>(), count: 0, last: null as Element | null });
+  const previous = useRef<{ text: string; block: Element; item: Element | null } | null>(null);
+  const running = useRef(new Set<Animation>());
   const reduced = useReducedContentMotion();
 
   useLayoutEffect(() => {
-    const markdowns = !reduced && !getReducedContentMotion()
-      ? ref.current?.querySelectorAll(".kulo-chat-markdown")
-      : null;
-    const md = markdowns && markdowns.length ? markdowns[markdowns.length - 1]! : null;
-    if (!md) return;
-    const r = rt.current;
-    // The wrapping message handles the first paragraph, including reduced motion.
-    const initial = !r.last;
-    const last = md.lastElementChild;
-    if (md.childElementCount === r.count && last === r.last && !STREAM_CONTAINERS.has(last?.tagName ?? "")) return;
-    Object.assign(r, { count: md.childElementCount, last });
-    const animate = (node: Element) => {
-      if (r.seen.has(node)) return;
-      r.seen.add(node);
-      if (initial || typeof node.animate !== "function") return;
-      const anim = node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: "ease-out" });
-      r.running.add(anim);
-      void anim.finished.then(() => r.running.delete(anim), () => r.running.delete(anim));
-    };
-    for (let i = md.children.length - 1; i >= 0; i--) {
-      const child = md.children[i]!;
-      const isBox = STREAM_CONTAINERS.has(child.tagName);
-      const already = r.seen.has(child);
-      if (already && (i < md.children.length - 1 || !isBox)) break;
-      if (!already) animate(child);
-      if (isBox) child.querySelectorAll("li").forEach(animate);
+    const root = ref.current;
+    const md = bubbleMode ? root?.lastElementChild?.querySelector(".kulo-chat-markdown") : root?.lastElementChild;
+    const block = md?.lastElementChild;
+    const prev = previous.current;
+    if (!block || reduced || getReducedContentMotion()) {
+      previous.current = null;
+      return;
     }
-  }, [text, reduced]);
+    const item = STREAM_CONTAINERS.has(block.tagName) ? block.lastElementChild : null;
+    previous.current = { text, block, item };
+    // The outer message owns the first paint. A snapshot may also replace
+    // Markdown in place, which should never replay a previous paragraph.
+    if (!prev || (block === prev.block && item === prev.item) || !text.startsWith(prev.text)) return;
+    const sameBlock = block === prev.block;
+    const before = sameBlock ? prev.item : prev.block;
+    let node = sameBlock ? item : block;
+    if (!node || !before || !root?.contains(before)) return;
+    const active = running.current;
+    // Animate a new list as a unit, or just the appended items of an existing
+    // list. Bound both the walk and the animation count on a large catch-up.
+    for (let i = 0; node && node !== before && i < MAX_BLOCK_FADES; i++, node = node.previousElementSibling) {
+      if (typeof node.animate !== "function") break;
+      if (active.size >= MAX_BLOCK_FADES) {
+        const oldest = active.values().next().value!;
+        oldest.cancel();
+        active.delete(oldest);
+      }
+      const anim = node.animate([{ opacity: .24 }, { opacity: 1 }], { duration: 200, easing: "ease-out" });
+      active.add(anim);
+      void anim.finished.then(() => active.delete(anim), () => active.delete(anim));
+    }
+  }, [text, reduced, bubbleMode]);
 
-  useEffect(() => () => rt.current.running.forEach((a) => a.cancel()), []);
+  useLayoutEffect(() => {
+    const active = running.current;
+    return () => {
+      active.forEach(a => a.cancel());
+      active.clear();
+    };
+  }, [reduced]);
   if (bubbleMode) {
     const segments = splitBubbleMarkdownSegments(text);
     return (
@@ -262,12 +274,12 @@ export function StreamingMessage({ text, onPreviewImage, bubbleMode = false, bub
         {segments.map((seg, idx) => (
           <div key={idx} className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
             {idx === 0 && bubbleSender}
-            <KuloMarkdown text={seg.text} streaming onPreviewImage={onPreviewImage} />
+            <KuloMarkdown text={seg.text} streaming animateStream={!reduced} onPreviewImage={onPreviewImage} />
             {idx === segments.length - 1 && seg.kind === "prose" && <BubbleTime />}
           </div>
         ))}
       </div>
     );
   }
-  return <div ref={ref} className="kulo-streaming-message"><KuloMarkdown text={text} streaming onPreviewImage={onPreviewImage} /></div>;
+  return <div ref={ref} className="kulo-streaming-message"><KuloMarkdown text={text} streaming animateStream={!reduced} onPreviewImage={onPreviewImage} /></div>;
 }

@@ -5,7 +5,8 @@ import type { UsageStatsView } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { recordBackgroundUsage } from "../packages/hub/src/core/hub-usage.js";
 import { spyAmbientCompletion } from "./helpers/ambient-stream.js";
-import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
+import { picked } from "./selected-mentions.js";
+import { createHubFixture, respond, textTurn, transportFixture, waitForTopicSettled } from "./helpers/hub-harness.js";
 
 const assistant = defineEntry<JsonObject>(AssistantEntry.kind);
 const message = (provider: string, n: number, timestamp = Date.now()) => {
@@ -21,6 +22,24 @@ const daysAgo = (n: number) => {
 };
 
 describe("usage attribution", () => {
+  it("counts both independent group replies once, including after restart", async () => {
+    const { hub, captures, reopen } = await transportFixture(respond);
+    const a = await hub.collaboration.saveAgent({ name: "Alice", instructions: "", memory: "" });
+    const b = await hub.collaboration.saveAgent({ name: "Bob", instructions: "", memory: "" });
+    const topic = await hub.collaboration.saveTopic({ title: "讨论", members: [a.id, b.id] });
+    const text = "@Alice 和 @Bob 请各自说说意见。";
+    const options = { topicId: topic.id, requestId: "group-opinions", ...picked(text, a, b) };
+    const send = () => hub.sendUserMessage(text, options);
+    await send();
+    await waitForTopicSettled(hub, topic.id, v => v.messages.filter(m => m.role === "assistant").length === 2);
+    await send();
+    expect(captures).toHaveLength(2);
+    const expected = { totalTokens: 6, turns: 2, backgroundTurns: 0, unreportedTurns: 0 };
+    expect(await hub.computeUsageStats("today")).toMatchObject(expected);
+    const reopened = await reopen();
+    expect(await reopened.computeUsageStats("30")).toMatchObject(expected);
+  });
+
   it("uses the latest historical subscription label for chat and background after removal", async () => {
     const { hub } = await createHubFixture();
     const ids = ["1", "2", "3"].map(n => "oauth-openai-" + n.repeat(24));

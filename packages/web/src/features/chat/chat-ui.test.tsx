@@ -435,9 +435,7 @@ describe("SideQuestionDrawer, ChatTargetDeviceMenu, and ChatToolStepList", () =>
         draftEditRevisionRef: { current: 1 }, editingSubmissionRef: { current: new Map() },
         selectedTargetDeviceId: "", persistedTargetDeviceId: "", topicTargetOverrides: {},
         viewingHistory: false, nearBottomRef: { current: true }, setShowToBottom: noop, setReplyDrafts: noop,
-        setComposerDrafts: (u: unknown) => {
-          drafts = typeof u === "function" ? u(drafts) : u;
-        },
+        consumeDraft: (key: string, text: string) => { if (drafts[key] === text) drafts[key] = ""; },
         removeAttachment: noop, setActionError: setErr, clearError: noop, enqueueWs: enq,
         waitForQueuedAck: async () => ({}), sendWsWithAck: send, onSideQuestionSubmit: onSq, ...over,
       } as unknown as dj.UseChatSubmissionParams;

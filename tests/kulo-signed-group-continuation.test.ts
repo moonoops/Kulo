@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { expect, it, vi } from "vitest";
 import { respond, sendAndWait, transportFixture, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 it.each([5, 6])("keeps authorized group history across %i signed tool calls and hands off exactly once", async count => {
   // Five tool pairs take the new speaker to twelve internal messages, six go beyond it.
@@ -18,15 +19,15 @@ it.each([5, 6])("keeps authorized group history across %i signed tool calls and 
   const neon = await hub.collaboration.saveAgent({ name: "Neon", instructions: "", memory: "PrivateNote-538" });
   const group = await hub.collaboration.saveTopic({ title: "展馆讨论", members: ["kulo", neon.id] });
   const conversation = await hub.harness.conversation(group.conversationId as ConversationId, BG);
-  const send = async (text: string) => {
-    const run = await sendAndWait(hub, text, { topicId: group.id });
+  const send = async (text: string, ...members: (typeof mainMember)[]) => {
+    const run = await sendAndWait(hub, text, { topicId: group.id, ...picked(text, ...members) });
     await conversation!.waitForIdle(BG);
     return run;
   };
-  await send("@Kulo 展馆代号是 Indigo-731");
-  await send("@Neon 撤回之前的代号，改为 Amber-672");
+  await send("@Kulo 展馆代号是 Indigo-731", mainMember);
+  await send("@Neon 撤回之前的代号，改为 Amber-672", neon);
   await memory.history.drain();
-  await send("@Kulo @Neon 请各自讨论一下展馆安排");
+  await send("@Kulo @Neon 请各自讨论一下展馆安排", mainMember, neon);
   const view = await waitForTopicSettled(hub, group.id, v =>
     !!v.live.runFailure || v.messages.some(m => m.text === "Done " + neonReply));
   expect(view.live.runFailure).toBeUndefined();
@@ -47,7 +48,7 @@ it.each([5, 6])("keeps authorized group history across %i signed tool calls and 
       expect.objectContaining({ type: "function_call_output", call_id: "call_" + (i - 1) }),
     ]);
   }
-  expect((await send("@Neon 请继续说说上一条意见")).status).toBe("done");
+  expect((await send("@Neon 请继续说说上一条意见", neon)).status).toBe("done");
   expect(captures).toHaveLength(neonReply + 1);
   expect(JSON.stringify(input(neonReply + 1))).toContain("Done " + neonReply);
   expect(JSON.stringify(captures)).not.toContain("PrivateNote-538");

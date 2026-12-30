@@ -41,6 +41,7 @@ export interface StoredAssistantDigest {
 }
 export type AssistantDispatch = {
   policyVersion?: string; policyActivation?: string; modelVersion?: string; reason?: string; evidence?: string; ruleEvidence?: Record<string, string>;
+  cardKind?: "fyi" | "alert";
   candidateRules?: AssistantWatchRule[]; pendingRuleVersions?: Record<string, string>;
   matchedRuleIds?: string[]; deterministicRuleIds?: string[]; rulesOnly?: boolean;
   ruleVersions?: Record<string, string>; suggested: "remind" | "verify"; title: string; startedAt: number;

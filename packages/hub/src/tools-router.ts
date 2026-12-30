@@ -261,8 +261,9 @@ export function createOrchestratorToolsExtension(
     attachment_ids: opt(arr(str(), { maxItems: 16, description: "Attachment IDs." })),
     workspace_mode: optEnum(["direct", "staged", "read_only"] as const, { description: "'direct', 'staged', or 'read_only'." }),
     target_scope: optEnum(["hub_local", "sender_device"] as const, { description: "'hub_local' or 'sender_device'." }),
-    execute_at: optStr(KULO_DISPATCH_EXECUTE_AT_DESCRIPTION),
-    repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION), preference_ids: optStrArr("Required preference IDs for a scheduled task."),
+    execute_at: opt(str({ minLength: 1, description: KULO_DISPATCH_EXECUTE_AT_DESCRIPTION })),
+    repeat_every_seconds: opt(int({ minimum: 1, description: KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION })),
+    preference_ids: optStrArr("Required preferences for scheduled tasks only."),
     member_id: opt(str({ minLength: 1, maxLength: 200, description: "Kulo only. Use exact id from kulo_status(action='members'). Omit for self." })),
     assignment_versions: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { maxItems: 64, description: "Kulo only. Include applicable rule versions from members." })),
     task_kind: optEnum(P.AGENT_TASK_KINDS, { description: "Task kind." }), env_id: optStr("Target device ID."),
@@ -275,14 +276,16 @@ export function createOrchestratorToolsExtension(
     board_id: optStr("TaskBoard ID."), board_title: optStr("New TaskBoard title."),
     review_ticket_id: optStr("Ticket ID to review."), inherit_browser_session: optBool("Inherit chat browser session."),
   });
-  const validDispatch = compile(dispatchParameters).check;
+  const dispatchValidator = compile(dispatchParameters);
   const dispatchTool = defineTool({
     name: "kulo_dispatch", description: KULO_DISPATCH_DESCRIPTION, replay: "safe",
     parameters: dispatchParameters,
     execute: async (a, api, ctx) => {
       // Restored direct calls can bypass model-side validation. Do not silently
       // convert obsolete targets and overrides into valid self-execution.
-      if (!validDispatch(a)) return H.toolErrorResult("未创建任务。请按当前参数提交，选人用 member_id，指定目录用 project_id，沿用成员自己的模型。");
+      const parsed = dispatchValidator.validate(a);
+      if (!parsed.ok) return H.toolErrorResult("未创建任务。请按参数重试，选人用 member_id，目录用 project_id，沿用成员模型。即时任务省略定时字段。",
+        { details: { ...parsed.errors[0] } });
       if (a.member_id !== undefined && !a.member_id.trim()) return H.toolErrorResult("请选择有效的成员，或省略 member_id 由自己执行。");
       const params: DispatchTicketParams = {
         commandId: a.command_id, title: a.title, userSummary: a.user_summary, goal: a.goal, scope: a.scope,

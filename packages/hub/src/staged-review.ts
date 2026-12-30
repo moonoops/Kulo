@@ -22,7 +22,7 @@ const again = /(?:重新|再次|再|现在)(?:帮我|给我|请)?(?:申请|发�
 
 // This intent can request a decision only. It never authorizes a write.
 export function stagedReviewIntent(raw: string) {
-  const r = readWorkspaceRequest(raw, [], false);
+  const r = readWorkspaceRequest(raw, []);
   const text = r.text.trim();
   if (r.voidCommand || r.asks || r.memory || preview.test(text) || wait.test(text) || decline.test(text) ||
       /不同意|不要再|不再申请|先保留草稿|再想想|[?？]$/u.test(text)) return "hold";

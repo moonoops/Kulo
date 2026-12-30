@@ -76,9 +76,11 @@ describe("group message effort controls", () => {
     expect(document.querySelector(".kulo-chat-sender-effort")?.textContent).toBe(" (XHigh)");
     await dom.mount(list("item", [user, reply], { readOnly: true }));
     expect(document.querySelector('[class*="kulo-chat-member-"]')).toBeNull();
+    expect(dom.qa(".kulo-chat-mention-label").map(el => el.textContent)).toEqual(["@coDER", "＠Coder"]);
     saveChatDisplayPreferences({ chatStyle: "bubble" });
     await dom.mount(list("direct", [user, reply]));
     expect(document.querySelector('[class*="kulo-chat-member-"], .kulo-chat-sender-effort')).toBeNull();
+    expect(dom.q(".kulo-chat-mention-label")).toBeNull();
   });
 
   it("keeps the reserved @Kulo alias actionable after a rename and leaves fixed-effort members alone", async () => {
@@ -88,6 +90,7 @@ describe("group message effort controls", () => {
       { id: primary.id, name: primary.name, start: 0, end: 5 }, { ...coder, start: 6, end: 12 },
     ] }, reply], { members: [primary, fixed] }));
     expect(Array.from(document.querySelectorAll(".kulo-chat-member-mention"), el => el.textContent)).toEqual(["＠Kulo"]);
+    expect(dom.qa(".kulo-chat-mention-label").map(el => el.textContent)).toEqual(["＠Kulo", "@Coder"]);
     expect(document.querySelector(".kulo-chat-member-avatar, .kulo-chat-member-name")).toBeNull();
     expect(document.querySelector(".kulo-chat-sender-effort")?.textContent).toBe(" (XHigh)");
   });

@@ -136,10 +136,10 @@ export async function createHubWsHub(
     },
     onTopicView: (topicId, messages, live, conversationId, viewOpts) => {
       const activity = topicActivity(messages, live);
-      const sig = JSON.stringify(activity);
+      const sig = JSON.stringify([conversationId, activity]);
       if (lastActivities.get(topicId) !== sig) {
         lastActivities.set(topicId, sig);
-        bc({ type: "hub.topic_activity", topicId, activity });
+        bc({ type: "hub.topic_activity", topicId, conversationId, activity });
       }
       const projection = { topicId, conversationId, ...viewOpts?.projection };
       const list: Array<MsgOf<"hub.messages"> | MsgOf<"hub.live">> = [
@@ -189,7 +189,8 @@ export async function createHubWsHub(
     const via = isMobileConnector(req);
     const transport = hasProxyForwardingHeaders(req, via) ? undefined
       : via ? transportEvidence(req) : { transportRoute: classifyDirectEnvSocket(req.socket) };
-    hub.envManager.handleEnvWebSocket(ws, transport);
+    const confirmRelay = hub.envManager.handleEnvWebSocket(ws, transport);
+    if (via && transport && !transport.transportRoute) cluster.transports.watchRelay(ws, req.headers, confirmRelay);
   });
 
   clientWss.on("connection", (ws, req) => {
@@ -259,7 +260,7 @@ export async function createHubWsHub(
         await hub.publishCurrentTopicView(reqSel.topicId, (v) => {
           if (!isCurrent(reqSel)) return;
           meta.topic = v.topicId;
-          send({ type: "hub.topic_activity", topicId: v.topicId, activity: topicActivity(v.messages, v.live) });
+          send({ type: "hub.topic_activity", topicId: v.topicId, conversationId: v.conversationId, activity: topicActivity(v.messages, v.live) });
           const { messages, historyBefore, live, ...projection } = v;
           send({ type: "hub.messages", ...projection, messages, historyBefore, selectionVersion: reqSel.version });
           send({ type: "hub.live", ...projection, live, selectionVersion: reqSel.version });

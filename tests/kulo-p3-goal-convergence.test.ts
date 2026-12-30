@@ -624,7 +624,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       expect([winner.claimed, loser.claimed].sort()).toEqual([false, true]);
       const staleReservation = await session.harness.commit((tx) => reserveGoalWaveStepInTx(tx, { goalId: "goal-main", waveId: "w1", stepId: "s-tests", now: t0 + 66_000 }), BG);
       const staleExecuted = await executeGoalWaveStep({ reserved: staleReservation, runStep: async () => ({ summary: "旧代次结果", criteria: [{ id: "c-tests", result: "passed", evidenceIds: ["old"] }] }) });
-      const supEntry = await session.harness.commit((tx) => appendForegroundUserEntryInTx(tx, coderCid, "帮我盯着 goal-private-hr 的进度 @kulo", "req-sup", t0 + 67_000), BG);
+      const supEntry = await session.harness.commit((tx) => appendForegroundUserEntryInTx(tx, coderCid, "请 Kulo 帮我盯着 goal-private-hr 的进度", "req-sup", t0 + 67_000), BG);
       await session.harness.commit(async (tx) => {
         const coderCaller = resolveScheduleCallerFromState(await tx.doc(KuloStateDoc), { conversationId: coderCid, topicId: "topic-coder", isAutomaticTurn: false });
         await transferWorkAuthorityInTx(tx, { caller: coderCaller, targetKey: "goal:goal-private-hr", kind: "goal", topicId: "topic-coder", mode: "supervisor", targetAgentId: "kulo", grantedByEntryId: supEntry, now: t0 + 67_000 });
@@ -750,7 +750,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     expect(outDeletedAsset.settled.goal.status).toBe("blocked");
 
     // --- (B) P3-02 × R4-17: Persisted diverged legacy grant (`topicGrant.ownerId === "designer"`, child Goal `owner === "kulo"`, child grant `ownerTransferred: true` without `ownerSource`/`transferReceipts`) MUST be rejected! ---
-    const xferEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, projCid, "把 topic:topic-sub 话题移交给 @designer 负责", "req-topic-designer", now + 30), BG);
+    const xferEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, projCid, "把 topic:topic-sub 话题移交给 Designer 负责", "req-topic-designer", now + 30), BG);
     await harness.commit(async (tx) => {
       const [st, asst, handoff, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(WorkContinuityDoc)]);
       const subCaller = resolveScheduleCallerFromState(st, { conversationId: projCid, topicId: "topic-sub", isAutomaticTurn: false });
@@ -2204,7 +2204,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r9-startup-fin"]?.status).toBe("blocked");
 
     // (2d) `R4-17 × P3-02`: `goalGrantRevisionHighWater` advances to `19` while child grant & receipt stay at `17` -> BOTH `isGoalWorkAuthorityLiveInDocs` & `reserveGoalWaveStepInTx` reject!
-    const xferRevGapEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "把 goal-r9-rev-gap 移交给 @coder 负责", "req-r9-rev17", now + 23), BG);
+    const xferRevGapEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "把 goal-r9-rev-gap 移交给 Coder 负责", "req-r9-rev17", now + 23), BG);
     await harness.commit(async (tx) => {
       const [st, asst, handoff, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(WorkContinuityDoc)]);
       st.workspaceAgents ??= {};
@@ -2478,9 +2478,9 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     }, BG);
 
     // --- (1) R4-17 × P3-02: Valid owner rev1 -> supervisor rev2 -> supervisor rev3 transfer chain, then roll back ONLY `goal.lastGrantRevision` to 2 -> BOTH `isGoalWorkAuthorityLiveInDocs` AND `reserveGoalWaveStepInTx` reject identically! ---
-    const xferOwnerEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "把 goal-r10-rev-rollback 移交给 @coder 负责", "req-r10-rev1", now + 1), BG);
-    const xferSup1Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "请 @reviewer 帮我监督 goal-r10-rev-rollback", "req-r10-rev2", now + 2), BG);
-    const xferSup2Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "请 @auditor 帮我监督 goal-r10-rev-rollback", "req-r10-rev3", now + 2), BG);
+    const xferOwnerEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "把 goal-r10-rev-rollback 移交给 Coder 负责", "req-r10-rev1", now + 1), BG);
+    const xferSup1Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "请 Reviewer 帮我监督 goal-r10-rev-rollback", "req-r10-rev2", now + 2), BG);
+    const xferSup2Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "请 Auditor 帮我监督 goal-r10-rev-rollback", "req-r10-rev3", now + 2), BG);
     await harness.commit(async (tx) => {
       const [st, asst, handoff, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(WorkContinuityDoc)]);
       await createGoalInTx(tx, {

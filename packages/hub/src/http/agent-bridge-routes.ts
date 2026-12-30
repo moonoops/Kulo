@@ -16,6 +16,7 @@ import {
   encodeDispositionFilename,
   optBool,
   optStr,
+  qStr,
   reqStr,
   runHubRouter,
   writeResponse,
@@ -429,15 +430,20 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
     const text = reqStr(c.body.text, badReq("请输入要发送的消息内容。"), 12_000);
-    const message = await c.hub.remoteAgents.sendPersonalBotMessage(id, text);
+    // New clients send an independent read receipt. Older clients read on send.
+    const markRead = qStr(c, "markRead");
+    if (markRead !== undefined && markRead !== "true" && markRead !== "false") throw badReq("已读选项无效。")();
+    const message = await c.hub.remoteAgents.sendPersonalBotMessage(id, text, markRead !== "false");
     return { message };
   }, { keys: ["text"], err: badReq("消息参数无效。") }],
   ["POST", "/api/remote-agents/bots/:accountId/read", async (c) => {
     assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
-    await c.hub.remoteAgents.chat.markRead(id);
-    return { ok: true, accountId: id };
-  }],
+    const through = c.body.throughMessageId === undefined ? undefined :
+      reqStr(c.body.throughMessageId, badReq("已读消息标识无效。"), 128);
+    const state = await c.hub.remoteAgents.chat.markRead(id, through);
+    return { ok: true, accountId: id, ...(through === undefined ? {} : state) };
+  }, { keys: ["throughMessageId"], err: badReq("已读参数无效。") }],
 ]);
 
 export async function handleRemoteAgentApiRoutes(ctx: HubHttpRouteContext): Promise<boolean> {

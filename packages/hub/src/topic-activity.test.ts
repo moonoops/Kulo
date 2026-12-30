@@ -1,9 +1,36 @@
 import { describe, expect, it } from "vitest";
-import type { ChatDisplayItem } from "@kulo/protocol";
+import type { ChatDisplayItem, TopicSummary } from "@kulo/protocol";
 import { topicActivity } from "./topic-activity.js";
 import { createTopicNotificationBaseline, detectMainSessionNotification } from "./session-notifications.js";
+import { applyTopicPreview, summarizeTopicPreview } from "./state.js";
 
 describe("content-free topic activity", () => {
+  it("stores the last visible reply independently from outgoing messages and process rows", () => {
+    const topic: TopicSummary = { id: "group", title: "Group", conversationId: 1, createdAt: 1, updatedAt: 1 };
+    const send = { role: "user" as const, text: "question", createdAt: 10 };
+    applyTopicPreview(topic, summarizeTopicPreview([send]), 10);
+    expect(topic.lastAssistantMessageAt).toBe(0);
+    const attachment: ChatDisplayItem = { id: 2, role: "assistant", text: "", createdAt: 20,
+      parts: [{ partId: "part", type: "image", assetId: "asset" }] };
+    const step = { id: 3, role: "assistant" as const, text: "", thinking: "working", createdAt: 30 };
+    applyTopicPreview(topic, summarizeTopicPreview([send, attachment, step]), 30);
+    expect(topic.lastAssistantMessageAt).toBe(20);
+    applyTopicPreview(topic, summarizeTopicPreview([{ ...send, createdAt: 40 }]), 40);
+    expect(topic).toMatchObject({ lastMessageAt: 40, lastAssistantMessageAt: 20 });
+  });
+  it("does not mistake a tool step for a completed reply while another member answers", () => {
+    const author = { id: "one", name: "One" };
+    const turn = { busy: true, queuedCount: 0, activeTools: [], author, workspaceTurnId: "w", sourceMessageId: 1 };
+    const live = { ...turn, workspaceTurns: [turn] };
+    const step: ChatDisplayItem = { id: 2, role: "assistant", text: "Working", author, workspaceSourceMessageId: 1,
+      toolCalls: [{ id: "call", name: "read", argsSummary: "" }] };
+    const check = (messages: ChatDisplayItem[], previous = createTopicNotificationBaseline([], live)) =>
+      detectMainSessionNotification({ topicId: "group", previous, messages, live });
+    const interim = check([step]);
+    expect(interim.event).toBeNull();
+    const other: ChatDisplayItem = { id: 3, role: "assistant", text: "Done", author: { id: "two", name: "Two" } };
+    expect(check([step, other], interim.next).event).toMatchObject({ kind: "reply_completed", summary: "Done" });
+  });
   it("carries the reply time separately from a later notification timestamp", () => {
     const live = { busy: false, queuedCount: 0, activeTools: [] };
     const { event } = detectMainSessionNotification({

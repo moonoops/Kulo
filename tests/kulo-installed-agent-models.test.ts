@@ -23,6 +23,7 @@ import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { stubEnv, useTempDir, waitFor, writeJson } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 type Run = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 type Call = Extract<P.ExternalAgentRequest, { operation: "model_complete" }>;
@@ -87,10 +88,10 @@ async function fixture(reply = (_: Call) => "reply") {
   };
   const save = async (id: string, assistant: P.TopicAssistant | null, allow = false) =>
     hub.collaboration.saveAgent({ ...await agent(id), assistant, ...allow && grant() });
-  async function ask(id: string, text = "你好") {
+  async function ask(id: string, text = "你好", selected?: P.WorkspaceAuthor) {
     const topicId = (await agent(id))?.topicId ?? id;
     const n = runs.length;
-    await hub.sendUserMessage(text, { topicId, requestId: randomUUID() }, BG);
+    await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...selected && picked(text, selected) }, BG);
     await waitFor(async () => {
       const view = await hub.getTopicView(topicId, BG);
       return !view.live.busy && view.messages.some(m => m.text === "native answer " + (n + 1));
@@ -233,7 +234,7 @@ describe("installed Agent routing", () => {
     expect(direct).toMatchObject({ binding: { kind: "dsh", envId: "local" }, modelId: dsh.models[0]!.id });
     expect(direct.mainBrain?.staticPrompt).toContain("DSH");
     const group = await hub.collaboration.saveTopic({ title: "Team", members: ["kulo", member.data.id] });
-    expect((await ask(group.id, "@DSH 你好")).binding.kind).toBe("dsh");
+    expect((await ask(group.id, "@DSH 你好", member.data)).binding.kind).toBe("dsh");
     await save("kulo", choice(agy));
     const card = await hub.dispatchTicket({ commandId: randomUUID(), memberId: member.data.id,
       title: "Review", scope: "read only", goal: "Review this request", workspaceMode: "read_only" });
@@ -353,7 +354,7 @@ describe("installed Agent routing", () => {
   });
 
   it("allows only verified Pi for the two specialist chats and keeps groups scoped to the speaker", async () => {
-    const { save, ask, hub } = await fixture();
+    const { save, ask, hub, agent } = await fixture();
     for (const id of ["orchestrator", "evolver"]) {
       await expect(save(id, choice(agy))).rejects.toMatchObject({ status: 400 });
       await expect(save(id, { defaultProvider: "acp:pi", defaultModel: "test-model", thinkingLevel: "off" }))
@@ -369,7 +370,7 @@ describe("installed Agent routing", () => {
       expect(req.mainBrain?.enabledMcpTools).not.toContain("kulo_dispatch");
     }
     const group = await legacyPlanTopic(hub, "Team", ["orchestrator", "evolver"]);
-    const req = await ask(group.id, "@Evolver 你好");
+    const req = await ask(group.id, "@Evolver 你好", await agent("evolver"));
     expect(req.binding.envId).toBe(other.envId);
     for (const name of ["kulo_dispatch", "kulo_service", "kulo_schedule", "kulo_evolve"]) {
       expect(req.mainBrain?.enabledMcpTools).not.toContain(name);

@@ -42,6 +42,13 @@
   border: 1px solid color-mix(in oklab, var(--foreground) 10%, transparent);
 }
 
+.kulo-reply-cat { display: grid; }
+.kulo-reply-cat > .kulo-cat-avatar { grid-area: 1 / 1; }
+.kulo-reply-cat > [data-asset-state] + .kulo-cat-avatar {
+  animation: kulo-reply-cat-out 180ms ease-out forwards;
+}
+@keyframes kulo-reply-cat-out { to { opacity: 0; } }
+
 .kulo-chat-row-avatar.kulo-chat-member-avatar { padding: 0; border-radius: 50%; }
 .kulo-message-target .kulo-chat-row, .kulo-chat-preview-card .kulo-chat-row { align-items: flex-end; }
 .kulo-bubble-delivery { padding-inline-end: calc(var(--kulo-chat-avatar-size) + var(--kulo-chat-avatar-gap)); }

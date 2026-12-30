@@ -12,7 +12,7 @@ import { LarkConnectorService } from "../packages/hub/src/connectors/lark-connec
 import { checkBackstageReadyAndAuthorized, hasExplicitBackstageConfigIntent, inspectDirectBackstageGrant } from "../packages/hub/src/core/hub-superagent-wiring.js";
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
 import { CONTINUITY_HIGHWATER_FILENAME, freezeOnBackupRestoreInTx, GoalConvergenceDoc, readContinuityHighwater, reserveGoalWaveStepInTx, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
-import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { cancelProactiveDeliveriesForDeletedEventsInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
 import { agentSelection } from "../packages/hub/src/specialist-models.js";
@@ -128,6 +128,74 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const why = await hub._rt.superagent.explainProactiveWhy({ publicationRef: pubRef });
     expect(why.found).toBe(true);
     expect(why.explanationText).toContain("金丝雀压测 0 错误通过");
+  });
+
+  it("keeps personal connector digests in the active home when groups, items, other agents and projects go idle", async () => {
+    const { hub, dir } = await createHubFixture({ enableLocalEnv: true });
+    const agent = await hub.collaboration.saveAgent({ name: "Reviewer", avatar: "gameboy-bot", instructions: "Review", memory: "", assistant: null });
+    const group = await hub.collaboration.saveTopic({ title: "Team", members: [agent.id, "kulo"] });
+    const item = await hub.collaboration.saveTopic({ title: "Work", parentId: group.id });
+    const workspaceDir = path.join(dir, "project");
+    fs.mkdirSync(workspaceDir);
+    const project = await hub.projects.create({ commandId: "new-project", name: "Project", deviceId: "local", workspaceDir });
+    const topic = await hub.createTopic("Classic", BG, project.id);
+    await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["default"] };
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+    }, BG);
+    const digest = "PersonalConnectorDigestOnly";
+    await hub.assistantLedger.recordDigest({
+      createdAt: Date.now(), appId: "lark:default", appLabel: "Lark", category: "work", disposition: "archive",
+      urgency: "low", situationKey: "lark:private", digest, eventIds: ["event-private"],
+    }, (s) => s);
+    const send = vi.spyOn(hub.ambientModel, "completeZeroToolJson").mockResolvedValue("{}");
+    const readDigests = vi.spyOn(hub.assistantLedger, "recentDigests");
+    const run = (topicId: string) => hub._rt.superagent.runQuietSubconsciousPass({ topicId, minQuietGapMs: 0 });
+    for (const id of [group.id, item.id, agent.topicId, topic.id]) {
+      const result = await run(id);
+      expect(result?.workPack?.topicId).toBe(id);
+      expect(result?.workPack?.incrementalEvidence, id).toEqual([]);
+      expect(result?.workPack?.candidateWatermarks, id).toEqual({});
+    }
+    expect(send).not.toHaveBeenCalled();
+    const goal = await hub.harness.commit((tx) => createGoalInTx(tx, {
+      topicId: group.id, conversationId: group.conversationId, userWords: "GroupGoalOnly", assistantDistillation: "Review changes",
+      stopCondition: "Done", deliveryTarget: group.id, now: Date.now(),
+    }), BG);
+    await hub._rt.superagent.runQuietSubconsciousPass({ goalId: goal.id, minQuietGapMs: 0 });
+    expect(send.mock.calls[0]?.[0].userContent).toContain("GroupGoalOnly");
+    expect(send.mock.calls[0]?.[0].userContent).not.toContain(digest);
+    expect(readDigests).not.toHaveBeenCalled();
+    send.mockClear();
+    const home = await run("root");
+    expect(home?.workPack?.incrementalEvidence).toMatchObject([{ scope: "topic:root", summary: digest }]);
+    expect(send.mock.calls[0]?.[0].userContent).toContain(digest);
+  });
+
+  it("checks the personal home before and after a supplementary ledger search", async () => {
+    const { hub } = await createHubFixture();
+    const group = await hub.collaboration.saveTopic({ title: "Team" });
+    const [asst, state] = await Promise.all([hub.harness.snapshot(AssistantDoc, BG), hub.harness.snapshot(KuloStateDoc, BG)]);
+    const sourceApp = "kulo:goal", home = Number(hub.rootConversation.id);
+    const fetch = (topicId: string, conversationId: number, projectId: string | null = null) =>
+      hub._rt.superagent.backstageHost.fetchAuthorizedEvidence!({
+        topicId, conversationId, projectId, sourceApp, authEpoch: computeProactiveAuthEpoch(asst, state, topicId, sourceApp),
+        query: { query: "forecast" }, maxItems: 3, maxChars: 300,
+      });
+    const search = vi.spyOn(hub.assistantLedger, "searchDigests").mockResolvedValue([]);
+    expect((await fetch(group.id, group.conversationId)).authorized).toBe(false);
+    expect((await fetch("root", group.conversationId)).authorized).toBe(false);
+    expect((await fetch("root", home, "proj-alpha")).authorized).toBe(false);
+    expect(search).not.toHaveBeenCalled();
+    expect((await fetch("root", home)).authorized).toBe(true);
+    search.mockImplementationOnce(async () => {
+      await hub.harness.commit(async (tx) => { (await tx.doc(KuloStateDoc)).conversationToTopic![String(home)] = group.id; }, BG);
+      return [];
+    });
+    expect((await fetch("root", home)).authorized).toBe(false);
+    expect(search).toHaveBeenCalledTimes(2);
   });
 
   it("2. Passive wake bridge & right-rail noise reduction: silent_decided & attach_next return 'skipped' (zero fake 'woken' HA voice trigger), 0 foreground entries, and right-rail projection deduplicates FYI spam", async () => {
@@ -332,8 +400,8 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       await createGoalInTx(tx, { id: "goal-transferred-member", topicId: "topic-coder", conversationId: coderCid, owner: "coder", userWords: "移交 Kulo 收口", assistantDistillation: "移交 Kulo 多波次收口", stopCondition: "完成", deliveryTarget: "topic-coder", now });
       await createGoalInTx(tx, { id: "goal-real-ev", topicId: "root", conversationId: rootCid, userWords: "真实证据验收", assistantDistillation: "真实证据验收", stopCondition: "证据核实", deliveryTarget: "root", now });
       const handoffEntry = await tx.appendEntry(KuloUserEntry, coderCid as ConversationId, {
-        data: { kuloContentVersion: 1, text: "移交给 @kulo 负责跟进", attachments: [], requestId: "req-xfer", createdAt: now },
-        model: [{ role: "user", content: "移交给 @kulo 负责跟进", timestamp: now }],
+        data: { kuloContentVersion: 1, text: "移交给 Kulo 负责跟进", attachments: [], requestId: "req-xfer", createdAt: now },
+        model: [{ role: "user", content: "移交给 Kulo 负责跟进", timestamp: now }],
       });
       return Number(handoffEntry.id as EntryId);
     }, BG);
@@ -621,6 +689,9 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const recAfterIdle = await hub._rt.reconcileOwnerWakes(BG);
     expect(recAfterIdle.dispatched).toContain("preempt-retry-1:1");
     await waitFor(async () => (await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["preempt-retry-1:1:owner:1"]?.status === "dispatched");
+    const brief = (await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["preempt-retry-1:1:owner:1"]?.summary;
+    expect(brief).toContain("请唤醒目标负责人跟进构建");
+    expect(brief).toContain("转发唤醒 Coder");
   });
 
   it("6. R5 Wiring Closure (P2-01, P2-03, P2-04, P2-06 & P3-04 OngoingTasks): blocks ungranted active/drifted subscription, emits online leased notification vs offline deferred without HA voice, re-reads live proactive-preferences.md & purges attach_next, atomically rolls back wake_owner, deduplicates situationKey/replays, and syncs highwater on OngoingTasks.act", async () => {
@@ -1150,11 +1221,10 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       return rows;
     }) as typeof hub.assistantLedger.searchDigests);
 
-    const { computeProactiveAuthEpoch } = await import("../packages/hub/src/proactive-delivery.js");
     const primaryEpochA = computeProactiveAuthEpoch(asstBeforeRot, stBeforeRot, "root", "lark:a");
     const rotFetchOut = await hub._rt.superagent.backstageHost.fetchAuthorizedEvidence!({
-      topicId: "root", projectId: null, sourceApp: "lark:a", authEpoch: primaryEpochA,
-      query: { query: "财报摘要" }, maxItems: 5,
+      topicId: "root", conversationId: rootCid, projectId: null, sourceApp: "lark:a", authEpoch: primaryEpochA,
+      query: { query: "财报摘要" }, maxItems: 5, maxChars: 1_000,
     });
     searchSpy.mockRestore();
     expect(rotFetchOut.authorized).toBe(false);

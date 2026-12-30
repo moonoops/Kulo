@@ -528,6 +528,7 @@ async function listenDevicePeer(
       const prevS = scope();
       const expHub = peerScopeHubId(st.cfg);
       if (meta.hubId && expHub && meta.hubId !== expHub) return;
+      ep.routeInstalled();
       persist((p) => ({ ...p, ...meta }));
       if (st.createOnReg) {
         saveNewRegisteredPeerConfig(st.cfg, cfgPath);

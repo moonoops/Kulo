@@ -14,6 +14,7 @@ import { resolveBoundVoiceConversation } from "../packages/hub/src/voice-call-su
 import { createVoiceContext } from "../packages/hub/src/voice-context.js";
 import { allToolResults, allToolResultsText, reportTurn, toolResultText, createHubFixture, collectContextTools, sendAndWait, textTurn, toolTurn } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 const api = { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } satisfies P.TopicAssistant;
 const group = {
@@ -89,23 +90,35 @@ describe("workspace participant dispatch", () => {
 
   it("resolves mentions first, then author, manager or dedicated router without broadening the audience", async () => {
     const complete = vi.fn(async () => '{"id":"d"}');
-    const route = async (text: string, author?: string, adminId?: string) => {
-      const selection = await chooseWorkspaceMembers({ ...group, adminId }, text, author ? { id: author, name: "" } : undefined, complete);
+    const [coder, designer] = [group.members[0]!, group.members[1]!];
+    const route = async (text: string, author?: string, adminId?: string, ...members: P.WorkspaceAuthor[]) => {
+      const selection = await chooseWorkspaceMembers({ ...group, adminId }, text, author ? { id: author, name: "" } : undefined,
+        complete, undefined, members.length ? picked(text, ...members) : {});
       return selection.recipients.map(m => m.id);
     };
-    expect(await route("请 @Coder 回复", "d", "d")).toEqual(["c"]);
-    expect(await route("@UI Designer， @Coder @Coder")).toEqual(["d", "c"]);
-    expect(await route("@UI Designer 和 @Coder 请各自说说意见")).toEqual(["d", "c"]);
-    expect(await route("@UI Designer 等 @Coder 给出结果再确认")).toEqual(["d"]);
-    expect(await route("@所有人，各自回答一次")).toEqual(["c", "d"]);
-    expect(await route("@all @all")).toEqual(["c", "d"]);
+    expect(await route("请 @Coder 回复", "d", "d", coder)).toEqual(["c"]);
+    expect(await route("请 @Coder 回复", "d", "d")).toEqual(["d"]);
+    expect(await route("@UI Designer， @Coder @Coder", undefined, undefined, designer, coder, coder)).toEqual(["d", "c"]);
+    expect(await route("@UI Designer 和 @Coder 请各自说说意见", undefined, undefined, designer, coder)).toEqual(["d", "c"]);
+    const waiting = "@UI Designer 等 @Coder 给出结果再确认";
+    expect(await route(waiting, undefined, undefined, designer)).toEqual(["d"]);
+    expect(await route(waiting, undefined, undefined, designer, coder)).toEqual(["d", "c"]);
+    expect(await route("@所有人，各自回答一次", "d", "c")).toEqual(["d"]);
+    expect(await route("@all @all", undefined, "c")).toEqual(["c"]);
     expect(await route("me@Coder.com，`@Coder`", "d", "c")).toEqual(["d"]);
     expect(await route("> @Coder 请回复\n“@Coder” 和 @scope/package", "d", "c")).toEqual(["d"]);
-    expect(await route("＠Ｃｏｄｅｒ，请看看")).toEqual(["c"]);
+    expect(await route("＠Ｃｏｄｅｒ，请看看", "d")).toEqual(["d"]);
     expect(await route("请回复", undefined, "c")).toEqual(["c"]);
-    await expect(route("@Kulo 你好")).rejects.toMatchObject({ code: "workspace_mention_required" });
-    await expect(route("@Unknown 你好", "d", "c")).rejects.toMatchObject({ code: "workspace_mention_required" });
-    await expect(route("@Coder @Unknown 一起看", "d", "c")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    expect(await route("联系人说，别在群里@我。", "d", "c")).toEqual(["d"]);
+    expect(await route("@Coder 确认后在群里@他们。", "d", "d", coder)).toEqual(["c"]);
+    for (const text of ["@Kulo 你好", "@Unknown 你好", "@Coder @Unknown 一起看", "请让@未知成员处理",
+      "麻烦@小林 回复", "@Coder 和@未知成员 一起看", "后面没有再@你了"]) {
+      expect(await route(text, "d", "c"), text).toEqual(["d"]);
+    }
+    expect(await route("@Coder 和@未知成员 一起看", "d", "c", coder)).toEqual(["c"]);
+    await expect(route("@Kulo 你好", undefined, undefined, mainMember)).rejects.toMatchObject({ code: "workspace_mention_changed" });
+    await expect(route("@Coder @Unknown 一起看", "d", "c", coder, { id: "unknown", name: "Unknown" }))
+      .rejects.toMatchObject({ code: "workspace_mention_changed" });
     await expect(route("你说呢", "former")).rejects.toMatchObject({ code: "workspace_mention_required" });
     expect(complete).not.toHaveBeenCalled();
     expect(await route("请评价一下布局")).toEqual(["d"]);
@@ -148,7 +161,7 @@ describe("workspace participant dispatch", () => {
     expect(prompts[1]).not.toContain("coder-specific-identity");
     expect(prompts[1]).not.toContain("私聊内容");
     expect(prompts[1]).not.toContain("personal-memory");
-    await hub.sendUserMessage("@Coder 请评估", { topicId: item.id, requestId: randomUUID() }, BG);
+    await hub.sendUserMessage("@Coder 请评估", { topicId: item.id, requestId: randomUUID(), ...picked("@Coder", coder) }, BG);
     const answer = (await waitReplies(hub, item.id, 2)).at(-1)!;
     expect(answer.author?.id).toBe(coder.id);
     expect(prompts[2]).toContain("coder-specific-identity");
@@ -267,7 +280,7 @@ describe("workspace participant dispatch", () => {
     const direct = await call(coder.topicId);
     expect(direct.instructions).toContain("coder-personal-memory");
     expect(direct.instructions).not.toContain("outside-");
-    await hub.sendUserMessage("@Coder 你好", { topicId: item.id, requestId: randomUUID() }, BG);
+    await hub.sendUserMessage("@Coder 你好", { topicId: item.id, requestId: randomUUID(), ...picked("@Coder", coder) }, BG);
     await waitReplies(hub, item.id, 1);
     const group = await call(item.id);
     expect(group.instructions).toContain("designer-specific-identity");
@@ -344,9 +357,10 @@ describe("workspace participant dispatch", () => {
     const unsubscribe = hub.subscribe({ onTopicView: (id, _, live) => {
       if (id === topic.id && live.busy && live.author?.id) stream.add(live.author.id);
     } });
-    const options = { topicId: topic.id, requestId: randomUUID() };
-    await hub.sendUserMessage("@所有人 分别答一次", options, BG);
-    await hub.sendUserMessage("@所有人 分别答一次", options, BG);
+    const text = "@Coder @Designer 依次答一次";
+    const options = { topicId: topic.id, requestId: randomUUID(), ...picked(text, coder, designer) };
+    await hub.sendUserMessage(text, options, BG);
+    await hub.sendUserMessage(text, options, BG);
     const rows = await waitReplies(hub, topic.id, 2);
     expect(rows.map(m => m.role)).toEqual(["user", "assistant", "assistant"]);
     expect(rows.map(m => m.author?.id)).toEqual([undefined, coder.id, designer.id]);
@@ -376,11 +390,12 @@ describe("workspace participant dispatch", () => {
       return fauxAssistantMessage("", { stopReason: "aborted" });
     } });
     const { topic, coder, designer } = await workspace(hub);
-    const send = (content: string) => hub.sendUserMessage(content, { topicId: topic.id, requestId: randomUUID() }, BG);
-    await send("@all 依次回复");
+    const send = (content: string, ...members: P.WorkspaceAuthor[]) =>
+      hub.sendUserMessage(content, { topicId: topic.id, requestId: randomUUID(), ...picked(content, ...members) }, BG);
+    await send("@Coder @Designer 依次回复", coder, designer);
     await entered.promise;
     try {
-      await send("@Designer 请回复");
+      await send("@Designer 请回复", designer);
       const side = await waitFor(async () => (await hub.getTopicView(topic.id, BG)).messages.find(m => m.text === "separate"));
       expect(side.author?.id).toBe(designer.id);
       expect((await hub.getTopicView(topic.id, BG)).live.author?.id).toBe(coder.id);
@@ -416,7 +431,8 @@ describe("workspace participant dispatch", () => {
     };
     const control = (type: "chat.abort" | "chat.retry", expectedWorkspaceTurnId?: string, requestId = randomUUID()) =>
       hub.deliverClientMessage({ type, expectedWorkspaceTurnId, topicId: topic.id, requestId }, "local", BG);
-    await hub.sendUserMessage("@all 分别回答", { topicId: topic.id, requestId: randomUUID() }, BG);
+    const text = "@Coder @Designer 依次回答";
+    await hub.sendUserMessage(text, { topicId: topic.id, requestId: randomUUID(), ...picked(text, coder, designer) }, BG);
     try {
       const first = await turn(coder.id);
       gate.resolve();
@@ -465,8 +481,9 @@ describe("workspace participant dispatch", () => {
       return "已核对。";
     };
     scripted!.setHandlers({ orchestrator: [read(shared.path), capture, read(sibling.path), capture, read(shared.path), capture] });
-    for (const [id, name, count] of [[topic.id, "Coder", 1], [topic.id, "Coder", 2], [unrelated.id, "Designer", 1]] as const) {
-      await hub.sendUserMessage("@" + name + " 核对这份报告", { topicId: id, requestId: randomUUID() }, BG);
+    for (const [id, member, count] of [[topic.id, coder, 1], [topic.id, coder, 2], [unrelated.id, designer, 1]] as const) {
+      const text = "@" + member.name + " 核对这份报告";
+      await hub.sendUserMessage(text, { topicId: id, requestId: randomUUID(), ...picked(text, member) }, BG);
       await waitReplies(hub, id, count);
     }
     expect(receipts[0]).toMatchObject({ denied: false, value: expect.stringContaining("approved-result") });
@@ -516,7 +533,8 @@ describe("workspace participant dispatch", () => {
     const topic = await hub.collaboration.saveTopic({
       title: "项目协作", members: [coder.id, designer.id], directories: [{ projectId: "p", grantRevision: 1 }],
     });
-    await hub.sendUserMessage("@all 评估", { topicId: topic.id, requestId: randomUUID() }, BG);
+    const text = "@Coder @Designer 评估";
+    await hub.sendUserMessage(text, { topicId: topic.id, requestId: randomUUID(), ...picked(text, coder, designer) }, BG);
     try {
       await entered.promise;
       await hub.harness.commit(async tx => { (await tx.doc(KuloProjectsDoc)).projects.p!.grantRevision++; }, BG);
@@ -582,7 +600,8 @@ describe("workspace participant dispatch", () => {
       ...assistant, thinkingLevel: "high", mainBrain: { ...assistant.mainBrain!, thinkingLevel: "high" },
     } });
     const t = await hub.collaboration.saveTopic({ title: "讨论", members: [a.id, coder.id, b.id], note: "notes-for-the-team" });
-    await hub.sendUserMessage("@所有人 请分别回答", { topicId: t.id, requestId: randomUUID() }, BG);
+    const text = "@A @Coder @B 请依次回答";
+    await hub.sendUserMessage(text, { topicId: t.id, requestId: randomUUID(), ...picked(text, a, coder, b) }, BG);
     const messages = await waitReplies(hub, t.id, 3);
     expect(messages.map(m => m.author?.id)).toEqual([undefined, a.id, coder.id, b.id]);
     expect(prompts).toHaveLength(1);

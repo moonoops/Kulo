@@ -55,6 +55,31 @@ function renderList(topics: TopicSummary[], patch: Partial<ComponentProps<typeof
 const ids = (html: string) => Array.from(html.matchAll(/data-topic-id="([^"]+)"/g), (m) => m[1]);
 
 describe("TopicsSidebar navigation", () => {
+  it("restores each list independently for this Hub identity and keeps topic families together", () => {
+    const stored = new Map([
+      ["kulo:sidebar-order:agents:hub-a", JSON.stringify(["agent:neon", "agent:evolver"])],
+      ["kulo:sidebar-order:topics:hub-a", JSON.stringify(["y", "x", "b", "a"])],
+      ["kulo:sidebar-order:topics:hub-b", JSON.stringify(["b", 1])],
+    ]);
+    vi.stubGlobal("localStorage", { getItem: (key: string) => stored.get(key) ?? null });
+    try {
+      const agents = ["Evolver", "Neon"].map(name => ({
+        id: name.toLowerCase(), name, topicId: name, instructions: "", memory: "", revision: 1,
+      }));
+      const topics = [topic("a"), topic("b"), topic("new"), topic("p", { pinned: true }),
+        ...["x", "y"].map(id => topic(id, { collaboration: { kind: "item", parentId: "a", members: [], revision: 1 } }))];
+      const view = (deliveryScope: string) => renderSidebar(topics, { deliveryScope }, { agents });
+      const ordered = view("hub-a");
+      expect(ids(ordered)).toEqual(["p", "new", "b", "a", "y", "x"]);
+      expect(ordered).toMatch(/aria-label="Neon".*aria-label="Evolver"/s);
+      const fallback = view("hub-b");
+      expect(ids(fallback)).toEqual(["p", "a", "x", "y", "b", "new"]);
+      expect(fallback).toMatch(/aria-label="Evolver".*aria-label="Neon"/s);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("does not read activity for hidden rows in settings", () => {
     const read = vi.fn();
     const topicActivity = new Proxy({}, { get: read });

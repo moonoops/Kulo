@@ -678,6 +678,7 @@ export const computeWatchRuleVersion = (r: AssistantWatchRule, revision: number 
 
 export interface SorterParsedResult {
   evidence?: string; ruleEvidence?: Record<string, string>; suggested?: "remind" | "verify";
+  cardKind?: "fyi" | "alert";
   digest: string; category: string; disposition: "noise" | "archive" | "notify_brain";
   urgency: "low" | "normal" | "high"; situationKey: string; title: string; matchedRuleIds?: string[];
 }
@@ -703,7 +704,9 @@ export function buildSorterSystemPrompt(instructions: string = SORTER_BASELINE.i
     "Never invent IDs or select a recipient. Give short factual evidence for silence and each matched ID. Do not include private reasoning.",
     'JSON only: {"digest":"<=80 zh","category":"message|work|schedule|finance|delivery|security|system|noise",'
     + '"disposition":"noise|archive|notify_brain","urgency":"low|normal|high","situationKey":"app:topic","title":"<=40",'
-    + '"matchedRuleIds":[],"suggested":"remind|verify","evidence":"<=80 zh","ruleEvidence":{"matched ID":"<=80 zh"}}',
+    + '"matchedRuleIds":[],"suggested":"remind|verify","cardKind"?: "fyi"|"alert","evidence":"<=80 zh","ruleEvidence":{"matched ID":"<=80 zh"}}',
+    'For notify_brain + remind, if the user only needs the information in this batch, finish here with cardKind "fyi" (quiet) or "alert" (timely attention). The title and digest are the final card.',
+    "Omit cardKind when more context, merging, verification or action could change what to do. The coordinator can then review the situation.",
     "Where bodyTruncated, senderTruncated or omittedEvents is present, only excerpts were provided. Never infer what the missing text says or claim full coverage.",
   ].join("\n");
 }
@@ -718,7 +721,7 @@ export const COORDINATOR_SYSTEM_PROMPT = [
   'JSON only: {"action":"ignore|resolve_item|upsert_card|wake_chat","itemId":"opt","kind":"fyi|alert","title":"<=36","summary":"<=140","matchedRuleIds":[]}',
 ].join("\n");
 
-const SORTER_KEYS = new Set(["digest", "category", "disposition", "urgency", "situationKey", "title", "matchedRuleIds", "suggested", "evidence", "ruleEvidence"]);
+const SORTER_KEYS = new Set(["digest", "category", "disposition", "urgency", "situationKey", "title", "matchedRuleIds", "suggested", "cardKind", "evidence", "ruleEvidence"]);
 const COORD_KEYS = new Set(["action", "itemId", "kind", "title", "summary", "briefingMarkdown", "matchedRuleIds"]);
 
 export function normalizeSorterDisposition(
@@ -760,6 +763,8 @@ export function parseSorterOutput(
   if (disposition !== "noise" && disposition !== "archive" && disposition !== "notify_brain") throw new Error("sorter_invalid_disposition");
   if (urgency !== "low" && urgency !== "normal" && urgency !== "high") throw new Error("sorter_invalid_urgency");
   if (o.suggested !== undefined && o.suggested !== "verify" && o.suggested !== "remind") throw new Error("sorter_invalid_action");
+  const cardKind = o.cardKind;
+  if (cardKind !== undefined && cardKind !== "fyi" && cardKind !== "alert") throw new Error("sorter_invalid_card_kind");
   for (const key of ["digest", "title", "category", "situationKey", "evidence"]) {
     if (o[key] !== undefined && typeof o[key] !== "string") throw new Error("sorter_invalid_text");
   }
@@ -778,6 +783,8 @@ export function parseSorterOutput(
   }
   return compact({
     evidence: readNonEmptyString(o.evidence)?.slice(0, 160),
+    cardKind: disposition === "notify_brain" && o.suggested === "remind" && readNonEmptyString(o.title)
+      && readNonEmptyString(o.digest) ? cardKind : undefined,
     ruleEvidence,
     digest: readNonEmptyString(o.digest)?.slice(0, 240) ?? `[${fb.appLabel}] ${fb.title || fb.sender || ""}: ${fb.body}`.trim().slice(0, 240),
     category: cat && /^[a-z0-9_-]{1,32}$/i.test(cat) ? cat.toLowerCase() : "general",
@@ -785,7 +792,7 @@ export function parseSorterOutput(
     situationKey: (readNonEmptyString(o.situationKey) ?? `${fb.appId}:${fb.sender || fb.title || "general"}`).replace(/[\x00-\x1f\x7f]/gu, "").slice(0, 120),
     title: (readNonEmptyString(o.title) ?? (fb.title || fb.appLabel)).slice(0, 80),
     matchedRuleIds,
-  });
+  } satisfies SorterParsedResult);
 }
 
 export function parseCoordinatorDecision(raw: string, allowedRuleIds?: ReadonlySet<string>): CoordinatorDecision {

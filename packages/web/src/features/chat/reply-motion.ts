@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
 import { sameResponseAuthor } from "./chat-bubble-layout";
+import { createReplyAvatarMotion, type ReplyAvatarMotion } from "./reply-avatar-motion";
 import { sameSpeechSegment } from "./speech-segments";
 
 export type ReplyReveal = { width: number; height: number; started: number };
@@ -8,6 +9,8 @@ type Frame = {
   topic: string; last?: ChatDisplayItem; live?: LiveStreamState;
   wait?: { width: number; height: number }; reveal?: ReplyReveal;
   consumed?: LiveStreamState;
+  avatar?: ReplyAvatarMotion;
+  finishedAvatar?: { motion: ReplyAvatarMotion; from: "thinking" | "speaking" };
 };
 
 function sameReply(prev: LiveStreamState, next: Pick<LiveStreamState, "responseId" | "author" | "speech">) {
@@ -25,7 +28,8 @@ function unchanged(prev: LiveStreamState | undefined, live: LiveStreamState) {
 }
 
 /** A message snapshot can arrive before its corresponding live stream has cleared. */
-export function useReplyMotion(topic: string, last: ChatDisplayItem | undefined, live: LiveStreamState | undefined, echo = last) {
+export function useReplyMotion(topic: string, last: ChatDisplayItem | undefined, live: LiveStreamState | undefined,
+  { echo = last, followAvatar }: { echo?: ChatDisplayItem; followAvatar: boolean }) {
   const waitRef = useRef<HTMLDivElement>(null);
   const previous = useRef<Frame | undefined>(undefined);
   const prev = previous.current?.topic === topic ? previous.current : undefined;
@@ -47,15 +51,19 @@ export function useReplyMotion(topic: string, last: ChatDisplayItem | undefined,
   const start = () => prev?.wait && { ...prev.wait, started: performance.now() };
   const streamReveal = continuing && visible?.streamingText ? prev?.reveal ?? start() : undefined;
   const finalReveal = committed ? prev?.reveal ?? start() : undefined;
+  const avatar = followAvatar && visible ? (continuing && prev?.avatar) || createReplyAvatarMotion() : undefined;
+  const finishedAvatar: Frame["finishedAvatar"] = !followAvatar ? undefined : committed && prev?.avatar
+    ? { motion: prev.avatar, from: from?.streamingText ? "speaking" : "thinking" }
+    : last?.id === prev?.last?.id ? prev?.finishedAvatar : undefined;
 
   useLayoutEffect(() => {
     const node = waitRef.current;
     previous.current = {
-      topic, last, live: visible, reveal: streamReveal, consumed: stale ? live : undefined,
+      topic, last, live: visible, reveal: streamReveal, consumed: stale ? live : undefined, avatar, finishedAvatar,
       wait: node ? { width: node.offsetWidth, height: node.offsetHeight } : undefined,
     };
   });
-  return { waitRef, visible, streamReveal, finalReveal, committed };
+  return { waitRef, visible, streamReveal, finalReveal, committed, avatar, finishedAvatar };
 }
 
 /** Reveal the final layout without re-wrapping text or starting over on stream commit. */

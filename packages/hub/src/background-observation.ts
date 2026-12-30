@@ -26,7 +26,7 @@ export function publicModel(provider?: string, id?: string) {
 // Only catalog names, counters and protocol categories cross the boundary. Never copy a
 // diagnostic event, a provider string, or an opaque error from a restored row.
 const results = new Set([
-  "ok", "empty", "needs_selection", "invalid_response", "input_length", "output_length", "invalid_effort",
+  "ok", "empty", "needs_selection", "needs_evidence", "needs_review", "invalid_response", "input_length", "output_length", "invalid_effort",
   "disabled", "unavailable", "not_authorized", "connection_failed", "rate_limited", "request_failed", "cancelled",
   "first_response_timeout", "idle_timeout", "total_timeout", "connect_timeout", "cold_start_timeout",
   "transport_timeout", "deadline_exceeded",

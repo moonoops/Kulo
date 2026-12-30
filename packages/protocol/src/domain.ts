@@ -71,6 +71,8 @@ export interface TopicSummary {
   origin?: "user" | "proactive"; situationId?: string; proactiveSeq?: number;
   createdAt: number; updatedAt: number; projectId?: string | null; targetDeviceId?: string;
   browserSessionEpoch?: number; lastMessagePreview?: string; lastMessageAt?: number;
+  /** Latest visible assistant reply. Zero means none, omitted by older Hubs. */
+  lastAssistantMessageAt?: number;
   deletedAt?: number; deletionId?: string;
 }
 
@@ -125,6 +127,10 @@ export interface SpeechSegment {
   kind: "reply" | "progress" | "followup" | "result";
 }
 
+/** A member selected in a group composer. Offsets are [start, end) in the
+ * submitted UTF-16 text, including @. Plain text never creates this record. */
+export type WorkspaceMention = { id: string; name: string; start: number; end: number };
+
 export interface ChatDisplayItem {
   speech?: SpeechSegment;
   author?: import("./collaboration.js").WorkspaceAuthor;
@@ -132,7 +138,7 @@ export interface ChatDisplayItem {
   workspaceTurnId?: string;
   /** Visible user message for a discussion reply or a resumed direct reply. */
   workspaceSourceMessageId?: number;
-  workspaceMentions?: Array<{ id: string; name: string; start: number; end: number }>;
+  workspaceMentions?: WorkspaceMention[];
   id: number; responseId?: number; requestId?: string; submissionId?: number;
   delivery?: "queued" | "paused"; voiceCallId?: string;
   voiceSummary?: import("./protocol.js").VoiceCallSummaryView;

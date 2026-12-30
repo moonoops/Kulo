@@ -1,7 +1,8 @@
+import { once } from "node:events";
 import type { NetworkInterfaceInfo } from "node:os";
 import { describe, expect, it } from "vitest";
 import { classifyDirectEnvSocket, EnvManager } from "@kulo/env";
-import { STREAM_RESUME_CAPABILITY, type DeviceInterconnectionView, type DeviceTransport } from "@kulo/protocol";
+import { PUBLIC_RELAY_CAPABILITY, STREAM_RESUME_CAPABILITY, type DeviceInterconnectionView, type DeviceTransport } from "@kulo/protocol";
 import { makePairedPeer, writeDevicesJson } from "./helpers/domain-fixtures.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { connectWsClient } from "./helpers/net-ws-harness.js";
@@ -53,11 +54,12 @@ describe("actual Env transport", () => {
     const manager = new EnvManager({ enableLocal: false, envTokens: { desktop: "fixture" } });
     await manager.start();
     registerCleanup(() => manager.close());
-    let observed: DeviceTransport | undefined;
-    const { url } = await startHttpWsPair(() => {}, (ws) => manager.handleEnvWebSocket(ws, observed));
-    const register = async (evidence?: DeviceTransport) => {
+    let observed: DeviceTransport | undefined, confirm: (id: string) => void;
+    const { url } = await startHttpWsPair(() => {}, (ws) => { confirm = manager.handleEnvWebSocket(ws, observed); });
+    const register = async (evidence?: DeviceTransport, beforeRegister?: string) => {
       observed = evidence;
       const client = await connectWsClient(url);
+      if (beforeRegister) confirm(beforeRegister);
       client.send({
         type: "env.register", envId: "desktop", token: "fixture", name: "desktop", rootDir: "/tmp",
         platform: "linux", arch: "x64", capabilities: [STREAM_RESUME_CAPABILITY],
@@ -81,6 +83,11 @@ describe("actual Env transport", () => {
     expect(descriptor().online).toBe(true);
     expect(descriptor()).not.toHaveProperty("transportRoute");
     expect(descriptor()).not.toHaveProperty("relayNodeId");
+    const oldConfirm = confirm!;
+    const replacement = await register(undefined, "current-gateway");
+    oldConfirm("late-gateway");
+    expect(descriptor()).toMatchObject({ transportRoute: "relay", relayNodeId: "current-gateway" });
+    await replacement.close();
     await last.close();
   });
 
@@ -113,5 +120,52 @@ describe("actual Env transport", () => {
     await connect(desktop, { ...trusted, "x-kulo-connector-route": "tailscale" });
     expect(await row(desktop.id)).toMatchObject({ status: "online", transportRoute: "tailscale" });
     expect(await row(desktop.id)).not.toHaveProperty("p2pPath");
+  });
+
+  it("matches a late relay report to the live desktop socket without exposing its Tailscale backhaul as direct", async () => {
+    const stateDir = useTempDir(), desktop = makePairedPeer("laptop", "desktop");
+    const relay = makePairedPeer("gateway", "desktop", {
+      publicAccess: { enabled: true, allowRelay: true, port: 7790, customHost: "relay.example" },
+    });
+    writeDevicesJson(stateDir, [desktop, relay], [], "fixture-hub");
+    const connector = stubMockMobileConnector({
+      hubId: "fixture-hub", spkiSHA256: "b".repeat(64), candidates: [{ route: "tailscale", origin: "https://100.64.1.3:7789" }],
+      tailscale: { mode: "unavailable", state: "Stopped", loginAvailable: false },
+    });
+    registerCleanup(() => { for (const spy of connector.spies) spy.mockRestore(); });
+    const f = await createHubFixture({ http: true, config: { stateDir } });
+    const row = async () => (await f.api!.get<DeviceInterconnectionView>("/api/devices")).data.devices.find((d) => d.id === desktop.id)!;
+    const connect = async (peer: typeof desktop, headers?: Record<string, string>) => {
+      const c = await connectWsClient(f.server!.envWsUrl, { headers });
+      c.send({ type: "env.register", envId: peer.id, token: peer.envToken, name: peer.name, rootDir: "/tmp",
+        platform: "linux", arch: "x64", capabilities: peer === relay ? [PUBLIC_RELAY_CAPABILITY] : ["fs"] });
+      await c.waitForJson((m) => m.type === "hub.registered");
+      return c;
+    };
+    const gateway = await connect(relay);
+    const { configRevision } = await gateway.waitForJson<{ configRevision: number }>((m) => m.type === "hub.relay_config" && m.enabled === true);
+    const address = "100.64.1.5", port = 41234;
+    const headers = { "x-kulo-connector": connector.getToken(), "x-forwarded-proto": "https", "x-kulo-external-host": "relay.example:7790",
+      "x-kulo-connector-route": "tailscale", "x-kulo-connector-source-ip": address, "x-kulo-connector-source-port": String(port) };
+    const report = async (sourcePort: number, revision = configRevision) => {
+      gateway.send({ type: "env.relay_status", configRevision: revision, state: "listening",
+        listenPort: 7790, activeConnections: 1, backhaulMode: "direct-tcp", directForwards: [{ address, port: sourcePort }] });
+      // A pong on this same control channel fences the preceding status frame.
+      const pong = once(gateway.ws, "pong");
+      gateway.ws.ping();
+      await pong;
+    };
+    const first = await connect(desktop, headers);
+    await report(port + 1);
+    await report(port, configRevision - 1);
+    const waiting = await row();
+    expect(waiting.status).toBe("online");
+    expect(waiting).not.toHaveProperty("transportRoute");
+    await report(port);
+    expect(await row()).toMatchObject({ status: "online", transportRoute: "relay", relayNodeId: relay.id });
+    await first.close();
+    await connect(desktop, { ...headers, "x-kulo-external-host": "100.64.1.3:7789", "x-kulo-connector-source-port": String(port + 2) });
+    expect(await row()).toMatchObject({ status: "online", transportRoute: "tailscale" });
+    expect(await row()).not.toHaveProperty("relayNodeId");
   });
 });

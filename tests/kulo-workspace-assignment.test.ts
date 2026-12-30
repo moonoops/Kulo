@@ -1,13 +1,14 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import type { TicketRecord } from "@kulo/protocol";
+import type { TicketRecord, WorkspaceAuthor } from "@kulo/protocol";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { evaluateWorkVerification } from "../packages/hub/src/work-verification.js";
 import { assertWorkspaceDispatchOrder, workspaceAssignmentRules, workspaceDispatchPolicy } from "../packages/hub/src/workspace-assignment.js";
 import { chooseWorkspaceMembers } from "../packages/hub/src/workspace-routing.js";
 import { allToolResultsText, createHubFixture, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 const assistant = { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" as const };
 const person = (id: string, name: string) => ({ id, name, assistant });
@@ -17,8 +18,8 @@ const input = (name: string) => ({ name, instructions: "", memory: "" });
 const state = async (fx: HubFixture) => (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
 const root = (fx: HubFixture) => Number(fx.hub.rootConversation.id);
 
-async function submit(fx: HubFixture, text: string, topicId = "root", requestId = randomUUID()) {
-  const sub = await fx.hub.sendUserMessage(text, { topicId, requestId }, BG);
+async function submit(fx: HubFixture, text: string, topicId = "root", selected?: WorkspaceAuthor, requestId = randomUUID()) {
+  const sub = await fx.hub.sendUserMessage(text, { topicId, requestId, ...selected && picked(text, selected) }, BG);
   const status = await sub.wait(BG);
   await waitFor(async () => !(await fx.hub.getTopicView(topicId, BG)).live.busy, 2500);
   if (!status.entry) throw new Error("no committed user entry");
@@ -94,22 +95,23 @@ describe("workspace addressees and stable member assignments", () => {
 
   it("isolates direct replies, Kulo assignments and independent opinions", async () => {
     const router = vi.fn(async () => '{"id":"a-2"}');
-    const choose = async (s: string) => {
-      const r = await chooseWorkspaceMembers(group, s, undefined, router);
+    const choose = async (s: string, ...members: WorkspaceAuthor[]) => {
+      const r = await chooseWorkspaceMembers(group, s, undefined, router, undefined, picked(s, ...members));
       return [r.recipients.map(m => m.id), r.request.directives.map(d => d.id)];
     };
-    expect((await choose("@Coder 请改设置"))[0]).toEqual(["a-1"]);
-    expect(await choose("@Coder 检查手机状态")).toEqual([["a-1"], ["a-1"]]);
-    expect(await choose("@Coder check build")).toEqual([["a-1"], ["a-1"]]);
-    expect((await chooseWorkspaceMembers(group, "@Coder 的状态如何？")).request.asks).toBe(true);
-    expect(await choose("@Kulo 让 @Coder 做这个功能，你跟进")).toEqual([["kulo"], ["a-1"]]);
-    expect(await choose("@Kulo @Coder 各说说看")).toEqual([["kulo", "a-1"], []]);
-    expect(await choose("@Kulo 让 Coder 和 Designer 一起做")).toEqual([["kulo"], ["a-1", "a-2"]]);
+    expect((await choose("@Coder 请改设置", coder))[0]).toEqual(["a-1"]);
+    expect(await choose("@Coder 检查手机状态", coder)).toEqual([["a-1"], ["a-1"]]);
+    expect(await choose("@Coder check build", coder)).toEqual([["a-1"], ["a-1"]]);
+    expect((await chooseWorkspaceMembers(group, "@Coder 的状态如何？", undefined, undefined, undefined, picked("@Coder", coder))).request.asks).toBe(true);
+    expect(await choose("@Kulo 让 Coder 做这个功能，你跟进", kulo)).toEqual([["kulo"], ["a-1"]]);
+    expect(await choose("@Kulo 让 @Coder 做这个功能，你跟进", kulo)).toEqual([["kulo"], []]);
+    expect(await choose("@Kulo @Coder 各说说看", kulo, coder)).toEqual([["kulo", "a-1"], []]);
+    expect(await choose("@Kulo 让 Coder 和 Designer 一起做", kulo)).toEqual([["kulo"], ["a-1", "a-2"]]);
     expect(await choose("Kulo，你安排 Designer 定布局，Coder 按定稿实现")).toEqual([["kulo"], ["a-2", "a-1"]]);
-    expect((await choose("@所有人，各说一个风险"))[0]).toEqual(["kulo", "a-1", "a-2"]);
-    expect((await choose("@所有人，Designer 定布局，Coder 按定稿改"))[0]).toEqual(["a-2", "a-1"]);
-    expect(await choose("@Kulo “让 @Coder 写代码” \n> @Designer 答\n `@Coder`")).toEqual([["kulo"], []]);
-    await expect(choose("@Kulo 让 Outsider 写代码")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    expect((await choose("@Kulo @Coder @Designer，各说一个风险", kulo, coder, designer))[0]).toEqual(["kulo", "a-1", "a-2"]);
+    expect((await choose("@Designer 定布局，@Coder 按定稿改", designer, coder))[0]).toEqual(["a-2", "a-1"]);
+    expect(await choose("@Kulo “让 @Coder 写代码” \n> @Designer 答\n `@Coder`", kulo)).toEqual([["kulo"], []]);
+    await expect(choose("@Kulo 让 Outsider 写代码", kulo)).rejects.toMatchObject({ code: "workspace_mention_required" });
     expect(router).not.toHaveBeenCalled();
     expect(await choose("帮忙看看")).toEqual([["a-2"], []]);
     expect(router).toHaveBeenCalledTimes(1);
@@ -124,17 +126,17 @@ describe("workspace addressees and stable member assignments", () => {
     const ws = fx.hub.collaboration;
     const c = await ws.saveAgent(input("Coder"));
     const t = await ws.saveTopic({ title: "team", members: ["kulo", c.id] });
-    const options = { topicId: t.id, expectedWorkspaceRevision: t.collaboration!.revision, requestId: randomUUID(),
-      workspaceMentions: [{ id: c.id, name: c.name, start: 8, end: 14 }] };
     const text = "@Kulo 让 @Coder 去做";
+    const options = { topicId: t.id, expectedWorkspaceRevision: t.collaboration!.revision, requestId: randomUUID(),
+      ...picked(text, c) };
     await expect(fx.hub.sendUserMessage(text, { ...options, workspaceMentions: [{ ...options.workspaceMentions[0]!, id: "kulo" }] }, BG))
       .rejects.toMatchObject({ code: "workspace_mention_changed" });
     const sub = await fx.hub.sendUserMessage(text, options, BG);
     const status = await sub.wait(BG);
     const original = await fx.hub.harness.commit(tx => tx.entry(status.entry!), BG);
     expect(original?.data).toMatchObject({
-      text, workspaceAuthor: { id: "kulo" }, agentDispatchIntent: { targets: [{ agentId: c.id, name: "Coder" }] },
-      workspaceAssignment: { recipients: ["kulo"], mentions: [{ id: "kulo" }, ...options.workspaceMentions] },
+      text, workspaceAuthor: { id: c.id },
+      workspaceAssignment: { recipients: [c.id], mentions: options.workspaceMentions },
     });
     expect((await state(fx)).workspaceReplies?.[String(t.conversationId)]?.remaining).toEqual([]);
     await waitFor(async () => !(await fx.hub.getTopicView(t.id, BG)).live.busy, 2500);
@@ -142,6 +144,21 @@ describe("workspace addressees and stable member assignments", () => {
     expect((await (await fx.hub.sendUserMessage(text, options, BG)).status(BG)).id).toBe(status.id);
     await expect(fx.hub.sendUserMessage(text, { ...options, requestId: randomUUID() }, BG)).rejects.toMatchObject({ code: "workspace_mention_changed" });
     expect(fx.scripted!.calls.filter(c => c.role === "orchestrator")).toHaveLength(1);
+  });
+
+  it("distinguishes a selected recipient, a named delegate and literal @ text in a single message", async () => {
+    const fx = await createHubFixture({ fallback: "收到" });
+    const ws = fx.hub.collaboration;
+    const c = await ws.saveAgent(input("Coder"));
+    const d = await ws.saveAgent(input("Designer"));
+    const t = await ws.saveTopic({ title: "team", members: ["kulo", c.id, d.id] });
+    const text = "@Kulo 让 Coder 核对 @Designer 这个用户名";
+    const result = await submit(fx, text, t.id, kulo);
+    expect(result.data).toMatchObject({
+      text, workspaceAuthor: { id: "kulo" }, agentDispatchIntent: { targets: [{ agentId: c.id, name: "Coder" }] },
+      workspaceAssignment: { recipients: ["kulo"], mentions: picked(text, kulo).workspaceMentions },
+    });
+    expect(await result.policy()).toMatchObject({ requiredMemberIds: [c.id] });
   });
 
   it("keeps a correction separate from execution, preserves independent exclusions, and honors one-off changes", async () => {
@@ -152,7 +169,7 @@ describe("workspace addressees and stable member assignments", () => {
     expect(await before.policy()).toMatchObject({ requiredMemberIds: [], excludedMemberIds: [] });
     const ex = await submit(fx, "以后这类不要转给 Coder。");
     expect((await ex.policy()).blocked).toBeTruthy();
-    await submit(fx, "以后这类不要转给 Coder。", "root", ex.requestId);
+    await submit(fx, "以后这类不要转给 Coder。", "root", undefined, ex.requestId);
     expect(workspaceAssignmentRules(await state(fx), root(fx))).toEqual([
       { category: "操作流程对比", action: "exclude", memberId: c.id, version: 1, scope: "personal" },
     ]);
@@ -203,16 +220,16 @@ describe("workspace addressees and stable member assignments", () => {
     const coder = await ws.saveAgent(input("Coder"));
     const topic = await ws.saveTopic({ title: "测试组", members: ["kulo", coder.id] });
     await submit(fx, "以后操作流程对比都不要交给 Coder。");
-    await submit(fx, "@Kulo 以后编程实现都交给 Coder。", topic.id);
+    await submit(fx, "@Kulo 以后编程实现都交给 Coder。", topic.id, kulo);
     const cid = Number(topic.conversationId);
     expect(workspaceAssignmentRules(await state(fx), cid)).toHaveLength(2);
     await ws.saveTopic({ id: topic.id, revision: topic.collaboration!.revision, members: ["kulo"] });
     expect(workspaceAssignmentRules(await state(fx), cid)).toEqual([]);
-    await submit(fx, "@Kulo 实现刚才的方案。", topic.id);
+    await submit(fx, "@Kulo 实现刚才的方案。", topic.id, kulo);
     const denied = lastUserText(fx.scripted!.calls.at(-1)!.ctx);
     expect(denied).toContain("原指定成员");
     expect(denied).not.toContain(coder.id);
-    await submit(fx, "@Kulo 比较一下两版操作步骤。", topic.id);
+    await submit(fx, "@Kulo 比较一下两版操作步骤。", topic.id, kulo);
     expect(lastUserText(fx.scripted!.calls.at(-1)!.ctx)).not.toContain(coder.id);
   });
 
@@ -225,7 +242,7 @@ describe("workspace addressees and stable member assignments", () => {
     expect((await greeting.policy()).blocked).toBeTruthy();
     expect(lastUserText(fx.scripted!.calls.at(-1)!.ctx)).not.toContain("KULO_MEMBER_ASSIGNMENT");
     const t = await fx.hub.collaboration.saveTopic({ title: "测试组", members: ["kulo", coder.id] });
-    const save = await submit(fx, "@Coder 请记住，以后做操作报告，列出点击次数。", t.id);
+    const save = await submit(fx, "@Coder 请记住，以后做操作报告，列出点击次数。", t.id, coder);
     expect(save.data.workspaceAssignment.blocked).toContain("记忆");
   });
 

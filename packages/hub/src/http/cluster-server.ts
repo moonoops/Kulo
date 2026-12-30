@@ -165,6 +165,7 @@ export function createClusterServerRuntime(
     getLocalSshHost: (deviceId) => devices.findSshResolvedHost(deviceId),
   });
 
+  const remoteRelay = (ip: string, port: number) => publicEndpoints.relayForSocket(ip, port);
   const peerHubRoutes = (): Pick<P.DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints"> => {
     const transport = mobileConnector.activeStatus ?? (shouldRunMobileConnector() ? devices.savedMobileConnectorTransport : undefined);
     if (!transport) return { hubSpkiSHA256: devices.localMobileSpkiSHA256, hubEndpoints: [] };
@@ -211,7 +212,10 @@ export function createClusterServerRuntime(
         void ensurePrimaryClusterKeys().then(() => clusterSync.triggerBaseline()).catch((e) => console.error("[ClusterSync] standby connect baseline failed:", errMsg(e)));
       }
     },
-    onRelayStatus: (id, report) => publicEndpoints.onRelayStatus(id, report),
+    onRelayStatus: (id, report) => {
+      const forwards = publicEndpoints.onRelayStatus(id, report);
+      if (forwards?.length) transports.confirmRelays(forwards, remoteRelay);
+    },
     onRemoteUpdateStatus: (envId, status) => deviceUpdates.observeRemoteUpdateStatus(envId, status),
   });
 
@@ -259,7 +263,6 @@ export function createClusterServerRuntime(
     if (!devices.enabled) throw new DeviceConnectionError("设备互联已关闭。", 403, "device_interconnection_disabled");
   };
   const requestOrigin = (req: http.IncomingMessage) => resolveHttpRequestOrigin(req, isMobileConnector(req), `localhost:${state.port}`);
-  const remoteRelay = (ip: string, port: number) => publicEndpoints.relayForSocket(ip, port);
   const transportEvidence = (req: http.IncomingMessage): MobileTransportObservation => {
     if (!isMobileConnector(req)) return {};
     if (req.headers["x-kulo-connector-route"] === undefined) {
@@ -456,7 +459,7 @@ export function createClusterServerRuntime(
 
   return {
     devices, deviceUpdates, roleTransitions, clusterPaths, peerRootDir: serverOptions.peerRootDir,
-    clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints,
+    clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints, transports,
     getActualPort: () => state.port, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
     shouldRunMobileConnector, cancelMobileConnectorRestore, restoreMobileConnector, stopInterconnectionTransport,
     peerHubRoutes, buildClusterClientSummary, isMobileConnector, requireMobileConnector, requestOrigin, transportEvidence,

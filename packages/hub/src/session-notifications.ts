@@ -88,14 +88,17 @@ export const createTopicNotificationBaseline = (msgs: readonly P.ChatDisplayItem
 export function detectMainSessionNotification(input: {
   topicId: string; topicTitle?: string; previous: TopicNotificationBaseline;
   messages: readonly P.ChatDisplayItem[]; live: P.LiveStreamState; deferReplyNotification?: boolean;
+  isToolStep?: (id: number) => boolean;
   now?: number; createId?: () => string; redact?: (text: string) => string;
 }): { next: TopicNotificationBaseline; event: P.MainSessionNotificationEvent | null; replyEntryId?: number; decisionCardId?: string } {
   const { topicId, topicTitle, previous: prev, messages: msgs, live, redact } = input;
   if (live.busy && !live.workspaceTurns?.length) return { next: prev, event: null };
   const visible = msgs.filter((m) => m.id > prev.lastVisibleAssistantId && P.isUserFacingAssistantMessage(m));
-  // Advance over every visible item. Only a reply/result head can complete a reply.
-  const newVis = visible.filter(m => !m.speech || (m.speech.index === 0
-    && m.speech.kind !== "progress" && m.speech.kind !== "followup")).sort((a, b) => a.id - b.id);
+  // Some tool calls are deliberately absent from the public projection.
+  // Their text is readable, but the turn has not produced an answer yet.
+  const newVis = visible.filter(m => m.speech
+    ? m.speech.index === 0 && m.speech.kind !== "progress" && m.speech.kind !== "followup"
+    : !m.toolCalls?.length && !input.isToolStep?.(m.id)).sort((a, b) => a.id - b.id);
   const head = newVis.at(-1);
   const cards = pendingCardsOf(msgs);
   const newCards = cards.filter((c) => !prev.pendingCardIds.has(c.cardId));

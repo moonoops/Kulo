@@ -16,8 +16,10 @@ export function formatMainSessionNotification(
   event: MainSessionNotificationEvent,
   options: { topics: readonly TopicSummary[]; agentName: string },
 ): FormattedSessionNotification {
+  // A reply must not replace a pending approval or failure for the same topic.
+  const group = event.kind === "reply_completed" ? "topic" : event.kind;
   const base = {
-    title: "Kulo", topicId: event.topicId, eventId: event.id, dedupeKey: event.dedupeKey?.trim() || `topic:${event.topicId}`,
+    title: "Kulo", topicId: event.topicId, eventId: event.id, dedupeKey: event.dedupeKey?.trim() || `${group}:${event.topicId}`,
     ...(event.breakthroughForeground === true ? { force: true } : {}),
     ...(event.soundOverride === true ? { soundOverride: true } : {}),
   };

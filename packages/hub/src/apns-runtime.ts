@@ -7,6 +7,7 @@ import {
   type MainSessionNotificationEvent, type PushRelaySendRequest, type TicketBoardDelta, type TicketCardView,
   type TopicSummary,
 } from "@kulo/protocol";
+import { badgePosition, changeBadges, readBadges, reserveBadge } from "./apns-badges.js";
 import {
   APNS_MAX_PAYLOAD_BYTES, blindCollapseId, encryptPushInnerPayload, estimateRelayApnsBytes,
   fitEncryptedInnerPayload, randomBlindCollapseId, type PushE2eeInnerPayload,
@@ -34,7 +35,7 @@ export interface ApnsRuntimeOptions {
   stateDir: string; hubId: string; authorizeQuiet?: AuthorizePushQuiet;
   devices: StoreOpts["devices"] & {
     readonly enabled: boolean; listMobileDeviceIds?(): Iterable<string>;
-    readonly mobilePresence?: Pick<MobilePresenceRegistry, "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesReadScope">;
+    readonly mobilePresence?: Pick<MobilePresenceRegistry, "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesReadScope" | "readCursors">;
   };
   connectionManager: StoreOpts["connectionManager"] & { redact(text: string): string };
   subscribe?(listener: ApnsEventListener): () => void;
@@ -178,7 +179,6 @@ export class ApnsPushRuntime {
   readonly #renewals = new Map<string, { at: number; delivery: Promise<Attempt> }>();
   readonly #timer: NodeJS.Timeout;
   readonly #clears = new Set<string>();
-  readonly #pendingBadges = new Map<string, { count: number }>();
   #rootPriv = false; #loading = true; #closed = false; #base = 0;
   #pendingTopics?: { topics: TopicSummary[]; publish?: Publish };
 
@@ -212,6 +212,12 @@ export class ApnsPushRuntime {
       if (this.#closed || b !== this.#base) return;
       this.#topics.clear(); this.#onTopics(topics, true); this.#loading = false;
       for (const id of this.#clears) this.#clearBadge(id);
+      // A crash can separate the durable read commit from the APNs cache update.
+      for (const d of this.store.listDevices()) {
+        if (!this.store.getDeviceState(d.deviceId).badgeEntries?.length) continue;
+        const reads = this.#ports.devices.mobilePresence?.readCursors(d.deviceId);
+        if (reads) void this.#syncReadBadges(d, Object.keys(reads)).catch(() => console.warn("APNs badge reconciliation failed."));
+      }
       this.#clears.clear(); this.#flushTopics();
       void this.renewExpiringDevices();
     })();
@@ -248,10 +254,17 @@ export class ApnsPushRuntime {
   }
 
   #clearBadge(id: string) {
-    this.#pendingBadges.delete(id);
-    if (!this.store.getDeviceState(id).pendingBadgeCount) return;
-    this.store.updateDeviceState(id, { pendingBadgeCount: 0 });
+    const state = this.store.getDeviceState(id);
+    if (!state.pendingBadgeCount) return;
+    this.store.updateDeviceState(id, changeBadges(state, this.#now(), []));
+    this.#syncBadge(id);
     this.#hintOthers(id);
+  }
+
+  #syncBadge(id: string) {
+    const d = this.store.getDevice(id);
+    const ok = () => this.store.getDeviceState(id).readPositions === true;
+    if (d && ok()) void this.#bg(d, "badge-sync", this.#now(), { syncBadge: true }, ok);
   }
 
   #hasSock(id: string, fn: (s: SockState) => boolean) {
@@ -269,11 +282,17 @@ export class ApnsPushRuntime {
     if (supports) this.#workspaceReplies.add(id);
     else this.#workspaceReplies.delete(id);
   }
+  setReadPositionSupport(id: string, supports: boolean) {
+    const state = this.store.getDeviceState(id);
+    if (!!state.readPositions === supports) return;
+    this.store.updateDeviceState(id, {
+      readPositions: supports || undefined, badgeRevision: state.badgeRevision ?? Math.max(this.#now(), 1),
+    });
+  }
 
   onPushRegistrationRemoved(id: string) {
     this.#workspaceReplies.delete(id);
     this.#q.discardDevice(id); this.#hints.delete(id); this.#renewals.delete(id); this.#clears.delete(id);
-    this.#pendingBadges.delete(id);
     this.#recent.deleteByPrefix(id + "\0");
   }
   onDeviceRemoved(id: string): Promise<void> {
@@ -283,7 +302,7 @@ export class ApnsPushRuntime {
   }
   close() {
     if (this.#closed) return;
-    this.#closed = true; this.#pendingBadges.clear(); clearInterval(this.#timer); this.#unsub?.();
+    this.#closed = true; clearInterval(this.#timer); this.#unsub?.();
     this.#q.close(); this.#socks.clear(); this.#relay.close();
   }
 
@@ -306,9 +325,9 @@ export class ApnsPushRuntime {
   }
 
   hasUnreadEligibleDevice(alert: PushAlertInput): boolean {
-    const { destination: dst } = alert;
-    const unread = (id: string) => alert.breakthrough || dst.kind !== "topic" ||
-      (this.#ports.devices.mobilePresence?.topicReadAt(id, dst.topicId) ?? -Infinity) < (alert.messageAt ?? alert.createdAt);
+    const pos = badgePosition(alert);
+    const unread = (id: string) => alert.breakthrough || !pos ||
+      (this.#ports.devices.mobilePresence?.topicReadAt(id, pos.topicId) ?? -Infinity) < pos.at;
     let ids = this.#recips.get(alert);
     if (!ids?.length) {
       const paired = this.store.listDevices().filter((d) => this.#ports.devices.isMobilePrincipal(d.deviceId));
@@ -375,10 +394,10 @@ export class ApnsPushRuntime {
       if (t.id !== "root" && this.#mentionsHealth(t.title, t.lastMessagePreview)) this.#privTopics.add(t.id);
       if (loading) continue;
       const known = this.#topics.has(t.id); this.#topics.set(t.id, t);
-      if (base || known || t.origin !== "proactive" || t.deletedAt !== undefined) continue;
+      if (base || known || t.origin !== "proactive" || t.deletedAt !== undefined || t.lastAssistantMessageAt === 0) continue;
       const id = "proactive." + t.id;
       this.#publish(this.#topicAlert(t.id, id, {
-        eventId: id, category: "proactive_topic", createdAt: t.createdAt, subtitle: t.title,
+        eventId: id, category: "proactive_topic", createdAt: t.createdAt, messageAt: t.lastAssistantMessageAt, subtitle: t.title,
         summary: t.lastMessagePreview, dedupeKey: t.situationId ? "situation:" + t.situationId : undefined,
       }), pub);
     }
@@ -459,6 +478,7 @@ export class ApnsPushRuntime {
 
   async #alert(d: StoredApnsDevice, alert: PushAlertInput): Promise<Attempt> {
     const { destination: dst } = alert;
+    const position = badgePosition(alert);
     const sensitive = () => alert.privateContext || alert.explicitPrivateContext || this.#dstPriv(dst) ||
       this.#mentionsHealth(alert.title, alert.subtitle, alert.summary);
     const privPub = sensitive();
@@ -473,15 +493,14 @@ export class ApnsPushRuntime {
       if (permit.singleUse && !this.isUnread(alert)) return "AlreadyRead";
       if (!alert.breakthrough && this.isDeviceActivelyForeground(cur.deviceId)) return "Foreground";
       if (this.#companionHandles(cur, alert.breakthrough)) return !alert.breakthrough && this.isDeviceActivelyForeground(cur.companionDeviceId!) ? "Foreground" : "CompanionMirrors";
-      const readAt = dst.kind === "topic" ? this.#ports.devices.mobilePresence?.topicReadAt(cur.deviceId, dst.topicId) : undefined;
-      if (!alert.breakthrough && readAt !== undefined && readAt >= (alert.messageAt ?? alert.createdAt)) return "AlreadyRead";
+      if (!alert.breakthrough && position && (this.#ports.devices.mobilePresence?.topicReadAt(cur.deviceId, position.topicId) ?? 0) >= position.at) return "AlreadyRead";
     };
     const skip = skipped();
     if (skip) return { ok: false, reason: skip };
     if (this.#ports.authorizeQuiet && !await permit.check()) return { ok: false, reason: "QuietHours" };
     const kind = alert.category === "ticket_attention" ? "blocked" : "hub";
     const collapseRawId = alert.collapseRawId || (alert.collapseId.startsWith(kind + ".") ? alert.collapseId.slice(kind.length + 1) : undefined) || alert.eventId;
-    let pending: { count: number } | undefined, badgeAdded = false;
+    let reservation: number | undefined;
     return this.#dispatchDevice(d, alert.collapseId, alert.createdAt, {
       permit, permitted: () => !skipped() && (privPub || !sensitive()), expiration: alert.test ? 0 : undefined, authorize: alert.authorize,
       build: (cur) => {
@@ -490,21 +509,19 @@ export class ApnsPushRuntime {
         const agent = this.#ports.getSettings().blocks.presentation.value.agentName, globalP = this.store.getContentPreview();
         const preview = privPub || this.#dstPriv(dst) || this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, agent) ? "none" : globalP;
         const redact = (s: string) => this.#ports.connectionManager.redact(previewText(this.#ports.connectionManager.redact(s)));
-        // Include other sends in flight. Undo this reservation on a final
-        // veto, unless a foreground acknowledgement already reset the badge.
-        pending = this.#pendingBadges.get(cur.deviceId) ?? { count: 0 };
-        pending.count++;
-        this.#pendingBadges.set(cur.deviceId, pending);
-        const currentBadge = this.store.getDeviceState(cur.deviceId).pendingBadgeCount;
-        const badge = Math.min(99, currentBadge + 1);
-        this.store.updateDeviceState(cur.deviceId, { pendingBadgeCount: badge });
-        badgeAdded = badge > currentBadge;
+        const state = this.store.getDeviceState(cur.deviceId);
+        const next = reserveBadge(cur.deviceId, state, now, position);
+        if (!next) return;
+        this.store.updateDeviceState(cur.deviceId, next);
+        reservation = next.badgeRevision;
         const privNotice = alert.explicitPrivateContext && globalP !== "none" ? HEALTH_PRIV : GENERIC;
         this.#recent.record(keys, now);
         return {
           kind, collapseRawId,
           inner: compact({
             kind: alert.category, hubId: this.#ports.hubId,
+            messageAt: state.readPositions ? position?.messageAt : undefined,
+            badgeRevision: state.readPositions ? reservation : undefined,
             t: redact(preview === "none" ? "Kulo" : alert.title || agent || "Kulo"),
             st: preview !== "none" && alert.subtitle ? redact(alert.subtitle) : undefined,
             b: redact(preview === "full" && alert.summary ? alert.summary
@@ -513,18 +530,19 @@ export class ApnsPushRuntime {
             replyTarget: dst.kind === "topic" && this.#workspaceReplies.has(cur.deviceId) ? alert.replyTarget : undefined,
           }),
           outer: {
-            pushType: "e2ee_alert" as const, locale: cur.locale, badge, urgent: Boolean(alert.urgent || alert.breakthrough),
+            pushType: "e2ee_alert" as const, locale: cur.locale, badge: next.pendingBadgeCount, urgent: Boolean(alert.urgent || alert.breakthrough),
             category: alert.category === "ticket_attention" ? "KULO_TICKET_ATTENTION" : alert.category === "proactive_topic" ? "KULO_PROACTIVE_PUSH" : "KULO_HUB_NOTIFICATION",
           },
         };
       },
     }).then((res) => {
-      if (pending && this.#pendingBadges.get(d.deviceId) === pending) {
-        if (--pending.count === 0) this.#pendingBadges.delete(d.deviceId);
-        if (badgeAdded && !res.ok && !res.uncertain && (permit.denied || res.reason === "DispatchSuppressed" || res.reason === "EventExpired")
-          && this.store.getDevice(d.deviceId)?.tokenGeneration === d.tokenGeneration) {
-          const badge = this.store.getDeviceState(d.deviceId).pendingBadgeCount;
-          if (badge) this.store.updateDeviceState(d.deviceId, { pendingBadgeCount: badge - 1 });
+      if (!this.#closed && reservation && !res.ok && !res.uncertain && this.store.getDevice(d.deviceId)?.tokenGeneration === d.tokenGeneration) {
+        const state = this.store.getDeviceState(d.deviceId);
+        const entries = state.badgeEntries?.filter(e => e.revision !== reservation);
+        if (entries && entries.length !== state.badgeEntries?.length) {
+          this.store.updateDeviceState(d.deviceId, changeBadges(state, this.#now(), entries));
+          // A concurrent alert or read may already have advertised a count including this reservation.
+          if (state.badgeRevision !== reservation) this.#syncBadge(d.deviceId);
         }
       }
       if (permit.denied && !res.ok && !res.uncertain) return { ok: false, reason: "QuietHours" };
@@ -539,36 +557,67 @@ export class ApnsPushRuntime {
     if (!shares || !this.#canDispatch()) return;
     const now = this.#now();
     for (const d of this.store.listDevices()) {
-      const ok = () => this.#ports.devices.isMobilePrincipal(srcId) && shares(srcId, d.deviceId) && !this.isDeviceActivelyForeground(d.deviceId);
+      const ok = () => this.#ports.devices.isMobilePrincipal(srcId) && shares(srcId, d.deviceId) &&
+        !this.store.getDeviceState(d.deviceId).readPositions && !this.isDeviceActivelyForeground(d.deviceId);
       if (d.deviceId === srcId || !this.#route(d) || !ok() || !this.store.getDeviceState(d.deviceId).pendingBadgeCount || now - (this.#hints.get(d.deviceId) ?? -Infinity) < 60_000) continue;
       this.#hints.set(d.deviceId, now);
-      void this.#bg(d, "badge-sync", now, { badge: 0 }, ok);
+      void this.#bg(d, "badge-sync", now, { legacyReset: true }, ok);
     }
   }
 
   async onTopicsRead(srcId: string, topicIds: readonly string[]): Promise<void> {
     if (this.#closed || !topicIds.length) return;
     if (this.#loading) return this.ready.then(() => this.onTopicsRead(srcId, topicIds), () => undefined);
-    if (!this.#canDispatch()) return;
-    const now = this.#now();
-    await Promise.all(this.store.listDevices().map(async (d) => {
-      const ok = () => this.#ports.devices.mobilePresence?.sharesReadScope(srcId, d.deviceId) === true;
-      for (const clearedTopicId of topicIds) {
-        if (!ok()) return;
-        const r = await this.#bg(d, "topic-read." + clearedTopicId, now, { clearedTopicId }, ok);
-        if (r.reason === "DeviceNotReady" || r.reason === "DispatchSuppressed") return;
-      }
-    }));
+    await Promise.all(this.store.listDevices().map(d => this.#syncReadBadges(d, topicIds, srcId)));
   }
 
-  #bg(d: StoredApnsDevice, key: string, now: number, f: { badge?: number; clearedTopicId?: string }, permitted: () => boolean, renew = false) {
+  async #syncReadBadges(d: StoredApnsDevice, topicIds: readonly string[], srcId?: string) {
+    const id = d.deviceId, presence = this.#ports.devices.mobilePresence;
+    if (!presence) return;
+    const local = srcId === undefined || srcId === id;
+    const ok = () => local || presence.sharesReadScope(srcId, id);
+    if (!ok()) return;
+    const now = this.#now(), reads = new Map<string, number>();
+    for (const topic of topicIds) {
+      const at = presence.topicReadAt(id, topic);
+      if (at && Number.isSafeInteger(at) && at > 0) reads.set(topic, at);
+    }
+    // Commit the entire batch before waiting on the relay, even while the route is disabled.
+    const state = this.store.getDeviceState(id);
+    const change = readBadges(id, state, now, reads);
+    if (change) this.store.updateDeviceState(id, change.patch);
+    if (!this.#canDispatch() || (local && !change) || (srcId === id && !state.readPositions)) return;
+    for (const [clearedTopicId, initialReadAt] of reads) {
+      if (!ok()) return;
+      if (local && !change?.cleared.has(clearedTopicId)) continue;
+      // An earlier item in this batch may have waited on the relay. Enqueue the
+      // latest position so a late batch cannot replace a newer hint with an older one.
+      const readAt = presence.topicReadAt(id, clearedTopicId);
+      if (!readAt || readAt < initialReadAt) continue;
+      // The queue serializes this collapse ID. A local advance while sending
+      // may have no badge delta of its own, so it must not cancel the clear.
+      const current = () => ok() && (presence.topicReadAt(id, clearedTopicId) ?? 0) >= readAt;
+      const r = await this.#bg(d, "topic-read." + clearedTopicId, now, { clearedTopicId, readAt, syncBadge: !!change }, current);
+      if (r.reason === "DeviceNotReady" || (r.reason === "DispatchSuppressed" && current())) return;
+    }
+  }
+
+  #bg(d: StoredApnsDevice, key: string, now: number, f: { syncBadge?: boolean; legacyReset?: boolean; clearedTopicId?: string; readAt?: number }, permitted: () => boolean, renew = false) {
     const collapseRawId = f.clearedTopicId ? "topic-read\0" + f.clearedTopicId : renew ? "relay-renewal\0" : "badge-sync\0";
     return this.#dispatchDevice(d, notificationCollapseId("hub", key), now, {
       permitted,
-      build: () => ({
-        kind: "hub", collapseRawId, outer: { pushType: "e2ee_background" as const },
-        inner: compact({ kind: "sync_hint" as const, badge: f.badge, clearedTopicId: f.clearedTopicId, renewRelayToken: renew ? (true as const) : undefined }),
-      }),
+      build: () => {
+        const state = this.store.getDeviceState(d.deviceId);
+        const sync = f.syncBadge || (state.readPositions && f.clearedTopicId);
+        return {
+          kind: "hub", collapseRawId, outer: { pushType: "e2ee_background" as const },
+          inner: compact({
+            kind: "sync_hint" as const, clearedTopicId: f.clearedTopicId, renewRelayToken: renew ? (true as const) : undefined,
+            readAt: state.readPositions ? f.readAt : undefined, badge: sync ? state.pendingBadgeCount : f.legacyReset ? 0 : undefined,
+            badgeRevision: sync && state.readPositions ? state.badgeRevision : undefined,
+          }),
+        };
+      },
     });
   }
 

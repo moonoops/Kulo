@@ -1,8 +1,11 @@
 import type { WorkspaceEffortMember } from "@kulo/protocol";
 import { effortLabel } from "./effort-menu";
-import { mentionPositions, mentionRanges, normalizeMention } from "./workspace-draft";
+import { editMentions, mentionPositions, normalizeMention, type DraftMention } from "./workspace-draft";
 
-export function mentionChoices(raw: string, caret: number, members: readonly WorkspaceEffortMember[]) {
+export type MentionEdit = { text: string; caret: number; mentions: DraftMention[] };
+export type Choice = Pick<WorkspaceEffortMember, "id" | "name">;
+
+export function mentionChoices(raw: string, caret: number, members: readonly Choice[]) {
   const start = mentionPositions(raw).filter(i => i < caret).at(-1);
   if (start === undefined || /^[\w./-]/u.test(raw.slice(caret))) return;
   const query = normalizeMention(raw.slice(start + 1, caret));
@@ -12,26 +15,37 @@ export function mentionChoices(raw: string, caret: number, members: readonly Wor
   return { start, end: caret, options };
 }
 
-export function insertMention(raw: string, range: { start: number; end: number }, name: string) {
-  const tail = raw.slice(range.end);
-  const added = "@" + name + (/^[\s,，。！？!?、：:]/u.test(tail) ? "" : " ");
-  return { text: raw.slice(0, range.start) + added + tail, caret: range.start + added.length };
+export function replaceText(view: MentionView, start: number, end: number, added: string): MentionEdit {
+  return {
+    text: view.raw.slice(0, start) + added + view.raw.slice(end),
+    caret: start + added.length,
+    mentions: editMentions(view.mentions, start, end, start + added.length - end),
+  };
 }
 
-// Keep all editing and submission offsets in the underlying plain text. Only
-// the text area and its highlight layer use the display string. Never strip
-// something that looks like an effort from text typed or pasted by the user.
-export function mentionView(raw: string, members: readonly WorkspaceEffortMember[]) {
+export function insertMention(view: MentionView, range: { start: number; end: number }, member: Choice, revision?: number) {
+  const { start, end } = range, { id, name } = member;
+  const added = "@" + name + (/^[\s,，。！？!?、：:]/u.test(view.raw.slice(end)) ? "" : " ");
+  const edit = replaceText(view, start, end, added);
+  edit.mentions.push({ id, name, start, end: start + 1 + name.length, revision });
+  edit.mentions.sort((a, b) => a.start - b.start);
+  return edit;
+}
+
+// Only the textarea and its highlight layer use the effort annotation.
+// The raw draft and the wire always use the undecorated string.
+export function mentionView(raw: string, members: readonly WorkspaceEffortMember[], mentions: readonly DraftMention[] = []) {
   let value = "", previous = 0;
-  const marks = (members.length ? mentionRanges(raw, members) : []).map(({ id, start, end }) => {
-    const member = members.find(m => m.id === id)!;
+  const marks = mentions.map(mention => {
+    const { id, start, end } = mention;
+    const member = members.find(m => m.id === id);
     value += raw.slice(previous, start);
     const from = value.length;
     value += raw.slice(start, end);
     const label = value.length;
-    if (member.effort) value += " (" + effortLabel(member.effort, member.options) + ")";
+    if (member?.effort) value += " (" + effortLabel(member.effort, member.options) + ")";
     previous = end;
-    return { id, from, label, to: value.length, end };
+    return { id, from, label, to: value.length, end, mention };
   });
   value += raw.slice(previous);
   function rawIndex(offset: number) {
@@ -50,30 +64,46 @@ export function mentionView(raw: string, members: readonly WorkspaceEffortMember
     }
     return i;
   }
-  return { raw, value, marks, rawIndex, viewIndex };
+  return { raw, value, marks, mentions, rawIndex, viewIndex };
 }
 export type MentionView = ReturnType<typeof mentionView>;
 
-// An undo can restore a deleted mention after its group setting has changed.
-// Remember just the emitted labels, never earlier drafts or the user's prose.
-export function rememberMentionLabels(labels: Map<string, number>, view: MentionView) {
-  for (const { from, label, to } of view.marks) {
-    if (label < to) labels.set(view.value.slice(from, to), label - from);
-  }
+// Keep only positional annotations for native undo. A cut followed by a
+// paste of the same name must not give the paste the old recipient.
+function frame(view: MentionView) {
+  const marks = view.marks.map(({ from, label, to, mention }) => ({
+    from, label, to, mention, rendered: view.value.slice(from, to),
+  }));
+  return { length: view.value.length, marks };
 }
+type Frame = ReturnType<typeof frame>;
 
-export function readMentionHistory(value: string, caret: number, labels: ReadonlyMap<string, number>) {
-  let text = value;
-  for (const start of mentionPositions(value).reverse()) {
-    for (const [rendered, nameLength] of labels) {
-      if (!value.startsWith(rendered, start)) continue;
-      const from = start + nameLength, end = start + rendered.length;
-      text = text.slice(0, from) + text.slice(end);
-      caret -= Math.max(0, Math.min(caret, end) - from);
-      break;
-    }
+export class MentionHistory {
+  private undo: Frame[] = [];
+  private redo: Frame[] = [];
+
+  record(view: MentionView) {
+    this.redo.length = 0;
+    this.undo.push(frame(view));
+    if (this.undo.length > 128) this.undo.shift();
   }
-  return { text, caret };
+
+  restore(view: MentionView, value: string, caret: number, redo: boolean): MentionEdit {
+    const source = redo ? this.redo : this.undo;
+    const destination = redo ? this.undo : this.redo;
+    // Browsers can coalesce a sequence of keystrokes into one step.
+    const i = source.findLastIndex(f => f.length === value.length && f.marks.every(m => value.startsWith(m.rendered, m.from)));
+    if (i < 0) return readMentionEdit(view, value, caret);
+    destination.push(frame(view));
+    const { marks } = source[i]!;
+    source.length = i;
+    let text = value;
+    for (const { label, to } of [...marks].reverse()) {
+      text = text.slice(0, label) + text.slice(to);
+      caret -= Math.max(0, Math.min(caret, to) - label);
+    }
+    return { text, caret, mentions: marks.map(m => m.mention) };
+  }
 }
 
 // A native textarea edit replaces one interval around the new caret. Constrain
@@ -87,9 +117,9 @@ function editRange(old: string, value: string, caret: number, selectionStart = c
 
 // Pinyin next to a name is provisional. Keep untouched mentions on either side
 // of the edit and let the IME own the exact text until compositionend.
-export function mentionPreedit(view: MentionView, value: string, caret: number) {
+export function mentionPreedit(view: MentionView, value: string, caret: number, selectionStart?: number) {
   if (!view.marks.length || value === view.value) return { value, marks: view.marks };
-  const { first, last } = editRange(view.value, value, caret);
+  const { first, last } = editRange(view.value, value, caret, selectionStart);
   const shift = value.length - view.value.length;
   const marks = view.marks.flatMap(({ id, from, to }) => {
     if (to <= first) return [{ id, from, to }];
@@ -99,12 +129,8 @@ export function mentionPreedit(view: MentionView, value: string, caret: number) 
   return { value, marks };
 }
 
-export function readMentionEdit(view: MentionView, value: string, caret: number, selectionStart = caret) {
-  if (view.value === view.raw) return { text: value, caret };
+export function readMentionEdit(view: MentionView, value: string, caret: number, selectionStart = caret): MentionEdit {
+  if (!view.marks.length) return { text: value, caret, mentions: [] };
   const { first, last, tail } = editRange(view.value, value, caret, selectionStart);
-  const start = view.rawIndex(first);
-  return {
-    text: view.raw.slice(0, start) + value.slice(first, tail) + view.raw.slice(view.rawIndex(last)),
-    caret: start + caret - first,
-  };
+  return replaceText(view, view.rawIndex(first), view.rawIndex(last), value.slice(first, tail));
 }

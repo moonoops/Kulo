@@ -2,7 +2,7 @@ import { validateQuietUpdate } from "./quiet-policy.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { InboxDoc, LiveDoc, type CommitObservation, type Conversation, type ConversationHandle, type ConversationId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
-import { escapeUntrustedText, isAssistantDecisionItem, isMainBrainProviderId, MAX_ASSISTANT_WATCH_RULES, PlanPreferenceIdsSchema, safeJsonForXmlTag, type AssistantItemView, type AssistantMatterIdentity, type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleMode, type MainSessionNotificationEvent, type TopicSummary } from "@kulo/protocol";
+import { escapeUntrustedText, isAssistantDecisionItem, MAX_ASSISTANT_WATCH_RULES, PlanPreferenceIdsSchema, safeJsonForXmlTag, type AssistantItemView, type AssistantMatterIdentity, type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleMode, type MainSessionNotificationEvent, type TopicSummary } from "@kulo/protocol";
 import { extractMatchTokens, hasSharedContentSubstring, normalizeDigestText, type StoredAssistantDigest, type StoredAssistantEvent } from "./assistant-ledger.js";
 import { collectIncomingMessageIds, computeWatchRuleVersion, doesWatchRuleStructurallyMatchEvents, hasOpenSituationPromise, matchesRuleToken, matchesWatchRuleApp } from "./assistant-matter.js";
 import { findActiveProactiveWakeInDescending, findReplyWakeAttribution, isNonToolCallAssistantEntry, readOnlyToolsForWakeSource, setBounded } from "./assistant-proactive-guard.js";
@@ -11,43 +11,17 @@ import { BackstageBudgetDoc } from "./backstage-review.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import { admitEventReceipts, admitRules, claimEvents, claimProactiveNotificationSend, commitProactiveWakeDirectOutcome, commitProactiveWakeFailureOrCompensation, committedHealthRules, confirmProactiveCompensationNotified, createCoordinatorQuietTimer, flushResumedQuietHoursObligations, hasActiveInFlightBackstageReview, hasAuthorizedQuietExemptRecordedRule, hasAuthorizedWakeWatchRule, hasPersistedBackstageReviewDecision, healthWakeId, inspectActiveBackstageReviewWakeSchedule, inspectProactiveSendLeaseWakeSchedule, inspectRetryWakeScheduleMap, isLiveWatchRuleQuietExemptAuthorized, mergeRecordedWatchRulesForAfterCheckInTx, mergeWakeSchedules, readCommittedHealthWatchRuleIds, reconcilePendingProactiveDeliveries, RECOVERY_RETRY_BACKOFF_MS, releaseProactiveNotificationSendLease, settleEventReceipts, type BackstageReviewTasksSnapshot, type ProactiveNotificationIdentity, type VerifyProactiveSourceEventsFn } from "./assistant-delivery.js";
 import { onGlobalProactivePreferencesChanged } from "./identity-files.js";
-import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
+import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
-import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { submitAdmittedOwnerInTx, submitWakeOrContextOnly, type OwnerDecision, type OwnerSubmission } from "./assistant-owner-submit.js";
 import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, inspectWakeTurnOutcome, ProactiveDeliveryDoc, proactiveDeliveryKey, resolveDeliveryObligationId, type ProactiveDeliveryRecord, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { ProjectError } from "./projects.js";
-import { resolveConversationAssistant } from "./topic-assistant.js";
-import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState } from "./state.js";
-import { injectEventToolsInTx } from "./tool-surface.js";
-import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
+import { ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { createQuietResumeScheduler, evaluateEffectiveQuietWindow, type QuietResumeScheduler } from "./quiet-window.js";
 import { computeQuietHoursEndAfter, deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx, evaluateAssistantProactiveAdmission, hasDeferredQuietObligations, inspectDeferredQuietWakeScheduleInTx, isWithinQuietHours, WorkContinuityDoc } from "./work-continuity.js";
 
-export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, computeQuietHoursEndAfter, createCoordinatorQuietTimer, doesWatchRuleStructurallyMatchEvents, flushResumedQuietHoursObligations, isWithinQuietHours, matchesRuleToken, matchesWatchRuleApp, readCommittedHealthWatchRuleIds };
-
-// --- Shared ACP Wake-Gate Submit ---
-
-export async function submitWakeOrContextOnly(
-  tx: Tx, conv: ConversationHandle, state: Readonly<KuloDurableState>,
-  opts: { requestId: string; content: string; entryData: JsonObject; preloadTools?: readonly string[]; now?: number; independentPlan?: boolean },
-): Promise<{ submissionId: SubmissionId | undefined; contextOnly: boolean; acpRelay?: AcpMainBrainRelayDispatch }> {
-  const topicId = state.conversationToTopic?.[String(conv.id)];
-  if (topicId && !workspaceSpeakerEnabled(state, state.topics?.[topicId])) return { submissionId: undefined, contextOnly: false };
-  const provider = (await resolveConversationAssistant(tx, Number(conv.id))).mainBrain?.provider;
-  const contextOnly = shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(provider), Number(conv.id), state);
-  if (contextOnly) {
-    if (await tx.submissionByRequest(conv.id, opts.requestId)) return { submissionId: undefined, contextOnly: true };
-    const submissionId = await conv.admit(tx, { type: "write", requestId: opts.requestId, entry: buildContextOnlyWriteEntry(opts.content, CoordinatorEventEntry.kind, opts.entryData) });
-    const ck = String(conv.id), paused = Boolean(state.pausedChats?.[ck]);
-    const acpRelay = !paused && submissionId !== undefined
-      ? { topicId: state.conversationToTopic?.[ck] ?? "root", conversationId: Number(conv.id), submissionId: Number(submissionId), promptText: opts.content, requestId: opts.requestId, receivedAt: opts.now ?? Date.now() } : undefined;
-    return compact({ submissionId, contextOnly: true, acpRelay });
-  }
-  if (opts.preloadTools?.length) await injectEventToolsInTx(tx, conv.id, [...opts.preloadTools]);
-  const submissionId = await submitAutomaticChatInput(tx, conv, { type: "input", whenBusy: "followUp", requestId: opts.requestId, content: opts.content, entry: { kind: CoordinatorEventEntry.kind, data: opts.entryData } }, { independentPlan: opts.independentPlan });
-  return { submissionId, contextOnly: false };
-}
+export { submitWakeOrContextOnly, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, computeQuietHoursEndAfter, createCoordinatorQuietTimer, doesWatchRuleStructurallyMatchEvents, flushResumedQuietHoursObligations, isWithinQuietHours, matchesRuleToken, matchesWatchRuleApp, readCommittedHealthWatchRuleIds };
 
 // --- Watch Rules & Quiet Hours ---
 
@@ -460,6 +434,42 @@ export class AssistantProactiveWakeService {
     return page ? findActiveProactiveWakeInDescending(page.items) !== null : false;
   }
 
+  async ownerConversation(topicId: string, convId: number): Promise<ConversationHandle | undefined> {
+    if (this.#gate() || this.#host.isVoiceCallActive()) return;
+    try {
+      const watched = await this.#host.resolveWatchedTopic(topicId, BACKGROUND_CONTEXT);
+      if (watched.topicId === topicId && Number(watched.conversation.id) === convId) return watched.conversation;
+    } catch (err) {
+      if (!(err instanceof ProjectError && (err.status === 404 || err.code === "conversation_missing"))) throw err;
+    }
+  }
+
+  async submitOwnerInTx(tx: Tx, conv: ConversationHandle | undefined, rec: ProactiveDeliveryRecord,
+    ruleIds: readonly string[], decision: OwnerDecision, now: number) {
+    if (this.#gate() || this.#host.isVoiceCallActive() || !conv) return;
+    return submitAdmittedOwnerInTx(tx, conv, rec, ruleIds, decision, now, this.#host.available);
+  }
+
+  async continueOwner({ contextOnly, urgentIdentity, acpRelay, ...turn }: OwnerSubmission, allowCompensation?: () => Promise<boolean>): Promise<boolean> {
+    const h = this.#host;
+    if (this.#gate()) return false;
+    if (!contextOnly) h.resumeIfNotRecovering();
+    if (urgentIdentity) {
+      const notif = { ...turn.notif, notificationId: urgentIdentity.notificationId, dedupeKey: `situation:${turn.notif.situationId}` };
+      const sent = await this.#sendLeasedNotification({ recKey: turn.recKey, identity: urgentIdentity, topicId: turn.topicId, notif });
+      if (sent === "confirmed") this.markWakeNotified(turn.wakeId);
+    }
+    if (contextOnly) {
+      const acp = acpRelay && await Promise.resolve().then(() => h.onAcpMainBrainRelay?.(acpRelay, BACKGROUND_CONTEXT)).catch(() => undefined);
+      if (!acp) {
+        await this.#finalizeFailedOrCompensated({ ...turn, allowCompensation, reviewOutcome: "failed", reason: "acp_relay_unavailable" });
+        return false;
+      }
+      this.#watchWakeSettlement({ ...turn, allowCompensation, turnDone: acp.done });
+    } else this.#watchWakeSettlement({ ...turn, allowCompensation });
+    return true;
+  }
+
   executeWake(input: ExecuteProactiveWakeInput): Promise<ExecuteProactiveWakeOutcome> {
     return input.dedupeExactKey ? this.#exactQueue.enqueue(input.dedupeExactKey, () => this.#executeWake(input)) : this.#executeWake(input);
   }
@@ -671,24 +681,12 @@ export class AssistantProactiveWakeService {
         const allowCompensation = validatePriv
           ? () => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), "after")), BACKGROUND_CONTEXT)
           : undefined;
-        if (!committed.contextOnly) h.resumeIfNotRecovering();
-        if (input.isCritical) {
-          const critSent = await this.#sendLeasedNotification({ recKey: committed.recKey, identity: committed.identity, topicId: reqTopic, notif: { ...notif, notificationId: committed.notificationId, dedupeKey: `situation:${sitId}` } }, BACKGROUND_CONTEXT);
-          if (critSent === "confirmed") this.markWakeNotified(wakeId);
-        }
-        const baseSettle = {
-          recKey: committed.recKey, wakeId, topicId: reqTopic, track, notif,
-          receiptKeys: input.receiptKeys, ruleIds, skipAssistantCard: input.skipAssistantCard, allowCompensation,
-        };
-        if (committed.contextOnly) {
-          const turn = committed.acpRelay && h.onAcpMainBrainRelay
-            ? await Promise.resolve(h.onAcpMainBrainRelay(committed.acpRelay, BACKGROUND_CONTEXT)).catch(() => undefined)
-            : undefined;
-          if (!turn) await this.#finalizeFailedOrCompensated({ ...baseSettle, reviewOutcome: "failed", reason: "acp_relay_unavailable" });
-          else if (committed.submissionId !== undefined) this.#watchWakeSettlement({ ...baseSettle, convId, submissionId: committed.submissionId, turnDone: turn.done });
-        } else if (committed.submissionId !== undefined) {
-          this.#watchWakeSettlement({ ...baseSettle, convId, submissionId: committed.submissionId });
-        }
+        if (committed.submissionId !== undefined) await this.continueOwner({
+          recKey: committed.recKey, wakeId, requestId: `kulo:assistant-wake:${wakeId}`, topicId: reqTopic, track, notif,
+          receiptKeys: input.receiptKeys, ruleIds, skipAssistantCard: input.skipAssistantCard,
+          convId, submissionId: committed.submissionId, contextOnly: committed.contextOnly, acpRelay: committed.acpRelay,
+          urgentIdentity: input.isCritical ? committed.identity : undefined,
+        }, allowCompensation);
         return compact({ status: "woken" as const, topicId: reqTopic, wakeId, deliveredRuleIds: stableWakeId ? ruleIds : undefined });
       });
 
@@ -783,7 +781,7 @@ export class AssistantProactiveWakeService {
           },
           onRecordAttempt: (rec) => { this.#retryWakeAt.delete(rec.key); },
           onRecoveryError: (rec) => { this.#retryWakeAt.set(rec.key, this.#now() + RECOVERY_RETRY_BACKOFF_MS); },
-          onInFlight: (rec) => this.#watchWakeSettlement({ recKey: rec.key, convId: rec.conversationId, submissionId: rec.submissionId as SubmissionId, wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec), receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, skipAssistantCard: rec.skipAssistantCard }),
+          onInFlight: (rec) => this.#watchWakeSettlement({ recKey: rec.key, requestId: rec.requestId, convId: rec.conversationId, submissionId: rec.submissionId as SubmissionId, wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec), receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, skipAssistantCard: rec.skipAssistantCard }),
           onPublishedNotificationPending: async (rec, c = ctx) => {
             const obligationId = resolveDeliveryObligationId(rec), notificationId = rec.notificationId ?? `asst-pub:${obligationId}:${rec.generation}`;
             if (!rec.notificationId) await this.#host.harness.commit(async (tx) => {
@@ -835,12 +833,12 @@ export class AssistantProactiveWakeService {
   }
 
   #watchWakeSettlement(p: {
-    recKey: string; convId: number; submissionId: SubmissionId; wakeId: string; topicId: string;
+    recKey: string; requestId: string; convId: number; submissionId: SubmissionId; wakeId: string; topicId: string;
     track: ProactiveDeliveryTrack; notif: CardNotif; receiptKeys?: readonly string[]; ruleIds: readonly string[];
     turnDone?: Promise<void>; skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
   }) {
     const task = (async () => {
-      const requestId = `kulo:assistant-wake:${p.wakeId}`, waitMs = this.#host.fallbackTimeoutMs ?? FALLBACK_MS;
+      const requestId = p.requestId, waitMs = this.#host.fallbackTimeoutMs ?? FALLBACK_MS;
       let timedOut = false;
       if (p.turnDone) {
         let turnSettled = false, extraPolls = 0;

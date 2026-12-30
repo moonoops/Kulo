@@ -10,6 +10,7 @@ import {
   type HubFixture, type ScriptedReply,
 } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 const count = "@Amia 核实到场人数";
 const budget = "@Neon 按到场人数算午餐费，每份 38 元，另加配送费 18 元。预算 1500 元。";
@@ -37,8 +38,8 @@ function probe(fx: HubFixture, topic: { id: string; conversationId: number }) {
   const state = async () => (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
   const view = () => fx.hub.getTopicView(topic.id, BG);
   const rows = async () => (await view()).messages;
-  const send = (content: string, requestId = randomUUID()) =>
-    fx.hub.deliverClientMessage({ type: "chat.send", content, requestId, topicId: topic.id, whenBusy: "steer" });
+  const send = (content: string, target: { id: string; name: string }, requestId = randomUUID()) =>
+    fx.hub.deliverClientMessage({ type: "chat.send", content, requestId, topicId: topic.id, whenBusy: "steer", ...picked(content, target) });
   const watches = async () => workspaceWatches(await state(), topic.conversationId);
   const calls = () => fx.scripted!.calls.map(c => c.ctx);
   const diagnose = async () => {
@@ -71,14 +72,14 @@ async function start(steps: ((ctx: TranscriptContext) => ScriptedReply | Promise
   ], fallback: "意外的额外回复" });
   const a = await fx.hub.collaboration.saveAgent({ name: "Amia", instructions: "alpha-duty", memory: "alpha-private" });
   const b = await fx.hub.collaboration.saveAgent({ name: "Neon", instructions: "beta-duty", memory: "beta-private" });
-  const c = third && await fx.hub.collaboration.saveAgent({ name: "Cora", instructions: "gamma-duty", memory: "gamma-private" });
+  const c = third ? await fx.hub.collaboration.saveAgent({ name: "Cora", instructions: "gamma-duty", memory: "gamma-private" }) : undefined;
   const topic = await fx.hub.collaboration.saveTopic({ title: "报名", members: [a.id, b.id, ...(c ? [c.id] : [])] });
   const p = probe(fx, topic);
-  await p.send(count);
+  await p.send(count, a);
   await first.promise;
   const requestId = randomUUID();
-  await p.send(budget, requestId);
-  return { ...p, fx, topic, requestId, a, b, release };
+  await p.send(budget, b, requestId);
+  return { ...p, fx, topic, requestId, a, b, c, release };
 }
 
 describe("public group updates resume the original request", () => {
@@ -93,7 +94,7 @@ describe("public group updates resume the original request", () => {
       expect(collectContextTools(f.calls()[1]!)).toContain(tool);
       expect(JSON.parse(receipt(f.calls()[2]!))).toMatchObject({ status: "watching", silent: WORKSPACE_WATCH_SILENT });
       expect(await f.watches()).toMatchObject([{ memberId: f.b.id, sourceEntryId: question.id, note }]);
-      await f.send("@Neon 写签到提示");
+      await f.send("@Neon 写签到提示", f.b);
       const reply = await f.answer(other);
       expect(reply.workspaceSourceMessageId).toBe((await f.rows()).find(row => row.text === "@Neon 写签到提示")?.id);
       expect(shared(f.calls()[3]!).watching).toMatchObject([{ request: budget }]);
@@ -125,7 +126,7 @@ describe("public group updates resume the original request", () => {
       await f.until(async () => (await f.watches()).length === 1
         && !Object.values((await f.state()).workspaceRuns ?? {}).some(r => r.memberId === f.b.id));
       expect((await f.rows()).map(m => m.text)).toEqual([count, budget]);
-      await f.send("@Neon 改按 40 份，不用随实际人数再算。");
+      await f.send("@Neon 改按 40 份，不用随实际人数再算。", f.b);
       await f.answer(done);
       expect(JSON.parse(receipt(f.calls()[4]!))).toMatchObject({ status: "cancelled" });
       expect(await f.watches()).toHaveLength(0);
@@ -165,7 +166,7 @@ describe("public group updates resume the original request", () => {
       !Object.values((await f.state()).workspaceRuns ?? {}).some(r => r.memberId === f.b.id));
     try {
       await waiting(1);
-      await f.send(transport);
+      await f.send(transport, f.b);
       await waiting(2);
     } finally { f.release.resolve(); }
     await f.settled();
@@ -192,13 +193,13 @@ describe("public group updates resume the original request", () => {
     try {
       await f.answer(partial);
       await f.until(async () => !Object.values((await f.state()).workspaceRuns ?? {}).some(r => r.memberId === f.b.id));
-      await f.send(question);
+      await f.send(question, f.c!);
       await f.until(async () => (await f.watches()).length === 2
         && Object.values((await f.state()).workspaceRuns ?? {}).every(r => r.memberId === f.a.id));
       const b = shared(f.calls()[3]!).requests.find(r => r.member === "Neon");
       expect(b).toMatchObject({ request: budget, status: "waiting" });
       expect(JSON.stringify(shared(f.calls()[3]!))).not.toContain(note);
-      await f.send("@Neon 菜单定好了，不用再等人数算预算了。");
+      await f.send("@Neon 菜单定好了，不用再等人数算预算了。", f.b);
       const response = await f.answer(received);
       expect(response.author?.name).toBe("Cora");
       expect(response.workspaceSourceMessageId).toBe((await f.rows()).find(r => r.text === question)?.id);
@@ -220,7 +221,7 @@ describe("public group updates resume the original request", () => {
     }, () => revised]);
     try {
       await f.answer(partial);
-      await f.send("@Neon 改为 40 份，其余条件不变。");
+      await f.send("@Neon 改为 40 份，其余条件不变。", f.b);
       await f.until(async () => f.calls().length === 4);
       f.release.resolve();
       await f.until(async () => (await f.state()).workspaceWakes?.some(w => w.memberId === f.b.id));
@@ -254,7 +255,7 @@ describe("public group updates resume the original request", () => {
     const { stateDir, identityDir, localEnvRoot } = f.fx;
     const restored = await createHubFixture({ config: { stateDir, identityDir, localEnvRoot }, fallback: final });
     const next = probe(restored, f.topic);
-    await expect(next.send(budget, f.requestId)).resolves.toMatchObject({ deduplicated: true });
+    await expect(next.send(budget, f.b, f.requestId)).resolves.toMatchObject({ deduplicated: true });
     await next.answer(final);
     await next.settled();
     expect(next.calls()).toHaveLength(1);

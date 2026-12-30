@@ -162,7 +162,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (msg.id === undefined) return send(res, 202);
     const id = msg.id;
     const reply = (result: unknown) => send(res, 200, { jsonrpc: "2.0", id, result });
-    const fail = (code: number, message: string) => send(res, 200, { jsonrpc: "2.0", id, error: { code, message } });
+    const fail = (code: number, message: string, data?: unknown) => send(res, 200, { jsonrpc: "2.0", id, error: { code, message, data } });
     if (msg.method === "initialize") {
       if (hasAndroid) {
         if (sessions.size >= 64) return send(res, 429);
@@ -186,15 +186,11 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (!isObj(params) || typeof params.name !== "string" || !allowed.has(params.name)) {
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
-    const rawArgs = params.arguments === undefined ? {} : params.arguments;
-    const args = cfg.normalizeArgs ? cfg.normalizeArgs(params.name, rawArgs) : rawArgs;
-    if (!cfg.validateArgs(params.name, args)) {
-      const hint = cfg.invalidArgsHint?.(params.name, args);
-      if (hint) return reply({ isError: true, content: [{ type: "text", text: hint }] });
-      return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
-    }
     const name = params.name;
-    if (name === "kulo_android") {
+    const rawArgs = params.arguments === undefined ? {} : params.arguments;
+    const args = cfg.normalizeArgs ? cfg.normalizeArgs(name, rawArgs) : rawArgs;
+    const valid = cfg.validateArgs(name, args);
+    if (valid && name === "kulo_android") {
       if (typeof session === "string" && !sessions.has(session)) return send(res, 404);
       if (!session && !anonymous) {
         return fail(-32600, "无法确认手机操作所属的会话。请携带初始化返回的 Mcp-Session-Id，或重新启动独立的单客户端运行。");
@@ -208,6 +204,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
     const prepared = trajectory.prepare(name, args);
     if (trajectory.isPreparedBlocked(prepared)) {
       return reply({ isError: true, content: [guardBlock("该动作反复失败。请改换方案、请求协助或报告失败。", "runaway_action_blocked")] });
+    }
+    if (!valid) {
+      const data = { code: "invalid_arguments", tool: name, side_effect: false };
+      trajectory.recordPrepared(prepared, { result: data, failed: true });
+      const hint = cfg.invalidArgsHint?.(name, args);
+      const text = [hint ?? `Invalid ${name} arguments. Check required fields and omit unused options.`, trajectory.takeReminder()].filter(Boolean).join("\n");
+      if (hint) return reply({ isError: true, structuredContent: data, content: [{ type: "text", text }] });
+      return fail(-32602, text, data);
     }
     const respond = (text: string, result: unknown, failed: boolean, isError = false) => {
       trajectory.recordPrepared(prepared, { result, failed });
@@ -521,15 +525,15 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "Always set action. history_recent(limit?) once/chat,history_search(query,cursor?),history_read(ref),recall(query|YYYY-MM-DD range),retain(content,no secrets/health). Max 3-4 calls.", O({
+  kulo_memory: T("kulo_memory", "Set action. history_recent(limit?) once/chat,history_search(query,cursor?),history_read(ref),recall(query|date range),retain(content,no secrets/health). Max 3-4 calls.", O({
     action: E(["recall", "retain", "history_recent", "history_search", "history_read"]),
-    query: { ...S(3000, 0), description: "Nonblank for history_search. Omit for history_recent." },
+    query: { ...S(3000, 0), description: "Nonblank for search." },
     content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
     mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
     ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Kulo-only member_id+assignment_versions. Keep task_id. End on background_running.", O({
+  kulo_dispatch: T("kulo_dispatch", "Kulo-only member_id+assignment_versions. Default now. Keep task_id. End on background_running.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), member_id: S(200), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64),
     task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
@@ -621,10 +625,10 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
 function advertisedSchema(field: SchemaField, name?: string): SchemaField {
   const out = { ...field };
   if (out.type === "string") {
-    delete out.minLength;
+    if (name !== "execute_at") delete out.minLength;
     if (!["code", "content", "ref", "text"].includes(name ?? "")) delete out.maxLength;
   }
-  if (out.minimum === 0 || out.minimum === 1) delete out.minimum;
+  if (name !== "repeat_every_seconds" && (out.minimum === 0 || out.minimum === 1)) delete out.minimum;
   if (out.required?.length === 0) delete out.required;
   if (out.maximum === Number.MAX_SAFE_INTEGER) delete out.maximum;
   if (out.items) out.items = advertisedSchema(out.items);
@@ -646,14 +650,13 @@ export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
     return { ...tool, inputSchema, annotations };
   });
 
-/** Apply the same page ceiling before both ACP permission checks and MCP dispatch.
- * Only a requested page size may shrink. All other fields still pass the strict schema. */
+/** Use the same first-page and size conventions for ACP permission checks and MCP dispatch. */
 export function normalizeMainBrainMemoryArgs(name: string, args: unknown): unknown {
-  if (name === "kulo_memory" && isObj(args) && args.action === "history_search"
-    && typeof args.limit === "number" && Number.isSafeInteger(args.limit) && args.limit > 20) {
-    return { ...args, limit: 20 };
-  }
-  return args;
+  if (name !== "kulo_memory" || !isObj(args) || args.action !== "history_search") return args;
+  const page = { ...args };
+  if (page.cursor === "") delete page.cursor;
+  if (typeof page.limit === "number" && Number.isSafeInteger(page.limit) && page.limit > 20) page.limit = 20;
+  return page;
 }
 
 // An ACP denial ends some clients' turns. A recognized read-only input mistake can

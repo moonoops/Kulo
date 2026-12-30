@@ -9,6 +9,7 @@ import { workspaceCandidates } from "../packages/hub/src/workspace-executor.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { allToolResultsText, createHubFixture, extractSystemText, reportTurn, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { waitFor, writeTree } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 const models = [{ id: "test-model" }, { id: "coder-api" }, { id: "designer-api" }];
 const assistant = { defaultProvider: "openai", defaultModel: "coder-api", thinkingLevel: "off" as const };
@@ -65,9 +66,11 @@ describe("member dispatch from an actual chat turn", () => {
     const { fx, coder, topic, choose } = await setup();
     const delegated = ["root", "delegate", "autonomous"].includes(route);
     const tid = route === "direct" ? coder.topicId : ["group", "delegate"].includes(route) ? topic.id : "root";
-    const text = (route === "group" ? "@Coder " : route === "root" ? "让 Coder " : route === "delegate" ? "@Kulo 让 @Coder " : "") + "比较两版设置流程，写一份报告";
+    const text = (route === "group" ? "@Coder " : route === "root" ? "让 Coder " : route === "delegate" ? "@Kulo 让 Coder " : "") + "比较两版设置流程，写一份报告";
+    const selection = route === "group" ? picked(text, coder) : route === "delegate" ? picked(text, mainMember) : {};
+    const opts = { topicId: tid, requestId: "send1", ...selection };
     if (route === "autonomous") choose(coder.id);
-    await fx.hub.sendUserMessage(text, { topicId: tid, requestId: "send1" }, BG);
+    await fx.hub.sendUserMessage(text, opts, BG);
     const t = await sent(fx, tid);
     expect(t.memberExecution).toMatchObject({ memberId: coder.id, authorId: delegated ? "kulo" : coder.id, mode: delegated ? "delegated" : "self" });
     expect(t.originTopicId).toBe(tid);
@@ -86,7 +89,7 @@ describe("member dispatch from an actual chat turn", () => {
     expect(answers).toHaveLength(1);
     expect(answers[0]?.author?.id).toBe(delegated ? "kulo" : coder.id);
     expect(fx.scripted!.calls.filter(c => c.role === "orchestrator").at(-1)?.modelId).toBe(delegated ? "test-model" : "coder-api");
-    await fx.hub.sendUserMessage(text, { topicId: tid, requestId: "send1" }, BG);
+    await fx.hub.sendUserMessage(text, opts, BG);
     expect(await jobs(fx)).toHaveLength(1);
   });
 

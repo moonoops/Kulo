@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { compile } from "@earendil-works/pi-schema";
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import type * as P from "@kulo/protocol";
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
@@ -10,13 +11,39 @@ import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { callMcpJsonRpc, createFakeAcpPipe } from "./helpers/acp-harness.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { contentText, createHubFixture } from "./helpers/hub-harness.js";
 import { registerCleanup, stubEnv, waitFor } from "./helpers/temp-env.js";
 
 const requested = "fixture-astra";
 const command = { goal: "Inspect synthetic module", member_id: "member-check", target_device: "local", inline_wait_ms: 0 };
 
 afterEach(() => vi.restoreAllMocks());
+
+it("distinguishes immediate and scheduled dispatch without accepting placeholder schedule fields", async () => {
+  const dispatchTicket = vi.fn(async () => ({ id: "T-1" }));
+  const ext = createOrchestratorToolsExtension({ dispatchTicket } as unknown as OrchestratorController, []);
+  const tool = ext.tools!.find(t => t.name === "kulo_dispatch")!;
+  const valid = compile(tool.parameters).check;
+  const base = { command_id: "schedule", title: "Verify", goal: "Check", scope: "sample" };
+  const execute_at = "2030-01-01T09:00:00+08:00";
+  const invoke = (args: object) => tool.execute(args as never, { callId: "test", conversationId: 1, taskId: 1 } as never, BG);
+  for (const extra of [{ execute_at: "" }, { repeat_every_seconds: 0 }, { execute_at, repeat_every_seconds: 1.5 }]) {
+    const args = { ...base, ...extra };
+    expect(valid(args), JSON.stringify(extra)).toBe(false);
+    const error = await invoke(args);
+    expect(error.isError).toBe(true);
+    expect(JSON.parse(contentText(error.output)).details.path).toBe(extra.execute_at === "" ? "/execute_at" : "/repeat_every_seconds");
+  }
+  expect(dispatchTicket).not.toHaveBeenCalled();
+  for (const args of [base, { ...base, execute_at }, { ...base, execute_at, repeat_every_seconds: 1 }]) {
+    expect(valid(args)).toBe(true);
+    await invoke(args);
+    expect(dispatchTicket).toHaveBeenLastCalledWith(expect.objectContaining({
+      executeAt: "execute_at" in args ? args.execute_at : undefined,
+      repeatEverySeconds: "repeat_every_seconds" in args ? args.repeat_every_seconds : undefined,
+    }), BG);
+  }
+});
 
 it("rejects stale direct built-in dispatch calls without accidentally creating self work", async () => {
   const dispatchTicket = vi.fn(async () => ({ id: "T-1" }));

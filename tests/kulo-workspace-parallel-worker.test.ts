@@ -9,6 +9,7 @@ import { hasOpenWorkspaceWork } from "../packages/hub/src/workspace-ticket-sourc
 import { workspaceWatches } from "../packages/hub/src/workspace-watch.js";
 import { allToolResultsText, createHubFixture, extractSystemText, lastUserText, reportTurn, toolTurn } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 describe("parallel group member work", () => {
   it("keeps the worker's owner, grant and final answer on B's request while A is still thinking", async () => {
@@ -36,9 +37,10 @@ describe("parallel group member work", () => {
       answers: (await rows()).map(m => [m.author?.name, m.text]),
     });
     try {
-      await hub.sendUserMessage("@Amia 核对外出人数", { topicId: topic.id, requestId: "count" }, BG);
+      const count = "@Amia 核对外出人数", compare = "@Neon 核对两版布局";
+      await hub.sendUserMessage(count, { topicId: topic.id, requestId: "count", ...picked(count, a) }, BG);
       await started.promise;
-      await hub.sendUserMessage("@Neon 核对两版布局", { topicId: topic.id, requestId: "compare" }, BG);
+      await hub.sendUserMessage(compare, { topicId: topic.id, requestId: "compare", ...picked(compare, b) }, BG);
       const final = await waitFor(async () => (await rows()).find(m => m.text === "布局复核完毕"),
         { timeoutMs: 6000, diagnose: diagnostic });
       const groupSource = (await rows()).find(m => m.requestId === "compare")!;
@@ -108,9 +110,10 @@ describe("parallel group member work", () => {
       answers: (await rows()).map(m => [m.author?.name, m.text]),
     });
     try {
-      await hub.sendUserMessage("@Amia 整理一下名单", { topicId: topic.id, requestId: "first" }, BG);
+      const first = "@Amia 整理一下名单", second = "@Kulo 让 Coder 看一下布局，你跟进。";
+      await hub.sendUserMessage(first, { topicId: topic.id, requestId: "first", ...picked(first, a) }, BG);
       await started.promise;
-      await hub.sendUserMessage("@Kulo 让 @Coder 看一下布局，你跟进。", { topicId: topic.id, requestId: "second" }, BG);
+      await hub.sendUserMessage(second, { topicId: topic.id, requestId: "second", ...picked(second, mainMember) }, BG);
       const ask = await waitFor(async () => (await rows()).find(m => m.author?.id === c.id && m.text.includes(question)),
         { timeoutMs: 6000, diagnose: diagnostic });
       const request = (await rows()).find(m => m.requestId === "second")!;
@@ -158,7 +161,8 @@ describe("parallel group member work", () => {
     const a = await hub.collaboration.saveAgent({ name: "Amia", memory: "", instructions: "" });
     const b = await hub.collaboration.saveAgent({ name: "Neon", memory: "", instructions: "" });
     const topic = await hub.collaboration.saveTopic({ title: "会议", members: [a.id, b.id] });
-    const send = (text: string, requestId: string) => hub.sendUserMessage(text, { topicId: topic.id, requestId }, BG);
+    const send = (text: string, target: typeof a, requestId: string) =>
+      hub.sendUserMessage(text, { topicId: topic.id, requestId, ...picked(text, target) }, BG);
     const state = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!;
     const rows = async () => (await hub.getTopicView(topic.id, BG)).messages;
     const diagnostic = async () => ({
@@ -168,14 +172,14 @@ describe("parallel group member work", () => {
     });
     const until = <T>(check: () => Promise<T>) => waitFor(check, { timeoutMs: 7000, diagnose: diagnostic });
     try {
-      await send(source, "count");
+      await send(source, a, "count");
       await until(async () => (await rows()).some(m => m.text === "正在核对人数") && !Object.keys((await state()).workspaceRuns ?? {}).length);
-      await send("@Neon 要几辆十二座的车", "cars");
+      await send("@Neon 要几辆十二座的车", b, "cars");
       await until(async () => (await rows()).some(m => m.text === "先备好车辆") && !Object.keys((await state()).workspaceRuns ?? {}).length);
       expect(observed).toMatchObject({ member: "Amia", request: source, status: "running", cursor: expect.any(Number) });
       expect(workspaceWatches(await state(), topic.conversationId)).toMatchObject([{ memberId: b.id, ref: observed!.ref }]);
       if (action === "cancel watch") {
-        await send("@Neon 不用等人数了，先按四辆", "correction");
+        await send("@Neon 不用等人数了，先按四辆", b, "correction");
         await until(async () => (await rows()).some(m => m.text === "就按四辆车" && m.author?.id === b.id));
         expect(workspaceWatches(await state(), topic.conversationId)).toHaveLength(0);
       } else if (action === "stop worker") {

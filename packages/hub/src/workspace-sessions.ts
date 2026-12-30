@@ -348,12 +348,12 @@ export class WorkspaceSessions {
       const st = await tx.doc(KuloStateDoc);
       const t = st.topics?.[d.topicId];
       if (!t?.collaboration || t.collaboration.kind === "direct" || t.conversationId !== d.conversationId) return "";
-      // The primary already has ordinary transcript history. Add only when
-      // there are separately published contributions or active requests.
-      if (!Object.values(st.workspaceLanes ?? {}).some(l => l.groupCid === d.conversationId)
+      // An automatic selection has a public snapshot at receipt time. Other
+      // primary turns only need this for parallel contributions or open work.
+      if (!d.passages && !Object.values(st.workspaceLanes ?? {}).some(l => l.groupCid === d.conversationId)
         && !Object.values(st.tickets).some(t => t.originConversationId === d.conversationId)
         && !st.workspaceWatches?.[String(d.conversationId)]?.watching.length) return "";
-      return groupContext(tx, st, d.conversationId, member.id, d.projectScope ?? null, this.#red, d.workspaceReceivedId);
+      return groupContext(tx, st, d.conversationId, member.id, d.projectScope ?? null, this.#red, d.workspaceReceivedId, undefined, d.passages);
     }, ctx);
   }
 

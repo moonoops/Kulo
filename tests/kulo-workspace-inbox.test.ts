@@ -10,19 +10,45 @@ import { groupContext } from "../packages/hub/src/workspace-publication.js";
 import { configureFauxBackground, createHubFixture, lastUserText } from "./helpers/hub-harness.js";
 import { connectHubWs } from "./helpers/net-ws-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 async function group() {
   const fixture = await createHubFixture({ fallback: "ok" });
   const { hub } = fixture;
   const agent = await hub.collaboration.saveAgent({ name: "Neon", avatar: "game", instructions: "help", memory: "" });
   const topic = await hub.collaboration.saveTopic({ title: "Test", members: ["kulo", agent.id] });
-  const message = (content: string) => ({ type: "chat.send" as const, topicId: topic.id, content, requestId: randomUUID() });
+  const message = (content: string, target?: typeof mainMember) => ({
+    type: "chat.send" as const, topicId: topic.id, content, requestId: randomUUID(), ...(target && picked(content, target)),
+  });
   const view = () => hub.getTopicView(topic.id, BG);
   const router = vi.spyOn(hub.ambientModel, "completeDedicatedBackgroundJson");
   return { ...fixture, topic, agent, message, view, router };
 }
 
 describe("durable group inbox", () => {
+  it("routes typed @Neon normally and preserves only the explicitly picked @Neon on replay and in history", async () => {
+    const { hub, topic, agent, message, view, router } = await group();
+    const text = "@Neon 请说";
+    const typed = message(text), selected = message(text, agent);
+    router.mockResolvedValue('{"id":"kulo"}');
+    const ack = await hub.deliverClientMessage(typed);
+    await waitFor(async () => (await view()).messages[1]?.author?.id === "kulo");
+    await expect(hub.deliverClientMessage({ ...selected, requestId: typed.requestId }))
+      .rejects.toMatchObject({ code: "request_intent_conflict" });
+    expect(await hub.deliverClientMessage(typed)).toMatchObject({ ...ack, deduplicated: true });
+    const next = await hub.deliverClientMessage(selected);
+    expect(await hub.deliverClientMessage(selected)).toMatchObject({ ...next, deduplicated: true });
+    const last = await waitFor(async () => (await view()).messages[3]);
+    expect(router).toHaveBeenCalledOnce();
+    expect(JSON.parse(router.mock.calls[0]![0].userContent).message).toBe(text);
+    const history = await hub.getTopicHistory(topic.id, last.id + 1);
+    expect(history.messages).toMatchObject([
+      { text, requestId: typed.requestId }, { author: { id: "kulo" } },
+      { text, requestId: selected.requestId, workspaceMentions: selected.workspaceMentions }, { author: { id: agent.id } },
+    ]);
+    expect(history.messages[0]?.workspaceMentions).toBeUndefined();
+  });
+
   it("routes an unmentioned group check to both members once, linked to the same visible message", async () => {
     const { hub, agent, message, view, router, scripted, topic } = await group();
     const m = message("我改好了，看看大家能听到不");
@@ -75,11 +101,13 @@ describe("durable group inbox", () => {
       expect(ack).toMatchObject({ delivery: "accepted" });
       expect(await hub.deliverClientMessage(m)).toMatchObject({ ...ack, deduplicated: true });
       await expect(hub.deliverClientMessage({ ...m, content: "different" })).rejects.toMatchObject({ code: "request_intent_conflict" });
-      await hub.deliverClientMessage(message("@Kulo 接下来请你说"));
+      const selected = message("@Kulo 接下来请你说", mainMember);
+      await hub.deliverClientMessage(selected);
       const v = await view();
       expect(v.live.busy).toBe(true);
       expect(v.messages.map(x => x.text)).toEqual([m.content, "@Kulo 接下来请你说"]);
       expect(v.messages[0]).toMatchObject({ requestId: m.requestId, role: "user" });
+      expect(v.messages[1]?.workspaceMentions).toEqual(selected.workspaceMentions);
       expect(v.messages[0]!.id).toBeGreaterThan(0);
       expect(router).toHaveBeenCalledOnce();
     } finally {
@@ -98,7 +126,7 @@ describe("durable group inbox", () => {
   });
 
   it("cancels selection, fences stale stops and ignores late results without losing later messages", async () => {
-    const { hub, topic, message, view, router } = await group();
+    const { hub, topic, agent, message, view, router } = await group();
     const release = createGate();
     router.mockImplementation(async () => { await release.promise; return '{"id":"kulo"}'; });
     try {
@@ -109,7 +137,7 @@ describe("durable group inbox", () => {
       const stop = { type: "chat.abort" as const, topicId: topic.id, requestId: randomUUID(), expectedWorkspaceTurnId: turn };
       await expect(hub.deliverClientMessage({ ...stop, expectedWorkspaceTurnId: "obsolete" })).rejects.toMatchObject({ code: "workspace_turn_changed" });
       expect(signal.aborted).toBe(false);
-      await hub.deliverClientMessage(message("@Neon 请说"));
+      await hub.deliverClientMessage(message("@Neon 请说", agent));
       await hub.deliverClientMessage(stop);
       expect(signal.aborted).toBe(true);
       expect(await hub.deliverClientMessage(stop)).toMatchObject({ deduplicated: true });
@@ -197,11 +225,13 @@ describe("durable group inbox", () => {
 
   it.each([1, 2])("recovers a pending receipt after restart and admits each of %i selected members once", async count => {
     const { hub, topic, agent, message, router, close, stateDir, identityDir, localEnvRoot } = await group();
-    const m = message("重启时仍在分拣");
+    const m = message("手打 @Neon 和 @所有人，重启时仍在分拣");
+    const selected = message("@Neon 帮我看看 @Kulo 这个名字", agent);
     const release = createGate();
     router.mockImplementation(async () => { await release.promise; return '{"id":"kulo"}'; });
     const ack = await hub.deliverClientMessage(m);
     const signal = await waitFor(() => router.mock.calls[0]?.[0].signal);
+    const queued = await hub.deliverClientMessage(selected);
     await close();
     release.resolve();
     expect(signal.aborted).toBe(true);
@@ -211,9 +241,14 @@ describe("durable group inbox", () => {
     try {
       const next = await createHubFixture({ fallback: "ok", config: { stateDir, identityDir, localEnvRoot } });
       const view = () => next.hub.getTopicView(topic.id, BG);
-      await waitFor(async () => (await view()).messages.length === count + 1, 4000);
+      await waitFor(async () => (await view()).messages.length === count + 3, 4000);
       expect(await next.hub.deliverClientMessage(m)).toMatchObject({ ...ack, deduplicated: true });
-      expect((await view()).messages.map(m => m.author?.id)).toEqual([undefined, ...recipients]);
+      expect(await next.hub.deliverClientMessage(selected)).toMatchObject({ ...queued, deduplicated: true });
+      const rows = (await view()).messages;
+      expect(rows.map(m => m.author?.id)).toEqual([undefined, undefined, ...recipients, agent.id]);
+      expect(rows[0]?.workspaceMentions).toBeUndefined();
+      expect(rows[1]?.workspaceMentions).toEqual(selected.workspaceMentions);
+      expect(rows.at(-1)?.workspaceSourceMessageId).toEqual(rows[1]?.id);
       expect(recovered.mock.calls.filter(([p]) => p.diagnosticPurpose === "group_routing")).toHaveLength(1);
       expect((await next.hub.harness.snapshot(KuloStateDoc, BG))?.workspaceInbox?.[String(topic.conversationId)]).toBeUndefined();
     } finally { recovered.mockRestore(); }
@@ -249,7 +284,7 @@ describe("durable group inbox", () => {
   it("keeps a disabled router separate from a model decision and retires controls for the previous turn", async () => {
     const { hub, topic, message, view, stateDir } = await group();
     await hub.ambientModel.configure({ mode: "off" });
-    await hub.deliverClientMessage(message("@Kulo 说一句"));
+    await hub.deliverClientMessage(message("@Kulo 说一句", mainMember));
     await waitFor(async () => (await view()).messages.at(-1)?.role === "assistant");
     const turn = (await view()).live.workspaceTurnId;
     expect(turn).toBeTruthy();

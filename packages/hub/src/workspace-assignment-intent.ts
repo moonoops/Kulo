@@ -1,16 +1,14 @@
-import { workspaceMentionSource, type WorkspaceAuthor } from "@kulo/protocol";
-import { unquotedText } from "./agent-routing.js";
+import { workspaceMentionSource, type WorkspaceAuthor, type WorkspaceMention } from "@kulo/protocol";
 import { ProjectError } from "./projects.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
 import { preferenceInstruction } from "./memory-preference-language.js";
 
 type Person = Pick<WorkspaceAuthor, "id" | "name">;
-export type WorkspaceMention = Person & { start: number; end: number };
+export type { WorkspaceMention };
 export type WorkspaceReference = { workspaceMentions?: WorkspaceMention[]; expectedWorkspaceRevision?: number };
 type Action = "assign" | "exclude";
 export type WorkspaceDirective = Person & { action: Action };
 type Token = Person & { start: number; end: number; at: boolean };
-const allNames = ["all", "所有人", "全体成员", "全员"];
 export const greetingOnly = (s: string) =>
   /^(?:早(?:安|上好)?|午安|晚上好|你好|您好|嗨|哈[喽啰]|hello|hi|good (?:morning|afternoon|evening))[呀啊哦~～。！!.,，\s]*$/iu.test(s.trim());
 export const memberName = (s: string) => s.normalize("NFKC").toLowerCase();
@@ -19,46 +17,65 @@ export function changedSelection(): never {
   throw new ProjectError(409, "workspace_mention_changed", "成员或点名内容已经改变，请核对后重新点名。");
 }
 
-// Apply this only to a user's own text. Quoted replies, attachments, UI context,
-// and tool/model output are never part of the command, even for short names.
-function commandSource(raw: string, names: Person[]) {
-  const unquoted = workspaceMentionSource(raw.normalize("NFKC"));
-  return /^@[\p{L}\p{N}_-]+$/u.test(unquoted.trim()) ? unquoted :
-    unquotedText(unquoted, names.map(m => ({ text: m.name })));
+// Validate each selected occurrence against the current identity and the
+// unmodified wire text. Never derive an ID by looking up a pasted name.
+function selections(raw: string, names: Person[], refs: readonly WorkspaceMention[]) {
+  if (!Array.isArray(refs) || refs.length > 64) changedSelection();
+  const mentions: WorkspaceMention[] = [];
+  const tokens: Token[] = [];
+  let cursor = 0, normalized = 0;
+  for (const ref of refs) {
+    const member = ref && names.find(m => m.id === ref.id);
+    if (!member || !member.id || member.id === "*" || member.id.startsWith("outside:") ||
+        typeof ref.name !== "string" || memberName(ref.name) !== memberName(member.name) ||
+        !Number.isSafeInteger(ref.start) || !Number.isSafeInteger(ref.end) ||
+        ref.start < cursor || ref.end <= ref.start + 1 || ref.end > raw.length) changedSelection();
+    const { id, name } = member;
+    const label = raw.slice(ref.start, ref.end).normalize("NFKC");
+    if (memberName(label) !== "@" + memberName(name) && !(id === "kulo" && memberName(label) === "@kulo")) changedSelection();
+    mentions.push({ id, name, start: ref.start, end: ref.end });
+    // Assignment parsing works in normalized text. The original offsets
+    // above are the only offsets that go back to the conversation.
+    const start = normalized + raw.slice(cursor, ref.start).normalize("NFKC").length;
+    normalized = start + label.length;
+    tokens.push({ id, name, start, end: normalized, at: true });
+    cursor = ref.end;
+  }
+  return { mentions, tokens };
 }
 
-function tokensOf(src: string, names: Person[], strict: boolean) {
+// Natural-language delegation ("让 Coder 做") remains separate from addressing.
+// Neither a literal @name nor a selected label can become a second, bare name.
+function addPlainNames(src: string, names: Person[], tokens: Token[]) {
   const byName = new Map<string, Person[]>();
   const add = (label: string, m: Person) => {
     const key = memberName(label);
     if (!key) return;
     const found = byName.get(key) ?? [];
-    if (!found.some(v => v.id === m.id)) byName.set(key, [...found, m]);
+    if (!found.some(v => v.id === m.id)) found.push(m);
+    byName.set(key, found);
   };
   for (const m of names) {
     add(m.name, m);
     if (m.id === "kulo") add("Kulo", m);
   }
-  for (const name of allNames) add(name, { name, id: "*" });
   const keys = [...byName.keys()].sort((a, b) => b.length - a.length);
+  if (!keys.length) return;
   const pattern = keys.map(key => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const matches = new RegExp(`(?<![\\w.+-])@(?:${pattern})?|(?:${pattern})`, "giu");
-  const tokens: Token[] = [];
-  for (const m of src.matchAll(matches)) {
-    const raw = m[0], at = raw.startsWith("@"), key = memberName(at ? raw.slice(1) : raw);
-    const start = m.index, end = start + raw.length;
-    const prev = src[start - 1] ?? "", next = src[end] ?? "";
-    if (!at && (/[\w@-]/.test(prev) && /^\w/.test(key))) continue;
-    if (!key || (/\w$/.test(key) && /[\w-]/.test(next))) {
-      if (at && strict && (key || /[\p{L}\p{N}_]/u.test(next))) needSelection("未找到点名的成员，请从当前名单选择。");
-      continue;
-    }
+  const selected = tokens.slice();
+  for (const match of src.matchAll(new RegExp(pattern, "giu"))) {
+    const start = match.index, end = start + match[0].length;
+    const key = memberName(match[0]), prev = src[start - 1] ?? "";
+    if (prev === "@" || (/[\w-]/.test(prev) && /^\w/.test(key)) ||
+        (/\w$/.test(key) && /[\w-]/.test(src[end] ?? "")) ||
+        selected.some(m => start < m.end && end > m.start)) continue;
     const hits = byName.get(key);
-    if (!hits?.length || (!at && hits[0]?.id === "*")) continue;
+    if (!hits?.length) continue;
     if (hits.length !== 1) needSelection("名称对应多位成员，请先核对名称。");
-    tokens.push({ ...hits[0]!, start, end, at });
+    const { id, name } = hits[0]!;
+    tokens.push({ id, name, start, end, at: false });
   }
-  return tokens;
+  tokens.sort((a, b) => a.start - b.start);
 }
 
 const targetVerb = /(?:(?:安排|让|转交给?|转给|交(?:给|由)|给|指定|找|叫|委托给?|委派给?|指派给?|派给|换成|改由|改成|由|请|请使?用|让你用)(?:\s*成员)?|\b(?:ask|have|assign(?:\s+to)?|delegate(?:\s+to)?|use|send\s+to|give\s+to))\s*$/iu;
@@ -135,24 +152,10 @@ function classify(src: string, tokens: Token[]) {
   return { directives, roles, changing, rule, revoking, revokeAll, opinions, asks, missing, sequential, voidCommand: reported, selfOnly: self.test(src) };
 }
 
-export function readWorkspaceRequest(raw: string, names: Person[], strict = true) {
-  const text = commandSource(raw, names);
-  const tokens = tokensOf(text, names, strict);
-  const mentions = tokens.filter(t => t.at).map(({ id, name, start, end }) => {
-    // Client ranges use UTF-16 offsets in the displayed message, including @.
-    if (raw.slice(start, end).normalize("NFKC") === text.slice(start, end)) return { id, name, start, end };
-    const offset = [...raw.matchAll(/[@＠]/g)].find(m => raw.slice(0, m.index).normalize("NFKC").length === start)?.index;
-    if (offset === undefined) return { id, name, start, end };
-    let stop = offset + 1;
-    // A final combining mark can change the name without changing its length.
-    const label = text.slice(start, end);
-    while (stop < raw.length) {
-      const prefix = raw.slice(offset, stop).normalize("NFKC");
-      if (prefix === label || prefix.length > label.length) break;
-      stop++;
-    }
-    return { id, name, start: offset, end: stop };
-  });
+export function readWorkspaceRequest(raw: string, names: Person[], refs: readonly WorkspaceMention[] = []) {
+  const { mentions, tokens } = selections(raw, names, refs);
+  const text = workspaceMentionSource(raw.normalize("NFKC"));
+  addPlainNames(text, names, tokens);
   const memoryTarget = isMemberMemoryRequest(text);
   const decision = classify(text, memoryTarget ? [] : tokens);
   const first = tokens[0];
@@ -169,15 +172,3 @@ export function readWorkspaceRequest(raw: string, names: Person[], strict = true
     voidCommand: decision.voidCommand || (!text.trim() && !!raw.trim()) };
 }
 export type WorkspaceRequest = ReturnType<typeof readWorkspaceRequest>;
-
-export function verifyWorkspaceReferences(ref: WorkspaceReference, revision: number, parsed: WorkspaceRequest) {
-  if (ref.expectedWorkspaceRevision !== undefined && ref.expectedWorkspaceRevision !== revision) changedSelection();
-  const mentions = ref.workspaceMentions;
-  if (mentions === undefined) return;
-  if (!Array.isArray(mentions) || mentions.length > 64) changedSelection();
-  for (const m of mentions) {
-    if (!m || typeof m.name !== "string" || m.id === "*" || !parsed.mentions.some(actual =>
-      actual.id === m.id && memberName(actual.name) === memberName(m.name) && actual.start === m.start && actual.end === m.end,
-    )) changedSelection();
-  }
-}

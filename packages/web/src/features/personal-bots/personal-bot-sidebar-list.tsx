@@ -8,7 +8,7 @@ import { personalBotDisplayName, personalBotStatusText } from "./personal-bot-ca
 import { PersonalBotIdentityPopover } from "./personal-bot-identity-editor";
 import "./personal-bots.css";
 
-function PersonalBotSidebarRow({
+export function PersonalBotSidebarRow({
   bot,
   selected,
   connected,
@@ -81,37 +81,5 @@ function PersonalBotSidebarRow({
         </div>
       )}
     </div>
-  );
-}
-
-export function PersonalBotSidebarList({
-  bots,
-  selectedBotId,
-  connected = true,
-  onSelectBot,
-  onUpdateBot,
-}: {
-  bots: readonly P.PersonalBridgeAccountView[];
-  selectedBotId: string | null;
-  connected?: boolean;
-  onSelectBot: (accountId: string) => void;
-  onUpdateBot?: (accountId: string, patch: { displayName?: string; avatarUrl?: string }) => Promise<unknown>;
-}) {
-  const { t } = useI18n();
-  if (!bots.length) return null;
-
-  return (
-    <nav className="kulo-personal-bot-sidebar shrink-0" aria-label={t("第三方 Personal Agent", "Personal Agents")}>
-      {bots.map((bot) => (
-        <PersonalBotSidebarRow
-          key={bot.accountId}
-          bot={bot}
-          selected={selectedBotId === bot.accountId}
-          connected={connected}
-          onSelect={() => onSelectBot(bot.accountId)}
-          onUpdateBot={onUpdateBot}
-        />
-      ))}
-    </nav>
   );
 }

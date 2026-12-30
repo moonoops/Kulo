@@ -95,7 +95,7 @@ const reply = (id: number, createdAt = id * 10) => ({ ...msg(id), role: "assista
 const activity = (id: number, busy = false) => ({ busy, queuedCount: 0, lastAssistantMessageId: id, lastAssistantMessageAt: id * 10 });
 const drawTopics = (viewing = true, selected?: string) => renderH(() => {
   const hub = useKuloHubConnection();
-  return useTopicActivity(hub, hub.topics, selected ?? hub.activeTopicId, viewing);
+  return useTopicActivity(hub, hub.topics, selected ?? hub.activeTopicId, viewing).states;
 });
 
 const notice = (topicId: string, messageAt: number, kind = "reply_completed") => F("notification", {
@@ -475,6 +475,67 @@ it("keeps the focused conversation quiet if a previous Hub reports a tool step a
   eq(ofT(ws, "topic.read"), []);
 });
 
+it("clears the list and Dock together for a visible reply while busy, retries a failed read and keeps the next reply", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  const setBadge = vi.fn(async (_count: number) => {});
+  Object.assign(window, { kuloDesktop: { preferences: { get: async () => ({ backgroundRunning: true }) }, setBadge } });
+  const draw = (viewing = true) => renderH(() => {
+    const hub = useKuloHubConnection();
+    const { states, localReadAt, deferredTopicId } = useTopicActivity(hub, hub.topics, hub.activeTopicId, viewing);
+    useKuloNotifications(hub, { agentName: "Kulo", onOpenTopic: vi.fn(), localReadAt, deferredTopicId });
+    return states.root;
+  });
+  const badge = () => setBadge.mock.calls.at(-1)?.[0] ?? 0;
+  ws.rx(vs(0, "root", { topicReadAt: {}, messages: [msg(1)], topicActivities: { root: activity(0, true) } }));
+  draw(); await adv(0); draw();
+  eq(ofT(ws, "topic.read"), []);
+  ws.rx(F("topic_activity", { topicId: "root", activity: activity(2, true) }));
+  expect(draw()?.unread).toBe(false);
+  await adv(0);
+  expect(badge()).toBe(0);
+  eq(ofT(ws, "topic.read"), []);
+  ws.rx(F("messages", { topicId: "root", selectionVersion: 0, messages: [msg(1), reply(2)] }));
+  expect(draw()).toMatchObject({ running: true, unread: false });
+  ws.rx(notice("root", 20));
+  await adv(0); draw();
+  expect(badge()).toBe(0);
+  const first = ofT(ws, "topic.read")[0]!;
+  expect(first).toMatchObject({ readAt: 20, requestId: expect.any(String) });
+  ws.rx(F("error", { action: first.type, requestId: first.requestId, retryable: true, message: "write failed" }));
+  draw(false); await adv(2500);
+  eq(ofT(ws, "topic.read").map(m => m.readAt), [20, 20]);
+  ws.rx(F("topic_activity", { topicId: "root", activity: activity(3) }), F("read_cursors", { topicReadAt: { root: 20 } }));
+  expect(draw(false)?.unread).toBe(true);
+  await adv(0);
+  expect(badge()).toBe(1);
+  ws.rx(F("read_cursors", { topicReadAt: { root: 30 } }));
+  expect(draw(false)?.unread).toBe(false);
+  await adv(16000);
+  expect(badge()).toBe(0);
+  expect(ofT(ws, "topic.read")).toHaveLength(2);
+});
+
+it("does not replay a read or a late activity into a replaced conversation or restored database", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  ws.rx(vs(0, "root", { topicReadAt: { A: 100 }, messages: [reply(1)], topicActivities: { root: activity(1) } }));
+  drawTopics();
+  const request = ofT(ws, "topic.read")[0]!;
+  ws.rx(F("error", { action: "topic.read", requestId: request.requestId, retryable: true, message: "write failed" }));
+  ws.rx(F("topics", { topics: topics.map(t => t.id === "root" ? { ...t, conversationId: 42 } : t) }),
+    F("topic_activity", { topicId: "root", conversationId: 0, activity: activity(1) }));
+  drawTopics(false);
+  expect(ren().topicActivities.root).toBeUndefined();
+  await adv(3000);
+  expect(ofT(ws, "topic.read")).toHaveLength(1);
+  const next = await reconn(ws, 1);
+  next.rx(vs(0, "root", { deliveryIdentity: { hubId: "t", principalId: "l", generation: "restored" }, topicReadAt: { A: 3 } }));
+  drawTopics(false);
+  expect(ren().topicReadAt?.A).toBe(3);
+  expect(ofT(next, "topic.read")).toEqual([]);
+});
+
 it("publishes only rendered, focused, selected replies and consumes remote reads without hiding the next one", async () => {
   const ws = await mount();
   let focused = false;
@@ -496,7 +557,7 @@ it("publishes only rendered, focused, selected replies and consumes remote reads
   ws.rx(F("messages", { topicId: "root", selectionVersion: 0, messages: [reply(3)] }));
   expect(drawTopics().root?.unread).toBe(false);
   drawTopics();
-  eq(ofT(ws, "topic.read"), [20, 30].map((readAt) => ({ type: "topic.read", topicId: "root", readAt })));
+  expect(ofT(ws, "topic.read")).toMatchObject([20, 30].map((readAt) => ({ type: "topic.read", topicId: "root", readAt })));
   sel("B");
   ws.rx(F("topic_activity", { topicId: "root", activity: activity(4) }));
   expect(drawTopics().root?.unread).toBe(true);
@@ -521,7 +582,7 @@ it("advances the speech cursor only through displayed rows while work continues"
   const scroller = { current: el as unknown as HTMLElement };
   const draw = () => renderH(() => {
     const hub = useKuloHubConnection();
-    return useTopicActivity(hub, hub.topics, hub.activeTopicId, true, scroller);
+    return useTopicActivity(hub, hub.topics, hub.activeTopicId, true, scroller).states;
   });
   draw();
   expect(draw().root?.unread).toBe(true);
@@ -530,6 +591,31 @@ it("advances the speech cursor only through displayed rows while work continues"
   el.dispatchEvent(new Event("scroll"));
   expect(draw().root?.unread).toBe(false);
   eq(ofT(ws, "topic.read").map(m => m.readAt), [20, 30]);
+});
+
+it("waits for an ordinary reply to enter the viewport even when a tool or user row follows it", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  const messages = [reply(2), { ...reply(3), text: "", thinking: "working" }, { ...msg(4), createdAt: 40 }];
+  ws.rx(vs(0, "root", { topicReadAt: { root: 10 }, messages, topicActivities: { root: activity(2, true) } }));
+  let top = 70;
+  const box = (y: number) => ({ top: y, bottom: y + 50, left: 0, right: 50, width: 50, height: 50 });
+  const el = Object.assign(new EventTarget(), {
+    ownerDocument: document, getBoundingClientRect: () => box(0),
+    querySelector: (selector: string) => selector.includes('"2"') ? { getBoundingClientRect: () => box(top) } : null,
+  });
+  const scroll = { current: el as unknown as HTMLElement };
+  const draw = () => renderH(() => {
+    const hub = useKuloHubConnection();
+    return useTopicActivity(hub, hub.topics, hub.activeTopicId, true, scroll);
+  });
+  draw();
+  expect(draw().states.root?.unread).toBe(true);
+  expect(ofT(ws, "topic.read")).toHaveLength(0);
+  top = 0;
+  el.dispatchEvent(new Event("scroll"));
+  expect(draw().states.root?.unread).toBe(false);
+  expect(ofT(ws, "topic.read").map(m => m.readAt)).toEqual([20]);
 });
 
 it("waits for a modal covering the active conversation to close before reporting its reply as read", async () => {
@@ -553,7 +639,7 @@ it("waits for a modal covering the active conversation to close before reporting
   root.inert = false;
   changed();
   expect(drawTopics().root?.unread).toBe(false);
-  eq(ofT(ws, "topic.read"), [{ type: "topic.read", topicId: "root", readAt: 20 }]);
+  expect(ofT(ws, "topic.read")).toMatchObject([{ type: "topic.read", topicId: "root", readAt: 20 }]);
 });
 
 it("retries unacknowledged reads after reconnect, including after switching topics", async () => {
@@ -568,7 +654,7 @@ it("retries unacknowledged reads after reconnect, including after switching topi
   eq(ofT(next, "topic.read"), []);
   next.rx(vs(1, "A", { topicReadAt: {}, messages: [] }));
   drawTopics();
-  eq(ofT(next, "topic.read"), [{ type: "topic.read", topicId: "root", readAt: 10 }]);
+  expect(ofT(next, "topic.read")).toMatchObject([{ type: "topic.read", topicId: "root", readAt: 10 }]);
   next.rx(F("read_cursors", { topicReadAt: { root: 10 } }));
   drawTopics();
   const again = await reconn(next, 2, true, () => drawTopics());

@@ -88,7 +88,7 @@ function AppShell() {
   const [pid, setPid] = useState<string | undefined>();
   const [activePersonalBotId, setActivePersonalBotId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const personalBots = usePersonalBots(connected);
+  const personalBots = usePersonalBots(connected && hub.subscriptionsReady, deliveryScope);
   const activePersonalBot = activePersonalBotId ? personalBots.enabledBots.find((b) => b.accountId === activePersonalBotId) ?? null : null;
 
   const pidRef = useRef(pid);
@@ -124,7 +124,6 @@ function AppShell() {
     { activeTopicId: s.activeTopicId, mainChatTitle: conv.mainTitle, draftKey: s.currentConversationDraftKey, topics: s.topics, pendingSubs: ml.pendingSubmissions, selectTopic: s.selectTopic },
     ws.runGuarded,
   );
-  useKuloNotifications(hub, { agentName, onOpenTopic: conv.openFromNotify });
 
   const leftExpanded = sizeClass === "compact" ? sheet === "left" : !leftCollapsed;
   const conversationMode = !settingsMode && !pid && !activePersonalBotId;
@@ -150,7 +149,7 @@ function AppShell() {
 
   const workspace = useWorkspaceCollaboration({ changeAssistant: conv.changeAssistant, connected, settingsMode, scope: deliveryScope, topics: s.topics, activeTopicId: s.activeTopicId, envs, projects,
     settings, onSettingsUpdated: ws.acceptSettings, onTopicsChange: hub.setTopics, onProjectsChange: hub.setProjects, openTopic: conv.openTopic, navigate: conv.navigate });
-  const sub = useChatSubmission({ ...s, workspaceAgents: workspace.value.agents, onEdit: conv.composerProps.onDraftTextChange, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
+  const sub = useChatSubmission({ ...s, workspaceAgents: workspace.value.agents, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
   const currentChat = conversationMode && s.activeTopic?.id === s.activeTopicId && !workspace.historyOnly && !s.viewingHistory && !conv.localTopics.selected && !s.activeTopic?.archived && !s.activeTopic?.deletedAt;
   const topicId = currentChat ? s.activeTopicId : undefined;
   const ov = useWorkbenchOverlays({ connected, deliveryScope, previewTopicId: topicId, sendWsWithAck: hub.sendWsWithAck });
@@ -160,8 +159,9 @@ function AppShell() {
     hours: settings?.blocks.executor.value.completedTaskDisplayHours,
   });
   // Only visible outcomes may mark a conversation unread. Keep real chat activity unchanged.
-  const topicActivity = useTopicActivity({ ...hub, tickets: activityTickets }, s.topics, s.activeTopicId,
-    conversationMode && !sheet && !s.viewingHistory && !conv.showToBottom && !conv.locating, chatScrollRef);
+  const { states: topicActivity, localReadAt, deferredTopicId } = useTopicActivity({ ...hub, tickets: activityTickets }, s.topics, s.activeTopicId,
+    currentChat && !sheet && !conv.showToBottom && !conv.locating, chatScrollRef);
+  useKuloNotifications(hub, { agentName, onOpenTopic: conv.openFromNotify, localReadAt, deferredTopicId });
   const [historyWidth, setHistoryWidth] = useState(410);
   useWorkbenchShortcuts({
     ov, onFindInConversation: rail.findInConversation, settingsMode, projectedTicketId: pid, topics: s.topics, live: ml.live, responseMessages: ml.responseMessages,
@@ -182,7 +182,7 @@ function AppShell() {
   }), []);
 
   const sharedComposer = {
-    ...conv.composerProps, onDraftTextChange: sub.onDraftTextChange, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
+    ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
     ...workspaceComposerSetup(s.activeTopic, workspace.value, ws.firstChat, settings, ws.openModels), onConfigureVoice: ws.openVoice,
     onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: composerPlaceholder(),
   };
@@ -251,7 +251,7 @@ function AppShell() {
         <Suspense fallback={<CenterSpinner label={t("加载对话", "Loading conversation")} />}>
           <PersonalBotChatView
             bot={activePersonalBot}
-            connected={connected} viewingConversation={!sheet}
+            connected={connected && hub.subscriptionsReady} viewingConversation={!sheet}
             onMarkRead={personalBots.markRead}
             onOpenSettings={() => ws.selectPage("roles")}
             onPreviewImage={ov.setLightbox}

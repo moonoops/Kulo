@@ -129,6 +129,55 @@ async function seedProjectAndTicket(hub: KuloHub, opts: {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
+  it("counts only enabled MCP argument failures, keeps their error format, and permits corrected calls", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const mcp = await startMainBrainMcp({
+      runId: "run", taskId: "task", runEpoch: 1, cwd: useTempDir(), conversationId: 1, turnToken: "fixture",
+      enabledTools: ["kulo_dispatch", "kulo_memory"], handler,
+    });
+    registerCleanup(() => mcp.close());
+    const { call } = mcpClient(mcp.server.url, mcp.server.headers[0]!.value);
+    for (let i = 1; i <= 13; i++) {
+      const disabled = await call("kulo_tasks", { action: "stop" });
+      expect(disabled.error?.code).toBe(-32602);
+      expect(disabled.error).not.toHaveProperty("data");
+    }
+    for (const [name, args] of [["kulo_dispatch", { goal: "review", execute_at: "", repeat_every_seconds: 0 }],
+      ["kulo_memory", { action: "history_search", query: "" }]] as const) {
+      for (let i = 1; i <= 12; i++) {
+        const bad = await call(name, args);
+        const data = { code: "invalid_arguments", tool: name, side_effect: false };
+        if (name === "kulo_memory") {
+          expect(bad.result).toMatchObject({ isError: true, structuredContent: data });
+          expect(bad.text).toContain("No search was run");
+        } else expect(bad.error).toMatchObject({ code: -32602, data });
+        expect(JSON.stringify(bad.body).includes("[KULO_RUNAWAY]")).toBe(i === 3);
+      }
+      expect((await call(name, args)).json).toMatchObject({ source: "runaway_guard", code: "runaway_action_blocked" });
+    }
+    expect(handler).not.toHaveBeenCalled();
+    expect((await call("kulo_dispatch", { goal: "review" })).json).toEqual({ ok: true });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats only the exact empty history search cursor as a first page and preserves filters", async () => {
+    const handler = vi.fn(async ({ args }) => args);
+    const mcp = await startMainBrainMcp({
+      runId: "run", taskId: "task", runEpoch: 1, cwd: useTempDir(), conversationId: 1, turnToken: "fixture", handler,
+    });
+    registerCleanup(() => mcp.close());
+    const { call } = mcpClient(mcp.server.url, mcp.server.headers[0]!.value);
+    const search = { action: "history_search", query: "memo", role: "user", limit: 20 };
+    expect((await call("kulo_memory", { ...search, cursor: "", limit: 30 })).json).toEqual(search);
+    for (const cursor of [" ", "page-2"]) {
+      expect((await call("kulo_memory", { ...search, cursor })).json).toEqual({ ...search, cursor });
+    }
+    for (const args of [{ ...search, cursor: null }, { ...search, cursor: "", ref: "other" }, { action: "history_recent", cursor: "" }]) {
+      expect((await call("kulo_memory", args)).error?.code).toBe(-32602);
+    }
+    expect(handler).toHaveBeenCalledTimes(3);
+  });
+
   it("1. Main Brain MCP end-to-end: exercises MAIN_BRAIN_MCP_TOOL_NAMES through HTTP -> MainBrainWiring -> CapabilityKernel -> HubCapabilitiesWiring", async () => {
     const cap = captureHandlers();
     const fix = await createHubFixture({

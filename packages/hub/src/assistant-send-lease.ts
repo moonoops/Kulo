@@ -35,7 +35,7 @@ export const RECOVERY_RETRY_BACKOFF_MS = 5_000;
 export type BackstageReviewTasksSnapshot = Readonly<{
   reviewTasks?: Readonly<Record<string, {
     candidateKey?: string; status?: string; deliveryRecordKey?: string; wakeId?: string; topicId?: string;
-    lastOutcome?: string; lastDisposition?: string; outcomeReason?: string; draftText?: string; updatedAt?: number;
+    lastOutcome?: string; lastDisposition?: string; outcomeReason?: string; draftText?: string; updatedAt?: number; resumeAt?: number;
   }>>;
 }>;
 
@@ -123,6 +123,14 @@ function doesBackstageReviewTaskMatchDelivery(
   return matchesKey || matchesWake;
 }
 
+// The short admission lease covers a crash before dispatch. A request already
+// on the wire needs its actual generation window, including any second opinion.
+function reviewWakeAt(t: NonNullable<BackstageReviewTasksSnapshot["reviewTasks"]>[string], ttl: number) {
+  if (t.status === "retry_pending" && t.lastDisposition === "wake_owner") return t.resumeAt;
+  if (t.status !== "in_flight" || typeof t.updatedAt !== "number") return;
+  return Math.max(t.updatedAt + ttl, t.resumeAt ?? 0);
+}
+
 export function hasActiveInFlightBackstageReview(
   budgetSnap: BackstageReviewTasksSnapshot | undefined,
   rec: Readonly<Pick<ProactiveDeliveryRecord, "key" | "wakeId" | "target">>,
@@ -130,8 +138,7 @@ export function hasActiveInFlightBackstageReview(
   leaseTtlMs = BACKSTAGE_REVIEW_LEASE_TTL_MS,
 ): boolean {
   for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
-    if (!t || t.status !== "in_flight" || t.outcomeReason === "quiet_hours_deferred" || typeof t.updatedAt !== "number") continue;
-    if (nowMs - t.updatedAt >= leaseTtlMs) continue;
+    if (!t || t.outcomeReason === "quiet_hours_deferred" || (reviewWakeAt(t, leaseTtlMs) ?? 0) <= nowMs) continue;
     if (doesBackstageReviewTaskMatchDelivery(t, rec)) return true;
   }
   return false;
@@ -170,11 +177,9 @@ export function inspectActiveBackstageReviewWakeSchedule(
     if (retryUntil !== undefined && retryUntil > nowMs) continue;
     let hasActiveLease = false, hasExpiredLease = false;
     for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
-      if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
-      const matchesKey = Boolean((t.deliveryRecordKey && t.deliveryRecordKey === rec.key) || t.candidateKey === rec.key || t.candidateKey === rec.wakeId || t.candidateKey === `wake:assistant_wake:${rec.wakeId}` || t.candidateKey === `backstage-wake:${rec.wakeId}`);
-      const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
-      if (!matchesKey && !matchesWake) continue;
-      const expiresAt = t.updatedAt + leaseTtlMs;
+      if (!doesBackstageReviewTaskMatchDelivery(t, rec)) continue;
+      const expiresAt = reviewWakeAt(t, leaseTtlMs);
+      if (expiresAt === undefined) continue;
       if (expiresAt > nowMs) {
         hasActiveLease = true;
         nextWakeAt = nextWakeAt === null ? expiresAt : Math.min(nextWakeAt, expiresAt);

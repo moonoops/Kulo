@@ -4,7 +4,7 @@ import type * as P from "@kulo/protocol";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
 import { PERSONAL_BOT_CATALOG, personalBotDeliveryModeLabel } from "./personal-bot-catalog";
 import { PersonalBotChatView } from "./personal-bot-chat";
-import { PersonalBotSidebarList } from "./personal-bot-sidebar-list";
+import { AgentNavigation } from "../topics/topic-navigation";
 import { PersonalBotsModule } from "./personal-bots-settings";
 import type { PersonalBotsController } from "./use-personal-bots";
 
@@ -71,9 +71,10 @@ describe("Third-party Personal Agents UI", () => {
   });
 
   it("renders native sidebar rows with synced names, unread counts, custom icons, and inline customize action", () => {
-    expect(renderToStaticMarkup(<PersonalBotSidebarList bots={[]} selectedBotId={null} onSelectBot={() => {}} />)).toBe("");
+    const nav = { agents: [], activeId: "", activity: {}, connected: true };
+    expect(renderToStaticMarkup(<AgentNavigation {...nav} bots={[]} selectedBotId={null} onSelectBot={() => {}} />)).toBe("");
     const html = renderToStaticMarkup(
-      <PersonalBotSidebarList
+      <AgentNavigation {...nav}
         bots={[
           {
             accountId: "dots",

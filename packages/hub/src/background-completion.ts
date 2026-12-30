@@ -14,10 +14,15 @@ function invalid(code: string, stop?: string): never {
 
 // maxTokens at the call site estimates the answer. Pi accounts for thinking
 // under the same ceiling. Its allowance never changes the chosen effort.
-// Reviews have a separate reservation which must not be silently increased.
+// Pi backstage calls share the same reasoning ceiling as other Pi calls.
+// Other installed review adapters keep their own reservation.
 function allowance(effort?: string, purpose?: string) {
   const level = THINKING_MAP_KEYS.find(key => key === effort);
-  return !purpose && level && level !== "off" ? thinkingBudgetForLevel(level) : ZERO_TOOL_THINKING_HEADROOM_TOKENS;
+  if ((purpose && purpose !== "backstage_review") || !level || level === "off") return ZERO_TOOL_THINKING_HEADROOM_TOKENS;
+  const tokens = thinkingBudgetForLevel(level);
+  // Pi's estimate maps xhigh/max to high even when the provider honors
+  // the higher effort. Leave room for that effort on an independent review.
+  return purpose === "backstage_review" && (level === "xhigh" || level === "max") ? tokens * 2 : tokens;
 }
 
 export function installedBudget(brain: MainBrainConfig, input: {
@@ -25,7 +30,8 @@ export function installedBudget(brain: MainBrainConfig, input: {
 }) {
   const requested = input.maxTokens ?? 1200;
   const thinking = (brain.provider === "acp:pi" || input.purpose === "backstage_review") && brain.thinkingLevel !== "off";
-  const maxTokens = Math.min(65_536, requested + (thinking ? allowance(brain.thinkingLevel, input.purpose) : 0));
+  const effort = brain.provider === "acp:pi" ? brain.thinkingLevel : undefined;
+  const maxTokens = Math.min(65_536, requested + (thinking ? allowance(effort, input.purpose) : 0));
   input.trace.budget(requested, maxTokens);
   if (input.systemPrompt.length > 64_000 || input.userContent.length > 256_000) invalid("assistant_model_input_length");
   return maxTokens;

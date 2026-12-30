@@ -16,7 +16,7 @@ import { AssetImageGallery, type PreviewableImage } from "./asset-preview";
 import { BubbleTime } from "./bubble-meta";
 import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import { CodeBlock } from "./code-block";
-import { canEditMemberEffort, MemberEffortMenu, useChatEfforts } from "./effort-menu";
+import { MemberEffortMenu } from "./effort-menu";
 import { MediaMessage } from "./media-message";
 import { formatMessageTime, MessageActions, MessageReply } from "./message-actions";
 import { MessageSources } from "./message-sources";
@@ -135,30 +135,27 @@ export function stableUserParts(item: Pick<ChatDisplayItem, "role" | "requestId"
 
 // The Hub records actual addressees. A name in an old quote, URL or code block
 // must never acquire an action from today's roster.
-function MentionedText({ text, mentions }: { text: string; mentions: NonNullable<ChatDisplayItem["workspaceMentions"]> }) {
-  const { group, members } = useChatEfforts();
-  if (!group) return text;
+function MentionedText({ text, mentions, readOnly }: { text: string; mentions: NonNullable<ChatDisplayItem["workspaceMentions"]>; readOnly?: boolean }) {
   const nodes: ReactNode[] = [];
   let offset = 0;
   for (const { id, start, end, name } of mentions) {
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < offset || end <= start + 1 || end > text.length ||
-        !canEditMemberEffort(members.find(m => m.id === id))) continue;
+    if (!id || id === "*" || !name || !Number.isInteger(start) || !Number.isInteger(end) ||
+        start < offset || end <= start + 1 || end > text.length) continue;
     const token = text.slice(start, end);
     const label = token.normalize("NFKC").toLowerCase();
     if (label !== "@" + name.normalize("NFKC").toLowerCase() && !(id === "kulo" && label === "@kulo")) continue;
-    nodes.push(text.slice(offset, start),
-      <MemberEffortMenu key={start} agentId={id} inlineText className="kulo-chat-member-mention">
-        <span className="kulo-chat-mention-label">{token}</span>
-      </MemberEffortMenu>);
+    const labelNode = <span key={start} className="kulo-chat-mention-label">{token}</span>;
+    nodes.push(text.slice(offset, start), readOnly ? labelNode :
+      <MemberEffortMenu key={start} agentId={id} inlineText className="kulo-chat-member-mention">{labelNode}</MemberEffortMenu>);
     offset = end;
   }
   nodes.push(text.slice(offset));
   return nodes;
 }
 
-export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, bubbleSender, bubbleTime, deliveryFailure }: {
+export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false, bubbleSender, bubbleTime, deliveryFailure }: {
   bubbleSender?: ReactNode; bubbleTime?: ReactNode; deliveryFailure?: ReactNode;
-  item: ChatDisplayItem; readOnly?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
+  item: ChatDisplayItem; readOnly?: boolean; workspaceGroup?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
   renderUiPart?: (part: Extract<MessagePart, { type: "ui" }>) => ReactNode;
   renderMcpAppPart?: (part: Extract<MessagePart, { type: "mcp-app" }>) => ReactNode;
   renderDeviceInvitation?: (part: Extract<MessagePart, { type: "device-invitation" }>) => ReactNode;
@@ -180,8 +177,8 @@ export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, r
     if (part.type === "markdown") {
       if (item.role === "user") return (
         <div className="mc-user-message kulo-chat-user-text">
-          {!readOnly && item.workspaceMentions?.length && part.text === item.text
-            ? <MentionedText text={part.text} mentions={item.workspaceMentions} /> : part.text}{last && bubbleTime}
+          {workspaceGroup && item.workspaceMentions?.length && part.text === item.text
+            ? <MentionedText text={part.text} mentions={item.workspaceMentions} readOnly={readOnly} /> : part.text}{last && bubbleTime}
         </div>
       );
       if (bubbleMode && item.role === "assistant") {
@@ -308,7 +305,7 @@ function ConnectedCard({ part, connected, readOnly, conversationKey, onAdjust, o
 
 export function ConnectedMessageContent({ connected = true, readOnly, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, bubbleName, hasNextSame, ...rest }: {
   bubbleName?: string; bubbleSender?: ReactNode; hasNextSame?: boolean; deliveryFailure?: ReactNode;
-  item: ChatDisplayItem; connected?: boolean; readOnly?: boolean; conversationKey?: string; deliveryScope?: string;
+  item: ChatDisplayItem; connected?: boolean; readOnly?: boolean; workspaceGroup?: boolean; conversationKey?: string; deliveryScope?: string;
   onPreviewImage?: (image: PreviewableImage) => void; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void;
   animateEntry?: boolean; contentOnly?: boolean; trailingContent?: ReactNode; bubbleMode?: boolean;
   onReply?: (reply: ChatReplyReference) => void; onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply?: (messageId: number) => void;

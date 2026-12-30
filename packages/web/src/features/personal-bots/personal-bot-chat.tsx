@@ -35,13 +35,10 @@ function mergeServerMessages(
   prev: readonly P.PersonalBotMessageRecord[],
   incoming: P.PersonalBotMessageRecord,
 ): P.PersonalBotMessageRecord[] {
-  const idx = prev.findIndex((m) => m.id === incoming.id);
-  if (idx >= 0) {
-    const next = [...prev];
-    next[idx] = incoming;
-    return next;
-  }
-  return [...prev, incoming];
+  // A push refresh can arrive before the original POST response, including a
+  // newer delivery status and replies to this exact message.
+  if (prev.some(m => m.id === incoming.id)) return [...prev];
+  return [...prev, incoming].sort((a, b) => a.createdAt - b.createdAt);
 }
 
 function PersonalBotMessageRow({
@@ -274,7 +271,7 @@ export function PersonalBotChatView({
   bot: P.PersonalBridgeAccountView;
   connected: boolean;
   viewingConversation?: boolean;
-  onMarkRead: (accountId: string) => void;
+  onMarkRead: (accountId: string, throughMessageId: string) => void;
   onOpenSettings: () => void;
   onHandOffToKulo: (prompt: string) => void;
   onPreviewImage?: (image: PreviewableImage) => void;
@@ -295,6 +292,7 @@ export function PersonalBotChatView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const nearBottomRef = useRef(true);
+  const loadSequence = useRef(0);
   const lastMarkedBotMsgIdRef = useRef<string | null>(null);
   const activeAccountRef = useRef(bot.accountId);
   activeAccountRef.current = bot.accountId;
@@ -314,16 +312,18 @@ export function PersonalBotChatView({
   const loadMessages = useCallback(async () => {
     if (!connected) return;
     const targetAccountId = bot.accountId;
+    const sequence = ++loadSequence.current;
+    const current = () => sequence === loadSequence.current && activeAccountRef.current === targetAccountId;
     try {
       const res = await kuloRest.listPersonalBotMessages(targetAccountId);
-      if (activeAccountRef.current !== targetAccountId) return;
+      if (!current()) return;
       setMessages(res.messages);
       setError(null);
     } catch (e) {
-      if (activeAccountRef.current !== targetAccountId) return;
+      if (!current()) return;
       setError(errMsg(e, "无法加载对话记录", "Could not load conversation"));
     } finally {
-      if (activeAccountRef.current === targetAccountId) setLoading(false);
+      if (current()) setLoading(false);
     }
   }, [bot.accountId, connected]);
 
@@ -339,17 +339,19 @@ export function PersonalBotChatView({
 
   useEffect(() => {
     void loadMessages();
+    return () => { loadSequence.current++; };
   }, [loadMessages]);
 
   useEffect(() => {
-    if (!connected || !viewingConversation || !focused || showToBottom || loading || error || !bot.unreadCount) return;
+    if (!connected) { lastMarkedBotMsgIdRef.current = null; return; }
+    if (!viewingConversation || !focused || showToBottom || !nearBottomRef.current || loading || error || !bot.unreadCount) return;
     // Account counters and messages are fetched separately. Wait for the matching view.
     const latest = messages.at(-1);
     if (!latest || latest.accountId !== bot.accountId || latest.createdAt < (bot.lastMessageAt ?? 0)) return;
-    const reply = messages.findLast((m) => m.direction === "bot");
-    if (!reply || lastMarkedBotMsgIdRef.current === reply.id) return;
+    const reply = messages.findLast((m) => m.direction === "bot" && m.accountId === bot.accountId);
+    if (!reply?.id || lastMarkedBotMsgIdRef.current === reply.id) return;
     lastMarkedBotMsgIdRef.current = reply.id;
-    onMarkRead(bot.accountId);
+    onMarkRead(bot.accountId, reply.id);
   }, [connected, viewingConversation, focused, showToBottom, loading, error, bot.accountId, bot.unreadCount, bot.lastMessageAt, messages, onMarkRead]);
 
   useEffect(() => {

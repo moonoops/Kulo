@@ -402,7 +402,7 @@ export class PublicEndpointsService {
         if (n.status.errorCode) { n.nextProbe = 0; this.#update(n, START); }
         this.#bgVerify(n);
       }
-      return;
+      return n.directForwards;
     }
     this.#reset(n);
     const errorCode = rep.errorCode ?? (rep.state === "stopped" ? "relay_stopped" : "relay_error");

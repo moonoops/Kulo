@@ -65,6 +65,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
         fields: { items: { required: ["key", "value"], properties: { value: { enum: ["text", "href", "label"] } } } },
       });
     }
+    expect(schema("kulo_dispatch").properties).toMatchObject({ execute_at: { minLength: 1 }, repeat_every_seconds: { minimum: 1 } });
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", inline_wait_ms: 0 })).toBe(true);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", inline_wait_ms: -1 })).toBe(false);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "x".repeat(16_001) })).toBe(false);

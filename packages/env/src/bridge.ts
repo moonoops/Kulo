@@ -142,7 +142,7 @@ export class EnvManager {
   get localEnvId(): string { return this.#s.localEnvId; }
   get hubInstanceId(): string { return this.#s.hubInstanceId; }
   isLocalEnv(id: string): boolean { return id === this.#s.localEnvId; }
-  handleEnvWebSocket(ws: WebSocket, transport?: P.DeviceTransport): void { attachEnvWebSocket(ws, this.#s, transport); }
+  handleEnvWebSocket(ws: WebSocket, transport?: P.DeviceTransport) { return attachEnvWebSocket(ws, this.#s, transport); }
   setClusterHandlers(h?: EnvClusterHandlers): void { this.#s.cluster = h; }
   setConnectorHandlers(h?: ConnectorHandlers): void { this.#s.connectors = h; }
   sendRelayConfig(id: string, d: P.HubRelayConfigDirective): boolean { return this.#s.relay.sendConfig(id, d); }

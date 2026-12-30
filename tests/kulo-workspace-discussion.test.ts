@@ -8,6 +8,7 @@ import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { groupContext } from "../packages/hub/src/workspace-publication.js";
 import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 const owner = "owner";
 const excerpt = "先核对本轮的收件与交付记录。";
@@ -21,8 +22,9 @@ async function setup() {
   const { hub, startHttpServer } = await createHubFixture({ respond: model });
   const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
   const group = await hub.collaboration.saveTopic({ title: "讨论", members: pair });
-  const send = (topicId: string, content: string) => hub.deliverClientMessage({
+  const send = (topicId: string, content: string, target?: typeof mainMember) => hub.deliverClientMessage({
     type: "chat.send", topicId, content, requestId: randomUUID(), whenBusy: "followUp",
+    ...(target && picked(content, target)),
   });
   const view = (topicId: string) => hub.getTopicView(topicId, BG);
   const answer = (topicId: string, expected: string) => waitFor(async () =>
@@ -70,7 +72,7 @@ describe("P4 / user-selected discussion excerpts", () => {
   it("brings back only selected, published public objections to the owner’s original proposal", async () => {
     const { svc, group, input, view, send, answer, model } = await setup();
     const share = await svc.publish(owner, (await svc.preview(owner, input)).id);
-    await send(group.id, "@Kulo 说说看");
+    await send(group.id, "@Kulo 说说看", mainMember);
     const reply = await answer(group.id, opinion);
     const pick = { topicId: group.id, messageId: reply.id, excerpt: opinion, shareId: share.id };
     await expect(svc.preview("other", pick)).rejects.toThrow();

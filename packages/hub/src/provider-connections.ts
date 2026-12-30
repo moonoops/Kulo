@@ -163,9 +163,10 @@ export function sanitizeThinkingLevelMapForApi(map: P.ThinkingLevelMapConfig | u
   return Object.keys(out).length ? out : undefined;
 }
 
-export function openAIResponsesCompat(baseUrl: string): NonNullable<Model<"openai-responses">["compat"]> {
-  const official = URL.canParse(baseUrl) && new URL(baseUrl).origin === "https://api.openai.com";
-  return { supportsDeveloperRole: false, ...(official ? { supportsStrictMode: true } : {}) };
+export function openAIResponsesCompat(): NonNullable<Model<"openai-responses">["compat"]> {
+  // Pi sends strict:false for ordinary functions only when this field is supported.
+  // Responses can otherwise normalize optional arguments into required ones.
+  return { supportsDeveloperRole: false, supportsStrictMode: true };
 }
 
 export const QWEN_CHAT_TEMPLATE_THINKING_RE = /(?:^|[/._-])qwen[34](?:\.\d+)?(?:[._:-]|$)/i;
@@ -211,7 +212,7 @@ export function createCustomModelEntry(
       },
     };
   }
-  return api === "openai-responses" ? { ...base, api, compat: openAIResponsesCompat(baseUrl) } : { ...base, api };
+  return api === "openai-responses" ? { ...base, api, compat: openAIResponsesCompat() } : { ...base, api };
 }
 
 export interface MainstreamProviderPreset {

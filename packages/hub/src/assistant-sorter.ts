@@ -333,6 +333,7 @@ export class AssistantSorter {
       startedAt: now, suggested: hasPartialPromise ? "remind" as const : parsed?.suggested ?? (parsed && matched.length ? "verify" as const : "remind" as const),
       title: this.opt.redact(result.title).slice(0, 120), rulesOnly: !parsed || undefined, modelVersion, policyVersion, policyActivation,
       reason: hasPartialPromise ? "partial_reply_obligation" : reason,
+      cardKind: !mandatory && !matched.length && !hasOpenPrePromise ? parsed?.cardKind : undefined,
       candidateRules: all.map((r) => candidateSnapshot(r, this.opt.redact)), ruleVersions: versions(all),
       matchedRuleIds: matched.length ? matched : undefined, deterministicRuleIds: detIds.length ? detIds : undefined,
       pendingRuleVersions: pending, evidence: result.evidence, ruleEvidence: result.ruleEvidence,

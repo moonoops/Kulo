@@ -323,7 +323,7 @@ describe("daily-quality behavioral evals (W4.2)", () => {
     eq(fx.paid(), 0);
   });
 
-  it("4. enforces 3+1 dispatch, @agent routing, EN/ZH prompts", async () => {
+  it("4. enforces 3+1 dispatch, distinguishes private @ text from assignments and checks EN/ZH prompts", async () => {
     const envs = [
       makeEnvDescriptor({ id: "env-studio", name: "Mac Studio", rootDir: "/srv", capabilities: ["external-agents"] }),
       makeEnvDescriptor({ id: "env-mbp", name: "MacBook Pro", kind: "remote", rootDir: "/Users/dev", capabilities: ["external-agents"] }),
@@ -367,8 +367,12 @@ describe("daily-quality behavioral evals (W4.2)", () => {
     const coder = await saveFixtureMember(fx.hub, "Coder", "codex");
     await fx.send("@Coder check build", "e-at");
     await fx.waitReply("agent-assigned-ok");
-    has(fx.seenPrompts[0]!, ["[KULO_AGENT_ASSIGNMENT]", `"agentId":"${coder.id}"`]);
-    expect(fx.seenPrompts[0]!).not.toContain('"agentId":"codex"');
+    expect(fx.seenPrompts[0]).toContain("@Coder check build");
+    expect(fx.seenPrompts[0]).not.toContain("[KULO_AGENT_ASSIGNMENT]");
+    await fx.send("让 Coder 检查构建", "e-assignment");
+    await fx.waitRoot(v => v.messages.filter(m => m.role === "assistant" && m.text.includes("agent-assigned-ok")).length === 2);
+    has(fx.seenPrompts[1]!, ["[KULO_AGENT_ASSIGNMENT]", `"agentId":"${coder.id}"`]);
+    expect(fx.seenPrompts[1]!).not.toContain('"agentId":"codex"');
     eq(fx.paid(), 0);
   });
 });

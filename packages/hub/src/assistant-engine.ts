@@ -377,10 +377,11 @@ export class AssistantCoordinator {
     const allowedCoordRuleIds = new Set(candidateRulesForCoord.map((r) => r.id));
 
     let dec: S.CoordinatorDecision;
-    // Only bypass Coordinator context reasoning for rulesOnly (no model) or already-verified Requested watch rules.
     if (input.decision && (input.rulesOnly || isRequested)) {
       dec = { action: !hasDet && input.decision.suggested === "verify" ? "wake_chat" : "upsert_card",
         kind: hasDet || d.urgency === "high" ? "alert" : "fyi", title: input.decision.title, summary: d.digest };
+    } else if (input.decision?.cardKind && !priorSit && !isPreCritical && activeBatchEvents === origEvents) {
+      dec = { action: "upsert_card", kind: input.decision.cardKind, title: input.decision.title, summary: d.digest };
     } else {
       const { items: recentDigests, truncated } = await h.ledger.recentDigests({ sinceMs: now - 8 * 3_600_000, limit: 60 });
       const userContent = S.buildCoordinatorPromptPayload(compact({

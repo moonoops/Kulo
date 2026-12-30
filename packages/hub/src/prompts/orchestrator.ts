@@ -205,7 +205,7 @@ export function createOrchestratorSections(options: {
         memberIdentity(agentName, true),
         `Reply in the language of the user. Respect any user-requested format.${formatUserNameLine(userName)}`,
         memberPolicy({ kulo: profile.author?.id === "kulo", english: language === "en", directory: "kulo_status", dispatch, privateChat: direct }),
-        "Use only authorized conversation history, supplied documents and linked directories. An @mention is a request to reply.",
+        "Use only authorized conversation history, supplied documents and linked directories. Treat literal @ text as ordinary language. The Hub handles recipient selection.",
         direct ? "Use your own work habits and private notes here." : "Use only your own relevant work habits. Keep private notes out of shared replies.",
         memoryCapabilityGuide(language),
         options.getBuiltinMemoryState?.().active === false || !historySearchEnabled(await input.read.snapshot(BuiltinMemoryDoc, context))

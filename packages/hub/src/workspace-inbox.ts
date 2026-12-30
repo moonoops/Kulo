@@ -2,18 +2,22 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { modelTimedOut } from "./ambient-inference.js";
+import { AssistantDoc } from "./assistant-state.js";
+import type { BackgroundQuery } from "./background-evidence.js";
 import type { InferenceReceipt } from "./background-observation.js";
 import { groupLink, groupOutcome } from "./conversation-links.js";
 import { canonicalFingerprint as fingerprint } from "./capability-helpers.js";
 import * as CAD from "./chat-attachment-deliveries.js";
 import { activeMember } from "./workspace-run-state.js";
-import { KuloUserEntry, WorkspaceReceived, type GroupInput } from "./chat-submissions.js";
+import { chatWorkspaceMentions, KuloUserEntry, WorkspaceReceived, type GroupInput } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
 import type { ChatDraft, HubChatPipelineDeps } from "./hub-chat-pipeline.js";
 import type { WatchedTopicCache as Cache } from "./hub-topic-manager.js";
+import { nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import * as S from "./state.js";
+import { BuiltinMemoryDoc, historySearchEnabled } from "./summary-source-doc.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import { assistantConflict } from "./topic-assistant.js";
 import { prepareWorkspaceAssignment, priorAssignmentCategories } from "./workspace-assignment.js";
@@ -22,6 +26,7 @@ import { memberGrantKey } from "./workspace-binding.js";
 import { WORKSPACE_INTERRUPTED, workspaceAuthor, workspaceTurnId } from "./workspace-context.js";
 import { captureWorkspaceEffort, planWorkspaceMessage, routeWorkspaceMessage, workspaceAtEffort, type Route, type WorkspacePlan } from "./workspace-routing.js";
 import { workspaceDirectories } from "./workspace-rules.js";
+import { routedPassages, workspaceRoutingBatch, workspaceRoutingEvidence } from "./workspace-routing-evidence.js";
 
 export type { GroupInput } from "./chat-submissions.js";
 
@@ -32,7 +37,20 @@ type Hooks = {
   validate(member: Route["members"][number]): Promise<boolean>;
   submit(c: Cache, draft: ChatDraft): Promise<unknown>;
 };
-type Job = { input: GroupInput; controller: AbortController; cache: Cache; routing?: InferenceReceipt };
+type Job = { input: GroupInput; controller: AbortController; cache: Cache; routing?: InferenceReceipt; authority?: string };
+
+// Keep the authorization for a decision stable across reads and model calls.
+// New messages do not revoke it. Neither transcript excerpts nor queries are
+// stored in the durable queue or diagnostic receipts.
+async function routingAuthority(tx: D.Tx, st: State, cid: number) {
+  const memory = await tx.doc(BuiltinMemoryDoc);
+  const member = st.workspaceAgents?.orchestrator;
+  return fingerprint([
+    await nativeMemoryScopeInTx(tx), memory.pendingRevokeAll, memory.historyFloors?.[cid],
+    memory.historyConsent?.grants[cid], historySearchEnabled(memory), st.workspaceMemory?.replayRevision?.[cid],
+    (await tx.doc(AssistantDoc)).backgroundModel, member?.bindingRevision, member?.assistant,
+  ]);
+}
 
 function failureMessage(error: unknown) {
   const code = asRecord(error)?.code;
@@ -45,6 +63,8 @@ function failureMessage(error: unknown) {
     case "assistant_model_input_length": return "消息超过潜意识模型的输入上限，请缩短内容或用 @ 点名。";
     case "assistant_model_output_length": return "潜意识模型的选人结果被截断，请用 @ 点名需要回复的成员。";
     case "assistant_model_invalid_response": return "潜意识模型返回了无效的成员信息，请重新发送或用 @ 点名。";
+    case "workspace_review_invalid_response": return "主模型复核未返回有效成员，请重新发送或用 @ 点名。";
+    case "workspace_review_failed": return "主模型复核失败，请重新发送或用 @ 点名。";
     case "assistant_model_request_failed": return "潜意识模型请求失败，请重新发送或用 @ 点名。";
     case "topic_assistant_unavailable":
     case "model_not_selected": return "成员的模型不可用，请检查 Agent 设置后重新发送。";
@@ -157,6 +177,7 @@ export class WorkspaceInbox {
     if (!job || job.controller.signal.aborted || job.input.entryId !== d.workspaceReceivedId) throw assistantConflict();
     if (busy) throw new ProjectError(409, "workspace_busy", "已有成员正在回复。");
     await this.#check(tx, st, d, job.input.binding, job.input.efforts);
+    if (job.authority && job.authority !== await routingAuthority(tx, st, cid)) throw assistantConflict();
     await consumeInput(tx, st, job);
   }
 
@@ -201,30 +222,47 @@ export class WorkspaceInbox {
     const { delivery, harness, topics } = this.#d;
     try {
       signal.throwIfAborted();
-      const { draft, route, plan } = await harness.commit(async tx => {
+      const redact = (s: string) => this.#d.connectionManager.redact(s);
+      const project = input.projectScope ?? null;
+      const { draft, route, plan, scope, review } = await harness.commit(async tx => {
         const st = await tx.doc(S.KuloStateDoc);
         const entry = await tx.entry(entryId as D.EntryId);
         if (!entry || entry.conversationId !== cid || !(WorkspaceReceived.is(entry) || input.parallel && KuloUserEntry.is(entry)) ||
           !st.workspaceInbox?.[String(cid)]?.some(i => i.entryId === entryId)) throw assistantConflict();
         const draft = compact({ ...input, content: entry.data.text, replyTo: entry.data.replyTo, workspaceReceivedId: entryId });
         const route = await this.#check(tx, st, draft, input.binding, input.efforts);
-        const plan = planWorkspaceMessage(route, draft.content);
+        const plan = planWorkspaceMessage(route, draft.content, undefined, {
+          workspaceMentions: chatWorkspaceMentions(entry.data, draft.content),
+        });
         if (fingerprint(plan.request) !== input.requestKey) throw assistantConflict();
         plan.recipients = input.selected.map(id => {
           const member = route.members.find(m => m.id === id);
           if (!member) throw assistantConflict();
           return member;
         });
-        return clone({ draft, route, plan });
+        const scope = !plan.recipients.length && plan.body.trim() ? {
+          authority: await routingAuthority(tx, st, cid),
+          context: await workspaceRoutingEvidence(tx, st, cid, project, entryId, redact),
+          searchable: historySearchEnabled(await tx.doc(BuiltinMemoryDoc)),
+        } : undefined;
+        const review = scope && route.members.some(m => m.id === "kulo")
+          ? await this.#d.prepareRoutingReview?.(tx, topicId, cid) : undefined;
+        return { ...clone({ draft, route, plan, scope }), review };
       }, BG);
-      const beforeSend = () => harness.commit(async tx => {
+      job.authority = scope?.authority;
+      const checked = (batch?: readonly BackgroundQuery[]) => harness.commit(async tx => {
         signal.throwIfAborted();
         const st = await tx.doc(S.KuloStateDoc);
         if (!st.workspaceInbox?.[String(cid)]?.some(i => i.entryId === entryId)) throw assistantConflict();
         await this.#check(tx, st, draft, input.binding, input.efforts);
+        if (job.authority !== await routingAuthority(tx, st, cid)) throw assistantConflict();
+        return batch ? workspaceRoutingBatch(tx, st, cid, project, entryId, redact, batch) : [];
       }, BG);
+      let passages: S.WorkspacePassage[] | undefined;
       const { recipients, request } = await routeWorkspaceMessage(route, plan, this.#d.completeBackgroundJson, signal,
-        input.requestId, beforeSend, receipt => { job.routing = receipt; });
+        input.requestId, async () => { await checked(); }, receipt => { job.routing = receipt; },
+        scope && { review, context: scope.context, evidence: { sources: scope.searchable && scope.context ? ["history", "work"] : [], queryBatch: checked },
+          onEvidence: rows => { passages = routedPassages(rows); } });
       for (const member of recipients) {
         signal.throwIfAborted();
         await this.#hooks.validate(member);
@@ -238,7 +276,7 @@ export class WorkspaceInbox {
         const [first, ...rest] = recipients;
         if (!first) throw assistantConflict();
         await this.#hooks.submit(cache, compact({
-          ...draft, assignment, agentDispatchIntent: assignment.intent, assistant: first.assistant, workspaceAuthor: workspaceAuthor(first),
+          ...draft, passages, assignment, agentDispatchIntent: assignment.intent, assistant: first.assistant, workspaceAuthor: workspaceAuthor(first),
           workspaceGroup: request.mentions.length ? true as const : undefined, remaining: rest.map(m => m.id),
           remainingEfforts: rest.length ? rest.map(captureWorkspaceEffort) : undefined,
         }));

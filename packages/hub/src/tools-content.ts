@@ -113,9 +113,9 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
     ...(options.publishAsset ? [defineTool({
       name: "kulo_publish_asset", deferred: true, replay: "safe",
       description:
-        "Publish a verified file/media asset to chat (`status: \"published\"` confirms delivery; failed calls mean undelivered). "
-        + "Use `path` and the file's source `env_id` for a workspace file, `asset_id` for "
-        + "staged files or `ticket_id` + `path` for task files. Tasks only stage for review. Never link a local path. 关键词：发送文件 发布附件 导出图片 交付产物 分享文档",
+        "Publish a verified file to chat. Choose one source and omit the others. Use `asset_id` alone for a staged original, "
+        + "`ticket_id` + `path` for a task file, or `env_id` + `path` for a workspace file. "
+        + "Only `published` confirms delivery. Tasks return `pending_review`. Never link a local path. 关键词：发送文件 发布附件 导出图片 交付产物 分享文档",
       parameters: toolObj({
         ...ASSET_REF, name: optStr(), mime_type: optStr(), caption: optStr(),
       }),

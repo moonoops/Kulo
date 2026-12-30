@@ -620,9 +620,13 @@ async function startRelay(f: Hub, mode: "direct-tcp" | "ws-relay") {
   const [peer, cli, ingress, reports] = [await f.pairDesktop("Relay", "http://192.168.42.10:7788", info, f.stateDir),
     await connectWsClient<P.HubToEnvControlMessage>(f.server.envWsUrl), new E.PublicIngressManager(), [] as P.EnvRelayStatusReport[]];
   let lastCfg: P.HubRelayConfigDirective | undefined;
+  let holdReports = false;
+  const sendReport = (r: P.EnvRelayStatusReport) => {
+    if (cli.ws.readyState === WebSocket.OPEN) cli.send({ type: "env.relay_status", ...r });
+  };
   const relay = new RelayServer({
     publicIngress: ingress, getWsRelayTarget: () => ({ url: f.server.envWsUrl, envToken: peer.envToken, deviceId: peer.deviceId }),
-    onStatusChange: (r) => (reports.push(r), cli.ws.readyState === WebSocket.OPEN && cli.send({ type: "env.relay_status", ...r })),
+    onStatusChange: (r) => { reports.push(r); if (!holdReports) sendReport(r); },
   });
   registerCleanup(() => Promise.all([relay.close(), ingress.stop()]));
   let [registered, ctrlErr] = [false, undefined as unknown];
@@ -662,7 +666,10 @@ async function startRelay(f: Hub, mode: "direct-tcp" | "ws-relay") {
     has(reports.at(-1)!, { state: "listening", backhaulMode: mode, listenPort: port });
   }, { timeout: 8_000 });
   has(lastCfg!, { enabled: true, hubId: f.seed.hubId, expectedSpkiSHA256: f.seed.spkiSHA256, wsRelayPath: "/ws/relay" });
-  return { ingress, relay, peer, port, origin: `https://${relayHost}:${port}`, reports };
+  return { ingress, relay, peer, port, origin: `https://${relayHost}:${port}`, reports,
+    pauseReports() { holdReports = true; },
+    resumeReports() { holdReports = false; sendReport(reports.at(-1)!); },
+  };
 }
 
 async function pairMobile(f: Hub, orig: string, inv?: P.MobileInvitationData, platform = "android", name = "Phone") {
@@ -840,6 +847,27 @@ describe.skipIf(!(process.platform === "darwin" && process.arch === "arm64") && 
       ticketRevision: expect.any(Number) });
     has((await watchRow())!, { connectionMode: "direct-public", transportRoute: "public" });
     expect((await watchRow())!.relayNodeId).toBeUndefined();
+  });
+
+  it("identifies a desktop connected through direct TCP when the relay snapshot arrives after registration", async () => {
+    const f = await startHub(), relay = await startRelay(f, "direct-tcp");
+    const laptop = await f.pairDesktop("Laptop", "http://192.168.42.10:7788", { ...localInfo, hostname: "laptop" });
+    const row = async () => (await f.view()).devices.find((d) => d.id === laptop.deviceId)!;
+    relay.pauseReports();
+    const url = new URL("/ws/env", relay.origin);
+    url.protocol = "wss:";
+    const ws = E.createPinnedWebSocket(url, { expectedSpkiSHA256: f.seed.spkiSHA256, lookup: loopback, handshakeTimeout: 5_000 });
+    registerCleanup(() => closeWs(ws));
+    await once(ws, "open");
+    ws.send(S({ type: "env.register", envId: laptop.deviceId, name: laptop.name, token: laptop.envToken,
+      platform: "darwin", arch: "arm64", rootDir: "/tmp", capabilities: ["fs"] }));
+    await waitFor(async () => (await row()).status === "online");
+    expect(await row()).not.toHaveProperty("transportRoute");
+    expect(relay.reports.at(-1)?.directForwards?.length).toBeGreaterThan(0);
+    relay.resumeReports();
+    await vi.waitFor(async () => has(await row(), { status: "online", transportRoute: "relay", relayNodeId: relay.peer.deviceId }),
+      { timeout: 5_000 });
+    is(ws.readyState, WebSocket.OPEN);
   });
 
   it("carries 4 TLS streams, WS & half-closed media over /ws/relay", async () => {

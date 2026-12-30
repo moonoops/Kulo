@@ -14,6 +14,7 @@ import { workspaceCandidates } from "../packages/hub/src/workspace-executor.js";
 import { collectContextTools, createHubFixture, extractSystemText, sendAndWait, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { legacyPlanTopic } from "./helpers/legacy-plan-topic.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 const draft = ({ id, name, revision }: WorkspaceAgent) => ({ id, name, revision });
 const first = { defaultModel: "test-model", defaultProvider: "openai", thinkingLevel: "off" as const };
@@ -37,7 +38,7 @@ describe("built-in workspace agents", () => {
     const custom = await ws.saveAgent({ name: "Helper", instructions: "", memory: "", assistant: { ...first, thinkingLevel: "minimal" } });
     const group = await legacyPlanTopic(hub, "Review", [planner.id, reviewer.id]);
     for (const a of [main, planner, reviewer, custom]) await sendAndWait(hub, "Hi", { topicId: a.topicId });
-    await sendAndWait(hub, "@Evolver Hello", { topicId: group.id });
+    await sendAndWait(hub, "@Evolver Hello", { topicId: group.id, ...picked("@Evolver", reviewer) });
     await waitForTopicSettled(hub, group.id);
     expect(calls).toEqual(["medium", "low", "high", "minimal", "high"]);
     expect((await ws.listAgents()).slice(1, 3)).toMatchObject([
@@ -246,7 +247,8 @@ describe("built-in workspace agents", () => {
     const members = ["kulo", neon.id, writer.id, last.id];
     const group = await ws.saveTopic({ title: "讨论", members, adminId: neon.id });
     const topicId = group.id;
-    await hub.sendUserMessage("@所有人 分别答一次", { topicId, requestId: randomUUID() });
+    const text = "@Kulo @Neon @Writer @Reader 依次答一次";
+    await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...picked(text, mainMember, neon, writer, last) });
     await entered.promise;
     try {
       for (const a of [neon, writer]) await ws.saveAgent({ ...draft(a), enabled: false });
@@ -255,9 +257,10 @@ describe("built-in workspace agents", () => {
     expect(view.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual(["kulo", last.id]);
     expect((await ws.getEfforts(topicId)).members.map(m => m.id)).toEqual(["kulo", last.id]);
     for (const a of [neon, writer]) {
-      await expect(hub.sendUserMessage("@" + a.name + " 帮忙", { topicId })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+      const content = "@" + a.name + " 帮忙";
+      await expect(hub.sendUserMessage(content, { topicId, ...picked(content, a) })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     }
-    await sendAndWait(hub, "@所有人 再说一次", { topicId });
+    await sendAndWait(hub, "@Kulo @Reader 再说一次", { topicId, ...picked("@Kulo @Reader", mainMember, last) });
     const after = await waitForTopicSettled(hub, topicId);
     expect(after.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual(["kulo", last.id, "kulo", last.id]);
   });
@@ -330,7 +333,8 @@ describe("built-in workspace agents", () => {
     const members = [main!.id, e!.id];
     const group = await ws.saveTopic({ title: "群聊", members, adminId: e!.id });
     const topicId = group.id;
-    await hub.sendUserMessage("@所有人 分别答一次", { topicId, requestId: randomUUID() });
+    const text = "@Kulo @Evolver 依次答一次";
+    await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...picked(text, main!, e!) });
     await entered.promise;
     const off = await ws.saveAgent({ ...draft(e!), enabled: false });
     release.resolve();
@@ -340,12 +344,13 @@ describe("built-in workspace agents", () => {
     expect(st.workspaceReplies?.[group.conversationId]?.remaining).toEqual([]);
     expect(st.topics![topicId]?.collaboration?.members).toEqual(members);
     await expect(ws.saveTopic({ title: "新群", members })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
-    await expect(hub.sendUserMessage("@Evolver 帮忙", { topicId })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+    const options = { topicId, ...picked("@Evolver", e!) };
+    await expect(hub.sendUserMessage("@Evolver 帮忙", options)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     const item = await ws.saveTopic({ title: "新事项", parentId: group.id });
     expect(item.collaboration?.members).toEqual([main!.id]);
     expect(item.collaboration?.adminId).toBeUndefined();
     await ws.saveAgent({ ...draft(off), enabled: true });
-    await sendAndWait(hub, "@Evolver 帮忙", { topicId });
+    await sendAndWait(hub, "@Evolver 帮忙", options);
     expect((await hub.getTopicView(topicId)).messages.at(-1)?.author?.id).toBe(e!.id);
   });
   it("shows each speaker only its current tools and fixed instructions in live model requests", async () => {
@@ -354,8 +359,8 @@ describe("built-in workspace agents", () => {
     const [, planner, evolver] = await ws.listAgents();
     const custom = await ws.saveAgent({ name: "Helper", instructions: "custom-direct", memory: "" });
     const group = await legacyPlanTopic(hub, "Project", [custom.id, planner!.id, evolver!.id]);
-    const ask = async (topicId: string, text = "你好") => {
-      await sendAndWait(hub, text, { topicId });
+    const ask = async (topicId: string, text = "你好", selected?: WorkspaceAgent) => {
+      await sendAndWait(hub, text, { topicId, ...selected && picked(text, selected) });
       await waitForTopicSettled(hub, topicId);
       const ctx = scripted!.calls.at(-1)!.ctx;
       return { tools: [...collectContextTools(ctx)], system: extractSystemText(ctx) };
@@ -363,7 +368,7 @@ describe("built-in workspace agents", () => {
     const plan = await ask(planner!.topicId);
     const run = await ask(evolver!.topicId);
     const ordinary = await ask(custom.topicId);
-    const shared = await ask(group.id, "@Evolver 帮我看看");
+    const shared = await ask(group.id, "@Evolver 帮我看看", evolver!);
     expect.soft(plan.system).toContain("Kulo's built-in plan management service");
     expect.soft(run.system).toContain("Your fixed role is Evolver");
     expect.soft(ordinary.system).toContain("custom-direct");

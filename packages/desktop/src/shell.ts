@@ -159,15 +159,16 @@ function publishBadge(count: number) {
   trayController.setBadge(n);
 }
 
-const activeNotifs = new Set<Notification>();
 const notifs = createDesktopNotifications({
   authorize: notificationPermission.authorize,
   isSupported: () => Notification.isSupported(), isWindowFocused: isFocused, getPreferences: () => prefs.get().notifications,
-  showNotification: (p, onClick) => {
+  showNotification: (p, onClick, track) => {
     const n = new Notification({ title: p.title, ...(p.body ? { body: p.body } : {}), silent: p.silent });
-    activeNotifs.add(n);
-    const drop = () => activeNotifs.delete(n);
-    n.on("click", () => { drop(); onClick(); }); n.on("close", drop); n.show();
+    const drop = track(n);
+    n.on("click", () => { drop(); onClick(); });
+    n.on("close", drop);
+    n.on("failed", drop);
+    n.show();
   },
   onFocusWindow: (topicId, eventId) => { focusWindow(); if (topicId) dispatchIntent({ type: "notification-open", topicId, eventId }); },
 });

@@ -946,7 +946,7 @@ describe("public routing, endpoint selection & cluster TLS failover", () => {
     const [t0, first] = [Date.now(), selector.selectPrimaryRoute()];
     await vi.advanceTimersByTimeAsync(450);
     mo(await first, { origin: tail, nodeId: "p", spkiSHA256: pin });
-    eq(calls.map((c) => [c.origin, c.at - t0]), [[lan, 0], [direct, 150], [rly, 300], [tail, 450]]);
+    eq(calls.map((c) => [c.origin, c.at - t0]), [[lan, 0], [direct, 150], [rly, 300], [tail, 300]]);
     eq(calls.filter((c) => c.signal.aborted).map((c) => c.origin), [lan, rly]);
     eq([selector.cooldown.isCoolingDown(direct), [lan, rly, self].some((o) => selector.cooldown.isCoolingDown(o))], [true, false]);
 

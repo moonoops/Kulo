@@ -635,7 +635,7 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   );
   const mark = "kulo-conversation-wordmark";
   const sEmpty = sn(true, true);
-  ok(sEmpty, [mark, 'alt="Kulo"', 'draggable="false"', "kulo-wordmark.svg"],
+  ok(sEmpty, [mark, 'alt="KULO.DEV"', 'draggable="false"', "kulo-wordmark.svg"],
     ["今天想一起做点什么？", "kulo-chat-cat-avatar", "推荐任务", "查看当前在线节点"]);
   ok(sn(true, true, "想和 Pixel 聊点什么？"), ["想和 Pixel 聊点什么？"], [mark]);
   eq([sEmpty.match(/<textarea\b/g)?.length, sn(true, false).includes(mark),

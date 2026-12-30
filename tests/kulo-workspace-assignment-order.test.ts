@@ -5,6 +5,9 @@ import { describe, expect, it } from "vitest";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { allToolResultsText, createHubFixture, lastUserText, reportTurn, toolTurn } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
+
+const text = "@Designer 定布局，@Coder 按定稿实现。";
 
 describe("ordered group handoff", () => {
   it.each([
@@ -16,7 +19,7 @@ describe("ordered group handoff", () => {
     const designer = await hub.collaboration.saveAgent({ name: "Designer", memory: "", instructions: "" });
     const coder = await hub.collaboration.saveAgent({ name: "Coder", memory: "", instructions: "" });
     const topic = await hub.collaboration.saveTopic({ title: "共同讨论", members: [designer.id, coder.id] });
-    await hub.sendUserMessage("@所有人，Designer 定布局，Coder 按定稿实现。", { topicId: topic.id, requestId: randomUUID() }, BG);
+    await hub.sendUserMessage(text, { topicId: topic.id, requestId: randomUUID(), ...picked(text, designer, coder) }, BG);
     const rows = async () => (await hub.getTopicView(topic.id, BG)).messages;
     await waitFor(async () => (await rows()).some(m => m.author?.id === coder.id || m.text.includes("尚未回复")));
     expect((await rows()).some(m => m.author?.id === coder.id)).toBe(ready);
@@ -55,8 +58,7 @@ describe("ordered group handoff", () => {
       turns: (await rows()).map(m => [m.id, m.author?.name, m.text.slice(0, 100)]),
       tools: scripted!.calls.map(c => allToolResultsText(c.ctx)).join("").slice(-220),
     });
-    const text = "@所有人，Designer 定布局，Coder 按定稿实现。";
-    const options = { topicId: topic.id, requestId: randomUUID() };
+    const options = { topicId: topic.id, requestId: randomUUID(), ...picked(text, designer, coder) };
     try {
       await hub.sendUserMessage(text, options, BG);
       await waitFor(async () => (await rows()).some(m => m.text.includes("我去做")), { timeoutMs: 3500, diagnose });
@@ -99,7 +101,7 @@ describe("ordered group handoff", () => {
     const topic = await hub.collaboration.saveTopic({ title: "共同讨论", members: [designer.id, coder.id] });
     const state = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!;
     const rows = async () => (await hub.getTopicView(topic.id, BG)).messages;
-    await hub.sendUserMessage("@所有人，Designer 定布局，Coder 按定稿实现。", { topicId: topic.id, requestId: randomUUID() }, BG);
+    await hub.sendUserMessage(text, { topicId: topic.id, requestId: randomUUID(), ...picked(text, designer, coder) }, BG);
     const work = await waitFor(async () => (await rows()).some(m => m.text === "我去做。") &&
       Object.values((await state()).tickets).find(t => t.status === "running"));
     await hub.stopTicket(work.id, "不再需要", BG);

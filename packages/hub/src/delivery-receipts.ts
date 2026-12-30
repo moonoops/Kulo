@@ -95,7 +95,7 @@ export function validateReliableClientMessage(m: ReliableClientMessage): void {
     if (m.seenSpeechIds !== undefined && (!Array.isArray(m.seenSpeechIds) || m.seenSpeechIds.length > 3 ||
         m.seenSpeechIds.some(id => !Number.isSafeInteger(id) || id <= 0) || new Set(m.seenSpeechIds).size !== m.seenSpeechIds.length)) inv();
     if (m.expectedWorkspaceRevision !== undefined && (!Number.isSafeInteger(m.expectedWorkspaceRevision) || m.expectedWorkspaceRevision < 0)) inv();
-    if (m.workspaceMentions !== undefined && (!Array.isArray(m.workspaceMentions) || m.workspaceMentions.length > 128 ||
+    if (m.workspaceMentions !== undefined && (!Array.isArray(m.workspaceMentions) || m.workspaceMentions.length > 64 ||
         !m.workspaceMentions.every(x => isRecord(x) && validId(x.id) && typeof x.name === "string" && x.name.length <= 128 &&
           Number.isSafeInteger(x.start) && Number.isSafeInteger(x.end) && x.start >= 0 && x.end > x.start && x.end <= m.content?.length))) inv();
   }

@@ -7,10 +7,15 @@ import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isHealthAp
 import { getObservedConnectorEpoch, isExternalSourceApp, isSourceActiveAndUnmuted, observeAssistantConnectorEpochs, resolveQualifiedSourceApp, snapshotObservedConnectorEpochs } from "./connector-epochs.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext } from "./identity-files.js";
+import { canReadPersonalDigests } from "./personal-evidence-scope.js";
 import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry } from "./personality-doc.js";
 import { computeProactiveAuthEpoch, ensureProactiveDeliveryState, ProactiveDeliveryDoc, type HandoffDisposition, type ProactiveDeliveryRecord, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { FOLLOWUP_SOURCE, type PersonalFollowups } from "./personal-followup-state.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import {
+  cancelIdleReview, enqueueIdleReview, IDLE_REVIEW_PROMPT, pruneIdleProposals, reviewIdleStage,
+  type IdleReviewReceipt, type IdleReviewRequest, type IdleReviewResult, type PendingIdleReview,
+} from "./subconscious-idle-review.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 import { cloneContinuity as clone, continuityUid, ensureWorkContinuityState, isCommitmentOwed, isWithinQuietHours, redactContinuitySummary, resolveGoalInContinuityDoc, reviewDecisionBasisInTx, WorkContinuityDoc, type DecisionBasisRecord, type GoalRecord, type WorkCommitmentEpistemic, type WorkCommitmentRecord } from "./work-continuity.js";
 import { ensureWorkHandoffState, executeWorkHandoffInTx, isMaintenanceRecordDigested, WorkHandoffDoc, type ExecuteWorkHandoffResult } from "./work-handoff.js";
@@ -33,7 +38,7 @@ export interface SourceCoverageInput { sourceApp: string; driverId?: P.Connector
 export interface SourceCoverageAssessment { sourceApp: string; coverage: SignalCoverage; coverageGapNote?: string; watermark?: string }
 export interface L0StagedWatermarkSnapshot { stageId: string; gateInputsFingerprint: string; sourceWatermarks: Record<string, string>; coverage: SignalCoverage; coverageBySource: Record<string, SignalCoverage>; coverageGapNotes: string[]; coverageGapNote?: string; stagedAt: number; inFlightUntil?: number }
 export interface L0InFlightLease { stageId: string; inFlightUntil: number }
-export interface L0GateCursorState { gateKey: string; committedFingerprint?: string; committedWatermarks: Record<string, string>; committedAt?: number; lastAcceptedBy?: "l1" | "backstage"; lastReceiptRef?: string; staged?: L0StagedWatermarkSnapshot; inFlightByFingerprint?: Record<string, L0InFlightLease> }
+export interface L0GateCursorState { pendingReview?: PendingIdleReview; lastReview?: IdleReviewReceipt; gateKey: string; committedFingerprint?: string; committedWatermarks: Record<string, string>; committedAt?: number; lastAcceptedBy?: "l1" | "backstage"; lastReceiptRef?: string; staged?: L0StagedWatermarkSnapshot; inFlightByFingerprint?: Record<string, L0InFlightLease> }
 export type SubconsciousL0GateState = L0GateCursorState;
 export interface DailyUnrequestedQuotaBucket { dayKey: string; normalCount: number; timeSensitiveCount: number; deliveredKeys: string[]; deliveredPubRefs?: string[]; shadowNormalCount: number; shadowTimeSensitiveCount: number }
 export interface BlockerPromptRecord { blockerKey: string; firstPromptedAt: number; lastSeenAt: number; promptCount: number; suppressedCount: number }
@@ -131,7 +136,7 @@ export function validateCoverageHonesty(text: string, coverage: SignalCoverage):
 const withGapNote = <T extends { coverage: SignalCoverage; coverageGapNote?: string }>(it: T, fb?: string): T =>
   it.coverage === "complete" ? it : { ...it, coverageGapNote: it.coverageGapNote?.trim() || fb?.trim() || `当前来源信号覆盖为 ${it.coverage}，可能遗漏外部最新进展。` };
 export interface StageL0GateInput { gateKey: string; sources?: readonly SourceCoverageInput[]; watermarks?: Record<string, string>; evidenceDigests?: readonly string[]; goalRevision?: number; commitmentDigest?: string; leaseTtlMs?: number; now?: number }
-export interface StagedL0GateResult { gateKey: string; hasDelta: boolean; shouldInvokeLlm: boolean; inFlightLocked?: boolean; reason?: "already_in_flight"; stageId?: string; gateInputsFingerprint: string; previousCommittedFingerprint?: string; sourceWatermarks: Record<string, string>; coverage: SignalCoverage; coverageBySource: Record<string, SignalCoverage>; coverageGapNotes: string[]; coverageGapNote?: string }
+export interface StagedL0GateResult { resumeReview?: boolean; gateKey: string; hasDelta: boolean; shouldInvokeLlm: boolean; inFlightLocked?: boolean; reason?: "already_in_flight"; stageId?: string; gateInputsFingerprint: string; previousCommittedFingerprint?: string; sourceWatermarks: Record<string, string>; coverage: SignalCoverage; coverageBySource: Record<string, SignalCoverage>; coverageGapNotes: string[]; coverageGapNote?: string }
 export async function stageL0GateInputsInTx(tx: Tx, input: StageL0GateInput): Promise<StagedL0GateResult> {
   const [doc, asstDoc] = await Promise.all([tx.doc(SubconsciousTendingDoc), tx.doc(AssistantDoc)]);
   ensureSubconsciousTendingState(doc); ensureAssistantState(asstDoc);
@@ -142,6 +147,14 @@ export async function stageL0GateInputsInTx(tx: Tx, input: StageL0GateInput): Pr
   const digests = [...new Set((input.evidenceDigests ?? []).map((d) => d.trim()).filter(Boolean))].sort();
   const gateInputsFingerprint = createHash("sha256").update(JSON.stringify({ gateKey, w: Object.keys(sourceWatermarks).sort().map((k) => [k, sourceWatermarks[k]]), c: Object.keys(agg.coverageBySource).sort().map((k) => [k, agg.coverageBySource[k]]), e: digests, gr: input.goalRevision ?? null, cd: input.commitmentDigest ?? null })).digest("hex");
   const cur = doc.gates[gateKey] ?? { gateKey, committedWatermarks: {} };
+  if (cur.pendingReview) {
+    if (cur.staged?.gateInputsFingerprint === gateInputsFingerprint && cur.staged.stageId === cur.pendingReview.stageId) {
+      return compact({ gateKey, hasDelta: true, shouldInvokeLlm: false, resumeReview: true, stageId: cur.staged.stageId,
+        gateInputsFingerprint, previousCommittedFingerprint: cur.committedFingerprint, sourceWatermarks, ...agg });
+    }
+    cancelIdleReview(cur, now);
+    doc.revision++;
+  }
   const inFlightMap: Record<string, L0InFlightLease> = isRecord(cur.inFlightByFingerprint) ? { ...cur.inFlightByFingerprint } : {};
   if (cur.staged && typeof cur.staged.inFlightUntil === "number" && now < cur.staged.inFlightUntil && !inFlightMap[cur.staged.gateInputsFingerprint]) {
     inFlightMap[cur.staged.gateInputsFingerprint] = { stageId: cur.staged.stageId, inFlightUntil: cur.staged.inFlightUntil };
@@ -166,11 +179,12 @@ export async function stageL0GateInputsInTx(tx: Tx, input: StageL0GateInput): Pr
   return compact({ gateKey, hasDelta: true, shouldInvokeLlm: true, stageId, gateInputsFingerprint, previousCommittedFingerprint: cur.committedFingerprint, sourceWatermarks, ...agg });
 }
 export interface CommitL0GateInput { gateKey: string; gateInputsFingerprint: string; stageId?: string; acceptedBy: "l1" | "backstage"; receiptRef?: string; now?: number }
-export type CommitL0GateResult = { committed: true; alreadyCommitted?: boolean; committedFingerprint: string; committedWatermarks: Record<string, string> } | { committed: false; reason: "not_staged" | "fingerprint_mismatch" | "stage_id_mismatch" };
+export type CommitL0GateResult = { committed: true; alreadyCommitted?: boolean; committedFingerprint: string; committedWatermarks: Record<string, string> } | { committed: false; reason: "review_pending" | "not_staged" | "fingerprint_mismatch" | "stage_id_mismatch" };
 export async function commitL0GateWatermarkInTx(tx: Tx, input: CommitL0GateInput): Promise<CommitL0GateResult> {
   const doc = await tx.doc(SubconsciousTendingDoc); ensureSubconsciousTendingState(doc);
   const cur = doc.gates[input.gateKey.trim() || "default"];
   if (!cur) return { committed: false, reason: "not_staged" };
+  if (cur.pendingReview) return { committed: false, reason: "review_pending" };
   if (!cur.staged) return cur.committedFingerprint === input.gateInputsFingerprint ? { committed: true, alreadyCommitted: true, committedFingerprint: cur.committedFingerprint, committedWatermarks: { ...cur.committedWatermarks } } : { committed: false, reason: "not_staged" };
   if (cur.staged.gateInputsFingerprint !== input.gateInputsFingerprint) return { committed: false, reason: "fingerprint_mismatch" };
   if (input.stageId && cur.staged.stageId !== input.stageId) return { committed: false, reason: "stage_id_mismatch" };
@@ -179,6 +193,7 @@ export async function commitL0GateWatermarkInTx(tx: Tx, input: CommitL0GateInput
     if (!Object.keys(cur.inFlightByFingerprint).length) delete cur.inFlightByFingerprint;
   }
   Object.assign(cur, { committedFingerprint: cur.staged.gateInputsFingerprint, committedWatermarks: { ...cur.committedWatermarks, ...cur.staged.sourceWatermarks }, committedAt: input.now ?? Date.now(), lastAcceptedBy: input.acceptedBy, ...(input.receiptRef ? { lastReceiptRef: input.receiptRef } : {}) });
+  if (!input.receiptRef) delete cur.lastReceiptRef;
   delete cur.staged; doc.revision++;
   return { committed: true, committedFingerprint: cur.committedFingerprint!, committedWatermarks: { ...cur.committedWatermarks } };
 }
@@ -203,7 +218,10 @@ export async function assembleBoundedWorkPackInTx(tx: Tx, input: AssembleBounded
   const projectId = input.projectId !== undefined ? input.projectId : (rawGoal?.projectId ?? topic?.projectId ?? null);
   const gateKey = input.gateKey?.trim() || (rawGoal ? `goal:${rawGoal.id}` : `topic:${topicId}`), terms = forgottenForScope(personalDoc, projectId, "relationship");
   const expectedScope = projectId ? `project:${projectId}` : `topic:${topicId}`;
-  const matchesItemScope = (itemScope?: string) => !itemScope?.trim() || itemScope === expectedScope || itemScope === topicId || (projectId !== null && itemScope === projectId);
+  const personalHome = canReadPersonalDigests(stateDoc, { topicId, conversationId, projectId })
+    && (!input.goalId || (rawGoal && canReadPersonalDigests(stateDoc, rawGoal)));
+  const matchesItemScope = (scope: string) => scope === "topic:root" || scope === "root"
+    ? personalHome : scope === expectedScope || scope === topicId || scope === projectId;
   let excludedPrivateHealthCount = 0, excludedInactiveSourceCount = 0, filteredForgottenCount = 0;
   const clean = (s: string, max: number) => { const r = scrubText(s, max, terms, input.redact); if (r.filtered) filteredForgottenCount++; return r.text; };
   const hasTombstone = (...fields: Array<string | undefined>) => fields.some((f) => Boolean(f && hasForgotten(f, terms))) ? (filteredForgottenCount++, true) : false;
@@ -220,8 +238,10 @@ export async function assembleBoundedWorkPackInTx(tx: Tx, input: AssembleBounded
     return { effSrc, active };
   };
   for (const ev of (input.incrementalEvidence ?? []).slice(-maxEv * 2)) {
+    // Legacy evidence without a reader scope stays private to the active home.
+    const scope = ev.scope?.trim() || "topic:root";
+    if (!matchesItemScope(scope)) continue;
     if (dropHealth(ev.isPrivateHealth, `${ev.title ?? ""} ${ev.summary} ${ev.sourceLabel ?? ""}`, ev.sourceApp)) continue;
-    if (!matchesItemScope(ev.scope)) continue;
     const { effSrc, active } = checkExtSrc(ev.sourceApp, ev.accountId);
     if (!active) continue;
     const liveEpoch = isExternalSourceApp(effSrc) ? computeProactiveAuthEpoch(asstDoc, stateDoc, topicId, effSrc) : undefined;
@@ -231,7 +251,7 @@ export async function assembleBoundedWorkPackInTx(tx: Tx, input: AssembleBounded
     const summary = clean(ev.summary, 400);
     if (!summary) continue;
     if (ev.watermark) candidateWatermarks[effSrc] = ev.watermark;
-    incrementalEvidence.push(compact({ ...ev, sourceApp: effSrc, scope: ev.scope ?? expectedScope, authEpoch: liveEpoch, observedEpoch: liveObsEpoch, title: ev.title ? clean(ev.title, 140) : undefined, sender: ev.sender ? clean(ev.sender, 80) : undefined, sourceLabel: ev.sourceLabel ? clean(ev.sourceLabel, 80) : undefined, summary }));
+    incrementalEvidence.push(compact({ ...ev, sourceApp: effSrc, scope, authEpoch: liveEpoch, observedEpoch: liveObsEpoch, title: ev.title ? clean(ev.title, 140) : undefined, sender: ev.sender ? clean(ev.sender, 80) : undefined, sourceLabel: ev.sourceLabel ? clean(ev.sourceLabel, 80) : undefined, summary }));
     validEvIds.add(ev.id);
     if (ev.isUserWords || ev.direction === "outgoing") userEvIds.add(ev.id);
     if (incrementalEvidence.length >= maxEv) break;
@@ -291,7 +311,11 @@ export async function assembleBoundedWorkPackInTx(tx: Tx, input: AssembleBounded
     const claim = clean(b.claim, 320);
     return claim ? [{ id: b.id, goalId: b.goalId, claim, assumptions: b.assumptions.map((a) => clean(a, 200)).filter(Boolean), evidenceRefs: [...b.evidenceRefs] }] : [];
   });
-  const recentMaintenance = (handoffDoc.maintenanceLog ?? []).filter((m) => { const mTid = (m as { topicId?: string }).topicId; return !mTid || mTid === topicId; }).slice(-8).flatMap((m) => {
+  const recentMaintenance = (handoffDoc.maintenanceLog ?? []).filter(m => {
+    const { topicId: origin, conversationId: cid } = m;
+    if (!origin) return personalHome && (cid === undefined || cid === conversationId);
+    return origin === topicId && cid === conversationId;
+  }).slice(-8).flatMap((m) => {
     const mSrc = (m as { sourceApp?: string }).sourceApp;
     if (dropHealth(false, m.summary, mSrc) || (mSrc && !checkExtSrc(mSrc).active) || hasTombstone(m.key)) return [];
     const summary = clean(m.summary, 240);
@@ -306,9 +330,12 @@ export async function assembleBoundedWorkPackInTx(tx: Tx, input: AssembleBounded
 function checkAuthLive(snap: SubconsciousAuthSnapshot, stateDoc: Readonly<KuloDurableState>, asstDoc: Readonly<AssistantDurableState>, continuityDoc: Readonly<{ goals: Record<string, GoalRecord> }>, harness?: Harness): { ok: true } | { ok: false; reason: string } {
   const tp = stateDoc.topics?.[snap.topicId];
   if (tp && (tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== snap.conversationId)) return { ok: false, reason: "topic_revoked_or_archived" };
+  const personalHome = snap.topicId === "root" && !snap.projectId;
+  if (personalHome && !canReadPersonalDigests(stateDoc, snap)) return { ok: false, reason: "evidence_scope_unauthorized" };
   if (snap.goalId) {
     const g = continuityDoc.goals[snap.goalId];
     if (!g || g.status === "cancelled") return { ok: false, reason: "goal_cancelled" };
+    if (personalHome && !canReadPersonalDigests(stateDoc, g)) return { ok: false, reason: "goal_authority_changed" };
     if ((snap.goalGeneration !== undefined && g.generation !== snap.goalGeneration) || (snap.goalAuthEpoch !== undefined && g.authEpoch !== snap.goalAuthEpoch)) return { ok: false, reason: "goal_authority_changed" };
   }
   for (const [src, exp] of Object.entries(snap.sourceAuthEpochs)) {
@@ -321,9 +348,9 @@ function checkAuthLive(snap: SubconsciousAuthSnapshot, stateDoc: Readonly<KuloDu
 }
 export interface SubconsciousDeliveryCandidateInput { personalLease?: string; reviewedSmartQuiet?: boolean; key: string; wakeId?: string; deliveryRecordKey?: string; matchedRuleIds?: readonly string[]; goalId?: string; commitmentId?: string; checkBackId?: string; publicationRef?: string; _fromL1Model?: boolean; topicId?: string; conversationId?: number; projectId?: string | null; track?: ProactiveDeliveryTrack; title: string; summary: string; worthMentioningReason?: string; evidenceRefs?: readonly string[]; epistemic?: WorkCommitmentEpistemic; coverage?: SignalCoverage; coverageGapNote?: string; changesNextAction?: boolean; timelyNow?: boolean; deadlineAt?: number; timeSensitive?: boolean; isCritical?: boolean; kind?: string; sourceApp?: string; sourceLabel?: string; sender?: string; keywords?: readonly string[]; situationId?: string; situationKey?: string; supersedesDigested?: boolean; blockerKey?: string; asksToPauseBlocker?: boolean; lockScreenSafe?: boolean; privateHealth?: boolean; privateContext?: boolean; challengedDecisionBasisId?: string; preferredDisposition?: "deliver" | "attach_next"; proactivePreferencesText?: string; identityDir?: string; timezone?: string; mode?: SubconsciousRuntimeMode; executeHandoff?: boolean; telemetry?: { backend?: string; modelId?: string; coldStart?: boolean; latencyMs?: number; inputTokens?: number; outputTokens?: number; totalTokens?: number; costUSD?: number }; redact?: (text: string) => string; now?: number }
 export interface L1AmbientModelClient { completeZeroToolJson: AmbientModelService["completeZeroToolJson"] }
-export interface RunL1SubconsciousTendingInput extends AssembleBoundedWorkPackInput { ambientModel: Pick<AmbientModelService, "completeZeroToolJson">; watermarks?: Record<string, string>; evidenceDigests?: readonly string[]; goalRevision?: number; commitmentDigest?: string; leaseTtlMs?: number; mode?: SubconsciousRuntimeMode; backendLabel?: string; coldStart?: boolean; proactivePreferencesText?: string; identityDir?: string; timezone?: string; executeHandoff?: boolean; deferWatermarkCommitToBackstage?: boolean; isForegroundBusy?: () => boolean; lastForegroundActivityAt?: number; minQuietGapMs?: number; signal?: AbortSignal; maxTokens?: number }
+export interface RunL1SubconsciousTendingInput extends AssembleBoundedWorkPackInput { reviewIdle?: (req: IdleReviewRequest) => Promise<IdleReviewResult>; ambientModel: Pick<AmbientModelService, "completeZeroToolJson">; watermarks?: Record<string, string>; evidenceDigests?: readonly string[]; goalRevision?: number; commitmentDigest?: string; leaseTtlMs?: number; mode?: SubconsciousRuntimeMode; backendLabel?: string; coldStart?: boolean; proactivePreferencesText?: string; identityDir?: string; timezone?: string; executeHandoff?: boolean; deferWatermarkCommitToBackstage?: boolean; isForegroundBusy?: () => boolean; lastForegroundActivityAt?: number; minQuietGapMs?: number; signal?: AbortSignal; maxTokens?: number }
 export interface L1RejectedItem { kind: "fact" | "partial_proposal" | "candidate" | "direct_resolution" | "side_effect"; reason: string; detail?: string }
-export interface L1SubconsciousTendingResult { status: "completed" | "noop_unchanged" | "deferred_quiet_moment" | "aborted_revoked" | "failed"; reason?: string; llmCalls: number; discardedInFlight?: boolean; abortedAsStale?: boolean; gateInputsFingerprint?: string; stageId?: string; watermarkCommitted?: boolean; coverage?: SignalCoverage; coverageGapNote?: string; workPack?: BoundedSubconsciousWorkPack; extractedFacts: L1ExtractedFact[]; partialProposals: L1PartialProgressProposal[]; challengedDecisionBases: DecisionBasisRecord[]; evaluatedCandidates: UnrequestedGateDecision[]; rejectedItems: L1RejectedItem[] }
+export interface L1SubconsciousTendingResult { idleReview?: IdleReviewReceipt; status: "completed" | "noop_unchanged" | "deferred_quiet_moment" | "aborted_revoked" | "failed"; reason?: string; llmCalls: number; discardedInFlight?: boolean; abortedAsStale?: boolean; gateInputsFingerprint?: string; stageId?: string; watermarkCommitted?: boolean; coverage?: SignalCoverage; coverageGapNote?: string; workPack?: BoundedSubconsciousWorkPack; extractedFacts: L1ExtractedFact[]; partialProposals: L1PartialProgressProposal[]; challengedDecisionBases: DecisionBasisRecord[]; evaluatedCandidates: UnrequestedGateDecision[]; rejectedItems: L1RejectedItem[] }
 
 export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL1SubconsciousTendingInput, ctx: Context = BG): Promise<L1SubconsciousTendingResult> {
   observeAssistantConnectorEpochs(harness);
@@ -335,15 +362,28 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
     const { stateDoc, asstDoc, continuityDoc, tendingDoc } = await loadTendingDocsInTx(tx);
     observeAssistantConnectorEpochs(harness, asstDoc);
     if (tendingDoc.mode !== "active" || input.mode === "shadow") return { kind: "revoked" as const, reason: "backstage_shadow_mode" };
-    if (input.goalId && (!continuityDoc.goals[input.goalId] || continuityDoc.goals[input.goalId]!.status === "cancelled")) return { kind: "revoked" as const, reason: "goal_cancelled" };
+    const revoke = (gateKey: string, reason: string) => {
+      const g = tendingDoc.gates[gateKey];
+      if (g?.pendingReview) { cancelIdleReview(g, startNow); tendingDoc.revision++; }
+      return { kind: "revoked" as const, reason };
+    };
+    const goal = input.goalId ? continuityDoc.goals[input.goalId] : undefined;
+    if (input.goalId && (!goal || goal.status === "cancelled" || goal.status === "completed")) {
+      return revoke(input.gateKey?.trim() || `goal:${input.goalId}`, goal?.status === "completed" ? "goal_completed" : "goal_cancelled");
+    }
     const workPack = await assembleBoundedWorkPackInTx(tx, { ...input, now: startNow }, harness), preExistedGate = Boolean(tendingDoc.gates[workPack.gateKey]);
     const authOk = checkAuthLive(workPack.authSnapshot, stateDoc, asstDoc, continuityDoc, harness);
-    if (!authOk.ok) return { kind: "revoked" as const, reason: authOk.reason };
+    if (!authOk.ok) return revoke(workPack.gateKey, authOk.reason);
     const leaseTtlMs = input.leaseTtlMs ?? (P.MODEL_TIMEOUTS.totalMs + L0_STAGE_LEASE_MS);
     const staged = await stageL0GateInputsInTx(tx, { gateKey: workPack.gateKey, sources: input.sources, watermarks: { ...workPack.candidateWatermarks, ...input.watermarks }, evidenceDigests: input.evidenceDigests ?? [...workPack.incrementalEvidence.map((e) => `${e.id}:${e.summary}`), ...workPack.userFollowUpActions.map((a) => `${a.id}:${a.summary}`)], goalRevision: input.goalRevision ?? workPack.goal?.revision, commitmentDigest: input.commitmentDigest, leaseTtlMs, now: startNow });
     return { kind: "ready" as const, workPack, staged, preExistedGate };
   }, ctx);
   if (pre.kind === "revoked") return empty("aborted_revoked", { reason: pre.reason });
+  const review = (pass: L1SubconsciousTendingResult) => reviewIdleStage(harness, input, ctx, pass, {
+    doc: SubconsciousTendingDoc, assemble: assembleBoundedWorkPackInTx, commit: commitL0GateWatermarkInTx,
+  });
+  if (pre.staged.resumeReview) return review(empty("noop_unchanged", { gateInputsFingerprint: pre.staged.gateInputsFingerprint,
+    stageId: pre.staged.stageId, coverage: pre.workPack.coverage, workPack: pre.workPack, watermarkCommitted: false }));
   if (!pre.staged.shouldInvokeLlm) return empty("noop_unchanged", { gateInputsFingerprint: pre.staged.gateInputsFingerprint, stageId: pre.staged.stageId, coverage: pre.workPack.coverage, coverageGapNote: pre.workPack.coverageGapNote, workPack: pre.workPack });
   const cleanupGateStageInDoc = (doc: SubconsciousTendingDurableState, clearStaged: boolean) => {
     const g = doc.gates[pre.workPack.gateKey], fp = pre.staged.gateInputsFingerprint;
@@ -376,6 +416,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   }, ctx);
   if (refreshed.kind === "revoked") { await releaseInFlightLease(true); return empty("aborted_revoked", { reason: refreshed.reason, llmCalls: 0, discardedInFlight: true }); }
   const activeWorkPack = refreshed.workPack;
+  const systemPrompt = input.reviewIdle ? L1_PROMPT + "\n" + IDLE_REVIEW_PROMPT : L1_PROMPT;
   const serializedPayload = JSON.stringify(compact({ goal: activeWorkPack.goal, coverage: activeWorkPack.coverage, coverageGapNote: activeWorkPack.coverageGapNote, incrementalEvidence: activeWorkPack.incrementalEvidence, userFollowUpActions: activeWorkPack.userFollowUpActions, openCommitments: activeWorkPack.openCommitments, openSituations: activeWorkPack.openSituations, activeDecisionBases: activeWorkPack.activeDecisionBases, pastReminders: activeWorkPack.pastReminders }));
   let modelId: string | undefined, totalTokens: number | undefined, costUSD: number | undefined, rawText = "", beforeSendAbortedReason: string | undefined;
   const t0 = Date.now();
@@ -390,7 +431,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
         if (!liveAuth.ok) return liveAuth.reason;
       }
       const liveTerms = [...forgottenForScope(bPersonal, activeWorkPack.projectId, "relationship"), ...forgottenForScope(bPersonal, activeWorkPack.projectId)];
-      if (liveTerms.length && (hasForgotten(L1_PROMPT, liveTerms) || hasForgotten(serializedPayload, liveTerms))) return "forgotten_term_revoked";
+      if (liveTerms.length && (hasForgotten(systemPrompt, liveTerms) || hasForgotten(serializedPayload, liveTerms))) return "forgotten_term_revoked";
       return undefined;
     }, ctx);
     if (gateVerdict) { beforeSendAbortedReason = gateVerdict; throw new Error(gateVerdict); }
@@ -400,7 +441,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   try {
     rawText = await input.ambientModel.completeZeroToolJson({
       diagnosticPurpose: "subconscious_tending",
-      systemPrompt: L1_PROMPT, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend: verifyBeforeWireInTx, onWireSend: verifyBeforeWireInTx, userContent: serializedPayload,
+      systemPrompt, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend: verifyBeforeWireInTx, onWireSend: verifyBeforeWireInTx, userContent: serializedPayload,
       onModelResolved: (v) => { modelId = v; }, onUsage: (tok, cost) => { totalTokens = tok; costUSD = cost; },
     });
   } catch (err) {
@@ -448,22 +489,30 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   for (const rp of Array.isArray(parsed.partialProposals) ? parsed.partialProposals : []) {
     if (!isRecord(rp)) continue;
     if (rp.status === "fulfilled" || rp.status === "resolved" || rp.markResolved === true) rejectedItems.push({ kind: "direct_resolution", reason: "l1_direct_resolution_forbidden", detail: readNonEmptyString(rp.targetCommitmentId ?? rp.targetSituationId, 80) });
-    const comp = readNonEmptyString(rp.completedSummary, 400), refs = cleanRefs(rp.evidenceRefs);
-    const rem = readNonEmptyString(rp.remainingOpenSummary, 400) ?? (rp.kind === "likely_resolved" ? "待主脑复核确认无遗留义务前保持开放" : undefined);
+    const privateReview = input.reviewIdle && rp.requiresBackstageReview === true;
+    const comp = readNonEmptyString(rp.completedSummary), refs = cleanRefs(rp.evidenceRefs);
+    const rem = readNonEmptyString(rp.remainingOpenSummary) ?? (rp.kind === "likely_resolved" ? "待主脑复核确认无遗留义务前保持开放" : undefined);
     if (!comp || !rem || !refs.length) { rejectedItems.push({ kind: "partial_proposal", reason: "partial_proposal_missing_open_remainder_or_evidence" }); continue; }
-    const cov = validateCoverageHonesty(`${comp} ${rem}`, wp.coverage);
-    if (!cov.ok) { rejectedItems.push({ kind: "partial_proposal", reason: `coverage_honesty_violation:${cov.violation}` }); continue; }
-    const prop: L1PartialProgressProposal = compact({ id: readNonEmptyString(rp.id, 80) ?? continuityUid("part"), topicId: wp.topicId, conversationId: wp.conversationId, goalId: wp.goal?.id, targetCommitmentId: readNonEmptyString(rp.targetCommitmentId, 120), targetSituationId: readNonEmptyString(rp.targetSituationId, 120), completedSummary: comp, remainingOpenSummary: rem, evidenceRefs: refs, keepObligationOpen: true as const, requiresBackstageReview: rp.requiresBackstageReview !== false, coverage: wp.coverage, coverageGapNote: wp.coverageGapNote, createdAt: startNow });
+    if (input.reviewIdle && (refs.some(ref => !validEvSet.has(ref))
+      || (rp.targetCommitmentId != null && !wp.openCommitments.some(c => c.id === rp.targetCommitmentId))
+      || (rp.targetSituationId != null && !wp.openSituations.some(s => s.id === rp.targetSituationId)))) {
+      rejectedItems.push({ kind: "partial_proposal", reason: "unknown_evidence_or_target" }); continue;
+    }
+    // Conflicting evidence may quote a claim of completion. Only the reviewer
+    // sees this question. Public candidates still have their own coverage gate.
+    const cov = !privateReview && validateCoverageHonesty(`${comp} ${rem}`, wp.coverage);
+    if (cov && !cov.ok) { rejectedItems.push({ kind: "partial_proposal", reason: `coverage_honesty_violation:${cov.violation}` }); continue; }
+    const prop: L1PartialProgressProposal = compact({ id: readNonEmptyString(rp.id, 80) ?? continuityUid("part"), topicId: wp.topicId, conversationId: wp.conversationId, goalId: wp.goal?.id, targetCommitmentId: readNonEmptyString(rp.targetCommitmentId, 120), targetSituationId: readNonEmptyString(rp.targetSituationId, 120), completedSummary: comp, remainingOpenSummary: rem, evidenceRefs: refs, keepObligationOpen: true as const, requiresBackstageReview: input.reviewIdle ? rp.requiresBackstageReview === true : rp.requiresBackstageReview !== false, coverage: wp.coverage, coverageGapNote: wp.coverageGapNote, createdAt: startNow });
     partialProposals.push(withGapNote(prop, wp.coverageGapNote));
   }
   const activeBasisIds = new Set(wp.activeDecisionBases.map((b) => b.id));
   const challengedSpecs = (Array.isArray(parsed.challengedDecisions) ? parsed.challengedDecisions : []).flatMap((rc) => {
     if (!isRecord(rc)) return [];
-    const id = readNonEmptyString(rc.decisionBasisId ?? rc.id, 120), refs = cleanRefs(rc.evidenceRefs), reason = readNonEmptyString(rc.reason, 400) ?? "新证据推翻既有假设";
-    return id && activeBasisIds.has(id) && refs.length && validateCoverageHonesty(reason, wp.coverage).ok ? [{ id, reason, refs }] : [];
+    const id = readNonEmptyString(rc.decisionBasisId ?? rc.id, 120), refs = cleanRefs(rc.evidenceRefs), reason = readNonEmptyString(rc.reason) ?? "新证据推翻既有假设";
+    return id && activeBasisIds.has(id) && refs.length && (input.reviewIdle ? refs.every(ref => validEvSet.has(ref)) : validateCoverageHonesty(reason, wp.coverage).ok) ? [{ id, reason, refs }] : [];
   });
   const rawCandidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
-  return harness.commit(async (tx) => {
+  const settled = await harness.commit(async (tx) => {
     const { stateDoc, asstDoc, continuityDoc, tendingDoc, personalDoc } = await loadTendingDocsInTx(tx), settleNow = input.now ?? Date.now();
     if (tendingDoc.mode !== "active" || input.mode === "shadow") { cleanupGateStageInDoc(tendingDoc, true); return empty("aborted_revoked", { reason: "backstage_shadow_mode", llmCalls: 1, discardedInFlight: true }); }
     const postAuth = input.signal?.aborted
@@ -480,11 +529,15 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
       return empty("aborted_revoked", { reason: "forgotten_term_revoked", llmCalls: 1, discardedInFlight: true });
     }
     const previewProposals = partialProposals.flatMap((p) => {
-      const c = safePost(p.completedSummary, 400), r = safePost(p.remainingOpenSummary, 400);
+      const limit = input.reviewIdle && p.requiresBackstageReview ? 1600 : 400;
+      const c = safePost(p.completedSummary, limit), r = safePost(p.remainingOpenSummary, limit);
       return c && r ? [{ ...p, completedSummary: c, remainingOpenSummary: r }] : [];
     });
-    const activeChallenges = challengedSpecs.filter((ch) => continuityDoc.decisionBases[ch.id]?.status === "active");
-    const holdWatermark = input.deferWatermarkCommitToBackstage === true && (previewProposals.some((p) => p.requiresBackstageReview) || activeChallenges.length > 0);
+    const activeChallenges = challengedSpecs.flatMap((ch) => {
+      const reason = safePost(ch.reason, 400);
+      return reason && continuityDoc.decisionBases[ch.id]?.status === "active" ? [{ ...ch, reason }] : [];
+    });
+    const holdWatermark = (input.reviewIdle || input.deferWatermarkCommitToBackstage === true) && (previewProposals.some((p) => p.requiresBackstageReview) || activeChallenges.length > 0);
     let watermarkCommitted = false;
     cleanupGateStageInDoc(tendingDoc, false);
     if (!holdWatermark) {
@@ -501,15 +554,27 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
       delete curGate.staged.inFlightUntil;
     }
     const safeFacts = extractedFacts.flatMap((f) => { const c = safePost(f.claim, 500); return c ? [{ ...f, claim: c }] : []; });
-    const safeProposals = previewProposals.map((st) => { tendingDoc.partialProposals[st.id] = st; return st; });
-    pruneMap(tendingDoc.partialProposals, MAX_PARTIALS, (v) => v.createdAt);
+    const safeProposals = previewProposals.map((st) => {
+      if (st.id in tendingDoc.partialProposals) st.id = continuityUid("part");
+      tendingDoc.partialProposals[st.id] = st;
+      return st;
+    });
+    if (input.reviewIdle && holdWatermark) {
+      enqueueIdleReview(tendingDoc.gates[wp.gateKey]!, wp, stateDoc, wp.goal && continuityDoc.goals[wp.goal.id], safeProposals, activeChallenges);
+    }
+    pruneIdleProposals(tendingDoc, MAX_PARTIALS);
     const challengedDecisionBases: DecisionBasisRecord[] = [], candidateQueue: SubconsciousDeliveryCandidateInput[] = [];
-    for (const ch of activeChallenges) {
+    for (const ch of input.reviewIdle ? [] : activeChallenges) {
       challengedDecisionBases.push((await reviewDecisionBasisInTx(tx, { id: ch.id, status: "challenged", now: settleNow })).previous);
       candidateQueue.push({ key: `decision-challenged:${ch.id}:${pre.staged.gateInputsFingerprint.slice(0, 10)}`, topicId: wp.topicId, conversationId: wp.conversationId, projectId: wp.projectId, track: "unrequested", kind: "decision_revision", title: "过往建议依据发生变化", summary: safePost(ch.reason, 400) || "新证据影响了先前的判断假设，建议复核。", worthMentioningReason: safePost(ch.reason, 300), evidenceRefs: ch.refs, epistemic: "inferred", coverage: wp.coverage, coverageGapNote: wp.coverageGapNote, changesNextAction: true, timelyNow: true, lockScreenSafe: true, challengedDecisionBasisId: ch.id });
     }
+    const underReview = new Set([...safeProposals.filter(p => p.requiresBackstageReview).flatMap(p => p.evidenceRefs), ...activeChallenges.flatMap(ch => ch.refs)]);
     for (const rc of rawCandidates) {
       if (!isRecord(rc)) continue;
+      if (input.reviewIdle && holdWatermark) {
+        const refs = cleanRefs(rc.evidenceRefs);
+        if (!refs.length || refs.some(ref => !validEvSet.has(ref) || underReview.has(ref))) continue;
+      }
       const title = readNonEmptyString(rc.title, 160), summary = readNonEmptyString(rc.summary, 600);
       if (!title || !summary) continue;
       if (PSYCH_EVAL_RE.test(`${title} ${summary}`)) { rejectedItems.push({ kind: "side_effect", reason: "forbidden_personality_evaluation", detail: title }); continue; }
@@ -528,6 +593,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
     tendingDoc.revision++;
     return { status: "completed" as const, llmCalls: 1, gateInputsFingerprint: pre.staged.gateInputsFingerprint, stageId: pre.staged.stageId, watermarkCommitted, coverage: wp.coverage, coverageGapNote: wp.coverageGapNote, workPack: wp, extractedFacts: safeFacts, partialProposals: safeProposals, challengedDecisionBases, evaluatedCandidates, rejectedItems };
   }, ctx);
+  return input.reviewIdle && settled.status === "completed" && !settled.watermarkCommitted ? review(settled) : settled;
 }
 
 // --- 3. Shadow / Active 5-Gate Admission, Blocker Once, Right-Rail Filter & Dual-Chain `why` (§5.1–§5.2) ---

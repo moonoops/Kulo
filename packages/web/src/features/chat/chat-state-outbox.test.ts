@@ -108,6 +108,36 @@ describe("chat submissions, delivery status & WS acknowledgements", () => {
     vi.useRealTimers();
   });
 
+  it("preserves only structured group selections in pending and failed bubbles", () => {
+    const text = "@Coder @Coder";
+    const picked = [{ id: "a", name: "Coder", start: 7, end: 13 }];
+    const group = { ...send("one", text, "t1"), workspaceMentions: picked, expectedWorkspaceRevision: 1 };
+    const stored = rec({ envelope: group, state: "failed" });
+    const [item] = ro.mergeChatSubmissions([], ro.outboxSubmissions([stored]), "t1");
+    eq(item?.workspaceMentions, picked);
+    const changed = { ...stored, metadata: { rawUserText: "foo " + text } };
+    expect(ro.mergeChatSubmissions([], ro.outboxSubmissions([changed]), "t1")[0]).not.toHaveProperty("workspaceMentions");
+    expect(ro.mergeChatSubmissions([], [bak("1", { rawUserText: text })], "t1")[0]).not.toHaveProperty("workspaceMentions");
+  });
+
+  it("requires editing previously inferred group mentions while retaining identity for late acknowledgement", () => {
+    const plain = rec();
+    const inferred = { ...send("one", "@Coder"), workspaceMentions: [{ id: "agent", name: "Coder", start: 0, end: 6 }] };
+    const direct = rec({ envelope: inferred });
+    const group = rec({ envelope: { ...inferred, topicId: "t1", expectedWorkspaceRevision: 1 } });
+    const acked = { ...group, state: "accepted" as const };
+    is(ro.migrateOutboxMentions(plain), plain);
+    is(ro.migrateOutboxMentions(acked), acked);
+    expect(ro.migrateOutboxMentions(direct).envelope).not.toHaveProperty("workspaceMentions");
+    const migrated = ro.migrateOutboxMentions({ ...group, attempt: 1, state: "sending" });
+    is(migrated.envelope, group.envelope);
+    is(migrated.state, "failed");
+    is(migrated.errorCode, ro.legacyMentionCode);
+    is(ro.migrateOutboxMentions(migrated), migrated);
+    expect(ro.outboxSubmissions([migrated])[0]?.envelope).toMatchObject({ workspaceMentions: undefined });
+    eq(ro.consumedOutboxReceipts([migrated], [uMsg(2, "@Coder", { requestId: "one" })], "t1"), ["one"]);
+  });
+
   it("merges, reconciles, projects outbox records, consumes receipts, trims drafts", () => {
     const p1 = bak("one", { state: "accepted", submissionId: 42 }), p2 = bak("two", { state: "unconfirmed_disconnect" });
     const items = ro.mergeChatSubmissions([], [p1, p2], "t1");

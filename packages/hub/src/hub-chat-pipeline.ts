@@ -37,11 +37,11 @@ import { KuloUserEntry } from "./ui-cards.js";
 import { prepareWorkspaceHandover } from "./topic-api-handover.js";
 import type { SteerTicketParams } from "./tools-router.js";
 import { type AssignmentDraft, orderedWorkspaceTickets, prepareWorkspaceAssignment, priorAssignmentCategories, recordWorkspaceAssignment } from "./workspace-assignment.js";
-import { type WorkspaceReference, greetingOnly, readWorkspaceRequest, verifyWorkspaceReferences } from "./workspace-assignment-intent.js";
+import { type WorkspaceReference, greetingOnly, readWorkspaceRequest } from "./workspace-assignment-intent.js";
 import { type WorkspaceQuestion, workspaceQuestion, verifyWorkspaceQuestion } from "./workspace-assignment-reply.js";
 import { prepareWorkspaceMemoryInTx } from "./workspace-memory.js";
 import { readWorkspaceAuthor, workspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceAnchor, workspaceReplyAuthor, workspaceTurnId } from "./workspace-context.js";
-import { answeredWorkspaceTurn } from "./workspace-publication.js";
+import { answeredWorkspaceTurn, groupContext } from "./workspace-publication.js";
 import { WorkspaceSessions } from "./workspace-sessions.js";
 import { needsLane, registerWorkspaceRun } from "./workspace-run-state.js";
 import { workspaceTopic } from "./workspace-topic.js";
@@ -56,6 +56,7 @@ type Intent = P.AgentDispatchIntent;
 type ConvId = D.ConversationId;
 export type ChatDraft = CAD.ChatDeliveryDraft & {
   workspaceReceivedId?: number; parallel?: true;
+  passages?: S.WorkspacePassage[];
   assignment?: AssignmentDraft;
   voiceRawText?: string; voiceReply?: VoiceReplyRoute;
   workspaceAuthor?: P.WorkspaceAuthor;
@@ -121,6 +122,7 @@ export interface HubChatPipelineDeps {
   pruneCompactionBaseline: (cid: ConvId, c: Ctx, f: boolean) => Promise<unknown>;
   resolveWorkspaceAgent?: (assistant: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
   completeBackgroundJson?: Parameters<typeof routeWorkspaceMessage>[2];
+  prepareRoutingReview?: (tx: D.Tx, topicId: string, conversationId: number) => Promise<import("./main-review.js").MainReview | undefined>;
   mainBrainRunner?: MainBrainPort; getMainBrainRunner?: () => MainBrainPort | undefined;
 }
 
@@ -343,7 +345,7 @@ export class HubChatPipeline {
       const readNames = !rep && !greetingOnly(content);
       const route = !rep && topic.collaboration ? this.#route(st, topic, readNames) : undefined;
       if (route && topic.collaboration?.directories?.length) workspaceDirectories(topic.collaboration.directories, await tx.doc(KuloProjectsDoc));
-      const question = route && !route.direct && !o.voiceDelegation && !reqId?.startsWith("kulo:")
+      const question = route && !route.direct && (o.replyTo || !o.workspaceMentions?.length) && !o.voiceDelegation && !reqId?.startsWith("kulo:")
         ? await workspaceQuestion(tx, st, c.conversation.id, content, o.replyTo) : undefined;
       const replyAuthor = question?.author ?? (route ? await workspaceReplyAuthor(tx, c.conversation.id, o.replyTo) : undefined);
       const names = readNames && !route ? workspaceNames(st, settingsStore.getAgentName(), true) : [];
@@ -355,7 +357,6 @@ export class HubChatPipeline {
     content = (await cm.processText(content, { requestId: reqId ? `chat:${c.topicId}:${reqId}` : undefined, replyText: o.replyTo?.text })).text;
     const selection = route && planWorkspaceMessage(route, content, replyAuthor, o);
     const request = selection?.request ?? readWorkspaceRequest(content, names);
-    if (!route) verifyWorkspaceReferences(o, 0, request);
     const first = selection?.recipients[0];
     const assistant = first?.assistant ?? fallback;
     const continuing = question && first?.id === question.author.id && selection?.recipients.length === 1 &&
@@ -587,6 +588,7 @@ export class HubChatPipeline {
       const req = submissionRequest(entry.data, d.workspaceReceivedId ? undefined : d.requestId);
       const captureMemory = await prepareWorkspaceMemoryInTx(tx, st, {
         cid, text: d.content, authorId: d.workspaceAuthor?.id, redact: this.#red,
+        selection: d.workspaceGroup && d.assignment?.snapshot.mentions.length === 1 ? d.assignment.snapshot.mentions[0] : undefined,
         excluded: !!(d.voiceDelegation || d.replyTo || d.attachmentIds.length || d.remaining?.length || d.requestId?.startsWith("kulo:") || d.assignment?.changes.length || greetingOnly(d.content)),
       });
       await invalidateSpeechInTx(tx, cid);
@@ -605,6 +607,7 @@ export class HubChatPipeline {
         st.workspaceReplies[String(cid)] = {
           author: d.workspaceAuthor, remaining: d.remaining ?? [], revision: d.assistantRevision ?? 0, sourceSubmissionId: Number(subId), cursor: 0,
           ...(d.remainingEfforts && { remainingEfforts: d.remainingEfforts }),
+          ...(d.remaining?.length && d.passages && { passages: d.passages }),
         };
         if (t?.collaboration && t.collaboration.kind !== "direct") registerWorkspaceRun(st, cid, d.workspaceReceivedId ?? 0, +subId);
       }
@@ -684,7 +687,10 @@ export class HubChatPipeline {
         if (await tx.submissionByRequest(conv.id, requestId)) return;
         const handover = await this.#configureWorkspace(tx, st, t, author, member.assistant, project, false);
         const cap = source.data.agentDispatchIntent;
-        const promptText = [replyContext(source.data.text, source.data.replyTo), cap?.targets.length ? agentIntentCtx(cap) : ""].filter(Boolean).join("\n\n");
+        const received = source.data.workspaceReceivedId;
+        const facts = active.passages && typeof received === "number"
+          && await groupContext(tx, st, cid, author.id, project, this.#red, received, undefined, active.passages);
+        const promptText = [facts, replyContext(source.data.text, source.data.replyTo), cap?.targets.length ? agentIntentCtx(cap) : ""].filter(Boolean).join("\n\n");
         const attachmentIds = source.data.attachments.map(a => a.id);
         const sentAt = typeof source.data.createdAt === "number" ? source.data.createdAt : Date.now();
         const { content } = this.#d.uploads.buildMultimodalContent(
@@ -699,6 +705,7 @@ export class HubChatPipeline {
         await handover?.();
         active.author = author;
         active.remaining.shift();
+        if (!active.remaining.length) delete active.passages;
         active.remainingEfforts?.shift();
         active.cursor = cursor;
         registerWorkspaceRun(st, cid, Number(source.data.workspaceReceivedId ?? source.id), +nextSub);

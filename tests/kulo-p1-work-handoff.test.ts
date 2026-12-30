@@ -419,11 +419,11 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
         originTopicId: "t-coder", originConversationId: coderCid, createdAt: now, updatedAt: now,
       };
     }, BG);
-    const supEntryId1 = await appendRealUserEntry(rootConv, "@Kulo 这个迁移任务帮我盯一下", "sup-t1-entry", now + 790);
+    const supEntryId1 = await appendRealUserEntry(rootConv, "这个迁移任务帮我盯一下", "sup-t1-entry", now + 790);
     const supGrant = await transferWorkAuthority(harness, {
       caller: liveRootCaller, targetKey: "ticket:T-coder-1", kind: "ticket", topicId: "t-coder",
       initialOwnerId: "coder", mode: "supervisor", targetAgentId: "kulo",
-      userText: "@Kulo 这个迁移任务帮我盯一下", grantedByEntryId: supEntryId1, now: now + 800,
+      userText: "这个迁移任务帮我盯一下", grantedByEntryId: supEntryId1, now: now + 800,
     }, BG);
     expect(supGrant.ownerId).toBe("coder");
     expect(supGrant.supervisors).toContain("kulo");
@@ -759,14 +759,14 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
         status: "running", updatedAt: now + 60, originTopicId: "root", originConversationId: rootCid,
       };
     }, BG);
-    const supDesEntryId = await appendRealUserEntry(rootConv, "@Kulo 帮我盯着新版图标设计", "sup-des-entry", now + 34);
+    const supDesEntryId = await appendRealUserEntry(rootConv, "帮我盯着新版图标设计", "sup-des-entry", now + 34);
     await harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
       const caller = resolveScheduleCallerFromState(st, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
       await transferWorkAuthorityInTx(tx, {
         caller, targetKey: "ticket:T-sup-des", kind: "ticket", topicId: "t-designer",
         initialOwnerId: "designer", mode: "supervisor", targetAgentId: "kulo",
-        userText: "@Kulo 帮我盯着新版图标设计", grantedByEntryId: supDesEntryId, now: now + 35,
+        userText: "帮我盯着新版图标设计", grantedByEntryId: supDesEntryId, now: now + 35,
       });
     }, BG);
 
@@ -874,10 +874,10 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     // Valid `"owner"` ("你接手") transfer: atomically moves `ownerId = "kulo"`, bumps `generation`, refreshes `authEpoch`, invalidates old `authEpoch`!
     const oldEpoch = supGrant.authEpoch;
     const oldGen = supGrant.generation;
-    const ownerDesEntryId = await appendRealUserEntry(rootConv, "@Kulo 这个图标任务接下来你来接手负责", "owner-des-entry", now + 495);
+    const ownerDesEntryId = await appendRealUserEntry(rootConv, "这个图标任务接下来你来接手负责", "owner-des-entry", now + 495);
     const ownerGrant = await transferWorkAuthority(harness, {
       caller: liveKulo, targetKey: "ticket:T-sup-des", kind: "ticket", topicId: "t-designer",
-      mode: "owner", targetAgentId: "kulo", userText: "@Kulo 这个图标任务接下来你来接手负责",
+      mode: "owner", targetAgentId: "kulo", userText: "这个图标任务接下来你来接手负责",
       grantedByEntryId: ownerDesEntryId, now: now + 500,
     }, BG);
     expect(ownerGrant.ownerId).toBe("kulo");
@@ -960,14 +960,14 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
         status: "running", updatedAt: now + 26, originTopicId: "t-coder", originConversationId: coderCid,
       };
     }, BG);
-    const desNamedSupEntry = await appendRealUserEntry(rootConv, "@Kulo 帮我盯一下品牌海报排版", "mf3-sup-entry", now + 14);
+    const desNamedSupEntry = await appendRealUserEntry(rootConv, "帮我盯一下品牌海报排版", "mf3-sup-entry", now + 14);
     await harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
       const rootCaller = resolveScheduleCallerFromState(st, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
       await transferWorkAuthorityInTx(tx, {
         caller: rootCaller, targetKey: "ticket:T-des-named", kind: "ticket", topicId: "t-designer",
         initialOwnerId: "designer", mode: "supervisor", targetAgentId: "kulo",
-        userText: "@Kulo 帮我盯一下品牌海报排版", grantedByEntryId: desNamedSupEntry, now: now + 15,
+        userText: "帮我盯一下品牌海报排版", grantedByEntryId: desNamedSupEntry, now: now + 15,
       });
     }, BG);
 
@@ -1052,14 +1052,14 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       type: "write", requestId: "real-root-user-transfer",
       entry: {
         kind: KuloUserEntry.kind,
-        data: { kuloContentVersion: 1, text: "@Kulo 帮我盯一下凭据核验工单", attachments: [], requestId: "real-root-user-transfer", createdAt: now + 330 },
-        model: [{ role: "user", content: "@Kulo 帮我盯一下凭据核验工单", timestamp: now + 330 }],
+        data: { kuloContentVersion: 1, text: "帮我盯一下凭据核验工单", attachments: [], requestId: "real-root-user-transfer", createdAt: now + 330 },
+        model: [{ role: "user", content: "帮我盯一下凭据核验工单", timestamp: now + 330 }],
       } as never,
     }, BG);
     const validEntryId = Number(((await validUserSub.wait(BG)) as { entry?: EntryId }).entry);
     const okGrant = await transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-entry-check", kind: "ticket", topicId: "t-coder",
-      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下凭据核验工单", grantedByEntryId: validEntryId,
+      mode: "supervisor", targetAgentId: "kulo", userText: "帮我盯一下凭据核验工单", grantedByEntryId: validEntryId,
     }, BG);
     expect(okGrant.supervisors).toContain("kulo");
 
@@ -1110,8 +1110,8 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       });
     }, BG);
 
-    const ownerUserEid = await appendRealUserEntry(rootConv, "@Kulo 任务 T-mf04-real 接下来你来接手负责", "mf04-owner-e1", now + 10);
-    const supOnlyEid = await appendRealUserEntry(rootConv, "@Kulo 帮我盯一下 T-mf04-real", "mf04-sup-only", now + 11);
+    const ownerUserEid = await appendRealUserEntry(rootConv, "任务 T-mf04-real 接下来你来接手负责", "mf04-owner-e1", now + 10);
+    const supOnlyEid = await appendRealUserEntry(rootConv, "帮我盯一下 T-mf04-real", "mf04-sup-only", now + 11);
     const casualEid = await appendRealUserEntry(rootConv, "@Kulo 今天进展如何？", "mf04-casual", now + 12);
 
     // MF-04 (a): Missing `grantedByEntryId` MUST reject on BOTH `transferWorkAuthority` and `executeWorkHandoff(explicitTransferMode)`!
@@ -1268,7 +1268,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     };
     mcpTurnError = undefined;
     const preSupAsst = (await hub.getTopicView("root", BG)).messages.filter((m) => m.role === "assistant").length;
-    await sendAndWait(hub, `@Kulo 帮我盯一下任务 ${liveTicketId}`, { topicId: "root" });
+    await sendAndWait(hub, `帮我盯一下任务 ${liveTicketId}`, { topicId: "root" });
     await waitFor(async () => {
       const v = await hub.getTopicView("root", BG);
       return !v.live.busy && v.messages.filter((m) => m.role === "assistant").length > preSupAsst;
@@ -1315,7 +1315,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     };
     mcpTurnError = undefined;
     const preOwnAsst = (await hub.getTopicView("root", BG)).messages.filter((m) => m.role === "assistant").length;
-    await sendAndWait(hub, `@Kulo 任务 ${liveTicketId} 接下来你来接手负责`, { topicId: "root" });
+    await sendAndWait(hub, `任务 ${liveTicketId} 接下来你来接手负责`, { topicId: "root" });
     await waitFor(async () => {
       const v = await hub.getTopicView("root", BG);
       return !v.live.busy && v.messages.filter((m) => m.role === "assistant").length > preOwnAsst;
@@ -1405,7 +1405,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     }, BG);
 
     // Before drift: shared project permits generic summary; grant to Kulo as supervisor permits named & generic summary.
-    const supEid = await appendRealUserEntry(hub.rootConversation, "@Kulo 帮我盯一下私聊委托构建", "mf06-sup-e");
+    const supEid = await appendRealUserEntry(hub.rootConversation, "帮我盯一下私聊委托构建", "mf06-sup-e");
     await hub.harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
       const caller = resolveScheduleCallerFromState(st, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
@@ -1548,7 +1548,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
         originTopicId: "t-coder", originConversationId: coderCid, createdAt: now, updatedAt: now,
       };
     }, BG);
-    const supEid = await appendRealUserEntry(rootConv, "@Kulo 帮我盯一下任务 T-mf10-11", "mf10-sup-e", now + 10);
+    const supEid = await appendRealUserEntry(rootConv, "帮我盯一下任务 T-mf10-11", "mf10-sup-e", now + 10);
     await transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-mf10-11", kind: "ticket", topicId: "t-coder",
       mode: "supervisor", targetAgentId: "kulo", grantedByEntryId: supEid, now: now + 15,
@@ -1625,7 +1625,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(validMbx.mailboxItem?.generation).toBe(1);
     expect(selectPendingDeferredMailbox(await harness.snapshot(WorkHandoffDoc, BG), coderCid, null, idFn, "coder").ids).toEqual(["mbx-before-xfer"]);
 
-    const takeOverEid = await appendRealUserEntry(rootConv, "@Kulo 任务 T-mf10-11 现在由你全权负责接手", "mf11-takeover", now + 250);
+    const takeOverEid = await appendRealUserEntry(rootConv, "任务 T-mf10-11 现在由你全权负责接手", "mf11-takeover", now + 250);
     const kuloOwnerGrant = await transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-mf10-11", kind: "ticket", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: takeOverEid, now: now + 260,
@@ -1802,7 +1802,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
 
     // (a) Real external MCP `kulo_tasks(action='transfer')` succeeds when backed by genuine user message!
     scenario = "transfer";
-    await sendAndWait(hub, "@Kulo 任务 T-mcp-xfer 接下来由你接手负责", { topicId: "root" });
+    await sendAndWait(hub, "任务 T-mcp-xfer 接下来由你接手负责", { topicId: "root" });
     await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
     const xferRes = mcpResults.transfer as { isError: boolean; json?: { grant?: { ownerId: string; generation: number } } };
     expect(xferRes.isError).toBe(false);
@@ -2122,6 +2122,43 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(finalCb?.lastOutcome).toContain("提前达成");
   });
 
+  it.each(["root", "direct"])("does not let a tool redirect a %s handoff using literal @text", async chat => {
+    const { harness, rootConv, coderConv, coderCid } = await openBareHarness();
+    const conv = chat === "root" ? rootConv : coderConv;
+    const topicId = chat === "root" ? "root" : "t-coder";
+    const current = chat === "root" ? "kulo" : "coder";
+    const other = chat === "root" ? "Coder" : "Kulo";
+    await harness.commit(async tx => {
+      (await tx.doc(KuloStateDoc)).tickets["T-pick"] = {
+        id: "T-pick", commandId: "cmd-pick", title: "核对交接记录", goal: "核对", scope: "read", role: "coder",
+        status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 513, runEpoch: 1,
+        originTopicId: "t-coder", originConversationId: coderCid, createdAt: 1, updatedAt: 1,
+      };
+    }, BG);
+    const caller = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: Number(conv.id), topicId, isAutomaticTurn: false,
+    });
+    const transfer = (grantedByEntryId: number, mode: "owner" | "supervisor", targetAgentId: string) =>
+      harness.commit(tx => transferWorkAuthorityInTx(tx, {
+        caller, targetKey: "ticket:T-pick", kind: "ticket", topicId: "t-coder", mode, targetAgentId, grantedByEntryId,
+      }), BG);
+    const assigned = await appendRealUserEntry(conv, "请 Designer 接手工单 T-pick", "assign");
+    const before = await transfer(assigned, "owner", "designer");
+    expect(before.ownerId).toBe("designer");
+    const denied = { status: 403, code: "workspace_scope_denied" };
+    for (const [i, text] of [`请 @${other} 接手工单 T-pick`, `请 ＠${other} 接手工单 T-pick`].entries()) {
+      const entry = await appendRealUserEntry(conv, text, `literal-${i}`);
+      await expect(transfer(entry, "owner", other.toLowerCase())).rejects.toMatchObject(denied);
+    }
+    const supervise = await appendRealUserEntry(conv, `帮我盯着工单 T-pick，联系人是 user@${other}.com`, "contact");
+    await expect(transfer(supervise, "supervisor", other.toLowerCase())).rejects.toMatchObject(denied);
+    const takeOver = await appendRealUserEntry(conv, "工单 T-pick 你来接手", "take-over");
+    await expect(transfer(takeOver, "owner", other.toLowerCase())).rejects.toMatchObject(denied);
+    expect((await harness.snapshot(WorkHandoffDoc, BG))?.grants["ticket:T-pick"]).toEqual(before);
+    expect((await transfer(supervise, "supervisor", current)).supervisors).toEqual([current]);
+    expect((await transfer(takeOver, "owner", current)).ownerId).toBe(current);
+  });
+
   it("13. Gate 2 R2 MF-04 & MF-13: binds user entry transfer receipt to exact (targetKey, targetAgentId, mode) blocking T-A->Kulo reuse for T-B->Designer, and enforces explicit preference intent + monotonic ABA revision CAS on MCP kulo_schedule(prefs_write)", async () => {
     // --- Part A: Exact `(grantedByEntryId, targetKey, targetAgentId, mode)` binding ---
     const { harness, rootConv, rootCid, coderCid, designerCid } = await openBareHarness();
@@ -2393,7 +2430,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       await expect(assertTicketOperationInTx(tx, "T-grp-coder", coderCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
     }, BG);
 
-    const grpSupEid = await appendRealUserEntry(groupConv, "@Designer 帮我盯一下任务 T-grp-coder", "grp-sup-e1");
+    const grpSupEid = await appendRealUserEntry(groupConv, "请 Designer 帮我盯一下任务 T-grp-coder", "grp-sup-e1");
     await hub.harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
       const grpCaller = resolveScheduleCallerFromState(st, { conversationId: groupCid, topicId: group.id, isAutomaticTurn: false });
@@ -2481,7 +2518,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     };
     mcpErr = undefined;
     const prePiAsst = (await hub.getTopicView("root", BG)).messages.filter((m) => m.role === "assistant").length;
-    await sendAndWait(hub, `@Kulo 任务 ${realTid} 接下来由你接手负责`, { topicId: "root" });
+    await sendAndWait(hub, `任务 ${realTid} 接下来由你接手负责`, { topicId: "root" });
     await waitFor(async () => {
       const v = await hub.getTopicView("root", BG);
       return !v.live.busy && v.messages.filter((m) => m.role === "assistant").length > prePiAsst;
@@ -2667,7 +2704,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     }, BG);
     const stForClock = (await harness.snapshot(KuloStateDoc, BG))!;
     const rootCallerClock = resolveScheduleCallerFromState(stForClock, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
-    const supClockE1 = await appendRealUserEntry(rootConv, "@Kulo 帮我盯着目标 G-r3-clock", "r3-clock-e1", 90);
+    const supClockE1 = await appendRealUserEntry(rootConv, "帮我盯着目标 G-r3-clock", "r3-clock-e1", 90);
     const supClockE2 = await appendRealUserEntry(rootConv, "让 Designer 帮我监督目标 G-r3-clock", "r3-clock-e2", 95);
 
     const gSup1 = await transferWorkAuthority(harness, {
@@ -2692,7 +2729,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     await harness.commit(async (tx) => {
       (await tx.doc(WorkContinuityDoc)).goalGenerationHighWater!["G-r3-clock"] = 99;
     }, BG);
-    const rollbackEntryId = await appendRealUserEntry(rootConv, "@Kulo 目标 G-r3-clock 你来接手", "r3-clock-rollback", 120);
+    const rollbackEntryId = await appendRealUserEntry(rootConv, "目标 G-r3-clock 你来接手", "r3-clock-rollback", 120);
     await expect(transferWorkAuthority(harness, {
       caller: rootCallerClock, targetKey: "goal:G-r3-clock", kind: "goal", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: rollbackEntryId, now: 121,
@@ -2947,9 +2984,9 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       delete tk.waiting; delete tk.finalRelay; delete tk.finalRelayPending; delete tk.deliveryClaim;
     }, BG);
 
-    const eG1 = await appendRealUserEntry(hub.rootConversation, `@Kulo 工单 ${abaTid} 你来接手负责`, "r3-aba-g1");
+    const eG1 = await appendRealUserEntry(hub.rootConversation, `工单 ${abaTid} 你来接手负责`, "r3-aba-g1");
     const eG2 = await appendRealUserEntry(hub.rootConversation, `把工单 ${abaTid} 转交给 ${designer.name} 负责`, "r3-aba-g2");
-    const eG3 = await appendRealUserEntry(hub.rootConversation, `@Kulo 工单 ${abaTid} 重新由你接手负责`, "r3-aba-g3");
+    const eG3 = await appendRealUserEntry(hub.rootConversation, `工单 ${abaTid} 重新由你接手负责`, "r3-aba-g3");
     const eStopTurn = await appendRealUserEntry(hub.rootConversation, `停止工单 ${abaTid}`, "r3-aba-stop-turn");
 
     // Step g1: Kulo owns `abaTid` at generation 1, freeze `g1Snapshot`:
@@ -3249,7 +3286,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       caller: liveRoot, targetKey: "ticket:T-r4-child", kind: "ticket", topicId: "t-coder",
       mode: "supervisor", targetAgentId: "designer", grantedByEntryId: sup1Eid, now: now + 321,
     }, BG);
-    const xferTopicEid = await appendRealUserEntry(rootConv, "@Kulo 请接手话题 topic:t-coder", "r4-17-topic", now + 322);
+    const xferTopicEid = await appendRealUserEntry(rootConv, "请 Kulo 接手话题 topic:t-coder", "r4-17-topic", now + 322);
     await transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: xferTopicEid, now: now + 323,
@@ -3443,9 +3480,9 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       delete tk.finalRelay; delete tk.finalRelayPending; delete tk.deliveryClaim;
     }, BG);
 
-    const e18G1 = await appendRealUserEntry(hub.rootConversation, `@Kulo 工单 ${steerAbaTid} 你来接手负责`, "r4-18-g1");
+    const e18G1 = await appendRealUserEntry(hub.rootConversation, `工单 ${steerAbaTid} 你来接手负责`, "r4-18-g1");
     const e18G2 = await appendRealUserEntry(hub.rootConversation, `把工单 ${steerAbaTid} 转交给 ${hubDesigner.name} 负责`, "r4-18-g2");
-    const e18G3 = await appendRealUserEntry(hub.rootConversation, `@Kulo 工单 ${steerAbaTid} 重新由你接手负责`, "r4-18-g3");
+    const e18G3 = await appendRealUserEntry(hub.rootConversation, `工单 ${steerAbaTid} 重新由你接手负责`, "r4-18-g3");
     const e18Steer = await appendRealUserEntry(hub.rootConversation, `继续推进工单 ${steerAbaTid}`, "r4-18-steer");
     await hub.harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
@@ -3703,7 +3740,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     const liveRoot = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, {
       conversationId: rootCid, topicId: "root", isAutomaticTurn: false,
     });
-    const legTopicToKuloEid = await appendRealUserEntry(rootConv, "@Kulo 请接手话题 topic:t-coder", "r5-17-tp-kulo", now + 305);
+    const legTopicToKuloEid = await appendRealUserEntry(rootConv, "请 Kulo 接手话题 topic:t-coder", "r5-17-tp-kulo", now + 305);
     await transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: legTopicToKuloEid, now: now + 306,
@@ -4142,7 +4179,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
         originTopicId: "t-coder", originConversationId: coderCid, createdAt: now + 130, updatedAt: now + 130,
       };
     }, BG);
-    const r613Eid = await appendRealUserEntry(rootConv, "@Kulo 请接手工单 T-r6-13", "r6-13-plain-err", now + 131);
+    const r613Eid = await appendRealUserEntry(rootConv, "请 Kulo 接手工单 T-r6-13", "r6-13-plain-err", now + 131);
     await expect(harness.commit(async (tx) => {
       await prepareMainBrainNaturalTurnInTx(tx, {
         cid: rootCid, inputEntryIds: [r613Eid], projectScope: null, scoped: false, authorId: "kulo", redact: idFn,
@@ -4682,7 +4719,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     const liveRoot17 = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, {
       conversationId: rootCid, topicId: "root", isAutomaticTurn: false,
     });
-    const xferTicketOnlyEid = await appendRealUserEntry(rootConv, "@Kulo 请接手工单 ticket:T-r6-17", "r7-17-ticket-only", now + 405);
+    const xferTicketOnlyEid = await appendRealUserEntry(rootConv, "请 Kulo 接手工单 ticket:T-r6-17", "r7-17-ticket-only", now + 405);
     await transferWorkAuthority(harness, {
       caller: liveRoot17, targetKey: "ticket:T-r6-17", kind: "ticket", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: xferTicketOnlyEid, now: now + 406,
@@ -4936,9 +4973,18 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     const r16CoderCaller = resolveScheduleCallerFromState((await r16H.harness.snapshot(KuloStateDoc, BG))!, {
       conversationId: r16H.coderCid, topicId: "t-coder", isAutomaticTurn: false,
     });
+    const literalEid = await appendRealUserEntry(r16H.coderConv, "这个话题，海报设计由@Kulo接手", "r8-16-literal", now + 109);
+    const literalEntries = (await r16H.coderConv.entries({ minEntryId: literalEid as EntryId, maxEntryId: literalEid as EntryId }, 1, undefined, BG)).items;
+    await expect(r16H.harness.commit(tx => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, literalEntries), BG))
+      .resolves.toBeUndefined();
+    for (const [kind, targetKey] of [["ticket", "ticket:T-r8-16-gw"], ["topic", "topic:t-coder"]] as const) {
+      await expect(transferWorkAuthority(r16H.harness, {
+        caller: r16CoderCaller, targetKey, kind, topicId: "t-coder", mode: "owner", targetAgentId: "kulo", grantedByEntryId: literalEid,
+      }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    }
     for (const [idx, [utterance, targetAgent]] of ([
       ["请 Designer 接手 topic:t-coder 里的海报设计工作", "designer"],
-      ["这个话题，海报设计由@Kulo接手", "kulo"],
+      ["这个话题，海报设计由 Kulo 接手", "kulo"],
       ["请 Designer 接手这个待处理工作", "designer"],
     ] as const).entries()) {
       const eid = await appendRealUserEntry(r16H.coderConv, utterance, `r8-16-bad-${idx}`, now + 110 + idx);
@@ -5086,14 +5132,14 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     const r17RootCaller = resolveScheduleCallerFromState((await r17H.harness.snapshot(KuloStateDoc, BG))!, {
       conversationId: r17H.rootCid, topicId: "root", isAutomaticTurn: false,
     });
-    const sameIdTkEid = await appendRealUserEntry(r17H.rootConv, "@Kulo 请接手工单 ticket:SHARED-256", "r8-17-sameid-tk", now + 500);
+    const sameIdTkEid = await appendRealUserEntry(r17H.rootConv, "请 Kulo 接手工单 ticket:SHARED-256", "r8-17-sameid-tk", now + 500);
     await transferWorkAuthority(r17H.harness, {
       caller: r17RootCaller, targetKey: "ticket:SHARED-256", kind: "ticket", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: sameIdTkEid, now: now + 500,
     }, BG);
     const bulkEids: number[] = [];
     for (let i = 0; i < 260; i++) {
-      bulkEids.push(await appendRealUserEntry(r17H.rootConv, `@Kulo 请接手工单 ticket:T-evict-${i}`, `r8-17-bulk-${i}`, now + 510 + i));
+      bulkEids.push(await appendRealUserEntry(r17H.rootConv, `请 Kulo 接手工单 ticket:T-evict-${i}`, `r8-17-bulk-${i}`, now + 510 + i));
     }
     await r17H.harness.commit(async (tx) => {
       for (let i = 0; i < 260; i++) {
@@ -5301,7 +5347,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["topic:t-coder"]).toBeUndefined();
     expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["ticket:T-r9-16-dc"]).toBeUndefined();
 
-    const designCoreEid = await appendRealUserEntry(r16H.coderConv, "请 @Kulo 接手这个设计工作", "r9-16-design-core", now + 353);
+    const designCoreEid = await appendRealUserEntry(r16H.coderConv, "请 Kulo 接手这个设计工作", "r9-16-design-core", now + 353);
     const designCoreEntries = (await r16H.coderConv.entries({ minEntryId: designCoreEid as EntryId, maxEntryId: designCoreEid as EntryId }, 1, undefined, BG)).items;
     const designGrant = await r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, designCoreEntries, now + 354), BG);
     expect(designGrant).toMatchObject({ targetKey: "ticket:T-r9-16-poster", kind: "ticket", ownerId: "kulo" });
@@ -5333,7 +5379,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       caller: r17CoderCaller, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
       mode: "owner", targetAgentId: "designer", grantedByEntryId: eTopic1, now: now + 401,
     }, BG);
-    const eGoalOwner2 = await appendRealUserEntry(r17H.rootConv, "@Kulo 请接手目标 goal:G-r9-17-chain", "r9-17-g-rev2", now + 402);
+    const eGoalOwner2 = await appendRealUserEntry(r17H.rootConv, "请 Kulo 接手目标 goal:G-r9-17-chain", "r9-17-g-rev2", now + 402);
     const gOwnerGrant = await transferWorkAuthority(r17H.harness, {
       caller: r17RootCaller, targetKey: "goal:G-r9-17-chain", kind: "goal", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: eGoalOwner2, now: now + 402,

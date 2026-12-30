@@ -211,10 +211,22 @@ export const randomBlindCollapseId = (kind: ApnsCollapseKind) => collapseIdFromB
 
 const workspaceReplyTarget = z.strictObject({ expectedConversationId: uint.positive(), expectedAssistantRevision: uint, expectedWorkspaceRevision: uint });
 export const PushE2eeInnerPayloadSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: ApnsPushCategorySchema, hubId: routeId, t: z.string(), st: z.string().optional(), b: z.string(), dst: ApnsPushDestinationSchema.optional(), th: z.string().optional(), replyTarget: workspaceReplyTarget.optional() })
+  z.strictObject({
+    kind: ApnsPushCategorySchema, hubId: routeId, t: z.string(), st: z.string().optional(), b: z.string(),
+    dst: ApnsPushDestinationSchema.optional(), th: z.string().optional(), replyTarget: workspaceReplyTarget.optional(),
+    messageAt: uint.positive().optional(), badgeRevision: uint.positive().optional(),
+  })
+    .refine((d) => d.messageAt === undefined || (d.dst?.kind === "topic" &&
+      (d.kind === "reply_completed" || d.kind === "proactive_topic" || d.kind === "assistant_alert")),
+    { path: ["messageAt"], error: "A message position requires a conversation alert" })
     .refine((d) => !d.replyTarget || d.dst?.kind === "topic", { path: ["replyTarget"], error: "A reply target requires a topic" })
     .refine((d) => !d.dst || d.dst.hubId === d.hubId, { path: ["dst", "hubId"], error: "Hub mismatch" }),
-  z.strictObject({ kind: z.literal("sync_hint"), badge: uint.optional(), clearedTopicId: routeId.optional(), renewRelayToken: z.literal(true).optional() }),
+  z.strictObject({
+    kind: z.literal("sync_hint"), badge: uint.optional(), clearedTopicId: routeId.optional(), renewRelayToken: z.literal(true).optional(),
+    readAt: uint.positive().optional(), badgeRevision: uint.positive().optional(),
+  })
+    .refine((d) => d.readAt === undefined || !!d.clearedTopicId, { path: ["readAt"], error: "A read position requires a topic" })
+    .refine((d) => d.badgeRevision === undefined || d.badge !== undefined, { path: ["badgeRevision"], error: "A badge revision requires a badge" }),
 ]).refine((d) => apnsPayloadByteLength(d) <= MAX_RELAY_INNER_PLAINTEXT_BYTES, "Inner payload exceeds 2684 UTF-8 bytes");
 export type PushE2eeInnerPayload = z.infer<typeof PushE2eeInnerPayloadSchema>;
 

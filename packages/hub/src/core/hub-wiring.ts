@@ -35,6 +35,7 @@ import { HubTopicManager } from "../hub-topic-manager.js";
 import { HubFailureRecovery, HubWatchdog } from "../restart-gate.js";
 import { KuloImageConfiguration } from "../image-configuration.js";
 import { createMainBrainWiring } from "../main-brain-wiring.js";
+import { prepareMainReviewInTx } from "../main-review.js";
 import { MainConversationArchiveService } from "../main-conversation-archive.js";
 import { McpAppBridgeService } from "../mcp-app-bridge.js";
 import { KuloMediaJobs } from "../media-jobs.js";
@@ -528,6 +529,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     steerWorkspaceReply: (p, ctx) => ticketControl.steerTicket(p, ctx),
     resolveWorkspaceAgent: assistant => rt._resolveOrchestratorAgent(assistant),
     completeBackgroundJson: input => ambientModel.completeDedicatedBackgroundJson(input),
+    prepareRoutingReview: (tx, topicId, cid) => prepareMainReviewInTx(tx, { harness, ambient: ambientModel, defaultProviderId: providerId }, topicId, cid),
     ...core, topics, getMainBrainRunner: () => mainBrain?.runner,
     transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
     canHandleNativeAudio: (assistant, record) => {

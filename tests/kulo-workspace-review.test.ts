@@ -138,13 +138,13 @@ it("keeps an express assignment with Kulo and its invited worker, without asking
   await hub.ambientModel.configure({ mode: "off" });
   const worker = await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "" });
   const topic = await hub.collaboration.saveTopic({ title: "共同话题", members: ["kulo", "evolver", worker.id] });
-  const text = "@Kulo 让 @Coder 核对两份记录，你跟进。";
+  const text = "@Kulo 让 Coder 核对两份记录，你跟进。";
   const opts = { topicId: topic.id, requestId: "delegate", expectedWorkspaceRevision: topic.collaboration!.revision,
-    workspaceMentions: [mentions[0]!, { id: worker.id, name: worker.name, start: 8, end: 14 }] };
+    workspaceMentions: [mentions[0]!] };
   const status = await (await hub.sendUserMessage(text, opts, ctx)).wait(ctx);
   const input = await hub.harness.commit(tx => tx.entry(status.entry!), ctx);
   expect(input?.data).toMatchObject({
-    workspaceAuthor: { id: "kulo" }, workspaceAssignment: { recipients: ["kulo"] },
+    workspaceAuthor: { id: "kulo" }, workspaceAssignment: { recipients: ["kulo"], mentions: opts.workspaceMentions },
     agentDispatchIntent: { targets: [{ agentId: worker.id }] },
   });
   const tickets = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets);

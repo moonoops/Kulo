@@ -680,8 +680,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     await harness.root(BG);
     const now = Date.UTC(2026, 11, 25, 12, 0, 0);
     const { eSupId, eOwnId } = await harness.commit(async (tx) => {
-      const eSup = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 支付网关灰度这个目标帮我盯一下" } });
-      const eOwn = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 网关连接池调优这个任务接下来你来接手负责" } });
+      const eSup = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "支付网关灰度这个目标帮我盯一下" } });
+      const eOwn = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "网关连接池调优这个任务接下来你来接手负责" } });
       return { eSupId: Number(eSup.id), eOwnId: Number(eOwn.id) };
     }, BG);
 
@@ -743,12 +743,12 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       await transferWorkAuthorityInTx(tx, {
         caller: rootCaller, targetKey: "goal:goal-coder-granted", kind: "goal", topicId: "topic-coder-dm",
         initialOwnerId: "coder", mode: "supervisor", targetAgentId: "kulo",
-        userText: "@Kulo 支付网关灰度这个目标帮我盯一下", grantedByEntryId: eSupId, now: now + 20,
+        userText: "支付网关灰度这个目标帮我盯一下", grantedByEntryId: eSupId, now: now + 20,
       });
       await transferWorkAuthorityInTx(tx, {
         caller: rootCaller, targetKey: "ticket:T-CODER-GRANTED", kind: "ticket", topicId: "topic-coder-dm",
         initialOwnerId: "coder", mode: "owner", targetAgentId: "kulo",
-        userText: "@Kulo 网关连接池调优这个任务接下来你来接手负责", grantedByEntryId: eOwnId, now: now + 30,
+        userText: "网关连接池调优这个任务接下来你来接手负责", grantedByEntryId: eOwnId, now: now + 30,
       });
     }, BG);
 
@@ -799,8 +799,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     await harness.root(BG);
     const now = Date.UTC(2026, 11, 25, 14, 0, 0);
     const { eSup2Id, eOwn2Id } = await harness.commit(async (tx) => {
-      const eSup = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 帮我盯着这个索引重建目标" } });
-      const eOwn = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 这个索引重建目标接下来你来接手负责" } });
+      const eSup = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "帮我盯着这个索引重建目标" } });
+      const eOwn = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "这个索引重建目标接下来你来接手负责" } });
       return { eSup2Id: Number(eSup.id), eOwn2Id: Number(eOwn.id) };
     }, BG);
 
@@ -839,7 +839,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       const caller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
       return transferWorkAuthorityInTx(tx, {
         caller, targetKey: "goal:goal-sync-1", kind: "goal", topicId: "topic-coder",
-        mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯着这个索引重建目标",
+        mode: "supervisor", targetAgentId: "kulo", userText: "帮我盯着这个索引重建目标",
         grantedByEntryId: eSup2Id, now: now + 100,
       });
     }, BG);
@@ -856,7 +856,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       const caller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
       return transferWorkAuthorityInTx(tx, {
         caller, targetKey: "goal:goal-sync-1", kind: "goal", topicId: "topic-coder",
-        mode: "owner", targetAgentId: "kulo", userText: "@Kulo 这个索引重建目标接下来你来接手负责",
+        mode: "owner", targetAgentId: "kulo", userText: "这个索引重建目标接下来你来接手负责",
         grantedByEntryId: eOwn2Id, now: now + 200,
       });
     }, BG);
@@ -2137,8 +2137,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.goalGenerationHighWater?.["goal-r2-hwm"]).toBe(1);
 
     const rootCaller = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, { conversationId: rootCid, isAutomaticTurn: false });
-    const userMsg1 = "@Kulo goal-r2-hwm 接下来由你接手负责";
-    const userMsg2 = "@Coder 帮我跟进监督 goal-r2-hwm";
+    const userMsg1 = "goal-r2-hwm 接下来由你接手负责";
+    const userMsg2 = "让 Coder 帮我跟进监督 goal-r2-hwm";
     const [xferEntry1, xferEntry2] = await harness.commit(async (tx) => [
       await tx.appendEntry(KuloUserEntry, rootConv.id, { data: { text: userMsg1, createdAt: now + 90 } as never }),
       await tx.appendEntry(KuloUserEntry, rootConv.id, { data: { text: userMsg2, createdAt: now + 95 } as never }),
@@ -3013,7 +3013,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
         stopCondition: "Coder 验收通过", deliveryTarget: "root", now,
       });
       const u = await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
-        data: { text: `@Coder goal-r4-root-to-coder 接下来由你接手负责` },
+        data: { text: "请 Coder 接手目标 goal-r4-root-to-coder" },
       });
       await tx.appendEntry(KuloUserEntry, coderCid as ConversationId, {
         data: { text: "为接手的目标安排一次复查" },

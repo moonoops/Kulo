@@ -23,7 +23,7 @@ import {
 } from "./work-continuity-doc.js";
 import {
   directMemberOfTopic, findVerifiedDirectOwnerTransferReceiptInMap, isPermanentWakeInvalidationError,
-  normalizeWorkTargetKey, resolveAgentActiveConversation, resolveMemberRecipientTopic,
+  normalizeWorkTargetKey, resolveAgentActiveConversation, resolveMemberRecipientTopic, selectedTransferMembers,
 } from "./work-handoff-parse.js";
 
 export {
@@ -31,7 +31,7 @@ export {
   resolveAgentActiveConversation, resolveMemberRecipientTopic,
 };
 
-export interface WorkMaintenanceLogEntry { id: string; key: string; summary: string; disposition: "record"; at: number }
+export interface WorkMaintenanceLogEntry { topicId?: string; conversationId?: number; id: string; key: string; summary: string; disposition: "record"; at: number }
 export interface DeferredMailboxItem {
   id: string; revision: number; targetAgentId: string; conversationId: number;
   topicId: string; projectScope: string | null; fromAgentId: string; summary: string;
@@ -810,6 +810,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     existingGoal?.lastGrantRevision ?? 0, existingGoal ? (continuityDoc.goalGrantRevisionHighWater?.[existingGoal.id] ?? 0) : 0,
   ) + 1;
   const next = validateExplicitWorkTransfer(stateDoc, input.caller, seedGrant, input.mode, cleanTarget, {
+    selectedMemberIds: selectedTransferMembers(stateDoc, input.caller.topicId, entry),
     userText: entryText, targetKey: input.targetKey, kind: input.kind, topicId: authTopicId, projectId: authProjectId, ownerId: authOwnerId,
     ownerSource: inheritedParent ? "topic" : undefined, ownerGrantRevision: inheritedParent ? inheritedParent.revision : undefined,
     grantedByEntryId: input.grantedByEntryId, revision: nextGrantRevision, now: input.now, assistantDoc: asstDoc, knownTargetIds: Object.keys(continuityDoc.goals), knownTargets,

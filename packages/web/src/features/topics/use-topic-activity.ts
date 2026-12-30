@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useState, type RefObject } from "react";
 import * as P from "@kulo/protocol";
 import { useConversationFocus } from "../chat/use-conversation-focus";
-import { visibleSpeechIds } from "../chat/speech-segments";
+import { visibleReplyIds } from "../chat/speech-segments";
 import type { HubConnection } from "../shell/use-workbench-state";
 import { conversationTaskOwner, isConversationUpdate, isTicketRunHealthStuck, taskIsRecovering, taskNeedsAttention, visibleTaskCards } from "../tasks/task-model";
-import { topicMessageTime, visibleTopicRead } from "./topic-read-cursors";
+import { mergeReadCursors, visibleTopicRead } from "./topic-read-cursors";
+import { useTopicReadSync } from "./use-topic-read-sync";
 
 export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean }>;
 export type SeenTopicActivity = {
   assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean;
-  proactiveSeq?: number; readAt?: number; unreadAt?: number;
+  conversationId?: number; proactiveSeq?: number; readAt?: number; unreadAt?: number;
 };
 export type SeenTopicActivities = Record<string, SeenTopicActivity>;
 export type TopicNotificationCounts = { failureCount: number; attentionCount: number };
@@ -87,6 +88,7 @@ export function parseSeenTopicActivities(value: string | null): SeenTopicActivit
     return Object.fromEntries(Object.entries(raw).filter((e): e is [string, SeenTopicActivity] =>
       isObj(e[1]) && (e[1].assistant === null || isInt(e[1].assistant)) && (e[1].settled === null || isInt(e[1].settled))
       && (e[1].unread === undefined || typeof e[1].unread === "boolean") && (e[1].proactiveSeq === undefined || isInt(e[1].proactiveSeq))
+      && (e[1].conversationId === undefined || isInt(e[1].conversationId))
       && (e[1].readAt === undefined || isInt(e[1].readAt)) && (e[1].unreadAt === undefined || isInt(e[1].unreadAt))
       && isObj(e[1].tasks) && Object.values(e[1].tasks).every((s) => typeof s === "string"),
     ));
@@ -106,19 +108,26 @@ export function reconcileTopicActivity(
     const group = byTopic.get(tp.id);
     const list = group?.list ?? [];
     const tasks = group?.tasks ?? {};
-    const prev = seen[tp.id];
+    const saved = seen[tp.id];
+    const prev = saved?.conversationId === undefined || saved.conversationId === tp.conversationId ? saved : undefined;
     const asst = act ? (act.lastAssistantMessageId ?? 0) : (prev?.assistant ?? null);
     const setl = act && !act.busy ? asst : (prev?.settled ?? (act ? asst : null));
     const pro = tp.origin === "proactive" ? (tp.proactiveSeq ?? 1) : undefined;
     const readAt = topicReadAt?.[tp.id];
     // Do not use an old cursor to acknowledge a later ticket transition or a new reply.
     // A reply may arrive after its acknowledgement on a different subscription.
-    const messageAt = topicMessageTime(tp, act, prev?.unreadAt);
+    const replyAt = Math.max(tp.lastAssistantMessageAt ?? 0, act?.lastAssistantMessageAt ?? 0);
+    // Before conversationId was stored, unreadAt could point at an outgoing
+    // message. It must not hold a confirmed read behind the user's own send.
+    const known = prev?.conversationId === undefined && tp.lastAssistantMessageAt !== undefined ? 0 : prev?.unreadAt ?? 0;
+    const messageAt = Math.max(replyAt, known);
     const covered = !!readAt && readAt >= messageAt &&
       (readAt > (prev?.readAt ?? 0) || (!!act?.lastAssistantMessageAt && asst !== null && asst > (prev?.assistant ?? 0)));
     const read = readId === tp.id || covered;
-    // After a Hub restart, inactive conversations can have a summary but no cached activity.
-    const newerReply = !!readAt && prev?.assistant == null && (act?.lastAssistantMessageAt ?? tp.lastMessageAt ?? 0) > readAt;
+    // Old snapshots without a cursor or a reply position establish a baseline.
+    // The first subsequent live reply still counts, even for a never-opened topic.
+    const firstActivity = !!prev && prev.assistant === null && !!act?.lastAssistantMessageAt;
+    const newerReply = !!topicReadAt && replyAt > (readAt ?? 0) && (tp.lastAssistantMessageAt !== undefined || !!readAt || firstActivity);
     const unread = read ? false : newerReply || (prev
       ? !!(prev.unread || (act && prev.assistant !== null && asst !== null && asst > prev.assistant)
         || (act && !act.busy && prev.settled !== null && setl !== null && setl > prev.settled)
@@ -134,14 +143,15 @@ export function reconcileTopicActivity(
     }
     const pSeq = b?.proactiveSeq ?? (pro !== undefined ? (b || unread ? 0 : pro) : undefined);
     const acknowledged = covered ? readAt : prev?.readAt;
-    const assistant = b?.assistant ?? asst, settled = covered ? asst : b?.settled ?? setl;
-    const unreadAt = unread && topicReadAt && (tp.lastMessageAt || act?.lastAssistantMessageAt || prev?.unreadAt) ? messageAt : undefined;
-    if (prev && prev.assistant === assistant && prev.settled === settled && prev.unread === unread && prev.proactiveSeq === pSeq
+    const assistant = b?.assistant ?? asst;
+    const settled = covered || (read && topicReadAt && replyAt) ? asst : b?.settled ?? setl;
+    const unreadAt = unread && topicReadAt && messageAt ? messageAt : undefined;
+    if (prev && prev.conversationId === tp.conversationId && prev.assistant === assistant && prev.settled === settled && prev.unread === unread && prev.proactiveSeq === pSeq
       && prev.readAt === acknowledged && prev.unreadAt === unreadAt && sameTasks(prev.tasks, tracked)) {
       next[tp.id] = prev;
     } else {
       next[tp.id] = {
-        assistant, settled, tasks: b ? tracked : { ...tracked }, unread,
+        conversationId: tp.conversationId, assistant, settled, tasks: b ? tracked : { ...tracked }, unread,
         ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}), ...(acknowledged !== undefined ? { readAt: acknowledged } : {}),
         ...(unreadAt !== undefined ? { unreadAt } : {}),
       };
@@ -155,7 +165,7 @@ export function reconcileTopicActivity(
   return { seen: unchanged ? seen : next, states };
 }
 export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSummary[], activeTopicId: string, viewingConversation: boolean, scrollRef?: RefObject<HTMLElement | null>) {
-  const { tickets, topicActivities, topicReadAt, topicReadHubId, messages, sendWs } = hub;
+  const { tickets, topicActivities, topicReadAt, topicReadHubId, messages } = hub;
   const key = topicReadHubId ? `${SEEN_KEY}:${topicReadHubId}` : SEEN_KEY;
   const initial = useMemo(() => { try { return parseSeenTopicActivities(localStorage.getItem(key)); } catch { return {}; } }, [key]);
   const [saved, setSaved] = useState({ key, seen: initial });
@@ -164,68 +174,55 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
   const ready = hub.connected && hub.subscriptionsReady;
   const visible = ready && focused && viewingConversation && hub.conversationLoaded && hub.activeTopicId === activeTopicId;
   const activity = topicActivities[activeTopicId];
-  const speech = visible && messages.at(-1)?.speech ? messages : undefined;
-  // An arriving segment may have been committed but still be below the scroll port.
-  const [rendered, setRendered] = useState<{ rows: typeof messages; at: number }>();
+  const reply = useMemo(() => visible ? P.latestAssistantReply(messages) : undefined, [visible, messages]);
+  const current = topics.find(t => t.id === activeTopicId);
+  // An arriving reply may have been committed but still be below the scroll port.
+  const [rendered, setRendered] = useState<{ rows: typeof messages; id?: number }>();
   useEffect(() => {
     const node = scrollRef?.current;
-    if (!speech || !node) { setRendered(undefined); return; }
+    if (!reply || !node) { setRendered(undefined); return; }
+    const index = messages.lastIndexOf(reply);
     const measure = () => {
-      const id = visibleSpeechIds(speech, node).at(-1);
-      const at = id ? speech.findLast(row => row.id === id)?.createdAt ?? 0 : 0;
-      setRendered(prev => prev?.rows === speech && prev.at === at ? prev : { rows: speech, at });
+      const id = visibleReplyIds(messages, node, index).at(-1);
+      setRendered(prev => prev?.rows === messages && prev.id === id ? prev : { rows: messages, id });
     };
     measure();
     node.addEventListener("scroll", measure);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
     observer?.observe(node);
+    if (node.firstElementChild) observer?.observe(node.firstElementChild);
     return () => { node.removeEventListener("scroll", measure); observer?.disconnect(); };
-  }, [speech, scrollRef]);
+  }, [reply, messages, scrollRef]);
   const displayed = useMemo(() => {
-    if (!visible) return;
-    const topic = topics.find((t) => t.id === activeTopicId);
-    if (!speech) return visibleTopicRead(topic, activity, messages);
-    if (!topic || topic.deletedAt || topic.draft || rendered?.rows !== speech || !rendered.at) return;
-    return { topicId: topic.id, readAt: rendered.at };
-  }, [visible, topics, activeTopicId, activity, messages, speech, rendered]);
-  const latest = displayed && displayed.readAt >= Math.max(seen[activeTopicId]?.unreadAt ?? 0,
-    speech ? activity?.lastAssistantMessageAt ?? 0 : 0) ? displayed : undefined;
+    if (!reply || !current || current.deletedAt != null || current.draft || current.archived) return;
+    if (scrollRef && (rendered?.rows !== messages || !rendered.id)) return;
+    if (!reply.speech) return visibleTopicRead(current, activity, messages);
+    const segment = messages.findLast(row => row.id === rendered?.id);
+    if (segment?.createdAt && !segment.delivery && P.isUserFacingAssistantMessage(segment)) return { topicId: current.id, readAt: segment.createdAt };
+  }, [reply, current, activity, messages, scrollRef, rendered]);
+  const previous = seen[activeTopicId];
+  const latest = displayed && displayed.readAt >= Math.max(previous?.conversationId === current?.conversationId ? previous?.unreadAt ?? 0 : 0,
+    activity?.lastAssistantMessageAt ?? 0, current?.lastAssistantMessageAt ?? 0) ? displayed : undefined;
+  const localReadAt = useTopicReadSync(hub, reply?.speech ? displayed : latest);
+  const reads = useMemo(() => topicReadAt && mergeReadCursors(topicReadAt, localReadAt), [topicReadAt, localReadAt]);
   const readableTopicId = topicReadAt ? latest?.topicId : visible ? activeTopicId : undefined;
   const taskIndex = useMemo(() => indexTopicTasks(tickets), [tickets]);
   const res = useMemo(
-    () => reconcileTopicActivity({ topics, tickets, topicActivities, topicReadAt, seen, readableTopicId }, taskIndex),
-    [topics, tickets, topicActivities, topicReadAt, seen, readableTopicId, taskIndex],
+    () => reconcileTopicActivity({ topics, tickets, topicActivities, topicReadAt: reads, seen, readableTopicId }, taskIndex),
+    [topics, tickets, topicActivities, reads, seen, readableTopicId, taskIndex],
   );
   useEffect(() => {
     if (res.seen === seen) return;
     setSaved({ key, seen: res.seen });
     writeStorage(key, res.seen);
   }, [res.seen, seen, key]);
-  // Keep unacknowledged reads through a reconnect even if the user has switched topics.
-  const pending = useRef({ key, reads: new Map<string, number>(), connected: false });
-  useEffect(() => {
-    if (pending.current.key !== key || !topicReadAt) pending.current = { key, reads: new Map(), connected: false };
-    const state = pending.current;
-    if (!ready || !topicReadAt) {
-      state.connected = false;
-      return;
-    }
-    for (const [id, at] of state.reads) {
-      if ((topicReadAt[id] ?? 0) >= at) state.reads.delete(id);
-      else if (!state.connected) sendWs({ type: "topic.read", topicId: id, readAt: at });
-    }
-    state.connected = true;
-    const cursor = speech ? displayed : latest;
-    if (!cursor || (activity?.busy && !speech) || cursor.readAt <= Math.max(topicReadAt[activeTopicId] ?? 0, state.reads.get(activeTopicId) ?? 0)) return;
-    state.reads.set(activeTopicId, cursor.readAt);
-    sendWs({ type: "topic.read", ...cursor });
-  }, [ready, key, topicReadAt, activeTopicId, latest, speech, displayed, activity, sendWs]);
   // Activity can arrive one frame before its message. Defer only the badge while
   // following the chat. Leaving before delivery must still reveal the unread reply.
   const row = res.states[activeTopicId];
   const replyId = activity?.lastAssistantMessageId;
-  if (visible && !latest && row?.unread && replyId && !messages.some(m => m.id === replyId && P.isUserFacingAssistantMessage(m))) {
-    return { ...res.states, [activeTopicId]: { ...row, unread: false } };
+  const measuring = !!scrollRef && !!reply && rendered?.rows !== messages;
+  if (visible && !latest && row?.unread && (measuring || (replyId && replyId > (reply?.id ?? 0)))) {
+    return { states: { ...res.states, [activeTopicId]: { ...row, unread: false } }, localReadAt, deferredTopicId: activeTopicId };
   }
-  return res.states;
+  return { states: res.states, localReadAt, deferredTopicId: undefined };
 }

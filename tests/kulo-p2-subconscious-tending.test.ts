@@ -58,6 +58,43 @@ async function openTestHarness(dbPath?: string) {
 }
 
 describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counterexamples #3/#13 & 5-Gate Why", () => {
+  it("never reassigns personal or unknown evidence to a topic, project or unmapped conversation", async () => {
+    const { harness } = await openTestHarness();
+    const incrementalEvidence = [undefined, " ", "topic:root", "topic:team", "project:proj-alpha", "topic:other"].map((scope, i) => ({
+      id: String(i), sourceApp: "lark:work", scope, summary: `digest-${i}`, occurredAt: 1_000, watermark: `mark-${i}`,
+    }));
+    const assemble = (input: { topicId?: string; conversationId?: number; projectId?: string }) =>
+      harness.commit((tx) => assembleBoundedWorkPackInTx(tx, { ...input, incrementalEvidence }), BG);
+    const team = await assemble({ topicId: "team" });
+    expect(team.validEvidenceIds).toEqual(["3"]);
+    expect(team.candidateWatermarks).toEqual({ "lark:work": "mark-3" });
+    const project = await assemble({ topicId: "topic-alpha" });
+    expect(project.validEvidenceIds).toEqual(["4"]);
+    expect((await assemble({ topicId: "root", projectId: "proj-alpha" })).validEvidenceIds).toEqual(["4"]);
+    expect((await assemble({ conversationId: 777 })).validEvidenceIds).toEqual([]);
+    const home = await assemble({ topicId: "root" });
+    expect(home.validEvidenceIds).toEqual(["0", "1", "2"]);
+    expect(home.incrementalEvidence.every((ev) => ev.scope === "topic:root")).toBe(true);
+  });
+
+  it("discards a personal idle request if the active home changes in the provider queue", async () => {
+    const { harness } = await openTestHarness();
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+    let sent = false;
+    const result = await runL1SubconsciousTendingPass(harness, {
+      topicId: "root", incrementalEvidence: [{ id: "d1", sourceApp: "lark:work", summary: "Private", occurredAt: 1_000 }],
+      ambientModel: { completeZeroToolJson: async (req) => {
+        await req.beforeSend?.();
+        await harness.commit(async (tx) => { (await tx.doc(KuloStateDoc)).conversationToTopic!["1"] = "topic-alpha"; }, BG);
+        await req.onWireSend?.();
+        sent = true;
+        return "{}";
+      } },
+    });
+    expect(sent).toBe(false);
+    expect(result.status).toBe("aborted_revoked");
+  });
+
   it("L0 Stage -> Crash -> Restart -> Commit: preserves uncommitted changes across restart and makes 0 LLM calls when fingerprint is unchanged", async () => {
     const dir = useTempDir("kulo-p2-l0-stage-");
     const dbPath = path.join(dir, "durable.sqlite");
@@ -265,7 +302,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
         { id: "ev-f1", sourceApp: "lark:work", summary: "讨论 ProjectSecretX 的排期", occurredAt: now - 200 },
         { id: "ev-f2", sourceApp: "lark:work", summary: "提到 AlphaOnlySecret 的备注", occurredAt: now - 180 },
         { id: "ev-ok", sourceApp: "lark:work", summary: "法务返回条款修改意见 INTERNAL_TOKEN_99 与 OtherProjSecret 正常可见", occurredAt: now - 100 },
-      ],
+      ].map((ev) => ({ ...ev, scope: "project:proj-alpha" })),
       now,
     }), BG);
 
@@ -799,7 +836,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const failRes = await runL1SubconsciousTendingPass(harness, {
       ambientModel: { completeZeroToolJson: timeoutModel },
       topicId: "topic-alpha",
-      incrementalEvidence: [{ id: "ev-9", sourceApp: "lark:work", summary: "新报告进展", occurredAt: now - 100, watermark: "wm-fail-1" }],
+      incrementalEvidence: [{ id: "ev-9", scope: "project:proj-alpha", sourceApp: "lark:work", summary: "新报告进展", occurredAt: now - 100, watermark: "wm-fail-1" }],
       now,
     });
     expect(failRes.status).toBe("failed");
@@ -1669,5 +1706,212 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(l1TombRes.reason).toBe("forgotten_term_revoked");
     expect(l1TombRes.llmCalls).toBe(0);
     expect(l1WireSends).toBe(0);
+  });
+});
+
+describe("Idle review handoff", () => {
+  const now = 500_000;
+  const events = [
+    { id: "proof1", sourceApp: "lark:work", summary: "回执写已收齐附件", occurredAt: now - 700, watermark: "1" },
+    { id: "proof2", sourceApp: "lark:work", summary: "审核只收到正文", occurredAt: now - 500, watermark: "2" },
+    { id: "other", sourceApp: "lark:work", summary: "无关的待办详情", occurredAt: now - 300, watermark: "3" },
+  ];
+  const proposal = {
+    id: "receipt-check", targetCommitmentId: "send", completedSummary: "正文已收", remainingOpenSummary: "核对附件",
+    evidenceRefs: ["proof1", "proof2"], requiresBackstageReview: true,
+  };
+  const verdict = { partialProposals: [proposal], challengedDecisions: [{ id: "assumption", reason: "签收回执相矛盾", evidenceRefs: ["proof2"] }] };
+  const accepted = { status: "accepted" as const, receiptRef: "decision:1", resolution: "保留附件跟进", llmCalls: 1 };
+  async function setup(dbPath?: string) {
+    const h = await openTestHarness(dbPath);
+    await h.harness.commit(async tx => {
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+      await recordWorkCommitmentInTx(tx, { id: "send", topicId: "root", conversationId: 1, actor: "user",
+        summary: "甲方收到正文与附件", epistemic: "confirmed", evidenceRefs: ["user:1"], now });
+      await recordDecisionBasisInTx(tx, { id: "assumption", topicId: "root", conversationId: 1,
+        claim: "按原计划付款", assumptions: ["已全部签收"], evidenceRefs: ["e1"], now });
+    }, BG);
+    return h;
+  }
+  const inputs = () => ({
+    now, topicId: "root", executeHandoff: true, incrementalEvidence: events,
+    ambientModel: { completeZeroToolJson: vi.fn(async () => JSON.stringify(verdict)) },
+  });
+
+  it("only shares attributed maintenance with that conversation and keeps legacy summaries at home", async () => {
+    const { harness } = await setup();
+    await harness.commit(async tx => {
+      const logs = await tx.doc(WorkHandoffDoc);
+      const entry = (id: string, topicId?: string, conversationId?: number) => ({
+        id, key: id, summary: id, disposition: "record" as const, at: now,
+        ...(topicId && { topicId }), ...(conversationId && { conversationId }),
+      });
+      logs.maintenanceLog = [entry("private"), entry("a", "topic-alpha", 1), entry("b", "topic-beta", 1),
+        entry("stale", "topic-alpha", 2), entry("personal", "root", 1)];
+    }, BG);
+    const visible = async (topicId: string) => (await harness.commit(tx => assembleBoundedWorkPackInTx(tx, { topicId }), BG))
+      .recentMaintenance?.map(m => m.id);
+    expect(await visible("topic-alpha")).toEqual(["a"]);
+    expect(await visible("root")).toEqual(["private", "personal"]);
+  });
+
+  it("persists a batch before review, resumes after restart without rerunning L1, and commits only the accepted receipt", async () => {
+    const file = path.join(useTempDir("kulo-idle-"), "state.sqlite");
+    const h = await setup(file), input = inputs();
+    const first = await runL1SubconsciousTendingPass(h.harness, { ...input, reviewIdle: async () => { throw new Error("offline"); } });
+    const gate = (await h.harness.snapshot(SubconsciousTendingDoc, BG))!.gates["topic:root"]!;
+    expect(first.watermarkCommitted).toBe(false);
+    expect(first.idleReview?.status).toBe("pending");
+    expect(gate.pendingReview?.lastAttempt).toEqual({ at: now, reason: "idle_review_failed" });
+    expect(gate.pendingReview?.candidateKey).toBe(first.idleReview?.candidateKey);
+    expect(gate.committedFingerprint).toBeUndefined();
+    expect(JSON.stringify(gate)).not.toContain("回执写已收齐附件");
+    expect((await h.harness.snapshot(WorkContinuityDoc, BG))!.decisionBases.assumption?.status).toBe("active");
+    expect(first.evaluatedCandidates).toHaveLength(0);
+    await h.close();
+    const { harness } = await openTestHarness(file);
+    let sent: unknown;
+    const result = await runL1SubconsciousTendingPass(harness, { ...input, now: now + 10, reviewIdle: async (req) => {
+      await req.beforeSend();
+      sent = req;
+      return accepted;
+    } });
+    expect(sent).toMatchObject({ candidateKey: first.idleReview!.candidateKey, events: [{ id: "proof1" }, { id: "proof2" }] });
+    expect(JSON.stringify(sent)).not.toContain("无关的待办详情");
+    expect(JSON.stringify(sent)).toContain("按原计划付款");
+    expect(result.watermarkCommitted).toBe(true);
+    const final = (await harness.snapshot(SubconsciousTendingDoc, BG))!;
+    expect(final.gates["topic:root"]).toMatchObject({
+      committedWatermarks: { "lark:work": "3" }, lastAcceptedBy: "backstage", lastReceiptRef: accepted.receiptRef,
+      lastReview: { status: "accepted", resolution: accepted.resolution, decisionBasisIds: ["assumption"], proposalIds: ["receipt-check"] },
+    });
+    expect(final.gates["topic:root"]?.pendingReview).toBeUndefined();
+    expect(final.partialProposals["receipt-check"]?.keepObligationOpen).toBe(true);
+    const continuity = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(continuity.commitments.send?.status).toBe("owed");
+    expect(continuity.decisionBases.assumption?.status).toBe("challenged");
+    const replay = vi.fn(async () => accepted);
+    await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle: replay });
+    expect(input.ambientModel.completeZeroToolJson).toHaveBeenCalledOnce();
+    expect(replay).not.toHaveBeenCalled();
+  });
+
+  it.each(["before_send", "before_commit"])("checks source authorization again %s, never acknowledging a stale result", async timing => {
+    const { harness } = await setup();
+    let sent = false;
+    const revoke = () => harness.commit(async tx => { (await tx.doc(AssistantDoc)).lark = { enabled: false }; }, BG);
+    const result = await runL1SubconsciousTendingPass(harness, { ...inputs(), reviewIdle: async req => {
+      if (timing === "before_send") await revoke();
+      await req.beforeSend();
+      sent = true;
+      await revoke();
+      return accepted;
+    } });
+    expect(sent).toBe(timing === "before_commit");
+    expect(result.idleReview?.status).toBe("cancelled");
+    expect(result.watermarkCommitted).toBe(false);
+    const gate = (await harness.snapshot(SubconsciousTendingDoc, BG))!.gates["topic:root"]!;
+    expect(gate.pendingReview).toBeUndefined();
+    expect(gate.committedFingerprint).toBeUndefined();
+    expect(gate.lastReview?.resolution).toBeUndefined();
+    expect((await harness.snapshot(WorkContinuityDoc, BG))!.decisionBases.assumption?.status).toBe("active");
+  });
+
+  it("withdraws a pending review if its goal was cancelled while the reviewer was offline", async () => {
+    const { harness } = await setup();
+    const goalId = "pending-goal";
+    await harness.commit(tx => createGoalInTx(tx, { id: goalId, topicId: "root", conversationId: 1,
+      userWords: "核验甲方签收", assistantDistillation: "核验签收", stopCondition: "收到完整签收回执", deliveryTarget: "root", now }), BG);
+    const input = { ...inputs(), goalId, reviewIdle: vi.fn(async () => ({ status: "pending" as const })) };
+    const result = await runL1SubconsciousTendingPass(harness, input);
+    expect(result.idleReview?.status).toBe("pending");
+    await harness.commit(tx => updateGoalStatusInTx(tx, { goalId, status: "cancelled", now: now + 1 }), BG);
+    await runL1SubconsciousTendingPass(harness, input);
+    expect(input.reviewIdle).toHaveBeenCalledOnce();
+    const gate = (await harness.snapshot(SubconsciousTendingDoc, BG))!.gates["goal:" + goalId]!;
+    expect(gate.pendingReview).toBeUndefined();
+    expect(gate.lastReview?.status).toBe("cancelled");
+    expect(gate.committedFingerprint).toBeUndefined();
+  });
+
+  it("never sends group material for main review when Kulo is outside the group", async () => {
+    const { harness } = await setup();
+    const topicId = "topic-alpha";
+    await harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![topicId]!.collaboration = { kind: "topic", members: ["neon", "lin"] };
+      st.conversationToTopic!["1"] = topicId;
+    }, BG);
+    const reviewIdle = vi.fn(async () => accepted);
+    const result = await runL1SubconsciousTendingPass(harness, {
+      ...inputs(), topicId, reviewIdle,
+      incrementalEvidence: events.map(e => ({ ...e, scope: "project:proj-alpha" })),
+      ambientModel: { completeZeroToolJson: async () => JSON.stringify({ partialProposals: [{ ...proposal, targetCommitmentId: undefined }] }) },
+    });
+    expect(result.idleReview?.status).toBe("cancelled");
+    expect(reviewIdle).not.toHaveBeenCalled();
+  });
+
+  it("does not publish a second candidate concerning a pending review", async () => {
+    const { harness } = await setup(), input = inputs();
+    const item = { title: "进展", summary: "签收尚待核实", changesNextAction: true };
+    input.ambientModel.completeZeroToolJson.mockResolvedValue(JSON.stringify({ ...verdict,
+      candidates: [item, { ...item, evidenceRefs: ["proof1"] }, { ...item, key: "unrelated", evidenceRefs: ["other"] }],
+    }));
+    const result = await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle: async () => ({ status: "pending" }) });
+    expect(result.evaluatedCandidates.map(c => c.candidateKey)).toEqual(["unrelated"]);
+    expect(result.watermarkCommitted).toBe(false);
+  });
+
+  it("lets a private review quote a disputed completion claim and include a longer explanation", async () => {
+    const { harness } = await setup(), input = inputs();
+    input.ambientModel.completeZeroToolJson.mockResolvedValue(JSON.stringify({
+      partialProposals: [{ ...proposal, remainingOpenSummary: "系统说已全部完成，" + "但原文有争议。".repeat(70) + "附件待查" }],
+    }));
+    const result = await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle: async req => {
+      expect(req.summary).toContain("附件待查");
+      return accepted;
+    } });
+    expect(result.idleReview?.status).toBe("accepted");
+    expect(result.evaluatedCandidates).toHaveLength(0);
+  });
+
+  it("does not escalate ordinary progress or fabricated sources", async () => {
+    const { harness } = await setup(), reviewIdle = vi.fn(async () => accepted);
+    const input = inputs();
+    input.ambientModel.completeZeroToolJson.mockResolvedValue(JSON.stringify({
+      partialProposals: [{ ...proposal, requiresBackstageReview: false }, { ...proposal, id: "fake", evidenceRefs: ["unknown"] }],
+      challengedDecisions: [{ id: "assumption", reason: "invalid", evidenceRefs: ["unknown"] }],
+    }));
+    const result = await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle });
+    expect(result.watermarkCommitted).toBe(true);
+    expect(result.partialProposals.map(p => p.id)).toEqual(["receipt-check"]);
+    expect(result.challengedDecisionBases).toHaveLength(0);
+    expect(reviewIdle).not.toHaveBeenCalled();
+  });
+
+  it("coalesces parallel work, ignores a late review after new evidence, and never commits an empty receipt", async () => {
+    const { harness } = await setup(), input = inputs();
+    const empty = await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle: async () => ({ status: "accepted" }) });
+    expect(empty.idleReview?.status).toBe("pending");
+    expect(empty.reason).toBe("idle_review_missing_receipt");
+    let seen;
+    const reply = await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle: async req => {
+      const duplicate = vi.fn(async () => accepted);
+      await runL1SubconsciousTendingPass(harness, { ...input, reviewIdle: duplicate });
+      seen = duplicate.mock.calls.length;
+      await req.beforeSend();
+      await stageNewInput();
+      return accepted;
+    } });
+    async function stageNewInput() {
+      await harness.commit(tx => stageL0GateInputsInTx(tx, {
+        gateKey: "topic:root", evidenceDigests: ["unexpected-change"], watermarks: { "lark:work": "4" }, now: now + 10,
+      }), BG);
+    }
+    expect(seen).toBe(0);
+    expect(reply.watermarkCommitted).toBe(false);
+    expect(input.ambientModel.completeZeroToolJson).toHaveBeenCalledOnce();
+    expect((await harness.snapshot(SubconsciousTendingDoc, BG))!.gates["topic:root"]?.staged?.sourceWatermarks).toEqual({ "lark:work": "4" });
   });
 });

@@ -456,9 +456,10 @@ export const kuloRest = {
   listPersonalBotMessages: (accountId: string) =>
     rest.get<{ bot: P.PersonalBridgeAccountView; messages: P.PersonalBotMessageRecord[] }>(`/api/remote-agents/bots/${enc(accountId)}/messages`),
   sendPersonalBotMessage: (accountId: string, text: string) =>
-    rest.post<{ message: P.PersonalBotMessageRecord }>(`/api/remote-agents/bots/${enc(accountId)}/messages`, { text }),
-  markPersonalBotRead: (accountId: string) =>
-    rest.post<{ ok: boolean; accountId: string }>(`/api/remote-agents/bots/${enc(accountId)}/read`, {}),
+    rest.post<{ message: P.PersonalBotMessageRecord }>(`/api/remote-agents/bots/${enc(accountId)}/messages?markRead=false`, { text }),
+  markPersonalBotRead: (accountId: string, throughMessageId: string) =>
+    rest.post<{ ok: boolean; accountId: string; unreadCount?: number; lastMessageAt?: number }>(
+      `/api/remote-agents/bots/${enc(accountId)}/read`, { throughMessageId }),
 };
 
 export const providerCatalog = new ProviderCatalogCache(() => kuloRest.listProviders());

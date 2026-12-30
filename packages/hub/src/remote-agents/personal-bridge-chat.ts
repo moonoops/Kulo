@@ -29,6 +29,17 @@ interface PersonalBotChatDurableState {
   profiles: Record<string, StoredPersonalBotProfile>;
   messages: Record<string, P.PersonalBotMessageRecord[]>;
   readAt: Record<string, number>;
+  readThroughId?: Record<string, string>;
+}
+
+function readIndex(messages: readonly P.PersonalBotMessageRecord[], throughId?: string, readAt = 0) {
+  // Historic replies can share a timestamp. If the exact cursor aged out of
+  // the retained suffix, all remaining replies came after it.
+  return throughId ? messages.findIndex(m => m.id === throughId) : messages.findLastIndex(m => m.createdAt <= readAt);
+}
+
+function unreadAfter(messages: readonly P.PersonalBotMessageRecord[], index: number) {
+  return messages.filter((m, i) => i > index && m.direction === "bot").length;
 }
 
 export const PersonalBotChatDoc = defineDoc<PersonalBotChatDurableState & JsonObject>({
@@ -240,8 +251,7 @@ export class PersonalBotChatStore {
     return accounts.map((acc) => {
       const prof = doc?.profiles?.[acc.accountId];
       const msgs = doc?.messages?.[acc.accountId] ?? [];
-      const readAt = doc?.readAt?.[acc.accountId] ?? 0;
-      const unreadCount = msgs.filter((m) => m.direction === "bot" && m.createdAt > readAt).length;
+      const unreadCount = unreadAfter(msgs, readIndex(msgs, doc?.readThroughId?.[acc.accountId], doc?.readAt?.[acc.accountId]));
       const last = msgs.at(-1);
       const defaults = PERSONAL_BOT_DEFAULTS[acc.agentKind];
       const displayName = prof?.displayName?.trim() || acc.label?.trim() || defaults.defaultName;
@@ -317,28 +327,43 @@ export class PersonalBotChatStore {
     this.#o.onChanged?.(accountId);
   }
 
-  async listMessages(accountId: string, limit = 100, ctx: Context = BG): Promise<P.PersonalBotMessageRecord[]> {
+  async listMessages(accountId: string, limit?: number, ctx: Context = BG): Promise<P.PersonalBotMessageRecord[]> {
     const doc = await this.#o.harness.snapshot(PersonalBotChatDoc, ctx);
     const list = doc?.messages?.[accountId] ?? [];
-    const safeLimit = Math.max(1, Math.min(MAX_MESSAGES_PER_BOT, Math.floor(limit)));
-    return cloneDurable(list.slice(-safeLimit));
+    const safeLimit = Math.max(1, Math.min(MAX_MESSAGES_PER_BOT, Math.floor(limit ?? 100)));
+    let start = Math.max(0, list.length - safeLimit);
+    // The chat has no older-page action. Keep unread replies reachable even
+    // after a long run of outgoing messages. Explicit inbox limits still apply.
+    if (limit === undefined && start > 0) {
+      const read = readIndex(list, doc?.readThroughId?.[accountId], doc?.readAt?.[accountId]);
+      const firstUnread = list.findIndex((m, i) => i > read && m.direction === "bot");
+      if (firstUnread >= 0) start = Math.min(start, firstUnread);
+    }
+    return cloneDurable(list.slice(start));
   }
 
-  async markRead(accountId: string, ctx: Context = BG): Promise<void> {
-    const now = this.#now();
-    let changed = false;
-    await this.#o.harness.commit(async (tx) => {
+  async markRead(accountId: string, throughMessageId?: string, ctx: Context = BG) {
+    const { changed, ...state } = await this.#o.harness.commit(async (tx) => {
       const d = await tx.doc(PersonalBotChatDoc);
-      const prevReadAt = d.readAt[accountId] ?? 0;
-      let maxBotCreatedAt = 0;
-      for (const m of d.messages[accountId] ?? []) {
-        if (m.direction === "bot" && m.createdAt > maxBotCreatedAt) maxBotCreatedAt = m.createdAt;
+      const messages = Object.hasOwn(d.messages, accountId) ? d.messages[accountId]! : [];
+      const target = messages.findLastIndex(m => m.direction === "bot" && m.accountId === accountId &&
+        (throughMessageId === undefined || m.id === throughMessageId));
+      if (target < 0 && throughMessageId !== undefined) {
+        throw new KuloHttpError(400, "invalid_bot_read_target", "已读位置必须是该助理的回复。");
       }
-      if (maxBotCreatedAt <= prevReadAt) return;
-      d.readAt[accountId] = Math.max(now, prevReadAt, maxBotCreatedAt);
-      changed = true;
+      const previous = readIndex(messages, d.readThroughId?.[accountId], d.readAt[accountId]);
+      if (target > previous) {
+        const reply = messages[target]!;
+        d.readAt[accountId] = reply.createdAt;
+        d.readThroughId = { ...d.readThroughId, [accountId]: reply.id };
+      }
+      return {
+        changed: target > previous, unreadCount: unreadAfter(messages, Math.max(target, previous)),
+        lastMessageAt: messages.at(-1)?.createdAt,
+      };
     }, ctx);
     if (changed) this.#o.onChanged?.(accountId);
+    return state;
   }
 
   notifyChanged(accountId: string): void {
@@ -348,7 +373,7 @@ export class PersonalBotChatStore {
   async appendUserMessage(
     accountId: string,
     text: string,
-    opts?: { taskId?: string; status?: P.PersonalBotMessageStatus; notifyChanged?: boolean },
+    opts?: { taskId?: string; status?: P.PersonalBotMessageStatus; notifyChanged?: boolean; markRead?: boolean },
     ctx: Context = BG,
   ): Promise<P.PersonalBotMessageRecord> {
     const now = this.#now();
@@ -368,11 +393,14 @@ export class PersonalBotChatStore {
       const prevMsgs = d.messages[accountId] ?? [];
       const prevReadAt = d.readAt[accountId] ?? 0;
       const maxMsgAt = prevMsgs.reduce((max, m) => Math.max(max, m.createdAt), 0);
-      const at = Math.max(now, prevReadAt, maxMsgAt);
+      const at = Math.max(now, prevReadAt, maxMsgAt + 1);
       committed = { ...baseMsg, createdAt: at, updatedAt: at };
       const next = [...prevMsgs, committed].slice(-MAX_MESSAGES_PER_BOT);
       d.messages[accountId] = next;
-      d.readAt[accountId] = at;
+      if (opts?.markRead !== false) {
+        d.readAt[accountId] = at;
+        delete d.readThroughId?.[accountId];
+      }
     }, ctx);
     if (opts?.notifyChanged !== false) this.#o.onChanged?.(accountId);
     return cloneDurable(committed);
@@ -443,7 +471,7 @@ export class PersonalBotChatStore {
       const next = (d.messages[accountId] ?? []).map((m) => ({ ...m }));
       const prevReadAt = d.readAt[accountId] ?? 0;
       const maxMsgAt = next.reduce((max, m) => Math.max(max, m.createdAt), 0);
-      const at = Math.max(now, prevReadAt + 1, maxMsgAt);
+      const at = Math.max(now, prevReadAt + 1, maxMsgAt + 1);
       committed = { ...baseMsg, createdAt: at, updatedAt: at };
       if (input.taskId) {
         const targetStatus: P.PersonalBotMessageStatus =
@@ -604,6 +632,7 @@ export class PersonalBotChatStore {
       delete d.profiles[accountId];
       delete d.messages[accountId];
       delete d.readAt[accountId];
+      delete d.readThroughId?.[accountId];
     }, ctx);
     this.#o.onChanged?.(accountId);
   }
@@ -811,6 +840,7 @@ export async function sendPersonalBotMessageFlow(
   ports: PersonalBotsBridgePorts,
   accountId: string,
   text: string,
+  markRead = true,
   ctx: Context = BG,
 ): Promise<P.PersonalBotMessageRecord> {
   const clean = text.trim();
@@ -828,7 +858,7 @@ export async function sendPersonalBotMessageFlow(
     isKnownSecret: ports.isKnownSecret,
   });
   const taskId = `pbm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const msg = await chat.appendUserMessage(accountId, clean, { taskId, status: "queued", notifyChanged: false }, ctx);
+  const msg = await chat.appendUserMessage(accountId, clean, { taskId, status: "queued", notifyChanged: false, markRead }, ctx);
   await ports.enqueueTask({
     runId: taskId, taskId, runEpoch: 1, accountId, agentKind: bot.agentKind,
     title: clean.slice(0, 72), goal: clean, scope: "personal-bot-direct-chat",

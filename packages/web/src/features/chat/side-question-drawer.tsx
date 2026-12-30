@@ -5,6 +5,7 @@ import { StatusAlert } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
 import { handleComposerEnter } from "../../kulo-composer";
+import { StreamingMessage } from "./message-motion";
 export const isSideQuestionAwaitingReply = (v: SideQuestionView | null): boolean =>
   Boolean(v?.record.status === "active" && (v.live.busy || v.live.queuedCount > 0 || (!v.live.runFailure && v.messages.at(-1)?.role === "user")));
 
@@ -81,7 +82,7 @@ export function SideQuestionDrawer({ open, sideQuestion: sq, loading, submitting
                       </article>
                     ) : null
                 ))}
-                {stream && <article className="flex flex-col gap-2 text-sm text-foreground"><KuloMarkdown text={stream} /></article>}
+                {stream && <article className="flex flex-col gap-2 text-sm text-foreground"><StreamingMessage key={sideId} text={stream} /></article>}
                 {!stream && waiting && <div className="flex items-center gap-2 text-xs text-muted"><Spinner size="sm" /><span>{t("正在回答…", "Answering…")}</span></div>}
                 {visibleError && <StatusAlert status="danger">{visibleError}</StatusAlert>}
               </div>

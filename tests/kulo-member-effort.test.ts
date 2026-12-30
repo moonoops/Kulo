@@ -7,6 +7,7 @@ import { resolveWorkspaceExecutor } from "../packages/hub/src/workspace-executor
 import { createHubFixture, reportTurn, toolTurn, waitForTopicSettled, type HubFixture } from "./helpers/hub-harness.js";
 import { installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { mainMember, picked } from "./selected-mentions.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -75,7 +76,8 @@ describe("member effort in a delegated request", () => {
     await effort(hub, group.id, coder.id, "high");
     await effort(hub, group.id, "kulo", "low");
     try {
-      await (await hub.sendUserMessage("@Kulo 让 @Coder 比较两版设置页，写一份报告", { topicId: item.id, requestId: "check" }, BG)).wait(BG);
+      const text = "@Kulo 让 Coder 比较两版设置页，写一份报告";
+      await (await hub.sendUserMessage(text, { topicId: item.id, requestId: "check", ...picked(text, mainMember) }, BG)).wait(BG);
       await waitFor(() => calls.length > 0);
       const t = (await ticket(hub))!;
       expect(calls[0]).toEqual(["executor", "high"]);
@@ -122,7 +124,7 @@ describe("member effort in a delegated request", () => {
     const group = await ws.saveTopic({ title: "开发", members: ["kulo", coder.id] });
     await effort(hub, group.id, coder.id, "low");
     try {
-      await hub.sendUserMessage("@Coder 比较两版设置页", { topicId: group.id, requestId: "check" }, BG);
+      await hub.sendUserMessage("@Coder 比较两版设置页", { topicId: group.id, requestId: "check", ...picked("@Coder", coder) }, BG);
       await waitFor(() => calls.length > 0);
       await effort(hub, group.id, coder.id, "high");
     } finally { gate.resolve(); }
@@ -174,7 +176,8 @@ describe("member effort in a delegated request", () => {
     } });
     const group = await ws.saveTopic({ title: "开发", members: ["kulo", coder.id] });
     await effort(hub, group.id, coder.id, "low");
-    await hub.sendUserMessage("@Kulo 让 @Coder 核对两版设置页", { topicId: group.id, requestId: "check" }, BG);
+    const text = "@Kulo 让 Coder 核对两版设置页";
+    await hub.sendUserMessage(text, { topicId: group.id, requestId: "check", ...picked(text, mainMember) }, BG);
     const t = await waitFor(async () => {
       const current = await ticket(hub);
       return current?.finalRelay?.state === "submitted" && current;

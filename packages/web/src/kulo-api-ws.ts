@@ -179,7 +179,11 @@ const WS_HANDLERS: WsHandlers = {
     ...s, recentMessages: patchUiCard(s.recentMessages, m.card),
     historyPage: { ...s.historyPage, messages: patchUiCard(s.historyPage.messages, m.card) },
   })),
-  "hub.topic_activity": (m, { ops }) => ops.patch((s) => ({ ...s, topicActivities: { ...s.topicActivities, [m.topicId]: m.activity } })),
+  "hub.topic_activity": (m, { ops }) => ops.patch((s) => {
+    const topic = s.topics.find(t => t.id === m.topicId);
+    if (topic && (topic.deletedAt || (m.conversationId !== undefined && m.conversationId !== topic.conversationId))) return s;
+    return { ...s, topicActivities: { ...s.topicActivities, [m.topicId]: m.activity } };
+  }),
   "hub.read_cursors": (m, { ops, ws, r }) => {
     if (r.ready !== ws) return;
     ops.patch((s) => s.topicReadAt ? { ...s, topicReadAt: mergeReadCursors(s.topicReadAt, m.topicReadAt) } : s);
@@ -252,7 +256,8 @@ const WS_HANDLERS: WsHandlers = {
       const topicActivities = m.topicActivities ?? { [m.activeTopicId]: {
         busy: m.live.busy, queuedCount: m.live.queuedCount, lastAssistantMessageId: reply?.id, lastAssistantMessageAt: reply?.createdAt,
       } };
-      const topicReadHubId = m.deliveryIdentity?.hubId ?? cluster?.hubId;
+      const identity = m.deliveryIdentity;
+      const topicReadHubId = identity?.generation ? JSON.stringify([identity.hubId, identity.generation]) : identity?.hubId ?? cluster?.hubId;
       const topicReadAt = m.topicReadAt && mergeReadCursors(s.topicReadHubId === topicReadHubId ? s.topicReadAt : undefined, m.topicReadAt);
       const base: HubState = {
         ...s, subscriptionsReady: true, targetedRetry, snapshotError: null, topics, topicsLoaded: true, topicActivities, topicReadAt, topicReadHubId,
@@ -265,7 +270,7 @@ const WS_HANDLERS: WsHandlers = {
       if (!decision) return base;
       const recentMessages = decision.messages ? windowRows(decision, s, m.messages) : s.recentMessages;
       const live = decision.live ? workspaceLive(m.live, pending ?? s.live, decision.projection.tombstones) : s.live;
-      if (!decision.live && s.topicActivities[m.activeTopicId]) {
+      if (!decision.live && !convChanged && s.topicReadHubId === topicReadHubId && s.topicActivities[m.activeTopicId]) {
         base.topicActivities = { ...base.topicActivities, [m.activeTopicId]: s.topicActivities[m.activeTopicId] };
       }
       const resetHist = convChanged || (rootRotated && m.activeTopicId === "root");
@@ -286,11 +291,13 @@ const WS_HANDLERS: WsHandlers = {
       r.rootConv = nextRoot;
       if (r.topic === "root") ctx.resetRoot(nextRoot);
     } else if (nextRoot !== undefined) r.rootConv = nextRoot;
-    const active = new Set(m.topics.filter((x) => !x.deletedAt).map((x) => x.id));
-    ops.patch((s) => ({
-      ...s, topics: m.topics, topicsLoaded: true, snapshotError: null,
-      topicActivities: Object.fromEntries(Object.entries(s.topicActivities).filter(([id]) => active.has(id))),
-    }));
+    const active = new Map(m.topics.filter(t => !t.deletedAt).map(t => [t.id, t.conversationId]));
+    ops.patch((s) => {
+      const previous = new Map(s.topics.map(t => [t.id, t.conversationId]));
+      const kept = Object.entries(s.topicActivities).filter(([id]) =>
+        active.has(id) && (!previous.has(id) || active.get(id) === previous.get(id)));
+      return { ...s, topics: m.topics, topicsLoaded: true, snapshotError: null, topicActivities: Object.fromEntries(kept) };
+    });
     if (!active.has(r.topic)) ops.selectTopic("root");
   },
   "hub.messages": (m, ctx) => {

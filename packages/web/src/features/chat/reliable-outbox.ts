@@ -6,6 +6,7 @@ import { translate as tr } from "../../kulo-i18n";
 import type { DraftAttachment } from "../../kulo-composer";
 
 export const legacyInvitationCode = "device_invitation_requires_paste";
+export const legacyMentionCode = "workspace_mention_requires_selection";
 type ChatAct = "chat.send" | "chat.abort" | "chat.retry";
 type CmdAct = "ticket.steer" | "ticket.retry" | "ticket.stop" | "ticket.close" | "schedule.stop" | "schedule.delete";
 export type ReliableEnvelopeInput = Extract<ClientToHubMessage, { type: ChatAct | CmdAct }>;
@@ -36,7 +37,7 @@ export interface PendingWsAcknowledgement<Result> {
 }
 
 const ACTIONS = new Set<string>(["chat.send", "chat.abort", "chat.retry", "ticket.steer", "ticket.retry", "ticket.stop", "ticket.close", "schedule.stop", "schedule.delete"]);
-const SEMANTIC = new Set(["request_intent_conflict", "outbox_edit_conflict", "outbox_remove_conflict", "outbox_request_missing", legacyInvitationCode]);
+const SEMANTIC = new Set(["request_intent_conflict", "outbox_edit_conflict", "outbox_remove_conflict", "outbox_request_missing", legacyInvitationCode, legacyMentionCode]);
 const uid = () => globalThis.crypto?.randomUUID?.() ?? [...globalThis.crypto.getRandomValues(new Uint8Array(16))].map((v) => v.toString(16).padStart(2, "0")).join("");
 const copy = <T>(v: T): T => structuredClone(v);
 const idOf = (e: ReliableEnvelope) => ("commandId" in e ? e.commandId : e.requestId);
@@ -101,6 +102,20 @@ export function migrateOutboxInvitation(rec: ReliableOutboxRecord): ReliableOutb
   if (rec.envelope === envelope && rec.metadata === metadata && rec.error === error) return rec;
   const solo = rec.state !== "accepted" && rec.envelope.type === "chat.send" && !rec.envelope.replyTo && !rec.envelope.attachments?.length && parseStandaloneDeviceInvitation(rec.envelope.content);
   return solo ? { ...rec, envelope, metadata, state: "failed", nextAttemptAt: 0, errorCode: legacyInvitationCode, error: "请在主 Kulo 重新复制并发送接入邀请。" } : { ...rec, envelope, metadata, error };
+}
+// Versions through v3 guessed recipients from names. Keep old request IDs
+// intact for late receipts. Only an edit can safely choose a group audience.
+export function migrateOutboxMentions(rec: ReliableOutboxRecord): ReliableOutboxRecord {
+  const m = rec.envelope;
+  if (m.type !== "chat.send" || !m.workspaceMentions?.length || rec.state === "accepted" ||
+      rec.errorCode === legacyInvitationCode || rec.errorCode === legacyMentionCode) return rec;
+  if (m.expectedWorkspaceRevision === undefined) {
+    if (rec.attempt && rec.state !== "failed") return rec;
+    const { workspaceMentions: _mentions, ...envelope } = m;
+    return { ...rec, envelope };
+  }
+  return { ...rec, state: "failed", nextAttemptAt: 0, errorCode: legacyMentionCode,
+    error: tr("请编辑这条旧消息，重新选择要点名的成员。", "Edit this older message to choose whom to mention.") };
 }
 export function sendWithAcknowledgement<Result>(
   pending: Map<string, PendingWsAcknowledgement<Result>>, key: string, action: ClientToHubMessage["type"],
@@ -223,7 +238,7 @@ function buildStorage(runTx: RunTx, ls: Set<(e: ReliableOutboxStorageEvent) => v
       }),
     retry: (s: string, id: string, now: number) => onRec(["messages"], s, id, (tx, cur) => {
       if (!cur) throw coded("待发请求不存在", "outbox_request_missing");
-      if (cur.errorCode === legacyInvitationCode) throw coded(cur.error ?? "", legacyInvitationCode);
+      if (cur.errorCode === legacyInvitationCode || cur.errorCode === legacyMentionCode) throw coded(cur.error ?? "", cur.errorCode);
       if (cur.state === "accepted" || cur.state === "sending") return { out: cur, ev: {} };
       const next: ReliableOutboxRecord = { ...cur, state: "queued", nextAttemptAt: now, error: undefined, errorCode: undefined };
       return putRec(tx, next, next);
@@ -293,7 +308,7 @@ export function createIndexedDbOutboxStorage(options: { databaseName?: string; i
     return (dbFlight ??= new Promise<IDBDatabase>((resolve, reject) => {
       const factory = options.indexedDB ?? globalThis.indexedDB;
       if (!factory) return reject(new Error("当前浏览器无法保存待发消息，请检查存储设置"));
-      const req = factory.open(name, 3);
+      const req = factory.open(name, 4);
       let rejected = false;
       const failOpen = (err: Error) => {
         rejected = true;
@@ -314,7 +329,7 @@ export function createIndexedDbOutboxStorage(options: { databaseName?: string; i
           if (!row) return;
           const rec = row.value as ReliableOutboxRecord;
           if (rec.state === "accepted" && rec.ack) receipts?.put({ scope: rec.scope, id: rec.id, sequence: rec.sequence, ack: rec.ack });
-          const safe = migrateOutboxInvitation(rec);
+          const safe = migrateOutboxMentions(migrateOutboxInvitation(rec));
           if (safe !== rec) row.update(safe);
           row.continue();
         };
@@ -683,6 +698,8 @@ export function mergeChatSubmissions(messages: ChatDisplayItem[], submissions: P
     const key = submissionKey(item);
     const msg: ChatViewItem = {
       id: item.localMessageId, requestId: key, role: "user", text: item.rawUserText, createdAt: item.createdAt,
+      ...(item.envelope.type === "chat.send" && item.envelope.workspaceMentions?.length && item.rawUserText === item.envelope.content
+        ? { workspaceMentions: item.envelope.workspaceMentions } : {}),
       ...(validSubId(item.submissionId) ? { submissionId: item.submissionId } : {}),
       ...(item.envelope.attachments?.length ? { attachments: item.envelope.attachments } : {}),
       ...(item.envelope.replyTo ? { replyTo: item.envelope.replyTo } : {}),
@@ -717,7 +734,7 @@ export function outboxSubmissions(records: readonly ReliableOutboxRecord[]): Pen
     const convId = rec.ack?.conversationId ?? (m.type === "chat.send" ? m.expectedConversationId : undefined);
     return [{
       topicId, draftKey: rec.metadata?.draftKey ?? (m.type === "chat.send" ? `topic:${topicId}` : `ticket:${m.ticketId}`),
-      envelope: m.type === "chat.send" ? { ...m, whenBusy: "steer" } : m,
+      envelope: m.type === "chat.send" ? { ...m, whenBusy: "steer", ...(rec.errorCode === legacyMentionCode ? { workspaceMentions: undefined } : {}) } : m,
       rawUserText: rec.metadata?.rawUserText ?? (m.type === "chat.send" ? m.content : m.text),
       draftAttachments: rec.metadata?.draftAttachments ?? restoreDraftAttachments(rec.id, m.attachments),
       state: rec.state === "queued" ? (rec.attempt ? "unconfirmed_disconnect" : "queued") : rec.state,

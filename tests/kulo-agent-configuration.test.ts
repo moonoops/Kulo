@@ -41,6 +41,8 @@ import {
 } from "../packages/hub/src/tool-surface.js";
 import { sha256Json } from "../packages/hub/src/provider-connections.js";
 import { EXTERNAL_AGENT_MCP_TOOLS, MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
+import { createContentToolsExtension } from "../packages/hub/src/tools-content.js";
+import { createHistoryToolsExtension } from "../packages/hub/src/tools-history.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { createWebFetchTool } from "../packages/hub/src/web-fetch-tool.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
@@ -1113,7 +1115,7 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
       .forEach(([raw, exp]) => is(normalizeToolActionName(raw), exp));
   });
 
-  it("enforces prompt budgets, prefix stability, asset pagination <=44 KiB, and OpenAI schema", async () => {
+  it("enforces prompt budgets, prefix stability and asset pagination <=44 KiB", async () => {
     const baseTk: TicketRecord = {
       id: "T-C", commandId: "cmd-c", title: "Craft", goal: "g", scope: "s", role: "coder", status: "running",
       readOnly: false, envId: "local", workspaceDir: "/tmp/ws", scratchDir: "/tmp/sc", projectId: "p1",
@@ -1178,9 +1180,18 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
       off = p.nextOffset;
     }
     eq([pages > 1, recon], [true, emoji]);
+  });
 
+  it("preserves optional tool arguments on standalone and configured Responses connections", async () => {
     const dispatchTicket = vi.fn(async () => ({ id: "T-0001" }));
     const dTool = createOrchestratorToolsExtension({ dispatchTicket } as unknown as OrchestratorController, [], () => ({ enabled: false }) as never).tools!.find((t) => t.name === "kulo_dispatch")!;
+    const unused = () => { throw new Error("unexpected tool execution"); };
+    const samples = {
+      kulo_dispatch: { command_id: "once", title: "t", goal: "g", scope: "s" },
+      kulo_history_search: { query: "meeting" }, kulo_history_read: { recent: 3 }, kulo_publish_asset: { asset_id: "sample" },
+    };
+    const tools = [dTool, ...createHistoryToolsExtension(unused).tools!,
+      ...createContentToolsExtension({ get: unused, scope: unused, publishAsset: unused }).tools!].filter(t => Object.hasOwn(samples, t.name));
     const sse = [
       { type: "response.created", response: { id: "r1" } },
       { type: "response.completed", response: { id: "r1", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } } },
@@ -1203,19 +1214,17 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
       }
       const reqs: any[] = [];
       const mockFetch = vi.fn<typeof globalThis.fetch>(async (_u, init) => (reqs.push(JSON.parse(String(init?.body))), new Response(sse, { headers: { "Content-Type": "text/event-stream" } })));
-      await ms.completeSimple(model, { tools: [dTool], messages: [{ role: "user", content: "go", timestamp: 1 }] }, { fetch: mockFetch });
-      return { model, tool: reqs[0].tools.find((t: any) => t.name === "kulo_dispatch") };
+      await ms.completeSimple(model, { tools, messages: [{ role: "user", content: "go", timestamp: 1 }] }, { fetch: mockFetch });
+      expect(reqs).toHaveLength(1);
+      for (const [name, args] of Object.entries(samples)) {
+        const tool = reqs[0].tools.find((t: any) => t.name === name);
+        expect(tool, baseUrl).toMatchObject({ type: "function", strict: false });
+        eq(tool.parameters.required ?? [], name === "kulo_dispatch" || name === "kulo_history_search" ? Object.keys(args) : []);
+        expect(compile(tool.parameters).check(args), name).toBe(true);
+      }
     };
     await runSeq(["standalone", "configured-provider"] as const, async (mode) => {
-      await runSeq(["https://api.openai.com/v1", "https://api.openai.com:443/v1/"], async (u) => {
-        const { model, tool } = await checkSchema(u, mode);
-        mo(model.compat, { supportsStrictMode: true });
-        eq([tool.strict, tool.parameters.required, compile(tool.parameters).check({ command_id: "once", title: "t", goal: "g", scope: "s" })], [false, ["command_id", "title", "goal", "scope"], true]);
-      });
-      await runSeq(["https://gateway.example/v1", "https://api.openai.com.gateway.example/v1", "https://api.openai.com:8443/v1", "http://api.openai.com/v1"], async (u) => {
-        const { model, tool } = await checkSchema(u, mode);
-        eq(["supportsStrictMode" in (model.compat ?? {}), "strict" in tool], [false, false]);
-      });
+      await runSeq(["https://api.openai.com/v1", "https://gateway.example/v1"], u => checkSchema(u, mode));
     });
     const callArgs = { command_id: "once", title: "t", goal: "g", scope: "s", member_id: "member-1", task_kind: "coding", env_id: "local" };
     await dTool.execute(callArgs as never, { callId: "c1", conversationId: 1, taskId: 1 } as unknown as ToolExecutionApi, BG);

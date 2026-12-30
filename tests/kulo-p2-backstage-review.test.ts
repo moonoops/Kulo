@@ -592,6 +592,98 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
   });
 
   describe("4. Controlled max-1 Hub-authorized evidence fetch (needs_evidence) & loop breaker", () => {
+    it("accepts one batch of authorized event searches and shares the evidence budget across all results", async () => {
+      const requests = [
+        { op: "search", query: "合同更新", sources: ["spark"] },
+        { op: "search", query: "新排期", sources: ["lark:work"] },
+      ];
+      const prompts: string[] = [], payloads: string[] = [], searches: string[] = [];
+      const fx = await createHubFixture({
+        ambient: ctx => {
+          prompts.push(extractSystemText(ctx));
+          payloads.push(String(ctx.messages.at(-1)?.content));
+          return JSON.stringify(prompts.length === 1
+            ? { outcome: "needs_evidence", requests: [...requests, requests[0]] }
+            : { outcome: "silent_decided", disposition: "record", whyEvidence: "排期已调整", whyDelivery: "没有待办" });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+      const host = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async ({ query, maxItems }) => {
+          searches.push(query.query);
+          const sourceApp = query.sourceApps?.[0];
+          return {
+            authorized: true, signalCoverage: sourceApp === "spark" ? "complete" : "partial",
+            items: Array.from({ length: maxItems }, (_, i) => ({
+              id: sourceApp + "-" + i, sourceApp, summary: query.query + " TOP_SECRET_TOKEN " + "事实".repeat(400),
+            })),
+          };
+        },
+      });
+      const result = await runBackstageReview(host, {
+        title: "更新状态", summary: "检查合同进度", track: "requested", signalCoverage: "complete",
+      });
+      expect(result).toMatchObject({ outcome: "silent_decided", usedEvidencePass: true, llmCalls: 2 });
+      expect(searches).toEqual(["合同更新", "新排期"]);
+      expect(prompts[0]).toContain('"op":"search"');
+      expect(prompts[0]).not.toContain('"op":"read"');
+      expect(prompts[1]).not.toContain('"op":"search"');
+      const { supplementaryEvidence: items, signalCoverage } = JSON.parse(payloads[1]!);
+      expect(signalCoverage).toBe("partial");
+      expect(items.slice(0, 2).map((e: { id: string }) => e.id)).toEqual(["spark-0", "lark:work-0"]);
+      expect(items.map((e: { summary: string }) => e.summary).join("").length).toBeLessThanOrEqual(3200);
+      expect(items.length).toBeLessThanOrEqual(6);
+      expect(payloads[1]).not.toContain("TOP_SECRET_TOKEN");
+      expect(result.usedEvidenceEventIds).toEqual(items.map((e: { id: string }) => e.id));
+    });
+
+    it("rejects unsupported operations, mixed formats and a failed authorization anywhere in the batch", async () => {
+      const good = { op: "search", query: "项目进度" };
+      for (const requests of [[good, { op: "read", ref: "private" }], [{ ...good, before: 1000 }], [good, { op: "status" }]]) {
+        expect(parseBackstageVerdict(JSON.stringify({ outcome: "needs_evidence", requests }), {
+          allowEvidencePass: true, redact: s => s, forgottenTerms: [],
+        })).toMatchObject({ ok: false, reason: "invalid_evidence_query" });
+      }
+      expect(parseBackstageVerdict(JSON.stringify({ outcome: "needs_evidence", requests: [good], evidenceQuery: "混用" }), {
+        allowEvidencePass: true, redact: s => s, forgottenTerms: [],
+      })).toMatchObject({ ok: false, reason: "invalid_evidence_query" });
+      expect(parseBackstageVerdict(JSON.stringify({ outcome: "publish_requested", requests: [good], draftText: "含糊结果" }), {
+        allowEvidencePass: true, redact: s => s, forgottenTerms: [],
+      })).toMatchObject({ ok: false, reason: "invalid_evidence_query" });
+      expect(parseBackstageVerdict(JSON.stringify({ outcome: "needs_evidence", evidenceQuery: { query: "旧查询", sourceApps: [] } }), {
+        allowEvidencePass: true, redact: s => s, forgottenTerms: [],
+      })).toMatchObject({ ok: true, query: { query: "旧查询" } });
+      const fx = await createHubFixture({ ambient: () => JSON.stringify({
+        outcome: "needs_evidence", requests: [good, { op: "search", query: "未授权来源" }],
+      }) });
+      await authorizeApiReviewFixture(fx);
+      const host = makeReviewHost(fx, { fetchAuthorizedEvidence: async ({ query }) =>
+        query.query === good.query ? { authorized: true, items: [{ sourceApp: "spark", summary: "已完成" }] }
+          : { authorized: false, reason: "evidence_source_revoked" } });
+      expect(await runBackstageReview(host, { title: "核实", summary: "进度", track: "requested" })).toMatchObject({
+        outcome: "blocked", outcomeReason: "evidence_source_revoked", llmCalls: 1, usedEvidencePass: true,
+      });
+    });
+
+    it("keeps personal event searches unavailable for group decisions even if a model requests the legacy format", async () => {
+      const prompts: string[] = [];
+      const fx = await createHubFixture({ ambient: ctx => {
+        prompts.push(extractSystemText(ctx));
+        return JSON.stringify({ outcome: "needs_evidence", evidenceQuery: { query: "新的合同" } });
+      } });
+      await authorizeApiReviewFixture(fx);
+      const member = await fx.hub.collaboration.saveAgent({ name: "Aria", instructions: "", memory: "" });
+      const group = await fx.hub.collaboration.saveTopic({ title: "讨论", members: ["kulo", member.id] });
+      const fetchAuthorizedEvidence = vi.fn(async () => ({ authorized: true, items: [{ summary: "个人摘要" }] }));
+      const result = await runBackstageReview(makeReviewHost(fx, { fetchAuthorizedEvidence }), {
+        topicId: group.id, conversationId: group.conversationId, title: "核实", summary: "进度", track: "requested",
+      });
+      expect(fetchAuthorizedEvidence).not.toHaveBeenCalled();
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).not.toContain('"op":"search"');
+      expect(result).toMatchObject({ outcome: "uncertain", llmCalls: 1, usedEvidencePass: false });
+    });
+
     it("allows at most 1 authorized sanitized evidence fetch and maps a second needs_evidence to uncertain", async () => {
       const seenUserPayloads: string[] = [];
       let mode: "resolve_on_second" | "infinite_needs_evidence" = "resolve_on_second";

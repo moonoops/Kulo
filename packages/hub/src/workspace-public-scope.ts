@@ -13,10 +13,11 @@ import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { echoesForgottenPreference } from "./preference-replay.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { type KuloDurableState as State, WorkerRelayEntry } from "./state.js";
-import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, historySearchEnabled } from "./summary-source-doc.js";
 import { readWorkspaceAuthor, workspaceMember, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY } from "./workspace-context.js";
 import { isParallelWorkspaceEntry, visibleWorkspaceText } from "./workspace-memory-replay.js";
 import { workspaceDirectories } from "./workspace-rules.js";
+import { isGroupParticipant } from "./workspace-system-agents.js";
 import { workspaceTicketOpen, workspaceTicketSource } from "./workspace-ticket-source.js";
 
 export function publishedText(e: D.EntryRecord) {
@@ -66,9 +67,10 @@ export async function workspaceTextGuard(tx: D.Tx, topic: P.TopicSummary, projec
   return { allowed, textAllowed, forgotten };
 }
 
-// Resolve only public entries in this group, inside the transaction which
-// admits the next turn or watch. Stored cursors and excerpts are not grants.
-export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: number, reader: string) {
+// Before selection there is no member identity. The Hub can read the public
+// group up to the triggering receipt, never a member's direct chat or lane.
+type RoutingReader = { before: number; lookup: boolean; memberId?: string };
+export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: number, reader: string | RoutingReader) {
   const topic = st.topics?.[st.conversationToTopic?.[cid] ?? ""], group = topic?.collaboration;
   if (!topic || topic.conversationId !== cid || topic.deletedAt != null || topic.archived || topic.archivedFromRoot
     || topic.id === "root" || !group || group.kind === "direct" || group.enabled === false) return;
@@ -76,17 +78,38 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
   const member = (id: string) => group.members.includes(id) && (group.kind !== "item" ||
     parent && parent.deletedAt == null && !parent.archived && (parent.collaboration?.members ?? ["kulo"]).includes(id))
     ? workspaceMember(st, id) : undefined;
-  if (!member(reader)) return;
+  const routing = typeof reader !== "string" ? reader : undefined;
+  if (typeof reader === "string" ? !member(reader) : !group.members.some(id => isGroupParticipant(st, id) && member(id))) return;
   const projects = await tx.doc(KuloProjectsDoc);
   if (group.directories?.length) workspaceDirectories(group.directories, projects);
   const project = projectScope(topic, projects);
   const guard = await workspaceTextGuard(tx, topic, project);
   if (!guard) return;
   const { allowed, textAllowed, forgotten } = guard;
-  const entries = (await tx.scanEntries({ conversationId: cid as D.ConversationId, order: "descending" }, 80)).items.slice().reverse();
+  if (routing) {
+    if (routing.memberId && (!isGroupParticipant(st, routing.memberId) || !member(routing.memberId))) return;
+    if (!idOf(routing.before)) return;
+    const trigger = await tx.entry(routing.before as D.EntryId);
+    if (!trigger || (!WorkspaceReceived.is(trigger) && !KuloUserEntry.is(trigger)) || trigger.data.workspaceReceivedId
+      || !allowed(trigger) || (trigger.data.projectScope ?? null) !== project) return;
+    if (routing.lookup && !historySearchEnabled(await tx.doc(BuiltinMemoryDoc))) return;
+  }
+  // Join pages before classifying turns. A tool call and its answer can be
+  // on opposite sides of any page boundary. Do not resolve orphaned sources
+  // outside the inspected window on behalf of a routing model.
+  const entries: D.EntryRecord[] = [];
+  let cursor: D.Cursor | undefined;
+  const limit = routing?.lookup ? 480 : 80;
+  do {
+    const page = await tx.scanEntries({ conversationId: cid as D.ConversationId, order: "descending",
+      ...(routing && { maxEntryId: (routing.before - 1) as D.EntryId }) }, 80, cursor);
+    entries.push(...page.items);
+    cursor = page.next;
+  } while (cursor && entries.length < limit);
+  entries.reverse();
   const cache = new Map<number, D.EntryRecord>(entries.map(e => [+e.id, e]));
   async function load(id: number) {
-    if (!idOf(id)) return;
+    if (!idOf(id) || (routing && !cache.has(id))) return;
     const e = cache.get(id) ?? await tx.entry(id as D.EntryId);
     if (e && +e.conversationId === cid) { cache.set(id, e); return e; }
   }
@@ -144,9 +167,10 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
     return { text: e.data.text, author, recipients };
   }
   async function answer(e: D.EntryRecord, fallback = false) {
+    const data = asRecord(e.data);
+    if (data?.detachedReview || data?.dispatchOnly) return;
     const text = publishedText(e);
     if (!text || !allowed(e) || !textAllowed(text)) return;
-    const data = asRecord(e.data);
     let owner = owners.get(+e.id);
     const author = readWorkspaceAuthor(e.data);
     if (isParallelWorkspaceEntry(e) || data?.memberUpdate) {
@@ -162,7 +186,7 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
         receiver = actor;
       }
       owner = { id, author: receiver };
-    } else if (!owner && fallback) {
+    } else if (!owner && fallback && !routing) {
       const rows = await tx.scanEntries({ conversationId: cid as D.ConversationId, maxEntryId: e.id, order: "descending" }, 256);
       associate(rows.items.slice().reverse());
       owner = owners.get(+e.id);
@@ -170,7 +194,8 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
     if (!owner || (author && !data?.memberUpdate && author.id !== owner.author.id)) return;
     const q = await request(owner.id, owner.author.id);
     if (!q || echoesForgottenPreference(q.text, text, forgotten)) return;
-    return { text, sourceEntryId: owner.id, recipient: owner.author.id, from: author?.name ?? owner.author.name };
+    return { text, sourceEntryId: owner.id, recipient: owner.author.id,
+      authorId: author?.id ?? owner.author.id, from: author?.name ?? owner.author.name };
   }
   async function update(cursor: number, id: number, recipient: string) {
     const e = await load(cursor);
@@ -189,13 +214,15 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
     for (const t of Object.values(st.tickets)) {
       const origin = t.originConversationId, m = t.memberExecution;
       if (!origin || !m || (st.workspaceLanes?.[origin]?.groupCid ?? origin) !== cid || !workspaceTicketOpen(t)
-        || t.status === "pausing" || m.scope === "private") continue;
+        || t.status === "pausing" || m.scope === "private" || (routing && (m.sourceEntryId ?? 0) >= routing.before)) continue;
       const source = await workspaceTicketSource(tx, st, t);
       if (source?.groupCid !== cid || source.projectScope !== project || !await request(source.sourceEntryId, m.authorId)) continue;
       const status = t.status === "waiting" || t.status === "blocked" ? t.status : t.status === "queued" ? "accepted" : "running";
-      out.push({ sourceEntryId: source.sourceEntryId, memberId: m.authorId, status });
+      out.push({ sourceEntryId: source.sourceEntryId, memberId: m.authorId, executorId: m.memberId, status });
     }
     return out;
   }
-  return { entries, project, revision: topic.assistantRevision ?? 0, member, textAllowed, request, answer, update, tickets };
+  return { entries, truncated: !!cursor, project, revision: topic.assistantRevision ?? 0, member, textAllowed, request, answer, update, tickets };
 }
+
+export type PublicWorkspaceScope = NonNullable<Awaited<ReturnType<typeof workspacePublicScope>>>;

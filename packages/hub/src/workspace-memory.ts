@@ -17,6 +17,7 @@ interface Admission {
   cid: number;
   text: string;
   authorId?: string;
+  selection?: import("@kulo/protocol").WorkspaceMention;
   excluded: boolean;
   redact: (s: string) => string;
 }
@@ -42,7 +43,7 @@ async function changeForAdmission(tx: Tx, st: State, input: Admission) {
   if (!author || (root ? author !== "kulo" : !t.collaboration?.members.includes(author))) return;
   const agent = st.workspaceAgents?.[author];
   if (!root && (!agent || agent.id !== author || (!group && t.id !== agent.topicId))) return;
-  const target = memberMemoryTarget(text, author, Object.values(st.workspaceAgents ?? {}), root, group);
+  const target = memberMemoryTarget(text, author, Object.values(st.workspaceAgents ?? {}), root, group, input.selection);
   if (!target || (!root && target.owner !== author) || !safePreference(text, redact) || sensitivePreference.test(text)) return;
   const needle = forgetNeedle(target.body);
   const proposals = needle !== undefined ? [] : memberMemoryItems(target.body);

@@ -1,3 +1,4 @@
+import type { WorkspaceMention } from "@kulo/protocol";
 import { isTemporaryRequest, preferenceInstruction, preferenceSubject, tidyPreference } from "./memory-preference-language.js";
 
 const instruction = /^(?:请帮我|请替我|请|麻烦|帮我|替我)?你?(?:以后|今后|从今以后|往后|每次|长期偏好|记住(?:一下)?|记一下|记录一下|记录下来|记下|(?:更正|更新)(?=[，,:：\s]*(?:以后|今后|每次|工作习惯|私聊笔记|偏好))|(?:please\s+)?remember(?: that)?\b|from now on\b|always\b)[，,:：\s]*/i;
@@ -39,8 +40,8 @@ export function isMemberMemoryRequest(raw: string) {
 type Person = { id: string; name: string };
 const delimiters = /^[\s,，:：、]+/;
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase();
-function namedTarget(raw: string, people: Person[]) {
-  const text = raw.replace(/^[@＠]\s*/, "");
+function namedTarget(text: string, people: Person[]) {
+  if (/^[@＠]/u.test(text)) return;
   const shared = text.match(all);
   const matches = people.filter(p => normalize(text.slice(0, p.name.length)) === normalize(p.name)
     && !/^[a-z0-9_-]/i.test(text.slice(p.name.length))).sort((a, b) => b.name.length - a.name.length);
@@ -51,7 +52,9 @@ function namedTarget(raw: string, people: Person[]) {
   return { id: target.id, rest: text.slice(target.name.length) };
 }
 
-export function memberMemoryTarget(input: string, author: string, people: Person[], root: boolean, group: boolean) {
+export function memberMemoryTarget(
+  input: string, author: string, people: Person[], root: boolean, group: boolean, selection?: WorkspaceMention,
+) {
   const text = input.trim();
   if (!text || text.length > 500 || ambiguous.test(text) || prohibited.test(text) || isTemporaryRequest(text)) return;
   const content = text.replace(instruction, "");
@@ -66,12 +69,13 @@ export function memberMemoryTarget(input: string, author: string, people: Person
     if (!instruction.test(body) && !remove.test(body)) return;
     return { owner: target.id, body };
   }
-  if (/^[@＠]/.test(text)) {
-    const target = namedTarget(text, people);
-    if (!target || target.id !== author) return;
-    return { owner: author, body: target.rest.replace(delimiters, "") };
+  if (group) {
+    // Only an explicitly addressed member can take a work note from a group.
+    // The caller supplies the already validated range from this submission.
+    if (selection?.id !== author || input.slice(0, selection.start).trim()) return;
+    return { owner: author, body: input.slice(selection.end).trimEnd().replace(delimiters, "") };
   }
-  if (group || (!remove.test(text) && isMemberMemoryRequest(text))) return;
+  if (!remove.test(text) && isMemberMemoryRequest(text)) return;
   if (remove.test(text) && namedTarget(text.replace(remove, ""), people)) return;
   return { owner: author, body: text };
 }

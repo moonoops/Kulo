@@ -4,76 +4,133 @@ import * as P from "@kulo/protocol";
 import { GROUP_CONTEXT_PREFIX, isRealUserEntry, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry, messageUsesTool } from "./builtin-memory-entries.js";
 import { KuloUserEntry, WorkspaceReceived } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
-import type { KuloDurableState as State } from "./state.js";
+import { safeSliceEnd, safeSliceStart } from "./rawrag-chunker.js";
+import type { KuloDurableState as State, WorkspacePassage } from "./state.js";
 import { formatLocalIsoTimestamp, TurnAbortedEntry } from "./turn-aborted.js";
 import { WORKSPACE_REPLY } from "./workspace-context.js";
 import { inlineWorkspaceResult } from "./workspace-assignment.js";
 import { hasOpenWorkspaceWork } from "./workspace-ticket-source.js";
 import { assistantConflict } from "./topic-assistant.js";
-import { publishedText, restricted, workspacePublicScope } from "./workspace-public-scope.js";
+import { publishedText, restricted, workspacePublicScope, type PublicWorkspaceScope } from "./workspace-public-scope.js";
 import type { WorkspaceRun, WorkspaceWake } from "./workspace-run-state.js";
 import { workspaceTopic } from "./workspace-topic.js";
 import { recordWorkspaceChange, workspaceWatches, workspaceWatchId, workspaceWatchRef, workspaceWatchCursor, workspaceWatchTarget } from "./workspace-watch.js";
 
 export { recordWorkspaceChange };
 
-// Build a small, attributed public transcript. Neither model continuations,
-// tool I/O nor unpublished streaming buffers are shared with other members.
-export async function groupContext(
-  tx: D.Tx, st: State, cid: number, memberId: string, project: string | null, redact: (s: string) => string,
-  omit?: number, wake?: WorkspaceWake,
-) {
-  const scope = await workspacePublicScope(tx, st, cid, memberId);
-  if (!scope || scope.project !== project) {
-    if (wake) throw assistantConflict();
-    return "";
-  }
-  const clip = (s: string) => {
-    const clean = P.redactSecrets(P.redactSensitiveText(redact(s)));
-    return clean.length > 900 ? clean.slice(0, 900) + "…" : clean;
-  };
-  const recent = [];
+export function clipWorkspaceText(text: string, limit = 900) {
+  if (text.length <= limit) return text;
+  // Questions and proposed next steps often follow a long table.
+  const head = Math.floor(limit * 0.4);
+  return text.slice(0, safeSliceEnd(text, head)) + "…" + text.slice(safeSliceStart(text, text.length - limit + head + 1));
+}
+
+export function publicWorkspaceText(text: string, redact: (s: string) => string) {
+  return P.redactSecrets(P.redactSensitiveText(redact(text)));
+}
+
+export type PublicWorkspaceMessage = {
+  id: number; at?: string; timestamp?: number; from: string; authorId?: string;
+  to?: string; in_reply_to?: number; text: string;
+};
+
+// Resolve attribution and reply links once for both the group reader and
+// pre-selection routing. A quoted snapshot is never a new source of text.
+export async function publicWorkspaceMessages(scope: PublicWorkspaceScope, omit?: number, wake = false) {
+  const rows: PublicWorkspaceMessage[] = [];
+  const visible = new Set<number>();
   for (const e of scope.entries) {
     const time = asRecord(e.data)?.createdAt ?? e.model?.[0]?.timestamp;
-    const at = typeof time === "number" && time > 0 ? formatLocalIsoTimestamp(time).iso : undefined;
+    const timestamp = typeof time === "number" && time > 0 ? time : undefined;
+    const base = { id: +e.id, timestamp, at: timestamp ? formatLocalIsoTimestamp(timestamp).iso : undefined };
     if (KuloUserEntry.is(e) || WorkspaceReceived.is(e)) {
       if (+e.id === omit || e.data.workspaceReceivedId) continue;
       const q = await scope.request(+e.id);
       if (!q) continue;
       const names = q.recipients.flatMap(id => scope.member(id)?.name ?? []);
       const to = names.length ? names.join(", ") : q.author?.name;
-      recent.push({ id: +e.id, at, from: "user", to, text: clip(q.text) });
-      continue;
+      const parent = e.data.replyTo?.messageId;
+      rows.push({ ...base, from: "user", to, text: q.text, in_reply_to: parent && visible.has(parent) ? parent : undefined });
+    } else {
+      const a = await scope.answer(e);
+      if (!a || !wake && a.sourceEntryId === omit) continue;
+      rows.push({ ...base, from: a.from, authorId: a.authorId, in_reply_to: a.sourceEntryId, text: a.text });
     }
-    const a = await scope.answer(e);
-    if (a && (wake || a.sourceEntryId !== omit)) recent.push({ id: +e.id, at, from: a.from, in_reply_to: a.sourceEntryId, text: clip(a.text) });
+    visible.add(+e.id);
   }
-  const requests = new Map<string, {ref: string; cursor: number; member: string; request: string; status: string; update?: string}>();
-  const active = async (id: number, member: string, status: string) => {
+  return rows;
+}
+
+type PublicRequest = {
+  id: number; ref: string; cursor: number; memberId: string; member: string; executorId?: string;
+  request: string; status: string; update?: string;
+};
+
+// Link activity to its public request and independently validate the last
+// published update. No task prompt, worker report or private note is read.
+export async function publicWorkspaceRequests(
+  scope: PublicWorkspaceScope, st: Readonly<State>, cid: number, omit?: number, memberId?: string,
+) {
+  const requests = new Map<string, PublicRequest>();
+  const active = async (id: number, member: string, status: string, executor?: string) => {
     if (!id || (id === omit && member === memberId)) return;
     const q = await scope.request(id, member), actor = scope.member(member);
     if (!q || !actor) return;
     const ref = workspaceWatchRef(id, member), cursor = workspaceWatchCursor(st, cid, ref);
     const update = cursor ? await scope.update(cursor, id, member) : undefined;
     if (cursor && !update) return;
-    requests.set(ref, { ref, cursor, status, member: actor.name, request: clip(q.text), update: update && clip(update) });
+    const executorId = executor && executor !== member ? scope.member(executor)?.id : undefined;
+    requests.set(ref, { id, ref, cursor, status, member: actor.name, memberId: member, executorId, request: q.text, update });
   };
   for (const row of st.workspaceInbox?.[cid] ?? []) {
     if (row.entryId === omit) break;
-    if ((row.assistantRevision ?? 0) !== scope.revision || (row.projectScope ?? null) !== project) continue;
+    if ((row.assistantRevision ?? 0) !== scope.revision || (row.projectScope ?? null) !== scope.project) continue;
     for (const id of row.selected) await active(row.entryId, id, "accepted");
   }
-  const watches = workspaceWatches(st, cid);
-  for (const w of watches) await active(w.sourceEntryId, w.memberId, "waiting");
+  for (const w of workspaceWatches(st, cid)) await active(w.sourceEntryId, w.memberId, "waiting");
   for (const w of st.workspaceWakes ?? []) {
     if (w.groupCid === cid && w.revision === scope.revision) await active(w.sourceEntryId, w.memberId, "accepted");
   }
-  for (const t of await scope.tickets()) await active(t.sourceEntryId, t.memberId, t.status);
+  for (const t of await scope.tickets()) await active(t.sourceEntryId, t.memberId, t.status, t.executorId);
   for (const [key, r] of Object.entries(st.workspaceRuns ?? {})) {
     if (r.groupCid !== cid || r.failed || r.stopped) continue;
     if (+key !== cid && (st.workspaceLanes?.[key]?.groupCid !== cid || !workspaceTopic(st, +key))) continue;
     await active(r.sourceEntryId, r.memberId, "running");
   }
+  return [...requests.values()];
+}
+
+// Member-specific subscriptions and notes never enter the public transcript.
+export async function groupContext(
+  tx: D.Tx, st: State, cid: number, memberId: string, project: string | null, redact: (s: string) => string,
+  omit?: number, wake?: WorkspaceWake, passages?: readonly WorkspacePassage[],
+) {
+  const scope = await workspacePublicScope(tx, st, cid, passages && omit
+    ? { before: omit, memberId, lookup: !!passages.length } : memberId);
+  if (!scope || scope.project !== project) {
+    if (wake) throw assistantConflict();
+    return "";
+  }
+  const clip = (s: string) => clipWorkspaceText(publicWorkspaceText(s, redact));
+  const messages = await publicWorkspaceMessages(scope, omit, !!wake);
+  const recent = messages.slice(-12)
+    .map(({ id, at, from, to, in_reply_to, text }) => ({ id, at, from, to, in_reply_to, text: clip(text) }));
+  const related = [];
+  let remaining = 3600;
+  for (const { id, offset, length, preview } of passages ?? []) {
+    if (!remaining) break;
+    const row = messages.find(r => r.id === id);
+    if (!row) continue;
+    const raw = publicWorkspaceText(row.text, redact);
+    const start = safeSliceStart(raw, offset), end = safeSliceEnd(raw, Math.min(raw.length, start + Math.min(length, remaining)));
+    const text = preview ? clipWorkspaceText(raw, Math.min(length, remaining)) : raw.slice(start, end);
+    if (!text || recent.some(r => r.id === id && r.text.includes(text))) continue;
+    related.push({ id, from: row.from, at: row.at, in_reply_to: row.in_reply_to, text, truncated: text.length < raw.length || undefined });
+    remaining -= text.length;
+  }
+  const requests = (await publicWorkspaceRequests(scope, st, cid, omit, memberId)).slice(-12)
+    .map(({ ref, cursor, status, member, request, update }) => ({ ref, cursor, status, member, request: clip(request), update: update && clip(update) }));
+  const watches = workspaceWatches(st, cid);
   const target = async (ref: string) => {
     const parsed = workspaceWatchTarget(ref);
     if (parsed && await scope.request(parsed.id, parsed.member)) return parsed;
@@ -94,8 +151,8 @@ export async function groupContext(
     if (!update) throw assistantConflict();
     change = { ref: wake.ref, cursor, update: clip(update), note: note(wake.note) };
   }
-  if (!recent.length && !requests.size && !watching.length && !change) return "";
-  const body = JSON.stringify({ recent: recent.slice(-12), requests: [...requests.values()].slice(-12), watching, change });
+  if (!recent.length && !requests.length && !watching.length && !change) return "";
+  const body = JSON.stringify({ recent, requests, related: related.length ? related : undefined, watching, change });
   return GROUP_CONTEXT_PREFIX + body;
 }
 

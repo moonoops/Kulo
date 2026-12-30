@@ -15,6 +15,10 @@ type RouteProbe<T> = (target: PeerRouteTarget, signal: AbortSignal) => Promise<T
 interface PeerState { readonly config: DevicePeerConfig; readonly activeHub: URL; readonly activeNodeId?: string }
 
 const isPub = (r: ConnectionRoute) => r === "public" || r === "relay";
+// Keep the wire order for older clients. Only pinned Tailscale endpoints
+// race a pinned relay. Legacy plaintext endpoints retain their fallback tier.
+export const routeTier = (t: PeerRouteTarget) => t.route === "tailscale" && t.origin.startsWith("https:") &&
+  t.tlsPinned !== false && isValidSpkiSha256(t.spkiSHA256) ? PRIO.relay : PRIO[t.route];
 const isUnsup = (s: number) => s === 404 || s === 405 || s === 501;
 const httpErr = (s: number) => Object.assign(new Error(`HTTP ${s}`), { status: s });
 const idErr = (m: string) => Object.assign(new Error(m), { code: "kulo_hub_identity_mismatch" });
@@ -158,10 +162,13 @@ function buildWaves(cands: readonly PeerRouteTarget[], cd: EndpointCooldownTrack
     const prev = uniq.get(t.origin);
     if (!prev || (!isPub(prev.route) && isPub(t.route))) uniq.set(t.origin, t);
   }
-  const fresh = new Map<ConnectionRoute, PeerRouteTarget[]>(), cool: PeerRouteTarget[] = [];
+  const fresh = new Map<number, PeerRouteTarget[]>(), cool: PeerRouteTarget[] = [];
   const valid = [...uniq.values()].flatMap((x) => { const s = checkedRoute(x.origin, x, x); return s ? [s] : []; })
-    .sort((a, b) => PRIO[a.route] - PRIO[b.route] || (a.priority ?? 0) - (b.priority ?? 0));
-  for (const t of valid) (cd.isCoolingDown(t.origin) ? cool : (fresh.get(t.route) ?? fresh.set(t.route, []).get(t.route)!)).push(t);
+    .sort((a, b) => routeTier(a) - routeTier(b) || PRIO[a.route] - PRIO[b.route] || (a.priority ?? 0) - (b.priority ?? 0));
+  for (const t of valid) {
+    const tier = routeTier(t);
+    (cd.isCoolingDown(t.origin) ? cool : (fresh.get(tier) ?? fresh.set(tier, []).get(tier)!)).push(t);
+  }
   return cool.length ? [...fresh.values(), cool] : [...fresh.values()];
 }
 
@@ -199,8 +206,43 @@ export async function selectBestEndpoint<T>(candidates: readonly PeerRouteTarget
   });
 }
 
+const routeIdentity = (t: PeerRouteTarget) =>
+  JSON.stringify([t.origin, t.route, t.nodeId, t.spkiSHA256, t.relayNodeId, t.tlsPinned !== false]);
+
+// Only voluntary changes need hysteresis. A failed connection always enters
+// the normal reconnect race, including the existing per-origin cooldowns.
+class RemoteRouteHistory {
+  private winner?: string;
+  private wins = 0;
+  private last?: number;
+  constructor(private readonly installedAt: number) {}
+
+  clear() { this.winner = undefined; this.wins = 0; }
+
+  begin(now: number) {
+    if (now - this.installedAt < 60_000 || (this.last !== undefined && now - this.last < 10_000)) return false;
+    if (this.last !== undefined && now - this.last > 120_000) this.clear();
+    this.last = now;
+    return true;
+  }
+
+  observe(active: PeerRouteTarget, currentMs: number, candidate: PeerRouteTarget, candidateMs: number) {
+    if (currentMs - candidateMs < 50 || candidateMs > currentMs * 0.75) {
+      this.clear();
+      return;
+    }
+    const key = routeIdentity(active) + routeIdentity(candidate);
+    this.wins = this.winner === key ? this.wins + 1 : 1;
+    this.winner = key;
+    if (this.wins >= 3) return candidate;
+  }
+}
+
 export function createPeerEndpointSelector(peer: PeerState, o: { now?: () => number; probe?: RouteProbe<void> } = {}) {
   const now = o.now ?? Date.now, cooldown = new EndpointCooldownTracker(now), ctx = () => routeCtx(peer);
+  const clock = o.now ?? (() => performance.now());
+  let history = new RemoteRouteHistory(clock());
+  const routeInstalled = () => { history = new RemoteRouteHistory(clock()); };
   const eligibleTarget = (origin: string, nodeId?: string, spkiSHA256?: string) => safeRoute(ctx(), origin, { nodeId, spkiSHA256 });
   const targetForOrigin = (origin: string, nodeId?: string) => { const t = resolveTarget(ctx(), origin, { nodeId }); return { nodeId: t.nodeId, spkiSHA256: t.spkiSHA256 }; };
   const nodeRoutes = (c: Ctx, urls: readonly string[], t: HubTarget) => [...new Set(urls)].flatMap((u) => { const r = safeRoute(c, u, t); return r ? [r] : []; });
@@ -220,9 +262,50 @@ export function createPeerEndpointSelector(peer: PeerState, o: { now?: () => num
     return { url: target.origin, status: value, spkiSHA256: target.spkiSHA256 };
   };
 
+  async function probeBetterRoute(signal?: AbortSignal) {
+    const c = ctx(), active = safeRoute(c, c.active, { nodeId: c.nodeId });
+    const rank = active ? routeTier(active) : Infinity;
+    const available = primaryRoutes(c).filter((t) => !cooldown.isCoolingDown(t.origin));
+    const better = available.filter((t) => routeTier(t) < rank);
+    const round = history;
+    if (better.length) {
+      const first = await probeRoutes(c, better, signal).catch(() => undefined);
+      if (signal?.aborted || round !== history) return;
+      if (first) { round.clear(); return first.target; }
+    }
+    if (!active || rank !== PRIO.relay || signal?.aborted) return;
+    const others = available.filter((t) => routeTier(t) === rank && t.route !== active.route);
+    if (!others.length) { round.clear(); return; }
+    if (!round.begin(clock())) return;
+
+    // Measure a fresh, verified Hub request on each path. A cached response
+    // on the live WebSocket would give it an unfair advantage over a new dial.
+    const measure = async (targets: PeerRouteTarget[]) => {
+      const start = clock();
+      const { target } = await probeRoutes(c, targets, signal);
+      return { target, ms: clock() - start };
+    };
+    const [current, challenger] = await Promise.allSettled([measure([active]), measure(others)]);
+    if (round !== history) return;
+    if (signal?.aborted || peer.activeHub.origin !== c.active || challenger.status === "rejected" ||
+        (current.status === "rejected" && failKind(current.reason) !== "network")) {
+      round.clear();
+      return;
+    }
+    const { target, ms } = challenger.value;
+    // Either response can arrive after an endpoint refresh or pin rotation.
+    // Match the verified identities again before counting this observation.
+    const latest = new Set(primaryRoutes(ctx()).map(routeIdentity));
+    if (!latest.has(routeIdentity(active)) || !latest.has(routeIdentity(target)) || cooldown.isCoolingDown(target.origin)) {
+      round.clear();
+      return;
+    }
+    return round.observe(active, current.status === "fulfilled" ? current.value.ms : Infinity, target, ms);
+  }
+
   return {
-    targetForOrigin, eligibleTarget, probeClusterNode, cooldown,
-    networkChanged: () => cooldown.bumpNetworkGeneration(),
+    targetForOrigin, eligibleTarget, probeClusterNode, cooldown, probeBetterRoute, routeInstalled,
+    networkChanged: () => { cooldown.bumpNetworkGeneration(); routeInstalled(); },
     primaryTargetForOrigin: (origin: string, spkiSHA256?: string) => primaryRoutes(ctx(), { origin, spkiSHA256 })[0],
     currentPrimaryUrls: () => primaryRoutes(ctx()).map((e) => e.origin),
     handoverTarget: (id: string, url?: string) =>
@@ -240,11 +323,6 @@ export function createPeerEndpointSelector(peer: PeerState, o: { now?: () => num
       signal?.throwIfAborted();
       const c = ctx(), list = primaryRoutes(c);
       return list.length === 1 ? list[0]! : (await probeRoutes(c, list, signal)).target;
-    },
-    probeBetterRoute: async (signal?: AbortSignal) => {
-      const c = ctx(), act = safeRoute(c, c.active, { nodeId: c.nodeId }), rank = act ? PRIO[act.route] : Infinity;
-      const better = primaryRoutes(c).filter((t) => PRIO[t.route] < rank && !cooldown.isCoolingDown(t.origin));
-      if (better.length) try { return (await probeRoutes(c, better, signal)).target; } catch {}
     },
     isPrimaryCurrentlyReachable: async () => {
       const c = ctx();

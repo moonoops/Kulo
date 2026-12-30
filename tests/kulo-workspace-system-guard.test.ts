@@ -10,6 +10,7 @@ import { workspacePrompt, workspaceToolAllowed, workspaceTools } from "../packag
 import { workspaceSpeakerEnabled } from "../packages/hub/src/workspace-system-agents.js";
 import { workspaceCandidates, workspaceSelection } from "../packages/hub/src/workspace-executor.js";
 import { chooseWorkspaceMembers, workspaceNames, workspaceRoute } from "../packages/hub/src/workspace-routing.js";
+import { picked } from "./selected-mentions.js";
 
 const model = { defaultProvider: "openai", defaultModel: "test", thinkingLevel: "off" as const };
 const planTools = ["kulo_main_checkin", "kulo_schedule", "kulo_assistant_watch", "kulo_assistant_digests", "kulo_assistant_event_read", "kulo_assistant_read"];
@@ -106,16 +107,19 @@ describe("specialist authority derives from the stored direct identity", () => {
     const active = route(5);
     expect(active.adminId).toBeUndefined();
     const router = vi.fn(async () => '{"id":"evolver"}');
-    const choose = (text: string, reply?: typeof e) => chooseWorkspaceMembers(active, text, reply, router);
-    await expect(choose("@复盘员 帮我看看")).rejects.toMatchObject({ code: "workspace_agent_disabled" });
+    const choose = (text: string, reply?: typeof e, selected?: typeof e) =>
+      chooseWorkspaceMembers(active, text, reply, router, undefined, selected ? picked(text, selected) : {});
+    expect((await choose("@复盘员 帮我看看")).recipients.map(m => m.id)).toEqual(["custom"]);
+    await expect(choose("@复盘员 帮我看看", undefined, e)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     await expect(choose("你说呢", e)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     expect(router).not.toHaveBeenCalled();
-    await expect(choose("@小管家 你好")).rejects.toMatchObject({ code: "workspace_agent_unavailable" });
+    expect((await choose("@小管家 你好")).recipients.map(m => m.id)).toEqual(["custom"]);
+    await expect(choose("@小管家 你好", undefined, st.workspaceAgents!.orchestrator)).rejects.toMatchObject({ code: "workspace_agent_unavailable" });
     await expect(choose("你说呢", st.workspaceAgents!.orchestrator)).rejects.toMatchObject({ code: "workspace_agent_unavailable" });
     expect((await choose("@全员 各自回答")).recipients.map(m => m.id)).toEqual(["custom"]);
     expect((await choose("评价一下")).recipients.map(m => m.id)).toEqual(["custom"]);
     expect(router).not.toHaveBeenCalled();
-    expect((await choose("@Orchestrator 回复")).recipients[0]?.id).toBe("custom");
+    expect((await choose("@Orchestrator 回复", undefined, st.workspaceAgents!.custom)).recipients[0]?.id).toBe("custom");
     expect(group.collaboration.members).toEqual(["custom", "orchestrator", "evolver"]);
     const mixed = workspaceRoute(st, { ...group, collaboration: { ...group.collaboration, members: [...group.collaboration.members, "kulo"] } }, "Kulo", model)!;
     await expect(chooseWorkspaceMembers(mixed, "评价一下", undefined, router)).rejects.toMatchObject({ code: "assistant_model_invalid_response" });
@@ -135,7 +139,9 @@ describe("specialist authority derives from the stored direct identity", () => {
     expect(draft.snapshot.blocked).toContain("kulo_service");
     expect(draft.changes).toEqual([]);
     expect(draft.intent).toBeUndefined();
-    const batch = prepareWorkspaceAssignment(st, 5, readWorkspaceRequest("@所有人 请回答", names), ["custom", "evolver"], [], true);
+    const text = "@Orchestrator @复盘员 请回答";
+    const refs = picked(text, st.workspaceAgents!.custom!, st.workspaceAgents!.evolver!);
+    const batch = prepareWorkspaceAssignment(st, 5, readWorkspaceRequest(text, names, refs.workspaceMentions), ["custom", "evolver"], [], true);
     st.workspaceAgents!.evolver!.enabled = false;
     expect(() => recordWorkspaceAssignment(st, 5, 4, batch)).toThrow(/Evolver 已关闭/);
     st.workspaceAgents!.evolver!.enabled = true;

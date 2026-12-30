@@ -4,6 +4,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { explicitMemberProject } from "../packages/hub/src/workspace-executor.js";
 import { allToolResultsText, allUserText, createHubFixture, extractSystemText, reportTurn, toolTurn, type HubFixture, type ScriptedHandler } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 const models = [{ id: "test-model" }, { id: "coder-api" }, { id: "designer-api" }];
 const assign = (id: string, key: string) => toolTurn("kulo_dispatch", {
@@ -90,10 +91,11 @@ describe("delegated work shared by one user message", () => {
     });
     id = coder.id;
     const topic = await fx.hub.collaboration.saveTopic({ title: "工作", members: [coder.id, designer.id] });
-    const send = (text: string, requestId: string) => fx.hub.sendUserMessage(text, { topicId: topic.id, requestId }, BG);
-    await (await send("@Coder 核对设置页", "one")).wait(BG);
+    const send = (text: string, target: typeof coder, requestId: string) =>
+      fx.hub.sendUserMessage(text, { topicId: topic.id, requestId, ...picked(text, target) }, BG);
+    await (await send("@Coder 核对设置页", coder, "one")).wait(BG);
     try {
-      await send("@Designer 说说布局", "two");
+      await send("@Designer 说说布局", designer, "two");
       // A group delivery receipt can precede model completion. Release the
       // original worker only after the intervening public reply is visible.
       await until(fx, async () => (await messages(fx, topic.id)).some(m => m.author?.id === designer.id && m.text === "我建议保留布局"));

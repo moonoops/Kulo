@@ -739,9 +739,11 @@ describe("built-in specialist Agents", () => {
     expect(getFrozenTargetUnavailableReason({ topicId: topic.id, targetKind: "file" }, { topics: [topic] })).toContain("已关闭");
     expect(() => verifyDraftTargets({}, topic, all)).toThrow("已关闭");
     const group = makeTopic({ collaboration: { kind: "topic", members: [kulo.id, disabled.id], revision: 3 } });
-    const draft = workspaceDraft("@复盘 继续", group, all);
+    const draft = workspaceDraft("@复盘 继续", group, [{ id: disabled.id, name: "复盘", start: 0, end: 3 }]);
     expect(() => verifyDraftTargets(draft, group, [kulo, disabled])).toThrow("已关闭");
-    expect(verifyDraftTargets(workspaceDraft("@Kulo 继续", group, all), group, [kulo, disabled]).workspaceMentions?.[0].id).toBe("kulo");
+    expect(verifyDraftTargets(workspaceDraft("@复盘 继续", group), group, [kulo, disabled]).workspaceMentions).toBeUndefined();
+    const main = workspaceDraft("@Kulo 继续", group, [{ id: kulo.id, name: "Kulo", start: 0, end: 5 }]);
+    expect(verifyDraftTargets(main, group, [kulo, disabled]).workspaceMentions?.[0].id).toBe("kulo");
   });
 
   it("keeps built-ins first and naturally sorts custom names only in the Agent settings table", async () => {

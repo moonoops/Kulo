@@ -79,6 +79,7 @@ export async function computeHubUsageStats(
   ]);
   const cids = new Set<number>([Number(ROOT_CONVERSATION_ID), ...settingsIds, ...(reviews?.conversationIds ?? [])]);
   for (const t of Object.values(st?.topics ?? {})) cids.add(t.conversationId);
+  for (const cid of Object.keys(st?.workspaceLanes ?? {})) cids.add(Number(cid));
   for (const tk of Object.values(st?.tickets ?? {})) if (tk.updatedAt >= fromMs || isTicketUnfinished(tk)) cids.add(tk.workerConversationId);
   for (const s of Object.values(st?.subagents ?? {})) if (s.updatedAt >= fromMs || s.state === "running" || s.state === "queued") cids.add(s.conversationId);
   for (const j of Object.values(st?.topicTitles ?? {})) if (j.conversationId !== undefined) cids.add(j.conversationId);

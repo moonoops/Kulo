@@ -11,7 +11,7 @@ import { inferenceReceipt, observedEffort, publicModel, type InferenceReceipt } 
 export interface InferenceDiagnosticOptions {
   diagnosticPurpose?: string;
   diagnosticRequestId?: string;
-  diagnosticResult?: (text: string) => "ok" | "needs_selection" | "invalid_response";
+  diagnosticResult?: (text: string) => "ok" | "needs_selection" | "needs_evidence" | "needs_review" | "invalid_response";
   onDiagnostic?: (receipt: InferenceReceipt) => void;
   signal?: AbortSignal;
 }
@@ -20,7 +20,7 @@ const purposes = new Set([
   "group_routing", "android_notification", "assistant_sorter", "assistant_coordinator", "backstage_review",
   "memory_dedup", "ha_snapshot", "living_summary", "memory_flush", "compaction_audit", "personal_followup",
   "topic_title", "settings_title", "health_training", "main_brain_failure", "quiet_urgency", "recurring_handoff",
-  "plan_review", "plan_step", "evolver", "subconscious_tending", "vision",
+  "plan_review", "plan_step", "evolver", "subconscious_tending", "vision", "main_review",
 ]);
 const fingerprint = (value: string) => sha256(value).slice(0, 16);
 function modelLabels(provider: string, id: string, effort?: string) {
@@ -141,7 +141,7 @@ export class BackgroundInferenceDiagnostics {
         if (!text?.trim()) return finish("invalid_response");
         try {
           const result = diagnosticResult ? diagnosticResult(text) : "ok";
-          finish(result === "ok" || result === "needs_selection" ? result : "invalid_response");
+          finish(result === "ok" || result === "needs_selection" || result === "needs_evidence" || result === "needs_review" ? result : "invalid_response");
         } catch { finish("invalid_response"); }
       },
       failure(error: unknown, timeout?: Timeout) { finish(failureResult(error, signal, timeout)); },

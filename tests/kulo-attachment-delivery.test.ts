@@ -251,9 +251,13 @@ describe("requested chat attachments", () => {
     expect(await checkedNativeAnswer(deps, { conversationId, inputEntryIds: [next.id] }, "已送达。")).toContain("未送达");
   });
 
-  it.each(["附件已经送达。", "回传查询失败，暂时无法发送附件。"])("reviews and sends only the current member's staged original after %s", async reply => {
+  it.each([
+    { reply: "附件已经送达。", publish: true },
+    { reply: "回传查询失败，暂时无法发送附件。", publish: true },
+    { reply: "附件已经送达。", publish: false },
+  ])("requires a receipt for a reviewed member original after $reply (publish=$publish)", async ({ reply, publish }) => {
     const models = [{ id: "test-model" }, { id: "member-api" }];
-    let memberId = "", assetId = "", inspection = "", wrongId = "", denied = false;
+    let memberId = "", assetId = "", inspection = "", receipt = "", wrongId = "", denied = false;
     const { hub, api, scripted } = await createHubFixture({
       http: true, enableLocalEnv: true,
       config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } }, scripted: { models },
@@ -278,9 +282,12 @@ describe("requested chat attachments", () => {
         },
         ctx => {
           inspection = toolResultText(allToolResults(ctx, "kulo_inspect_asset").at(-1));
+          return publish ? toolTurn("kulo_publish_asset", { asset_id: assetId }) : "已发出原件。";
+        },
+        ctx => {
+          receipt = toolResultText(allToolResults(ctx, "kulo_publish_asset").at(-1));
           return toolTurn("kulo_publish_asset", { asset_id: assetId });
         },
-        () => toolTurn("kulo_publish_asset", { asset_id: assetId }),
         "已发出原件。",
       ],
     });
@@ -296,8 +303,16 @@ describe("requested chat attachments", () => {
     expect(denied).toBe(true);
     expect(JSON.parse(inspection)).toMatchObject({ text: csv, inspection: "text" });
     const sent = await files(hub);
-    expect(sent).toMatchObject([{ id: assetId }]);
-    expect((await api!.get(sent[0]!.url)).text).toBe(csv);
+    if (publish) {
+      expect(JSON.parse(receipt)).toMatchObject({ status: "published", id: assetId });
+      expect(sent).toMatchObject([{ id: assetId }]);
+      expect((await api!.get(sent[0]!.url)).text).toBe(csv);
+      expect(messages.at(-1)?.text).toBe("已发出原件。");
+    } else {
+      expect(sent).toHaveLength(0);
+      expect(messages.map(m => m.text)).not.toContain("已发出原件。");
+      expect(messages.at(-1)?.text).toContain("未送达");
+    }
     expect(await files(hub, coder.topicId)).toHaveLength(0);
     expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(1);
     expect(scripted!.calls.filter(c => c.role === "worker")).toHaveLength(2);

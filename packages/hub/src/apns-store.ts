@@ -12,6 +12,7 @@ import {
   type MobilePushRegisterResponse, type MobilePushRelayPolicy, type MobilePushRelayRegistration,
   type MobilePushStatusView, type PushRelayConfig,
 } from "@kulo/protocol";
+import { parseBadgeState, type ApnsBadgeState } from "./apns-badges.js";
 import type { ConnectionSecretFields, LocalConnectionVault } from "./connection-vault.js";
 import { ConnectionVaultError } from "./connection-vault-errors.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -62,8 +63,8 @@ export interface StoredApnsDevice extends Omit<MobilePushRegisterRequest, "e2ee"
   deviceId: string; tokenGeneration: number; clientGeneration?: number;
   locale: "zh" | "en"; updatedAt: number; liveActivities: Record<string, StoredApnsLiveActivity>;
 }
-export interface ApnsDeviceState {
-  pendingBadgeCount: number; consecutiveBadTokenErrors: number;
+export interface ApnsDeviceState extends ApnsBadgeState {
+  consecutiveBadTokenErrors: number;
   badTokenRoute?: "direct" | "pushRelay"; lastSuccessAt?: number; lastErrorAt?: number; lastErrorCode?: string;
 }
 
@@ -88,7 +89,8 @@ const delivBind = (d: StoredApnsDevice) => sha256(JSON.stringify([
   d.tokenGeneration, d.environment, d.bundleId, d.apnsToken,
   ...(d.pushRelay ? [d.pushRelay.grantGeneration, d.pushRelay.relayToken, d.pushRelay.expiresAt] : []),
 ]));
-const blankState = (pendingBadgeCount = 0): ApnsDeviceState => ({ pendingBadgeCount, consecutiveBadTokenErrors: 0 });
+const blankState = ({ pendingBadgeCount, badgeRevision, badgeEntries, readPositions }: ApnsBadgeState = { pendingBadgeCount: 0 }): ApnsDeviceState =>
+  ({ pendingBadgeCount, badgeRevision, badgeEntries, readPositions, consecutiveBadTokenErrors: 0 });
 const validBundle = (v: string) => v.length <= 255 && /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$/.test(v);
 
 export function apnsDeviceVaultRef(id: string): string {
@@ -271,14 +273,15 @@ export class ApnsRelayStore {
 }
 
 const isObj = isRecord;
-function parseCacheEntry(v: unknown, binding: string): CachedState | undefined {
-  if (!isObj(v) || !isNonNegInt(v.pendingBadgeCount) || v.pendingBadgeCount > 99 || !isNonNegInt(v.consecutiveBadTokenErrors) ||
+function parseCacheEntry(v: Record<string, unknown>, binding: string): CachedState {
+  const badges = parseBadgeState(v);
+  if (!badges || !isNonNegInt(v.consecutiveBadTokenErrors) ||
       !optNonNegInt(v.lastSuccessAt) || !optNonNegInt(v.lastErrorAt) ||
       (v.badTokenRoute !== undefined && v.badTokenRoute !== "direct" && v.badTokenRoute !== "pushRelay") ||
       (v.lastErrorCode !== undefined && typeof v.lastErrorCode !== "string")) throw badDisk();
-  if (v.binding !== binding) return undefined;
-  const { pendingBadgeCount, consecutiveBadTokenErrors, badTokenRoute, lastErrorAt, lastSuccessAt, lastErrorCode } = v;
-  return { binding, pendingBadgeCount, consecutiveBadTokenErrors, badTokenRoute, lastErrorAt, lastSuccessAt, lastErrorCode };
+  if (v.binding !== binding) return { binding, ...blankState(badges) };
+  const { consecutiveBadTokenErrors, badTokenRoute, lastErrorAt, lastSuccessAt, lastErrorCode } = v;
+  return { binding, ...badges, consecutiveBadTokenErrors, badTokenRoute, lastErrorAt, lastSuccessAt, lastErrorCode };
 }
 
 function parseConfig(doc: Record<string, unknown>) {
@@ -403,9 +406,9 @@ export class ApnsStore {
     for (const [id, v] of Object.entries(doc?.devices ?? {})) {
       const d = this.#devices[id];
       if (!d) { changed = true; continue; }
-      const b = delivBind(d), ok = parseCacheEntry(v, b);
-      if (ok) states[id] = ok;
-      else { states[id] = { ...blankState((v as { pendingBadgeCount: number }).pendingBadgeCount), binding: b }; changed = true; }
+      if (!isObj(v)) throw badDisk();
+      states[id] = parseCacheEntry(v, delivBind(d));
+      if (v.binding !== states[id].binding) changed = true;
     }
     this.#states = states;
     if (changed) this.#writeCache(states);
@@ -467,7 +470,7 @@ export class ApnsStore {
       const d = devices[id];
       if (!d) { delete states[id]; dirty = true; }
       else if (d !== this.#devices[id] && st.binding !== delivBind(d)) {
-        states[id] = { ...blankState(st.pendingBadgeCount), binding: delivBind(d) }; dirty = true;
+        states[id] = { ...blankState(st), binding: delivBind(d) }; dirty = true;
       }
     }
     if (dirty) this.#writeCache(states);
@@ -508,7 +511,7 @@ export class ApnsStore {
     const d = this.getDevice(id), cached = this.#states[id];
     if (!d || !cached) return blankState();
     const { binding, ...state } = cached;
-    return binding === delivBind(d) ? state : blankState(state.pendingBadgeCount);
+    return binding === delivBind(d) ? state : blankState(state);
   }
 
   updateDeviceState(id: string, patch: Partial<ApnsDeviceState>): void {

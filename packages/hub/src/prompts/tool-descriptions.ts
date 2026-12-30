@@ -5,16 +5,16 @@
  */
 
 export const KULO_DISPATCH_DESCRIPTION =
-  "Run a task as yourself using your configured model. Only Kulo can choose a member_id from kulo_status(action='members'). Include applicable assignment_versions. Keep ticket_id for follow-up. Use project_id for authorized directories. Omit project_id for temporary work outside a linked directory. Use target_scope ('hub_local'|'sender_device') when ungrouped; execution_domain='android' for phones. Pass attachment_ids/board_id/review_ticket_id instead of copying prose; reuse command_id on retry.";
+  "Run as yourself with your model. Omit execute_at and repeat_every_seconds to run now. Kulo alone can choose member_id from kulo_status(action='members'). Include applicable assignment_versions. Set project_id for authorized directories, omit for scratch work. Use target_scope when ungrouped and execution_domain='android' for phones. Pass attachment_ids/board_id/review_ticket_id instead of prose. Reuse command_id on retry. Keep ticket_id for follow-up.";
 
 export const KULO_DISPATCH_GOAL_DESCRIPTION =
   "Self-contained goal. Include only authorized context. Omit private notes, identity documents and secrets.";
 
 export const KULO_DISPATCH_EXECUTE_AT_DESCRIPTION =
-  "Scheduled ISO 8601 time with timezone (from sentAt in [KULO_MESSAGE_SOURCE]).";
+  "First scheduled run in ISO 8601 with timezone. Use [KULO_MESSAGE_SOURCE] sentAt as reference.";
 
 export const KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION =
-  "Repeat interval in seconds (requires execute_at). For incoming messages/events use kulo_assistant_watch via tool_search.";
+  "Positive whole seconds. Requires execute_at. For events use kulo_assistant_watch via tool_search.";
 
 export const KULO_STOP_DESCRIPTION =
   "Stop a Ticket immediately (never auto-resumes). Skip if card action already carries systemEffect: ticket_stopped.";

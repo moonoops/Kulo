@@ -1,16 +1,15 @@
-import { workspaceMentionSource, type ClientToHubMessage, type TopicSummary, type WorkspaceAgent } from "@kulo/protocol";
+import { workspaceMentionSource, type ClientToHubMessage, type TopicSummary, type WorkspaceAgent, type WorkspaceMention } from "@kulo/protocol";
 import { disabledDirect } from "../collaboration/workspace-agents";
 import { translate as t } from "../../kulo-i18n";
 
 type Chat = Extract<ClientToHubMessage, { type: "chat.send" }>;
 export type WorkspaceDraft = Pick<Chat, "workspaceMentions" | "expectedWorkspaceRevision">;
 type Person = Pick<WorkspaceAgent, "id" | "name" | "enabled">;
-type Mention = NonNullable<Chat["workspaceMentions"]>[number];
 export const normalizeMention = (s: string) => s.normalize("NFKC").toLowerCase();
-const all = new Set(["all", "全员", "所有人", "全体成员"]);
+export type DraftMention = WorkspaceMention & { revision?: number };
+export type DraftChange = (text: string, mentions?: DraftMention[]) => void;
 
-// Scan the original UTF-16 string, so editor positions also work before the
-// submission path trims the draft. Leave reported speech and examples to Hub.
+// Locate a picker query only. A match here never creates a recipient.
 export function mentionPositions(text: string): number[] {
   if (!/[@＠]/u.test(text)) return [];
   // An unfinished quote or markup in a draft also suppresses suggestions
@@ -20,47 +19,50 @@ export function mentionPositions(text: string): number[] {
   return [...source.matchAll(/(?<![\w.+/%@＠-])[@＠]/gu)].map(m => m.index);
 }
 
-export function mentionRanges(text: string, members: readonly Pick<Person, "id" | "name">[]): Mention[] {
-  const refs: Mention[] = [];
-  const positions = mentionPositions(text);
-  if (!positions.length) return refs;
-  const names = members.map(person => ({ person, key: normalizeMention(person.name) }))
-    .filter(m => !!m.key && !all.has(m.key)).sort((a, b) => b.key.length - a.key.length);
-  for (const start of positions) {
-    if (start < (refs.at(-1)?.end ?? 0)) continue;
-    for (const { person, key } of names) {
-      // A pasted name may contain multiple code points for an accented letter
-      // or one compatibility character for several letters. Count raw offsets.
-      let end = start + 1;
-      const length = key.normalize("NFD").length;
-      let count = 0;
-      for (const c of text.slice(end)) {
-        count += normalizeMention(c).normalize("NFD").length;
-        end += c.length;
-        if (count >= length) break;
-      }
-      if (normalizeMention(text.slice(start + 1, end)) !== key || /^[\w./\p{M}-]/u.test(text.slice(end))) continue;
-      refs.push({ id: person.id, name: person.name, start, end });
-      break;
-    }
-  }
-  return refs;
+// Only the member picker creates a new identity. Edits move unaffected ranges
+// and turn an edited name into ordinary text, even when pasted over itself.
+export function editMentions(
+  mentions: readonly DraftMention[] | undefined, start: number, end: number, delta: number,
+): DraftMention[] {
+  return mentions?.flatMap(m => {
+    if (m.end <= start) return [m];
+    if (m.start < end) return [];
+    return [{ ...m, start: m.start + delta, end: m.end + delta }];
+  }) ?? [];
 }
 
-// Hand-typed mentions remain plain text. Pin only unambiguous names. The Hub
-// verifies the range and handles quotes, code, unknown names and @all itself.
-export function workspaceDraft(
-  raw: string, topic?: TopicSummary, agents: readonly Person[] = [], prior?: WorkspaceDraft,
-): WorkspaceDraft {
-  const text = raw.trim(), group = topic?.collaboration?.kind !== "direct" ? topic?.collaboration : undefined;
-  const out: WorkspaceDraft = group ? { expectedWorkspaceRevision: group.revision } : {};
-  if (!text || !/[@＠]/u.test(text)) return out;
-  const old = prior?.workspaceMentions ?? [];
-  const refs = mentionRanges(text, [...old, ...agents.filter(a => !group || group.members.includes(a.id))]);
-  if (refs.length) out.workspaceMentions = refs;
-  if (prior?.expectedWorkspaceRevision !== undefined && (!old.length || old.some(m => refs.some(r => r.id === m.id)))) {
-    out.expectedWorkspaceRevision = prior.expectedWorkspaceRevision;
-  }
+// restoreComposerDraft prepends the failed message to any existing draft.
+// Both halves can contain independently picked instances of the same name.
+export function restoreMentions(
+  failed: string, envelope: WorkspaceDraft, current: string, picks?: DraftMention[],
+) {
+  const prefix = failed + "\n";
+  const combined = prefix + current;
+  const trim = current ? combined.length - combined.trimStart().length : 0;
+  const restored = (envelope.workspaceMentions ?? []).map(m =>
+    ({ ...m, start: m.start - trim, end: m.end - trim, revision: envelope.expectedWorkspaceRevision }));
+  return [...restored, ...editMentions(picks, 0, 0, prefix.length - trim)];
+}
+
+const changed = () => new Error(t("成员已变更，请核对草稿后重新点名。", "Membership changed. Review the draft and mention the member again."));
+
+// Keep the exact occurrence selected by the user, including when the same
+// string appears elsewhere. JS string offsets match the protocol's UTF-16.
+export function workspaceDraft(raw: string, topic?: TopicSummary, picks?: readonly DraftMention[]): WorkspaceDraft {
+  const group = topic?.collaboration;
+  if (!group || group.kind === "direct" || topic.id === "root") return {};
+  const out: WorkspaceDraft = { expectedWorkspaceRevision: group.revision };
+  if (!picks?.length) return out;
+  if (picks.length > 64) throw new Error(t("一条消息最多可点名 64 次。", "Limit mentions to 64 per message."));
+  const left = raw.length - raw.trimStart().length;
+  let previous = left;
+  out.workspaceMentions = picks.map(({ id, name, start, end, revision }) => {
+    if ((revision !== undefined && revision !== group.revision) || !group.members.includes(id) ||
+      start < previous || end <= start + 1 || end > raw.length ||
+      normalizeMention(raw.slice(start, end)) !== "@" + normalizeMention(name)) throw changed();
+    previous = end;
+    return { id, name, start: start - left, end: end - left };
+  });
   return out;
 }
 
@@ -70,7 +72,7 @@ export function verifyDraftTargets(draft: WorkspaceDraft, topic?: TopicSummary, 
   }
   if ((draft.expectedWorkspaceRevision !== undefined && topic?.collaboration?.revision !== draft.expectedWorkspaceRevision)
     || (agents?.length && draft.workspaceMentions?.some(ref => !agents.some(a => a.id === ref.id && normalizeMention(a.name) === normalizeMention(ref.name))))) {
-    throw new Error(t("成员已变更，请核对草稿后重新点名。", "Membership changed. Review the draft and mention the member again."));
+    throw changed();
   }
   return draft;
 }

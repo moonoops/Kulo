@@ -78,7 +78,7 @@ export async function memberWorkStatus(
     || isAutomaticScheduleTurnEntry(entry) || String(entry.data.requestId ?? "").startsWith("kulo:")
     || !workQuestion.test(entry.data.text)) return;
 
-  const request = readWorkspaceRequest(entry.data.text, Object.values(st.workspaceAgents), false);
+  const request = readWorkspaceRequest(entry.data.text, Object.values(st.workspaceAgents));
   if (request.voidCommand || request.memory || request.directives.length > 0 || request.changing || request.revoking
     || !workQuestion.test(request.text)) return;
 

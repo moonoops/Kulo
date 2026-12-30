@@ -3,6 +3,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { createGate, waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { reserveExternal, beginExternal, endExternal, externalRecallInput, prepareExternalPublication, PendingExternalInputs } from "../packages/hub/src/conversation-links.js";
 import { externalObservation } from "../packages/hub/src/runtime-observation.js";
@@ -219,7 +220,8 @@ it("keeps the two results of a single group request, including the unsuccessful 
   const topic = await hub.collaboration.saveTopic({ title: "签到", members: [a.id, b.id] });
   const fact = () => factFor(hub, "both", topic.conversationId);
   try {
-    await hub.deliverClientMessage({ type: "chat.send", content: "@Amia 核实人数，@Neon 写一句签到提示", topicId: topic.id, requestId: "both" });
+    const content = "@Amia 核实人数，@Neon 写一句签到提示";
+    await hub.deliverClientMessage({ type: "chat.send", content, topicId: topic.id, requestId: "both", ...picked(content, a, b) });
     await waitFor(async () => (await hub.getTopicView(topic.id)).live.workspaceTurns?.some(t => t.author.id === b.id && !!t.runFailure));
   } finally { gate.resolve(); }
   await waitFor(async () => (await hub.getTopicView(topic.id)).messages.some(m => m.text === "36人"));

@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { createMainBrainMemoryBridge } from "../packages/hub/src/main-brain-memory-bridge.js";
 import { createMainBrainMcpDispatcher } from "../packages/hub/src/main-brain-wiring.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { createHistoryToolsExtension } from "../packages/hub/src/tools-history.js";
+import { contentText, createHubFixture } from "./helpers/hub-harness.js";
 
 const first = "orchard lantern festival", second = "orchard lantern schedule";
 const refs = (page: MemoryHistoryResult) => page.matches.map(m => m.ref);
@@ -36,6 +37,28 @@ async function fixture(interval = 86_400_000, long = -1) {
 }
 
 describe("coverage across related history searches in one main-brain turn", () => {
+  it("treats only an empty built-in cursor as the first page and preserves the filters for continuation", async () => {
+    const { history, caller, search } = await fixture();
+    const ext = createHistoryToolsExtension(() => { throw new Error("unexpected legacy access"); }, () => history);
+    const tool = ext.tools!.find(t => t.name === "kulo_history_search")!;
+    const filters = { role: "user", limit: 2, after: Date.UTC(2026, 0, 6) } as const;
+    const invoke = (cursor: string) => tool.execute({ query: first, ...filters, cursor } as never,
+      { conversationId: caller, snapshot: async () => undefined } as never, BG);
+    const expected = await search(first, undefined, { ...filters, limit: 4 });
+    const page = await invoke("");
+    expect(page.isError, JSON.stringify(page.output)).not.toBe(true);
+    const result: MemoryHistoryResult = JSON.parse(contentText(page.output));
+    expect(refs(result)).toEqual(refs(expected).slice(0, 2));
+    expect(result.nextCursor).toBeTruthy();
+    const next = await invoke(result.nextCursor!);
+    expect(refs(JSON.parse(contentText(next.output)))).toEqual(refs(expected).slice(2));
+    for (const cursor of [" ", "stale"]) {
+      const rejected = await invoke(cursor);
+      expect(rejected.isError).toBe(true);
+      expect(contentText(rejected.output)).toContain("history_revision_changed");
+    }
+  });
+
   it("remembers complete quotes on later pages without changing page order or leaking coverage across turns", async () => {
     const { search } = await fixture();
     const all = refs(await search(first, undefined, { limit: 20 }));

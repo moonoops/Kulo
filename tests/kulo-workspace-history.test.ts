@@ -6,6 +6,7 @@ import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { createMainBrainMemoryBridge } from "../packages/hub/src/main-brain-memory-bridge.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { allToolResultsText, createHubFixture, sendAndWait, toolTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { picked } from "./selected-mentions.js";
 
 async function setup() {
   const { hub } = await createHubFixture();
@@ -139,7 +140,8 @@ describe("Workspace verbatim history", () => {
     const a = await c.saveAgent({ name: "Coder", instructions: "", memory: "" });
     const b = await c.saveAgent({ name: "Designer", instructions: "", memory: "" });
     const group = await c.saveTopic({ title: "评审", members: [a.id, b.id] });
-    await sendAndWait(hub, "@所有人 各自给出意见", { topicId: group.id });
+    const text = "@Coder @Designer 各自给出意见";
+    await sendAndWait(hub, text, { topicId: group.id, ...picked(text, a, b) });
     await waitForTopicSettled(hub, group.id, view => view.messages.filter(m => m.role === "assistant").length === 2);
     const history = hub.memoryRuntime.builtinMemory.history;
     await history.drain();

@@ -9,6 +9,38 @@ const activity = { busy: false, queuedCount: 0, lastAssistantMessageId: 3, lastA
 const open = { topicId: "A", readAt: 30 };
 
 describe("topic read cursors", () => {
+  it("distinguishes my own send from the first reply, including a summary with no live activity", () => {
+    const receive = (seen: SeenTopicActivities, at: number, readAt?: number) => reconcileTopicActivity({
+      topics: [{ ...topic, lastMessageAt: 50, lastAssistantMessageAt: at }], seen,
+      tickets: [], topicActivities: {}, topicReadAt: readAt ? { A: readAt } : {},
+    });
+    const sent = receive({}, 0, 10);
+    expect(sent.states.A?.unread).toBe(false);
+    expect(receive({}, 30).states.A?.unread).toBe(true);
+    const first = receive(sent.seen, 30, 10);
+    expect(first.states.A?.unread).toBe(true);
+    expect(receive(first.seen, 30, 30).states.A?.unread).toBe(false);
+    const old = { A: { assistant: 1, settled: 1, tasks: {}, unread: true, unreadAt: 50 } };
+    expect(receive(old, 30, 30).states.A?.unread).toBe(false);
+  });
+
+  it("counts a first late reply without a previous cursor, then resets when the conversation changes", () => {
+    const initial = reconcileTopicActivity({ topics: [topic], tickets: [], topicActivities: {}, topicReadAt: {}, seen: {} });
+    const first = reconcileTopicActivity({ topics: [topic], tickets: [], topicReadAt: {}, seen: initial.seen, topicActivities: { A: activity } });
+    expect(first.states.A?.unread).toBe(true);
+    const rotated = reconcileTopicActivity({ topics: [{ ...topic, conversationId: 987, lastAssistantMessageAt: 0 }],
+      tickets: [], topicReadAt: {}, seen: first.seen, topicActivities: {} });
+    expect(rotated.states.A?.unread).toBe(false);
+  });
+
+  it("cannot acknowledge a reply from outgoing, queued or system rows alone", () => {
+    const summary = { ...topic, lastMessageAt: 40, lastAssistantMessageAt: 30 };
+    const own = { id: 5, role: "user" as const, text: "next", createdAt: 40 };
+    expect(visibleTopicRead(summary, undefined, [own])).toBeUndefined();
+    expect(visibleTopicRead(summary, undefined, [{ ...reply, delivery: "queued" }, own])).toBeUndefined();
+    expect(visibleTopicRead(summary, undefined, [{ ...own, role: "system_note" }])).toBeUndefined();
+    expect(visibleTopicRead(summary, activity, [reply, own])).toEqual(open);
+  });
   it("keeps the saved record and unaffected rows stable while another conversation is active", () => {
     const input = { topics: [topic, makeTopic({ id: "B" })], tickets: [], topicActivities: { A: activity }, seen: {} };
     const initial = reconcileTopicActivity(input);
@@ -92,12 +124,13 @@ describe("topic read cursors", () => {
     expect(visibleTopicRead(topic, { ...activity, lastAssistantMessageId: 4, lastAssistantMessageAt: 40 }, [reply, step])).toBeUndefined();
   });
 
-  it("preserves unread messages across cold starts without counting a topic rename as a message", () => {
-    const cold = (at: number) => reconcileTopicActivity({
-      topics: [topic], tickets: [], seen: {}, topicReadAt: { A: at }, topicActivities: {},
+  it("restores unread replies across cold starts without assuming an unknown last sender was the assistant", () => {
+    const cold = (at: number, lastAssistantMessageAt?: number) => reconcileTopicActivity({
+      topics: [{ ...topic, lastAssistantMessageAt }], tickets: [], seen: {}, topicReadAt: { A: at }, topicActivities: {},
     }).states.A?.unread;
-    expect(cold(10)).toBe(true);
-    expect(cold(20)).toBe(false);
+    expect(cold(10, 20)).toBe(true);
+    expect(cold(20, 20)).toBe(false);
+    expect(cold(10)).toBe(false);
   });
 
   it("clears a proactive notification once, retaining task failures, approvals and later status changes", () => {

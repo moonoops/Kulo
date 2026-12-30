@@ -90,6 +90,15 @@
 @media (prefers-reduced-motion: reduce) { .kulo-message-footer { transition: none; } }
 :root[data-reduce-motion="true"] .kulo-message-footer { transition: none; }
 .kulo-message-motion, .kulo-streaming-message { min-width: 0; }
+@keyframes kulo-stream-fade {
+  from { opacity: .24; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .kulo-stream-delta {
+    animation: kulo-stream-fade 200ms ease-out;
+  }
+}
 .kulo-message-reply { min-width: 0; max-width: min(100%, 480px); padding: var(--kulo-space-2) var(--kulo-space-3); border-inline-start: 3px solid var(--accent); border-radius: 4px 12px 12px 4px; background: var(--surface-secondary); text-align: start; }
 .kulo-message-reply-author { display: block; color: var(--foreground); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-weight: 500; }
 .kulo-message-reply-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin: var(--kulo-space-1) 0 0; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); overflow-wrap: anywhere; }

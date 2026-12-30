@@ -2,10 +2,10 @@ import type { ReactNode } from "react";
 import { Chip, Disclosure, Spinner } from "@heroui/react";
 import type { ChatDisplayItem as Item, ChatReplyReference, LiveStreamState } from "@kulo/protocol";
 import { useI18n } from "../../kulo-i18n";
-import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "../chat/asset-preview";
 import { ConnectedMessageContent } from "../chat/connected-message-content";
 import { formatMessageTime } from "../chat/message-actions";
+import { StreamingMessage } from "../chat/message-motion";
 
 type Call = NonNullable<Item["toolCalls"]>[number];
 type Entry = { kind: "message"; id: string; item: Item } | { kind: "tools"; id: string; name: string; calls: { id: string; call: Call; createdAt?: number }[] };
@@ -115,7 +115,7 @@ export function TaskTimeline({ transcript: tx, live, ticketId: tid, roleLabel: r
           <span className="kulo-task-event-time"><Spinner size="sm" /></span>
           <div className="kulo-task-event-main py-2">
             <div className="text-sm text-foreground">{live.activeTools.map((x) => x.name).join(" · ") || t("执行中", "Executing")}</div>
-            {live.streamingText && <KuloMarkdown text={live.streamingText} />}
+            {live.streamingText && <StreamingMessage key={tid} text={live.streamingText} />}
           </div>
         </li>
       )}

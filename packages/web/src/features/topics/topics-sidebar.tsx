@@ -13,9 +13,10 @@ import { SettingsNavigation } from "../settings/settings-navigation";
 import { modulePage, SETTINGS_PAGES, type SettingsPage } from "../settings/settings-pages";
 import { hasSidebarVoiceCall } from "../voice/voice-call-panel";
 import { useVoiceWorkspace } from "../voice/voice-context";
-import { PersonalBotSidebarList } from "../personal-bots/personal-bot-sidebar-list";
 import { AgentTerminal } from "./agent-terminal";
 import type { AgentTerminalEntry } from "./agent-terminal-state";
+import { applySidebarOrder, useSidebarOrder } from "./sidebar-order";
+import { SidebarReorderList } from "./sidebar-reorder-list";
 import { AgentNavigation, TopicTreeRow } from "./topic-navigation";
 import { isChatParticipant, topicTree } from "./topic-tree";
 import { DeleteConfirmDialog, ErrAlert, icon, type TopicPatch } from "./topic-row";
@@ -75,7 +76,9 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
       return next;
     });
   }, [tid, parentId]);
-  const tree = useMemo(() => inSet ? [] : topicTree(topics, collapsed, projects), [inSet, topics, collapsed, projects]);
+  const topicOrder = useSidebarOrder("topics", p.deliveryScope);
+  const tree = useMemo(() => inSet ? [] : topicTree(applySidebarOrder(topics, topicOrder.ids, true), collapsed, projects),
+    [inSet, topics, topicOrder.ids, collapsed, projects]);
   const selectedId = ptid || p.activePersonalBotId ? "" : tid;
   const notices = useMemo(() => inSet ? undefined : indexTopicNotifications(tickets), [inSet, tickets]);
   const nextId = (id: string) => {
@@ -133,15 +136,17 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
           <Button size="sm" isIconOnly variant="ghost" aria-label={t("新建话题", "New topic")} isDisabled={!conn || !available}
             onPress={createTopic} className="kulo-navigation-create shrink-0">{icon("add")}</Button>
         </header>
-        <nav className="kulo-navigation-list kulo-topic-tree scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto" aria-label={t("话题列表", "Topics")}>
-          {tree.map(({ topic, expanded, expandable }) => (
-            <TopicTreeRow key={topic.id} topic={topic} selected={topic.id === selectedId} connected={conn} activity={act[topic.id]}
+        <SidebarReorderList label={t("话题列表", "Topics")} onReorder={topicOrder.save}
+          className="kulo-navigation-list kulo-topic-tree scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto"
+          emptyState={<p className="px-2 py-6 text-center text-sm text-muted">{t("暂无话题", "No topics yet")}</p>}
+          rows={tree.map(({ topic, expanded, expandable }) => ({
+            id: topic.id, label: topic.title || t("新对话", "New conversation"), parentId: topic.collaboration?.parentId,
+            pinned: topic.pinned,
+            content: <TopicTreeRow topic={topic} selected={topic.id === selectedId} connected={conn} activity={act[topic.id]}
               attentionCount={notices?.get(topic.id)?.attentionCount ?? 0} failureCount={notices?.get(topic.id)?.failureCount}
               expanded={expanded} expandable={expandable} onToggle={onToggle} onTopicsChange={p.onTopicsChange}
-              onSelect={onSel} onPatch={onPatch} onRequestDelete={onReqDel} />
-          ))}
-          {!tree.length && <p className="px-2 py-6 text-center text-sm text-muted">{t("暂无话题", "No topics yet")}</p>}
-        </nav>
+              onSelect={onSel} onPatch={onPatch} onRequestDelete={onReqDel} />,
+          }))} />
       </div>
       {updater.supported && updater.status?.state === "ready" && updater.status.availableVersion && (
         <div className="shrink-0 pt-1">
@@ -187,14 +192,9 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
             mainChatSelected={!inSet && !ptid && !p.activePersonalBotId && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
         </div>
       )}
-      {!inSet && (people.length > 0 || (!!p.personalBots?.length && p.onSelectPersonalBot)) && (
-        <div className="scrollbar flex max-h-[35%] min-h-0 flex-col gap-0.5 overflow-y-auto">
-          {people.length > 0 && <AgentNavigation agents={people} activeId={selectedId} activity={act} notices={notices} />}
-          {!!p.personalBots?.length && p.onSelectPersonalBot && <PersonalBotSidebarList
-            bots={p.personalBots} selectedBotId={ptid ? null : (p.activePersonalBotId ?? null)}
-            connected={conn} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />}
-        </div>
-      )}
+      {!inSet && <AgentNavigation agents={people} activeId={selectedId} activity={act} notices={notices} scope={p.deliveryScope}
+        bots={p.personalBots} selectedBotId={ptid ? null : p.activePersonalBotId}
+        connected={conn} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />}
       {!inSet && conn && error && <ErrAlert msg={error} retry={reload} />}
       {navigation}
       <DeleteConfirmDialog open={!!delTgt} title={t("删除会话？", "Delete conversation?")} stop={stop}
