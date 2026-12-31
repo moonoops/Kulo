@@ -11,6 +11,19 @@ export const DEFAULT_OFFICIAL_BRIDGE_RELAY_URL = "https://bridge.kulo.dev" as co
 export const OFFICIAL_BRIDGE_MAX_PAYLOAD_BYTES = 256 * 1024;
 export const PERSONAL_BRIDGE_BASE_PATH = "/_bridge/personal" as const;
 
+export const PERSONAL_BOT_RECEIVE_ONLY_KINDS = ["gemini-agent"] as const;
+export const isPersonalBotReceiveOnlyKind = (kind: unknown): boolean =>
+  typeof kind === "string" && (PERSONAL_BOT_RECEIVE_ONLY_KINDS as readonly string[]).includes(kind);
+
+export const MUSE_SDK_MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+export const MUSE_SDK_MAX_IMAGES_PER_MESSAGE = 4;
+export const MUSE_SDK_IMAGE_MIME_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+] as const;
+
 export interface RemoteBridgeIngressConfig {
   mode: RemoteBridgeIngressMode;
   publicBaseUrl?: string;
@@ -187,8 +200,12 @@ export interface PersonalBridgeAccountView {
   localBotId?: string;
   mcpUrl?: string;
   hasEventSubscription?: boolean;
-  deliveryMode?: "push_events" | "push_webhook" | "poll";
+  deliveryMode?: "push_events" | "push_webhook" | "push_sdk" | "poll" | "receive_only";
   webhookUrl?: string;
+  hasMuseSdk?: boolean;
+  museSdkNodeId?: string;
+  museSdkSessionId?: string;
+  museSdkHasToken?: boolean;
   lastPushAt?: number;
   lastPushError?: string;
 }

@@ -9,6 +9,7 @@ export type AssistantWorkspaceView = P.AssistantWorkspaceSnapshot;
 export interface ChatHistoryPage extends P.ThreadProjectionFields { conversationId?: number; messages: P.ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
 export interface MediaSession {
   expiresAt: number;
+  offline?: boolean;
   limits: {
     imageBytes: number; audioBytes: number; videoBytes: number;
     fileBytes: number; messageBytes: number; maxAttachments: number;
@@ -451,12 +452,16 @@ export const kuloRest = {
   updatePersonalBot: (accountId: string, patch: {
     displayName?: string; bio?: string; avatarUrl?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
     localCdpUrl?: string; localBotId?: string; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
+    musePairingJson?: string; museSdkToken?: string; museSessionId?: string; clearMuseSdk?: boolean;
   }) => rest.patch<P.PersonalBridgeAccountView>(`/api/remote-agents/bots/${enc(accountId)}`, patch),
   deletePersonalBot: (accountId: string) => rest.del<{ ok: boolean; accountId: string }>(`/api/remote-agents/bots/${enc(accountId)}`),
   listPersonalBotMessages: (accountId: string) =>
     rest.get<{ bot: P.PersonalBridgeAccountView; messages: P.PersonalBotMessageRecord[] }>(`/api/remote-agents/bots/${enc(accountId)}/messages`),
-  sendPersonalBotMessage: (accountId: string, text: string) =>
-    rest.post<{ message: P.PersonalBotMessageRecord }>(`/api/remote-agents/bots/${enc(accountId)}/messages?markRead=false`, { text }),
+  sendPersonalBotMessage: (accountId: string, text: string, attachmentIds?: readonly string[]) =>
+    rest.post<{ message: P.PersonalBotMessageRecord }>(
+      `/api/remote-agents/bots/${enc(accountId)}/messages?markRead=false`,
+      attachmentIds?.length ? { text, attachmentIds } : { text },
+    ),
   markPersonalBotRead: (accountId: string, throughMessageId: string) =>
     rest.post<{ ok: boolean; accountId: string; unreadCount?: number; lastMessageAt?: number }>(
       `/api/remote-agents/bots/${enc(accountId)}/read`, { throughMessageId }),

@@ -34,13 +34,14 @@ const BASE_MEDIA_PARAMS = {
   operation_id: reqStr("Idempotency key for this specific asset/version intent; reuse across retries/resumes, create a new ID only for a new asset or version."),
   capability_id: optStr("Specific enabled capability ID when explicitly requested by the user; omit for automatic routing."),
   prompt: reqStr("Detailed generation or editing prompt."),
+  name: optStr("Concise, descriptive user-facing filename in the user's language (extension optional, e.g. '猫咪海报.png')."),
   reference_asset_ids: optStrArr("Authorized assetIds in the current conversation/ticket (never pass cross-device file paths)."),
   duration_seconds: opt(int({ minimum: 1, maximum: 60 })),
   count: opt(int({ minimum: 1, maximum: 10 })),
 };
 
 type GenerateArgs = {
-  operation_id: string; capability_id?: string; prompt: string; reference_asset_ids?: string[];
+  operation_id: string; capability_id?: string; prompt: string; name?: string; reference_asset_ids?: string[];
   format?: MediaJobRequest["format"]; aspect_ratio?: string; quality?: string; duration_seconds?: number;
   count?: number; parameters?: string; intent?: MediaJobRequest["intent"]; preference?: MediaJobRequest["preference"];
 };
@@ -59,6 +60,7 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
     }
     const request: MediaJobRequest = compact({
       operationId: args.operation_id, kind, capabilityId: args.capability_id, prompt: args.prompt,
+      outputName: args.name?.trim() || undefined,
       inputAssetIds: args.reference_asset_ids, format: args.format, aspectRatio: args.aspect_ratio,
       quality: args.quality, durationSeconds: args.duration_seconds, count: args.count, source,
       parameters, intent: args.intent, preference: args.preference,
@@ -103,13 +105,13 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
           ...BASE_MEDIA_PARAMS,
           format: optEnum(["png", "jpeg", "webp", "gif", "svg"] as const),
           aspect_ratio: optStr(), quality: optStr(),
-          parameters: optStr("Optional JSON object matching capability imageProfile (size, quality, background, complexity, outputCompression, frameCount, frameDurationMs, thinkingLevel, grounding, svgModel, svgReasoning, custom)."),
+          parameters: optStr("Optional JSON-encoded object string matching capability imageProfile (size, quality, background, complexity, outputCompression, frameCount, frameDurationMs, thinkingLevel, grounding, svgModel, svgReasoning, custom)."),
           intent: optEnum(["generate", "edit", "animate", "vector"] as const),
           preference: optEnum(["balanced", "speed", "quality", "cost"] as const),
         }, genExec("image")),
       mediaTool("kulo_media_job",
         "List, inspect, resume, or stop media jobs in the current conversation/ticket (`resume` retrieves/verifies the original job without re-billing). 关键词：查询生图进度 恢复停止媒体作业",
-        { action: strEnum(["list", "get", "resume", "stop"] as const), job_id: optStr() },
+        { action: strEnum(["list", "get", "resume", "stop"] as const), job_id: optStr("Required for get, resume and stop. Copy from list.") },
         async (args, api) => {
           const source = await options.scope(api);
           if (args.action === "list") {

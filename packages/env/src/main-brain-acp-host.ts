@@ -437,7 +437,7 @@ export async function launchMainBrainAcpTurn(
   ].filter(Boolean).join("\n\n") || undefined;
   const mcpOpts: MainBrainMcpOptions = {
     runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
-    conversationId: mb.conversationId, turnToken: mb.turnToken, redact,
+    conversationId: mb.conversationId, turnToken: mb.turnToken, redact, scopedChat: !!mb.memberId,
     handler: (inv) => { assertWorkspace?.(); return toolHandler(inv); },
     onCorrection: (tool, code) => o.event("state", `MCP input correction tool=${tool} code=${code}`),
     ...(enabledTools ? { enabledTools } : {}),
@@ -508,7 +508,9 @@ export async function launchMainBrainAcpTurn(
       ? sha256(JSON.stringify([prep.warmIsolationKey, mb.conversationId, req.workspaceEpoch])) : prep.warmIsolationKey,
     // A pooled process outlives its grant, even when the next cwd string matches.
     warmPool: !req.projectId && kind !== "codex" && kind !== "claude-code" && kind !== "pi" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
-    systemPromptMetaAppend: kind === "antigravity" ? (usesThreePlane ? staticBody : combinedAppend) : undefined,
+    systemPromptMetaAppend: kind === "antigravity"
+      ? [usesThreePlane ? staticBody : combinedAppend, mcp.callGuide()].filter(Boolean).join("\n\n") || undefined
+      : undefined,
     developerInstructions: kind === "antigravity"
       ? undefined
       : (usesThreePlane ? (hermesNativeSoul ? undefined : staticBody) : (combinedAppend ?? req.developerInstructions?.trim())),
@@ -544,7 +546,7 @@ export async function launchMainBrainAcpTurn(
       const d = decideMainBrainPermission({
         posture: prep.posture, trustMode: o.trustMode, kind, cwd: prep.cwd,
         title, toolName, toolKind: detail?.toolKind, rawInput: detail?.rawInput, locations: detail?.locations,
-        enabledMcpTools: enabledTools,
+        enabledMcpTools: enabledTools, localCorrection: mcp.localCorrection,
         choices, homeDir, isProtected: (p) => {
           try { assertWorkspace?.(p); } catch { return true; }
           return Boolean(o.overlapsProtected?.(p));

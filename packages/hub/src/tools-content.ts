@@ -115,9 +115,12 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
       description:
         "Publish a verified file to chat. Choose one source and omit the others. Use `asset_id` alone for a staged original, "
         + "`ticket_id` + `path` for a task file, or `env_id` + `path` for a workspace file. "
+        + "Always give user-facing files a clean, descriptive `name` in the user's language (avoid raw UUID or temp names). "
         + "Only `published` confirms delivery. Tasks return `pending_review`. Never link a local path. 关键词：发送文件 发布附件 导出图片 交付产物 分享文档",
       parameters: toolObj({
-        ...ASSET_REF, name: optStr(), mime_type: optStr(), caption: optStr(),
+        ...ASSET_REF,
+        name: optStr("Clean, concise, user-facing filename in the user's language (e.g. '手机设置截图.jpg'). Pass a descriptive name whenever the source has a temporary, generic, or UUID-like name."),
+        mime_type: optStr(), caption: optStr(),
       }),
       execute: (args, api, context) => tryRun(async () => {
         const asset = await publishAsset(assetInput(args), api, context);

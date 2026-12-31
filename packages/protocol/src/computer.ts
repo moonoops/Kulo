@@ -21,6 +21,10 @@ export const BROWSER_BATCH_MAX_TEXT_BYTES = 20_000;
 
 const AUTO_SNAP_DEFAULT_TRUE = new Set(["open", "click", "scroll", "back", "forward"]);
 const AUTO_SNAP_OPT_IN = new Set(["fill", "type", "set-value"]);
+const BROWSER_READ_ONLY = new Set(["status", "open", "snapshot", "read_all", "get-url", "get-text", "close"]);
+const DESKTOP_READ_ONLY = new Set(["status", "snapshot", "close"]);
+export const isReadOnlyComputerAction = (tool: "browser" | "desktop", action: string) =>
+  (tool === "browser" ? BROWSER_READ_ONLY : DESKTOP_READ_ONLY).has(action);
 const BATCH_READ_ONLY = new Set(["snapshot", "get-url", "get-text", "read_all"]);
 const utf8 = new TextEncoder();
 const utf8Bytes = (s: string) => utf8.encode(s).byteLength;
@@ -131,7 +135,8 @@ export interface ComputerUseResult {
 }
 
 export const hasBrowserV2Capability = (capabilities: readonly string[]) => capabilities.includes(BROWSER_V2_CAPABILITY);
-export const isBrowserBatchReadOnly = (steps: readonly BrowserBatchStep[]) => steps.every((s) => BATCH_READ_ONLY.has(s.action));
+export const isBrowserBatchReadAction = (action: string) => BATCH_READ_ONLY.has(action);
+export const isBrowserBatchReadOnly = (steps: readonly BrowserBatchStep[]) => steps.every((s) => isBrowserBatchReadAction(s.action));
 export function browserRequestWantsAutoSnapshot(req: ComputerUseRequest): boolean {
   if (req.tool !== "browser") return false;
   if (AUTO_SNAP_DEFAULT_TRUE.has(req.action)) return (req as { returnSnapshot?: boolean }).returnSnapshot !== false;

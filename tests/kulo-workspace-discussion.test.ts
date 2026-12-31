@@ -20,7 +20,8 @@ async function setup() {
   let calls = 0;
   const model = vi.fn((_ctx: TranscriptContext) => textTurn(++calls === 1 ? `${hidden}\n${excerpt}\n私聊备注` : opinion));
   const { hub, startHttpServer } = await createHubFixture({ respond: model });
-  const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  const rawEvolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  const evolver = await hub.collaboration.saveAgent({ ...rawEvolver, enabled: true });
   const group = await hub.collaboration.saveTopic({ title: "讨论", members: pair });
   const send = (topicId: string, content: string, target?: typeof mainMember) => hub.deliverClientMessage({
     type: "chat.send", topicId, content, requestId: randomUUID(), whenBusy: "followUp",

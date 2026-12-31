@@ -15,7 +15,7 @@ import {
 import {
   MANAGED_NODE_TARGETS, MANAGED_NODE_VERSION, POSIX_PREPARE_COMMAND, PREPARE_MARKER,
   buildPosixNodeBootstrapCommand, buildWindowsNodeBootstrapCommand,
-  extractBootstrapError, parseNoNodeMarker, resolveManagedNodeTarget,
+  extractBootstrapError, parseNoNodeMarker, resolveManagedNodeTarget, summarizeSshFailure,
 } from "../packages/hub/src/device-ssh.js";
 import { DeviceSshJobManager } from "../packages/hub/src/device-ssh-jobs.js";
 import { createDeviceSshRuntime, toDeviceSshHttpError } from "../packages/hub/src/http/device-ssh-routes.js";
@@ -327,11 +327,14 @@ describe("SSH credential-bound device onboarding", () => {
       buildPosixNodeBootstrapCommand(MANAGED_NODE_TARGETS["darwin-arm64"]),
     ]) expect([cmd.startsWith("sh -c '"), cmd.endsWith("'"), cmd.slice(7, -1).includes("'")]).toEqual([true, true, false]);
     const posixInst = renderPeerInstaller("posix");
+    const psInst = renderPeerInstaller("powershell");
     expect([
       buildWindowsNodeBootstrapCommand(MANAGED_NODE_TARGETS["win-x64"]).includes("-EncodedCommand "),
       posixInst.includes("registry.npmmirror.com"), posixInst.includes("command -v curl"),
-      renderPeerInstaller("powershell").includes("registry.npmmirror.com"),
-    ]).toEqual([true, true, true, true]);
+      psInst.includes("registry.npmmirror.com"),
+      posixInst.includes("--no-prefer-offline"), !posixInst.includes(" --prefer-offline "),
+      psInst.includes("--no-prefer-offline"), !psInst.includes(" --prefer-offline "),
+    ]).toEqual([true, true, true, true, true, true, true, true]);
   });
 
   it("runs INSTALL_REMOTE stdin/watchStdin EOF reaping and guards restore/runtime lifecycle", async () => {
@@ -617,6 +620,121 @@ describe("SSH credential-bound device onboarding", () => {
     const optPkg = j(home2, ".kulo", "runtime", "node_modules", "kulo-mock-bin", "package.json");
     expect([res3.code, reg2.requests.slice(r2Before).some((r) => r.pathname.includes("kulo-mock-bin")), fs.existsSync(optPkg)], res3.stderr)
       .toEqual([0, true, true]);
+  }, 40_000);
+
+  it("refreshes cached npm packuments on dependency bumps and surfaces real install errors over stage markers", async () => {
+    const npmSummary = summarizeSshFailure(
+      "KULO-INSTALL-STAGE:downloading-peer\nKULO-INSTALL-STAGE:installing-deps\n",
+      [
+        "npm error code ETARGET",
+        "npm error notarget No matching version found for @anthropic-ai/claude-agent-sdk@0.3.358.",
+        "npm error notarget In most cases you or one of your dependencies are requesting",
+        "npm error notarget a package version that doesn't exist.",
+        "npm error A complete log of this run can be found in: /home/demo/.npm/_logs/debug.log",
+        "npm exit 1: code ETARGET; notarget No matching version found for @anthropic-ai/claude-agent-sdk@0.3.358.",
+        "设备安装程序退出：1",
+      ].join("\n"),
+      "fallback",
+    );
+    expect([
+      npmSummary.includes("No matching version found for @anthropic-ai/claude-agent-sdk@0.3.358."),
+      npmSummary.includes("KULO-INSTALL-STAGE:"),
+      npmSummary.includes("A complete log of this run"),
+    ]).toEqual([true, false, false]);
+    expect(summarizeSshFailure(
+      "KULO-INSTALL-STAGE:downloading-peer\nKULO-INSTALL-STAGE:installing-deps\n",
+      [
+        "npm error code EACCES",
+        "npm error syscall mkdir",
+        "npm error A complete log of this run can be found in: C:\\Users\\demo\\npm.log",
+        "npm exit 1: code EACCES; syscall mkdir",
+        "Kulo runtime dependency installation failed.",
+        "At C:\\Users\\demo\\Temp\\kulo-join-1\\install.ps1:10 char:25",
+        "+ if ($LASTEXITCODE -ne 0) { throw 'Kulo runtime dependency installation failed.' }",
+        "+                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+        "    + CategoryInfo          : OperationStopped: (Kulo runtime dependency installation failed.:String) [], RuntimeException",
+        "    + FullyQualifiedErrorId : Kulo runtime dependency installation failed.",
+        "设备安装程序退出：1",
+      ].join("\n"),
+      "fallback",
+    )).toBe("npm error code EACCES npm error syscall mkdir npm exit 1: code EACCES; syscall mkdir");
+    expect(summarizeSshFailure(
+      "KULO-INSTALL-STAGE:downloading-peer\nKULO-INSTALL-STAGE:installing-deps\n",
+      "设备安装程序退出：1\n",
+      "fallback",
+    )).toBe("设备安装程序退出：1");
+
+    const ef = sshFix();
+    mocks.captureSsh
+      .mockResolvedValueOnce(okRes(`${PREPARE_MARKER}{"port":42299,"nodePath":"${N}","platform":"linux"}\n`))
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "KULO-INSTALL-STAGE:downloading-peer\nKULO-INSTALL-STAGE:installing-deps\n",
+        stderr: [
+          "npm error code ETARGET",
+          "npm error notarget No matching version found for kulo-mock-dep@1.1.0.",
+          "npm error A complete log of this run can be found in: /tmp/npm-debug.log",
+          "设备安装程序退出：1",
+        ].join("\n"),
+        output: "",
+      });
+    const addErr = await ef.connector.add({ connectionId: CID }).catch((e: unknown) => e as { code?: string; message?: string });
+    expect(addErr).toMatchObject({ code: "device_ssh_install_failed" });
+    expect(addErr?.message).toContain("No matching version found for kulo-mock-dep@1.1.0.");
+    expect(addErr?.message).not.toContain("KULO-INSTALL-STAGE:");
+
+    const { execFileSync } = await realCp();
+    const tmp = useTempDir("kulo-stale-npm-cache-");
+    const mkVer = (version: string) => {
+      const s = j(tmp, `pkg-${version}`);
+      writeJson(j(s, "package", "package.json"), { name: "kulo-cache-dep", version }, 0o644);
+      const tgz = j(tmp, `kulo-cache-dep-${version}.tgz`);
+      execFileSync("tar", ["-czf", tgz, "-C", s, "package"]);
+      const bytes = fs.readFileSync(tgz);
+      return { version, bytes, integrity: `sha512-${crypto.createHash("sha512").update(bytes).digest("base64")}` };
+    };
+    const v1 = mkVer("1.0.0"), v2 = mkVer("1.1.0");
+    let published = [v1];
+    let regUrl = "";
+    const reg = await createMockHttpServer((req) => {
+      if (req.pathname === "/probe.tgz") return { headers: GZ, body: v1.bytes };
+      if (req.pathname === "/kulo-cache-dep") {
+        const versions = Object.fromEntries(published.map((v) => [
+          v.version,
+          { name: "kulo-cache-dep", version: v.version, dist: { tarball: `${regUrl}/kulo-cache-dep/-/kulo-cache-dep-${v.version}.tgz`, integrity: v.integrity } },
+        ]));
+        return {
+          headers: { "cache-control": "public, max-age=300", etag: `"v-${published.length}"` },
+          body: { name: "kulo-cache-dep", "dist-tags": { latest: published.at(-1)!.version }, versions },
+        };
+      }
+      const match = published.find((v) => req.pathname === `/kulo-cache-dep/-/kulo-cache-dep-${v.version}.tgz`);
+      return match ? { headers: GZ, body: match.bytes } : { status: 404 };
+    });
+    regUrl = reg.url;
+    const hubSrv = await createMockHttpServer({
+      "GET /connect/peer.mjs": { headers: { "content-type": "application/javascript" }, body: 'console.log("PEER_INSTALL_OK");\n' },
+    });
+    const home = j(tmp, "home");
+    writeFile(j(home, ".npmrc"), "prefer-offline=true\n");
+    const runWith = (dep: string) => {
+      const sc = renderPeerInstaller("posix", {
+        deps: [dep], optionalPlatformDeps: {}, registries: [reg.url, reg.url],
+        attemptTimeoutsMs: [15_000, 15_000], probePath: "probe.tgz", probeMinBytes: 64, probeTimeoutMs: 2_000,
+      });
+      const file = j(home, "install.sh");
+      writeFile(file, sc, 0o700);
+      return runChild("/bin/sh", [file, hubSrv.url, "invite-tok"], {
+        env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, npm_config_cache: j(home, ".npm-cache") },
+      });
+    };
+    const r1 = await runWith("kulo-cache-dep@1.0.0");
+    expect(r1.code, r1.stderr).toBe(0);
+    published = [v1, v2];
+    const r2 = await runWith("kulo-cache-dep@1.1.0");
+    expect(r2.code, r2.stderr).toBe(0);
+    const installed = JSON.parse(fs.readFileSync(j(home, ".kulo", "runtime", "node_modules", "kulo-cache-dep", "package.json"), "utf8"));
+    expect(installed.version).toBe("1.1.0");
   }, 40_000);
 });
 

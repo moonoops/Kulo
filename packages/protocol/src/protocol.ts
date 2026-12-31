@@ -12,7 +12,8 @@ import type { SettingsAssistantContext, SettingsAssistantDecision, SettingsAssis
 import type { UiCardSnapshot } from "./genui.js";
 import type { CapabilitiesWorkspaceSnapshot, McpAppInlineMeta } from "./capabilities.js";
 import type { ComputerPreviewInputEvent, ComputerPreviewTarget, ComputerPreviewUpdate, ComputerUseRequest, ComputerUseResult, HostActionRequest, HostActionResult } from "./computer.js";
-import type { PeerConnectionEndpoint } from "./devices.js";
+import type { IpFamily, PeerConnectionEndpoint } from "./devices.js";
+import type { VoiceIceServer, VoiceTurnSettings, VoiceTurnSettingsInput } from "./voice-turn.js";
 import type { EnvPublicProbeResult, EnvRelayStatusReport, HubPublicProbeRequest, HubRelayConfigDirective } from "./cluster.js";
 import type {
   AssistantItemAction, AssistantItemView, ConnectorBatchAck, ConnectorCallRequest,
@@ -73,9 +74,25 @@ export function messagePartFallback(part: MessagePart): string {
 // --- Voice Settings & Live Call Wire Types ---
 
 export type VoiceTtsProvider = "minimax-cn" | "minimax-global" | "gemini" | "openai" | "fish-audio";
-export type VoiceLiveProvider = "openai" | "gemini" | "vertex";
-export const supportsLiveVideo = (cfg: { provider?: string; modelId: string }) =>
+export type VoiceLiveProvider = "openai" | "gemini" | "vertex" | "minicpmo";
+const GOOGLE_LIVE_VIDEO_MODEL_RE = /^(?:gemini-(?:3\.8|(?:[4-9]|[1-9]\d)(?:\.\d+)?)-live|gemini-live-(?:1(?:\.\d+)?|2\.5(?:\.\d+)?|(?:[3-9]|[1-9]\d)(?:\.\d+)?|duplex-\d+(?:\.\d+)?)|gemini-2\.5-flash-(?:live|native-audio))/i;
+const GOOGLE_LIVE_AUDIO_ONLY_RE = /(?:^|-)(?:live-)?translate(?:$|-)|transcribe/i;
+const GOOGLE_LIVE_DUPLEX_MODEL_RE = /^gemini-live-duplex-\d+(?:\.\d+)?(?:$|-)/i;
+const stripGoogleLiveModelPrefix = (modelId?: string) =>
+  (modelId ?? "").trim().replace(/^(?:projects\/[^/]+\/locations\/[^/]+\/)?(?:publishers\/google\/models\/|models\/|google\/)/i, "");
+export const isGoogleLiveDuplexModel = (modelId?: string) =>
+  GOOGLE_LIVE_DUPLEX_MODEL_RE.test(stripGoogleLiveModelPrefix(modelId));
+export const isGoogleLiveVideoModel = (modelId?: string) => {
+  const clean = stripGoogleLiveModelPrefix(modelId);
+  return Boolean(clean) && GOOGLE_LIVE_VIDEO_MODEL_RE.test(clean) && !GOOGLE_LIVE_AUDIO_ONLY_RE.test(clean);
+};
+export const supportsWebRtcLiveVideo = (cfg: { provider?: string; modelId: string }) =>
   cfg.provider === "openai" && cfg.modelId === "gpt-live-1.2";
+export const supportsWsLiveVideo = (cfg: { provider?: string; modelId?: string }) =>
+  cfg.provider === "minicpmo"
+  || ((cfg.provider === "gemini" || cfg.provider === "vertex") && isGoogleLiveVideoModel(cfg.modelId));
+export const supportsLiveVideo = (cfg: { provider?: string; modelId: string }) =>
+  supportsWebRtcLiveVideo(cfg) || supportsWsLiveVideo(cfg);
 export type VoiceSpeed = "slow" | "normal" | "fast";
 export type VoiceAsrStatus = "unprepared" | "preparing" | "ready" | "error";
 export type VoiceAsrSource = "local" | "provider";
@@ -85,14 +102,23 @@ export interface VoiceSnapshot {
   revision: number;
   asr: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string; hasCredential?: boolean; status: VoiceAsrStatus; progress?: number; error?: string };
   tts: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; hasCredential: boolean };
-  call: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; autoAttachFrame?: boolean; hasCredential: boolean; webrtc?: true; status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string };
+  call: {
+    enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string;
+    autoAttachFrame?: boolean; hasCredential: boolean; webrtc?: true; video?: true;
+    status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string;
+    turn?: VoiceTurnSettings;
+  };
 }
 
 export interface VoiceSettingsInput {
   expectedRevision: number;
   asr?: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string };
   tts?: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; apiKey?: string };
-  call?: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; autoAttachFrame?: boolean; apiKey?: string };
+  call?: {
+    enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string;
+    autoAttachFrame?: boolean; apiKey?: string;
+    turn?: VoiceTurnSettingsInput | null;
+  };
 }
 
 export type VoiceCallUsage = { seconds: number; estimatedUsd: number };
@@ -131,11 +157,28 @@ export interface VoiceCallSummaryView {
 }
 export interface VoiceCallCreateRequest {
   topicId: string; projectId?: string; clientId: string; commandId: string;
-  webrtc?: boolean; resumeCallId?: string; callGroupId?: string;
+  webrtc?: boolean; video?: boolean; resumeCallId?: string; callGroupId?: string;
+  audioCodecs?: import("./voice-binary.js").VoiceAudioCodec[];
 }
+export const VOICE_EDGE_TLS_SNI = "voice-edge.kulo.internal" as const;
+
+export interface VoiceCallEdgeTarget {
+  origin: string;
+  spkiSHA256: string;
+  wsPath: string;
+  token: string;
+  connectTimeoutMs: number;
+  nodeId: string;
+  nodeName: string;
+  sniHost?: string;
+}
+
 export interface VoiceCallSession {
   id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number;
-  transport?: "webrtc"; liveTools?: true; callGroupId?: string;
+  transport?: "webrtc"; videoTransport?: "webrtc" | "frames"; liveTools?: true; callGroupId?: string;
+  audioCodec?: import("./voice-binary.js").VoiceAudioCodec;
+  iceServers?: VoiceIceServer[];
+  edge?: VoiceCallEdgeTarget;
 }
 
 // --- Client <-> Hub WebSocket Protocol (/ws/client) ---
@@ -236,6 +279,7 @@ export type ClientTicketBoardResponse = Omit<Extract<HubToClientMessage, { type:
 
 export const STREAM_RESUME_CAPABILITY = "stream-resume-v1" as const;
 export const PUBLIC_RELAY_CAPABILITY = "public-relay-v1" as const;
+export const PUBLIC_VOICE_EDGE_CAPABILITY = "public-voice-edge-v1" as const;
 export const REMOTE_UPDATE_CAPABILITY = "remote-update-v1" as const;
 export const STREAM_RESUME_GRACE_MS = 20_000;
 export const STREAM_UNACKED_MAX_BYTES = 8 * 1024 * 1024;
@@ -243,9 +287,88 @@ export const DEVICE_UNACKED_MAX_BYTES = 32 * 1024 * 1024;
 
 export interface StreamResumeState { streamId: number; rxSeq: number }
 
+export type VoiceEdgeCommand =
+  | { kind: "task_result"; delegationId: string; text: string; final?: boolean; silent?: boolean }
+  | { kind: "notification"; text: string; speak?: boolean }
+  | { kind: "context"; text: string }
+  | { kind: "client_event"; event: VoiceCallEvent }
+  | { kind: "watch"; goal: string; id?: string };
+
+export type VoiceEdgeControlEvent =
+  | { kind: "client_connected"; ipFamily?: IpFamily }
+  | { kind: "state"; state: VoiceCallState }
+  | { kind: "transcript"; role: "user" | "assistant"; text: string; final: boolean; id?: string; incomplete?: boolean }
+  | { kind: "usage"; seconds: number; estimatedUsd: number }
+  | { kind: "standby"; active: boolean }
+  | { kind: "delegation"; id: string; text: string; delivery?: "voice" | "chat" | "internal"; viewEpoch?: number }
+  | { kind: "client_input"; payload: Record<string, unknown> }
+  | { kind: "playback"; report: VoicePlaybackReport }
+  | { kind: "notice"; message: string }
+  | { kind: "error"; message: string; code?: string };
+
+export interface HubVoiceEdgeOpenMessage {
+  type: "hub.voice_edge.open";
+  callId: string;
+  edgeToken: string;
+  provider: Exclude<VoiceLiveProvider, "minicpmo">;
+  modelId: string;
+  voice: string;
+  apiKey: string;
+  baseUrl?: string;
+  vertexProject?: string;
+  vertexLocation?: string;
+  instructions: string;
+  history: Array<{ role: "user" | "assistant"; text: string }>;
+  audioCodec: import("./voice-binary.js").VoiceAudioCodec;
+  inputSampleRate: number;
+  outputSampleRate: number;
+  videoTransport?: "frames";
+  liveMode?: "voice" | "video";
+  speechEagerness?: "low" | "medium" | "high";
+  autoAttachFrame?: boolean;
+  connectTimeoutMs: number;
+}
+
+export interface HubVoiceEdgeCommandMessage {
+  type: "hub.voice_edge.command";
+  callId: string;
+  command: VoiceEdgeCommand;
+}
+
+export interface HubVoiceEdgeCloseMessage {
+  type: "hub.voice_edge.close";
+  callId: string;
+  reason?: string;
+}
+
+export interface EnvVoiceEdgeReadyMessage {
+  type: "env.voice_edge.ready";
+  callId: string;
+  ok: boolean;
+  spkiSHA256?: string;
+  listenPort?: number;
+  error?: string;
+}
+
+export interface EnvVoiceEdgeEventMessage {
+  type: "env.voice_edge.event";
+  callId: string;
+  event: VoiceEdgeControlEvent;
+}
+
+export interface EnvVoiceEdgeClosedMessage {
+  type: "env.voice_edge.closed";
+  callId: string;
+  reason?: string;
+  playback?: VoicePlaybackReport;
+}
+
 export type EnvToHubControlMessage =
   | ({ type: "env.relay_status" } & EnvRelayStatusReport)
   | ({ type: "env.public_probe_result" } & EnvPublicProbeResult)
+  | EnvVoiceEdgeReadyMessage
+  | EnvVoiceEdgeEventMessage
+  | EnvVoiceEdgeClosedMessage
   | { type: "env.external_agent_result"; requestId: string; result?: import("./external-agents.js").ExternalAgentResponse; error?: string;
       firstResponseMs?: number; modelTimeout?: import("./external-agents.js").ExternalModelTimeout }
   | { type: "env.external_agent_stream_delta"; delta: import("./external-agents.js").ExternalAgentStreamDelta }
@@ -254,8 +377,6 @@ export type EnvToHubControlMessage =
   | { type: "env.android_status"; status: import("./android-validation.js").AndroidEnvStatus }
   | { type: "env.android_result"; requestId: string; result: import("./android-validation.js").AndroidResult }
   | { type: "env.android_control_result"; requestId: string; result: import("./android-validation.js").AndroidControlResult }
-  | { type: "env.notification_classify"; request: import("./android-validation.js").AndroidNotificationClassification }
-  | { type: "env.notification_cancel"; requestId: string; bindingId: string }
   | { type: "env.connector_status"; status: ConnectorSourceStatus }
   | { type: "env.connector_events"; batch: ConnectorEventBatch }
   | { type: "env.connector_call_result"; requestId: string; result: ConnectorCallResult }
@@ -288,6 +409,9 @@ export type EnvToHubControlMessage =
 export type HubToEnvControlMessage =
   | ({ type: "hub.relay_config" } & HubRelayConfigDirective)
   | ({ type: "hub.public_probe" } & HubPublicProbeRequest)
+  | HubVoiceEdgeOpenMessage
+  | HubVoiceEdgeCommandMessage
+  | HubVoiceEdgeCloseMessage
   | { type: "hub.external_agent_request"; requestId: string; request: import("./external-agents.js").ExternalAgentRequest }
   | { type: "hub.model_completion_cancel"; requestId: string }
   | { type: "hub.external_agent_tool_result"; requestId: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; conversationId?: number; turnToken?: string; result?: unknown; error?: string }
@@ -296,7 +420,6 @@ export type HubToEnvControlMessage =
   | { type: "hub.computer_preview_input"; target: ComputerPreviewTarget; event: ComputerPreviewInputEvent }
   | { type: "hub.android_request"; requestId: string; budgetMs: number; request: import("./android-validation.js").AndroidRequest }
   | { type: "hub.android_cancel"; requestId: string; request: import("./android-validation.js").AndroidCancel }
-  | { type: "hub.notification_decision"; result: import("./android-validation.js").AndroidNotificationClassificationResult }
   | { type: "hub.connector_ack"; ack: ConnectorBatchAck }
   | { type: "hub.connector_config"; config: ConnectorSourceConfig }
   | { type: "hub.connector_cancel"; requestId: string }

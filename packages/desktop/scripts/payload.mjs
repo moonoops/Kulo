@@ -319,7 +319,10 @@ async function runtimeDistFiles(pkg, name, plat) {
     };
     await collect(out);
     check(expected.size, `@kulo/${name} 缺少编译输出。`);
-    if (name === "hub") await collect(join(pkg, "skills"), "skills");
+    if (name === "hub") {
+      await collect(join(pkg, "skills"), "skills");
+      if (await lstatOptional(join(pkg, "assets"))) await collect(join(pkg, "assets"), "assets");
+    }
     if (name === "env" || (name === "hub" && plat === "darwin")) {
       const file = join(pkg, "dist", generatedRecord);
       const error = `@kulo/${name} 生成物缺失或过期，请重新构建。`;
@@ -652,7 +655,8 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   const reqFiles = [
     ...["dist/main.js", "dist/runtime.js", "dist/preload.cjs", "web/dist/index.html", "assets/kulo-icon.png", "assets/kulo.ico",
       ...TRAY_TEMPLATES, ...TRAY_THEMED, ...TRAY_BADGES].map((r) => st(r)),
-    hb("dist/customization-probe.js"), hb("dist/skills/diagram-design/scripts/check-diagram.mjs"), hb("scripts/voice-asr-worker.cjs"),
+    hb("dist/customization-probe.js"), hb("dist/skills/diagram-design/scripts/check-diagram.mjs"),
+    hb("dist/assets/voice-previews/gpt-live/zh/marin.mp3"), hb("dist/assets/voice-previews/gemini-live/zh/kore.mp3"), hb("scripts/voice-asr-worker.cjs"),
     ...peerBundles.flatMap(file => [ev("dist", file), resolve(hub, "../env/dist", file)]),
     ev("bin/stdio-relay.mjs"), join(cli, "dist/bin.js"), join(cli, "dist/headless-host.js"),
     ...(plat === "darwin" ? [

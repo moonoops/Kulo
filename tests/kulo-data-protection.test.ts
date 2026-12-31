@@ -130,7 +130,7 @@ describe("encrypted data lifecycle", () => {
     // interruption, so a fresh recovery action really exists at backup time.
     await hub.configureAssistantNotifications({ enabled: true });
     const member = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
-    const { topicId } = await hub.collaboration.saveAgent({ ...member, assistant });
+    const { topicId } = await hub.collaboration.saveAgent({ ...member, enabled: true, assistant });
     expect((await sendAndWait(hub, "备份前")).status).toBe("done");
     const cid = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![topicId]!.conversationId;
     const plans = async (h: typeof hub) => (await h.harness.snapshot(EvolverDoc, BG))!.runs;

@@ -381,8 +381,15 @@ function parsePrepared(stdout: string) {
   return { port: p.port, nodePath: p.nodePath, platform: p.platform };
 }
 
-const sumFail = (out: string, err: string, fb: string) =>
-  `${err}\n${out}`.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(" ").slice(0, 400) || fb;
+const FAIL_NOISE_RE = /^(?:KULO-INSTALL-STAGE:|KULO-PREPARE-JSON:|KULO-NO-NODE:|KULO-TUNNEL-READY\b|At .+:\d+ char:\d+|\+\s+(?:CategoryInfo\s*:|FullyQualifiedErrorId\s*:|~+$|\.\.\.\s|if\s*\(\$LASTEXITCODE\b)|npm (?:error|ERR!)(?:\s*$|\s+(?:A complete log of this run|notarget (?:In most cases|a package version)|For a full report)\b))/i;
+const FAIL_WRAPPER_RE = /^(?:设备安装程序退出：\d+|Kulo (?:runtime dependency installation|device pairing) failed\.)$/;
+const cleanFailLines = (s: string) => s.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !FAIL_NOISE_RE.test(l));
+export function summarizeSshFailure(out: string, err: string, fb: string): string {
+  const errLines = cleanFailLines(err), outLines = cleanFailLines(out);
+  const detail = errLines.filter((l) => !FAIL_WRAPPER_RE.test(l));
+  const picked = detail.length ? detail : outLines.length ? outLines : errLines;
+  return picked.slice(-3).join(" ").slice(0, 400) || fb;
+}
 interface Tunnel {
   record: DeviceSshRecord; child?: ChildProcessWithoutNullStreams; timer?: NodeJS.Timeout;
   peer?: PeerSshTunnel; opening?: AbortController;
@@ -499,7 +506,7 @@ export class DeviceSshConnector {
     const b = await this.#runSsh(r, cmd, { timeoutMs: 240_000, signal });
     if (b.exitCode !== 0 || !b.stdout.includes(PREPARE_MARKER)) {
       const fb = `自动安装远端 Node.js 失败，请检查远端主机网络后重试，或手动安装 ${NODE_MIN}。`;
-      fail(extractBootstrapError(b.stderr) ?? sumFail(b.stdout, b.stderr, fb), "device_ssh_node_bootstrap_failed");
+      fail(extractBootstrapError(b.stderr) ?? summarizeSshFailure(b.stdout, b.stderr, fb), "device_ssh_node_bootstrap_failed");
     }
     return parsePrepared(b.stdout);
   }
@@ -514,8 +521,8 @@ export class DeviceSshConnector {
     if (w.exitCode === 127 && w.stderr.includes("KULO-NO-NODE")) {
       return this.#runBootstrap(r, buildWindowsNodeBootstrapCommand(resolveManagedNodeTarget(this.#requireProbe(w.stderr))), signal, onStage);
     }
-    const fb = sumFail(w.stdout, w.stderr, `无法读取设备的 Node.js 环境信息，请确认已安装 ${NODE_MIN}。`);
-    fail(prior ? sumFail(prior.stdout, prior.stderr, fb) : fb, "device_ssh_prepare_failed");
+    const fb = summarizeSshFailure(w.stdout, w.stderr, `无法读取设备的 Node.js 环境信息，请确认已安装 ${NODE_MIN}。`);
+    fail(prior ? summarizeSshFailure(prior.stdout, prior.stderr, fb) : fb, "device_ssh_prepare_failed");
   }
 
   async #prepare(r: SshTarget, signal: AbortSignal, onStage?: (s: Stage) => void) {
@@ -635,7 +642,7 @@ export class DeviceSshConnector {
           if (STAGES.has(st)) setStage(st);
         },
       }, tunnel.peer);
-      if (res.exitCode !== 0) fail(sumFail(res.stdout, res.stderr, `设备安装程序退出：${res.exitCode}`), "device_ssh_install_failed");
+      if (res.exitCode !== 0) fail(summarizeSshFailure(res.stdout, res.stderr, `设备安装程序退出：${res.exitCode}`), "device_ssh_install_failed");
       this.#assertActive(gen, sig);
       if (tunnel.stopped) cancelled();
       if (!tunnel.connected) fail("设备接入过程中 SSH 隧道已断开，请重试。", "device_ssh_tunnel_closed", 502);

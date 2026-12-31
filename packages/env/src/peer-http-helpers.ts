@@ -17,7 +17,7 @@ import { invalidDeviceInvitation } from "./peer-config.js";
 import { isWithinCanonicalDir } from "./platform-fs.js";
 
 const PROXY_HDRS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"];
-const STRIP_HDRS = ["authorization", "cookie", "proxy-authorization", "proxy-connection", "x-forwarded-host", "x-forwarded-proto"];
+const STRIP_HDRS = ["authorization", "cookie", "proxy-authorization", "proxy-connection", "x-forwarded-host", "x-forwarded-proto", "x-kulo-live-probe"];
 const UTF = "; charset=utf-8", MIME: Record<string, string> = {
   ".html": `text/html${UTF}`, ".js": `application/javascript${UTF}`, ".mjs": `application/javascript${UTF}`,
   ".css": `text/css${UTF}`, ".json": `application/json${UTF}`, ".svg": "image/svg+xml", ".png": "image/png",
@@ -46,12 +46,17 @@ export function drainAgent(a: http.Agent) {
   for (const list of Object.values(a.freeSockets)) for (const s of list ?? []) s.destroy();
 }
 
+export interface PeerBrowserSocketHooks {
+  onUpstreamTextMessage?: (raw: string) => void;
+  onUpstreamClose?: (code: number) => void;
+}
+
 export class PeerBrowserSockets {
   readonly #srv = new WebSocketServer({ noServer: true });
   readonly #all = new Set<WebSocket>();
   readonly #active = new Set<WebSocket>();
   get hasInteractiveConnections() { return this.#active.size > 0; }
-  forward(req: http.IncomingMessage, sock: Duplex, head: Buffer, target: URL, tok: string, agent?: https.Agent) {
+  forward(req: http.IncomingMessage, sock: Duplex, head: Buffer, target: URL, tok: string, agent?: https.Agent, hooks?: PeerBrowserSocketHooks) {
     const origin = target.origin;
     target.protocol = target.protocol === "https:" ? "wss:" : "ws:"; target.searchParams.delete("token");
     const up = new WebSocket(target, { headers: { authorization: `Bearer ${tok}`, origin }, agent });
@@ -62,12 +67,23 @@ export class PeerBrowserSockets {
       clearTimeout(t);
       this.#srv.handleUpgrade(req, sock, head, (c) => {
         this.#all.add(c);
-        const pipe = (a: WebSocket, b: WebSocket) => a.on("message", (d, binary) => { if (b.readyState === WebSocket.OPEN) b.send(d, { binary }); });
-        pipe(c, up); pipe(up, c);
+        c.on("message", (d, binary) => { if (up.readyState === WebSocket.OPEN) up.send(d, { binary }); });
+        up.on("message", (d, binary) => {
+          if (!binary && hooks?.onUpstreamTextMessage) {
+            try { hooks.onUpstreamTextMessage(typeof d === "string" ? d : d.toString("utf8")); } catch {}
+          }
+          if (c.readyState === WebSocket.OPEN) c.send(d, { binary });
+        });
         c.once("close", () => { this.#all.delete(c); up.close(); }).on("error", () => up.terminate());
-        up.once("close", () => c.close(1001));
+        up.once("close", (code) => {
+          try { hooks?.onUpstreamClose?.(code); } catch {}
+          c.close(code === 4001 ? 4001 : 1001);
+        });
       });
-    }).on("error", die).once("close", () => { this.#all.delete(up); this.#active.delete(up); die(); });
+    }).on("error", die).once("close", (code) => {
+      if (code === 4001) { try { hooks?.onUpstreamClose?.(code); } catch {} }
+      this.#all.delete(up); this.#active.delete(up); die();
+    });
     sock.once("close", () => up.terminate());
   }
   disconnect(reason?: string) {
@@ -102,7 +118,7 @@ export function localTarget(req: http.IncomingMessage, port: number, hub: URL): 
 
 export async function verifyPeerSharedUi(port: number, token: string): Promise<void> {
   const res = await fetch(`http://127.0.0.1:${port}/api/topics`, {
-    redirect: "error", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000),
+    redirect: "error", headers: { authorization: `Bearer ${token}`, "x-kulo-live-probe": "1" }, signal: AbortSignal.timeout(10_000),
   }).catch(() => { throw new Error("执行端已连接，但无法访问主脑对话。"); });
   if (!res.ok) throw new Error(`执行端已连接，但主脑拒绝了界面访问（HTTP ${res.status}）。`);
   const d: unknown = await res.json().catch(() => { throw new Error("主脑对话数据无效。"); });

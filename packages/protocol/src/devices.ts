@@ -10,7 +10,15 @@ export type ConnectionRoute = keyof typeof CONNECTION_ROUTE_PRIORITY;
 export const isConnectionRoute = (v: unknown): v is ConnectionRoute => typeof v === "string" && Object.hasOwn(CONNECTION_ROUTE_PRIORITY, v);
 export const DEFAULT_PUBLIC_ACCESS_PORT = 7790;
 
-export interface NodePublicAccessConfig { enabled: boolean; port: number; customHost?: string; externalPort?: number; allowRelay?: boolean }
+export interface NodePublicAccessConfig {
+  enabled: boolean;
+  port: number;
+  customHost?: string;
+  externalPort?: number;
+  allowRelay?: boolean;
+  /** Independent Live Voice Edge toggle (default false). Isolated from L4 blind relay (`allowRelay`). */
+  allowVoiceEdge?: boolean;
+}
 export type PublicAccessState = "disabled" | "starting" | "verifying" | "ready" | "unverified_local" | "unreachable";
 export type PublicFirewallBackend = "ufw" | "firewalld";
 export type PublicFirewallState = "managed" | "preexisting" | "noop" | "manual_required" | "unsupported" | "error";
@@ -18,6 +26,8 @@ export interface PublicFirewallStatus { state: PublicFirewallState; backend?: Pu
 export interface PublicAccessRuntimeStatus {
   state: PublicAccessState; detectedPublicIps?: string[]; effectiveOrigin?: string;
   verifiedAt?: number; error?: string; configRevision?: number; firewall?: PublicFirewallStatus;
+  /** True when the Hub automatically enabled public IPv6 direct access without an explicit localPublicAccess setting. */
+  autoIpv6?: boolean;
 }
 export interface PeerConnectionEndpoint { route: ConnectionRoute; origin: string; tlsPinned?: boolean; relayNodeId?: string; relayNodeName?: string; priority?: number }
 export const isValidSpkiSha256 = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
@@ -40,6 +50,16 @@ export function normalizeIp(raw: string): string | undefined {
   if (!mapped) return host;
   const hi = Number.parseInt(mapped[1]!, 16), lo = Number.parseInt(mapped[2]!, 16);
   return [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+}
+
+export type IpFamily = "ipv4" | "ipv6";
+export const isIpFamily = (value: unknown): value is IpFamily => value === "ipv4" || value === "ipv6";
+
+export function ipFamilyOf(raw: unknown): IpFamily | undefined {
+  if (typeof raw !== "string") return undefined;
+  const host = normalizeIp(raw.trim());
+  if (!host) return undefined;
+  return host.includes(":") ? "ipv6" : "ipv4";
 }
 
 export function classifyIpAddress(ip: string, confirmedTailscaleIps?: ReadonlySet<string> | readonly string[]): "lan" | "public" | "tailscale" | "non-shareable" {
@@ -102,8 +122,10 @@ export function validatePublicHost(value: unknown): { ok: true; host: string; ki
 
 export function validateNodePublicAccessConfig(value: unknown): { ok: true; config: NodePublicAccessConfig } | { ok: false; error: string } {
   if (!isRecord(value)) return { ok: false, error: "公网连接配置无效。" };
-  const { enabled = false, port = DEFAULT_PUBLIC_ACCESS_PORT, customHost, externalPort, allowRelay } = value;
-  if (typeof enabled !== "boolean" || (allowRelay !== undefined && typeof allowRelay !== "boolean")) return { ok: false, error: "公网连接和中继开关必须为布尔值。" };
+  const { enabled = false, port = DEFAULT_PUBLIC_ACCESS_PORT, customHost, externalPort, allowRelay, allowVoiceEdge } = value;
+  if (typeof enabled !== "boolean" || (allowRelay !== undefined && typeof allowRelay !== "boolean") || (allowVoiceEdge !== undefined && typeof allowVoiceEdge !== "boolean")) {
+    return { ok: false, error: "公网连接和中继开关必须为布尔值。" };
+  }
   if (typeof port !== "number" || isDisallowedPublicPort(port)) return { ok: false, error: "公网监听端口无效。" };
   if (externalPort !== undefined && (typeof externalPort !== "number" || isDisallowedPublicPort(externalPort))) return { ok: false, error: "公网映射端口无效。" };
   const config: NodePublicAccessConfig = { enabled, port };
@@ -114,6 +136,7 @@ export function validateNodePublicAccessConfig(value: unknown): { ok: true; conf
   }
   if (externalPort !== undefined) config.externalPort = externalPort;
   if (allowRelay !== undefined) config.allowRelay = allowRelay;
+  if (allowVoiceEdge !== undefined) config.allowVoiceEdge = allowVoiceEdge;
   return { ok: true, config };
 }
 
@@ -176,7 +199,14 @@ export const OFFICIAL_TURN_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 /** Observed on the live transport. Never populated from the list of advertised endpoints. */
 export interface DeviceTransport {
-  transportRoute?: ConnectionRoute; relayNodeId?: string; p2pPath?: "direct" | "turn"; turnPolicyMode?: TurnPolicyMode;
+  transportRoute?: ConnectionRoute;
+  relayNodeId?: string;
+  p2pPath?: "direct" | "turn";
+  turnPolicyMode?: TurnPolicyMode;
+  /** Observed IP family on the primary hop directly attached to this device (client->hub for direct/LAN/Tailscale/P2P/Env, or client->relay when transportRoute === "relay"). */
+  ipFamily?: IpFamily;
+  /** When transportRoute === "relay", observed IP family on hop 2 (relay -> hub backhaul). */
+  relayIpFamily?: IpFamily;
 }
 export interface StandbyUpgradeStatus {
   operationId: string;
@@ -192,7 +222,7 @@ export interface InterconnectedDevice extends DeviceTransport {
   lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; sshSourceDeviceId?: string; clusterRole?: ClusterRole;
   isPreferredPrimary?: boolean; warmStandbyCapable?: boolean; syncStatus?: ClusterSyncStatus;
   standbyUpgradeCapable?: boolean; standbyUpgrade?: StandbyUpgradeStatus;
-  publicAccess?: NodePublicAccessConfig; publicAccessStatus?: PublicAccessRuntimeStatus; publicRelayCapable?: boolean;
+  publicAccess?: NodePublicAccessConfig; publicAccessStatus?: PublicAccessRuntimeStatus; publicRelayCapable?: boolean; voiceEdgeCapable?: boolean;
   kuloVersion?: string; updateMode?: import("./release-updates.js").DeviceUpdateMode;
   remoteUpdateCapable?: boolean; updateStatus?: import("./release-updates.js").DeviceRemoteUpdateStatus;
 }

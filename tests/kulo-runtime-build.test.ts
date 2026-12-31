@@ -115,7 +115,8 @@ it.each([false, true])("keeps both desktop artifacts for a retry at the same ver
   expect(facts[0].attempts[0].model).not.toHaveProperty("clientModel");
   expect(evidence).not.toMatch(/private|something else|Retried|inventoryHash|runtimePid/);
   expect(evidence).not.toContain(old.customization.appRoot);
-  const reviewer = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  const rawReviewer = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  const reviewer = await hub.collaboration.saveAgent({ ...rawReviewer, enabled: true });
   const topic = (await hub.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!.topics![reviewer.topicId]!;
   const firstEntry = await hub.harness.commit(async tx => +(await tx.appendEntry(KuloUserEntry,
     topic.conversationId as ConversationId, { data: { text: "核对两版的回复状态", attachments: [], kuloContentVersion: 1 } })).id,

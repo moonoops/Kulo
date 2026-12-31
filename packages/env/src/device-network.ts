@@ -1,7 +1,7 @@
 import os from "node:os";
 import { BlockList, type Socket } from "node:net";
 import { execFileSync } from "node:child_process";
-import { classifyIpAddress, normalizeDeviceIp, validatePublicHost } from "@kulo/protocol";
+import { classifyIpAddress, ipFamilyOf, normalizeDeviceIp, normalizeIp, validatePublicHost, type DeviceTransport } from "@kulo/protocol";
 
 interface NetAddr { address: string; prefixLength: number; unusable?: boolean; temporary?: boolean; priority?: number }
 export interface DeviceNetworkInterface { name: string; active: boolean; lan: boolean; tailscale?: boolean; addresses: NetAddr[] }
@@ -73,7 +73,30 @@ export function parseDarwinNetworkInterfaces(out: string): DeviceNetworkInterfac
   return res;
 }
 
-export function collectDevicePublicIps(ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()): string[] {
+export function selectDevicePublicIps(nets: DeviceNetworkInterface[]): string[] {
+  const v4 = new Set<string>(), v6 = new Set<string>();
+  for (const net of nets) {
+    if (!net.active || PUB_SKIP.test(net.name)) continue;
+    const v6ByPrefix = new Map<string, { address: string; prio: number }>();
+    for (const e of net.addresses) {
+      if (e.unusable) continue;
+      const raw = e.address.split("%", 1)[0] ?? "";
+      if (classifyIpAddress(raw) !== "public") continue;
+      const lit = validatePublicHost(raw);
+      if (!lit.ok) continue;
+      if (lit.kind === "ipv4") { v4.add(lit.host); continue; }
+      const pfx = v6Prefix(lit.host, e.prefixLength), prio = (e.temporary ? 100 : 0) + (e.priority ?? 1);
+      const prev = v6ByPrefix.get(pfx);
+      if (!prev || prio < prev.prio || (prio === prev.prio && lit.host.localeCompare(prev.address, "en") < 0)) {
+        v6ByPrefix.set(pfx, { address: lit.host, prio });
+      }
+    }
+    for (const e of v6ByPrefix.values()) v6.add(e.address);
+  }
+  return [...[...v6].sort(), ...[...v4].sort()];
+}
+
+function collectPublicIpsFromSnapshot(ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string[] {
   const v4 = new Set<string>(), v6 = new Set<string>();
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (PUB_SKIP.test(name)) continue;
@@ -83,7 +106,7 @@ export function collectDevicePublicIps(ifaces: NodeJS.Dict<os.NetworkInterfaceIn
       if (lit.ok) (lit.kind === "ipv4" ? v4 : v6).add(lit.host);
     }
   }
-  return [...[...v4].sort(), ...[...v6].sort()];
+  return [...[...v6].sort(), ...[...v4].sort()];
 }
 
 export const hasSystemTailscaleInterface = (ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()) =>
@@ -161,6 +184,22 @@ export function classifyDirectEnvSocket(
   }
 }
 
+/** Observe both route classification and live IP family for a non-proxied Env socket.
+ * Ignores loopback addresses (e.g. reverse SSH tunnels terminating on 127.0.0.1 / ::1). */
+export function observeDirectEnvSocket(
+  socket: Pick<Socket, "localAddress" | "remoteAddress">,
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  platform = os.platform(),
+): DeviceTransport {
+  const transportRoute = classifyDirectEnvSocket(socket, interfaces, platform);
+  const remote = socket.remoteAddress ? normalizeIp(socket.remoteAddress) : undefined;
+  const ipFamily = remote && remote !== "127.0.0.1" && remote !== "::1" ? ipFamilyOf(remote) : undefined;
+  return {
+    ...(transportRoute ? { transportRoute } : {}),
+    ...(ipFamily ? { ipFamily } : {}),
+  };
+}
+
 const runCmd = (f: string, a: string[]) => execFileSync(f, a, { encoding: "utf8", timeout: 2_000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
 const QUERIES: Record<string, [string, string[], (out: string) => DeviceNetworkInterface[]]> = {
   darwin: ["/sbin/ifconfig", ["-aL"], parseDarwinNetworkInterfaces],
@@ -207,3 +246,34 @@ export function createDeviceIpCollector(o: {
 }
 
 export const collectDeviceIps = createDeviceIpCollector();
+
+export function createDevicePublicIpCollector(o: {
+  platform?: string; interfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>; run?: (f: string, a: string[]) => string; now?: () => number;
+} = {}): () => string[] {
+  const { platform = os.platform(), interfaces = os.networkInterfaces, run = runCmd, now = Date.now } = o;
+  let cache: { key: string; exp: number; ips: string[] } | undefined;
+  return () => {
+    const snap = interfaces(), key = JSON.stringify(snap), t = now();
+    if (cache && cache.key === key && cache.exp > t) return [...cache.ips];
+    const q = QUERIES[platform];
+    let ips: string[];
+    if (q) {
+      try { ips = selectDevicePublicIps(q[2](run(q[0], q[1]))); }
+      catch (e) {
+        const { code = "", status, signal } = e instanceof Error ? (e as NodeJS.ErrnoException & { status?: number | null; signal?: string | null }) : {};
+        if (!(e instanceof Error) || (!["ENOENT", "EACCES", "EPERM", "ETIMEDOUT", "ENOBUFS"].includes(code) && typeof status !== "number" && signal !== "SIGTERM")) throw e;
+        ips = collectPublicIpsFromSnapshot(snap);
+      }
+    } else {
+      ips = collectPublicIpsFromSnapshot(snap);
+    }
+    cache = { key, exp: t + 15_000, ips };
+    return [...ips];
+  };
+}
+
+const defaultPublicIpCollector = createDevicePublicIpCollector();
+
+export function collectDevicePublicIps(ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string[] {
+  return ifaces !== undefined ? collectPublicIpsFromSnapshot(ifaces) : defaultPublicIpCollector();
+}

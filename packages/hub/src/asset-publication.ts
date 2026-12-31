@@ -5,14 +5,15 @@ import type { Context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type JsonObject, type ToolExecutionApi, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import {
-  diagramDisplayName, extractInlineSvgsFromHtml, isHtmlArtifact, validateAndNormalizeDiagramSvg, workerEnvironmentId,
-  wrapInlineDiagramDocument, type ChatAttachment, type DiagramMotionMode, type TicketRecord,
+  diagramDisplayName, extractInlineSvgsFromHtml, isHtmlArtifact, isKuloMcpImageBlock, isKuloMcpMultimodalResult,
+  MCP_MAX_IMAGE_BASE64_BYTES, validateAndNormalizeDiagramSvg, workerEnvironmentId, wrapInlineDiagramDocument,
+  type ChatAttachment, type DiagramMotionMode, type TicketRecord,
 } from "@kulo/protocol";
 import { errCode, own, safeInt, sha256 as sha, vals } from "./capability-helpers.js";
 import { assertAttachmentImport, prepareAttachmentPublication } from "./attachment-delivery.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { publishExecutionAsset } from "./content-assets.js";
-import { compact } from "./core/validation.js";
+import { compact, isRecord } from "./core/validation.js";
 import type { ChatDevicePlan } from "./env-routing-policy.js";
 import { KuloProjectsDoc, assertProjectBinding, type KuloProjects } from "./projects.js";
 import {
@@ -158,6 +159,35 @@ export function inspectAssetContent(input: AssetInspectionInput, uploads: KuloUp
     asset, inspection: "metadata", contentProvided: false,
     note: "此资源内容未解码，仅提供真实元数据；需使用合适工具检查内容，不能据此声称已经完整审阅。", warning: INSPECT_WARNING,
   } as unknown as JsonObject);
+}
+
+/** Adapts inspectAssetContent output for MCP callers, preserving validated image blocks within inline limits. */
+export function formatMcpInspectAssetResult(
+  res: ToolExecutionResult,
+  fallbackAsset: ChatAttachment,
+  supportsImages?: boolean,
+): unknown {
+  if (!isRecord(res.details)) return { asset: fallbackAsset };
+  if (res.details.inspection !== "image") return res.details;
+  if (supportsImages === false) {
+    return {
+      ...res.details,
+      contentProvided: false,
+      note: '当前主模型不支持图片审阅；如为用户明确请求的原图，可直接调用 kulo_present(action="publish_asset") 发布。',
+    };
+  }
+  const images = (res.output ?? []).filter(isKuloMcpImageBlock);
+  const candidate = { __kuloMcpContent: "multimodal-v1" as const, data: res.details, images };
+  if (isKuloMcpMultimodalResult(candidate)) return candidate;
+  const rawBytes = (res.output ?? []).reduce((sum, p) => sum + (p.type === "image" && typeof p.data === "string" ? p.data.length : 0), 0);
+  return {
+    ...res.details,
+    contentProvided: false,
+    ...(rawBytes > MCP_MAX_IMAGE_BASE64_BYTES ? { imageTooLargeForInline: true } : {}),
+    note: rawBytes > MCP_MAX_IMAGE_BASE64_BYTES
+      ? '图片体积超出内联审阅上限，如需交付给用户请直接调用 kulo_present(action="publish_asset")。'
+      : '图片内容无法用于内联审阅，如需交付给用户请直接调用 kulo_present(action="publish_asset")。',
+  };
 }
 
 function assertTopicActive(
@@ -415,12 +445,20 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
     try {
       const cards = opts.cards();
       const actor = Number(api.conversationId);
-      const runStageOrPub = (worker: boolean, source: UiCardSource, produce: () => Promise<ChatAttachment>, commit: (tx: Tx, a: ChatAttachment) => Promise<void>) =>
-        worker || reviewOnly ? cards.stageAsset(input, source, produce, commit)
+      const runStageOrPub = (
+        worker: boolean, source: UiCardSource, produce: () => Promise<ChatAttachment>,
+        commit: (tx: Tx, a: ChatAttachment, duplicate?: boolean) => Promise<void | ChatAttachment>,
+      ) =>
+        worker || reviewOnly
+          ? cards.stageAsset(input, source, produce, async (tx, a) => {
+            const next = await commit(tx, a);
+            return next ? { asset: next } : undefined;
+          })
           : cards.publishAsset(input, source, produce, async (tx, a) => {
             const delivery = await prepareAttachmentPublication(tx, opts.uploads, actor, a, { ...input, ticketId: source.ticketId ?? input.ticketId });
-            await commit(tx, delivery?.duplicate ?? a);
-            return delivery;
+            const next = await commit(tx, delivery?.duplicate ?? a, Boolean(delivery?.duplicate));
+            if (delivery?.duplicate) return delivery;
+            return next ? { ...delivery, asset: next } : delivery;
           });
 
       if (input.assetId) {
@@ -431,11 +469,15 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
           reviewOnly || !init.isInternalOverflow, "internal_overflow_asset_not_publishable",
           "该资产属于内部超长汇报溢出文本，仅供主 Agent 使用 kulo_inspect_asset 分页审阅，不可直接发布给用户。", 403,
         );
-        return await runStageOrPub(Boolean(init.ticket), init.source, async () => init.asset, async (tx, asset) => {
+        return await runStageOrPub(Boolean(init.ticket), init.source, async () => init.asset, async (tx, asset, duplicate) => {
           const doc = await tx.doc(KuloStateDoc);
           const cur = receivedAsset(await ticketReviewScope(tx), api, input);
           checkScope(cur.source.conversationId === init.source.conversationId && cur.ticket?.runEpoch === init.ticket?.runEpoch, "附件发送期间任务归属或执行资格已变化。");
-          finalizeCommit(doc, asset, cur.source.conversationId, actor, cur.ticket, Boolean(cur.ticket), reviewOnly, input, cur.canReadScope);
+          const next = !reviewOnly && !duplicate && input.name?.trim()
+            ? opts.uploads.renameUpload(asset.id, input.name)
+            : asset;
+          finalizeCommit(doc, next, cur.source.conversationId, actor, cur.ticket, Boolean(cur.ticket), reviewOnly, input, cur.canReadScope);
+          return next;
         });
       }
       checkCard(input.path.trim(), "invalid_asset_publication", "请提供 path 或已收到附件的 asset_id。");

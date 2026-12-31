@@ -2,7 +2,7 @@ import type http from "node:http";
 import type { Duplex } from "node:stream";
 import { URL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
-import { classifyDirectEnvSocket } from "@kulo/env";
+import { observeDirectEnvSocket } from "@kulo/env";
 import type * as P from "@kulo/protocol";
 import type { createPushWiring, LiveTaskDelivery } from "../push-wiring.js";
 import { issueApprovalRef } from "../push-ticket-authorization.js";
@@ -188,7 +188,7 @@ export async function createHubWsHub(
   envWss.on("connection", (ws, req) => {
     const via = isMobileConnector(req);
     const transport = hasProxyForwardingHeaders(req, via) ? undefined
-      : via ? transportEvidence(req) : { transportRoute: classifyDirectEnvSocket(req.socket) };
+      : via ? transportEvidence(req) : observeDirectEnvSocket(req.socket);
     const confirmRelay = hub.envManager.handleEnvWebSocket(ws, transport);
     if (via && transport && !transport.transportRoute) cluster.transports.watchRelay(ws, req.headers, confirmRelay);
   });

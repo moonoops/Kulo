@@ -11,12 +11,11 @@ import { isExternalAgentResponse, type ExternalAgentToolHandler, type MainBrainT
 import {
   after, clearTimer, closeWs, codedErr, errMsg, failRpcMap, isConnectionLease, isCount, isOpenWs, isPort, isRecord, isStr,
   mainScopeMeta, omitUndefined, opt, PendingRpcChannel, pickDefined, PROJECT_ERR_CODES, redactErr, sameToken,
-  sendWsJson, tryCall, tryOk, WsStreamMux, type AbortableTaskMap, type BridgeConnectionLeases, type EnvMsg, type HubMsg,
+  sendWsJson, tryCall, tryOk, WsStreamMux, type BridgeConnectionLeases, type EnvMsg, type HubMsg,
 } from "./rpc-channel.js";
 
 type RelayMsg = EnvMsg<"env.relay_status" | "env.public_probe_result">;
 export type ProjectResultValue = NonNullable<EnvMsg<"env.project_result">["result"]>;
-export type NotificationClassifier = (req: P.AndroidNotificationClassification, sig: AbortSignal) => Promise<P.AndroidNotificationClassificationResult>;
 export interface ConnectorHandlers {
   onStatus?: (envId: string, st: P.ConnectorSourceStatus) => void;
   onEvents?: (envId: string, batch: P.ConnectorEventBatch) => Promise<P.ConnectorBatchAck> | P.ConnectorBatchAck;
@@ -52,6 +51,12 @@ export interface RemoteWsPeer {
   graceT?: NodeJS.Timeout; missed: number; closeIds: Set<number>;
   openQ: Set<{ open: () => void; fail: (r: string) => void }>;
 }
+export interface EnvVoiceEdgeHandlers {
+  onReady?: (envId: string, msg: P.EnvVoiceEdgeReadyMessage) => void;
+  onEvent?: (envId: string, msg: P.EnvVoiceEdgeEventMessage) => void;
+  onClosed?: (envId: string, msg: P.EnvVoiceEdgeClosedMessage) => void;
+  onEnvDisconnected?: (envId: string) => void;
+}
 export interface BridgeState extends BridgeExecutionContext {
   remoteOn: boolean; hubId: string; readonly hubInstanceId: string; readonly resumeGraceMs: number;
   readonly options: { authToken?: string; envTokens?: Record<string, string> };
@@ -60,9 +65,9 @@ export interface BridgeState extends BridgeExecutionContext {
   readonly revokedProjects: Set<string>; readonly pRev: Map<string, Set<string>>;
   readonly cStat: Map<string, P.ConnectorSourceStatus>; readonly tReqs: Map<WebSocket, Set<string>>;
   readonly previews: Map<string, PreviewSub>; readonly leases: BridgeConnectionLeases; readonly relay: BridgeRelayControl;
-  readonly rpc: BridgeRpcChannels; readonly nTasks: AbortableTaskMap<{ bindingId: string }>;
-  cluster?: EnvClusterHandlers; connectors?: ConnectorHandlers; extTool?: ExternalAgentToolHandler;
-  mainTool?: MainBrainToolHandler; classifier?: NotificationClassifier;
+  readonly rpc: BridgeRpcChannels;
+  cluster?: EnvClusterHandlers; connectors?: ConnectorHandlers; voiceEdge?: EnvVoiceEdgeHandlers; extTool?: ExternalAgentToolHandler;
+  mainTool?: MainBrainToolHandler;
   onExternalAgentStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
   makeRelayConn: (id: string) => Connection; revokeProjectDirectory: (id: string, pid: string) => Promise<{ cleanupPending: boolean }>; notifyChange: () => void;
 }
@@ -83,10 +88,6 @@ export function displayDescriptor(s: BridgeState, d: P.EnvNodeDescriptor): P.Env
 export const isExclusiveCredential = (s: BridgeState, id: string, token: string | undefined) =>
   typeof token === "string" && token.length > 0 && !sameToken(token, s.options.authToken) &&
   ![...Object.entries(s.options.envTokens ?? {}), ...s.deviceTokens].some(([k, v]) => k !== id && sameToken(token, v));
-export const cancelNotifications = (s: BridgeState, id: string) => {
-  const ws = s.peers.get(id)?.ws;
-  if (ws) s.nTasks.abortAll(ws);
-};
 
 function validRegMeta(m: EnvMsg<"env.register">) {
   return isStr(m.name, 100) && isStr(m.rootDir, 4096) && typeof m.platform === "string" && typeof m.arch === "string" &&
@@ -147,8 +148,9 @@ export function sendExternalAgentRequest(
 
 function oversizedConnAck(raw: string): P.ConnectorBatchAck | undefined {
   const g = (k: string, max: number) => new RegExp(`"${k}"\\s*:\\s*"([^"]{1,${max}})"`).exec(raw)?.[1];
-  const [batchId, streamId, sourceEpoch] = [g("batchId", 160), g("streamId", 256), g("sourceEpoch", 160)];
-  return batchId && streamId && sourceEpoch ? { batchId, driverId: "macos-notifications", streamId, sourceEpoch, status: "rejected", code: "batch_too_large" } : undefined;
+  const [batchId, streamId, sourceEpoch, driverId] = [g("batchId", 160), g("streamId", 256), g("sourceEpoch", 160), g("driverId", 40)];
+  const resolvedDriver = driverId === "android-notifications" ? "android-notifications" : "macos-notifications";
+  return batchId && streamId && sourceEpoch ? { batchId, driverId: resolvedDriver, streamId, sourceEpoch, status: "rejected", code: "batch_too_large" } : undefined;
 }
 
 function readRelayStatus(m: P.EnvRelayStatusReport): P.EnvRelayStatusReport | undefined {
@@ -165,17 +167,28 @@ function readRelayStatus(m: P.EnvRelayStatusReport): P.EnvRelayStatusReport | un
   if (
     !isCount(m.configRevision) || !isCount(m.activeConnections) || !has("stopped listening error", m.state) ||
     !opt(m.listenPort, isPort) || !opt(m.backhaulMode, (b) => b === "direct-tcp" || b === "ws-relay") ||
-    !opt(m.errorCode, (c) => has("public_port_in_use backhaul_unavailable relay_error", c)) || !opt(m.error, (e) => isStr(e, 2000))
+    !opt(m.errorCode, (c) => has("public_port_in_use backhaul_unavailable relay_error", c)) || !opt(m.error, (e) => isStr(e, 2000)) ||
+    !opt(m.voiceEdgeReady, (v) => typeof v === "boolean") ||
+    !opt(m.voiceEdgeSpkiSHA256, P.isValidSpkiSha256)
   ) return undefined;
   const forwards = m.directForwards;
   if (forwards !== undefined && (
     !Array.isArray(forwards) || forwards.length > Math.min(P.RELAY_MAX_DIRECT_FORWARDS, m.activeConnections) ||
     (forwards.length > 0 && m.state !== "listening") ||
-    !forwards.every((f) => isRecord(f) && isPort(f.port) && isStr(f.address, 39) && P.normalizeIp(f.address) === f.address)
+    !forwards.every((f) =>
+      isRecord(f) && isPort(f.port) && isStr(f.address, 39) && P.normalizeIp(f.address) === f.address &&
+      opt(f.clientIpFamily, P.isIpFamily) && opt(f.backhaulIpFamily, P.isIpFamily))
   )) return undefined;
   return {
-    ...pickDefined(m, ["configRevision", "state", "activeConnections", "listenPort", "backhaulMode", "error", "errorCode"]),
-    ...(firewall && { firewall }), ...(forwards && { directForwards: forwards.map(({ address, port }) => ({ address, port })) }),
+    ...pickDefined(m, ["configRevision", "state", "activeConnections", "listenPort", "backhaulMode", "error", "errorCode", "voiceEdgeReady", "voiceEdgeSpkiSHA256"]),
+    ...(firewall && { firewall }),
+    ...(forwards && {
+      directForwards: forwards.map(({ address, port, clientIpFamily, backhaulIpFamily }) => ({
+        address, port,
+        ...(clientIpFamily ? { clientIpFamily } : {}),
+        ...(backhaulIpFamily ? { backhaulIpFamily } : {}),
+      })),
+    }),
   } as P.EnvRelayStatusReport;
 }
 
@@ -381,10 +394,18 @@ export function endComputerPreview(s: BridgeState, id: string, update?: P.Comput
 export async function dispatchConnectorBatch(s: BridgeState, envId: string, batch: P.ConnectorEventBatch): Promise<P.ConnectorBatchAck> {
   const { batchId, driverId, streamId, sourceEpoch, cursorAfter } = batch;
   const base = { batchId, driverId, streamId, sourceEpoch, cursorAfter };
-  const cfg = connectorConfigForDevice(s.cCfg, envId, s.peers.get(envId)?.descriptor.capabilities);
-  if (driverId !== "macos-notifications" || !cfg.enabled || streamId !== "macos-notifications:" + envId ||
-      (cfg.sourceId && !sourceEpoch.startsWith(cfg.sourceId + ":"))) {
-    return { ...base, status: "rejected", code: "source_disabled" };
+  const peer = s.peers.get(envId);
+  if (driverId === "android-notifications") {
+    const an = peer && isAndroid(peer) ? peer.descriptor.android : undefined;
+    if (!an?.enabled || an.paused || !an.grants.includes("notifications") || streamId !== "android-notifications:" + envId) {
+      return { ...base, status: "rejected", code: "source_disabled" };
+    }
+  } else {
+    const cfg = connectorConfigForDevice(s.cCfg, envId, peer?.descriptor.capabilities);
+    if (driverId !== "macos-notifications" || !cfg.enabled || streamId !== "macos-notifications:" + envId ||
+        (cfg.sourceId && !sourceEpoch.startsWith(cfg.sourceId + ":"))) {
+      return { ...base, status: "rejected", code: "source_disabled" };
+    }
   }
   if (!s.connectors?.onEvents) return { ...base, status: "rejected", code: "assistant_unavailable" };
   return Promise.resolve().then(() => s.connectors!.onEvents!(envId, batch)).catch(() => ({ ...base, status: "rejected" as const, code: "ingest_failed" }));
@@ -503,7 +524,6 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
   if (!isOpenWs(ws) || (handoff && !s.leases.acknowledgeHandoff(envId, msg.connectionLease, ws, ack))) return;
   if (peer) peer.graceT = clearTimer(peer.graceT);
   if (peer && (!resumed || prevWs)) {
-    cancelNotifications(s, envId);
     s.relay.disconnect(peer.ws, "Env connection was replaced before public probe completed");
     failEnvChannels(s, envId, "reconnected");
     if (prevWs) s.tReqs.delete(prevWs);
@@ -555,47 +575,6 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
   return { envId, lease: msg.connectionLease };
 }
 
-function handleNotifyClassify(
-  s: BridgeState, envId: string, lease: string | undefined,
-  peer: RemoteWsPeer, ws: WebSocket, req: P.AndroidNotificationClassification,
-) {
-  if (!isAndroid(peer) || !P.isAndroidNotificationClassification(req) || req.deviceId !== envId) {
-    return void closeWs(ws, 4002, "Invalid Android notification request");
-  }
-  if (s.nTasks.has(req.requestId)) return;
-  const dev = req.deviceId;
-  const an = peer.descriptor.android;
-  const isCurrent = () =>
-    s.peers.get(dev)?.ws === ws && s.remoteOn && !s.revoked.has(dev) && s.leases.acceptsActive(dev, lease) &&
-    Boolean(an?.enabled && !an.paused && an.grants.includes("notifications"));
-  const { ruleText: _r, defaultRule: _d, notification: _n, ...identity } = req;
-  const hash = createHash("sha256")
-    .update([req.hubId, dev, String(req.ruleRevision), req.notificationId, req.notificationVersion].join("\0"))
-    .digest("hex");
-  const decisionId = `notification-${hash}`;
-  const errRes = (error: string): P.AndroidNotificationClassificationResult => ({ ...identity, decisionId, error });
-  if (!isCurrent() || s.nTasks.countForWs(ws) >= 2) {
-    return void sendWsJson(ws, {
-      type: "hub.notification_decision",
-      result: errRes(isCurrent() ? "notification_rate_limited" : "notification_permission_required"),
-    });
-  }
-  const ctrl = s.nTasks.start(req.requestId, ws, { bindingId: req.bindingId });
-  const sendDec = (result: P.AndroidNotificationClassificationResult) =>
-    isCurrent() && !ctrl.signal.aborted && sendWsJson(ws, { type: "hub.notification_decision", result });
-  void Promise.resolve()
-    .then(() => (s.classifier ? s.classifier(req, ctrl.signal) : errRes("notification_model_required")))
-    .then(
-      (res) => sendDec(
-        P.isAndroidNotificationClassificationResult(res, req) && res.decisionId === decisionId
-          ? res
-          : errRes("notification_model_invalid_output"),
-      ),
-      () => sendDec(errRes("notification_model_unavailable")),
-    )
-    .finally(() => s.nTasks.release(req.requestId, ctrl));
-}
-
 function dispatchEnvMsg(
   s: BridgeState, envId: string, lease: string | undefined, peer: RemoteWsPeer,
   ws: WebSocket, msg: P.EnvToHubControlMessage, rawLen: number,
@@ -613,6 +592,21 @@ function dispatchEnvMsg(
   switch (msg.type) {
     case "env.relay_status":
     case "env.public_probe_result": return s.relay.receive(envId, ws, msg);
+    case "env.voice_edge.ready":
+      if (peer.descriptor.executionKind === "pi-env" && peer.descriptor.capabilities.includes(P.PUBLIC_VOICE_EDGE_CAPABILITY)) {
+        s.voiceEdge?.onReady?.(envId, msg);
+      }
+      return;
+    case "env.voice_edge.event":
+      if (peer.descriptor.executionKind === "pi-env" && peer.descriptor.capabilities.includes(P.PUBLIC_VOICE_EDGE_CAPABILITY)) {
+        s.voiceEdge?.onEvent?.(envId, msg);
+      }
+      return;
+    case "env.voice_edge.closed":
+      if (peer.descriptor.executionKind === "pi-env" && peer.descriptor.capabilities.includes(P.PUBLIC_VOICE_EDGE_CAPABILITY)) {
+        s.voiceEdge?.onClosed?.(envId, msg);
+      }
+      return;
     case "env.sync_status":
       if (peer.descriptor.executionKind !== "pi-env" || !P.isClusterSyncStatus(msg.status)) return void closeWs(ws, 4002, "Invalid cluster sync status");
       return void s.cluster?.onSyncStatus?.(envId, msg.status);
@@ -628,11 +622,8 @@ function dispatchEnvMsg(
     case "env.android_status":
       if (!isAndroid(peer) || !P.isAndroidEnvStatus(msg.status)) return void closeWs(ws, 4002, "Invalid Android capability status");
       peer.descriptor.android = JSON.parse(JSON.stringify(msg.status));
-      if (!msg.status.enabled || msg.status.paused || !msg.status.grants.includes("notifications")) s.nTasks.abortAll(ws);
       peer.descriptor.capabilities = ["android-device", "android-native-v1", ...msg.status.capabilities.map((c) => `android:${c.action}`)];
       return s.notifyChange();
-    case "env.notification_classify": return handleNotifyClassify(s, envId, lease, peer, ws, msg.request);
-    case "env.notification_cancel": return s.nTasks.abort(msg.requestId, ws, (m) => m.bindingId === msg.bindingId);
     case "env.connector_call_result":
       if (!ch.connector.match(msg.requestId, envId, ws)) return;
       return ch.connector.finish(msg.requestId, rawLen > P.CONNECTOR_MAX_BATCH_BYTES * 2
@@ -702,13 +693,21 @@ function dispatchEnvMsg(
       return void s.connectors?.onStatus?.(envId, norm);
     }
     case "env.connector_events": {
-      if (peer.descriptor.executionKind !== "pi-env") return;
+      const allowAndroid = isAndroid(peer);
+      if (peer.descriptor.executionKind !== "pi-env" && !allowAndroid) return;
       const raw = msg.batch as Partial<P.ConnectorEventBatch> | undefined;
-      if (!P.isConnectorEventBatch(raw)) {
+      if (!P.isConnectorEventBatch(raw) || (allowAndroid && raw.driverId !== "android-notifications") || (!allowAndroid && raw.driverId === "android-notifications")) {
         if (raw && typeof raw.batchId === "string" && typeof raw.streamId === "string" && typeof raw.sourceEpoch === "string") {
           sendWsJson(ws, {
             type: "hub.connector_ack",
-            ack: { batchId: raw.batchId.slice(0, 160), driverId: "macos-notifications", streamId: raw.streamId.slice(0, 256), sourceEpoch: raw.sourceEpoch.slice(0, 160), status: "rejected", code: "invalid_batch" },
+            ack: {
+              batchId: raw.batchId.slice(0, 160),
+              driverId: allowAndroid ? "android-notifications" : "macos-notifications",
+              streamId: raw.streamId.slice(0, 256),
+              sourceEpoch: raw.sourceEpoch.slice(0, 160),
+              status: "rejected",
+              code: "invalid_batch",
+            },
           });
         }
         return;
@@ -747,7 +746,9 @@ function dispatchEnvMsg(
 
 export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.DeviceTransport) {
   // Only the accepting server can supply route evidence, never an env.register frame.
-  let transport: P.DeviceTransport | undefined = observed?.transportRoute ? pickDefined(observed, ["transportRoute", "relayNodeId", "p2pPath"]) : undefined;
+  let transport: P.DeviceTransport | undefined = (observed?.transportRoute || observed?.ipFamily)
+    ? pickDefined(observed, ["transportRoute", "relayNodeId", "p2pPath", "ipFamily", "relayIpFamily"])
+    : undefined;
   const conn = { envId: null as string | null, lease: undefined as string | undefined };
   const activePeer = (touch = true): RemoteWsPeer | undefined => {
     if (s.closed || !conn.envId) return undefined;
@@ -795,10 +796,10 @@ export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.D
   });
   ws.on("close", (code) => {
     s.relay.disconnect(ws, "Env disconnected before public probe completed");
-    s.nTasks.abortAll(ws);
     const envId = conn.envId;
     const peer = envId ? s.peers.get(envId) : undefined;
     if (!envId || !peer || peer.ws !== ws) return;
+    s.voiceEdge?.onEnvDisconnected?.(envId);
     const intentional = s.closed || !s.remoteOn || s.revoked.has(envId) || CLOSE_OK.has(code);
     const canGrace = !intentional && peer.resumable && peer.descriptor.executionKind !== "native-device" && s.resumeGraceMs > 0;
     failEnvChannels(s, envId, "disconnected");
@@ -821,9 +822,12 @@ export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.D
   });
   // A forwarding report can arrive on the relay's control channel before or
   // after registration. Bind it to this socket, never just to the device ID.
-  return (relayNodeId: string) => {
-    if (transport || s.closed || !isOpenWs(ws)) return;
-    transport = { transportRoute: "relay", relayNodeId };
+  return (relay: string | { relayNodeId: string; ipFamily?: P.IpFamily; relayIpFamily?: P.IpFamily }) => {
+    if (transport?.transportRoute || s.closed || !isOpenWs(ws)) return;
+    const next = typeof relay === "string"
+      ? { transportRoute: "relay" as const, relayNodeId: relay }
+      : pickDefined({ transportRoute: "relay" as const, ...relay }, ["transportRoute", "relayNodeId", "ipFamily", "relayIpFamily"]);
+    transport = next;
     const peer = activePeer(false);
     if (peer) {
       peer.transport = transport;

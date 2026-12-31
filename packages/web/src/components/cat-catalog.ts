@@ -65,6 +65,10 @@ const RAW_BUILTIN_AVATARS = [
   ["coffee-bot", "character", "咖啡杯", "Coffee Bot"],
   ["flame-spark", "character", "小火苗", "Flame Spirit"],
   ["solar-spark", "character", "星芒", "Solar Spark"],
+  ["agent-dots", "character", "OpenAI Dots", "OpenAI Dots"],
+  ["agent-muse", "character", "Meta Muse", "Meta Muse"],
+  ["agent-grok", "character", "Grok Bot", "Grok Bot"],
+  ["agent-gemini", "character", "Gemini Agent", "Gemini Agent"],
 ] as const;
 
 export const LEGACY_AVATAR_ALIASES: Readonly<Record<string, BuiltinAnimalAvatarId>> = {
@@ -164,7 +168,7 @@ export interface AvatarCatalogSnapshot {
 const BUILTIN_SNAPSHOT: AvatarCatalogSnapshot = {
   source: "builtin",
   version: "builtin-v2",
-  defaultUserAvatar: "shiba",
+  defaultUserAvatar: "marmot",
   pickerCats: PICKER_CAT_APPEARANCES,
   avatars: ANIMAL_AVATARS,
   legacyAliases: LEGACY_AVATAR_ALIASES,
@@ -225,7 +229,7 @@ function buildSnapshotFromServer(catalog: KuloAvatarCatalogResponse, etag?: stri
   }
   const defaultUserAvatar = typeof catalog.defaultUserAvatar === "string" && byId.has(catalog.defaultUserAvatar)
     ? catalog.defaultUserAvatar
-    : (byId.has("shiba") ? "shiba" : avatars[0]!.id);
+    : (byId.has("marmot") ? "marmot" : avatars[0]!.id);
   return {
     source: "server",
     version: typeof catalog.version === "string" && catalog.version ? catalog.version : "server",

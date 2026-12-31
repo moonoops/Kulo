@@ -1,6 +1,6 @@
 export const PEER_RUNTIME_DEPS = [
   "undici@8.14.1", "@anthropic-ai/claude-agent-sdk@0.3.358", "@earendil-works/pi-env@1.12.0",
-  "ws@8.23.4", "agent-browser@0.45.1", "agent-desktop@1.4.1",
+  "ws@8.23.4", "agent-browser@0.45.1", "agent-desktop@1.4.1", "opusscript@0.1.1",
 ] as const;
 
 export const INSTALL_STAGE_MARKER = "KULO-INSTALL-STAGE:";
@@ -104,24 +104,34 @@ function killTree(c) {
   const sig = (s) => { try { process.kill(-c.pid, s); } catch { run(() => c.kill(s)); } };
   sig("SIGTERM"); kt = setTimeout(() => sig("SIGKILL"), 400).unref();
 }
-const NPM_FLAGS = "install --omit=dev --ignore-scripts --no-audit --no-fund --no-package-lock --prefer-offline --fetch-retries=1 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=10000 --fetch-timeout=20000".split(" ");
-function runNpm(reg, ms) {
+const NPM_FLAGS = "install --omit=dev --ignore-scripts --no-audit --no-fund --no-package-lock --no-prefer-offline --fetch-retries=1 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=10000 --fetch-timeout=20000".split(" ");
+function npmErrDetail(txt) {
+  const lines = txt.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
+  const errs = lines
+    .filter((l) => /^npm (?:error|ERR!)\\b/i.test(l))
+    .map((l) => l.replace(/^npm (?:error|ERR!)\\s*/i, "").trim())
+    .filter((l) => l && !/^(?:errno\\b|A complete log of this run\\b|notarget (?:In most cases|a package version)\\b|For a full report\\b)/i.test(l));
+  return (errs.length ? errs.slice(0, 3).join("; ") : lines.at(-1) || "").slice(0, 240);
+}
+function runNpm(reg, ms, online) {
   return new Promise((resolve) => {
-    const args = [...NPM_FLAGS, "--prefix", dir, ...(reg ? ["--registry=" + reg] : []), ...C.deps];
+    const args = [...NPM_FLAGS, ...(online ? ["--prefer-online"] : []), "--prefix", dir, ...(reg ? ["--registry=" + reg] : []), ...C.deps];
     const cli = path.join(path.dirname(process.execPath), ...(win ? ["node_modules"] : ["..", "lib", "node_modules"]), "npm", "bin", "npm-cli.js");
     const q = (a) => /[\\s\\x22&|<>^()%]/.test(a) ? "\\"" + a.replace(/\\x22/g, "\\"\\"") + "\\"" : a;
     const sp = fs.existsSync(cli) ? [process.execPath, [cli, ...args], {}]
       : win ? [process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "\\"npm.cmd " + args.map(q).join(" ") + "\\""], { windowsVerbatimArguments: true }] : ["npm", args, {}];
     const c = cp.spawn(sp[0], sp[1], { stdio: ["ignore", "pipe", "pipe"], detached: !win, windowsHide: true, ...sp[2] });
-    child = c; let to = false, done = false;
-    const out = (b) => process.stderr.write(b);
+    child = c; let to = false, done = false, log = "";
+    const out = (b) => { process.stderr.write(b); log = (log + b.toString("utf8")).slice(-8192); };
     c.stdout.on("data", out); c.stderr.on("data", out);
     const t = setTimeout(() => { to = true; killTree(c); }, ms).unref();
     const fin = (code) => {
       if (done) return; done = true; clearTimeout(t); clearTimeout(kt); kt = null;
-      if (child === c) child = null; resolve({ ok: !to && !cancel && code === 0, to, code });
+      if (child === c) child = null;
+      const okCode = !to && !cancel && code === 0;
+      resolve({ ok: okCode, to, code, etarget: !okCode && !to && !cancel && /\\b(?:ETARGET|notarget)\\b/i.test(log), detail: okCode ? "" : npmErrDetail(log) });
     };
-    c.once("error", () => fin(1)).once("close", (code) => fin(code ?? 1));
+    c.once("error", (e) => { if (!log && e?.message) log = e.message; fin(1); }).once("close", (code) => fin(code ?? 1));
     if (cancel) killTree(c);
   });
 }
@@ -143,14 +153,16 @@ for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => {
     let reason = "npm install failed.";
     for (let i = 0; i < plan.length; i++) {
       if (cancel) quit(); clean();
-      const ms = C.ms[Math.min(i, C.ms.length - 1)] || 150_000, r = await runNpm(plan[i], ms);
+      const ms = C.ms[Math.min(i, C.ms.length - 1)] || 150_000, t0 = Date.now();
+      let r = await runNpm(plan[i], ms, false);
+      if (!cancel && !r.ok && !r.to && r.etarget) { clean(); r = await runNpm(plan[i], Math.max(15_000, ms - (Date.now() - t0)), true); }
       if (cancel) quit();
       if (r.ok && ok()) {
         const tmp = mark + "." + process.pid + ".tmp";
         fs.writeFileSync(tmp, JSON.stringify({ platform: plat, deps: specs, updatedAt: Date.now() }), { mode: 0o600 });
         fs.renameSync(tmp, mark); return;
       }
-      reason = r.to ? "npm timeout " + Math.round(ms / 1000) + "s" : r.ok ? "missing platform deps" : "npm exit " + r.code;
+      reason = r.to ? "npm timeout " + Math.round(ms / 1000) + "s" : r.ok ? "missing platform deps" : "npm exit " + r.code + (r.detail ? ": " + r.detail : "");
     }
     throw new Error(reason);
   } finally { release(); }

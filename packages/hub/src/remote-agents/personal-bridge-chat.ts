@@ -6,7 +6,26 @@ import { KuloHttpError } from "../core/errors.js";
 import { compact, isRecord } from "../core/validation.js";
 import { checkGrokCdpUrl } from "../provider-connections.js";
 import { cloneDurable } from "../ticket-card-view.js";
+import {
+  allocatePersonalBotAccountId,
+  buildPersonalBotConnectGuide,
+  buildPersonalBotWakeupPrompt,
+  PERSONAL_BOT_CHAT_MCP_TOOLS,
+  PERSONAL_BOT_DEFAULTS,
+  resolveBridgeEndpointBase,
+  type PersonalBotPresetDefaults,
+} from "./personal-bot-defs.js";
 import { assertRemotePrivacyGuard } from "./types.js";
+
+export {
+  allocatePersonalBotAccountId,
+  buildPersonalBotConnectGuide,
+  buildPersonalBotWakeupPrompt,
+  PERSONAL_BOT_CHAT_MCP_TOOLS,
+  PERSONAL_BOT_DEFAULTS,
+  resolveBridgeEndpointBase,
+  type PersonalBotPresetDefaults,
+};
 
 const MAX_MESSAGES_PER_BOT = 300;
 
@@ -49,131 +68,6 @@ export const PersonalBotChatDoc = defineDoc<PersonalBotChatDurableState & JsonOb
   initial: () => ({ profiles: {}, messages: {}, readAt: {} }) as PersonalBotChatDurableState & JsonObject,
   checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 32,
 });
-
-export interface PersonalBotPresetDefaults {
-  kind: P.PersonalExternalAgentKind;
-  defaultName: string;
-  defaultBio: string;
-  platformSettingsUrl: string;
-  buildSetupPrompt?: (mcpUrl: string, botName: string) => string;
-}
-
-export const PERSONAL_BOT_DEFAULTS: Readonly<Record<P.PersonalExternalAgentKind, PersonalBotPresetDefaults>> = {
-  dots: {
-    kind: "dots",
-    defaultName: "GPT Dots",
-    defaultBio: "OpenAI 常驻个人助理，支持通过 MCP 同步定时汇报与异步任务。",
-    platformSettingsUrl: "https://chatgpt.com/#settings/Connectors",
-  },
-  "grok-bot": {
-    kind: "grok-bot",
-    defaultName: "Grok Bot",
-    defaultBio: "xAI 个人智能体，支持云端 MCP 桥接或本机桌面端直连协作。",
-    platformSettingsUrl: "https://grok.com",
-  },
-  muse: {
-    kind: "muse",
-    defaultName: "Meta Muse",
-    defaultBio: "Meta 个人云端助理，支持通过远程 MCP 同步进展与异步任务。",
-    platformSettingsUrl: "https://muse.ai",
-    buildSetupPrompt: (mcpUrl, botName) => [
-      "Create a Custom Connector for a remote MCP server, then connect to it:",
-      `Name: Kulo (${botName})`,
-      "Transport: remote streamable HTTP",
-      `URL: ${mcpUrl}`,
-      "Auth: OAuth",
-      "",
-      "After connecting, call sync_bot_profile to share your display name and short bio with Kulo.",
-    ].join("\n"),
-  },
-  "gemini-agent": {
-    kind: "gemini-agent",
-    defaultName: "Gemini Agent",
-    defaultBio: "Google Gemini / Spark 个人助理，支持定时任务汇报与跨应用异步协作。",
-    platformSettingsUrl: "https://gemini.google.com/apps",
-  },
-};
-
-export const PERSONAL_BOT_CHAT_MCP_TOOLS = [
-  {
-    name: "sync_bot_profile",
-    description: "Report this Personal Bot's display name, short bio, optional avatar URL, and capabilities so Kulo displays your real identity.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        display_name: { type: "string" },
-        bio: { type: "string" },
-        avatar_url: { type: "string" },
-        capabilities: { type: "array", items: { type: "string" } },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "post_message",
-    description: "Push a proactive notification, scheduled briefing, report, or direct reply into this bot's Kulo conversation.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        text: { type: "string" },
-        title: { type: "string" },
-        reply_to_task_id: { type: "string" },
-        artifacts: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              name: { type: "string" },
-              mimeType: { type: "string" },
-              url: { type: "string" },
-              text: { type: "string" },
-            },
-            required: ["name"],
-          },
-        },
-      },
-      required: ["text"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "poll_messages",
-    description: "List unread or pending messages sent by the user to this Personal Bot from Kulo. Set mark_delivered=true to mark returned messages as delivered so they are not fetched twice.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        include_acknowledged: { type: "boolean" },
-        mark_delivered: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ack_messages",
-    description: "Acknowledge specific user message IDs from Kulo as delivered/received so subsequent polls will not return them again.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        message_ids: { type: "array", items: { type: "string" } },
-      },
-      required: ["message_ids"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "wait_for_message",
-    description: "Long-poll Kulo for up to 25 seconds until the user sends a new message to this Personal Bot, returning immediately when one arrives.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        timeout_seconds: { type: "number" },
-        include_acknowledged: { type: "boolean" },
-        mark_delivered: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-  },
-] as const;
 
 export interface PersonalBotChatOptions {
   harness: Harness;
@@ -267,7 +161,11 @@ export class PersonalBotChatStore {
         lastSeenAt: prof?.lastSeenAt,
         connected: Boolean(prof?.connected || prof?.lastSeenAt),
         unreadCount,
-        lastMessagePreview: last ? (last.title ? `${last.title}：${last.text}` : last.text).slice(0, 120) : undefined,
+        lastMessagePreview: last
+          ? (last.title
+            ? `${last.title}：${last.text}`
+            : (last.text || (last.artifacts?.length ? `[图片] ${last.artifacts[0]!.name}` : ""))).slice(0, 120)
+          : undefined,
         lastMessageAt: last?.createdAt,
         transport: prof?.transport ?? "remote_bridge",
         localCdpUrl: prof?.localCdpUrl,
@@ -373,7 +271,13 @@ export class PersonalBotChatStore {
   async appendUserMessage(
     accountId: string,
     text: string,
-    opts?: { taskId?: string; status?: P.PersonalBotMessageStatus; notifyChanged?: boolean; markRead?: boolean },
+    opts?: {
+      taskId?: string;
+      status?: P.PersonalBotMessageStatus;
+      artifacts?: P.PersonalBotMessageArtifact[];
+      notifyChanged?: boolean;
+      markRead?: boolean;
+    },
     ctx: Context = BG,
   ): Promise<P.PersonalBotMessageRecord> {
     const now = this.#now();
@@ -384,6 +288,7 @@ export class PersonalBotChatStore {
       text: this.#o.redact(text).trim().slice(0, 12_000),
       status: opts?.status ?? "queued",
       taskId: opts?.taskId,
+      artifacts: opts?.artifacts?.length ? opts.artifacts : undefined,
       createdAt: now,
       updatedAt: now,
     });
@@ -638,75 +543,6 @@ export class PersonalBotChatStore {
   }
 }
 
-export function allocatePersonalBotAccountId(
-  kind: P.PersonalExternalAgentKind,
-  existingIds: ReadonlySet<string>,
-): string {
-  if (!existingIds.has(kind)) return kind;
-  for (let i = 2; i < 64; i += 1) {
-    const candidate = `${kind}-${i}`;
-    if (!existingIds.has(candidate)) return candidate;
-  }
-  return `${kind}-${randomUUID().slice(0, 6)}`;
-}
-
-export function resolveBridgeEndpointBase(ingress: P.RemoteBridgeIngressStatus | undefined): string | undefined {
-  if (!ingress) return undefined;
-  if (ingress.publicMcpUrl) return ingress.publicMcpUrl.replace(/\/mcp\/?$/, "");
-  const clean = ingress.publicBaseUrl?.replace(/\/+$/, "");
-  if (!clean) return undefined;
-  return ingress.mode === "official_relay" || clean.endsWith(P.PERSONAL_BRIDGE_BASE_PATH)
-    ? clean
-    : `${clean}${P.PERSONAL_BRIDGE_BASE_PATH}`;
-}
-
-export function buildPersonalBotWakeupPrompt(kind: P.PersonalExternalAgentKind, botName: string): string {
-  if (kind === "dots") {
-    return [
-      `订阅 Kulo（${botName}）连接器的 message.received 事件，收到来自 Kulo 的新消息时自动处理，并通过 post_message 回复结果（带 reply_to_task_id）。`,
-      "如果当前工作区未启用 MCP Events 触发器，请创建一个每 5 分钟运行的定时任务：调用 Kulo 的 poll_messages(mark_delivered=true) 检查新消息，有消息时处理并用 post_message 回复。",
-    ].join("\n");
-  }
-  if (kind === "grok-bot") {
-    return [
-      `为 Kulo（${botName}）连接器配置定时巡检 Routine（每 5 分钟）：调用 poll_messages(mark_delivered=true) 检查新消息，如有新消息则处理并通过 post_message(reply_to_task_id=...) 回复；首次同步可调用 sync_bot_profile。`,
-    ].join("\n");
-  }
-  return [
-    `Create a recurring scheduled check (every 5 minutes) for the Kulo (${botName}) MCP connector: call poll_messages with mark_delivered=true; if there are pending messages, handle them and reply via post_message (passing reply_to_task_id).`,
-  ].join("\n");
-}
-
-export function buildPersonalBotConnectGuide(input: {
-  accountId: string;
-  agentKind: P.PersonalExternalAgentKind;
-  displayName: string;
-  publicBaseUrl?: string;
-  bearerToken?: string;
-  transport: P.PersonalBridgeTransport;
-  localDetected?: boolean;
-}): P.PersonalBotConnectGuide {
-  const defaults = PERSONAL_BOT_DEFAULTS[input.agentKind];
-  const cleanBase = input.publicBaseUrl?.replace(/\/+$/, "");
-  const mcpUrl = cleanBase ? `${cleanBase}/a/${encodeURIComponent(input.accountId)}/mcp` : undefined;
-  const setupPrompt = mcpUrl && defaults.buildSetupPrompt
-    ? defaults.buildSetupPrompt(mcpUrl, input.displayName)
-    : undefined;
-  const wakeupPrompt = mcpUrl ? buildPersonalBotWakeupPrompt(input.agentKind, input.displayName) : undefined;
-  return compact({
-    accountId: input.accountId,
-    agentKind: input.agentKind,
-    mcpUrl,
-    oauthReady: Boolean(mcpUrl),
-    bearerToken: input.bearerToken,
-    setupPrompt,
-    wakeupPrompt,
-    platformSettingsUrl: defaults.platformSettingsUrl,
-    transport: input.transport,
-    localDetected: input.localDetected,
-  });
-}
-
 export interface PersonalBotsBridgePorts {
   getSnapshotView: (ctx?: Context) => Promise<P.RemoteBridgeSnapshotView>;
   getStoredAccount?: (accountId: string, ctx?: Context) => Promise<{
@@ -714,14 +550,17 @@ export interface PersonalBotsBridgePorts {
     agentKind: P.PersonalExternalAgentKind;
     enabled: boolean;
     privacyTier: P.RemoteAgentPrivacyTier;
+    hasMuseSdk?: boolean;
   } | undefined>;
   upsertAccount: (input: {
     accountId: string; agentKind: P.PersonalExternalAgentKind; label?: string; enabled?: boolean;
     privacyTier?: P.RemoteAgentPrivacyTier; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
+    musePairingJson?: string; museSdkToken?: string; museSessionId?: string; clearMuseSdk?: boolean;
   }, ctx?: Context) => Promise<{ account: P.PersonalBridgeAccountView; bearerToken?: string }>;
   enqueueTask: (input: {
     runId: string; taskId: string; runEpoch: number; accountId: string; agentKind: P.PersonalExternalAgentKind;
     title: string; goal: string; scope: string; privacyTier: P.RemoteAgentPrivacyTier; viaOfficialRelay: boolean;
+    directSdkDelivery?: boolean; attachments?: readonly P.ExternalAgentInputAttachment[];
     eventType?: P.McpBridgeEventType; extraEventTypes?: readonly P.McpBridgeEventType[]; messageId?: string;
   }, ctx?: Context) => Promise<unknown>;
   getIngressStatus: () => P.RemoteBridgeIngressStatus;
@@ -729,6 +568,7 @@ export interface PersonalBotsBridgePorts {
   isOfficialRelayActive: () => boolean;
   isKnownSecret?: (text: string) => boolean;
   bindAvatarUpload?: (uploadId: string, accountId: string, ownerId?: string) => void;
+  resolveMuseImages?: (attachmentIds: readonly string[], accountId: string, ownerId?: string) => P.ExternalAgentInputAttachment[];
 }
 
 export async function connectPersonalBotFlow(
@@ -790,6 +630,7 @@ export async function updatePersonalBotFlow(
   patch: {
     displayName?: string; bio?: string; avatarUrl?: string; enabled?: boolean; transport?: P.PersonalBridgeTransport;
     localCdpUrl?: string; localBotId?: string; webhookUrl?: string; webhookSecret?: string; clearWebhook?: boolean;
+    musePairingJson?: string; museSdkToken?: string; museSessionId?: string; clearMuseSdk?: boolean;
     ownerId?: string;
   },
   ctx: Context = BG,
@@ -813,6 +654,10 @@ export async function updatePersonalBotFlow(
     || patch.webhookUrl !== undefined
     || patch.webhookSecret !== undefined
     || patch.clearWebhook === true
+    || patch.musePairingJson !== undefined
+    || patch.museSdkToken !== undefined
+    || patch.museSessionId !== undefined
+    || patch.clearMuseSdk === true
   ) {
     await ports.upsertAccount({
       accountId,
@@ -822,6 +667,10 @@ export async function updatePersonalBotFlow(
       webhookUrl: patch.webhookUrl,
       webhookSecret: patch.webhookSecret,
       clearWebhook: patch.clearWebhook,
+      musePairingJson: patch.musePairingJson,
+      museSdkToken: patch.museSdkToken,
+      museSessionId: patch.museSessionId,
+      clearMuseSdk: patch.clearMuseSdk,
     }, ctx);
   }
   await chat.updateProfile(accountId, {
@@ -842,28 +691,68 @@ export async function sendPersonalBotMessageFlow(
   text: string,
   markRead = true,
   ctx: Context = BG,
+  opts?: { attachmentIds?: readonly string[]; ownerId?: string },
 ): Promise<P.PersonalBotMessageRecord> {
   const clean = text.trim();
-  if (!clean) throw new KuloHttpError(400, "invalid_message", "消息内容不能为空。");
+  const attachmentIds = opts?.attachmentIds?.filter((id) => Boolean(id.trim())) ?? [];
+  if (!clean && attachmentIds.length === 0) {
+    throw new KuloHttpError(400, "invalid_message", "消息内容不能为空。");
+  }
   const bot = ports.getStoredAccount
     ? await ports.getStoredAccount(accountId, ctx)
     : (await ports.getSnapshotView(ctx)).accounts.find((b) => b.accountId === accountId);
   if (!bot || !bot.enabled) throw new KuloHttpError(404, "bridge_account_unavailable", "该第三方 Personal Agent 不存在或已停用。");
+  if (P.isPersonalBotReceiveOnlyKind(bot.agentKind)) {
+    throw new KuloHttpError(400, "bridge_receive_only", "Gemini Agent 当前仅支持接收消息，暂不支持从 Kulo 发送。");
+  }
+  let attachments: P.ExternalAgentInputAttachment[] | undefined;
+  let messageArtifacts: P.PersonalBotMessageArtifact[] | undefined;
+  if (attachmentIds.length > 0) {
+    if (bot.agentKind !== "muse") {
+      throw new KuloHttpError(400, "bridge_attachments_unsupported", "当前第三方助理暂不支持直接发送附件。");
+    }
+    if (!bot.hasMuseSdk) {
+      throw new KuloHttpError(400, "muse_sdk_required", "向 Meta Muse 发送图片需先配置官方 Muse Link SDK。");
+    }
+    if (attachmentIds.length > P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE) {
+      throw new KuloHttpError(400, "muse_sdk_too_many_files", `单次最多向 Meta Muse 发送 ${P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE} 张图片。`);
+    }
+    if (!ports.resolveMuseImages) {
+      throw new KuloHttpError(503, "uploads_unavailable", "当前环境未启用图片附件上传。");
+    }
+    attachments = ports.resolveMuseImages(attachmentIds, accountId, opts?.ownerId);
+    messageArtifacts = attachments.map((att) => compact({
+      name: att.name,
+      mimeType: att.mimeType,
+      url: att.id ? `/api/uploads/${att.id}` : undefined,
+    }));
+  }
   const viaOfficialRelay = ports.isOfficialRelayActive();
+  const directSdkDelivery = Boolean(bot.agentKind === "muse" && bot.hasMuseSdk);
   const privacyTier = viaOfficialRelay ? "public_safe" : bot.privacyTier;
+  const title = clean ? clean.slice(0, 72) : `[图片] ${attachments?.[0]?.name ?? "image"}`;
   assertRemotePrivacyGuard({
     privacyTier,
-    viaOfficialRelay,
-    texts: [clean.slice(0, 72), clean, "personal-bot-direct-chat"],
+    viaOfficialRelay: viaOfficialRelay && !directSdkDelivery,
+    texts: [title, clean, "personal-bot-direct-chat"],
+    attachments,
     isKnownSecret: ports.isKnownSecret,
   });
   const taskId = `pbm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const msg = await chat.appendUserMessage(accountId, clean, { taskId, status: "queued", notifyChanged: false, markRead }, ctx);
+  const msg = await chat.appendUserMessage(accountId, clean, {
+    taskId,
+    status: "queued",
+    artifacts: messageArtifacts,
+    notifyChanged: false,
+    markRead,
+  }, ctx);
   await ports.enqueueTask({
     runId: taskId, taskId, runEpoch: 1, accountId, agentKind: bot.agentKind,
-    title: clean.slice(0, 72), goal: clean, scope: "personal-bot-direct-chat",
+    title, goal: clean, scope: "personal-bot-direct-chat",
     privacyTier,
     viaOfficialRelay,
+    directSdkDelivery,
+    attachments,
     eventType: "message.received",
     extraEventTypes: ["task.available"],
     messageId: msg.id,

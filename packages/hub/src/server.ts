@@ -279,6 +279,9 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     wsHub.closeStreams();
     pushWiring.close();
     hub.envManager.setClusterHandlers(undefined);
+    hub.envManager.setVoiceEdgeHandlers(undefined);
+    hub.voiceCalls.setVoiceEdgeCoordinator(undefined);
+    cluster.voiceEdge.close();
     cluster.relayBridge.close();
     await cluster.publicEndpoints.close();
     if (!options.publicIngress) await publicIngress.stop();

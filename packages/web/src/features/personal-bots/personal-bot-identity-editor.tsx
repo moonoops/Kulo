@@ -6,7 +6,7 @@ import { useI18n } from "../../kulo-i18n";
 import { useKeyedAction } from "../../lib/async-hooks";
 import { WorkspaceAvatarPicker } from "../settings/workspace-avatar";
 import {
-  PERSONAL_BOT_ICON_PRESETS, PersonalBotAvatar, personalAvatarUrl, personalAvatarValue, personalBotPresetIconUrl,
+  DEFAULT_PERSONAL_BOT_AVATARS, PersonalBotAvatar, personalAvatarUrl, personalAvatarValue,
 } from "./personal-bot-avatar";
 import { personalBotCatalogItem, personalBotDisplayName } from "./personal-bot-catalog";
 import "./personal-bots.css";
@@ -20,15 +20,12 @@ export function PersonalBotIconPicker({ kind, name, value, onChange, disabled, s
   settings?: P.KuloSettingsView;
 }) {
   const { t } = useI18n();
+  const defaultAvatar = DEFAULT_PERSONAL_BOT_AVATARS[kind];
   return (
     <div className="flex justify-center">
-      <WorkspaceAvatarPicker name={name} size={64} avatar={personalAvatarValue(value)}
-        settings={settings} resetLabel={t("恢复默认", "Reset")} disabled={disabled}
-        onChange={(avatar) => onChange(personalAvatarUrl(avatar))}
-        extraChoices={PERSONAL_BOT_ICON_PRESETS.map((preset) => ({
-          id: personalBotPresetIconUrl(preset.id), label: t(preset.labelZh, preset.labelEn),
-          preview: <PersonalBotAvatar kind={kind} avatarUrl={personalBotPresetIconUrl(preset.id)} size={60} />,
-        }))}>
+      <WorkspaceAvatarPicker name={name} size={64} avatar={personalAvatarValue(value) ?? defaultAvatar}
+        defaultAvatar={defaultAvatar} settings={settings} resetLabel={t("恢复默认", "Reset")} disabled={disabled}
+        onChange={(avatar) => onChange(!avatar || avatar === defaultAvatar ? "" : personalAvatarUrl(avatar))}>
         <PersonalBotAvatar kind={kind} name={name} avatarUrl={value} size={64} />
       </WorkspaceAvatarPicker>
     </div>

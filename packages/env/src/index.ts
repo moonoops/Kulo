@@ -1,9 +1,11 @@
 export {
-  probePublicEndpoint, type PublicProbeTransport,
+  probePublicEndpoint, probeVoiceEdgeEndpoint,
+  type PublicProbeTransport, type VoiceEdgeProbeRequest, type VoiceEdgeProbeResult,
 } from "./agent-transport.js";
 export { KuloEnvAgent } from "./agent.js";
 export { RunawayWindow, RunawayTrajectory, type RunawayObservation } from "./external-agent-rpc.js";
 export { EnvManager } from "./bridge.js";
+export type { EnvVoiceEdgeHandlers } from "./bridge-ws.js";
 export {
   CLUSTER_AUTH_HEADER, type ClusterEncryptedEnvelope,
   type ClusterMembership, type ClusterMembershipSelfTokens,
@@ -16,7 +18,7 @@ export {
   verifyAndDecryptClusterEnvelope,
 } from "./cluster-security.js";
 export { collectDeviceSystemInfo } from "./device-info.js";
-export { classifyDirectEnvSocket, collectDevicePublicIps } from "./device-network.js";
+export { classifyDirectEnvSocket, collectDevicePublicIps, createDevicePublicIpCollector, observeDirectEnvSocket, selectDevicePublicIps } from "./device-network.js";
 export {
   DeviceRoleTransitions, type PreparedDeviceRoleChange,
   waitForPeerReady,
@@ -87,7 +89,10 @@ export {
   type StandbyHostBridge, startDevicePeer,
 } from "./peer.js";
 export {
-  createPinnedWebSocket, pinnedFetch,
+  PeerOfflineCache, type PeerOfflineCacheKeyStore, type PeerOfflineCacheOptions,
+} from "./peer-offline-cache.js";
+export {
+  createPinnedWebSocket, pinnedFetch, verifyPinnedTarget,
 } from "./pinned-tls.js";
 export {
   preserveWindowsCoreEnv, resolveSystemTarExecutable,
@@ -111,8 +116,21 @@ export {
   prepareAndVerifyDownloadedArtifact, verifyPreparedDesktopUpdate, spawnDetachedDesktopUpdater,
   type DetachedDesktopUpdateJob, type PreparedUpdateArtifact,
 } from "./release-apply.js";
-export { PublicIngressManager } from "./public-ingress.js";
-export { RelayMux, type RelayUpstream } from "./relay-mux.js";
+export { extractTlsClientHelloSni, PublicIngressManager, type PublicIngressForwardMeta } from "./public-ingress.js";
+export { RelayServer, type RelayServerOptions } from "./relay-server.js";
+export {
+  generateEphemeralVoiceEdgeTls, VoiceEdgeServer,
+  type VoiceEdgeServerOptions,
+} from "./voice-edge-server.js";
+export {
+  openVoiceEdgeUpstream,
+  type VoiceEdgeCloudProvider, type VoiceEdgeUpstreamConnection, type VoiceEdgeUpstreamInput,
+} from "./voice-edge-live.js";
+export {
+  isVoiceOpusAvailable, VoiceOpusTranscoder,
+  type EncodedOpusFrame, type VoiceOpusTranscoderOptions,
+} from "./voice-opus.js";
+export { RELAY_META_HEADER, RelayMux, type RelayOpenMeta, type RelayUpstream } from "./relay-mux.js";
 export { applyStagedChanges } from "./staged-workspace.js";
 export { isValidExternalStreamDelta } from "./external-agent-validation.js";
 export {

@@ -7,6 +7,7 @@ import {
 } from "react";
 import { AppModal } from "../../components/ui-primitives";
 import { resolveAssetUrl } from "../../kulo-api";
+import { useResolvedAppearanceMode } from "../../kulo-appearance";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { KuloMarkdown } from "../../kulo-markdown";
@@ -61,6 +62,14 @@ export const safeContentUrl = (v: string, allowBlob = false) =>
     : (v.startsWith("/") && !v.startsWith("//")) || /^https?:\/\//i.test(v) || (allowBlob && /^blob:https?:\/\//i.test(v)) ? v : undefined;
 export const resolveImageThumbUrl = (url: string) => (/^\/api\/uploads\/[^/?#]+$/.test(url) ? `${url}?variant=thumb` : url);
 
+function usePaperTheme() {
+  const appTheme = useResolvedAppearanceMode();
+  const [state, setState] = useState<{ theme: "light" | "dark"; dark: boolean }>(() => ({ theme: appTheme, dark: appTheme === "dark" }));
+  if (state.theme !== appTheme) setState({ theme: appTheme, dark: appTheme === "dark" });
+  const dark = state.theme === appTheme ? state.dark : appTheme === "dark";
+  return { dark, toggle: () => setState({ theme: appTheme, dark: !dark }) };
+}
+
 export function AssetImage({ image, onPreviewImage, count }: { image: PreviewableImage; onPreviewImage?: (i: PreviewableImage) => void; count?: number }) {
   useI18n();
   const src = safeContentUrl(image.src, true);
@@ -73,7 +82,7 @@ export function AssetImage({ image, onPreviewImage, count }: { image: Previewabl
   const displaySrc = resolveAssetImageDisplaySrc(src, thumb, eff);
   const retry = () => refresh(() => setLoad((c) => transitionAssetImageRetry(c, src)));
   return (
-    <span className="kulo-chat-image">
+    <span className="kulo-chat-image" data-asset-id={image.asset?.id}>
       {displaySrc && !eff.failed ? (
         <Button aria-label={tr(`预览图片：${image.name}`, `Preview image: ${image.name}`)} className="kulo-chat-image-trigger" variant="ghost" onPress={() => (onPreviewImage ? onPreviewImage(image) : setPreview(image))}>
           <img
@@ -98,26 +107,11 @@ export function AssetImage({ image, onPreviewImage, count }: { image: Previewabl
   );
 }
 
-export function AssetImageGallery({ assets, onPreviewImage, compact }: { assets: ChatAttachment[]; compact?: boolean; onPreviewImage?: (i: PreviewableImage) => void }) {
+export function AssetImageGallery({ assets, onPreviewImage }: { assets: ChatAttachment[]; compact?: boolean; onPreviewImage?: (i: PreviewableImage) => void }) {
   useI18n();
   const [selected, setSelected] = useState<PreviewableImage | null>(null);
-  const [dark, setDark] = useState(false);
   const images: ImagePreviewSource[] = assets.map((a) => ({ asset: a, src: resolveAssetUrl(a.url), name: a.name, size: a.size, width: a.width, height: a.height }));
   if (!images.length) return null;
-  if (!compact && assets.length === 1) {
-    const asset = assets[0]!;
-    const image = images[0]!;
-    const show = onPreviewImage ?? setSelected;
-    return (
-      <Card variant="secondary" className="kulo-chat-artifact" data-kind="image" data-asset-id={asset.id}>
-        <FileHeader asset={asset} onPreview={() => show(image)} dark={dark} onPaperChange={() => setDark(v => !v)} />
-        <div className="kulo-artifact-inline-stage kulo-image-paper" data-paper={dark ? "dark" : "light"}>
-          <AssetImage image={image} onPreviewImage={show} />
-        </div>
-        {!onPreviewImage && <AssetPreview image={selected} onClose={() => setSelected(null)} />}
-      </Card>
-    );
-  }
   return (
     <div className="kulo-chat-image-gallery" data-count={Math.min(images.length, 4)}>
       {images.slice(0, 4).map((image, i) => (
@@ -137,7 +131,7 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
   if (image) retained.current = image;
   const shown = image ?? retained.current;
   const [index, setIndex] = useState(0);
-  const [dark, setDark] = useState(false);
+  const { dark, toggle: togglePaper } = usePaperTheme();
   const [view, setView] = useState<View>(EMPTY);
   const [stage, setStage] = useState<HTMLDivElement | null>(null);
   const vp = useElementSize(stage);
@@ -272,7 +266,7 @@ export function AssetPreview({ image, onClose }: { image: PreviewableImage | nul
                 </Button>
                 <Button size="sm" variant="secondary" isDisabled={!ready} aria-pressed={view.scale === null} onPress={() => setZoom(null)}>{tr("适应窗口", "Fit to window")}</Button>
                 <Button size="sm" variant="ghost" isDisabled={!ready} aria-pressed={view.scale === 1} onPress={() => setZoom(1)}>100%</Button>
-                {current?.asset ? <FileActions asset={current.asset} dark={dark} onPaperChange={() => setDark(v => !v)} />
+                {current?.asset ? <FileActions asset={current.asset} dark={dark} onPaperChange={togglePaper} />
                   : src && <Link href={src} download={current?.name} target="_blank" rel="noopener noreferrer" className="kulo-chat-download-link">{tr("另存为", "Save as")}</Link>}
               </div>
             </Modal.Footer>
@@ -335,12 +329,9 @@ export function FileMessage({
   const [inlineStage, setInlineStage] = useState<HTMLDivElement | null>(null);
   const [largeStage, setLargeStage] = useState<HTMLDivElement | null>(null);
   const [mount] = useState(() => (typeof document === "undefined" ? null : document.createElement("div")));
-  const [dark, setDark] = useState(() =>
-    (kind === "csv" || kind === "xlsx" || kind === "text" || kind === "markdown") &&
-    typeof document !== "undefined" && document.documentElement.dataset.theme === "dark",
-  );
+  const { dark, toggle: togglePaper } = usePaperTheme();
   const [zoom, setZoom] = useState(1);
-  const controls = { dark, onPaperChange: () => setDark(v => !v), zoom, onZoom: kind === "pdf" ? undefined : setZoom };
+  const controls = { dark, onPaperChange: togglePaper, zoom, onZoom: kind === "pdf" ? undefined : setZoom };
   const reading = useFileReading(mount, kind, !ui.large && ui.expanded && ui.near);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);

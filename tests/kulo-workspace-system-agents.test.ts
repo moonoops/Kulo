@@ -34,7 +34,7 @@ describe("built-in workspace agents", () => {
     const [k, o, e] = await ws.listAgents();
     const main = await ws.saveAgent({ ...k, assistant: { ...first, thinkingLevel: "medium" } });
     const planner = await ws.saveAgent({ ...draft((await ws.listAgents())[1]!), thinkingLevelOverride: "low" });
-    const reviewer = await ws.saveAgent({ ...draft((await ws.listAgents())[2]!), thinkingLevelOverride: "high" });
+    const reviewer = await ws.saveAgent({ ...draft((await ws.listAgents())[2]!), enabled: true, thinkingLevelOverride: "high" });
     const custom = await ws.saveAgent({ name: "Helper", instructions: "", memory: "", assistant: { ...first, thinkingLevel: "minimal" } });
     const group = await legacyPlanTopic(hub, "Review", [planner.id, reviewer.id]);
     for (const a of [main, planner, reviewer, custom]) await sendAndWait(hub, "Hi", { topicId: a.topicId });
@@ -115,8 +115,9 @@ describe("built-in workspace agents", () => {
     const fx = await createHubFixture(twoModels);
     const { hub } = fx, { api } = await fx.startHttpServer();
     const base = "/api/collaboration/agents";
-    const [, o, e] = await hub.collaboration.listAgents();
-    for (const a of [o!, e!]) {
+    const [, o, rawEvolver] = await hub.collaboration.listAgents();
+    const e = await hub.collaboration.saveAgent({ ...draft(rawEvolver!), enabled: true });
+    for (const a of [o!, e]) {
       const t = (await hub.listTopics()).find(t => t.id === a.topicId)!;
       for (const injected of [{ instructions: "change role" }, { memory: "new rules" }, { systemRole: "kulo" },
         { assistant: { ...second, mainBrain: { clientId: "external" } } }]) {
@@ -148,19 +149,20 @@ describe("built-in workspace agents", () => {
   it("separates presentation, pinned model, inherited model and historical speaker identity", async () => {
     const { hub, scripted } = await createHubFixture(twoModels);
     const ws = hub.collaboration;
-    const [k, planner, e] = await ws.listAgents();
+    const [k, planner, rawEvolver] = await ws.listAgents();
+    const e = await ws.saveAgent({ ...draft(rawEvolver!), enabled: true });
     const topic = async (a: WorkspaceAgent) => (await hub.listTopics()).find(t => t.id === a.topicId)!;
-    await sendAndWait(hub, "旧消息", { topicId: e!.topicId });
-    const before = await topic(e!);
-    const named = await ws.saveAgent({ ...draft(e!), name: "复盘助手", avatar: "cat" });
-    expect(named).toMatchObject({ id: "evolver", revision: 2, bindingRevision: 1, topicId: before.id });
+    await sendAndWait(hub, "旧消息", { topicId: e.topicId });
+    const before = await topic(e);
+    const named = await ws.saveAgent({ ...draft(e), name: "复盘助手", avatar: "cat" });
+    expect(named).toMatchObject({ id: "evolver", revision: 3, bindingRevision: 2, topicId: before.id });
     expect((await topic(named)).assistantRevision).toEqual(before.assistantRevision);
     const pinned = await ws.saveAgent({ ...draft(planner!), assistant: first });
     expect(pinned).toMatchObject({ assistant: first, bindingRevision: 2 });
     await ws.saveAgent({ ...k, assistant: second });
     const [, stillPinned, follower] = await ws.listAgents();
     expect(stillPinned).toEqual(pinned);
-    expect(follower).toMatchObject({ bindingRevision: 2, revision: 3, topicId: before.id });
+    expect(follower).toMatchObject({ bindingRevision: 3, revision: 4, topicId: before.id });
     expect(follower!.assistant).toBeUndefined();
     expect((await topic(follower!)).assistant).toEqual(second);
     expect((await topic(pinned)).assistant).toEqual(first);
@@ -187,7 +189,8 @@ describe("built-in workspace agents", () => {
       return fauxAssistantMessage("", { stopReason: "aborted" });
     } });
     const ws = hub.collaboration;
-    const e = kind === "custom" ? await ws.saveAgent({ name: "Neon", instructions: "", memory: "" }) : (await ws.listAgents())[2]!;
+    const e = kind === "custom" ? await ws.saveAgent({ name: "Neon", instructions: "", memory: "" })
+      : await ws.saveAgent({ ...draft((await ws.listAgents())[2]!), enabled: true });
     const topicId = e.topicId;
     const send = (text: string) => hub.sendUserMessage(text, { topicId, requestId: randomUUID() });
     await sendAndWait(hub, "历史问题", { topicId });
@@ -196,7 +199,7 @@ describe("built-in workspace agents", () => {
     await send("等待执行");
     const off = await ws.saveAgent({ ...draft(e), enabled: false });
     expect(off).toMatchObject({ enabled: false, topicId });
-    if (kind === "evolver") expect(off.bindingRevision).toBe(2);
+    if (kind === "evolver") expect(off.bindingRevision).toBe(3);
     await waitFor(async () => !(await hub.getTopicView(topicId)).live.busy, 5000);
     expect((await hub.getTopicView(topicId)).messages.some(m => m.text === "正常答复")).toBe(true);
     expect((await hub.listTopics()).find(t => t.id === topicId)?.collaboration?.enabled).toBe(false);
@@ -205,7 +208,7 @@ describe("built-in workspace agents", () => {
     await expect(hub.patchTopic(topicId, { pinned: true })).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     const on = await ws.saveAgent({ ...draft(off), enabled: true });
     expect(on).toMatchObject({ enabled: true, topicId });
-    if (kind === "evolver") expect(on.bindingRevision).toBe(3);
+    if (kind === "evolver") expect(on.bindingRevision).toBe(4);
     await expect(hub.retryTurn(topicId, randomUUID())).rejects.toMatchObject({ code: "topic_assistant_changed" });
     await sendAndWait(hub, "恢复后主动提问", { topicId });
     expect(calls).toBe(3);
@@ -267,7 +270,7 @@ describe("built-in workspace agents", () => {
 
   it("closes existing side questions and calls and blocks new ones while disabled", async () => {
     const { hub } = await createHubFixture();
-    const e = (await hub.collaboration.listAgents())[2]!;
+    const e = await hub.collaboration.saveAgent({ ...draft((await hub.collaboration.listAgents())[2]!), enabled: true });
     const topicId = e.topicId;
     const side = await hub.sideQuestions.createSideQuestion(topicId);
     await hub.voice.configure({
@@ -288,7 +291,7 @@ describe("built-in workspace agents", () => {
 
   it("does not contact the model for a late durable submission after shutdown", async () => {
     const { hub, scripted } = await createHubFixture();
-    const e = (await hub.collaboration.listAgents())[2]!;
+    const e = await hub.collaboration.saveAgent({ ...draft((await hub.collaboration.listAgents())[2]!), enabled: true });
     const direct = (await hub.listTopics()).find(t => t.id === e.topicId)!;
     const conv = (await hub.harness.conversation(direct.conversationId as ConversationId, BG))!;
     await hub.collaboration.saveAgent({ ...draft(e), enabled: false });
@@ -301,6 +304,7 @@ describe("built-in workspace agents", () => {
     const { hub } = await createHubFixture();
     const ws = hub.collaboration;
     const current = async () => (await ws.listAgents())[2]!;
+    await ws.saveAgent({ ...draft(await current()), enabled: true });
     const topicId = (await current()).topicId;
     const preferences = async () => (await hub.harness.snapshot(KuloStateDoc, BG))?.workspaceMemory?.entries
       .filter(e => e.owner === "evolver").map(e => e.text);
@@ -308,7 +312,7 @@ describe("built-in workspace agents", () => {
     const remembered = await preferences();
     expect(remembered?.[0]).toContain("写报告用中文");
     const e = await current();
-    expect(e).toMatchObject({ memory: "", instructions: "", bindingRevision: 1 });
+    expect(e).toMatchObject({ memory: "", instructions: "", bindingRevision: 2 });
     const off = await ws.saveAgent({ ...draft(e), enabled: false });
     expect(await preferences()).toEqual(remembered);
     await expect(sendAndWait(hub, "告诉 Evolver，以后写报告改用英文。", { topicId: "root" }))
@@ -329,14 +333,15 @@ describe("built-in workspace agents", () => {
       return "完成";
     } });
     const ws = hub.collaboration;
-    const [main, , e] = await ws.listAgents();
-    const members = [main!.id, e!.id];
-    const group = await ws.saveTopic({ title: "群聊", members, adminId: e!.id });
+    const [main, , rawEvolver] = await ws.listAgents();
+    const e = await ws.saveAgent({ ...draft(rawEvolver!), enabled: true });
+    const members = [main!.id, e.id];
+    const group = await ws.saveTopic({ title: "群聊", members, adminId: e.id });
     const topicId = group.id;
     const text = "@Kulo @Evolver 依次答一次";
-    await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...picked(text, main!, e!) });
+    await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...picked(text, main!, e) });
     await entered.promise;
-    const off = await ws.saveAgent({ ...draft(e!), enabled: false });
+    const off = await ws.saveAgent({ ...draft(e), enabled: false });
     release.resolve();
     const groupView = await waitForTopicSettled(hub, topicId);
     expect(groupView.messages.filter(m => m.role === "assistant").map(m => m.author?.id)).toEqual([main!.id]);
@@ -356,7 +361,8 @@ describe("built-in workspace agents", () => {
   it("shows each speaker only its current tools and fixed instructions in live model requests", async () => {
     const { hub, scripted } = await createHubFixture();
     const ws = hub.collaboration;
-    const [, planner, evolver] = await ws.listAgents();
+    const [, planner, rawEvolver] = await ws.listAgents();
+    const evolver = await ws.saveAgent({ ...draft(rawEvolver!), enabled: true });
     const custom = await ws.saveAgent({ name: "Helper", instructions: "custom-direct", memory: "" });
     const group = await legacyPlanTopic(hub, "Project", [custom.id, planner!.id, evolver!.id]);
     const ask = async (topicId: string, text = "你好", selected?: WorkspaceAgent) => {
@@ -419,7 +425,7 @@ describe("built-in workspace agents", () => {
     const list = await ws.listAgents();
     expect(list.slice(3)).toEqual(people);
     expect(list[1]).toMatchObject({ id: "orchestrator", name: "Orchestrator 3", assistant: second });
-    expect(list[2]).toMatchObject({ id: "evolver", name: "Evolver 2" });
+    expect(list[2]).toMatchObject({ id: "evolver", name: "Evolver 2", avatar: "programmer", enabled: false });
     const st = (await hub.harness.snapshot(KuloStateDoc, BG))!;
     const cfg = (await hub.harness.snapshot(KuloSettingsDoc, BG))!;
     expect(st.topics![list[1]!.topicId]?.assistant).toEqual(second);
@@ -427,10 +433,10 @@ describe("built-in workspace agents", () => {
     expect(workspaceCandidates(st, st.topics!.root!.conversationId, cfg).map(a => a.id)).toEqual(people.map(a => a.id));
     expect(Object.values(st.topics!).filter(t => t.collaboration?.kind === "direct")).toHaveLength(5);
     const renamed = await ws.saveAgent({ ...draft(list[1]!), name: "计划", avatar: "cat" });
-    const disabled = await ws.saveAgent({ ...draft(list[2]!), enabled: false });
+    const enabledEvolver = await ws.saveAgent({ ...draft(list[2]!), enabled: true });
     await upgraded.close();
     const next = await restart();
-    expect(await next.hub.collaboration.listAgents()).toEqual([list[0], renamed, disabled, ...people]);
+    expect(await next.hub.collaboration.listAgents()).toEqual([list[0], renamed, enabledEvolver, ...people]);
     expect((await next.hub.listTopics()).filter(t => t.collaboration?.kind === "direct")).toHaveLength(5);
     const history = (await next.hub.getTopicView(people[0]!.topicId)).messages;
     expect(history.some(m => m.text === "旧成员历史消息")).toBe(true);
@@ -445,10 +451,16 @@ describe("built-in workspace agents", () => {
     expect(agents.map(a => a.systemRole)).toEqual(agents.map(a => a.id));
     const state = (await hub.harness.snapshot(KuloStateDoc, BG))!;
     for (const a of agents) {
-      expect(state.workspaceAgents?.[a.id]).toMatchObject({ id: a.id, systemRole: a.id, enabled: true, topicId: a.topicId });
+      expect(state.workspaceAgents?.[a.id]).toMatchObject({
+        id: a.id, systemRole: a.id, enabled: a.id !== "evolver", topicId: a.topicId,
+        ...(a.id === "evolver" ? { avatar: "programmer" } : {}),
+      });
       if (a.id === "kulo") continue;
       expect(a.assistant).toBeUndefined();
-      expect(state.topics![a.topicId]?.collaboration).toMatchObject({ kind: "direct", members: [a.id] });
+      expect(state.topics![a.topicId]?.collaboration).toMatchObject({
+        kind: "direct", members: [a.id], enabled: a.id !== "evolver",
+        ...(a.id === "evolver" ? { avatar: "programmer" } : {}),
+      });
     }
     const topics = await hub.listTopics();
     await hub.collaboration.ensureSystemAgents();
@@ -457,5 +469,10 @@ describe("built-in workspace agents", () => {
     const next = await createHubFixture({ config: { stateDir, identityDir, localEnvRoot } });
     expect(await next.hub.collaboration.listAgents()).toEqual(agents);
     expect(await next.hub.listTopics()).toEqual(topics);
+    // Existing installations keep their Evolver enabled state and avatar across restarts.
+    const existing = await next.hub.collaboration.saveAgent({ ...draft(agents[2]!), enabled: true, avatar: "mini-astro" });
+    await next.close();
+    const reopened = await createHubFixture({ config: { stateDir, identityDir, localEnvRoot } });
+    expect((await reopened.hub.collaboration.listAgents())[2]).toEqual(existing);
   });
 });

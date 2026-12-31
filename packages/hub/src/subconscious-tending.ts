@@ -101,7 +101,7 @@ export function assessSourceCoverage(input: SourceCoverageInput, asstDoc?: Reado
     return compact({ sourceApp: src, coverage: "unavailable" as SignalCoverage, watermark: input.watermark, coverageGapNote: `来源 ${src} 当前不可用（${detail}），无法核实对方回复或用户外部处理状态。` });
   }
   if (!isInternal) {
-    if ((isSpark && input.hasFullOutboxProof !== true) || input.driverId === "macos-notifications" || input.fidelity === "notification" || input.gapDetected === true || input.explicitCoverage === "partial" || input.larkDiagnostics?.status === "partial" || input.larkDiagnostics?.status === "missing_scope" || input.larkDiagnostics?.coverage === "partial") {
+    if ((isSpark && input.hasFullOutboxProof !== true) || input.driverId === "macos-notifications" || input.driverId === "android-notifications" || input.fidelity === "notification" || input.gapDetected === true || input.explicitCoverage === "partial" || input.larkDiagnostics?.status === "partial" || input.larkDiagnostics?.status === "missing_scope" || input.larkDiagnostics?.coverage === "partial") {
       const reason = isSpark && input.hasFullOutboxProof !== true ? "Spark 缺少全量发件箱证明，未见发件记录不代表用户未发送或对方未回复" : input.larkDiagnostics?.missingScopes?.length ? `缺少授权范围（${input.larkDiagnostics.missingScopes.join(",")}）` : input.gapDetected ? "增量事件流存在缺口" : "仅具备通知级或部分视野覆盖";
       return compact({ sourceApp: src, coverage: "partial" as SignalCoverage, watermark: input.watermark, coverageGapNote: `来源 ${src} 信号覆盖不全（${reason}），结论存在盲区。` });
     }

@@ -1033,3 +1033,27 @@ it("discards cached bodies immediately if a REST page discovers bulk redaction f
     eq(ren().messages, [msg(4)]);
   } finally { get.mockRestore(); }
 });
+
+it("advances historyCursor across chained loadEarlierMessages calls and invokes beforeCommit", async () => {
+  const ws = await mount();
+  ws.rx(vs(0, "root", { ...clock(1, 1), messages: [msg(10)], historyBefore: 10 }));
+  expect(ren().historyCursor).toBe(10);
+  expect(ren().canLoadHistory).toBe(true);
+  const events: string[] = [];
+  const get = vi.spyOn(kuloRest, "getTopicHistory")
+    .mockResolvedValueOnce({ ...clock(1, 1), messages: [], hasMore: true, beforeEntryId: 5 })
+    .mockResolvedValueOnce({ ...clock(1, 1), messages: [msg(2)], hasMore: false });
+  try {
+    const staleLoad = ren().loadEarlierMessages;
+    await staleLoad({ beforeCommit: () => events.push("commit-1") });
+    expect(ren().historyCursor).toBe(5);
+    expect(ren().canLoadHistory).toBe(true);
+    // Calling the previously captured closure must still read the latest cursor (5), not stale 10.
+    await staleLoad({ beforeCommit: () => events.push("commit-2") });
+    expect(get.mock.calls).toEqual([["root", 10], ["root", 5]]);
+    expect(events).toEqual(["commit-1", "commit-2"]);
+    expect(ren().historyCursor).toBeUndefined();
+    expect(ren().canLoadHistory).toBe(false);
+    eq(ren().messages, [msg(2), msg(10)]);
+  } finally { get.mockRestore(); }
+});

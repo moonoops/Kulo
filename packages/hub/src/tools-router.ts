@@ -29,7 +29,8 @@ import {
   queryAuthorizedAgenda, scheduleAuthorizedCheckBack, WorkContinuityDoc,
 } from "./work-continuity.js";
 import { workspaceAssignmentRules } from "./workspace-assignment.js";
-import { workspaceActor, workspaceCandidates } from "./workspace-executor.js";
+import { workspaceTopic } from "./workspace-context.js";
+import { memberExecutionProfile, workspaceActor, workspaceCandidates, workspaceSelection } from "./workspace-executor.js";
 import { createWorkspaceWatchTool } from "./workspace-watch.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
@@ -55,7 +56,12 @@ export type MemberSettings = Parameters<typeof workspaceCandidates>[2];
 // instructions, private notes and account bindings out of the tool response.
 export function workspaceDispatchOptions(st: Readonly<KuloDurableState> | undefined, cid: number, settings: MemberSettings) {
   if (!st || workspaceActor(st, cid) !== "kulo") return;
-  return { members: workspaceCandidates(st, cid, settings), rules: workspaceAssignmentRules(st, cid) };
+  const self = workspaceSelection(st, settings, "kulo", workspaceTopic(st, cid)?.collaboration);
+  return {
+    self: memberExecutionProfile(self, settings),
+    members: workspaceCandidates(st, cid, settings),
+    rules: workspaceAssignmentRules(st, cid),
+  };
 }
 
 export interface DispatchTicketParams {
@@ -254,27 +260,27 @@ export function createOrchestratorToolsExtension(
   });
 
   const dispatchParameters = toolObj({
-    command_id: reqStr("Idempotency key."), title: reqStr("Short title (3-6 words)."),
-    user_summary: optStr("One-line summary."), goal: reqStr(KULO_DISPATCH_GOAL_DESCRIPTION),
-    scope: reqStr("Allowed files/modules and exclusions."), acceptance: optStr("Verification criteria."),
-    assignment: optStr("Extra instructions."), context_summary: optStr("Redacted task context."),
-    attachment_ids: opt(arr(str(), { maxItems: 16, description: "Attachment IDs." })),
-    workspace_mode: optEnum(["direct", "staged", "read_only"] as const, { description: "'direct', 'staged', or 'read_only'." }),
-    target_scope: optEnum(["hub_local", "sender_device"] as const, { description: "'hub_local' or 'sender_device'." }),
+    command_id: reqStr("Idempotency key."), title: reqStr("3–6 words."),
+    user_summary: optStr("One line."), goal: reqStr(KULO_DISPATCH_GOAL_DESCRIPTION),
+    scope: reqStr("Allowed files and exclusions."), acceptance: optStr(),
+    assignment: optStr(), context_summary: optStr("Redacted context."),
+    attachment_ids: opt(arr(str(), { maxItems: 16 })),
+    workspace_mode: optEnum(["direct", "staged", "read_only"] as const),
+    target_scope: optEnum(["hub_local", "sender_device"] as const),
     execute_at: opt(str({ minLength: 1, description: KULO_DISPATCH_EXECUTE_AT_DESCRIPTION })),
     repeat_every_seconds: opt(int({ minimum: 1, description: KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION })),
     preference_ids: optStrArr("Required preferences for scheduled tasks only."),
-    member_id: opt(str({ minLength: 1, maxLength: 200, description: "Kulo only. Use exact id from kulo_status(action='members'). Omit for self." })),
-    assignment_versions: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { maxItems: 64, description: "Kulo only. Include applicable rule versions from members." })),
-    task_kind: optEnum(P.AGENT_TASK_KINDS, { description: "Task kind." }), env_id: optStr("Target device ID."),
-    execution_domain: optEnum(["computer", "android"] as const, { description: "'computer' or 'android'." }),
-    source_request_id: optStr("Source requestId."),
-    android_device_ids: opt(arr(str(), { maxItems: 8, description: "Android device IDs." })),
-    project_id: optStr("Directory grant ID."), connection_ids: optStrArr("Connection IDs."),
-    inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Inline wait ms (0-30000)." })),
-    supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }), { description: "Replaced tickets." })),
-    board_id: optStr("TaskBoard ID."), board_title: optStr("New TaskBoard title."),
-    review_ticket_id: optStr("Ticket ID to review."), inherit_browser_session: optBool("Inherit chat browser session."),
+    member_id: opt(str({ minLength: 1, maxLength: 200, description: "Omit for self." })),
+    assignment_versions: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { maxItems: 64 })),
+    task_kind: optEnum(P.AGENT_TASK_KINDS), env_id: optStr("Target device ID."),
+    execution_domain: optEnum(["computer", "android"] as const),
+    source_request_id: optStr("Multi-device only."),
+    android_device_ids: opt(arr(str(), { maxItems: 8 })),
+    project_id: optStr("Directory grant ID."), connection_ids: optStrArr(),
+    inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Built-in self only. Others run async." })),
+    supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }))),
+    board_id: optStr(), board_title: optStr("New board."),
+    review_ticket_id: optStr(), inherit_browser_session: optBool(),
   });
   const dispatchValidator = compile(dispatchParameters);
   const dispatchTool = defineTool({
@@ -329,7 +335,7 @@ export function createOrchestratorToolsExtension(
       "Update existing work or answer a blocker. Pass changed scope and limits, omit unrelated chat. "
       + "A receipt confirms acceptance only. Blocked or settled work may resume. Check progress with kulo_status. Use kulo_stop to cancel.",
     parameters: toolObj({
-      command_id: reqStr("Idempotency key."), ticket_id: reqStr("Ticket ID."),
+      command_id: reqStr("Idempotency key."), ticket_id: reqStr(),
       text: reqStr("Follow-up direction or blocker answer."),
       interrupt: optBool("Interrupt running external Agent turn."),
     }),
@@ -340,7 +346,7 @@ export function createOrchestratorToolsExtension(
 
   const stopTool = defineTool({
     name: "kulo_stop", description: KULO_STOP_DESCRIPTION,
-    parameters: toolObj({ ticket_id: reqStr("Ticket ID."), reason: optStr("Short reason.") }),
+    parameters: toolObj({ ticket_id: reqStr(), reason: optStr() }),
     execute: async (a, api, ctx) => cardRes(await ctl.stopTicket(
       a.ticket_id, a.reason, ctx, undefined,
       { conversationId: Number(api.conversationId), toolTaskId: Number(api.taskId) },
@@ -370,8 +376,8 @@ export function createOrchestratorToolsExtension(
       "conversation 按本聊原消息查各次尝试的制品、模型和发表(1–20)，environment 查当前运行环境、启动后交付、记忆和工具，members 查成员分工，agenda 查日程。默认返回时间、时区、任务、槽位和节点，详情用 kulo_inspect。",
     parameters: toolObj({
       action: optEnum(["status", "members", "agenda", "conversation", "environment"] as const),
-      include_closed: optBool("含已结束项"),
-      limit: optNum("任务数 1–50，默认 15"),
+      include_closed: optBool("status/agenda 含已结束项"),
+      limit: optNum("status 任务数 1–50（默认 15），conversation 仅接受整数 limit 1–20，environment 只传 action"),
     }),
     execute: async (a, api, ctx) => {
       if (a.action === "environment") {
@@ -714,7 +720,7 @@ export function createOrchestratorToolsExtension(
       candidate_key: optStr("Proactive why candidateKey."), delivery_key: optStr("Proactive deliveryKey."),
       publication_ref: optStr("Proactive publicationRef."),
       authorized_sources: optStrArr("Authorized sources for create_wave_plan."),
-      waves_json: optStr("JSON array of wave definitions for create_wave_plan."),
+      waves_json: optStr("JSON-encoded array string of wave definitions for create_wave_plan."),
       wave_id: optStr("Wave ID for advance_wave_step."), step_id: optStr("Step ID for advance_wave_step."),
       fallback_source: optStr("Authorized fallback source for advance_wave_step."),
       external_effect_key: optStr("External effect key for advance_wave_step."),

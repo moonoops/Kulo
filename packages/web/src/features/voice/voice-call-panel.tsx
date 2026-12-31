@@ -180,6 +180,9 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
         <span role="status" aria-atomic="true">{status}</span>
         {video?.stream && cost && <span className="tabular-nums">{cost}</span>}
       </div>}
+      {!ended && call.notice && call.live?.notice !== call.notice && (
+        <p role="status" className="m-0 max-w-full text-center text-xs text-muted [overflow-wrap:anywhere]">{call.notice}</p>
+      )}
       {error && <p className="scrollbar m-0 max-h-[5.5rem] max-w-full overflow-y-auto text-center text-xs text-danger [overflow-wrap:anywhere]" role="alert">{error}</p>}
       <div className="kulo-voice-call-controls" data-video={video?.camera || video?.screen || undefined} role="group" aria-label={ended ? tr("通话恢复", "Call recovery") : tr("通话控制", "Call controls")}>
         {ended ? (

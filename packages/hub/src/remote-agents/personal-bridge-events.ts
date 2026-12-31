@@ -709,6 +709,44 @@ export function buildAccountWebhookRequest(
   return { headers, body };
 }
 
+export async function deliverAccountWebhookWithRetry(opts: {
+  url: string;
+  signingSecret?: string;
+  input: BridgeEventDeliveryPayloadInput;
+  now: () => number;
+  baseFetch?: typeof fetch;
+  allowPrivateNetwork?: boolean;
+  redact: (text: string) => string;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  let lastMessage = "";
+  for (let attempt = 0; attempt <= DELIVERY_RETRY_DELAYS_MS.length; attempt += 1) {
+    const { headers, body } = buildAccountWebhookRequest(
+      { ...opts.input, now: attempt === 0 ? opts.input.now : opts.now() },
+      opts.signingSecret,
+    );
+    try {
+      const res = await hubFetch(opts.url, {
+        method: "POST",
+        headers,
+        body,
+        redirect: "error",
+        timeoutMs: 12_000,
+        baseFetch: opts.baseFetch,
+        policy: remoteUrlPolicy(opts.allowPrivateNetwork),
+        redact: opts.redact,
+      });
+      if (res.ok) return { ok: true };
+      lastMessage = `Webhook delivery returned HTTP ${res.status}`;
+      if (res.status === 413 || (res.status >= 400 && res.status < 500 && res.status !== 429)) break;
+    } catch (err) {
+      lastMessage = opts.redact(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    }
+    const delayMs = DELIVERY_RETRY_DELAYS_MS[attempt];
+    if (delayMs !== undefined) await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return { ok: false, error: lastMessage.slice(0, 300) };
+}
+
 export function parseAndVerifyProviderWebhook(opts: {
   provider: string;
   secret: string;

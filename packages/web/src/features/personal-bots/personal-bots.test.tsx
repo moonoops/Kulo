@@ -1,8 +1,16 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type * as P from "@kulo/protocol";
-import { PersonalBotAvatar } from "./personal-bot-avatar";
-import { PERSONAL_BOT_CATALOG, personalBotDeliveryModeLabel } from "./personal-bot-catalog";
+import {
+  DEFAULT_PERSONAL_BOT_AVATARS,
+  PERSONAL_BOT_VENDOR_LABELS,
+  PersonalBotAvatar,
+} from "./personal-bot-avatar";
+import {
+  buildPersonalBotWakeupPrompt,
+  PERSONAL_BOT_CATALOG,
+  personalBotDeliveryModeLabel,
+} from "./personal-bot-catalog";
 import { PersonalBotChatView } from "./personal-bot-chat";
 import { AgentNavigation } from "../topics/topic-navigation";
 import { PersonalBotsModule } from "./personal-bots-settings";
@@ -102,8 +110,29 @@ describe("Third-party Personal Agents UI", () => {
     expect(html).toContain('aria-current="page"');
     expect(html).toContain("kulo-navigation-row");
     expect(html).toContain("kulo-personal-bot-select");
+    expect(html).toContain('data-has-vendor="true"');
+    expect(html).toContain('data-vendor="dots"');
+    expect(html).toContain('aria-label="OpenAI Dots"');
     expect(html).toContain("设置 我的 Dots 的图标和名称");
     expect(html).not.toContain("button--secondary");
+
+    const allFourHtml = renderToStaticMarkup(
+      <AgentNavigation {...nav}
+        bots={[
+          { accountId: "dots", agentKind: "dots", label: "Dots", enabled: true, hasToken: true, hasWebhook: false, privacyTier: "public_safe", connected: true, createdAt: 1, updatedAt: 1 },
+          { accountId: "muse", agentKind: "muse", label: "Muse", enabled: true, hasToken: true, hasWebhook: false, privacyTier: "public_safe", connected: true, createdAt: 2, updatedAt: 2 },
+          { accountId: "grok-bot", agentKind: "grok-bot", label: "Grok", enabled: true, hasToken: true, hasWebhook: false, privacyTier: "public_safe", connected: true, createdAt: 3, updatedAt: 3 },
+          { accountId: "gemini-agent", agentKind: "gemini-agent", label: "Gemini", enabled: true, hasToken: true, hasWebhook: false, privacyTier: "public_safe", connected: true, createdAt: 4, updatedAt: 4 },
+        ]}
+        selectedBotId={null}
+        onSelectBot={() => {}}
+      />,
+    );
+    for (const [kind, avatarId] of Object.entries(DEFAULT_PERSONAL_BOT_AVATARS) as [P.PersonalExternalAgentKind, string][]) {
+      expect(allFourHtml).toContain(`data-vendor="${kind}"`);
+      expect(allFourHtml).toContain(`aria-label="${PERSONAL_BOT_VENDOR_LABELS[kind]}"`);
+      expect(allFourHtml).toContain(`/mascots/animals/${avatarId}.webp`);
+    }
 
     const imgAvatarHtml = renderToStaticMarkup(
       <PersonalBotAvatar kind="dots" name="我的 Dots" avatarUrl="/api/uploads/att_avatar1" size={24} />,
@@ -212,5 +241,139 @@ describe("Third-party Personal Agents UI", () => {
     expect(populatedChatHtml).toContain("转交 Kulo");
     expect(populatedChatHtml).not.toContain("kulo-personal-bot-chat-bubble");
     expect(populatedChatHtml).not.toContain("kulo-personal-bot-composer");
+  });
+
+  it("renders disabled composer for receive-only Gemini Agent, SDK attachments for Muse, and Grok Webhook errors", () => {
+    const geminiBot: P.PersonalBridgeAccountView = {
+      accountId: "gemini-agent",
+      agentKind: "gemini-agent",
+      label: "Spark 晨报",
+      displayName: "Spark 晨报",
+      enabled: true,
+      hasToken: true,
+      hasWebhook: false,
+      deliveryMode: "receive_only",
+      privacyTier: "public_safe",
+      connected: true,
+      unreadCount: 1,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const museBot: P.PersonalBridgeAccountView = {
+      accountId: "muse",
+      agentKind: "muse",
+      label: "我的 Muse",
+      displayName: "我的 Muse",
+      enabled: true,
+      hasToken: true,
+      hasWebhook: false,
+      hasMuseSdk: true,
+      museSdkNodeId: "node-muse-1",
+      deliveryMode: "push_sdk",
+      lastPushError: "Muse 设备令牌已失效",
+      privacyTier: "public_safe",
+      connected: true,
+      unreadCount: 0,
+      createdAt: 2,
+      updatedAt: 3,
+    };
+    const grokBot: P.PersonalBridgeAccountView = {
+      accountId: "grok-bot",
+      agentKind: "grok-bot",
+      label: "我的 Grok",
+      displayName: "我的 Grok",
+      enabled: true,
+      hasToken: true,
+      hasWebhook: true,
+      webhookUrl: "https://grok.com/webhook/demo",
+      deliveryMode: "push_webhook",
+      lastPushError: "Webhook delivery returned HTTP 401",
+      privacyTier: "public_safe",
+      connected: true,
+      unreadCount: 0,
+      createdAt: 3,
+      updatedAt: 4,
+    };
+
+    expect(personalBotDeliveryModeLabel(geminiBot)).toBe("仅接收");
+    expect(personalBotDeliveryModeLabel(museBot)).toBe("SDK 实时推送");
+    expect(personalBotDeliveryModeLabel(grokBot)).toBe("实时推送");
+    expect(buildPersonalBotWakeupPrompt("gemini-agent", "Spark 晨报")).toBeUndefined();
+    expect(buildPersonalBotWakeupPrompt("muse", "我的 Muse")).toBeUndefined();
+    const grokPrompt = buildPersonalBotWakeupPrompt("grok-bot", "我的 Grok");
+    expect(grokPrompt).toContain("Webhook");
+    expect(grokPrompt).toContain("whsec_");
+    expect(grokPrompt).not.toContain("每 5 分钟");
+
+    const geminiEmptyHtml = renderToStaticMarkup(
+      <PersonalBotChatView
+        bot={geminiBot}
+        connected
+        initialMessages={[]}
+        onMarkRead={() => {}}
+        onOpenSettings={() => {}}
+        onHandOffToKulo={() => {}}
+      />,
+    );
+    expect(geminiEmptyHtml).toContain("等待接收 Spark 晨报 的消息");
+    expect(geminiEmptyHtml).toContain("kulo-composer-input");
+    expect(geminiEmptyHtml).toContain('data-disabled="true"');
+    expect(geminiEmptyHtml).toContain("暂不支持向 Spark 晨报 发送消息");
+    expect(geminiEmptyHtml).toMatch(/<textarea[^>]*disabled=""/);
+
+    const geminiPopulatedHtml = renderToStaticMarkup(
+      <PersonalBotChatView
+        bot={geminiBot}
+        connected
+        initialMessages={[
+          {
+            id: "g1",
+            accountId: "gemini-agent",
+            direction: "bot",
+            title: "晨报",
+            text: "今天有 2 场会议。",
+            status: "replied",
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_000_000,
+          },
+        ]}
+        onMarkRead={() => {}}
+        onOpenSettings={() => {}}
+        onHandOffToKulo={() => {}}
+      />,
+    );
+    expect(geminiPopulatedHtml).toContain("今天有 2 场会议。");
+    expect(geminiPopulatedHtml).toContain("转交 Kulo");
+    expect(geminiPopulatedHtml).toContain('data-disabled="true"');
+
+    const museHtml = renderToStaticMarkup(
+      <PersonalBotChatView
+        bot={museBot}
+        connected
+        initialMessages={[]}
+        onMarkRead={() => {}}
+        onOpenSettings={() => {}}
+        onHandOffToKulo={() => {}}
+      />,
+    );
+    expect(museHtml).toContain("实时推送失败");
+    expect(museHtml).toContain("Muse 设备令牌已失效");
+    expect(museHtml).toContain("检查 SDK 配置");
+    expect(museHtml).toContain('accept="image/jpeg,image/png,image/gif,image/webp"');
+
+    const grokErrorHtml = renderToStaticMarkup(
+      <PersonalBotChatView
+        bot={grokBot}
+        connected
+        initialMessages={[]}
+        onMarkRead={() => {}}
+        onOpenSettings={() => {}}
+        onHandOffToKulo={() => {}}
+      />,
+    );
+    expect(grokErrorHtml).toContain("实时推送失败");
+    expect(grokErrorHtml).toContain("Webhook delivery returned HTTP 401");
+    expect(grokErrorHtml).toContain("检查 Webhook");
+    expect(grokErrorHtml).toContain("kulo-composer-input");
   });
 });

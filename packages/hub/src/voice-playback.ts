@@ -21,10 +21,16 @@ export class VoicePlaybackLedger {
   offer(byteLength: number, sampleRate: number): string | undefined {
     if (!Number.isSafeInteger(byteLength) || byteLength <= 0 || byteLength % PCM16_MONO_BYTES_PER_SAMPLE ||
         !Number.isSafeInteger(sampleRate) || sampleRate <= 0) return undefined;
+    return this.offerDuration((byteLength * 1000) / (sampleRate * PCM16_MONO_BYTES_PER_SAMPLE));
+  }
+
+  // Register an outbound audio frame by explicit duration (e.g. binary Opus 20ms frame).
+  offerDuration(durationMs: number, customId?: string): string | undefined {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return undefined;
     const startMs = this.outputMs;
-    const endMs = startMs + (byteLength * 1000) / (sampleRate * PCM16_MONO_BYTES_PER_SAMPLE);
+    const endMs = startMs + durationMs;
     this.outputMs = endMs;
-    const id = randomUUID();
+    const id = customId || randomUUID();
     this.pending.set(id, { startMs, endMs });
     if (this.pending.size > MAX_PENDING_CHUNKS) this.pending.delete(this.pending.keys().next().value!);
     return id;

@@ -225,23 +225,6 @@ function requirePresentationPeer(c: HubHttpRouteContext, android = false) {
   return a.principalId;
 }
 
-async function reviewAndroidNotification(c: HubHttpRouteContext, body: Record<string, unknown>) {
-  c.res.setHeader("Cache-Control", "no-store");
-  const device = requirePresentationPeer(c, true);
-  const { decisionId, stage } = body;
-  if (typeof decisionId !== "string" || !/^notification-[a-f0-9]{64}$/.test(decisionId) ||
-      (stage !== "replacement" && stage !== "reminder")) {
-    throw new KuloHttpError(400, "invalid_quiet_notification", "通知标识或提醒类型无效。");
-  }
-  const { androidNotifications, quietDelivery } = c.hub._rt;
-  const alert = androidNotifications.reviewAlert(device, decisionId, stage);
-  if (!alert) return {};
-  const permit = await quietDelivery.prepareDeviceAlert(alert);
-  if (!permit?.eventId || !await permit.recheck()) return {};
-  requirePresentationPeer(c, true);
-  return { eventId: permit.eventId };
-}
-
 async function confirmApplePresentation(c: HubHttpRouteContext, body: Record<string, unknown>) {
   c.res.setHeader("Cache-Control", "no-store");
   const principalId = requirePresentationPeer(c);
@@ -257,9 +240,6 @@ async function confirmApplePresentation(c: HubHttpRouteContext, body: Record<str
 }
 
 const router = createHubRouter<HubHttpRouteContext>([
-  ["POST", "/api/quiet-hours/android-review", c => reviewAndroidNotification(c, c.body), {
-    keys: ["decisionId", "stage"], maxBytes: 1024,
-  }],
   ["POST", "/api/quiet-hours/presentation", c => confirmApplePresentation(c, c.body), {
     keys: ["notificationId", "topicId"], maxBytes: 2048,
   }],

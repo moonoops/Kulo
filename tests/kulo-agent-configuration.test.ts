@@ -807,12 +807,12 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
       }
     }
 
-    const baseGrants = ["device", "observe", "control", "apps"];
+    const baseGrants = ["observe", "control", "apps"];
     const hr = Object.keys(ANDROID_HIGH_RISK_PERMISSIONS);
     hasNone(sNames("android-worker", { androidTargets: [makeAndroid("phone-1", baseGrants)] }), hr);
-    hasAll(sNames("android-worker", { androidTargets: [makeAndroid("phone-1", [...baseGrants, "memoryRead", "memoryWrite", "nfcEmulation"])] }), hr);
+    hasAll(sNames("android-worker", { androidTargets: [makeAndroid("phone-1", [...baseGrants, "shell"])] }), hr);
     const tier = (n: string, ro: boolean) => TOOL_SURFACE_BY_NAME.get(n)!.tierFor(surf("android-worker", { readOnly: ro }));
-    eq([tier("android_open", false), tier("android_open", true), tier("android_apps", true)], ["resident", "deferred", "resident"]);
+    eq([tier("android_open", false), tier("android_open", true), tier("android_screen", true)], ["resident", "deferred", "resident"]);
 
     const fetchPage = vi.fn(async (url: string) => ({ url, title: "Spec", content: "Public spec body", truncated: false, sources: [{ id: "s1", title: "Spec", url }] }));
     const wf = createWebFetchTool(() => ({ fetch: fetchPage }) as never);
@@ -939,7 +939,10 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
       eq([...(schema.properties?.action?.enum ?? [])].sort(), ["list_devices", ...actions].sort());
       eq(schema.properties?.args_json?.type, "string");
     }
-    for (const action of ["list_devices", ...actions]) ok(validateMainBrainToolArguments("kulo_android", { action, args_json: "{}" }));
+    ok(validateMainBrainToolArguments("kulo_android", { action: "list_devices" }));
+    ok(validateMainBrainToolArguments("kulo_android", { action: "screen", args_json: "{}" }));
+    ok(validateMainBrainToolArguments("kulo_android", { action: "tap", ref: "screen1:2" }));
+    no(validateMainBrainToolArguments("kulo_android", { action: "tap", args_json: "{}" }));
     no(validateMainBrainToolArguments("kulo_android", { action: "android_screen" }),
       validateMainBrainToolArguments("kulo_android", { action: "screen", args_json: "[]" }));
   });

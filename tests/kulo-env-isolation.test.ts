@@ -974,10 +974,10 @@ describe("project grants, daemon & native Env", () => {
     mo(pDesc(), { id: PH, online: true, platform: "ios", executionKind: NAT, capabilities: [] });
     await rej(mgr.requestAndroid(PH, {
       version: 1, hubId: "h1", deviceId: PH, ticketId: "T-1", conversationId: 1,
-      runEpoch: 1, operationId: "op-ios", action: "system_info", args: {}, deadline: Date.now() + 5_000,
+      runEpoch: 1, operationId: "op-ios", action: "capabilities", args: {}, deadline: Date.now() + 5_000,
     }), "native Android device");
     const cStatus = closedCode(ios.ws);
-    ios.send({ type: "env.android_status", status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["device"], capabilities: [] } });
+    ios.send({ type: "env.android_status", status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["observe"], capabilities: [] } });
     is(await cStatus, 4002);
     const leg = await f.connect({ envId: DK, token: "desk-tok", platform: process.platform, name: "Legacy", rootDir: root, executionKind: undefined, capabilities: [] });
     eq([dDesc()?.executionKind, dDesc()?.capabilities, mgr.pickDefaultEnvId()], ["pi-env", ["fs", "bash"], DK]);

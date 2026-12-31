@@ -181,7 +181,7 @@ describe("Conversation publication evidence", () => {
     vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
     await hub.ambientModel.configure({ mode: "off" });
     const reviewer = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
-    const { topicId } = await hub.collaboration.saveAgent({ ...reviewer, assistant: {
+    const { topicId } = await hub.collaboration.saveAgent({ ...reviewer, enabled: true, assistant: {
       defaultProvider: "openai", defaultModel: "reviewer", thinkingLevel: "off",
     } });
     const reviewId = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![topicId]!.conversationId;

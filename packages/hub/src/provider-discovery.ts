@@ -208,6 +208,13 @@ function nextPageUrl(current: URL, body: Record<string, unknown>, models: RawDis
   return undefined;
 }
 
+const isModelBestBaseUrl = (raw: string): boolean => {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return host === "api.modelbest.cn" || host === "api.modelbest.ai";
+  } catch { return false; }
+};
+
 export async function fetchLiveProviderModels(options: {
   baseUrl: string; api: P.CustomProviderApi; apiKey?: string; preset?: string; signal: AbortSignal;
 }): Promise<RawDiscoveredModel[]> {
@@ -255,6 +262,22 @@ export async function fetchLiveProviderModels(options: {
       for (const m of page.models) models.set(m.id, m);
       if (models.size > MAX_MODELS) throw new Error("模型列表超过获取上限，未返回不完整结果。");
       current = nextPageUrl(current, page.body, page.models, options.api);
+    }
+    if (options.preset === "modelbest-cn" || options.preset === "modelbest" || isModelBestBaseUrl(options.baseUrl)) {
+      const hasO55 = [...models.keys()].some((id) => /^minicpm-o[-_]?5[._-]5$/i.test(id));
+      if (!hasO55) {
+        models.set("MiniCPM-o-5.5", {
+          id: "MiniCPM-o-5.5",
+          name: "MiniCPM-o 5.5",
+          purpose: "live",
+          protocolAdapter: "minicpmo-realtime",
+          voices: ["zh", "en"],
+          inputModalities: ["text", "audio", "image", "video"],
+          outputModalities: ["audio", "text"],
+          reasoning: false,
+          contextWindow: 32_768,
+        });
+      }
     }
     return [...models.values()];
   } catch (error) {

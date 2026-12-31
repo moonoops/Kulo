@@ -227,7 +227,7 @@ const haCardRes = (h: AssistantToolsHost, api: ToolExecutionApi, o: Omit<CardOpt
 export function createAssistantWatchTool(get: () => WatchToolHost) {
   return defineJsonTool({
     name: "kulo_assistant_watch",
-    description: "Watch rules & quiet hours. 关键词：关注规则 盯住 盯梢 提醒我 主动唤醒 必提醒 重要联系人 关键词唤醒 安静时段 免打扰 watch rule",
+    description: "Watch rules & quiet hours. update/pause/resume/delete require rule_id. 关键词：关注规则 盯住 盯梢 提醒我 主动唤醒 必提醒 重要联系人 关键词唤醒 安静时段 免打扰 watch rule",
     parameters: toolObj({
       action: strEnum(["list", "create", "update", "pause", "resume", "delete", "set_quiet_hours"]),
       rule_id: s(), label: s(), mode: e(["once", "continuous"]),
@@ -341,7 +341,7 @@ const readSchedule = (a: Static<typeof checkinParams>): MainCheckinScheduleSpec 
 export function createMainCheckinTool(get: () => CheckinToolHost) {
   return defineJsonTool({
     name: "kulo_main_checkin",
-    description: "Recurring check-ins. Skip/move the next occurrence using plan_version=version, expected_at=nextRunAt, next_at (move only, epoch ms). Set sources (lark, spark, home-assistant, macos-notifications) and preference_ids for required dependencies. Use delivery=always for promised reports, lark_changes only for change-only Lark monitoring. 关键词：定时复盘 健康复盘 定期提醒 主动跟进",
+    description: "Recurring check-ins. create needs title, instruction and schedule_kind. Except list/create, supply checkin_id. Skip/move the next occurrence using plan_version=version, expected_at=nextRunAt, next_at (move only, epoch ms). Set sources (lark, spark, home-assistant, macos-notifications) and preference_ids for required dependencies. Use delivery=always for promised reports, lark_changes only for change-only Lark monitoring. 关键词：定时复盘 健康复盘 定期提醒 主动跟进",
     parameters: checkinParams, deferred: true, replay: "unsafe", outputLimits: LIMITS,
     catchError: redactCatch(get, "定时复盘操作失败。"),
     execute: async (a, api, ctx) => {
@@ -489,7 +489,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       }),
       defineJsonTool({
         name: "kulo_spark_mail",
-        description: "Spark Mail query or L2 draft. 关键词：Spark 邮件 查邮件 邮件线索 邮件草稿 回复草稿 日程 Spark Mail",
+        description: "Spark Mail query or L2 draft. thread needs thread_id, propose_draft needs body. 关键词：Spark 邮件 查邮件 邮件线索 邮件草稿 回复草稿 日程 Spark Mail",
         parameters: toolObj({
           action: strEnum(["status", "emails", "search", "thread", "events", "propose_draft", "configure"]),
           env_id: s(), query: s(), thread_id: s(), folder: s(), unread: b(), limit: n("1-50"),
@@ -552,14 +552,14 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       }),
       defineJsonTool({
         name: "kulo_home_assistant",
-        description: "Control/query Home Assistant.",
+        description: "Home Assistant. call_service/propose_action(domain,service), get_automation/get_traces/propose_delete_automation(config_id), get_history(entity_ids), announce(text), propose_automation(automation_json), configure_sentinel(sentinel_json), configure_announce(announce_json). *_json 用 JSON 字符串。",
         parameters: toolObj({
           action: strEnum([
             "status", "entities", "migration_guide", "deploy_local", "configure", "call_service", "propose_action",
             "list_automations", "get_automation", "get_traces", "get_history", "propose_automation",
             "propose_delete_automation", "restore_automation", "announce", "configure_sentinel", "configure_announce",
           ]),
-          domain: s(), service: s(), entity_id: s(), service_data_json: s(), area: s(), query: s(),
+          domain: s(), service: s(), entity_id: s(), service_data_json: s("JSON-encoded service data object."), area: s(), query: s(),
           include_attributes: b(), base_url: s(), enabled: b(), confirmed: b(), install_xiaomi_home: b(),
           config_id: s(), automation_json: s(), backup_id: s(), entity_ids: sa(), hours: n(), text: s(),
           speaker_entity_id: s(), force: b(), sentinel_json: s(), announce_json: s(), title: s(), preview: s(),
@@ -637,7 +637,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       }),
       defineJsonTool({
         name: "kulo_lark_bridge",
-        description: "Feishu/Lark IM query or L2 reply.",
+        description: "Feishu/Lark IM. read_chat(chat_id), propose_reply(chat_id,text). thread_id requires reply_to_message_id.",
         parameters: toolObj({
           action: strEnum(["status", "sync_now", "configure", "list_chats", "read_chat", "search_messages", "propose_reply"]),
           enabled: b(), profiles: sa(), profile: s(), chat_id: s("oc_xxx"), thread_id: s("omt_xxx"), reply_to_message_id: s("om_xxx"),

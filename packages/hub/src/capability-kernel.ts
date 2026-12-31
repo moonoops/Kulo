@@ -9,8 +9,6 @@ import type { SkillRuntimeContext } from "./skill-runtime.js";
 import type { KuloSkills, ProjectableSkillBundle } from "./skills.js";
 import { validatePublicWebUrl } from "./web-content.js";
 
-const BROWSER_RO = new Set(["status", "open", "snapshot", "read_all", "get-url", "get-text", "close"]);
-const DESKTOP_RO = new Set(["status", "snapshot", "close"]);
 const ANDROID_ACT_SET = new Set<string>(P.ANDROID_ACTIONS);
 const FORBIDDEN = new Set(["__proto__", "prototype", "constructor"]);
 const SKILL_MGMT_ACTIONS = new Set(["import", "enable", "disable", "update", "rollback", "remove"]);
@@ -45,6 +43,7 @@ export interface CapabilityCallContext {
   browserSessionId?: string;
   skillRuntime?: SkillRuntimeContext;
   scopedChat?: boolean;
+  supportsImages?: boolean;
 }
 export interface CapabilityHandoffCardInput {
   ctx: CapabilityCallContext; target: P.ComputerUseTool; profileRef?: string;
@@ -193,34 +192,15 @@ function normalizeBrowserSteps(raw: unknown): Array<Record<string, unknown>> | u
 }
 
 function mergeAndroidArgs(action: P.AndroidAction, args: Record<string, unknown>): Record<string, unknown> {
-  let out: Record<string, unknown> = {};
+  let detail: Record<string, unknown> = {};
   if (args.args_json !== undefined) {
     if (typeof args.args_json !== "string") fail("invalid_arguments", "args_json 必须是字符串。");
     let parsed: unknown;
     try { parsed = JSON.parse(args.args_json); } catch { fail("invalid_arguments", "args_json 必须是有效 JSON。"); }
-    out = { ...assertSafeObject(parsed, "args_json") };
+    detail = assertSafeObject(parsed, "args_json");
   }
-  const ref = optStr(args.ref);
-  if (ref) {
-    const colon = /^([A-Za-z0-9_-]+):([0-9]+)$/.exec(ref);
-    if (colon) { out.screen ??= colon[1]; out.id ??= Number(colon[2]); }
-    else if (/^[0-9]+$/.test(ref)) out.id ??= Number(ref);
-    else out.screen ??= ref;
-  }
-  if (typeof args.text === "string" && out.text === undefined) out.text = args.text;
-  const setIfOptStr = (key: string, val: unknown) => { const s = optStr(val); if (s && out[key] === undefined) out[key] = s; };
-  setIfOptStr("packageName", args.package_name);
-  setIfOptStr("url", args.url);
-  setIfOptStr("direction", args.direction);
-  setIfOptStr("query", args.query);
-  setIfOptStr("reason", args.reason);
-  if (typeof args.image === "boolean" && out.image === undefined) out.image = args.image;
-  if (typeof args.marks === "boolean" && out.marks === undefined) out.marks = args.marks;
-  if (action === "screen" && args.stage_for_user === true) {
-    out.image = true;
-    if (out.marks === undefined) out.marks = false;
-  }
-  return out;
+  return P.mergeAndroidToolArgs(action, args, detail)
+    ?? fail("invalid_arguments", "手机操作参数冲突。请核对 args_json 与外层字段，stage_for_user 仅用于 screen 截图。");
 }
 
 /** Creates the unified Hub capability execution kernel shared across Main Brain and Workers. */
@@ -270,7 +250,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         return toJson({ lease: pool().completeHandoff(reqStr(args.resume_token ?? args.resumeToken, "resume_token"), outcome as never) });
       }
       const steps = action === "batch" ? normalizeBrowserSteps(args.steps) : undefined;
-      if (ctx.readOnly && !BROWSER_RO.has(action)) {
+      if (ctx.readOnly && !P.isReadOnlyComputerAction("browser", action)) {
         if (action !== "batch" || !steps?.length || !P.isBrowserBatchReadOnly(steps as P.BrowserBatchStep[])) {
           fail("capability_readonly", "当前角色只读，禁止修改浏览器状态。");
         }
@@ -313,7 +293,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       if (ctx.skillRuntime && !ctx.skillRuntime.capabilities.includes("agent-desktop")) fail("capability_disabled", "当前设备未授权桌面操控。");
       const args = assertSafeObject(rawArgs, "desktop args"), action = reqStr(args.action, "action");
       if (action === "permissions" || action === "permission-guide") fail("capability_forbidden", "系统权限须由用户在设置中检查和授权。");
-      if (ctx.readOnly && !DESKTOP_RO.has(action)) fail("capability_readonly", "当前角色只读，仅允许执行桌面只读观察操作。");
+      if (ctx.readOnly && !P.isReadOnlyComputerAction("desktop", action)) fail("capability_readonly", "当前角色只读，仅允许执行桌面只读观察操作。");
       if (action === "handoff") {
         return triggerHandoff("desktop", ctx, {
           reason: reqStr(args.reason, "reason").slice(0, 400),
@@ -356,11 +336,6 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       if (ctx.readOnly && mutating) {
         fail("capability_readonly", "当前角色只读，不能执行此手机修改操作。");
       }
-      if (act === "audio_transcribe" && (actionArgs.audioRef !== undefined || actionArgs.filePath !== undefined)) {
-        if (!port.resolveInput) fail("capability_unavailable", "音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
-        actionArgs = await port.resolveInput({ ctx, deviceId }, act, actionArgs);
-        if (!P.isAndroidArgs(act, actionArgs)) fail("invalid_arguments", "音频附件引用无效。");
-      }
       const cid = ctx.ticketId ? (ctx.workerConversationId ?? ctx.conversationId ?? 0) : (ctx.conversationId ?? 0);
       const tid = ctx.ticketId ?? `main:${cid}`, runEpoch = ctx.runEpoch ?? 1;
       const stageForUser = act === "screen" && args.stage_for_user === true;
@@ -402,34 +377,8 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       calls?.set(key, intent);
       let staging = false;
       const send = async () => {
-        if (act === "notify") {
-          let allowed = false;
-          if (!intent.silenced) {
-            try {
-              if (port.prepareDeviceAlert) {
-                const permit = intent.alertPermit ??= await port.prepareDeviceAlert({
-                  eventId: req.operationId, target: deviceId, kind: "android_notify",
-                  text: [actionArgs.title, actionArgs.text].filter(Boolean).join("\n").slice(0, 512),
-                  createdAt: intent.deadline - 120_000, expiresAt: intent.deadline,
-                });
-                if (permit?.eventId !== undefined) req.quietEventId = permit.eventId;
-                allowed = !!permit && P.isAndroidRequest(req) && await permit.recheck();
-              } else {
-                allowed = await port.canNotify?.() === true;
-              }
-            } catch { console.warn("Android notification policy could not be verified."); }
-          }
-          if (allowed) await check();
-          if (!allowed || (intent.alertPermit && !intent.alertPermit.isCurrent())) {
-            intent.silenced = true;
-            return toJson({ deviceId, ...P.suppressedAndroidNotification(req) });
-          }
-        }
-        const res = await port.execute(deviceId, req, ctx.signal, intent.alertPermit);
+        const res = await port.execute(deviceId, req, ctx.signal);
         if (!P.isAndroidResult(res, req)) fail("android_receipt_mismatch", "Android 操作回执与当前任务不匹配。");
-        if (act === "notify" && res.status === "cancelled" && isRecord(res.data) && res.data.skippedReason === "quiet_hours") {
-          intent.silenced = true;
-        }
         intent.running = res.status === "running";
         if (res.status === "unknown") intent.uncertain = true;
         await check();

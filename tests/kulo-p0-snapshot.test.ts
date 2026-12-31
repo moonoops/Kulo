@@ -208,7 +208,7 @@ it("P0.1 restores a v0.2.0 Hub twice, preserving grants, paused plans and memory
   expect(before.topics).toMatchObject([{ id: "root" }, { conversationId, projectId: "p0-project" }]);
   expect(before.direct).toMatchObject([
     { role: "orchestrator", members: ["orchestrator"], enabled: true, linked: true },
-    { role: "evolver", members: ["evolver"], enabled: true, linked: true },
+    { role: "evolver", members: ["evolver"], enabled: false, linked: true },
   ]);
   expect(new Set([...before.topics, ...before.direct].map(t => t.conversationId)).size).toBe(4);
   expect(before.userEntries).toHaveLength(1);

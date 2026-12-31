@@ -6,7 +6,14 @@ import { deferred } from "../../../test/helpers/react-harness";
 
 const dom = createDomHarness();
 const { click, field, fill, find, mount, mockHttp, named, q, qa } = dom;
-const network = "高级网络选项", url = "自定义公网 HTTPS 地址（可选）", save = "保存网络配置";
+const advanced = "高级", url = "自定义公网 HTTPS 地址（可选）", save = "保存网络配置";
+const isHiddenInFold = (el: Element | undefined) => {
+  const panel = el?.closest('[data-slot="disclosure-content"], [data-slot="disclosure"]');
+  if (!panel) return false;
+  return panel.getAttribute("aria-hidden") === "true"
+    || panel.hasAttribute("hidden")
+    || panel.closest('[data-slot="disclosure"]')?.getAttribute("data-expanded") !== "true";
+};
 const custom: RemoteBridgeIngressStatus = { mode: "custom_https", publicBaseUrl: "https://test.example.com", connected: true };
 const relay: RemoteBridgeIngressStatus = { mode: "official_relay", publicBaseUrl: "https://bridge.example.com/b/sample", connected: true };
 const bot: PersonalBridgeAccountView = {
@@ -33,20 +40,24 @@ async function open(snapshot: () => unknown, saveIngress: () => unknown) {
     return <PersonalBotsModule connected controller={usePersonalBots(true)} onOpenPersonalBot={vi.fn()} />;
   }
   await mount(<Settings />);
-  expect(find(network, "button")).toBeUndefined();
+  expect(find(advanced, "button")).toBeUndefined();
   return () => calls.filter((call) => call.method !== "GET").map((call) => call.body);
 }
 
-it("keeps network changes inside Connect, with independent retry, save, and discard", async () => {
+it("keeps optional bio and network changes inside Connect > Advanced, with independent retry, save, and discard", async () => {
   const pending = deferred<RemoteBridgeIngressStatus>();
   let ingress: RemoteBridgeIngressStatus = { mode: "none", connected: false };
   let attempts = 0;
   const writes = await open(() => ({ bots: [], ingress }), () => ++attempts === 1
     ? Response.json({ error: "请检查地址" }, { status: 400 }) : pending.promise);
   await click("连接");
-  expect(named(network).getAttribute("aria-expanded")).toBe("false");
-  expect(named(network).closest('[role="dialog"]')?.getAttribute("aria-label")).toBe("连接第三方 Agent");
-  await click(network);
+  expect(named(advanced).getAttribute("aria-expanded")).toBe("false");
+  expect(named(advanced).closest('[role="dialog"]')?.getAttribute("aria-label")).toBe("连接第三方 Agent");
+  expect(isHiddenInFold(find("简介（可选）", "label"))).toBe(true);
+  expect(isHiddenInFold(find(url, "label"))).toBe(true);
+  await click(advanced);
+  expect(isHiddenInFold(find("简介（可选）", "label"))).toBe(false);
+  expect(isHiddenInFold(find(url, "label"))).toBe(false);
   await fill(url, custom.publicBaseUrl!);
   expect(named("开启并继续").hasAttribute("disabled")).toBe(true);
   await click("取消");
@@ -68,7 +79,7 @@ it("keeps network changes inside Connect, with independent retry, save, and disc
   await click("放弃更改");
   expect(qa('[role="dialog"]')).toHaveLength(0);
   await click("连接");
-  await click(network);
+  await click(advanced);
   expect(field(url).value).toBe(custom.publicBaseUrl);
 });
 
@@ -77,8 +88,8 @@ it("allows existing connections to switch to the relay without copying a stale s
   const writes = await open(() => ({ ingress, bots: [{ ...bot, mcpUrl: ingress.publicBaseUrl + "/a/muse/mcp" }] }), () => (ingress = relay));
   await click("管理 Muse");
   await click("连接信息", '[role="menuitem"]');
-  expect(named(network).getAttribute("aria-expanded")).toBe("false");
-  await click(network);
+  expect(named(advanced).getAttribute("aria-expanded")).toBe("false");
+  await click(advanced);
   expect(field(url).value).toBe(custom.publicBaseUrl);
   await fill(url, "");
   expect(named("进入对话").hasAttribute("disabled")).toBe(true);
@@ -92,7 +103,7 @@ it("allows existing connections to switch to the relay without copying a stale s
   expect(dom.clipboardWrites[0]).not.toContain(custom.publicBaseUrl);
   await click("完成");
   expect(q('[role="alertdialog"]')).toBeNull();
-  expect(find(network, "button")).toBeUndefined();
+  expect(find(advanced, "button")).toBeUndefined();
 });
 
 it("keeps an unsaved URL through a refresh and retries a failed read without repeating the write", async () => {
@@ -102,7 +113,7 @@ it("keeps an unsaved URL through a refresh and retries a failed read without rep
     () => { failRead = true; return ingress = custom; },
   );
   await click("连接");
-  await click(network);
+  await click(advanced);
   await fill(url, custom.publicBaseUrl!);
   ingress = { ...custom, publicBaseUrl: "https://other.example.com" };
   await act(async () => { window.dispatchEvent(new Event("kulo:personal-bots-updated")); });
@@ -116,4 +127,98 @@ it("keeps an unsaved URL through a refresh and retries a failed read without rep
   expect(field(url).value).toBe(custom.publicBaseUrl);
   expect(named("添加并连接").hasAttribute("disabled")).toBe(false);
   expect(writes()).toEqual([{ mode: "custom_https", publicBaseUrl: custom.publicBaseUrl }]);
+});
+
+it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, Gemini, Grok, and Dots", async () => {
+  const allBots: PersonalBridgeAccountView[] = [
+    { ...bot, accountId: "muse", agentKind: "muse", label: "我的 Muse", mcpUrl: relay.publicBaseUrl + "/a/muse/mcp" },
+    { ...bot, accountId: "gemini-agent", agentKind: "gemini-agent", label: "Spark 晨报", deliveryMode: "receive_only", mcpUrl: relay.publicBaseUrl + "/a/gemini-agent/mcp" },
+    { ...bot, accountId: "grok-bot", agentKind: "grok-bot", label: "我的 Grok", mcpUrl: relay.publicBaseUrl + "/a/grok-bot/mcp" },
+    { ...bot, accountId: "dots", agentKind: "dots", label: "我的 Dots", mcpUrl: relay.publicBaseUrl + "/a/dots/mcp" },
+  ];
+  const { PersonalBotsModule } = await import("./personal-bots-settings");
+  const { usePersonalBots } = await import("./use-personal-bots");
+  const calls = mockHttp({
+    "GET /api/remote-agents/bots": () => ({ ingress: relay, bots: allBots }),
+    "PATCH /api/remote-agents/bots/muse": () => ({ ...allBots[0]!, hasMuseSdk: true, museSdkNodeId: "node-1", deliveryMode: "push_sdk" }),
+    "GET /api/avatars/catalog": {},
+  });
+  function Settings() {
+    return <PersonalBotsModule connected controller={usePersonalBots(true)} onOpenPersonalBot={vi.fn()} />;
+  }
+  await mount(<Settings />);
+
+  // Meta Muse: 3 sections + SEP-3415 + meta/muse-gadget-sdk + 2 MiB image limit + SDK save;
+  // read-only payloads and optional SDK Token / session ID stay tucked inside Advanced
+  await click("管理 我的 Muse");
+  await click("连接信息", '[role="menuitem"]');
+  let dialog = q('[role="dialog"]');
+  let text = dialog.textContent ?? "";
+  expect(text).toContain("接收 Meta Muse 的消息");
+  expect(text).toContain("发送消息给 Meta Muse");
+  expect(text).toContain("MCP Events（SEP-3415）");
+  expect(text).toContain("meta/muse-gadget-sdk");
+  expect(text).toContain("2 MiB");
+  expect(text).toContain("高级");
+  expect(qa(".kulo-personal-bot-codebox", dialog).filter((el) => !isHiddenInFold(el))).toHaveLength(0);
+  expect(isHiddenInFold(find("SDK Token（mgst_...，可选）", "label"))).toBe(true);
+  expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(true);
+  const pairingId = named("配对凭据（pairing.json）", "label").getAttribute("for");
+  const pairingArea = pairingId ? document.getElementById(pairingId) as HTMLTextAreaElement : null;
+  expect(pairingArea).toBeInstanceOf(HTMLTextAreaElement);
+  expect(isHiddenInFold(pairingArea!)).toBe(false);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      pairingArea!,
+      '{"access_token":"a","refresh_token":"r","node_id":"node-1"}',
+    );
+    pairingArea!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click("保存 SDK 配置");
+  expect(calls.some((c) => c.method === "PATCH" && JSON.stringify(c.body).includes("musePairingJson"))).toBe(true);
+  await click(advanced);
+  expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el)).length).toBeGreaterThanOrEqual(1);
+  expect(isHiddenInFold(find("SDK Token（mgst_...，可选）", "label"))).toBe(false);
+  expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(false);
+  await click("完成");
+
+  // Gemini Agent: receive + unsupported outbound notice + advanced (read-only URL tucked in Advanced)
+  await click("管理 Spark 晨报");
+  await click("连接信息", '[role="menuitem"]');
+  dialog = q('[role="dialog"]');
+  text = dialog.textContent ?? "";
+  expect(text).toContain("接收 Gemini Agent 的消息");
+  expect(text).toContain("发送消息给 Gemini Agent");
+  expect(text).toContain("暂不支持向 Gemini Agent 发送消息");
+  expect(text).toContain("高级");
+  expect(qa(".kulo-personal-bot-codebox", dialog).filter((el) => !isHiddenInFold(el))).toHaveLength(0);
+  await click("完成");
+
+  // Grok Bot: receive + webhook fields + advanced (read-only URL & prompt tucked in Advanced)
+  await click("管理 我的 Grok");
+  await click("连接信息", '[role="menuitem"]');
+  dialog = q('[role="dialog"]');
+  text = dialog.textContent ?? "";
+  expect(text).toContain("接收 Grok Bot 的消息");
+  expect(text).toContain("发送消息给 Grok Bot");
+  expect(text).toContain("Grok Webhook 地址");
+  expect(text).toContain("高级");
+  expect(qa(".kulo-personal-bot-codebox", dialog).filter((el) => !isHiddenInFold(el))).toHaveLength(0);
+  await click(advanced);
+  expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el))).toHaveLength(2);
+  await click("完成");
+
+  // GPT Dots: receive + copy instruction button + advanced (read-only URL & prompt tucked in Advanced)
+  await click("管理 我的 Dots");
+  await click("连接信息", '[role="menuitem"]');
+  dialog = q('[role="dialog"]');
+  text = dialog.textContent ?? "";
+  expect(text).toContain("接收 GPT Dots 的消息");
+  expect(text).toContain("发送消息给 GPT Dots");
+  expect(text).toContain("复制配置指令");
+  expect(text).toContain("高级");
+  expect(qa(".kulo-personal-bot-codebox", dialog).filter((el) => !isHiddenInFold(el))).toHaveLength(0);
+  await click(advanced);
+  expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el))).toHaveLength(2);
+  await click("完成");
 });

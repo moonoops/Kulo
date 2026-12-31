@@ -108,13 +108,16 @@ describe("desktop workspace output", () => {
   it("checks the Hub skills against their sources and rejects unknown native outputs", async () => {
     const { pkg, out, dist, record, prune } = fixture("hub");
     const checker = "skills/diagram-design/scripts/check-diagram.mjs";
-    writeTree(pkg, { [checker]: "checker", "skills/diagram-design/SKILL.md": "skill" });
+    const clip = "assets/voice-previews/gpt-live/zh/marin.mp3";
+    writeTree(pkg, { [checker]: "checker", "skills/diagram-design/SKILL.md": "skill", [clip]: "mp3-bytes" });
     fs.cpSync(j(pkg, "skills"), j(dist, "skills"), { recursive: true });
+    fs.cpSync(j(pkg, "assets"), j(dist, "assets"), { recursive: true });
     for (const dir of [out, dist]) writeFile(j(dir, "kulo-native-applications"), "native");
     record();
     await prune();
     expect(fs.existsSync(j(dist, generatedRecord))).toBe(false);
     expect(fs.readFileSync(j(dist, checker), "utf8")).toBe("checker");
+    expect(fs.readFileSync(j(dist, clip), "utf8")).toBe("mp3-bytes");
     expect(fs.readFileSync(j(dist, "kulo-native-applications"), "utf8")).toBe("native");
     writeFile(j(dist, "old-helper"), "old native");
     await expect(prune()).rejects.toThrow(/未声明.*old-helper/);

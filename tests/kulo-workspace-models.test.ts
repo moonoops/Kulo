@@ -55,9 +55,10 @@ describe("independent workspace models", () => {
     const fx = await createHubFixture({ config: { model: empty } });
     const { stateDir, localEnvRoot, identityDir, hub } = fx;
     const ws = hub.collaboration;
-    const [blank, planner, reviewer] = await ws.listAgents();
+    const [blank, planner, rawReviewer] = await ws.listAgents();
+    const reviewer = await ws.saveAgent({ ...rawReviewer!, enabled: true });
     expect(blank!.assistant).toBeUndefined();
-    for (const specialist of [planner!, reviewer!]) {
+    for (const specialist of [planner!, reviewer]) {
       expect(specialist.assistant).toBeUndefined();
       await expect(hub.sendUserMessage("No fallback", { topicId: specialist.topicId })).rejects.toMatchObject({ code: "model_not_selected" });
     }
@@ -68,9 +69,9 @@ describe("independent workspace models", () => {
     const b = { ...a, defaultProvider: "api-b" };
     await update({ ...a, customProviders: [provider("api-a")] });
     expect((await ws.listAgents())[0]!.assistant).toEqual(a);
-    for (const specialist of [planner!, reviewer!]) {
+    for (const specialist of [planner!, reviewer]) {
       expect((await hub.listTopics()).find(t => t.id === specialist.topicId)?.assistant).toEqual(a);
-      expect((await ws.listAgents()).find(m => m.id === specialist.id)?.bindingRevision).toEqual(2);
+      expect((await ws.listAgents()).find(m => m.id === specialist.id)?.bindingRevision).toEqual((specialist.bindingRevision ?? 1) + 1);
     }
     await expect(ws.saveAgent({ ...blank, name: "Stale" })).rejects.toMatchObject({ code: "collaboration_changed" });
     const bound = await ws.saveAgent(draft("Reader"));

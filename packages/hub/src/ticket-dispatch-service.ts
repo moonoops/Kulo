@@ -171,7 +171,7 @@ export class TicketDispatchService {
       });
     }
     const selInput = p.sourceRequestId ? inputs.find((i) => chatRoutingData(i).requestId === p.sourceRequestId) : inputs[0];
-    if (p.sourceRequestId && (!modelDispatch || !selInput)) fail(409, "source_message_unavailable", "请使用当前待处理消息的 requestId 指定任务来源。");
+    if (p.sourceRequestId && (!modelDispatch || !selInput)) fail(409, "source_message_unavailable", "请使用当前待处理消息的 requestId 指定任务来源；单设备常规消息请省略 source_request_id。");
     const dispatchSource: TD.DispatchSourceContext = modelDispatch
       ? await this.agentDispatchSource(p.originConversationId, p.originToolTaskId, ctx, p.sourceRequestId ? selInput?.id : normTurn ? inputs[0]?.id : undefined, normTurn)
       : { continuing: false };

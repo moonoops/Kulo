@@ -674,11 +674,17 @@ export class KuloProviderManager {
     if (!src?.baseUrl || !src.api || !configured) return undefined;
     const model = cloneJson(configured);
     const protocolAdapter = model.protocolAdapter ?? P.defaultProtocolAdapterForModel(P.inferModelPurpose(model), cleanId, src.api, src.preset);
+    const apiKey = await this.resolveServiceApiKey(providerId, cleanId, src.baseUrl)
+      ?? (src.authMode === "none" && supportsKeylessLocalModel(src.baseUrl, src.api) ? LOCAL_KEYLESS_SYNTHETIC_API_KEY : undefined);
+    const defVoices = P.defaultVoicesForAdapter(protocolAdapter, cleanId);
+    const voices = P.inferModelPurpose(model) === "live" && P.isAdaptedLiveModel(protocolAdapter, cleanId)
+      ? [...new Set([...defVoices, ...(model.voices ?? [])])]
+      : model.voices?.length ? [...model.voices] : defVoices;
     return compact({
       providerId, modelId: cleanId, baseUrl: src.baseUrl, api: src.api,
       preset: src.preset, authMode: src.authMode, vertexProject: src.vertexProject, vertexLocation: src.vertexLocation,
-      model, protocolAdapter, voices: model.voices?.length ? [...model.voices] : P.defaultVoicesForAdapter(protocolAdapter, cleanId),
-      apiKey: await this.resolveServiceApiKey(providerId, cleanId, src.baseUrl),
+      model, protocolAdapter, voices,
+      apiKey,
     });
   }
 

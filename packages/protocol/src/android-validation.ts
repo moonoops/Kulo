@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { ANDROID_ACTIONS, ANDROID_TOOL_CATALOG, type AndroidAction, type AndroidJsonSchema } from "./android.js";
-import { isOneTimeCodeText } from "./assistant.js";
 import { count } from "./zod-common.js";
 
 export interface AndroidOperationPolicy {
@@ -15,9 +14,6 @@ export const androidMcpCallId = (scope: string, request: string) => scope + ":" 
 export const androidMcpRequestDigest = (callId: string) => /^[a-f0-9]{64}:[a-f0-9]{64}$/.test(callId) ? callId.slice(65) : undefined;
 const actionSet = new Set<string>(ANDROID_ACTIONS);
 const toolByAction = new Map(ANDROID_TOOL_CATALOG.map((tool) => [tool.action, tool]));
-const DATA_REF_ACTIONS = new Set(
-  "sensor location infrared bluetooth wifi cellular network_probe nfc nfc_emulation device_shortcut".split(" "),
-);
 const isPlainObj = (v: unknown): v is Record<string, unknown> => {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
@@ -83,33 +79,76 @@ function matches(schema: AndroidJsonSchema, value: unknown, depth = 0): boolean 
 }
 
 export const isAndroidAction = (value: unknown): value is AndroidAction => typeof value === "string" && actionSet.has(value);
+
+/** Android catalog field -> Kulo tool shortcut. */
+export const ANDROID_MCP_SHORTCUTS: ReadonlyMap<string, string> = new Map([
+  ["id", "ref"], ["screen", "ref"], ["packageName", "package_name"], ["text", "text"], ["command", "command"],
+  ["url", "url"], ["direction", "direction"], ["query", "query"], ["reason", "reason"], ["image", "image"], ["marks", "marks"],
+]);
+
+/** Project the Kulo tool shortcuts onto the Android wire shape. The caller parses
+ * and checks args_json first. Never choose a target when two forms disagree. */
+export function mergeAndroidToolArgs(
+  action: AndroidAction, args: Record<string, unknown>, detail: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const out = { ...detail };
+  const shortcuts: Record<string, unknown> = {};
+  const ref = typeof args.ref === "string" ? args.ref.trim() : "";
+  if (ref) {
+    const pair = /^([A-Za-z0-9_-]+):([0-9]+)$/.exec(ref);
+    if (pair) { shortcuts.screen = pair[1]; shortcuts.id = Number(pair[2]); }
+    else if (/^[0-9]+$/.test(ref)) shortcuts.id = Number(ref);
+    else shortcuts.screen = ref;
+  }
+  for (const [field, key] of ANDROID_MCP_SHORTCUTS) {
+    if (key === "ref") continue;
+    const value = args[key];
+    if (key === "image" || key === "marks") {
+      if (typeof value === "boolean") shortcuts[field] = value;
+    } else if (typeof value === "string" && (key === "text" || value.trim())) {
+      shortcuts[field] = key === "text" ? value : value.trim();
+    }
+  }
+  for (const [key, value] of Object.entries(shortcuts)) {
+    if (Object.hasOwn(out, key) && out[key] !== value) return;
+    out[key] = value;
+  }
+  if (args.stage_for_user === true) {
+    if (action !== "screen" || out.image === false) return;
+    out.image = true;
+    if (out.marks === undefined) out.marks = false;
+  }
+  return out;
+}
+
 export const isAndroidArgs = (action: AndroidAction, value: unknown): value is Record<string, unknown> => {
   const tool = toolByAction.get(action);
-  return !!tool && boundedJson(value, ANDROID_MAX_REQUEST) && matches(tool.parameters, value);
+  if (!tool || !boundedJson(value, ANDROID_MAX_REQUEST) || !matches(tool.parameters, value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (action === "tap" && obj.id === undefined && (obj.x === undefined || obj.y === undefined)) return false;
+  if (action === "scroll" && obj.direction === undefined && obj.pointers === undefined) return false;
+  return true;
 };
 
 export function androidOperationPolicy(action: AndroidAction, args: Record<string, unknown>): AndroidOperationPolicy {
   const tool = toolByAction.get(action);
   if (!tool || !isAndroidArgs(action, args)) throw new Error("Invalid Android operation arguments");
   const selector = tool.permissionSelector ?? "operation";
-  let op = typeof args[selector] === "string" ? String(args[selector]) : tool.defaultOperation ?? "";
-  if (action === "process_memory" && op === "open") op = args.mode === "read_write" ? "open_read_write" : "open_read_only";
+  const op = typeof args[selector] === "string" ? String(args[selector]) : tool.defaultOperation ?? "";
   const permissions = new Set(tool.operationPermissions?.[op] ?? tool.permissions);
   for (const [flag, extra] of Object.entries(tool.booleanPermissions ?? {})) {
     if (args[flag] === true) for (const p of extra) permissions.add(p);
   }
-  if (action === "sensor" && args.operation !== "list") {
-    if ([18, 19].includes(Number(args.sensorType))) permissions.add("sensorsActivity");
-    if ([21, 31].includes(Number(args.sensorType))) permissions.add("sensorsBody");
+  if (action === "open" && args.kind === "settings") {
+    permissions.add("observe");
+    permissions.add("control");
   }
-  if (DATA_REF_ACTIONS.has(action) && typeof args.dataRef === "string") permissions.add("deviceDataRead");
-  if (action === "device_shortcut" && args.operation === "create") {
-    const p = { infrared: "infrared", nfc_emulation: "nfcEmulation", device_data: "deviceDataRead" }[String(args.target)];
-    if (p) permissions.add(p);
-  }
+  const readOnlyOpen = action === "open" && args.listApps === true;
   return {
-    permissions: [...permissions], mutating: tool.mutating && !tool.readOnlyOperations?.includes(op),
-    screen: tool.screen, cleanup: Boolean(tool.cleanup || tool.cleanupOperations?.includes(op)),
+    permissions: [...permissions],
+    mutating: !readOnlyOpen && tool.mutating && !tool.readOnlyOperations?.includes(op),
+    screen: tool.screen,
+    cleanup: Boolean(tool.cleanup || tool.cleanupOperations?.includes(op)),
     localStatus: Boolean(tool.localStatus || tool.localStatusOperations?.includes(op)),
   };
 }
@@ -117,7 +156,6 @@ export function androidOperationPolicy(action: AndroidAction, args: Record<strin
 // --- Android Tool Protocol Schemas & Validators ---
 
 const idS = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/);
-const hashS = z.string().regex(/^[a-f0-9]{64}$/);
 const textS = (max: number, min = 0) => z.string().min(min).max(max).refine((s) => !s.includes("\0"));
 const actionS = z.custom<AndroidAction>(isAndroidAction);
 const v1 = z.literal(1);
@@ -128,8 +166,7 @@ const checkBounded = <T>(schema: z.ZodType<T>, limit: number) => (v: unknown): v
 const AndroidRequestSchema = z.strictObject({
   version: v1, hubId: idS, deviceId: idS, ticketId: idS, conversationId: count, runEpoch: count,
   operationId: idS, action: actionS, args: z.custom<Record<string, unknown>>(isPlainObj), deadline: count.min(1),
-  quietEventId: z.string().regex(/^quiet-urgent:[0-9a-f]{64}$/).optional(),
-}).refine((v) => (v.quietEventId === undefined || v.action === "notify") && isAndroidArgs(v.action, v.args));
+}).refine((v) => isAndroidArgs(v.action, v.args));
 export type AndroidRequest = z.infer<typeof AndroidRequestSchema>;
 const AndroidResultSchema = z.strictObject({
   version: v1, operationId: idS, ticketId: idS, runEpoch: count, action: actionS,
@@ -164,59 +201,4 @@ export function isAndroidResult(v: unknown, req: AndroidRequest): v is AndroidRe
   if (!parsed.success) return false;
   const r = parsed.data;
   return r.operationId === req.operationId && r.ticketId === req.ticketId && r.runEpoch === req.runEpoch && r.action === req.action;
-}
-
-/** Policy denial is a terminal non-delivery, never a lost transport receipt. */
-export function suppressedAndroidNotification(request: AndroidRequest): AndroidResult {
-  const { operationId, ticketId, runEpoch, action } = request;
-  return { version: 1, operationId, ticketId, runEpoch, action, status: "cancelled",
-    data: { sent: false, skippedReason: "quiet_hours" } };
-}
-
-// --- Android Notification Classification ---
-
-const notifIdentityShape = {
-  version: v1, requestId: idS, bindingId: idS, hubId: idS, deviceId: idS,
-  ruleRevision: count, notificationId: hashS, notificationVersion: hashS,
-};
-const NOTIF_IDENTITY_KEYS = Object.keys(notifIdentityShape) as Array<keyof typeof notifIdentityShape>;
-const AndroidNotificationDecisionSchema = z.strictObject({
-  action: z.enum(["retain", "clear", "collect", "notify"]),
-  title: textS(160).optional(), text: textS(1000).optional(), groupKey: textS(160).optional(),
-  important: z.boolean().optional(), advertisement: z.boolean().optional(),
-  repeatMinutes: count.max(1440).optional(), clearAfterHours: count.max(720).optional(),
-}).refine((v) => (v.important !== true || v.action === "retain") && (v.advertisement !== true || v.action === "clear"));
-export type AndroidNotificationDecision = z.infer<typeof AndroidNotificationDecisionSchema>;
-const AndroidNotificationClassificationSchema = z.strictObject({
-  ...notifIdentityShape,
-  ruleText: textS(24_000).refine((s) => s.trim().length > 0), defaultRule: z.boolean(),
-  notification: z.strictObject({
-    packageName: textS(255).regex(/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/),
-    appName: textS(255), title: textS(1000), text: textS(4000), subtext: textS(1000),
-    postedAtMs: count, channelId: textS(255), category: textS(80),
-    ongoing: z.boolean(), clearable: z.boolean(), groupSummary: z.boolean(),
-  }),
-});
-export type AndroidNotificationClassification = z.infer<typeof AndroidNotificationClassificationSchema>;
-const AndroidNotificationClassificationResultSchema = z.strictObject({
-  ...notifIdentityShape, decisionId: idS,
-  decision: AndroidNotificationDecisionSchema.optional(), error: idS.optional(),
-}).refine((v) => (v.decision === undefined) !== (v.error === undefined));
-export type AndroidNotificationClassificationResult = z.infer<typeof AndroidNotificationClassificationResultSchema>;
-
-export const isAndroidNotificationDecision = (v: unknown): v is AndroidNotificationDecision =>
-  isPlainObj(v) && AndroidNotificationDecisionSchema.safeParse(v).success;
-export const isAndroidNotificationClassification = checkBounded(AndroidNotificationClassificationSchema, ANDROID_MAX_REQUEST);
-export const isProtectedAndroidNotification = (item: AndroidNotificationClassification["notification"]): boolean =>
-  item.ongoing || !item.clearable || item.groupSummary
-  || ["call", "alarm", "service", "sys", "navigation", "transport", "emergency"].includes(item.category)
-  || /^(?:android|com\.android\.(?:systemui|phone|server\.telecom|permissioncontroller|settings)|com\.google\.android\.permissioncontroller|com\.miui\.securitycenter|io\.kulo\.app(?:\.dev)?)$/.test(item.packageName)
-  || isOneTimeCodeText(`${item.title}\n${item.text}\n${item.subtext}`);
-export function isAndroidNotificationClassificationResult(
-  v: unknown,
-  req?: AndroidNotificationClassification,
-): v is AndroidNotificationClassificationResult {
-  if (!isPlainObj(v) || (v.decision !== undefined && !isPlainObj(v.decision))) return false;
-  if (!AndroidNotificationClassificationResultSchema.safeParse(v).success) return false;
-  return !req || NOTIF_IDENTITY_KEYS.every((k) => v[k] === req[k]);
 }

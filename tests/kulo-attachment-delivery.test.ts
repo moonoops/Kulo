@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { checkedNativeAnswer } from "../packages/hub/src/attachment-delivery.js";
 import { requestsChatAttachment } from "../packages/hub/src/attachment-request.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { resolveGeneratedMediaName, resolvePublishedDisplayName } from "../packages/hub/src/uploads.js";
 import { waitFor } from "./helpers/temp-env.js";
 import {
   allToolResults, allUserText, createHubFixture, sendAndWait, toolResultText, toolTurn, waitForTopicSettled,
@@ -316,5 +317,36 @@ describe("requested chat attachments", () => {
     expect(await files(hub, coder.topicId)).toHaveLength(0);
     expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(1);
     expect(scripted!.calls.filter(c => c.role === "worker")).toHaveLength(2);
+  });
+
+  it("honors model-chosen display names on asset_id publication and keeps original name when withheld", async () => {
+    expect(resolvePublishedDisplayName("小米手机设置截图", { name: "android-1234.jpg", mimeType: "image/jpeg" })).toBe("小米手机设置截图.jpg");
+    expect(resolvePublishedDisplayName("小米手机设置截图.jpg", { name: "android-1234.jpg", mimeType: "image/jpeg" })).toBe("小米手机设置截图.jpg");
+    expect(resolveGeneratedMediaName("猫咪海报", 0, 1, "png")).toBe("猫咪海报.png");
+    expect(resolveGeneratedMediaName("猫咪海报.png", 1, 2, "png")).toBe("猫咪海报-2.png");
+
+    const { hub, api } = await createHubFixture({ http: true, orchestrator: "暂时无法发送。" });
+    await sendAndWait(hub, "请把截图发给我。");
+    const { conversationId, messages } = await waitForTopicSettled(hub);
+    const turn = { conversationId, inputEntryIds: [messages.find(m => m.role === "user")!.id] };
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9]);
+    const raw = hub.uploads.saveUpload({ name: "android-c3eaf034-1234.jpg", mimeType: "image/jpeg", bytes: jpeg, ownerId: `agent:${conversationId}` });
+    const published = await hub._rt.capAssembly!.mainBrainCapabilities.present!({
+      ...turn, callId: "rename-pub", topicId: "root", envId: "local", markPrivateHealth: () => {},
+    }, { action: "publish_asset", asset_id: raw.id, name: "小米手机设置截图" }) as { id: string; name: string; status: string };
+    expect(published).toMatchObject({ id: raw.id, name: "小米手机设置截图.jpg", status: "published" });
+    expect(await files(hub)).toMatchObject([{ id: raw.id, name: "小米手机设置截图.jpg" }]);
+    const meta = await api!.get(`/api/uploads/${raw.id}/meta`);
+    expect(JSON.parse(meta.text).attachment.name).toBe("小米手机设置截图.jpg");
+    expect(await checkedNativeAnswer({ harness: hub.harness, uploads: hub.uploads }, turn, "已发原图。")).toBe("已发原图。");
+
+    // A refused/withheld turn must not mutate the stored upload name.
+    await sendAndWait(hub, "不要发附件，只在回复里说明。");
+    const withheldTurn = { conversationId, inputEntryIds: [(await waitForTopicSettled(hub)).messages.findLast(m => m.role === "user")!.id] };
+    const staged = hub.uploads.saveUpload({ name: "raw-temp.jpg", mimeType: "image/jpeg", bytes: jpeg, ownerId: `agent:${conversationId}` });
+    await expect(hub._rt.capAssembly!.mainBrainCapabilities.present!({
+      ...withheldTurn, callId: "withheld-rename", topicId: "root", envId: "local", markPrivateHealth: () => {},
+    }, { action: "publish_asset", asset_id: staged.id, name: "不应改名.jpg" })).rejects.toThrow();
+    expect(hub.uploads.getUpload(staged.id)?.record.name).toBe("raw-temp.jpg");
   });
 });

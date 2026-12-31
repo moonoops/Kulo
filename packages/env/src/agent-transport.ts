@@ -9,7 +9,7 @@ import { buildNodeCapabilities } from "./agent-stream-spawn.js";
 import type { ComputerUseService } from "./computer-use.js";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import { collectDevicePublicIps } from "./device-network.js";
-import { createPinnedWebSocket, pinnedFetch } from "./pinned-tls.js";
+import { createPinnedWebSocket, pinnedFetch, verifyPinnedTarget } from "./pinned-tls.js";
 import { ENV_ID_RE, HEX_32_RE, errMsg, omitUndefined, type EnvMsg, type HubMsg } from "./rpc-channel.js";
 
 export const PUSH_V2_SYNC_CAPABILITY = "push-v2" as const;
@@ -190,7 +190,7 @@ export function buildPiEnvRegistration(
   const capabilities = buildNodeCapabilities({
     macosCap: "macos-gui", computerCapabilities: state.computerCapabilities,
     extra: [
-      P.STREAM_RESUME_CAPABILITY, P.CLUSTER_FAILOVER_CAPABILITY, P.PUBLIC_RELAY_CAPABILITY,
+      P.STREAM_RESUME_CAPABILITY, P.CLUSTER_FAILOVER_CAPABILITY, P.PUBLIC_RELAY_CAPABILITY, P.PUBLIC_VOICE_EDGE_CAPABILITY,
       ...(opts.warmStandbyCapable ? [P.WARM_STANDBY_CAPABILITY, P.BUILTIN_MEMORY_SYNC_CAPABILITY, PUSH_V2_SYNC_CAPABILITY] : []),
       ...(opts.remoteUpdateCapable ? [P.REMOTE_UPDATE_CAPABILITY] : []),
       ...(opts.capabilities ?? []).filter((t) => !DETECTED_CAPS.has(t)),
@@ -211,7 +211,88 @@ export function buildPiEnvRegistration(
 }
 
 export interface PublicProbeTransport {
-  lookup?: (host: string, options: { all: true; verbatim: true }) => Promise<LookupAddress[]>; fetchPinned?: typeof pinnedFetch;
+  lookup?: (host: string, options: { all: true; verbatim: true }) => Promise<LookupAddress[]>;
+  fetchPinned?: typeof pinnedFetch;
+  verifyPinned?: typeof verifyPinnedTarget;
+}
+
+export interface VoiceEdgeProbeRequest {
+  origin: string;
+  expectedSpkiSHA256: string;
+  timeoutMs?: number;
+}
+
+export interface VoiceEdgeProbeResult {
+  origin: string;
+  ok: boolean;
+  resolvedIp?: string;
+  addressFamily?: P.IpFamily;
+  rttMs?: number;
+  error?: string;
+}
+
+export async function probeVoiceEdgeEndpoint(
+  req: VoiceEdgeProbeRequest,
+  connectionSignal?: AbortSignal,
+  transport: PublicProbeTransport = {},
+): Promise<VoiceEdgeProbeResult> {
+  const started = performance.now();
+  const result: VoiceEdgeProbeResult = { origin: req.origin, ok: false };
+  const lifetime = new AbortController();
+  const signal = connectionSignal ? AbortSignal.any([lifetime.signal, connectionSignal]) : lifetime.signal;
+  const timeoutMs = req.timeoutMs ?? 5_000;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    if (!P.isPeerConnectionEndpoint({ route: "public", origin: req.origin })) throw new Error("Invalid HTTPS voice edge probe origin");
+    if (!P.isValidSpkiSha256(req.expectedSpkiSHA256)) throw new Error("Invalid voice edge probe SPKI pin");
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) throw new Error("Invalid voice edge probe timeout");
+    signal.throwIfAborted();
+    timer = setTimeout(() => lifetime.abort(new Error("Public endpoint probe timed out")), timeoutMs).unref();
+    const aborted = once(signal, "abort").then(() => { throw signal.reason; }), race = <T>(p: Promise<T>) => Promise.race([p, aborted]);
+    const target = new URL(req.origin);
+    const port = Number(target.port || 443);
+    const host = target.hostname.replace(/^\[|\]$/gu, "");
+    const resolve = transport.lookup ?? ((h: string) => lookup(h, { all: true, verbatim: true }));
+    const addresses = await race(resolve(host, { all: true, verbatim: true }));
+    const peers = addresses.map(({ address, family }) => {
+      const lit = P.validatePublicHost(address);
+      if (isIP(address) !== family || !lit.ok || lit.kind === "domain") throw new Error("Public probe DNS must resolve exclusively to public IP addresses");
+      return { address: lit.host, family: lit.kind === "ipv4" ? 4 : 6 } satisfies LookupAddress;
+    }).sort((a, b) => (a.family === 6 ? 0 : 1) - (b.family === 6 ? 0 : 1));
+    if (!peers.length) throw new Error("Public probe DNS returned no addresses");
+    let lastErr: unknown;
+    const verify = transport.verifyPinned ?? verifyPinnedTarget;
+    for (const peer of peers) {
+      signal.throwIfAborted();
+      result.resolvedIp = peer.address;
+      result.addressFamily = peer.family === 4 ? "ipv4" : "ipv6";
+      try {
+        await race(verify(
+          { host, port },
+          req.expectedSpkiSHA256,
+          signal,
+          {
+            servername: P.VOICE_EDGE_TLS_SNI,
+            timeoutMs,
+            lookup: (_h, o, cb) => (o.all ? cb(null, [peer]) : cb(null, peer.address, peer.family)),
+          },
+        ));
+        result.ok = true;
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (signal.aborted) break;
+      }
+    }
+    if (lastErr !== undefined) throw lastErr;
+  } catch (err) {
+    result.error = err instanceof AggregateError && !err.message && err.errors[0] instanceof Error
+      ? err.errors[0].message
+      : errMsg(err, "Voice Edge endpoint probe failed");
+  } finally { clearTimeout(timer); lifetime.abort(); }
+  result.rttMs = Math.round(performance.now() - started);
+  return result;
 }
 
 export async function probePublicEndpoint(
@@ -235,29 +316,40 @@ export async function probePublicEndpoint(
     const target = new URL("/api/mobile/info", req.origin);
     const resolve = transport.lookup ?? ((host: string) => lookup(host, { all: true, verbatim: true }));
     const addresses = await race(resolve(target.hostname.replace(/^\[|\]$/gu, ""), { all: true, verbatim: true }));
-    const [peer] = addresses.map(({ address, family }) => {
+    const peers = addresses.map(({ address, family }) => {
       const lit = P.validatePublicHost(address);
       if (isIP(address) !== family || !lit.ok || lit.kind === "domain") throw new Error("Public probe DNS must resolve exclusively to public IP addresses");
       return { address: lit.host, family: lit.kind === "ipv4" ? 4 : 6 } satisfies LookupAddress;
-    });
-    if (!peer) throw new Error("Public probe DNS returned no addresses");
-    signal.throwIfAborted();
-    result.resolvedIp = peer.address; result.addressFamily = peer.family === 4 ? "ipv4" : "ipv6";
-    const res = await race((transport.fetchPinned ?? pinnedFetch)(target, {
-      method: "GET", redirect: "error", signal,
-      headers: { "X-Kulo-Hub-Id": req.hubId, "X-Kulo-Mobile-Protocol": "2", "X-Kulo-Probe-Nonce": req.probeNonce },
-    }, {
-      expectedSpkiSHA256: req.expectedSpkiSHA256, nodeId: req.hubId, timeoutMs: req.timeoutMs, signal,
-      lookup: (_h, o, cb) => (o.all ? cb(null, [peer]) : cb(null, peer.address, peer.family)),
-    }));
-    if (res.status !== 200) { await res.body?.cancel(); throw new Error(`Public probe returned HTTP ${res.status}`); }
-    const body: unknown = await res.json();
-    if (!body || typeof body !== "object" || ("ok" in body && body.ok === false) || !("hubId" in body) || body.hubId !== req.hubId) {
-      throw new Error("Public endpoint did not return a proof for the requested Hub");
+    }).sort((a, b) => (a.family === 6 ? 0 : 1) - (b.family === 6 ? 0 : 1));
+    if (!peers.length) throw new Error("Public probe DNS returned no addresses");
+    let lastErr: unknown;
+    for (const peer of peers) {
+      signal.throwIfAborted();
+      result.resolvedIp = peer.address; result.addressFamily = peer.family === 4 ? "ipv4" : "ipv6";
+      try {
+        const res = await race((transport.fetchPinned ?? pinnedFetch)(target, {
+          method: "GET", redirect: "error", signal,
+          headers: { "X-Kulo-Hub-Id": req.hubId, "X-Kulo-Mobile-Protocol": "2", "X-Kulo-Probe-Nonce": req.probeNonce },
+        }, {
+          expectedSpkiSHA256: req.expectedSpkiSHA256, nodeId: req.hubId, timeoutMs: req.timeoutMs, signal,
+          lookup: (_h, o, cb) => (o.all ? cb(null, [peer]) : cb(null, peer.address, peer.family)),
+        }));
+        if (res.status !== 200) { await res.body?.cancel(); throw new Error(`Public probe returned HTTP ${res.status}`); }
+        const body: unknown = await res.json();
+        if (!body || typeof body !== "object" || ("ok" in body && body.ok === false) || !("hubId" in body) || body.hubId !== req.hubId) {
+          throw new Error("Public endpoint did not return a proof for the requested Hub");
+        }
+        const proof = res.headers.get("x-kulo-probe-proof") ?? ("proofHmac" in body ? body.proofHmac : undefined);
+        if (typeof proof !== "string" || !proof.trim()) throw new Error("Public endpoint did not return a challenge proof");
+        result.proofHmac = proof; result.ok = true;
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (signal.aborted) break;
+      }
     }
-    const proof = res.headers.get("x-kulo-probe-proof") ?? ("proofHmac" in body ? body.proofHmac : undefined);
-    if (typeof proof !== "string" || !proof.trim()) throw new Error("Public endpoint did not return a challenge proof");
-    result.proofHmac = proof; result.ok = true;
+    if (lastErr !== undefined) throw lastErr;
   } catch (err) { result.error = errMsg(err, "Public endpoint probe failed"); }
   finally { clearTimeout(timer); lifetime.abort(); }
   result.rttMs = Math.round(performance.now() - started);

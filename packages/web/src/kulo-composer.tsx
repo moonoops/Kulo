@@ -252,6 +252,7 @@ export interface KuloComposerProps {
   onCancelAttachment?: (localId: string) => void; onPreviewImage?: (image: PreviewableImage) => void;
   onSubmit: () => void; onAbort?: () => void; busy?: boolean; connected: boolean; canQueueMessages?: boolean;
   placeholder?: string; textareaRef?: RefObject<HTMLTextAreaElement | null>; allowAttachments?: boolean;
+  fileAccept?: string; inputDisabled?: boolean;
   allowVoice?: boolean; isSendDisabled?: boolean;
   firstChat?: FirstChatSetup; onConfigure?: () => void; conversationKey?: string; onTranscribeVoice?: TranscribeVoice;
   voiceCallTarget?: VoiceCallTarget; onResolveVoiceCallTarget?: () => Promise<VoiceCallTarget>;
@@ -273,7 +274,10 @@ const ErrorBar = ({ message, dismissLabel, onDismiss, action, phase }: { message
 
 export function KuloComposer(p: KuloComposerProps) {
   useI18n();
-  const { busy = false, canQueueMessages = p.connected, placeholder = composerPlaceholder(), allowAttachments = true, isSendDisabled = false, allowVoice = true } = p;
+  const {
+    busy = false, canQueueMessages = p.connected, placeholder = composerPlaceholder(),
+    allowAttachments = true, fileAccept, inputDisabled = false, isSendDisabled = false, allowVoice = true,
+  } = p;
   const voiceWs = useVoiceWorkspace();
   const [callActive, call] = [Boolean(voiceWs?.call.active), voiceWs?.call.call];
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -400,8 +404,8 @@ export function KuloComposer(p: KuloComposerProps) {
   const uploading = p.attachments.filter((i) => i.status === "uploading").length;
   const hasPayload = draft.trim().length > 0 || p.attachments.some((i) => i.status === "ready" && i.attachment);
   const canSend = p.deviceJoin
-    ? !voiceActive && (p.deviceJoin.phase === "preview" || p.deviceJoin.phase === "retry")
-    : canQueueMessages && !isSendDisabled && !mentions.saving && !configure && !voiceActive && !uploading && !p.attachments.some((i) => i.status === "error") && hasPayload;
+    ? !voiceActive && !inputDisabled && (p.deviceJoin.phase === "preview" || p.deviceJoin.phase === "retry")
+    : !inputDisabled && canQueueMessages && !isSendDisabled && !mentions.saving && !configure && !voiceActive && !uploading && !p.attachments.some((i) => i.status === "error") && hasPayload;
   const { primary: action, showStop } = p.deviceJoin ? { primary: "send" as const, showStop: false } : resolveComposerActions({
     busy, canStop: Boolean(p.onAbort), allowBusySend: !isSendDisabled && !mentions.saving, needsConfiguration: Boolean(configure),
     hasPayload, hasAttachments: p.attachments.length > 0, canCall: Boolean(allowVoice && voiceWs && (p.voiceCallTarget || p.onResolveVoiceCallTarget)),
@@ -421,7 +425,7 @@ export function KuloComposer(p: KuloComposerProps) {
 
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || rt.current.composing || e.keyCode === 229 || joining) return;
+    if (inputDisabled || e.nativeEvent.isComposing || rt.current.composing || e.keyCode === 229 || joining) return;
     if (mentions.handleKey(e, composerEnterAction(e, platform))) return;
     handleComposerEnter(e, shownDraft, updateDraft, () => {
       if (canSend) p.onSubmit();
@@ -429,6 +433,7 @@ export function KuloComposer(p: KuloComposerProps) {
     });
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (inputDisabled) return;
     const cb = e.clipboardData;
     const fromItems = [...(cb.items ?? [])].filter((i) => i.kind === "file").map((i) => i.getAsFile());
     const files = (fromItems.length ? fromItems : [...(cb.files ?? [])]).filter((f): f is File => Boolean(f && f.size > 0));
@@ -436,7 +441,7 @@ export function KuloComposer(p: KuloComposerProps) {
     if (!cb.getData("text/plain")) e.preventDefault();
     p.onEnqueueFiles(files);
   };
-  const onDrag = (kind: "enter" | "over" | "leave" | "drop") => !allowAttachments ? undefined : (e: DragEvent<HTMLDivElement>) => {
+  const onDrag = (kind: "enter" | "over" | "leave" | "drop") => (!allowAttachments || inputDisabled) ? undefined : (e: DragEvent<HTMLDivElement>) => {
     if (kind === "drop") {
       if (!e.dataTransfer.files.length) return;
       e.preventDefault();
@@ -458,7 +463,7 @@ export function KuloComposer(p: KuloComposerProps) {
 
   return (
     <div
-      {...focusProps} className="kulo-composer" data-drag-active={ui.drag || undefined} data-keyboard-focus={isFocusVisible || undefined}
+      {...focusProps} className="kulo-composer" data-disabled={inputDisabled || undefined} data-drag-active={ui.drag || undefined} data-keyboard-focus={isFocusVisible || undefined}
       onDragEnter={onDrag("enter")} onDragOver={onDrag("over")} onDragLeave={onDrag("leave")} onDrop={onDrag("drop")}
       onKeyDown={(e) => {
         if (e.key !== "Escape" || e.defaultPrevented || rt.current.composing || isComposingKeyboardEvent(e)) return;
@@ -472,8 +477,8 @@ export function KuloComposer(p: KuloComposerProps) {
         }
       }}
     >
-      {allowAttachments && (
-        <input ref={fileInputRef} type="file" multiple hidden onChange={(e) => {
+      {allowAttachments && !inputDisabled && (
+        <input ref={fileInputRef} type="file" multiple accept={fileAccept} hidden onChange={(e) => {
           const files = Array.from(e.currentTarget.files ?? []);
           e.currentTarget.value = "";
           if (files.length) p.onEnqueueFiles(files);
@@ -543,7 +548,7 @@ export function KuloComposer(p: KuloComposerProps) {
           <>
             {p.deviceJoin && p.deviceJoin.phase !== "conflict" && <CtrlBtn isDisabled={joining} aria-label={tr("取消接入", "Cancel joining")} onPress={cancelJoin}><KuloIcon name="close" size={18} /></CtrlBtn>}
             {allowAttachments && !p.deviceJoin && (
-              <CtrlBtn aria-label={addAttLbl} onPress={() => fileInputRef.current?.click()}>
+              <CtrlBtn isDisabled={inputDisabled} aria-label={addAttLbl} onPress={() => fileInputRef.current?.click()}>
                 <KuloIcon name="add" size={20} />
               </CtrlBtn>
             )}
@@ -552,8 +557,9 @@ export function KuloComposer(p: KuloComposerProps) {
                 {...mentions.inputProps}
                 ref={inputRef} data-kulo-companion-input="" rows={1} aria-label={p.deviceJoin ? tr("接入邀请", "Device invitation") : placeholder}
                 aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`}
-                variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={mentions.value} readOnly={joining}
-                onChange={mentions.onChange} onKeyDown={onKeyDown} onPaste={allowAttachments ? onPaste : undefined}
+                variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={mentions.value}
+                disabled={inputDisabled} readOnly={joining}
+                onChange={mentions.onChange} onKeyDown={onKeyDown} onPaste={allowAttachments && !inputDisabled ? onPaste : undefined}
                 onCompositionStart={() => { rt.current.composing = true; mentions.startComposition(); }}
                 onCompositionEnd={() => { rt.current.composing = false; mentions.endComposition(); }}
               />

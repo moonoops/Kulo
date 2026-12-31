@@ -17,7 +17,7 @@ type Card = P.UiCardSnapshot;
 type Att = P.ChatAttachment;
 type Src = UiCardSource;
 type ImpFn = () => Promise<Att>;
-type FinFn = (tx: Tx, a: Att) => Promise<void | { receipt?: AttachmentReceipt; duplicate?: Att }>;
+type FinFn = (tx: Tx, a: Att) => Promise<void | { receipt?: AttachmentReceipt; duplicate?: Att; asset?: Att }>;
 const MEDIA = kset("image audio video file");
 
 export const isNativeInputCard = (id: string) => id.startsWith("uic_input_");
@@ -417,11 +417,12 @@ export class KuloUiCards {
         const d = await tx.doc(UiCardsDoc);
         if (d.operations[k]) return this.#prior(d.operations[k], fp, "asset");
         const delivery = await fin?.(tx, a);
+        const resolved = delivery?.asset ?? a;
         if (pub && !delivery?.duplicate) {
-          const x = pub(a, partId);
+          const x = pub(resolved, partId);
           await appendPub(tx, s, [x.part], x.fb, delivery?.receipt);
         }
-        const asset = delivery?.duplicate ?? a;
+        const asset = delivery?.duplicate ?? resolved;
         d.operations[k] = { fingerprint: fp, result: { kind: "asset", asset: clone(asset) } };
         return clone(asset);
       });

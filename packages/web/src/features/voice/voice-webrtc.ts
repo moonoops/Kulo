@@ -25,6 +25,7 @@ interface RtcCallbacks {
 }
 export type LiveOffer = { mode: "voice" | "video"; resumeCallId?: string; callGroupId?: string };
 export const WEBRTC_DISCONNECT_GRACE_MS = 6_000;
+export const WEBRTC_CONNECT_TIMEOUT_MS = 10_000;
 const LOCAL_OFFER_TIMEOUT_MS = 8_000;
 const ICE_GATHERING_BUDGET_MS = 2_000;
 
@@ -46,7 +47,7 @@ function captureError(source: VideoSource, err: unknown) {
 // Media goes directly to Live. Only the Hub handles transcripts, delegations and session commands.
 export class VoiceWebRtc {
   readonly #audio = new Audio();
-  readonly #peer = new RTCPeerConnection();
+  readonly #peer: RTCPeerConnection;
   #events?: RTCDataChannel;
   #video?: RTCRtpTransceiver;
   #state: CallVideo = { camera: true, screen: typeof navigator.mediaDevices.getDisplayMedia === "function", busy: true };
@@ -54,6 +55,7 @@ export class VoiceWebRtc {
   #request?: symbol;
   #offered = false;
   #offerTimer?: ReturnType<typeof setTimeout>;
+  #connectTimer?: ReturnType<typeof setTimeout>;
   readonly #started = performance.now();
   #stage = "waitingForSocket";
   #answered = false;
@@ -63,7 +65,17 @@ export class VoiceWebRtc {
   #drain?: ReturnType<typeof setTimeout>;
   #disconnectGrace?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly ws: WebSocket, private readonly cb: RtcCallbacks, private readonly live?: LiveOffer) {
+  constructor(
+    private readonly ws: WebSocket,
+    private readonly cb: RtcCallbacks,
+    private readonly live?: LiveOffer,
+    iceServers?: readonly RTCIceServer[],
+  ) {
+    this.#peer = iceServers?.length ? new RTCPeerConnection({ iceServers: [...iceServers] }) : new RTCPeerConnection();
+    this.#peer.oniceconnectionstatechange = () => {
+      if (this.#closed || this.#opened) return;
+      if (this.#peer.iceConnectionState === "failed") this.#fail(disconnected());
+    };
     this.#peer.onconnectionstatechange = () => {
       if (this.#closed) return;
       const state = this.#peer.connectionState;
@@ -120,6 +132,8 @@ export class VoiceWebRtc {
   }
 
   #fail(message: string) {
+    clearTimeout(this.#connectTimer);
+    this.#connectTimer = undefined;
     this.#clearDisconnectGrace(false);
     if (!this.#closed) this.cb.fail(message);
   }
@@ -149,6 +163,8 @@ export class VoiceWebRtc {
       events.onclose = () => this.#opened ? this.cb.ended() : this.#fail(negotiationError());
       events.onopen = () => {
         if (this.#closed || this.#opened) return;
+        clearTimeout(this.#connectTimer);
+        this.#connectTimer = undefined;
         this.#opened = true;
         this.cb.opened();
       };
@@ -190,7 +206,12 @@ export class VoiceWebRtc {
     this.#stage = "setRemoteDescription";
     try {
       await this.#peer.setRemoteDescription({ type: "answer", sdp });
+      if (this.#closed || this.#opened) return;
       this.#stage = "waitingForMedia";
+      clearTimeout(this.#connectTimer);
+      this.#connectTimer = setTimeout(() => {
+        if (!this.#closed && !this.#opened) this.#fail(negotiationError());
+      }, WEBRTC_CONNECT_TIMEOUT_MS);
     }
     catch { this.#fail(negotiationError()); }
   }
@@ -284,10 +305,12 @@ export class VoiceWebRtc {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#offerTimer);
+    clearTimeout(this.#connectTimer);
+    this.#connectTimer = undefined;
     this.#clearDisconnectGrace(false);
     this.#request = undefined;
     this.#releaseVideo();
-    this.#peer.onicegatheringstatechange = this.#peer.onconnectionstatechange = this.#peer.ontrack = null;
+    this.#peer.onicegatheringstatechange = this.#peer.oniceconnectionstatechange = this.#peer.onconnectionstatechange = this.#peer.ontrack = null;
     this.#audio.pause();
     this.#audio.srcObject = null;
     // Capture has stopped. Allow the server to drain the session before disconnecting.

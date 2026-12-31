@@ -29,6 +29,8 @@ async function topicFixture(answer: (id: Speaker, n: number) => ReturnType<NonNu
   } });
   const { hub } = fx;
   await hub.ambientModel.configure({ mode: "off" });
+  const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  await hub.collaboration.saveAgent({ ...evolver, enabled: true });
   const router = vi.spyOn(hub.ambientModel, "completeDedicatedBackgroundJson");
   const topic = await hub.collaboration.saveTopic({ title: "讨论方案", members: ["kulo", "evolver"] });
   const cid = topic.conversationId;
@@ -136,6 +138,8 @@ it("keeps an express assignment with Kulo and its invited worker, without asking
     worker: [reportTurn("核对完毕", { deliverable: "已比对两份记录" })],
   });
   await hub.ambientModel.configure({ mode: "off" });
+  const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  await hub.collaboration.saveAgent({ ...evolver, enabled: true });
   const worker = await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "" });
   const topic = await hub.collaboration.saveTopic({ title: "共同话题", members: ["kulo", "evolver", worker.id] });
   const text = "@Kulo 让 Coder 核对两份记录，你跟进。";

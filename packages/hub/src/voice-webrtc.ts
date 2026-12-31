@@ -4,7 +4,7 @@ import { hubFetch, readBoundedResponseText } from "./core/http-client.js";
 import { compact, isRecord } from "./core/validation.js";
 import { safeFail, VoiceLiveError } from "./voice-live-errors.js";
 
-export { supportsLiveVideo } from "@kulo/protocol";
+export { supportsLiveVideo, supportsWebRtcLiveVideo, supportsWsLiveVideo } from "@kulo/protocol";
 
 export interface LiveWebRtcSession { answer: string; sideband: string }
 export type LiveWebRtcLogger = (phase: string, details: Record<string, unknown>, raw?: string) => void;

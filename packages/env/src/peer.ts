@@ -29,16 +29,21 @@ import {
   startAfterRes, tryServeLocalWebAsset, upgradeChecks, verifyPeerSharedUi,
 } from "./peer-http-helpers.js";
 import { createPeerSecureRouteSync, getHubScope, PeerMediaSessionStore, proxyPeerHttpRequest, retainPairedPeerPin } from "./peer-media-session.js";
+import { PeerOfflineCache, type PeerOfflineCacheKeyStore } from "./peer-offline-cache.js";
+import { PeerOfflinePrefetcher } from "./peer-offline-prefetch.js";
+import { buildOfflineSnapshotResponse } from "./peer-offline-query.js";
 import { claimDevicePeer, DevicePeerInUseError, type DevicePeerOwner } from "./peer-runtime-owner.js";
 import { createPinnedHttpsAgent } from "./pinned-tls.js";
 import { closeServer, errMsg, listenServer, tryJson } from "./platform-fs.js";
 import { PublicIngressManager } from "./public-ingress.js";
 import { RelayServer, type WsRelayTarget } from "./relay-server.js";
 import { SSH_PEER_RETIRED } from "./rpc-channel.js";
+import { VoiceEdgeServer } from "./voice-edge-server.js";
 
 const LOCAL_PATHS = new Set([
   "/api/devices/join", "/api/devices/leave", "/api/devices/role-transition",
   "/api/devices/cluster-status", "/api/devices/promote", "/api/devices/cluster-conflict-notice",
+  "/api/devices/offline-cache",
 ]);
 const WS_UPGRADE_RE = /^\/ws\/(?:client|computer-preview)$|^\/api\/voice\/calls\/[^/]+\/socket$/;
 const bearer = (req: http.IncomingMessage) => /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
@@ -85,6 +90,8 @@ export interface StartDevicePeerOptions {
   onStandbyRetired?: (error?: unknown) => void;
   headlessReceipt?: HeadlessReleaseReceipt;
   macInventoryHash?: string;
+  offlineCacheKeyStore?: PeerOfflineCacheKeyStore;
+  offlineCacheDir?: string;
   onRemoteUpdate?: (
     request: RemoteDeviceUpdateRequest,
     ctx: {
@@ -119,7 +126,7 @@ async function listenDevicePeer(
   const st = {
     cfg: initCfg, hub: new URL(initCfg.hubUrl), act: undefined as unknown as PeerRouteTarget,
     createOnReg: opts.configPath !== undefined && !existsSync(cfgPath),
-    ingress: opts.publicIngress, relay: undefined as RelayServer | undefined,
+    ingress: opts.publicIngress, relay: undefined as RelayServer | undefined, voiceEdge: undefined as VoiceEdgeServer | undefined,
     httpAgent: new http.Agent({ keepAlive: true }),
     httpsRoute: undefined as unknown as { origin: string; spkiSHA256?: string; agent: https.Agent },
     dialGen: 0, port: 0, listenHost: (standby && initCfg.standby?.enabled ? "0.0.0.0" : "127.0.0.1") as "127.0.0.1" | "0.0.0.0",
@@ -164,7 +171,7 @@ async function listenDevicePeer(
   };
   st.httpsRoute = makeHttps();
 
-  if (!initCfg.publicAccess?.enabled || initCfg.publicAccess.allowRelay === false) await st.ingress?.stop();
+  if (!initCfg.publicAccess?.enabled || (initCfg.publicAccess.allowRelay === false && initCfg.publicAccess.allowVoiceEdge !== true)) await st.ingress?.stop();
   const logRelay = (e: unknown) => log(`Public relay: ${errMsg(e)}`);
   const getWsRelayTarget = (): WsRelayTarget | null => {
     const t = ep.relayControlTarget(st.act.nodeId);
@@ -186,6 +193,23 @@ async function listenDevicePeer(
   const media = new PeerMediaSessionStore();
   const observed = new Map<string, ObservedClusterNode>();
   let agent!: KuloEnvAgent;
+  let prefetcher!: PeerOfflinePrefetcher;
+  const offlineCache = new PeerOfflineCache({
+    cacheDir: opts.offlineCacheDir ?? path.join(path.dirname(cfgPath), "offline-cache"),
+    expectedHubId: () => peerScopeHubId(st.cfg),
+    expectedPrincipalId: () => st.cfg.deviceId,
+    keyStore: opts.offlineCacheKeyStore,
+    onLog: log,
+    onMessagesObserved: (_topicId, msgs) => prefetcher?.enqueueMessages(msgs),
+    onTopicsObserved: (topics, activities) => prefetcher?.enqueueSidebarTopics(topics, activities),
+  });
+  prefetcher = new PeerOfflinePrefetcher({
+    cache: offlineCache,
+    isOnline: () => Boolean(!st.closed && agent?.registered && !st.rErr),
+    getTarget: () => (st.closed ? undefined : {
+      origin: st.hub.origin, clientToken: st.cfg.clientToken, spkiSHA256: st.act.spkiSHA256, nodeId: st.act.nodeId,
+    }),
+  });
 
   const stHubId = () => (!st.closed && isStandby() ? peerScopeHubId(st.cfg) : undefined);
   const getStPin = () => (st.stPin && st.stPin.hubId === stHubId() ? st.stPin.pin : undefined);
@@ -316,12 +340,15 @@ async function listenDevicePeer(
     if (!next || (o === st.hub.origin && next.nodeId === st.act.nodeId && next.spkiSHA256 === st.act.spkiSHA256)) return;
     installRoute(next, true);
     media.invalidateAll();
+    prefetcher.reset();
+    if (!st.cfg.cluster) offlineCache.invalidateAll("hub_switched");
     for (const r of upstreams) r.destroy(new Error("Cluster primary changed"));
     st.httpAgent.destroy();
     st.httpAgent = new http.Agent({ keepAlive: true });
     browserWs.disconnect("Cluster primary changed");
     const prevR = st.relay;
     st.relay = undefined;
+    st.voiceEdge?.closeAllSessions("hub_switched", false);
     void prevR?.close().catch(logRelay);
     clusterCtrl.resetFail();
     st.rErr = undefined;
@@ -432,11 +459,17 @@ async function listenDevicePeer(
       const ch = roles.lookup(t.searchParams.get("id") ?? "");
       return ch ? ok(res, ch) : deny(res, 404, "未找到切换记录。");
     },
+    "GET /api/devices/offline-cache": (_req, res, t) => runAsync(res, async () => {
+      await offlineCache.ready;
+      ok(res, buildOfflineSnapshotResponse(offlineCache, t.searchParams.get("topic") ?? undefined));
+    }, "读取离线缓存失败。"),
     "POST /api/devices/leave": (req, res) => {
       if (!roles.canLeave) return deny(res, 409, "不支持在线退出主机。");
       try {
         const ch = roles.leave(st.cfg, reqTxId(req));
         media.invalidateAll();
+        prefetcher.reset();
+        offlineCache.invalidateAll("left_hub");
         startAfterRes(res, ch);
       } catch (e) { deny(res, 409, errMsg(e, "无法切换模式。")); }
     },
@@ -446,6 +479,8 @@ async function listenDevicePeer(
       const checkTasks = async () => { if (!force && agent.hasActiveExecution) throw httpErr("本机正在执行任务。", 409, "local_tasks_running"); };
       const ch = roles.join(input, checkTasks, reqTxId(req), rootDir ?? st.cfg.rootDir, { config: st.cfg, isSameHub: () => isSameHub(input) });
       media.invalidateAll();
+      prefetcher.reset();
+      offlineCache.invalidateAll("joined_new_hub");
       startAfterRes(res, ch);
     }, "无法处理接入请求。", true),
     "GET /api/devices": (req, res, t) => {
@@ -462,6 +497,8 @@ async function listenDevicePeer(
           }
           if (up.status === 401 || up.status === 403) {
             media.invalidateAll();
+            prefetcher.reset();
+            offlineCache.invalidateAll("device_revoked");
             return ok(res, offlineView("主机已移除此设备或已关闭互联。", local));
           }
           ok(res, offlineView(`主机响应异常（HTTP ${up.status}）。`, local));
@@ -506,6 +543,7 @@ async function listenDevicePeer(
       httpsAgent: st.httpsRoute.agent, pinnedHttpsRoute: st.httpsRoute,
       activeSpkiSHA256: st.act.spkiSHA256 === st.cfg.hubSpkiSHA256 ? sec.pairedPushPin : undefined,
       activeUpstreams: upstreams, hubScope: scope(), proxyConnectTimeoutMs: proxyMs, mediaSessions: media, mediaRead,
+      offlineCache, isUpstreamOnline: isOnline,
     });
   });
 
@@ -519,7 +557,17 @@ async function listenDevicePeer(
     const end = (s: string) => sock.end(`HTTP/1.1 ${s}\r\nConnection: close\r\n\r\n`);
     if (!target || !WS_UPGRADE_RE.test(target.pathname)) return void end("403 Forbidden");
     if (!isAuthLocal(req, target)) return void end("401 Unauthorized");
-    browserWs.forward(req, sock, head, target, st.cfg.clientToken, target.protocol === "https:" && st.act.spkiSHA256 ? st.httpsRoute.agent : undefined);
+    const wsHooks = target.pathname === "/ws/client" ? {
+      onUpstreamTextMessage: (raw: string) => offlineCache.observeWsFrame(raw),
+      onUpstreamClose: (code: number) => {
+        if (code === 4001) {
+          media.invalidateAll();
+          prefetcher.reset();
+          offlineCache.invalidateAll("ws_unauthorized");
+        }
+      },
+    } : undefined;
+    browserWs.forward(req, sock, head, target, st.cfg.clientToken, target.protocol === "https:" && st.act.spkiSHA256 ? st.httpsRoute.agent : undefined, wsHooks);
   });
 
   const protectedPaths = [...new Set([path.dirname(cfgPath), ...(opts.protectedPaths ?? []).map((e) => path.resolve(e))])];
@@ -562,20 +610,35 @@ async function listenDevicePeer(
           return agent.sendRelayStatus({ configRevision: dir.configRevision, state: "stopped", activeConnections: 0 });
         }
         st.ingress ??= new PublicIngressManager({ stateDir: path.dirname(cfgPath), onLog: opts.onLog });
+        const ve = new VoiceEdgeServer({
+          publicIngress: st.ingress,
+          onReady: (m) => { if (!st.closed && st.voiceEdge === ve) agent.sendVoiceEdgeReady(m); },
+          onEvent: (m) => { if (!st.closed && st.voiceEdge === ve) agent.sendVoiceEdgeEvent(m); },
+          onClosed: (m) => { if (!st.closed && st.voiceEdge === ve) agent.sendVoiceEdgeClosed(m); },
+        });
+        st.voiceEdge = ve;
         const rs: RelayServer = new RelayServer({
-          publicIngress: st.ingress, getWsRelayTarget,
+          publicIngress: st.ingress, getWsRelayTarget, voiceEdge: ve,
           onStatusChange: (rep) => { if (!st.closed && st.relay === rs) agent.sendRelayStatus(rep); },
         });
         st.relay = rs;
       }
       void st.relay.applyConfig(dir).catch(logRelay);
-      if (dir.enabled) {
+      if (dir.enabled && dir.allowRelay !== false) {
         queueMicrotask(() => {
           const n = ep.relayControlTarget(st.act.nodeId);
           if (n && n.origin !== st.hub.origin) applyUpd(() => switchRouteOrigin(n.origin, n.spkiSHA256));
         });
       }
     },
+    onVoiceEdgeOpen: (msg) => {
+      if (st.closed || !st.voiceEdge?.enabled) {
+        return agent.sendVoiceEdgeReady({ callId: msg.callId, ok: false, error: "Voice Edge is disabled on this Env" });
+      }
+      st.voiceEdge.openSession(msg);
+    },
+    onVoiceEdgeCommand: (msg) => { if (!st.closed) st.voiceEdge?.handleCommand(msg); },
+    onVoiceEdgeClose: (msg) => { if (!st.closed) st.voiceEdge?.closeSession(msg); },
     onClusterTopology: (t) => { if (isClusterTopology(t)) applyUpd(() => applyTopology(t)); },
     onStandbyAuth: (auth) => {
       if (!standby) return;
@@ -598,6 +661,8 @@ async function listenDevicePeer(
     onConnectionStateChange: (reg, code) => {
       if (reg) return clusterCtrl.resetFail();
       sec.cancel();
+      prefetcher.reset();
+      st.voiceEdge?.closeAllSessions("hub_disconnected", false);
       if (code !== SSH_PEER_RETIRED || opts.updateMode !== "peer-bundle" || st.closed) return;
       st.retiring = true;
       void closePeer().then(() => opts.onStandbyRetired?.(), (e) => {
@@ -672,6 +737,7 @@ async function listenDevicePeer(
   ready.catch((e: unknown) => { if (!st.closed) recordErr(e); });
 
   const closeRelay = async () => {
+    await st.voiceEdge?.close().catch(logRelay);
     if (st.retiring) await st.relay?.retireForStandby();
     else if (st.prom && opts.publicIngress) await st.relay?.handOffToHub();
     else await st.relay?.close({ keepListening: true });
@@ -681,6 +747,7 @@ async function listenDevicePeer(
     st.closed = true;
     sec.cancel();
     media.invalidateAll();
+    prefetcher.close();
     upgrades.close();
     clearInterval(clusterT);
     clearTimeout(st.retryT);
@@ -692,7 +759,7 @@ async function listenDevicePeer(
     for (const s of sockets) s.destroy();
     server.closeAllConnections?.();
     const res = await Promise.allSettled([
-      standby?.close(), st.stPending, closeRelay(), agent.stop(), closeServer(server),
+      offlineCache.close(), standby?.close(), st.stPending, closeRelay(), agent.stop(), closeServer(server),
     ]);
     try {
       unpubRt?.();

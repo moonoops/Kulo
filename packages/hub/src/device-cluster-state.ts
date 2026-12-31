@@ -35,6 +35,7 @@ const isOptKey = (v: unknown) => v === undefined || (typeof v === "string" && H.
 const isPosInt = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const relayCap = (e?: P.EnvNodeDescriptor) => e?.executionKind !== "native-device" && e?.capabilities.includes(P.PUBLIC_RELAY_CAPABILITY) === true;
+const voiceEdgeCap = (e?: P.EnvNodeDescriptor) => e?.executionKind !== "native-device" && e?.capabilities.includes(P.PUBLIC_VOICE_EDGE_CAPABILITY) === true;
 const devView = (d: P.InterconnectedDevice) => compact({ ...d } as Record<string, unknown>) as unknown as P.InterconnectedDevice;
 const CORRUPT = "设备互联配置已损坏，请检查 devices.json。";
 
@@ -189,13 +190,15 @@ export function buildDeviceClusterTopology(
 }
 
 function currentTransport(source?: P.DeviceTransport & { online: boolean }): P.DeviceTransport {
-  if (!source?.online || !source.transportRoute) return {};
-  const { transportRoute, relayNodeId, p2pPath, turnPolicyMode } = source;
+  if (!source?.online || (!source.transportRoute && !source.ipFamily)) return {};
+  const { transportRoute, relayNodeId, p2pPath, turnPolicyMode, ipFamily, relayIpFamily } = source;
   return {
-    transportRoute,
+    ...(transportRoute ? { transportRoute } : {}),
     relayNodeId: transportRoute === "relay" ? relayNodeId : undefined,
     p2pPath: transportRoute === "p2p" ? p2pPath : undefined,
     turnPolicyMode: transportRoute === "p2p" && p2pPath === "turn" ? turnPolicyMode : undefined,
+    ...(ipFamily ? { ipFamily } : {}),
+    ...(transportRoute === "relay" && relayIpFamily ? { relayIpFamily } : {}),
   };
 }
 
@@ -216,13 +219,15 @@ export function buildClusterDeviceViews(
     devView({
       ...local, kind: "local", deviceKind: "computer", status: "online", clusterRole: "primary",
       isPreferredPrimary: local.id === preferredId, warmStandbyCapable: true,
-      publicRelayCapable: relayCap(envs.find((e) => e.kind === "local")), publicAccess: localPub && { ...localPub },
+      publicRelayCapable: relayCap(envs.find((e) => e.kind === "local")),
+      voiceEdgeCapable: voiceEdgeCap(envs.find((e) => e.kind === "local")),
+      publicAccess: localPub && { ...localPub },
     }),
     ...recs.map((d) => {
       const env = envMap.get(d.id), pres = d.mobile && d.pairedAt ? presenceReg?.view(d.id) : undefined;
       const info = env?.online ? env.info ?? d.info : d.info ?? env?.info, sb = Boolean(d.standby);
       const ssh = sshHostBinding(d);
-      const source = pres?.online && (pres.transportRoute || pres.viaCompanion) ? pres : env;
+      const source = pres?.online && (pres.transportRoute || pres.viaCompanion || pres.ipFamily) ? pres : env;
       return devView({
         id: d.id, name: d.name, kind: d.kind, companionDeviceId: d.companionDeviceId, connectionMode: pres?.connectionMode,
         ...currentTransport(source), viaCompanion: pres?.viaCompanion,
@@ -235,7 +240,7 @@ export function buildClusterDeviceViews(
         ...(ssh && { sshConfigHost: ssh.sshConfigHost, sshSourceDeviceId: ssh.sshSourceDeviceId }),
         clusterRole: sb ? "standby" : "peer", isPreferredPrimary: d.id === preferredId,
         warmStandbyCapable: Boolean(!d.mobile && d.kind !== "ssh" && (env?.capabilities.includes(P.WARM_STANDBY_CAPABILITY) || d.standbyPublicKey)),
-        publicRelayCapable: !d.mobile && relayCap(env), publicAccess: d.publicAccess && { ...d.publicAccess },
+        publicRelayCapable: !d.mobile && relayCap(env), voiceEdgeCapable: !d.mobile && voiceEdgeCap(env), publicAccess: d.publicAccess && { ...d.publicAccess },
         syncStatus: sb ? (syncs.get(d.id) ?? { state: "pending" }) : undefined,
         ...(!d.mobile ? {
           kuloVersion: env?.online ? env.kuloVersion ?? d.kuloVersion : d.kuloVersion,
@@ -252,7 +257,7 @@ export function buildClusterDeviceViews(
       kind: e.kind, status: e.online ? "online" : "offline", ...currentTransport(e),
       deviceKind: e.executionKind === "native-device" ? P.resolveMobileDeviceKind(e.platform) : "computer",
       rootDir: e.rootDir, info: e.info && H.parseDeviceInfo(e.info), lastSeenAt: e.lastSeenAt,
-      clusterRole: "peer", warmStandbyCapable: e.capabilities.includes(P.WARM_STANDBY_CAPABILITY), publicRelayCapable: relayCap(e),
+      clusterRole: "peer", warmStandbyCapable: e.capabilities.includes(P.WARM_STANDBY_CAPABILITY), publicRelayCapable: relayCap(e), voiceEdgeCapable: voiceEdgeCap(e),
       ...(e.executionKind !== "native-device" ? {
         kuloVersion: e.kuloVersion, updateMode: e.updateMode,
         remoteUpdateCapable: e.capabilities.includes(P.REMOTE_UPDATE_CAPABILITY),

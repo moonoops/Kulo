@@ -141,7 +141,7 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
         "kulo_model_calibrate",
         "Atomically calibrate public parameters (contextWindow, maxTokens, modalities, vision, reasoning, "
         + "thinkingEnabled, thinkingLevels, thinkingLevelMap, nativeTools, name, purpose) across existing connections "
-        + "after user confirmation on a single review card. Never modifies baseUrl/api/credentials. `updates_json`: JSON array of `{ providerId, models: [{ id, patch }] }`.",
+        + "after user confirmation on a single review card. Never modifies baseUrl/api/credentials. `updates_json`: JSON-encoded array string of `{ providerId, models: [{ id, patch }] }`.",
         toolObj({ updates_json: str(), title: optStr() }),
         async (a, id) => {
           if (!options.calibrate) throw new Error("批量模型校准当前不可用。");
@@ -174,7 +174,7 @@ export function createModelConfigurationToolsExtension(options: ModelConfigurati
       ),
       mTool(
         "kulo_model_configuration_update",
-        "Update a public model draft for user review (provider_json holds id/name/api/baseUrl/models with no secrets; "
+        "Update a public model draft for user review (provider_json is a JSON object string with id/name/api/baseUrl/models with no secrets; "
         + "selected_model_ids selects models to add; optional draft_id and default_model_id; does not auto-save).",
         toolObj({
           expected_revision: num(), draft_id: optStr(), provider_json: str(),
@@ -231,10 +231,10 @@ export function createGlobalSettingsToolsExtension(get: () => SettingsAssistant)
       gTool(
         "kulo_settings_update",
         "Propose allowlisted settings changes after reading settings. A card requests approval. The desktop may require local confirmation. Check the result with kulo_settings_read(action_id). Allowed sections are model, executor and presentation. "
-        + "Use a changes object. This excludes credentials, "
-        + "URLs, and Identity files). "
+        + "Encode changes as a JSON object string. This excludes credentials, "
+        + "URLs, and Identity files. "
         + "关键词：修改设置 调整并发上限 切换默认模型 改名 自动归档",
-        toolObj({ block: strEnum(["model", "executor", "presentation"]), changes: str(), title: str() }),
+        toolObj({ block: strEnum(["model", "executor", "presentation"]), changes: str({ minLength: 1, maxLength: 8000, description: "JSON-encoded nonempty object of allowed fields and scalar values." }), title: str() }),
         async (a, api) => get().update(a.block, a.changes, a.title, api.callId, Number(api.conversationId)),
       ),
       gTool(

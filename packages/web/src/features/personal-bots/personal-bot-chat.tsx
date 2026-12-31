@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@heroui/react";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { UserAvatar } from "../../components/user-avatar";
 import { useUserProfilePreferences, type UserAvatarValue } from "../../components/user-profile-preferences";
-import { errMsg, kuloRest } from "../../kulo-api";
-import { KuloComposer, type DraftAttachment, type PreviewableImage } from "../../kulo-composer";
+import { errMsg, kuloRest, resolveAssetUrl } from "../../kulo-api";
+import { KuloComposer, useTopicAttachments, type DraftAttachment, type PreviewableImage } from "../../kulo-composer";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
@@ -17,7 +17,13 @@ import { useConversationFocus } from "../chat/use-conversation-focus";
 import { formatMessageTime, MessageActionTarget } from "../chat/message-actions";
 import { SenderAvatar } from "../chat/sender-avatar";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
-import { personalBotDisplayName, personalBotMessageStatusLabel } from "./personal-bot-catalog";
+import {
+  isPersonalBotReceiveOnly,
+  MUSE_SDK_ACCEPT,
+  personalBotDisplayName,
+  personalBotMessageStatusLabel,
+  validateMuseSdkFile,
+} from "./personal-bot-catalog";
 import "../chat/chat-bubbles.css";
 import "../chat/chat-content.css";
 import "../chat/chat-ui.css";
@@ -78,11 +84,32 @@ function PersonalBotMessageRow({
   if (msg.direction === "user") {
     const name = userName || t("我", "Me");
     const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
+    const imageArtifacts = (msg.artifacts ?? []).filter((a) => a.url && (!a.mimeType || a.mimeType.startsWith("image/")));
     const userContent = (
       <MessageActionTarget role="user" bubbleName={bubbleMode ? name : undefined} copyText={msg.text} timestamp={ts}>
         <div className="kulo-chat-content" data-role="user">
           <div className="flex w-full max-w-full flex-col items-end gap-1">
-            <div className="mc-user-message kulo-chat-user-text">{msg.text}{clock}</div>
+            {imageArtifacts.length > 0 && (
+              <div className="kulo-personal-bot-user-images">
+                {imageArtifacts.map((art, idx) => {
+                  const src = art.url!.startsWith("blob:") ? art.url! : resolveAssetUrl(art.url!);
+                  return (
+                    <button
+                      key={`${art.name}-${idx}`}
+                      type="button"
+                      className="kulo-personal-bot-user-image-btn"
+                      aria-label={t(`预览 ${art.name}`, `Preview ${art.name}`)}
+                      onClick={() => onPreviewImage?.({ src, name: art.name })}
+                    >
+                      <img src={src} alt={art.name} className="kulo-personal-bot-user-image" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {(msg.text || (!imageArtifacts.length && clock)) && (
+              <div className="mc-user-message kulo-chat-user-text">{msg.text}{clock}</div>
+            )}
             {statusNote && (
               <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
                 <span
@@ -263,10 +290,41 @@ export function PersonalBotChatView({
   const focused = useConversationFocus();
 
   const name = personalBotDisplayName(bot);
+  const receiveOnly = isPersonalBotReceiveOnly(bot);
+  const museCanAttach = bot.agentKind === "muse" && Boolean(bot.hasMuseSdk);
   const conversationKey = `personal-bot:${bot.accountId}`;
+  const topicAtt = useTopicAttachments();
+  const attachments = museCanAttach ? topicAtt.getAttachments(conversationKey) : EMPTY_ATTACHMENTS;
   const draft = drafts[bot.accountId] ?? "";
   const draftRef = useRef(draft);
   draftRef.current = draft;
+
+  const enqueueMuseFiles = useCallback((files: FileList | File[]) => {
+    if (!museCanAttach) return;
+    const list = [...files].filter(Boolean);
+    if (!list.length) return;
+    const existingCount = topicAtt.getAttachments(conversationKey).length;
+    const valid: File[] = [];
+    let firstError: string | undefined;
+    for (const file of list) {
+      const err = validateMuseSdkFile(file);
+      if (err) {
+        firstError ??= err;
+        continue;
+      }
+      if (existingCount + valid.length >= P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE) {
+        firstError ??= t(
+          `单次最多向 Meta Muse 发送 ${P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE} 张图片。`,
+          `Up to ${P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE} images per message for Meta Muse.`,
+        );
+        break;
+      }
+      valid.push(file);
+    }
+    if (firstError) setError(firstError);
+    else setError(null);
+    if (valid.length) topicAtt.enqueueFiles(conversationKey, valid);
+  }, [conversationKey, museCanAttach, t, topicAtt]);
 
   const setDraftFor = useCallback((accountId: string, next: string) => {
     if (accountId === activeAccountRef.current) draftRef.current = next;
@@ -363,15 +421,28 @@ export function PersonalBotChatView({
 
   const submit = async () => {
     const text = draftRef.current.trim();
-    if (!text || !connected) return;
+    const readyAtts = museCanAttach
+      ? topicAtt.getAttachments(conversationKey).filter((a) => a.status === "ready" && a.attachment)
+      : [];
+    const attachmentIds = readyAtts.map((a) => a.attachment!.id);
+    if (receiveOnly || (!text && attachmentIds.length === 0) || !connected) return;
     const targetAccountId = bot.accountId;
+    const targetConvKey = conversationKey;
     const now = Date.now();
     const clientId = `optimistic_${now}_${Math.random().toString(36).slice(2, 8)}`;
+    const optimisticArtifacts: P.PersonalBotMessageArtifact[] | undefined = readyAtts.length
+      ? readyAtts.map((a) => ({
+        name: a.name,
+        mimeType: a.mimeType,
+        url: a.previewUrl || a.attachment?.url,
+      }))
+      : undefined;
     const optimisticMsg: DisplayPersonalBotMessage = {
       id: clientId,
       accountId: targetAccountId,
       direction: "user",
       text,
+      artifacts: optimisticArtifacts,
       status: "queued",
       createdAt: now,
       updatedAt: now,
@@ -380,17 +451,23 @@ export function PersonalBotChatView({
     nearBottomRef.current = true;
     setShowToBottom(false);
     setDraftFor(targetAccountId, "");
+    if (readyAtts.length) topicAtt.clearAttachments(targetConvKey);
     setError(null);
     setPendingMessages((prev) => [...prev, optimisticMsg]);
     try {
-      const res = await kuloRest.sendPersonalBotMessage(targetAccountId, text);
+      const res = await kuloRest.sendPersonalBotMessage(
+        targetAccountId,
+        text,
+        attachmentIds.length ? attachmentIds : undefined,
+      );
       if (activeAccountRef.current !== targetAccountId) return;
       setPendingMessages((prev) => prev.filter((m) => m.id !== clientId));
       setMessages((prev) => mergeServerMessages(prev, res.message));
     } catch (e) {
       if (activeAccountRef.current !== targetAccountId) return;
       setPendingMessages((prev) => prev.filter((m) => m.id !== clientId));
-      setDrafts((prev) => (prev[targetAccountId]?.trim() ? prev : { ...prev, [targetAccountId]: text }));
+      if (text) setDrafts((prev) => (prev[targetAccountId]?.trim() ? prev : { ...prev, [targetAccountId]: text }));
+      if (readyAtts.length) topicAtt.restoreAttachments(targetConvKey, readyAtts);
       setDraftRevision((v) => v + 1);
       setError(errMsg(e, "发送失败", "Could not send message"));
     }
@@ -416,8 +493,27 @@ export function PersonalBotChatView({
             title={t(`${name} 尚未完成连接`, `${name} is not linked yet`)}
             action={<Button size="sm" variant="secondary" onPress={onOpenSettings}>{t("完成连接", "Finish linking")}</Button>}
           >
-            {t("完成一次授权后，对方主动推送的汇报和你发送的任务都会自动同步到这里。",
-              "Once linked, updates from this agent and messages you send here sync automatically.")}
+            {receiveOnly
+              ? t("完成一次授权后，对方主动推送的汇报与消息会自动同步到这里。",
+                "Once linked, updates and messages pushed by this agent sync here automatically.")
+              : t("完成一次授权后，对方主动推送的汇报和你发送的任务都会自动同步到这里。",
+                "Once linked, updates from this agent and messages you send here sync automatically.")}
+          </StatusAlert>
+        </div>
+      )}
+
+      {!receiveOnly && (bot.hasWebhook || bot.hasMuseSdk) && bot.lastPushError && (
+        <div className="shrink-0 px-4 pt-3">
+          <StatusAlert
+            status="danger"
+            title={t("实时推送失败", "Live push failed")}
+            action={(
+              <Button size="sm" variant="secondary" onPress={onOpenSettings}>
+                {bot.hasMuseSdk ? t("检查 SDK 配置", "Check SDK config") : t("检查 Webhook", "Check webhook")}
+              </Button>
+            )}
+          >
+            {bot.lastPushError}
           </StatusAlert>
         </div>
       )}
@@ -426,7 +522,9 @@ export function PersonalBotChatView({
         conversationKey={conversationKey}
         empty={displayMessages.length === 0}
         ready={!loading}
-        welcomeTitle={t(`想和 ${name} 聊点什么？`, `What would you like to ask ${name}?`)}
+        welcomeTitle={receiveOnly
+          ? t(`等待接收 ${name} 的消息`, `Waiting for messages from ${name}`)
+          : t(`想和 ${name} 聊点什么？`, `What would you like to ask ${name}?`)}
         onChooseRecommendation={noopRecommend}
         transcript={(
           <div className="kulo-chat-stage">
@@ -470,18 +568,28 @@ export function PersonalBotChatView({
               </Button>
             )}
             <KuloComposer
-              draftText={draft}
+              draftText={receiveOnly ? "" : draft}
               draftRevision={draftRevision}
-              onDraftTextChange={(next) => setDraftFor(bot.accountId, next)}
-              attachments={EMPTY_ATTACHMENTS}
-              onEnqueueFiles={noopFiles}
-              onRemoveAttachment={noopRemove}
+              onDraftTextChange={(next) => { if (!receiveOnly) setDraftFor(bot.accountId, next); }}
+              attachments={attachments}
+              onEnqueueFiles={museCanAttach ? enqueueMuseFiles : noopFiles}
+              onRemoveAttachment={museCanAttach ? (id) => topicAtt.removeAttachment(conversationKey, id) : noopRemove}
+              onRetryAttachment={museCanAttach ? (id) => topicAtt.retryAttachment(conversationKey, id) : undefined}
+              onCancelAttachment={museCanAttach ? (id) => topicAtt.cancelAttachment(conversationKey, id) : undefined}
+              onPreviewImage={onPreviewImage}
               onSubmit={() => void submit()}
               connected={connected}
-              canQueueMessages={connected}
-              allowAttachments={false}
+              canQueueMessages={!receiveOnly && connected}
+              inputDisabled={receiveOnly}
+              isSendDisabled={receiveOnly}
+              allowAttachments={museCanAttach}
+              fileAccept={museCanAttach ? MUSE_SDK_ACCEPT : undefined}
               allowVoice={false}
-              placeholder={t(`给 ${name} 发消息···`, `Message ${name}…`)}
+              placeholder={receiveOnly
+                ? t(`暂不支持向 ${name} 发送消息`, `Sending to ${name} is not supported yet`)
+                : museCanAttach
+                  ? t(`给 ${name} 发消息或图片（≤2 MiB）···`, `Message or send images (≤2 MiB) to ${name}…`)
+                  : t(`给 ${name} 发消息···`, `Message ${name}…`)}
               textareaRef={textareaRef}
               conversationKey={conversationKey}
             />

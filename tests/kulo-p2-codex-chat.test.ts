@@ -520,7 +520,7 @@ it("rebuilds a pre-upgrade tool surface, routes a native question from an indepe
     const d = await tx.doc(MainBrainStateDoc);
     const session = d.sessions[String(topic.conversationId)]!;
     expect(session.toolSurfaceVersion).toBe(P.MAIN_BRAIN_TOOL_SURFACE_VERSION);
-    session.toolSurfaceVersion = 3;
+    session.toolSurfaceVersion = P.MAIN_BRAIN_TOOL_SURFACE_VERSION - 1;
   }, BG);
   f.native.threadId = "upgraded-thread";
   await send(3);

@@ -69,6 +69,18 @@ function executionEfforts(st: State, cfg: ExecutionSettings, topic: P.TopicSumma
   return { ...sender, level, thinkingLevelOverride: level };
 }
 
+/** Sanitized execution-mode summary for member discovery; omits models, clients and accounts. */
+export function memberExecutionProfile(assistant: P.TopicAssistant | undefined, cfg: Settings) {
+  const available = Boolean(assistant && memberGrantKey(assistant, cfg.externalClients, cfg.model));
+  if (!available) return { available: false as const };
+  const external = Boolean(assistant!.mainBrain?.clientId && cfg.externalClients?.[assistant!.mainBrain.clientId]);
+  return {
+    available: true as const,
+    execution: external ? "external" as const : "builtin" as const,
+    capabilities: external ? ["external_tools", "android"] as const : ["preview_only"] as const,
+  };
+}
+
 /** Invoked only by the explicit member-discovery tool. Private notes and connection details stay in the Hub. */
 export function workspaceCandidates(st: State, cid: number, cfg: Settings) {
   if (workspaceActor(st, cid) !== "kulo") throw new KuloHttpError(403, "member_delegation_denied", "只有 Kulo 能安排其他成员。");
@@ -79,8 +91,7 @@ export function workspaceCandidates(st: State, cid: number, cfg: Settings) {
     const m = workspaceMember(st, id);
     if (!m) return [];
     const a = workspaceSelection(st, cfg, id);
-    return [{ id, name: m.name, duty: m.instructions.split(/\r?\n/)[0]?.slice(0, 160) ?? "",
-      available: !!a && !!memberGrantKey(a, cfg.externalClients, cfg.model) }];
+    return [{ id, name: m.name, duty: m.instructions.split(/\r?\n/)[0]?.slice(0, 160) ?? "", ...memberExecutionProfile(a, cfg) }];
   });
 }
 

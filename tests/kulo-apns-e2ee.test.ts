@@ -1047,6 +1047,8 @@ describe("public routing, endpoint selection & cluster TLS failover", () => {
     const pin = (await meta()).spkiSHA256;
     const info = await pinnedFetch(`https://127.0.0.1:${p1.port}/api/mobile/info`, undefined, { expectedSpkiSHA256: pin, timeoutMs: 3_000 });
     eq([info.status, (await info.json()).spkiSHA256], [200, pin]);
+    const infoV6 = await pinnedFetch(`https://[::1]:${p1.port}/api/mobile/info`, undefined, { expectedSpkiSHA256: pin, timeoutMs: 3_000 });
+    eq([infoV6.status, (await infoV6.json()).spkiSHA256], [200, pin]);
 
     const [started, release] = [gate(), gate()];
     registerCleanup(() => release.resolve());
@@ -1177,7 +1179,7 @@ describe("public routing, endpoint selection & cluster TLS failover", () => {
       return ws;
     };
     const rev = async (ws: WebSocket, n: number) => {
-      ws.send(S({ type: "env.android_status", status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: n, grants: ["device"], capabilities: [{ action: "system_info", available: true }] } }));
+      ws.send(S({ type: "env.android_status", status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: n, grants: ["observe"], capabilities: [{ action: "capabilities", available: true }] } }));
       await vi.waitFor(() => is(f.hub.envManager.getEnvDescriptor(phone.deviceId)?.android?.revision, n), { timeout: 3_000 });
     };
 

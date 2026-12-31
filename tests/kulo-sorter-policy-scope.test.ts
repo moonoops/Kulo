@@ -32,6 +32,8 @@ async function adopted(pi = false) {
     } },
   });
   await configureFauxBackground(hub, "openai", "sorter");
+  const rawEvolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+  await hub.collaboration.saveAgent({ ...rawEvolver, enabled: true });
   let piCalls = 0;
   const pinPi = async (verifiedAt: number) => {
     const c = mockChatClient("pi");

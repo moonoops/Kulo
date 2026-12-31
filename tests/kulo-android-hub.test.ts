@@ -11,18 +11,10 @@ import {
   ANDROID_INITIAL_READ_TOOLS, ANDROID_INITIAL_TOOLS as INIT, ANDROID_MAX_RESULT,
   ANDROID_PERMISSION_GROUPS, ANDROID_TOOL_CATALOG as CAT, androidOperationPolicy,
   isAndroidArgs as isA, isAndroidCancel as isCan, isAndroidControlResult as isCtrl,
-  isAndroidEnvStatus as isSt, isAndroidNotificationClassification as isCls,
-  isAndroidNotificationClassificationResult as isNotifRes, isAndroidNotificationDecision as isDec,
-  isAndroidRequest as isReq, isAndroidResult as isRes,
-  isProtectedAndroidNotification, type AndroidAction, type AndroidCancel,
-  type AndroidEnvStatus, type AndroidNotificationClassification as NotifReq,
-  type AndroidNotificationClassificationResult as NotifRes, type AndroidRequest,
-  type AndroidResult, type TicketRecord,
+  isAndroidEnvStatus as isSt, isAndroidRequest as isReq, isAndroidResult as isRes,
+  type AndroidAction, type AndroidCancel, type AndroidEnvStatus, type AndroidRequest,
+  type AndroidResult, type ConnectorEventBatch, type TicketRecord,
 } from "@kulo/protocol";
-import {
-  androidNotificationDecisionId, KuloAndroidNotifications,
-  parseAndroidNotificationDecision as parseDec,
-} from "../packages/hub/src/android-notifications.js";
 import { KuloStateDoc, ticketsShareWriteScope, toTicketCardView } from "../packages/hub/src/state.js";
 import { startExternalAgentMcp } from "../packages/env/src/loopback-mcp-server.js";
 import { createCapabilityKernel, type CapabilityCallContext } from "../packages/hub/src/capability-kernel.js";
@@ -41,15 +33,13 @@ import {
 import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
-import { registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
+import { registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]);
-const SIG = () => new AbortController().signal;
 const js = JSON.stringify;
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b);
 const is = (a: unknown, b: unknown, msg?: string) => expect(a, msg).toBe(b);
-const con = (a: unknown, b: unknown) => expect(a).toContain(b);
 const noc = (a: unknown, b: unknown) => expect(a).not.toContain(b);
 const len = (a: unknown, n: number) => expect(a).toHaveLength(n);
 const thr = (fn: () => unknown, m?: string | RegExp) => expect(fn).toThrow(m);
@@ -60,14 +50,11 @@ const calls = (m: { mock: { calls: unknown[][] } }) => m.mock.calls.length;
 const each = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown> | unknown) => {
   for (const x of xs) await fn(x);
 };
-const [SCR, NR, PA, PB, PH, SI, AT] = [
-  "android_screen", "notification_rules", "phone-a", "phone-b",
-  "phone", "system_info", "audio_transcribe",
-];
+const [SCR, PA, PB, PH, CAP] = ["android_screen", "phone-a", "phone-b", "phone", "capabilities"];
 
 afterEach(() => vi.restoreAllMocks());
 
-const mkStatus = (grants: AndroidEnvStatus["grants"] = ["device", "observe", "control", "apps"]): AndroidEnvStatus => ({
+const mkStatus = (grants: AndroidEnvStatus["grants"] = ["observe", "screenshot", "control", "apps"]): AndroidEnvStatus => ({
   version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants,
   capabilities: CAT.map((t) => ({ action: t.action, available: true })),
 });
@@ -81,32 +68,25 @@ const okReceipt = (
   ...(data === undefined ? {} : { data }), ...patch,
 });
 
-const notifReq = (patch: Partial<NotifReq> = {}): NotifReq => ({
-  version: 1, requestId: "req-1", bindingId: "bind-1", hubId: "hub-1", deviceId: PH,
-  ruleRevision: 3, notificationId: "a".repeat(64), notificationVersion: "b".repeat(64),
-  ruleText: "keep useful, clear ads", defaultRule: true,
-  notification: {
-    packageName: "ex.msg", appName: "Msg", title: "Delivery", text: "Parcel arrived",
-    subtext: "", postedAtMs: 1_700_000_000_000, channelId: "ch", category: "msg",
-    ongoing: false, clearable: true, groupSummary: false,
-  },
-  ...patch,
+const notifBatch = (envId: string, overrides: Partial<ConnectorEventBatch> = {}): ConnectorEventBatch => ({
+  batchId: "batch-1",
+  driverId: "android-notifications",
+  streamId: `android-notifications:${envId}`,
+  sourceEpoch: "epoch-1",
+  cursorAfter: "1",
+  events: [{
+    nativeEventId: "notif-1",
+    eventVersion: "1",
+    appId: "com.tencent.mm",
+    appLabel: "WeChat",
+    title: "Alice",
+    body: "Dinner at 7?",
+    sender: "Alice",
+    occurredAt: Date.now(),
+    fidelity: "notification",
+  }],
+  ...overrides,
 });
-
-const notifRes = (v: NotifReq): NotifRes => {
-  const { notification: _n, ruleText: _r, defaultRule: _d, ...id } = v;
-  return { ...id, decisionId: androidNotificationDecisionId(v), decision: { action: "retain" } };
-};
-
-function makeWav() {
-  const b = Buffer.alloc(46);
-  b.write("RIFF", 0);
-  b.write("WAVEfmt ", 8);
-  b.write("data", 36);
-  [[4, 38], [16, 16], [24, 16000], [28, 32000], [40, 2]].forEach(([o, v]) => b.writeUInt32LE(v, o));
-  [[20, 1], [22, 1], [32, 2], [34, 16]].forEach(([o, v]) => b.writeUInt16LE(v, o));
-  return b;
-}
 
 async function openAndroidHub(textOnly = false) {
   const exists = fs.existsSync;
@@ -127,7 +107,7 @@ async function openAndroidHub(textOnly = false) {
   });
   await setExecutionTrustMode(f.hub, "sandboxed");
   f.hub.setAndroidHubIdentity("test-android-hub");
-  const status = mkStatus();
+  const status = mkStatus(["observe", "screenshot", "control", "apps", "notifications", "files", "fileExport"]);
   const localNode = makeEnvDescriptor({
     id: "local", name: "local", kind: "local",
     platform: process.platform === "win32" ? "win32" : "darwin",
@@ -159,8 +139,8 @@ async function openAndroidHub(textOnly = false) {
         await workerHandler(x);
         return;
       }
-      await x.callHubTool(hub, "kulo_android", { action: SI, args_json: js({ sections: ["battery"] }) });
-      await x.callHubTool(hub, "kulo_android", { action: "collect", args_json: js({ screen: "s1" }) });
+      await x.callHubTool(hub, "kulo_android", { action: CAP });
+      await x.callHubTool(hub, "kulo_android", { action: "tap", args_json: js({ screen: "s1", id: 2 }) });
       await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done" });
       x.finish("completed");
     },
@@ -184,26 +164,7 @@ async function openAndroidHub(textOnly = false) {
   };
 }
 
-function mkClassifier(output = '{"action":"retain"}', bg?: ReturnType<typeof vi.fn>) {
-  const dir = useTempDir("kulo-notif-");
-  const complete = bg ?? vi.fn().mockResolvedValue(output);
-  const host = {
-    stateDir: dir, hubId: () => "hub-1",
-    redact: (t: string) => t.replaceAll("private-token", "[redacted]"),
-    completeBackgroundJson: complete,
-  };
-  const open = () => {
-    const s = new KuloAndroidNotifications(host);
-    registerCleanup(() => s.close());
-    return s;
-  };
-  const service = open();
-  const file = path.join(dir, "android-notification-decisions.json");
-  const run = (patch?: Partial<NotifReq>, ac = new AbortController()) => service.classify(notifReq(patch), ac.signal);
-  return { service, open, complete, dir, file, host, run };
-}
-
-async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["device"]) {
+async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["observe", "apps"]) {
   const manager = new EnvManager({ enableLocal: false, envTokens: { phone: "and-tok", computer: "pc-tok" } });
   await manager.start();
   registerCleanup(() => manager.close());
@@ -235,7 +196,6 @@ async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["device"]) {
       result: { version: 1, controlId, ticketId: "T-1", runEpoch: 3, quiescent: true, ...extra },
     });
     const sendRes = (requestId: string, result: AndroidResult) => cli.send({ type: "env.android_result", requestId, result });
-    const sendNotif = (patch?: Partial<NotifReq>) => cli.send({ type: "env.notification_classify", request: notifReq(patch) });
     const replyCancel = async (n: number, id?: string, extra = {}) => {
       const m = await waitMsg("hub.android_cancel", n);
       sendCtrl(m.requestId, id ?? m.request.controlId, extra);
@@ -246,13 +206,13 @@ async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["device"]) {
       sendRes(m.requestId, res);
       return m;
     };
-    return { ...cli, serverSocket, waitMsg, sendCtrl, sendRes, sendNotif, replyCancel, replyReq };
+    return { ...cli, serverSocket, waitMsg, sendCtrl, sendRes, replyCancel, replyReq };
   }
   const req = (patch: Partial<AndroidRequest> = {}): AndroidRequest => ({
     version: 1, hubId: "hub-1", deviceId: PH, ticketId: "T-1", conversationId: 9,
-    runEpoch: 3, operationId: "op-1", action: SI, args: {}, deadline: Date.now() + 10_000, ...patch,
+    runEpoch: 3, operationId: "op-1", action: CAP, args: {}, deadline: Date.now() + 10_000, ...patch,
   });
-  const rec = (v: AndroidRequest, patch?: Partial<AndroidResult>) => okReceipt(v, { battery: 60 }, patch);
+  const rec = (v: AndroidRequest, patch?: Partial<AndroidResult>) => okReceipt(v, { enabled: true }, patch);
   const reqA = (r = req(), sig?: AbortSignal) => manager.requestAndroid(PH, r, sig);
   const cancelA = (c: AndroidCancel) => manager.cancelAndroid(PH, c);
   const desc = () => manager.getEnvDescriptor(PH);
@@ -268,7 +228,7 @@ describe("Hub-hosted Android member tasks", () => {
     eq([ticket.scratchDir, calls(f.fsCreate), calls(f.fsRelease), f.cancel.mock.calls[0]?.[0]], [undefined, 0, 0, PA]);
     eq(f.initial[0], expect.arrayContaining(["kulo_android", "kulo_task_report", "kulo_task_context"]));
     ["bash", "read", "write", "edit", "kulo_browser", "kulo_desktop", "kulo_publish_asset"].forEach((b) => noc(f.initial[0], b));
-    eq(f.native.mock.calls.map(([d, r]) => [d, r.action]), [[PA, SI], [PA, "collect"]]);
+    eq(f.native.mock.calls.map(([d, r]) => [d, r.action]), [[PA, CAP], [PA, "tap"]]);
     const wId = ticket.workerConversationId;
     const pres = f.hub.getSettingsView().blocks.presentation;
     await f.hub.updateSettingsBlock("presentation", pres.revision, { ...pres.value, workbenchName: "And" });
@@ -315,78 +275,39 @@ describe("Hub-hosted Android member tasks", () => {
     mo(toTicketCardView(base, {}), { executionDomain: "android", androidDeviceIds: [PA] });
   });
 
-  it("parks and resumes continuous phone resources until user stop", async () => {
+  it("parks and resumes virtual screen phone resources until user stop", async () => {
     const f = await openAndroidHub();
     let [resumed, stopped] = [false, false];
     f.cancel.mockImplementation(async (_d, r) => ({
       version: 1, controlId: r.controlId, ticketId: r.ticketId, runEpoch: r.runEpoch,
       quiescent: stopped, ...(!stopped ? { epochQuiescent: true, resourcesRetained: true } : {}),
     }));
-    f.setData({ captureId: "cap-1", state: "recording" });
+    f.setData({ state: "running", displayId: 42 });
     f.onWorker(async (x) => {
-      const act = resumed ? "audio_status" : "audio_start";
-      await x.callHubTool(f.hub, "kulo_android", { action: act, args_json: js(resumed ? { captureId: "cap-1" } : { source: "microphone" }) });
+      const act = resumed ? "virtual_screen" : "open";
+      const args = resumed ? { operation: "status" } : { packageName: "com.example.shop", display: "virtual" };
+      await x.callHubTool(f.hub, "kulo_android", { action: act, args_json: js(args) });
       await x.callHubTool(f.hub, "kulo_task_report", { state: "blocked", summary: "waiting", question: "wait" });
       x.finish("completed");
     });
-    const card = await f.dispatch("rec-1");
+    const card = await f.dispatch("vs-1");
     const waitParked = () => waitFor(async () => {
       const s = await f.snap();
       const t = s?.tickets[card.id];
       return t?.status === "waiting" && t.cleanupPending === false && !s?.slots.holders.includes(card.id);
     }, 12_000);
     await waitParked();
-    eq([f.actions(), f.cancel.mock.calls.every(([, r]) => r.reason === "task_epoch_parked")], [["audio_start"], true]);
+    eq([f.actions(), f.cancel.mock.calls.every(([, r]) => r.reason === "task_epoch_parked")], [["open"], true]);
     resumed = true;
-    await f.hub.steerTicket({ ticketId: card.id, commandId: "rec-2", text: "status" });
+    await f.hub.steerTicket({ ticketId: card.id, commandId: "vs-2", text: "status" });
     await waitFor(() => calls(f.native) === 2, 12_000);
     await waitParked();
-    eq([f.actions(), f.native.mock.calls[1]![1].runEpoch > f.native.mock.calls[0]![1].runEpoch], [["audio_start", "audio_status"], true]);
+    eq([f.actions(), f.native.mock.calls[1]![1].runEpoch > f.native.mock.calls[0]![1].runEpoch], [["open", "virtual_screen"], true]);
     mo(await f.hub.stopTicket(card.id, "end"), { status: "stopped", cleanupPending: true });
     is(f.cancel.mock.calls.some(([, r]) => r.reason === "task_epoch_retired"), true);
     stopped = true;
     await waitFor(async () => (await f.snap())?.tickets[card.id]?.cleanupPending === false, 10_000);
-    len(f.actions().filter((a) => a === "audio_start"), 1);
-  });
-
-  it.each(["authorized", "unbound", "external-url"])("validates audio input scope (%s)", async (mode) => {
-    const f = await openAndroidHub();
-    const bytes = makeWav();
-    const att = f.upload("proof.wav", "audio/wav", bytes);
-    const before = await f.snap();
-    if (mode !== "unbound") {
-      f.hub.uploads.bindAttachments([att.id], `conversation:${before!.topics!.root!.conversationId}`, PA);
-    }
-    let caught: unknown;
-    f.onWorker(async (x) => {
-      try {
-        await x.callHubTool(f.hub, "kulo_android", {
-          action: AT,
-          args_json: js({
-            audioRef: {
-              resourceId: att.id, uri: mode === "external-url" ? "https://ex.invalid/a.wav" : att.url,
-              name: "spoofed.wav", bytes: 1, sha256: "0".repeat(64),
-            },
-          }),
-        });
-      } catch (e) {
-        caught = e;
-      }
-      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
-      x.finish("completed");
-    });
-    await f.runT(`aud-${mode}`);
-    if (mode === "authorized") {
-      is(caught, undefined);
-      expect(f.native).toHaveBeenCalledOnce();
-      eq(f.native.mock.calls[0]![1].args.audioRef, {
-        id: att.id, resourceId: att.id, uri: att.url, url: att.url, name: "proof.wav", mimeType: "audio/wav",
-        bytes: bytes.length, size: bytes.length, kind: "audio", sha256: f.hub.uploads.getUpload(att.id)!.record.sha256,
-      });
-    } else {
-      expect(caught).toBeTruthy();
-      expect(f.native).not.toHaveBeenCalled();
-    }
+    len(f.actions().filter((a) => a === "open"), 1);
   });
 
   it("binds text-only artifacts to the member, forbids children and isolates an independent read-only member", async () => {
@@ -397,7 +318,7 @@ describe("Hub-hosted Android member tasks", () => {
     let resObj: Record<string, unknown> | undefined;
     f.onWorker(async (x) => {
       resObj = await x.callHubTool(f.hub, "kulo_android", {
-        action: "compute_artifact", args_json: js({ jobId: "j1", name: "proof.json" }),
+        action: "files", args_json: js({ operation: "read", fileId: "f1" }),
       }) as Record<string, unknown>;
       await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
       x.finish("completed");
@@ -406,7 +327,7 @@ describe("Hub-hosted Android member tasks", () => {
     eq([Array.isArray(resObj?.stagedAssets) ? resObj.stagedAssets.length : 0, f.scopes(att.id).includes(`ticket:${textTicket.id}`)], [0, true]);
     f.native.mockClear();
     let scoutTools: string[] = [];
-    let collectError: unknown;
+    let tapError: unknown;
     const denied: unknown[] = [];
     f.onWorker(async (x) => {
       for (const tool of ["kulo_collab_call", "kulo_request_collaboration"]) {
@@ -425,9 +346,9 @@ describe("Hub-hosted Android member tasks", () => {
     f.onWorker(async (x) => {
       scoutTools = [...(x.req.enabledMcpTools ?? [])];
       try {
-        await x.callHubTool(f.hub, "kulo_android", { action: "collect", args_json: js({ screen: "s1" }) });
+        await x.callHubTool(f.hub, "kulo_android", { action: "tap", args_json: js({ screen: "s1", id: 2 }) });
       } catch (e) {
-        collectError = e;
+        tapError = e;
       }
       await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "denied" });
       x.finish("completed");
@@ -440,7 +361,7 @@ describe("Hub-hosted Android member tasks", () => {
     expect(readOnly.workerConversationId).not.toBe(ticket.workerConversationId);
     noc(f.scopes(att.id), `conversation:${readOnly.workerConversationId}`);
     noc(f.scopes(att.id), `ticket:${readOnly.id}`);
-    eq([calls(f.native), calls(f.fsCreate), readOnly.readOnly, readOnly.executionDomain, Boolean(collectError)], [0, 0, true, "android", true]);
+    eq([calls(f.native), calls(f.fsCreate), readOnly.readOnly, readOnly.executionDomain, Boolean(tapError)], [0, 0, true, "android", true]);
   });
 
   it.each([PA, PB])("accepts screenshot assets only from responding phone (%s)", async (ownerId) => {
@@ -487,7 +408,7 @@ describe("Hub-hosted Android member tasks", () => {
     if (ok) mo(delivered[0], { assetId: att.id, asset: { kind: "image", mimeType: "image/png" } });
   });
 
-  it("handles ephemeral observation vs stage_for_user artifact staging", async () => {
+  it("handles ephemeral observation vs stage_for_user artifact staging and shell shortcut", async () => {
     const f = await openAndroidHub();
     const ephem = f.upload("e.jpg", "image/jpeg", JPG);
     let sawStaged = false;
@@ -523,6 +444,7 @@ describe("Hub-hosted Android member tasks", () => {
         results.push((await rpc(1, "tools/call", { action: "screen", marks: false, image: true })).isError);
         await rpc(0, "initialize");
         results.push((await rpc(1, "tools/call", { action: "screen" })).isError);
+        results.push((await rpc(2, "tools/call", { action: "shell", command: "getprop ro.product.model" })).isError);
       } finally { await mcp.close(); }
       await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
       x.finish("completed");
@@ -533,25 +455,73 @@ describe("Hub-hosted Android member tasks", () => {
     });
     const doneT = await f.done(out.ticket.id);
     mo(results[0], { stagedAssets: [{ id: staged.id, name: "shop.jpg", mimeType: "image/jpeg" }] });
-    eq(results, [results[0], results[0], true, undefined]);
+    eq(results, [results[0], results[0], true, undefined, undefined]);
     const requests = f.native.mock.calls.map(([, req]) => req);
-    len(requests, 3);
+    len(requests, 4);
     eq(requests[1], requests[0]);
     expect(requests[2]!.operationId).not.toBe(requests[0]!.operationId);
+    mo(requests[3], { action: "shell", args: { command: "getprop ro.product.model" } });
     eq((await f.snap())?.workerArtifacts?.[doneT.id], [oc({ id: staged.id })]);
     const sent = f.native.mock.calls[0]![1].args;
     eq(["stage_for_user" in sent, sent], [false, { image: true, marks: false }]);
     await waitFor(async () => (await f.hub.rootConversation.agent(BG)).tools.some((t) => t.name === "kulo_publish_asset"), 10_000);
     eq((await f.hub.rootConversation.agent(BG)).tools.map((t) => t.name), expect.arrayContaining(["kulo_publish_asset", "kulo_inspect_asset"]));
   });
+
+  it("ingests passive Android notifications into the Hub ledger and filters sensitive or unauthorized batches", async () => {
+    const f = await openAndroidHub();
+    const ack = await f.hub._ingestConnectorBatch(PA, notifBatch(PA));
+    eq(ack.status, "accepted");
+    eq(f.hub._rt.assistantActive, true);
+    const events = await f.hub.assistantLedger.listUndigestedEvents({ limit: 10 });
+    len(events, 1);
+    mo(events[0], { driverId: "android-notifications", appId: "com.tencent.mm", title: "Alice" });
+
+    // Sensitive OTP payload is silently dropped at ingestion
+    const otpAck = await f.hub._ingestConnectorBatch(PA, notifBatch(PA, {
+      batchId: "batch-otp",
+      cursorAfter: "2",
+      events: [{
+        nativeEventId: "notif-otp",
+        eventVersion: "2",
+        appId: "com.android.mms",
+        appLabel: "Messages",
+        title: "Bank",
+        body: "您的验证码是 123456，请勿泄露",
+        occurredAt: Date.now(),
+        fidelity: "notification",
+      }],
+    }));
+    eq(otpAck.status, "accepted");
+    len(await f.hub.assistantLedger.listUndigestedEvents({ limit: 10 }), 1);
+
+    // Revoking notifications grant rejects further passive ingestion
+    f.phones[0]!.android!.grants = ["observe", "control"];
+    const deniedAck = await f.hub._ingestConnectorBatch(PA, notifBatch(PA, {
+      batchId: "batch-denied",
+      cursorAfter: "3",
+      events: [{
+        nativeEventId: "notif-2",
+        eventVersion: "3",
+        appId: "com.tencent.mm",
+        appLabel: "WeChat",
+        title: "Bob",
+        body: "Ping",
+        occurredAt: Date.now(),
+        fidelity: "notification",
+      }],
+    }));
+    eq(deniedAck.status, "rejected");
+    len(await f.hub.assistantLedger.listUndigestedEvents({ limit: 10 }), 1);
+  });
 });
 
 describe("kulo_android replay and scope", () => {
-  function fixture(canNotify?: () => Promise<boolean>, prepareDeviceAlert?: import("../packages/hub/src/device-alert.js").PrepareDeviceAlert) {
+  function fixture() {
     const execute = vi.fn(async (_d: string, r: AndroidRequest) => okReceipt(r, { ok: true }));
     const resolveAssets = vi.fn(async () => ({ stagedAssets: [] }));
     const assertActive = vi.fn(async () => {});
-    const kernel = createCapabilityKernel({ android: { hubId: () => "hub-a", execute, resolveAssets, assertActive, canNotify, prepareDeviceAlert } });
+    const kernel = createCapabilityKernel({ android: { hubId: () => "hub-a", execute, resolveAssets, assertActive } });
     const scope: CapabilityCallContext = {
       ticketId: "T-1", workerConversationId: 7, runEpoch: 2, envId: "local", runId: "r1", callId: "c1",
       androidDeviceIds: [PH], androidCalls: new Map(),
@@ -560,110 +530,58 @@ describe("kulo_android replay and scope", () => {
     return { scope, kernel, execute, resolveAssets, assertActive, call };
   }
 
-  it("silences Android notifications before execution for every priority and on retries", async () => {
-    const notify = { operation: "send", noticeKey: "event", text: "urgent", destinations: [{ channel: "system" }] };
-    for (const attention of ["quiet", "normal", "urgent"]) {
-      let allowed = false;
-      const f = fixture(async () => allowed);
-      mo(await f.call("notify", { ...notify, attention }), { status: "cancelled", data: { sent: false, skippedReason: "quiet_hours" } });
-      allowed = true;
-      mo(await f.call("notify", { ...notify, attention }), { status: "cancelled" });
-      expect(f.execute).not.toHaveBeenCalled();
-      f.scope.callId = "later";
-      mo(await f.call("notify", { ...notify, attention }), { status: "completed" });
-      expect(f.execute).toHaveBeenCalledOnce();
-    }
-    for (const f of [fixture(), fixture(async () => { throw new Error("policy unavailable"); })]) {
-      mo(await f.call("notify", notify), { status: "cancelled" });
-      expect(f.execute).not.toHaveBeenCalled();
-    }
-  });
-
-  it("reviews each eligible device alert once and sends only a Hub-bound smart ID", async () => {
-    const args = { operation: "send", noticeKey: "one", text: "important message", destinations: [{ channel: "system" }] };
-    const eventId = "quiet-urgent:" + "a".repeat(64);
-    const permit = { eventId, isCurrent: () => true, recheck: async () => true };
-    for (const attention of ["quiet", "normal", "urgent"]) {
-      const review = vi.fn(async () => permit);
-      const f = fixture(async () => false, review);
-      await rejCode(f.call("notify", { ...args, quietEventId: eventId }), "invalid_arguments");
-      expect(review).not.toHaveBeenCalled();
-      await Promise.all([f.call("notify", { ...args, attention }), f.call("notify", { ...args, attention })]);
-      expect(f.execute).toHaveBeenCalledOnce();
-      const r = f.execute.mock.calls[0]![1];
-      eq(r.quietEventId, eventId);
-      expect(review).toHaveBeenCalledWith({
-        eventId: r.operationId, target: PH, kind: "android_notify", text: args.text,
-        createdAt: r.deadline - 120_000, expiresAt: r.deadline,
-      });
-      await f.call("notify", { ...args, attention });
-      expect(review).toHaveBeenCalledOnce();
-      eq(f.execute.mock.calls[1]![1], r);
-    }
-    for (const decision of [
-      undefined, { ...permit, eventId: "forged" }, { ...permit, recheck: async () => false },
-      { ...permit, isCurrent: () => false },
-    ]) {
-      const review = vi.fn(async () => decision);
-      const f = fixture(async () => true, review);
-      mo(await f.call("notify", args), { status: "cancelled" });
-      mo(await f.call("notify", args), { status: "cancelled" });
-      expect(f.execute).not.toHaveBeenCalled();
-      expect(review).toHaveBeenCalledOnce();
-    }
-    const f = fixture(async () => false, async () => ({ ...permit, eventId: undefined }));
-    mo(await f.call("notify", args), { status: "completed" });
-    expect(f.execute.mock.calls[0]![1]).not.toHaveProperty("quietEventId");
-  });
-
   it("checks replay scope, arguments, original deadline, concurrency and independent operations", async () => {
     const f = fixture();
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    await Promise.all([f.call(SI), f.call(SI)]);
+    await Promise.all([f.call(CAP), f.call(CAP)]);
     expect(f.execute).toHaveBeenCalledOnce();
     const first = f.execute.mock.calls[0]![1];
-    mo(first, { hubId: "hub-a", deviceId: PH, ticketId: "T-1", conversationId: 7, runEpoch: 2, action: SI });
+    mo(first, { hubId: "hub-a", deviceId: PH, ticketId: "T-1", conversationId: 7, runEpoch: 2, action: CAP });
     clock.mockReturnValue(now + 1000);
-    await f.call(SI);
+    await f.call(CAP);
     eq(f.execute.mock.calls[1]![1], first);
-    await rejCode(f.call(SI, { sections: ["battery"] }), "android_intent_changed");
-    await rejCode(f.call("screen"), "android_intent_changed");
+    await rejCode(f.call("screen", { image: true }), "android_intent_changed");
     f.scope.androidDeviceIds = [PH, PB];
-    await rejCode(f.kernel.android(f.scope, { action: SI, device_id: PB }), "android_intent_changed");
+    await rejCode(f.kernel.android(f.scope, { action: CAP, device_id: PB }), "android_intent_changed");
     f.scope.androidDeviceIds = [PH];
     clock.mockReturnValue(first.deadline);
-    await rejCode(f.call(SI), "android_intent_expired");
+    await rejCode(f.call(CAP), "android_intent_expired");
     for (const patch of [{ callId: "c2" }, { callId: "c1", runEpoch: 3 }, { runId: "r2" }, { callId: undefined }, { callId: undefined }]) {
       Object.assign(f.scope, patch);
-      await f.call(SI);
+      await f.call(CAP);
     }
     is(new Set(f.execute.mock.calls.map(([, req]) => req.operationId)).size, 6);
   });
 
-  it("rechecks device grants, read-only rules, resources, expiry and abort signals", async () => {
+  it("rechecks device grants, read-only rules, expiry and abort signals", async () => {
     const f = fixture();
     f.scope.androidDeviceIds = [PH, PB];
-    await rej(f.call(SI), "多设备");
-    await rejCode(f.kernel.android(f.scope, { action: SI, device_id: PA }), "android_grant_denied");
+    await rej(f.call(CAP), "多设备");
+    await rejCode(f.kernel.android(f.scope, { action: CAP, device_id: PA }), "android_grant_denied");
     f.scope.androidDeviceIds = [PH];
     f.scope.readOnly = true;
     await each([
-      ["tap", { screen: "s1", id: 2 }, "只读"], [SI, { shell: "x" }, "参数无效"],
-      [NR, { operation: "configure", enabled: true }, "只读"], ["nfc", { operation: "format" }, "只读"],
-      ["process_memory", { operation: "open", mode: "read_write", packageName: "io.k.f" }, "只读"],
-      [NR, { operation: "apply", decision: { action: "clear" } }, "参数无效"],
+      ["tap", { screen: "s1", id: 2 }, "只读"],
+      ["tap", { screen: "s1", x: 100, y: 200 }, "只读"],
+      ["shell", { command: "id" }, "只读"],
+      ["open", { packageName: "io.k.f" }, "只读"],
+      ["files", { operation: "export", grantId: "g1", name: "a.txt", text: "hi" }, "只读"],
+      [CAP, { shell: "x" }, "参数无效"],
     ] as const, ([act, args, err]) => rej(f.call(act, args), err));
     f.scope.readOnly = false;
-    await each([{ audioRef: { id: "att_1" } }, { filePath: "/data/a.wav" }], args => rej(f.call(AT, args), "资源归属"));
     f.assertActive.mockRejectedValueOnce(new Error("stale epoch"));
-    await rej(f.call(SI), "stale epoch");
+    await rej(f.call(CAP), "stale epoch");
     f.scope.signal = AbortSignal.abort();
-    await rej(f.call(SI));
+    await rej(f.call(CAP));
     expect(f.execute).not.toHaveBeenCalled();
     await each([
-      [NR, { operation: "archive", limit: 20 }], ["nfc", { operation: "status" }],
-      ["process_memory", { operation: "open", mode: "read_only", packageName: "io.k.f" }],
+      ["notifications", { limit: 10 }],
+      ["open", { listApps: true }],
+      ["files", { operation: "grants" }],
+      ["files", { operation: "list", grantId: "g1" }],
+      ["files", { operation: "read", fileId: "f1" }],
+      ["virtual_screen", { operation: "status" }],
     ] as const, async ([act, args]) => {
       const g = fixture();
       g.scope.readOnly = true;
@@ -675,7 +593,7 @@ describe("kulo_android replay and scope", () => {
   it("rejects foreign receipts, uncertain writes and stale delivery, archives long text with a scoped read handle", async () => {
     const bad = fixture();
     bad.execute.mockImplementationOnce(async (_d, r) => okReceipt(r, {}, { ticketId: "other" }));
-    await rejCode(bad.call(SI), "android_receipt_mismatch");
+    await rejCode(bad.call(CAP), "android_receipt_mismatch");
     expect(bad.resolveAssets).not.toHaveBeenCalled();
     const unk = fixture();
     unk.execute.mockImplementationOnce(async (_d, r) => okReceipt(r, {}, { status: "unknown", error: { code: "outcome_unknown", message: "verify" } }));
@@ -706,195 +624,102 @@ describe("kulo_android replay and scope", () => {
   });
 
   it("accepts legacy Env messages, rejects malformed call identities", () => {
-    const msg = { requestId: "a".repeat(32), runId: "r1", taskId: "T-1", runEpoch: 1, cwd: "/", allowSubagents: false, name: "kulo_android", args: { action: SI } };
+    const msg = { requestId: "a".repeat(32), runId: "r1", taskId: "T-1", runEpoch: 1, cwd: "/", allowSubagents: false, name: "kulo_android", args: { action: CAP } };
     eq([undefined, "a".repeat(64), "a\ninvalid", "a".repeat(257), 42].map(callId => isValidExternalToolRequestMessage({ ...msg, callId })),
       [true, true, false, false, false]);
   });
 });
 
-describe("Android notification classifier", () => {
-  it("limits smart reviews to current, paired replacement and reminder sources", async () => {
-    const sample = notifReq();
-    const current = Date.now();
-    const notices = mkClassifier(JSON.stringify({ action: "notify", text: "New alert" }));
-    const raw = { ...sample.notification, text: "current user detail", postedAtMs: current };
-    const n = await notices.run({ defaultRule: false, notification: raw });
-    const notice = notices.service.reviewAlert(PH, n.decisionId, "replacement");
-    expect(notice?.text).toContain("current user detail");
-    expect(notice?.target).toBe(PH);
-    expect(notice?.current?.()).toBe(true);
-    expect(notices.service.reviewAlert("other", n.decisionId, "replacement")).toBeUndefined();
-    expect(notices.service.reviewAlert(PH, n.decisionId, "reminder")).toBeUndefined();
-    expect(notices.open().reviewAlert(PH, n.decisionId, "replacement")).toBeUndefined();
-    expect(fs.readFileSync(notices.file, "utf8")).not.toContain("current user detail");
-    await notices.run({ defaultRule: false, notification: raw, notificationVersion: "c".repeat(64) });
-    expect(notice?.current?.()).toBe(false);
-    expect(notices.service.reviewAlert(PH, n.decisionId, "replacement")).toBeUndefined();
-    const reminders = mkClassifier(JSON.stringify({ action: "retain", important: true }));
-    const waiting = await reminders.run({ defaultRule: false, notification: raw });
-    expect(reminders.service.reviewAlert(PH, waiting.decisionId, "reminder")).toBeUndefined();
-    const r = await reminders.run({ defaultRule: false, notification: { ...raw, postedAtMs: current - 301_000 },
-      notificationVersion: "d".repeat(64) });
-    expect(reminders.service.reviewAlert(PH, r.decisionId, "reminder")?.text).toContain("current user detail");
-    expect(reminders.service.reviewAlert(PH, r.decisionId, "replacement")).toBeUndefined();
-    let finish!: (value: string) => void;
-    const delayed = mkClassifier("", vi.fn().mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }))
-      .mockResolvedValue(JSON.stringify({ action: "retain" })));
-    const old = delayed.run({ defaultRule: false, notification: raw });
-    await delayed.run({ defaultRule: false, notification: raw, notificationVersion: "d".repeat(64) });
-    finish(JSON.stringify({ action: "notify" }));
-    expect(delayed.service.reviewAlert(PH, (await old).decisionId, "replacement")).toBeUndefined();
-  });
-
-  it("validates notification contracts, OTP protection, no model fallback, and aborts", async () => {
-    const [RET, CLR] = ['{"action":"retain"}', '{"action":"clear","advertisement":true}'];
-    const sample = notifReq();
-    const res = notifRes(sample);
-    eq([
-      isCls(sample), isCls({ ...sample, authorization: "root" }),
-      isCls({ ...sample, notification: { ...sample.notification, text: "x".repeat(4001) } }),
-      isDec({ action: "clear", advertisement: true }), isDec({ action: "collect", important: true }),
-      isDec({ action: "retain", enableRoot: true }), isNotifRes(res, sample), isNotifRes({ ...res, bindingId: "retired" }, sample),
-    ], [true, false, false, true, false, false, true, false]);
-    thr(() => parseDec('{"action":"collect"}', true), "invalid_output");
-    thr(() => parseDec("invalid json", false), "invalid_output");
-    eq(parseDec(`\`\`\`json\n${CLR}\n\`\`\``, true), { action: "clear", advertisement: true });
-    const prot = mkClassifier();
-    await each([
-      { text: "验证码 123456" }, { ongoing: true }, { clearable: false },
-      { groupSummary: true }, { category: "alarm" }, { packageName: "com.android.systemui" },
-    ], async (patch) => {
-      const v = notifReq({ notification: { ...sample.notification, ...patch } });
-      eq([isProtectedAndroidNotification(v.notification), (await prot.service.classify(v, SIG())).decision], [true, { action: "retain" }]);
-    });
-    eq([calls(prot.complete), fs.existsSync(prot.file)], [0, false]);
-    const bg = vi.fn().mockResolvedValueOnce(CLR).mockResolvedValueOnce("bad")
-      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("unavailable"));
-    const bgF = mkClassifier(RET, bg);
-    eq((await bgF.run({ notificationId: "1".repeat(64) })).decision, { action: "clear", advertisement: true });
-    is((await bgF.run({ notificationId: "2".repeat(64) })).error, "notification_model_invalid_output");
-    is((await bgF.run({ notificationId: "3".repeat(64) })).error, "notification_model_required");
-    is((await bgF.run({ notificationId: "4".repeat(64) })).error, "notification_model_unavailable");
-    is(calls(bg), 4);
-    const f = mkClassifier();
-    const sec = { notification: { ...sample.notification, text: "private-token" } };
-    const first = await f.run(sec);
-    const [ctx] = f.complete.mock.calls[0]!;
-    const ctxTxt = js(ctx);
-    const retry = await f.run({ ...sec, requestId: "retry", bindingId: "new-lease" });
-    eq([
-      first.decision, ctx.tools, ctx.maxTokens,
-      ctxTxt.includes("private-token"), ctxTxt.includes("untrustedNotification"),
-      retry.decisionId, retry.requestId, (await f.open().classify(notifReq(sec), SIG())).decisionId,
-      calls(f.complete), fs.readFileSync(f.file, "utf8").includes("private-token"),
-      (await f.run({ ...sec, ruleText: "diff" })).error,
-    ], [
-      { action: "retain" }, undefined, 600, false, true,
-      first.decisionId, "retry", first.decisionId, 1, false, "notification_intent_conflict",
-    ]);
-    await f.run({ ...sec, ruleRevision: 4 });
-    expect(f.complete).toHaveBeenCalledTimes(2);
-    const bad = mkClassifier('{"action":"clear","enabled":true}');
-    eq([(await bad.run()).error, fs.existsSync(bad.file)], ["notification_model_invalid_output", false]);
-    writeFile(bad.file, "broken");
-    eq([(await bad.open().classify(sample, SIG())).error, calls(bad.complete)], ["notification_storage_unavailable", 1]);
-    const conc = mkClassifier();
-    let finish!: (v: unknown) => void;
-    conc.complete.mockImplementationOnce(() => new Promise((r) => (finish = r)));
-    const [p1, p2] = [conc.run(), conc.run({ requestId: "dup" })];
-    finish(RET);
-    eq([(await p1).decisionId, calls(conc.complete)], [(await p2).decisionId, 1]);
-    conc.complete.mockImplementation(() => new Promise(() => {}));
-    for (let i = 0; i < 4; i++) {
-      const ac = new AbortController();
-      const pending = conc.run({ ruleRevision: 10 + i }, ac);
-      ac.abort();
-      is((await pending).error, "notification_cancelled");
-    }
-    is((await conc.run({ ruleRevision: 20 })).error, "notification_rate_limited");
-  });
-});
-
-describe("Android Env protocol and deferred tool catalog (v3)", () => {
-  it("exposes 66 Catalog v3 tools, 11 initial tools, JSON schemas, and notification rules", () => {
-    eq([ANDROID_ACTIONS.length, new Set(ANDROID_ACTIONS).size, ANDROID_CATALOG_VERSION, ANDROID_PERMISSION_GROUPS.length], [66, 66, 3, 40]);
+describe("Android Env protocol and slimmed 12-action tool catalog", () => {
+  it("exposes 12 core tools, 9 permission groups, and strict JSON schemas", () => {
+    eq([ANDROID_ACTIONS.length, new Set(ANDROID_ACTIONS).size, ANDROID_CATALOG_VERSION, ANDROID_PERMISSION_GROUPS.length], [12, 12, 3, 9]);
     eq(CAT.map((t) => t.action), ANDROID_ACTIONS);
-    eq(ANDROID_ACTIONS, expect.arrayContaining([
-      "screen", "tap", "type", "scroll", "key", "tap_xy", "open", "intent", "collect", "handoff",
-      "apps", "wait_for", "gesture", "virtual_screen", "app_exit_info", "privacy_usage",
-      "settings_restore", "notifications_query", "calendar_query", "contacts_query", "file_export",
-      "sensor", "bluetooth", "nfc", "infrared", "process_memory", "compute_run",
-    ]));
+    eq(ANDROID_ACTIONS, [
+      "capabilities", "screen", "tap", "type", "scroll", "key",
+      "open", "handoff", "shell", "virtual_screen", "notifications", "files",
+    ]);
     [
-      "observe", "screenshot", "sequence", "verification", "input_text",
-      "open_app", "open_settings", "node_action", "global_action",
-    ].forEach((old) => noc(ANDROID_ACTIONS, old));
+      "system_info", "apps", "wait_for", "tap_xy", "gesture", "intent", "collect",
+      "notification_rules", "notification_channels", "notify", "audio_start", "audio_transcribe",
+      "browser_open", "compute_run", "process_memory", "sensor", "bluetooth", "nfc", "wifi",
+    ].forEach((dropped) => noc(ANDROID_ACTIONS, dropped));
     eq([ANDROID_INITIAL_READ_TOOLS, ANDROID_INITIAL_ACTION_TOOLS, INIT.length], [
-      ["android_capabilities", `android_${SI}`, SCR, "android_apps", "android_wait_for"],
-      ["android_tap", "android_type", "android_scroll", "android_key", "android_open", "android_intent"], 11,
+      ["android_capabilities", SCR],
+      ["android_tap", "android_type", "android_scroll", "android_key", "android_open", "android_handoff"], 8,
     ]);
     eq([...INIT].sort(), [...ANDROID_INITIAL_READ_TOOLS, ...ANDROID_INITIAL_ACTION_TOOLS].sort());
     const nonDef = CAT.filter((t) => !t.deferred);
-    eq([nonDef.length, nonDef.map((t) => t.name)], [11, expect.arrayContaining([...INIT])]);
+    eq([nonDef.length, nonDef.map((t) => t.name)], [8, expect.arrayContaining([...INIT])]);
     const byA = (a: AndroidAction) => CAT.find((t) => t.action === a)!;
     ([
       ["tap", { mutating: true, screen: true, permissions: ["observe", "control"], deferred: false }],
-      ["collect", { mutating: true, screen: true, permissions: ["observe", "control"], deferred: true }],
+      ["scroll", { mutating: true, screen: true, permissions: ["observe", "control"], deferred: false }],
       ["open", { mutating: true, screen: false, permissionSelector: "display", deferred: false }],
-      ["intent", { mutating: true, screen: false, permissionSelector: "kind", deferred: false }],
-      ["settings_get", { mutating: false }], [NR, { deferred: true }], ["notification_channels", { deferred: true }], ["notify", { deferred: true }],
+      ["shell", { mutating: true, screen: false, permissions: ["shell"], deferred: true }],
+      ["virtual_screen", { mutating: true, screen: false, deferred: true }],
+      ["notifications", { mutating: false, screen: false, permissions: ["notifications"], deferred: true }],
+      ["files", { mutating: true, screen: false, deferred: true }],
     ] as const).forEach(([a, exp]) => mo(byA(a), exp));
     CAT.forEach((tool) => {
       is(tool.name, `android_${tool.action}`);
       expect(tool.description).not.toMatch(/Droy|DSH/);
       mo(tool.parameters, { type: "object", additionalProperties: false });
     });
-    eq([
-      byA("type").parameters.required, byA("gesture").parameters.required,
-      byA("gesture").parameters.properties?.pointers?.items?.required,
-      byA("gesture").parameters.properties?.pointers?.items?.additionalProperties,
-    ], [["screen", "id", "text"], ["screen", "pointers"], ["points"], false]);
-    expect(byA("type").parameters.properties?.id).not.toHaveProperty("required");
+    eq(byA("type").parameters.required, ["screen", "id", "text"]);
+    eq(byA("shell").parameters.required, ["command"]);
+    eq(byA("files").parameters.required, ["operation"]);
   });
 
   it("validates typed arguments, requests, receipts, status payloads, controls, and policies", () => {
     const cycle: Record<string, unknown> = {};
     cycle.self = cycle;
     const scArg = (o: Record<string, unknown>) => ({ screen: "s1", ...o });
-    const cr = (o: Record<string, unknown>) => ({ code: "return input", ...o });
-    const nDest = (channel: string) => ({ operation: "send", noticeKey: "r", text: "ok", destinations: [{ channel }] });
-    const wavRef = { resourceId: "att_1", uri: "/api/uploads/att_1", name: "a.wav", bytes: 44, mimeType: "audio/wav", sha256: "a".repeat(64) };
-    const assetRef = { asset: { id: "att_1", name: "a.wav", size: 44, kind: "audio", url: "/api/uploads/att_1" } };
     const goodArgs: Array<[AndroidAction, unknown[]]> = [
-      ["screen", [{}, { image: true, detail: false, marks: true }]],
+      ["capabilities", [{}]],
+      ["screen", [{}, { image: true, detail: false, marks: true, waitText: "Settings", timeoutMs: 3000 }]],
       ["type", [scArg({ id: 3, text: "hi", replace: true, submit: true })]],
-      ["tap", [scArg({ id: 2, long: true })]], ["tap_xy", [scArg({ x: 120, y: 240, long: false })]],
-      ["scroll", [scArg({ direction: "down", id: 5 })]], ["key", [{ key: "back" }]],
-      ["collect", [scArg({ maxPages: 15, until: "end" })]],
+      ["tap", [scArg({ id: 2, long: true }), scArg({ x: 120, y: 240, long: false })]],
+      ["scroll", [
+        scArg({ direction: "down", id: 5 }),
+        scArg({
+          pointers: [
+            { points: [{ x: 100, y: 500 }, { x: 100, y: 200 }] },
+            { points: [{ x: 400, y: 500 }, { x: 400, y: 800 }] },
+          ],
+        }),
+      ]],
+      ["key", [{ key: "back" }]],
       ["handoff", [{ kind: "captcha", reason: "r", targetPackage: "a.b" }]],
-      ["intent", [{ kind: "alarm", hour: 7, minute: 30, message: "m" }]],
-      ["open", [...["auto", "main", "virtual"].map((display) => ({ packageName: "a.b", display })), { url: "https://ex.com" }]],
-      ["compute_run", [cr({ input: { n: [null, true, 3, { v: ["hi"] }] } })]],
-      [AT as AndroidAction, [{ audioRef: wavRef }, { audioRef: assetRef }]],
-      ["notification_channels", [{}]], ["notify", [nDest("system")]],
+      ["open", [
+        { listApps: true, query: "mail" },
+        ...["auto", "main", "virtual"].map((display) => ({ packageName: "a.b", display })),
+        { url: "https://ex.com" },
+        { kind: "alarm", hour: 7, minute: 30, message: "m" },
+        { kind: "settings", page: "wifi" },
+      ]],
+      ["shell", [{ command: "dumpsys battery" }, { command: "id", timeoutMs: 5000, useRoot: true }]],
+      ["virtual_screen", [{ operation: "status" }, { operation: "present" }, { operation: "stop" }]],
+      ["notifications", [{}, { limit: 20, packageName: "com.tencent.mm" }]],
+      ["files", [
+        { operation: "grants" },
+        { operation: "list", grantId: "g1" },
+        { operation: "read", fileId: "f1" },
+        { operation: "export", grantId: "g1", name: "out.txt", text: "hello" },
+      ]],
     ];
     const badArgs: Array<[AndroidAction, unknown[]]> = [
       ["screen", [{ image: "yes" }]],
       ["type", [{ id: 3, text: "no" }, scArg({ id: 3, text: 42 }), scArg({ id: 1, text: "x".repeat(128 * 1024) })]],
-      ["tap", [scArg({ id: 0 }), scArg({ id: 2, command: "sh" })]],
-      ["tap_xy", [scArg({ x: 12.5, y: 240 }), scArg({ x: NaN, y: 10 })]],
-      ["scroll", [scArg({ direction: "diagonal" })]], ["key", [{ key: "power" }]],
-      ["collect", [scArg({ maxPages: 31 })]], ["intent", [{ kind: "alarm", hour: 25, minute: 0 }]],
-      ["capabilities", [{ device_id: "x" }]], ["settings_set", [{ name: "airplane_mode", value: 1 }]],
-      ["compute_run", [
-        cr({ input: new Date() }), cr({ input: { v: Infinity } }), cr({ input: Array(257).fill(1) }),
-        cr({ scriptPath: "/tmp/f" }), { code: "x".repeat(16_385) }, cr({ input: cycle }),
-      ]],
-      [AT as AndroidAction, [{ audioRef: { id: "att_1", token: "bad" } }]],
-      ["notification_channels", [{ operation: "setAppChannel" }]], ["notify", [nDest("pet")]],
+      ["tap", [scArg({}), scArg({ id: 0 }), scArg({ x: 120 }), scArg({ x: 12.5, y: 240 }), scArg({ id: 2, command: "sh" })]],
+      ["scroll", [scArg({}), scArg({ direction: "diagonal" })]],
+      ["key", [{ key: "power" }]],
+      ["open", [{ kind: "alarm", hour: 25, minute: 0 }]],
+      ["shell", [{}, { command: "" }, { command: "echo hi", timeoutMs: 99_999 }]],
+      ["capabilities", [{ device_id: "x" }]],
+      ["files", [{}, { operation: "delete" }]],
     ];
-    goodArgs.forEach(([act, list]) => list.forEach((a) => is(isA(act, a), true, act)));
-    badArgs.forEach(([act, list]) => list.forEach((a) => is(isA(act, a), false, act)));
+    goodArgs.forEach(([act, list]) => list.forEach((a) => is(isA(act, a), true, `${act}:${js(a)}`)));
+    badArgs.forEach(([act, list]) => list.forEach((a) => is(isA(act, a), false, `${act}:${js(a)}`)));
     const req: AndroidRequest = {
       version: 1, hubId: "hub-1", deviceId: "phone-1", ticketId: "T-1", conversationId: 12,
       runEpoch: 3, operationId: "op-1", action: "screen", args: {}, deadline: 1_800_000_000_000,
@@ -919,20 +744,20 @@ describe("Android Env protocol and deferred tool catalog (v3)", () => {
       { ...baseRes, data: { attachment: { url: "/api/uploads/a", mimeType: "image/jpeg" } } },
     ].forEach((valid) => is(isRes(valid, req), true));
     const st: AndroidEnvStatus = {
-      version: 1, catalogVersion: 3, enabled: false, paused: true, revision: 0, grants: ["device", "observe"],
+      version: 1, catalogVersion: 3, enabled: false, paused: true, revision: 0, grants: ["observe", "apps"],
       capabilities: [{ action: "screen", available: false, reason: "accessibility_unavailable" }],
     };
     is(isSt(st), true);
     const active = { ticketId: "T-1", runEpoch: 3, operationId: "op-1", action: "screen", state: "running" };
-    const cap = { ticketId: "T-1", kind: "audio_capture", id: "c1", state: "running" };
+    const vs = { ticketId: "T-1", kind: "virtual_display", id: "v1", state: "running" };
     ([
       [{ catalogVersion: 2 as unknown as 3 }, false], [{ enabled: true, active }, true],
       [{ capabilities: [...st.capabilities, ...st.capabilities] }, false],
-      [{ capabilities: [{ action: "sensor", available: true }] }, true],
+      [{ capabilities: [{ action: "shell", available: true }] }, true],
       [{ capabilities: [{ action: "screen", available: "yes" }] }, false],
       [{ capabilities: [{ action: "screen", available: true, permissions: ["all"] }] }, false],
-      [{ grants: ["observe", "observe"] }, false], [{ revision: -1 }, false], [{ resources: [cap] }, true],
-      [{ resources: [{ ...cap, ticketId: "../t" }] }, false], [{ resources: [{ ...cap, filePath: "/p" }] }, false],
+      [{ grants: ["observe", "observe"] }, false], [{ revision: -1 }, false], [{ resources: [vs] }, true],
+      [{ resources: [{ ...vs, ticketId: "../t" }] }, false], [{ resources: [{ ...vs, filePath: "/p" }] }, false],
     ] as const).forEach(([patch, ok]) => is(isSt({ ...st, ...patch }), ok));
     const cancel = { version: 1, controlId: "c1", ticketId: "T-1", runEpoch: 3, reason: "Stop" };
     eq([isCan(cancel), isCan({ ...cancel, operationId: "x" }), isCan({ ...cancel, ticketId: "*" })], [true, false, false]);
@@ -947,25 +772,19 @@ describe("Android Env protocol and deferred tool catalog (v3)", () => {
     const pols: Array<[AndroidAction, Record<string, unknown>, string[] | null, boolean?, Record<string, unknown>?]> = [
       ["screen", {}, ["observe"], false],
       ["screen", { image: true }, ["observe", "screenshot"], false],
-      ["open", { packageName: "io.k.f" }, ["apps"]],
-      ["open", { packageName: "io.k.f", display: "virtual" }, ["apps", "observe", "control"]],
-      ["intent", { kind: "alarm", hour: 7, minute: 0 }, ["apps"]],
-      ["intent", { kind: "settings", page: "wifi" }, ["observe", "control"]],
+      ["open", { listApps: true }, ["apps"], false],
+      ["open", { packageName: "io.k.f" }, ["apps"], true],
+      ["open", { packageName: "io.k.f", display: "virtual" }, ["apps", "observe", "control"], true],
+      ["open", { kind: "settings", page: "wifi" }, ["apps", "observe", "control"], true],
+      ["shell", { command: "id" }, ["shell"], true],
+      ["shell", { command: "id", useRoot: true }, ["shell", "root"], true],
       ["virtual_screen", op("status"), ["observe"], false, { localStatus: true }],
       ["virtual_screen", op("stop"), ["observe"], undefined, { cleanup: true }],
-      ["audio_start", { source: "microphone" }, ["audioMicrophone"], true],
-      ["audio_start", { source: "playback", scope: "system" }, ["audioPlayback"]],
-      ["process_memory", op("open"), ["apps", "memoryRead"], false],
-      ["process_memory", op("open", { mode: "read_write" }), ["apps", "memoryRead", "memoryWrite"], true],
-      ["nfc", op("page_write"), ["nfcRead", "nfcWrite"], true],
-      ["nfc", op("status"), [], false], ["nfc", op("close"), [], undefined, { cleanup: true }],
-      ["audio_stop", { captureId: "c1" }, null, undefined, { cleanup: true }],
-      [AT as AndroidAction, op("status"), null, false], [AT as AndroidAction, {}, null, true],
-      ["sensor", op("read", { sensorType: 19 }), ["sensors", "sensorsActivity"]],
-      ["sensor", op("read", { sensorType: 21 }), ["sensors", "sensorsBody"]],
-      ["device_shortcut", op("create", { target: "infrared" }), ["deviceDataWrite", "infrared"]],
-      [NR as AndroidAction, op("archive"), null, false],
-      [NR as AndroidAction, op("configure", { enabled: true }), null, true],
+      ["notifications", {}, ["notifications"], false],
+      ["files", op("grants"), ["files"], false],
+      ["files", op("list", { grantId: "g1" }), ["files"], false],
+      ["files", op("read", { fileId: "f1" }), ["files"], false],
+      ["files", op("export", { grantId: "g1", name: "a", text: "b" }), ["files", "fileExport"], true],
     ];
     pols.forEach(([act, args, permissions, mutating, extra]) =>
       expect(androidOperationPolicy(act, args), act).toMatchObject({
@@ -976,25 +795,9 @@ describe("Android Env protocol and deferred tool catalog (v3)", () => {
 });
 
 describe("native Android Env WebSocket transport", () => {
-  it("rechecks the Hub gate before writing an Android alert to the device", async () => {
-    const f = await openEnvFx();
-    const node = await f.connect();
-    const r = f.req({ action: "notify", args: { operation: "send", noticeKey: "notice", text: "urgent",
-      attention: "urgent", destinations: [{ channel: "system" }] } });
-    mo(await f.manager.requestAndroid(PH, r, undefined, () => false), { status: "cancelled" });
-    mo(await f.reqA(r), { status: "cancelled" });
-    eq(node.messages.some(m => m.type === "hub.android_request"), false);
-    r.quietEventId = "quiet-urgent:" + "a".repeat(64);
-    expect(isReq({ ...r, action: "capabilities", args: {} })).toBe(false);
-    expect(isReq({ ...r, quietEventId: "invalid" })).toBe(false);
-    const delivered = f.manager.requestAndroid(PH, r, undefined, () => true);
-    eq((await node.replyReq(1, f.rec(r))).request, r);
-    eq(await delivered, f.rec(r));
-  });
-
   it("enforces catalog, budget, bad receipts, cancel quiescence, park, abort, and expiry", async () => {
     const f = await openEnvFx();
-    f.status.resources = [{ ticketId: "T-1", kind: "audio_capture", id: "c1", state: "recording" }];
+    f.status.resources = [{ ticketId: "T-1", kind: "virtual_display", id: "v1", state: "running" }];
     const node = await f.connect();
     eq([f.desc()?.capabilities, f.desc()?.android?.resources], [
       ["android-device", "android-native-v1", ...CAT.map((t) => `android:${t.action}`)], f.status.resources,
@@ -1044,9 +847,9 @@ describe("native Android Env WebSocket transport", () => {
     len(node.messages.filter((m) => m.type === "hub.android_request"), 5);
   });
 
-  it("fences replacement sockets, leases, oversized frames, removal, and notifications", async () => {
-    const f = await openEnvFx(["device", "notifications"]);
-    const [H_REQ, H_DEC, E_ST] = ["hub.android_request", "hub.notification_decision", "env.android_status"];
+  it("fences replacement sockets, leases, oversized frames, removal, and passive android-notifications batches", async () => {
+    const f = await openEnvFx(["observe", "notifications"]);
+    const [H_REQ, E_ST] = ["hub.android_request", "env.android_status"];
     const closeCode = async (ws: WebSocket, fn: () => void) => {
       const p = once(ws, "close");
       fn();
@@ -1066,57 +869,47 @@ describe("native Android Env WebSocket transport", () => {
     second.sendRes(oldSent.requestId, f.rec(r1));
     second.sendRes(curSent.requestId, f.rec(r2, { data: { current: true } }));
     mo(await p2, { data: { current: true } });
-    const classify = vi.fn(async (v: NotifReq) => notifRes(v));
-    f.manager.setAndroidNotificationClassifier(classify);
-    second.sendNotif();
-    eq([(await second.waitMsg(H_DEC, 1)).result, calls(classify)], [notifRes(notifReq()), 1]);
-    let sig: AbortSignal | undefined;
-    let finish!: (v: NotifRes) => void;
-    f.manager.setAndroidNotificationClassifier((_r, s) => {
-      sig = s;
-      return new Promise((r) => (finish = r));
+
+    // Passive Android notification batch relay over env.connector_events
+    const received: ConnectorEventBatch[] = [];
+    f.manager.setConnectorHandlers({
+      onEvents: async (_envId, batch) => {
+        received.push(batch);
+        return { batchId: batch.batchId, driverId: batch.driverId, streamId: batch.streamId, sourceEpoch: batch.sourceEpoch, cursorAfter: batch.cursorAfter, status: "accepted" };
+      },
     });
-    const startNotif = async (n: typeof second, requestId: string) => {
-      sig = undefined;
-      n.sendNotif({ requestId });
-      await waitFor(() => sig);
-    };
-    await startNotif(second, "r-cancel");
-    second.send({ type: "env.notification_cancel", requestId: "r-cancel", bindingId: "wrong" });
-    await new Promise((r) => setTimeout(r, 10));
-    is(sig!.aborted, false);
-    second.send({ type: "env.notification_cancel", requestId: "r-cancel", bindingId: "bind-1" });
-    await waitFor(() => sig!.aborted);
-    await startNotif(second, "r-revoke");
-    second.send({ type: E_ST, status: { ...f.status, revision: 2, grants: [] } });
-    await waitFor(() => sig!.aborted);
-    finish(notifRes(notifReq({ requestId: "r-revoke" })));
-    await new Promise((r) => setTimeout(r, 10));
-    len(second.messages.filter((m) => m.type === H_DEC), 1);
-    second.sendNotif({ requestId: "unauth" });
-    is((await second.waitMsg(H_DEC, 2)).result?.error, "notification_permission_required");
+    second.send({ type: "env.connector_events", batch: notifBatch(PH) });
+    const ack1 = await second.waitMsg("hub.connector_ack", 1);
+    eq([ack1.ack.status, received.length], ["accepted", 1]);
+
+    // Wrong driverId is rejected without hitting onEvents
+    second.send({ type: "env.connector_events", batch: notifBatch(PH, { batchId: "bad-drv", driverId: "macos-notifications", streamId: `macos-notifications:${PH}` }) });
+    const ackBad = await second.waitMsg("hub.connector_ack", 2);
+    eq([ackBad.ack.status, received.length], ["rejected", 1]);
+
+    // Revoking notifications grant blocks further batches
+    second.send({ type: E_ST, status: { ...f.status, revision: 2, grants: ["observe"] } });
+    await waitFor(() => f.desc()?.android?.revision === 2);
+    second.send({ type: "env.connector_events", batch: notifBatch(PH, { batchId: "revoked" }) });
+    const ackRevoked = await second.waitMsg("hub.connector_ack", 3);
+    eq([ackRevoked.ack.status, received.length], ["rejected", 1]);
+
     const pOver = rej(f.reqA(), "disconnected");
     is(await closeCode(second.ws, () =>
       second.send({ type: "env.android_result", requestId: "x", data: "x".repeat(1024 * 1024 + 4096) }),
     ), 4002);
     await pOver;
     const third = await f.connect();
-    await startNotif(third, "r-lease");
     const pLease = rej(f.reqA(), "lease changed");
     f.manager.setDeviceConnectionLease(PH, "lease-2");
-    is(sig!.aborted, true);
     await pLease;
     await rej(f.reqA(), "lease changed");
     is(await closeCode(third.ws, () => third.send({ type: E_ST, status: { ...f.status, revision: 3 } })), 4009);
     const fourth = await f.connect("lease-2");
-    const spy = vi.fn();
-    f.manager.setAndroidNotificationClassifier(spy);
-    eq([await closeCode(fourth.ws, () => fourth.sendNotif({ deviceId: "other" })), calls(spy)], [4002, 0]);
-    const fifth = await f.connect("lease-2");
     const pRemove = rej(f.reqA(), "removed");
     f.manager.removeDevice(PH);
     await pRemove;
     is(f.desc(), undefined);
-    fifth.ws.terminate();
+    fourth.ws.terminate();
   });
 });

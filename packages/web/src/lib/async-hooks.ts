@@ -87,8 +87,16 @@ export function useMountedRef(): RefObject<boolean> {
 }
 
 export function useDirtyEffect(dirty: boolean, onDirtyChange?: (dirty: boolean) => void): void {
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  const cbRef = useRef(onDirtyChange);
+  const lastDefinedRef = useRef(onDirtyChange);
+  cbRef.current = onDirtyChange;
+  if (onDirtyChange) lastDefinedRef.current = onDirtyChange;
+  const active = Boolean(onDirtyChange);
+  useEffect(() => {
+    if (active) cbRef.current?.(dirty);
+    else lastDefinedRef.current?.(false);
+  }, [dirty, active]);
+  useEffect(() => () => lastDefinedRef.current?.(false), []);
 }
 
 export function useMonotonicSnapshot<T>(incoming: T, accept: (prev: T, next: T) => T) {

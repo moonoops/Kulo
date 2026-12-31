@@ -178,12 +178,27 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
     const oai = (apiKey?: string) => d({ preset: "openai", api: RESP, apiKey });
     const goo = (apiKey?: string) => d({ preset: "google", api: GEM, apiKey });
 
-    for (const p of MAINSTREAM_PROVIDER_PRESETS.filter((x) => x.api !== VTX && x.id !== "fish-audio")) {
+    for (const p of MAINSTREAM_PROVIDER_PRESETS.filter((x) => x.api !== VTX && x.id !== "fish-audio" && x.id !== "modelbest-cn" && x.id !== "modelbest")) {
       const f = stubJ({ data: [{ id: "live-m" }] });
       const r = await d({ preset: p.id, api: p.api, apiKey: "lk" });
       eq(r.ok && r.models.map((m) => m.id).join(), "live-m");
       match(f.mock.calls[0]![1], { cache: "no-store", redirect: "error", headers: { "Cache-Control": "no-cache, no-store" } });
     }
+
+    const mbFetch = stubJ({ data: [{ id: "MiniCPM-V-4.7-35B-A3B" }, { id: "MiniCPM-O-4.5-9B" }] });
+    const mb = await d({ preset: "modelbest-cn", api: OAI, apiKey: "mb-k" });
+    eq(mb.ok, true);
+    eq(mb.models.map((m) => m.id), ["MiniCPM-V-4.7-35B-A3B", "MiniCPM-O-4.5-9B", "MiniCPM-o-5.5"]);
+    match(mb.models[1], { id: "MiniCPM-O-4.5-9B" });
+    expect(mb.models[1]?.purpose).toBeUndefined();
+    match(mb.models[2], { id: "MiniCPM-o-5.5", purpose: "live", protocolAdapter: "minicpmo-realtime", voices: ["zh", "en"] });
+    eq(String(mbFetch.mock.calls[0]![0]), "https://api.modelbest.cn/v1/models");
+    match(mbFetch.mock.calls[0]![1], { headers: { Authorization: "Bearer mb-k" } });
+
+    stubJ({ data: [{ id: "MiniCPM-o-5.5" }] });
+    const mbDup = await d({ preset: "modelbest", api: OAI, apiKey: "mb-k" });
+    eq(mbDup.models.map((m) => m.id), ["MiniCPM-o-5.5"]);
+    match(mbDup.models[0], { purpose: "live", protocolAdapter: "minicpmo-realtime", voices: ["zh", "en"] });
 
     const vid = "933563129e564b19a115bedd57b7406a";
     const ff = qFetch([{ total: 1, items: [{ _id: vid, title: "V" }] }], [{ detail: "Bad" }, 401]);
@@ -398,6 +413,8 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
     for (const [pid, pat] of [["google", { name: "Gemini · AI Studio", api: GEM }],
       [VTX, { name: "Google Vertex AI", api: VTX }],
       ["fish-audio", { name: "Fish Audio", baseUrl: "https://api.fish.audio/v1" }],
+      ["modelbest-cn", { name: "ModelBest · 国内", baseUrl: "https://api.modelbest.cn/v1" }],
+      ["modelbest", { name: "ModelBest · 国际", baseUrl: "https://api.modelbest.ai/v1" }],
       ["xai", { api: RESP }],] as const) match(byId(pid), pat);
     eq(byId("openrouter")?.supportedApis, ac([OAI, ANT]));
     eq(MAINSTREAM_PROVIDER_PRESETS.map((p) => p.id), ac(["minimax-cn", "minimax"]));
@@ -523,10 +540,11 @@ describe("Default model selection, cascade cleanup, and gateway migration", () =
         id: "api-demo", name: "D", api: OAI, baseUrl: "https://demo.test/v1",
         models: [{ id: "d-chat", purpose: "chat" },
           { id: "d-tts", purpose: "tts", protocolAdapter: "openai-speech", voices: ["alloy"] },
-          { id: "d-live", purpose: "live", protocolAdapter: "openai-realtime", voices: ["marin"] },], }],
+          { id: "d-live", purpose: "live", protocolAdapter: "openai-realtime", voices: ["marin"] },
+          { id: "gpt-live-1.2", purpose: "live", protocolAdapter: "openai-realtime", voices: ["marin"] },], }],
     });
     match(await h3.voice.snapshot(), { tts: { enabled: false, providerId: "api-demo", modelId: "d-tts", voice: "alloy" },
-      call: { enabled: false, providerId: "api-demo", modelId: "d-live", voice: "marin" }, });
+      call: { enabled: false, providerId: "api-demo", modelId: "gpt-live-1.2", voice: "marin" }, });
     const roles = { ...added.settings.blocks.roles.value };
     const rId = Object.keys(roles)[0]!;
     roles[rId] = { ...roles[rId]!, provider: "api-demo", modelId: "d-chat", thinkingLevel: "high" };

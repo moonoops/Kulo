@@ -2,6 +2,7 @@ import { AgentDoc, defineExtension, type ConversationId, type Extension, type To
 import * as P from "@kulo/protocol";
 import { requestsChatAttachment } from "./attachment-request.js";
 import { kset } from "./capability-helpers.js";
+import { strEnum, toolObj } from "./core/tool-helpers.js";
 import { executionToolNames } from "./execution-capabilities.js";
 import { compact, isRecord, readNonEmptyString as nonEmpty } from "./core/validation.js";
 
@@ -45,8 +46,7 @@ export interface ToolSurfaceEntry {
   settingsKeywords?: string; preloadModules?: readonly P.SettingsAssistantModule[]; action?: ActionSpec;
 }
 export const ANDROID_HIGH_RISK_PERMISSIONS: Readonly<Record<string, string>> = {
-  android_process_memory: "memoryRead", android_memory_scan: "memoryRead",
-  android_memory_read: "memoryRead", android_memory_write: "memoryWrite", android_nfc_emulation: "nfcEmulation",
+  android_shell: "shell",
 };
 
 type Aud = readonly ToolSurfaceAudience[];
@@ -71,6 +71,9 @@ const S_LR = kset("list_chats read_chat search_messages");
 const S_SR = kset("status emails search thread events");
 const S_HR = kset("status entities migration_guide list_automations get_automation get_traces get_history");
 const S_HC = kset("propose_action propose_automation propose_delete_automation");
+const S_LR_LIFE = kset("health_status health_profile_get health_digest health_baselines health_training_logs health_summary health_trends health_sleep health_sleep_stages health_workouts health_workout_detail health_timeseries ha_status ha_entities ha_list_automations ha_get_automation ha_get_traces ha_get_history");
+const S_LC_LIFE = kset("ha_propose_action ha_propose_automation ha_propose_delete_automation");
+const S_ANDROID_BY_ACT = new Map<string, P.AndroidToolDefinition>(P.ANDROID_TOOL_CATALOG.map((item) => [item.action, item]));
 const S_CF = kset("awaiting_user_confirmation awaiting_user_decision awaiting_orchestrator_decision awaiting_user_handoff awaiting_confirm pending_confirmation");
 
 function clip(raw: string | undefined, redact: (t: string) => string, max: number) {
@@ -155,14 +158,18 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
         : action === "steer" || action === "transfer" ? ar("write", "kulo_steer")
         : action === "approve_permission" ? ar("confirm", "kulo_external_permission")
         : action === "decide_host_action" ? ar("confirm", "kulo_host_action_decide")
+        : action === "apply" ? ar("confirm", "kulo_apply_staged_changes")
+        : action === "diff" ? ar("read", "kulo_inspect_staged_diff")
         : action === "inspect" ? ar("read", "kulo_inspect")
-        : ar(action === "status" || action === "conversation" ? "read" : "other", "kulo_status"),
+        : ar(action === "status" || action === "conversation" || action === "members" || action === "environment" ? "read" : "other", "kulo_status"),
   },
   kulo_messages: {
     classify: ({ action }) =>
       action === "lark_propose_reply" || action === "spark_propose_draft"
         ? ar("confirm", "kulo_assistant_digests")
-        : ar("read", "kulo_assistant_digests"),
+        : action === "lark_sync"
+          ? ar("write", "kulo_assistant_digests")
+          : ar("read", "kulo_assistant_digests"),
   },
   kulo_schedule: {
     classify: ({ action }) =>
@@ -174,19 +181,39 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
   },
   kulo_life: {
     classify: ({ action }) =>
-      action === "inspect" || action === "list" || action === "read" || action === "status"
+      action && S_LR_LIFE.has(action)
         ? ar("read", "kulo_life")
-        : ar("write", "kulo_life"),
+        : action && S_LC_LIFE.has(action)
+          ? ar("confirm", "kulo_life")
+          : ar("write", "kulo_life"),
   },
   kulo_android: {
-    classify: ({ action }) =>
-      action === "screenshot" || action === "inspect" || action === "list" || action === "tree" || action === "status"
-        ? ar("read", "kulo_android")
-        : ar("write", "kulo_android"),
+    classify: ({ action, args }) => {
+      if (action === "list_devices") return ar("read", "kulo_android");
+      const def = action ? S_ANDROID_BY_ACT.get(action) : undefined;
+      if (def) {
+        let opArgs: Record<string, unknown> | undefined = args;
+        if (typeof args?.args_json === "string") {
+          try {
+            const parsed = JSON.parse(args.args_json);
+            if (isRecord(parsed)) opArgs = parsed;
+          } catch { /* fall back to default action policy */ }
+        }
+        const mutating = opArgs && P.isAndroidArgs(def.action, opArgs)
+          ? P.androidOperationPolicy(def.action, opArgs).mutating
+          : (() => {
+              const op = opArgs?.[def.permissionSelector ?? "operation"];
+              if (typeof op === "string" && def.readOnlyOperations?.includes(op)) return false;
+              return def.mutating;
+            })();
+        return ar(mutating ? "write" : "read", "kulo_android");
+      }
+      return ar("write", "kulo_android");
+    },
   },
   kulo_skill: {
     classify: ({ action }) =>
-      action === "read" || action === "list" || action === "search"
+      action === "read" || action === "list" || action === "inspect" || action === "list_bundles"
         ? ar("read", "kulo_skill")
         : ar("write", "kulo_skill"),
   },
@@ -196,14 +223,19 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
         ? ar("read", "web_fetch", safe(args?.url))
         : ar("read", "web_search", safe(args?.query)),
   },
-  kulo_present: withArgs("kulo_ui_show", ({ action }) => ar("write", action === "report_progress" ? "kulo_report" : "kulo_ui_show")),
+  kulo_present: withArgs("kulo_ui_show", ({ action }) =>
+    action === "inspect_asset" || action === "media_status"
+      ? ar("read", "kulo_inspect_asset")
+      : ar("write", action === "report_progress" ? "kulo_report" : "kulo_ui_show")),
   kulo_task_context: { category: "read", labelKey: "kulo_task_context" },
   kulo_task_report: { category: "write", labelKey: "kulo_report" },
   kulo_agents: { category: "read", labelKey: "kulo_agents" },
   kulo_request_collaboration: { category: "write", labelKey: "kulo_request_collaboration" },
   kulo_child_task: { category: "read", labelKey: "kulo_inspect" },
   kulo_memory_ingest: { category: "write", labelKey: "memory_retain", privateResult: true },
-  kulo_living_summary: { category: "read", labelKey: "kulo_living_summary" },
+  kulo_living_summary: {
+    classify: ({ action }) => ar(action === "update" || action === "append" ? "write" : "read", "kulo_living_summary"),
+  },
   kulo_collab_call: { category: "write", labelKey: "kulo_collab_call" },
 };
 
@@ -308,8 +340,8 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("kulo_evolve", CH, R, { category: "confirm", labelKey: "assistant_watch_write" }),
   t("kulo_apple_health", CH, R, { category: "read", labelKey: "connection_read", target: { literal: "Apple Health" }, privateResult: true }),
   t("kulo_health_write", CH, D, { category: "write", privateResult: true }),
-  od("kulo_assistant_read", "r", TM), od("kulo_assistant_configure", "w", TM), od("kulo_spark_mail", BY_ACT.spark, TC),
-  t("kulo_home_assistant", O, R, BY_ACT.ha, { tierFor: unConn, settingsKeywords: "智能家居 Home Assistant 灯光 空调 传感器", preloadModules: ["connections"] }),
+  od("kulo_assistant_read", "r", TM), od("kulo_assistant_configure", "w", TM), t("kulo_spark_mail", CH, D, BY_ACT.spark),
+  t("kulo_home_assistant", CH, R, BY_ACT.ha),
   t("kulo_lark_bridge", O, R, BY_ACT.lark, { tierFor: unConn, settingsKeywords: "飞书 Lark 飞书消息 群聊 私聊", preloadModules: ["connections"] }),
 ];
 
@@ -404,7 +436,10 @@ export const createSettingsTierExtension = () => defineExtension({
       kind: "tool" as const,
       tool: name,
       wrap: (x: ToolRegistration): ToolRegistration => ({
-        ...x, deferred: true, description: x.description.includes(settingsKeywords!) ? x.description : `${x.description} (${settingsKeywords!})`,
+        ...x, deferred: true,
+        ...(name === "kulo_lark_bridge"
+          ? { parameters: toolObj({ action: strEnum(["status"]) }), description: "Check whether Lark / 飞书 is managed in Connections." }
+          : { description: x.description.includes(settingsKeywords!) ? x.description : `${x.description} (${settingsKeywords!})` }),
       }),
     })),
     ...["kulo_settings_read", "kulo_settings_navigate"].map((tool) => ({

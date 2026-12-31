@@ -43,6 +43,7 @@ const CONTEXT_PREFIX = "<!--kulo-attachment-context-->";
 const FSP = fs.promises;
 
 const EXT_TO_MIME: Record<string, string> = {};
+const MIME_TO_EXT: Record<string, string> = {};
 for (const g of (
   "image/png:.png image/jpeg:.jpg,.jpeg image/webp:.webp image/gif:.gif image/svg+xml:.svg text/plain:.txt,.log " +
   "text/markdown:.md,.markdown application/json:.json application/x-ndjson:.jsonl text/csv:.csv text/tab-separated-values:.tsv " +
@@ -55,7 +56,9 @@ for (const g of (
   "video/mp4:.mp4 video/webm:.webm video/quicktime:.mov video/x-matroska:.mkv"
 ).split(" ")) {
   const [m, exts] = g.split(":");
-  for (const e of exts!.split(",")) EXT_TO_MIME[e] = m!;
+  const list = exts!.split(",");
+  if (!MIME_TO_EXT[m!]) MIME_TO_EXT[m!] = list[0]!;
+  for (const e of list) EXT_TO_MIME[e] = m!;
 }
 const TEXT_MIMES = kset(
   "application/json application/ld+json application/xml application/javascript application/typescript " +
@@ -218,6 +221,42 @@ export function sanitizeDisplayFilename(raw?: string): string {
   const base = path.basename((raw ?? "").replace(/[/\\]/g, "/")).replace(/[\x00-\x1f\x7f]/g, "").replace(/[\uD800-\uDFFF]/gu, "\uFFFD").trim();
   return base ? Array.from(base).slice(0, 180).join("") : "attachment";
 }
+
+function appendDisplayExtension(stem: string, ext: string): string {
+  const maxStem = Math.max(1, 180 - Array.from(ext).length);
+  return `${Array.from(stem).slice(0, maxStem).join("").trim() || "attachment"}${ext}`;
+}
+
+export function resolvePublishedDisplayName(
+  requestedName: string | undefined,
+  current: { name: string; mimeType: string; presentation?: "voice" | "diagram" },
+): string {
+  if (!requestedName?.trim()) return current.name;
+  const cleaned = sanitizeDisplayFilename(requestedName);
+  if (!cleaned || cleaned === "attachment") return current.name;
+  if (current.presentation === "diagram" && !/\.html?$/i.test(cleaned)) {
+    return appendDisplayExtension(cleaned, ".html");
+  }
+  const reqExt = path.extname(cleaned);
+  if (reqExt) return cleaned;
+  const baseMime = (current.mimeType.split(";")[0] ?? "").trim().toLowerCase();
+  const fallbackExt = path.extname(current.name) || MIME_TO_EXT[baseMime] || "";
+  return fallbackExt ? appendDisplayExtension(cleaned, fallbackExt) : cleaned;
+}
+
+export function resolveGeneratedMediaName(
+  outputName: string | undefined, index: number, total: number, format: string,
+): string {
+  const fallbackExt = format === "jpeg" ? ".jpg" : `.${format}`;
+  if (!outputName?.trim()) return `generated-${index + 1}.${format}`;
+  const cleaned = sanitizeDisplayFilename(outputName);
+  if (!cleaned || cleaned === "attachment") return `generated-${index + 1}.${format}`;
+  const ext = path.extname(cleaned) || fallbackExt;
+  const stem = path.extname(cleaned) ? cleaned.slice(0, -ext.length).trim() || "image" : cleaned;
+  const suffix = total > 1 ? `-${index + 1}${ext}` : ext;
+  return appendDisplayExtension(stem, suffix);
+}
+
 export const sanitizeDiskFilename = (name: string): string =>
   name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^[._-]+/, "").slice(0, 80) || "file";
 
@@ -510,6 +549,17 @@ export class KuloUploadStore {
       diagramMotion: r.diagramMotion, recordedDuration: r.recordedDuration,
       posterUrl: r.posterUrl, transcript: r.transcript, captions: r.captions,
     });
+  }
+
+  renameUpload(id: string, requestedName: string): ChatAttachment {
+    const loaded = this.#readStored(id);
+    failUpload(loaded, "附件不存在", 404);
+    const nextName = resolvePublishedDisplayName(requestedName, loaded.record);
+    if (nextName === loaded.record.name) return this.toChatAttachment(loaded.record);
+    const rec = { ...loaded.record, name: nextName };
+    validatePresentation(rec, { kind: rec.kind, name: rec.name, mimeType: rec.mimeType });
+    this.#writeRec(rec);
+    return this.toChatAttachment(rec);
   }
 
   saveTranscript(id: string, transcript: NonNullable<ChatAttachment["transcript"]>): ChatAttachment {

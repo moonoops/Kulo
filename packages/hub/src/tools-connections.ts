@@ -207,7 +207,7 @@ export function createConnectionTools(controller: ConnectionToolController, audi
       body: optStr(), content_type: optStr("HTTP body media type (default application/json)."),
       headers: opt(map(str(), { description: "Optional extra HTTP headers (no auth/hop-by-hop)." })),
       timeout_ms: optNum(), action: optStr("App action or MCP `list_tools`/`call_tool`."),
-      params_json: optStr("JSON object string for app/MCP params (max 64 KiB)."),
+      params_json: optStr("JSON object string (max 64 KiB). MCP list_tools takes {query?,refresh?,limit?}, call_tool takes {tool,arguments?} with object arguments."),
     },
     async (args: any, api, context) => {
       const caller = await callerFor(api, audience, context), connectionId = parseId(args.connection_id, "连接标识");

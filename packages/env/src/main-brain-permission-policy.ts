@@ -153,12 +153,28 @@ function safeResolve(p: string): string {
   try { return resolveAcpPath(p); } catch { return path.resolve(p); }
 }
 
+/** The permission only applies to this exact ACP envelope and a one-shot option.
+ * Both the agent chat and the task bridge must independently check their live tool scope. */
+export function verifiedMcpRequest(
+  server: string, title: string, choices: readonly PermissionChoice[], toolName?: string,
+  detail?: { toolKind?: string; rawInput?: unknown; locations?: readonly string[] },
+) {
+  const raw = obj(detail?.rawInput), name = str(raw.ToolName);
+  const id = pickPermissionChoice(choices.filter(c => c.kind === "allow_once"), true);
+  if (toolName !== "call_mcp_tool" || detail?.toolKind !== "execute" || detail.locations?.length
+    || !name || title !== `MCP Tool ${name}` || raw.ServerName !== server
+    || Object.keys(raw).length !== 3 || !Object.hasOwn(raw, "Arguments")
+    || !id || choices.filter(c => c.id === id).length !== 1) return;
+  return { name, args: raw.Arguments, id };
+}
+
 // --- Decision ---
 
 export type MainBrainPermissionCategory = "kulo_tool" | "command" | "edit" | "read" | "other";
 export interface MainBrainPermissionRequest {
   posture: MainBrainPosture; trustMode?: ExecutionTrustMode; kind: ExternalAgentKind; cwd: string;
   enabledMcpTools?: readonly string[];
+  localCorrection?: (name: string, args: unknown) => boolean;
   title: string; toolName?: string; toolKind?: string; rawInput?: unknown; locations?: readonly string[];
   choices: ReadonlyArray<PermissionChoice>; homeDir?: string; isProtected?: (p: string) => boolean;
 }
@@ -206,21 +222,19 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
     ({ allow, category, reason, hardRedline, choiceId: pickPermissionChoice(r.choices, allow) });
   // agy 1.6 wraps MCP calls as "execute". Never let this wrapper fall through to native command approvals.
   if (r.kind === "antigravity" && r.toolName === "call_mcp_tool") {
-    const raw = obj(r.rawInput), name = str(raw.ToolName);
-    const once = r.choices.filter(c => c.kind === "allow_once");
-    const id = pickPermissionChoice(once, true);
-    if (r.toolKind !== "execute" || r.locations?.length || r.title !== `MCP Tool ${name}` ||
-        raw.ServerName !== MAIN_BRAIN_MCP_SERVER_NAME || Object.keys(raw).length !== 3 ||
-        !MAIN_BRAIN_MCP_TOOL_NAMES.some(tool => tool === name) ||
-        (r.enabledMcpTools !== undefined && !r.enabledMcpTools.includes(name)) ||
-        !id || r.choices.filter(c => c.id === id).length !== 1) {
+    const call = verifiedMcpRequest(MAIN_BRAIN_MCP_SERVER_NAME, r.title, r.choices, r.toolName, r);
+    if (!call || !MAIN_BRAIN_MCP_TOOL_NAMES.some(tool => tool === call.name) ||
+        (r.enabledMcpTools !== undefined && !r.enabledMcpTools.includes(call.name))) {
       return decide(false, "other", "unverified MCP request or no single-use grant", true);
     }
-    const args = normalizeMainBrainMemoryArgs(name, raw.Arguments);
+    const { name, id } = call;
+    const args = normalizeMainBrainMemoryArgs(name, call.args);
     const valid = validateMainBrainToolArguments(name, args);
     // A single-use choice reaches the loopback tool. It revalidates and returns
     // a correction locally for invalid input, without invoking the Hub.
-    if (!valid && !mainBrainLocalCorrection(name, args)) {
+    // Only a live, per-run endpoint can attest to a general parameter error.
+    // Without it, retain the conservative preview policy for legacy callers.
+    if (!valid && !(r.localCorrection ? r.localCorrection(name, args) : mainBrainLocalCorrection(name, args))) {
       return decide(false, "other", `unrecognized arguments for ${name}`, true);
     }
     return { allow: true, category: "kulo_tool", reason: valid ? "Kulo MCP tool" : "Kulo MCP input correction", hardRedline: false, choiceId: id };

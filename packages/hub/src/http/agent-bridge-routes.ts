@@ -394,6 +394,12 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
       assertOwnerControl(c, true);
     }
     const localCdpUrl = validateLocalCdpUrl(optStr(c.body.localCdpUrl, badReq("本机调试地址无效。")), "grok-bot");
+    const musePairingJson = optStr(c.body.musePairingJson, badReq("Muse pairing.json 无效。"));
+    if (musePairingJson && musePairingJson.length > 16_384) throw badReq("Muse pairing.json 长度超出上限。")();
+    const museSdkToken = optStr(c.body.museSdkToken, badReq("Muse SDK Token 无效。"));
+    if (museSdkToken && museSdkToken.length > 256) throw badReq("Muse SDK Token 长度超出上限。")();
+    const museSessionId = optStr(c.body.museSessionId, badReq("Muse 会话标识无效。"));
+    if (museSessionId && museSessionId.length > 128) throw badReq("Muse 会话标识长度超出上限。")();
     return c.hub.remoteAgents.updatePersonalBot(id, compact({
       displayName: optStr(c.body.displayName, badReq("助理名称无效。")),
       bio: optStr(c.body.bio, badReq("助理简介无效。")),
@@ -405,10 +411,18 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
       webhookUrl: optStr(c.body.webhookUrl, badReq("Webhook 地址无效。")),
       webhookSecret: optStr(c.body.webhookSecret, badReq("Webhook 密钥无效。")),
       clearWebhook: optBool(c.body.clearWebhook, badReq("清除 Webhook 标志无效。")),
+      musePairingJson,
+      museSdkToken,
+      museSessionId,
+      clearMuseSdk: optBool(c.body.clearMuseSdk, badReq("清除 Muse SDK 标志无效。")),
       ownerId: c.authority.principalId,
     }));
   }, {
-    keys: ["displayName", "bio", "avatarUrl", "enabled", "transport", "localCdpUrl", "localBotId", "webhookUrl", "webhookSecret", "clearWebhook"],
+    keys: [
+      "displayName", "bio", "avatarUrl", "enabled", "transport", "localCdpUrl", "localBotId",
+      "webhookUrl", "webhookSecret", "clearWebhook",
+      "musePairingJson", "museSdkToken", "museSessionId", "clearMuseSdk",
+    ],
     err: badReq("更新个人助理参数无效。"),
   }],
   ["DELETE", "/api/remote-agents/bots/:accountId", async (c) => {
@@ -429,13 +443,30 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/remote-agents/bots/:accountId/messages", async (c) => {
     assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
-    const text = reqStr(c.body.text, badReq("请输入要发送的消息内容。"), 12_000);
+    const rawText = optStr(c.body.text, badReq("消息内容无效。")) ?? "";
+    if (rawText.length > 12_000) throw badReq("消息内容超出长度上限。")();
+    let attachmentIds: string[] | undefined;
+    if (c.body.attachmentIds !== undefined) {
+      if (!Array.isArray(c.body.attachmentIds) || c.body.attachmentIds.length > P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE) {
+        throw badReq(`附件数量无效（最多 ${P.MUSE_SDK_MAX_IMAGES_PER_MESSAGE} 张图片）。`)();
+      }
+      attachmentIds = c.body.attachmentIds.map((raw) => reqStr(raw, badReq("附件标识无效。"), 128).trim());
+    }
+    if (!rawText.trim() && (!attachmentIds || attachmentIds.length === 0)) {
+      throw badReq("请输入要发送的消息内容。")();
+    }
     // New clients send an independent read receipt. Older clients read on send.
     const markRead = qStr(c, "markRead");
     if (markRead !== undefined && markRead !== "true" && markRead !== "false") throw badReq("已读选项无效。")();
-    const message = await c.hub.remoteAgents.sendPersonalBotMessage(id, text, markRead !== "false");
+    const message = await c.hub.remoteAgents.sendPersonalBotMessage(
+      id,
+      rawText,
+      markRead !== "false",
+      undefined,
+      { attachmentIds, ownerId: c.authority.principalId },
+    );
     return { message };
-  }, { keys: ["text"], err: badReq("消息参数无效。") }],
+  }, { keys: ["text", "attachmentIds"], err: badReq("消息参数无效。") }],
   ["POST", "/api/remote-agents/bots/:accountId/read", async (c) => {
     assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));

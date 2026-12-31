@@ -19,25 +19,47 @@ export const O = (properties: Record<string, SchemaField>, required: readonly st
 export const A = (items: SchemaField, maxItems = 16, minItems = 0): SchemaField =>
   ({ type: "array", ...(minItems > 0 ? { minItems } : {}), maxItems, items });
 
-export function validBySchema(v: unknown, f: SchemaField, noNull: boolean): boolean {
+/** Trusted schema paths only. A field name supplied by a caller could itself be sensitive. */
+export function schemaIssue(v: unknown, f: SchemaField, noNull: boolean, path = "arguments"): string | undefined {
   if (f.type === "string") {
-    return typeof v === "string" && (!noNull || !v.includes("\0")) &&
-      v.length >= (f.minLength ?? 0) && v.length <= (f.maxLength ?? 65_536) && (!f.enum || f.enum.includes(v));
+    if (typeof v !== "string" || (noNull && v.includes("\0"))) return `${path} must be a string.`;
+    if (v.length < (f.minLength ?? 0) || v.length > (f.maxLength ?? 65_536))
+      return `${path} must contain ${f.minLength ?? 0}–${f.maxLength ?? 65_536} characters.`;
+    if (f.enum && !f.enum.includes(v)) return `${path} must be one of ${f.enum.join(", ")}.`;
+    return;
   }
   if (f.type === "integer" || f.type === "number") {
-    return typeof v === "number" && (f.type === "integer" ? Number.isSafeInteger(v) : Number.isFinite(v)) &&
-      v >= (f.minimum ?? Number.MIN_SAFE_INTEGER) && v <= (f.maximum ?? Number.MAX_SAFE_INTEGER);
+    const min = f.minimum ?? Number.MIN_SAFE_INTEGER, max = f.maximum ?? Number.MAX_SAFE_INTEGER;
+    if (typeof v !== "number" || !(f.type === "integer" ? Number.isSafeInteger(v) : Number.isFinite(v)) || v < min || v > max)
+      return `${path} must be ${f.type} in [${min}, ${max}].`;
+    return;
   }
-  if (f.type === "boolean") return typeof v === "boolean";
+  if (f.type === "boolean") return typeof v === "boolean" ? undefined : `${path} must be boolean.`;
   if (f.type === "array" && f.items) {
-    return Array.isArray(v) && v.length >= (f.minItems ?? 0) && v.length <= (f.maxItems ?? 16) &&
-      v.every((x) => validBySchema(x, f.items!, noNull));
+    if (!Array.isArray(v) || v.length < (f.minItems ?? 0) || v.length > (f.maxItems ?? 16))
+      return `${path} must be an array of ${f.minItems ?? 0}–${f.maxItems ?? 16} items.`;
+    for (let i = 0; i < v.length; i++) {
+      const issue = schemaIssue(v[i], f.items, noNull, `${path}[${i}]`);
+      if (issue) return issue;
+    }
+    return;
   }
-  if (f.type === "object" && f.properties) {
-    return isObj(v) && (f.required ?? []).every((k) => Object.hasOwn(v, k)) &&
-      Object.entries(v).every(([k, val]) => !FORBIDDEN.has(k) && Object.hasOwn(f.properties!, k) && validBySchema(val, f.properties![k]!, noNull));
+  if (f.type === "object" && f.properties && isObj(v)) {
+    const missing = (f.required ?? []).filter(k => !Object.hasOwn(v, k));
+    if (missing.length) return `${path} requires ${missing.join(", ")}.`;
+    for (const [k, val] of Object.entries(v)) {
+      if (FORBIDDEN.has(k) || !Object.hasOwn(f.properties, k))
+        return `Unknown field in ${path}.${path === "arguments" ? "" : " Allowed fields: " + Object.keys(f.properties).join(", ")}`;
+      const issue = schemaIssue(val, f.properties[k]!, noNull, `${path}.${k}`);
+      if (issue) return issue;
+    }
+    return;
   }
-  return false;
+  return `${path} must be an object.`;
+}
+
+export function validBySchema(v: unknown, f: SchemaField, noNull: boolean): boolean {
+  return schemaIssue(v, f, noNull) === undefined;
 }
 
 // Only compact the model-facing copy. Keep types, enums, required keys, nested shapes,

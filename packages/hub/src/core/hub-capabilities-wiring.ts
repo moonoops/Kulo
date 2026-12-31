@@ -4,9 +4,9 @@ import type { Harness } from "@earendil-works/pi-durable";
 import { SharedBrowserPool, type EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { KuloStateDoc } from "../state.js";
-import { resolveAndroidToolAssets, resolveValidatedAndroidInput } from "../android-delivery.js";
+import { resolveAndroidToolAssets } from "../android-delivery.js";
 import type { AmbientModelService } from "../ambient-model-service.js";
-import { createDiagramPublisher, inspectAssetContent } from "../asset-publication.js";
+import { createDiagramPublisher, formatMcpInspectAssetResult, inspectAssetContent } from "../asset-publication.js";
 import { prepareAttachmentPublication } from "../attachment-delivery.js";
 import { matchesReportUpload, submittedReportForReview } from "../assistant-ticket-access.js";
 import { arbitrateCapabilities } from "../capability-arbitrator.js";
@@ -377,6 +377,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     try {
       return await d.mediaJobs.create(compact({
         operationId, kind, prompt, source,
+        outputName: optCapStr(a.name, "name", 180),
         capabilityId: optCapStr(a.capability_id, "capability_id", 128),
         format: optCapStr(a.format, "format", 16) as P.MediaOutputFormat | undefined,
         ...(kind === "image" ? {
@@ -445,8 +446,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       assertActive: assertAndroidActive,
       canNotify: d.canNotify,
       prepareDeviceAlert: d.prepareDeviceAlert,
-      execute: (deviceId, req, sig, permit) =>
-        d.envManager.requestAndroid(deviceId, req, sig, permit ? () => permit.isCurrent() : d.permitsAlert),
+      execute: (deviceId, req, sig) => d.envManager.requestAndroid(deviceId, req, sig),
       listDevices: (ctx) => {
         const allowed = ctx.androidDeviceIds !== undefined ? new Set(ctx.androidDeviceIds) : undefined;
         return d.envManager.listEnvs()
@@ -454,17 +454,6 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
           .map((e) => ({ id: e.id, name: e.name, online: e.online, paused: Boolean(e.android?.paused), grants: e.android?.grants ?? [] }));
       },
       grantedDeviceIds: (_ctx, allowPaused) => listOnlineAndroids(allowPaused),
-      resolveInput: ({ ctx, deviceId }, action, args) => {
-        if (!d.mediaDelivery) throw new Error("音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
-        return resolveValidatedAndroidInput(
-          { uploads: d.uploads, mediaSource: (cid) => d.mediaDelivery!.mediaSource(cid), validateMediaInput: (id, src) => d.mediaDelivery!.validateMediaInput(id, src) },
-          {
-            ticketId: ctx.ticketId, conversationId: ctx.ticketId ? (ctx.workerConversationId ?? ctx.conversationId ?? 0) : (ctx.conversationId ?? 0),
-            runEpoch: ctx.runEpoch, deviceId, assertActive: () => assertAndroidActive(ctx, deviceId),
-          },
-          action, args,
-        );
-      },
       resolveAssets: async ({ ctx, deviceId, stageForUser, allowPaused }, res) => {
         if (ctx.ticketId && ctx.runEpoch !== undefined && d.mediaDelivery) {
           const resolved = await resolveAndroidToolAssets(
@@ -561,17 +550,22 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         const found = checkAuthorizedUpload(ctx, assetId, await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT));
         if (!found) return badArg("未找到要发布的资产。");
         const { cid, up } = found, callId = ctx.callId ?? `publish:${randomUUID()}`;
+        const requestedName = optCapStr(a.name, "name", 240);
+        const pubInput = compact({ path: `asset:${assetId}`, assetId, name: requestedName, mimeType: optCapStr(a.mime_type, "mime_type", 120), caption: optCapStr(a.caption, "caption", 500) });
         const published = await d.uiCards.publishAsset(
-          compact({ path: `asset:${assetId}`, assetId, name: optCapStr(a.name, "name", 240), mimeType: optCapStr(a.mime_type, "mime_type", 120), caption: optCapStr(a.caption, "caption", 500) }),
+          pubInput,
           { conversationId: cid, topicId: ctx.topicId ?? "root", callId, toolCallId: callId },
           async () => d.uploads.toChatAttachment(up.record),
           async (tx, asset) => {
             const current = checkAuthorizedUpload(ctx, assetId, await ticketReviewScope(tx));
             if (!current) return forbid("无权使用这份附件。");
-            const delivery = await prepareAttachmentPublication(tx, d.uploads, cid, asset, undefined, ctx.inputEntryId);
+            const delivery = await prepareAttachmentPublication(tx, d.uploads, cid, asset, pubInput, ctx.inputEntryId);
             if (delivery?.duplicate) return delivery;
+            const next = requestedName && typeof d.uploads.renameUpload === "function"
+              ? d.uploads.renameUpload(assetId, requestedName)
+              : asset;
             d.uploads.bindAttachments([assetId], `conversation:${cid}`, current.up.record.ownerId);
-            return delivery;
+            return { ...delivery, asset: next };
           },
         );
         return { ...published, status: "published" };
@@ -594,7 +588,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
               const { asset: _internal, ...page } = res.details;
               return page;
             }
-            return isRecord(res.details) ? res.details : { asset: d.uploads.toChatAttachment(found.up.record) };
+            return formatMcpInspectAssetResult(res, d.uploads.toChatAttachment(found.up.record), ctx.supportsImages);
           } catch (err) {
             if (err instanceof UploadError) {
               if (err.status === 404) return { ok: false, message: err.message };
@@ -678,7 +672,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   const capCtxFromMain = (src: MainBrainCapabilitySource): CapabilityCallContext => compact({
     scope: "main" as const, conversationId: src.conversationId, topicId: src.topicId, inputEntryId: src.inputEntryIds.at(-1),
     envId: src.envId, ownerId: `main:${src.conversationId}`, callId: src.callId, audience: "chat" as const,
-    scopedChat: !!src.scopedTools, ...deviceContext(src.envId, src.scopedTools ?? src.enabledTools, undefined, src.scopedTools ? "sandboxed" : undefined),
+    scopedChat: !!src.scopedTools, supportsImages: src.supportsImages,
+    ...deviceContext(src.envId, src.scopedTools ?? src.enabledTools, undefined, src.scopedTools ? "sandboxed" : undefined),
   });
   const mainBrainCapabilities: MainBrainCapabilitiesDeps = {
     browser: (src, args) => capKernel.browser(capCtxFromMain(src), args),
@@ -759,9 +754,9 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       if (act === "expression_set") {
         const face = reqCapStr(args.face, "face", 32);
         if (!EXPRESSIONS.has(face)) return badArg(`不支持的表情 '${face}'。`);
-        return { ok: true, action: act, face };
+        return unavail("此工具未接入表情控制，未执行操作。");
       }
-      if (LIFE_HA_ACTIONS.has(act)) return { ok: true, action: act };
+      if (LIFE_HA_ACTIONS.has(act)) return unavail("此工具未接入 Home Assistant，未执行操作。");
       return badArg(`不支持的 kulo_life 操作 '${act}'。`);
     },
   };

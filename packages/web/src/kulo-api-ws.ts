@@ -105,6 +105,7 @@ export function installThreadDecision(r: HubRuntime, ops: HubOps, result: P.Thre
   r.thread = result.projection;
   if (result.privacyChanged || result.reset) {
     r.mergedHistory = null;
+    r.topicCache.applyPrivacy(topicId, result.projection.tombstones, result.invalidate || result.reset);
     const explicit = !result.invalidate && !result.reset;
     const hidden = new Set(result.projection.tombstones.map(t => t.entryId));
     if (!explicit) ops.cancelLive();
@@ -175,10 +176,13 @@ const WS_HANDLERS: WsHandlers = {
   "hub.builtin_memory": (m) => emitWin("kulo:builtin-memory-changed", m.state),
   "hub.capabilities": (_m, { ops }) => ops.patch((s) => ({ ...s, capabilitiesUpdateVersion: s.capabilitiesUpdateVersion + 1 })),
   "hub.notification": (m, { r }) => r.notify.forEach((fn) => fn(m.event)),
-  "hub.ui_card": (m, { ops }) => ops.patch((s) => ({
-    ...s, recentMessages: patchUiCard(s.recentMessages, m.card),
-    historyPage: { ...s.historyPage, messages: patchUiCard(s.historyPage.messages, m.card) },
-  })),
+  "hub.ui_card": (m, { r, ops }) => {
+    r.topicCache.patchUiCard(m.card);
+    ops.patch((s) => ({
+      ...s, recentMessages: patchUiCard(s.recentMessages, m.card),
+      historyPage: { ...s.historyPage, messages: patchUiCard(s.historyPage.messages, m.card) },
+    }));
+  },
   "hub.topic_activity": (m, { ops }) => ops.patch((s) => {
     const topic = s.topics.find(t => t.id === m.topicId);
     if (topic && (topic.deletedAt || (m.conversationId !== undefined && m.conversationId !== topic.conversationId))) return s;
@@ -232,7 +236,10 @@ const WS_HANDLERS: WsHandlers = {
       void ensureMediaSession(true).catch(() => {});
     }
     r.clusterKey = nextKey;
+    const wasOfflineHydrated = r.offlineHydrated;
+    if (first && wasOfflineHydrated) r.offlineHydrated = false;
     ops.applyDeliveryIdentity(m.deliveryIdentity, ws, ctx.isClosed);
+    r.topicCache.prune(m.topics);
     const nextRoot = findRootConversationId(m.topics), rootRotated = nextRoot !== undefined && r.rootConv !== undefined && nextRoot !== r.rootConv;
     if (nextRoot !== undefined) r.rootConv = nextRoot;
     let convChanged = false;
@@ -273,11 +280,17 @@ const WS_HANDLERS: WsHandlers = {
       if (!decision.live && !convChanged && s.topicReadHubId === topicReadHubId && s.topicActivities[m.activeTopicId]) {
         base.topicActivities = { ...base.topicActivities, [m.activeTopicId]: s.topicActivities[m.activeTopicId] };
       }
-      const resetHist = convChanged || (rootRotated && m.activeTopicId === "root");
+      const resetHist = convChanged || (rootRotated && m.activeTopicId === "root") || (first && wasOfflineHydrated);
+      const nextHistoryPage = resetHist ? { topicId: m.activeTopicId, messages: [] as P.ChatDisplayItem[], hasMore: true } : s.historyPage;
+      const nextHistoryBefore = decision.messages ? m.historyBefore : s.historyBefore;
+      r.topicCache.save({
+        topicId: m.activeTopicId, conversationId: nextConv, recentMessages,
+        historyBefore: nextHistoryBefore, historyPage: nextHistoryPage, projection: r.thread,
+      });
       return {
-        ...base, activeTopicId: m.activeTopicId, conversationLoaded: true, newMessageIds: new Set(),
-        historyBefore: decision.messages ? m.historyBefore : s.historyBefore, live,
-        ...(resetHist ? { historyPage: { topicId: m.activeTopicId, messages: [], hasMore: true }, historyLoading: false } : {}),
+        ...base, activeTopicId: m.activeTopicId, conversationLoaded: true, offlineCacheLoaded: false, newMessageIds: new Set(),
+        historyBefore: nextHistoryBefore, live,
+        ...(resetHist ? { historyPage: nextHistoryPage, historyLoading: false } : {}),
         agentTerminal: updateAgentTerminal(convChanged ? null : s.agentTerminal, { topicId: m.activeTopicId, messages: recentMessages, live, tickets: m.tickets }),
         recentMessages,
       };
@@ -292,6 +305,7 @@ const WS_HANDLERS: WsHandlers = {
       if (r.topic === "root") ctx.resetRoot(nextRoot);
     } else if (nextRoot !== undefined) r.rootConv = nextRoot;
     const active = new Map(m.topics.filter(t => !t.deletedAt).map(t => [t.id, t.conversationId]));
+    r.topicCache.prune(m.topics);
     ops.patch((s) => {
       const previous = new Map(s.topics.map(t => [t.id, t.conversationId]));
       const kept = Object.entries(s.topicActivities).filter(([id]) =>
@@ -310,8 +324,12 @@ const WS_HANDLERS: WsHandlers = {
     const topicId = m.topicId ?? r.topic;
     ops.patch(s => {
       const recentMessages = windowRows(decision, s, m.messages);
+      r.topicCache.save({
+        topicId, conversationId: m.conversationId ?? r.conv, recentMessages,
+        historyBefore: m.historyBefore, historyPage: s.historyPage, projection: r.thread,
+      });
       return {
-        ...s, conversationLoaded: true, historyBefore: m.historyBefore, recentMessages,
+        ...s, conversationLoaded: true, offlineCacheLoaded: false, historyBefore: m.historyBefore, recentMessages,
         agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId, messages: recentMessages }),
         newMessageIds: new Set(recentMessages.filter(x => s.newMessageIds.has(x.id) || fresh.has(x.id)).map(x => x.id)),
       };

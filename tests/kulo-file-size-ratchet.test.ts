@@ -26,9 +26,7 @@ const NEW_FILE_MAX_LINES = 900;
  * their ceiling, run `KULO_TIGHTEN_RATCHET=1 pnpm test tests/kulo-file-size-ratchet.test.ts`
  * to permanently tighten the baseline (or delete the entry once <= 900 lines).
  */
-const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {
-  "packages/protocol/src/android.ts": 3656,
-};
+const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {};
 
 function countLines(content: string): number {
   return content.length === 0 ? 0 : content.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").length;

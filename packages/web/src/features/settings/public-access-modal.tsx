@@ -20,8 +20,38 @@ const BADGES: Record<string, readonly [string, string, "warning" | "default" | "
   starting: ["公网检查中", "Checking public access", "default"],
   unreachable: ["公网不可达", "Public access unreachable", "danger"],
 };
-export function publicAccessBadge(st: P.PublicAccessRuntimeStatus | undefined, primary: boolean) {
-  if (st?.state === "ready") return { label: primary ? t("公网直连", "Public direct") : t("公网中继", "Public relay"), color: "success" as const };
+export function formatPublicAccessError(raw?: string): string | undefined {
+  const msg = raw?.trim();
+  if (!msg) return undefined;
+  if (/\b(?:EHOSTUNREACH|ENETUNREACH|EAFNOSUPPORT|EADDRNOTAVAIL)\b/i.test(msg)) {
+    return t(
+      "外部节点暂无法直连该公网地址（可能受路由器防火墙或 IPv6 入站策略限制）。",
+      "External peers could not reach this public address (router firewall or IPv6 inbound policy may block it).",
+    );
+  }
+  return msg;
+}
+export function publicAccessBadge(
+  st: P.PublicAccessRuntimeStatus | undefined,
+  primary: boolean,
+  cfg?: Pick<P.NodePublicAccessConfig, "allowRelay" | "allowVoiceEdge">,
+) {
+  if (primary && st?.autoIpv6) {
+    if (st.state === "ready") return { label: t("IPv6 公网直连", "IPv6 public direct"), color: "success" as const };
+    if (st.state === "unverified_local") return { label: t("IPv6 待实测", "IPv6 unverified"), color: "default" as const };
+    if (st.state === "unreachable") return { label: t("IPv6 暂不可达", "IPv6 unreachable"), color: "warning" as const };
+  }
+  if (st?.state === "ready") {
+    if (primary) return { label: t("公网直连", "Public direct"), color: "success" as const };
+    const hasRelay = cfg ? cfg.allowRelay !== false : true;
+    const hasVoiceEdge = cfg?.allowVoiceEdge === true;
+    const label = hasRelay && hasVoiceEdge
+      ? t("公网 + 音视频中继", "Public + Voice relay")
+      : hasVoiceEdge
+        ? t("音视频中继", "Voice edge relay")
+        : t("公网中继", "Public relay");
+    return { label, color: "success" as const };
+  }
   const b = st && BADGES[st.state === "verifying" ? "starting" : st.state];
   return b ? { label: t(b[0], b[1]), color: b[2] } : undefined;
 }
@@ -33,37 +63,57 @@ export function PublicAccessModal({ device, view, candidate, onClose, onSaved }:
   const formId = useId();
   const primary = isPrimaryDevice(device);
   const saved = device.publicAccess;
-  const savedOn = Boolean(saved?.enabled) && (primary || saved?.allowRelay !== false);
-  const directOnly = !primary && saved?.enabled === true && saved.allowRelay === false;
+  const autoIpv6 = primary && !saved && device.publicAccessStatus?.autoIpv6 === true;
+  const savedRelayOn = !primary && Boolean(saved?.enabled) && saved?.allowRelay !== false;
+  const savedVoiceEdgeOn = !primary && Boolean(saved?.enabled) && saved?.allowVoiceEdge === true;
+  const savedOn = primary ? Boolean(saved?.enabled || autoIpv6) : (savedRelayOn || savedVoiceEdgeOn);
+  const directOnly = !primary && saved?.enabled === true && saved.allowRelay === false && !saved.allowVoiceEdge;
   const det = candidate ?? view.discoverableRelays?.find((i) => i.deviceId === device.id);
   const defPort = det?.defaultPort ?? DEFAULT_PUBLIC_ACCESS_PORT;
   const [f, setF] = useState({
-    enabled: Boolean(candidate) || savedOn, host: saved?.customHost ?? "",
-    port: String(saved?.port ?? defPort), ext: saved?.externalPort?.toString() ?? "", allowRelay: saved?.allowRelay === true,
+    enabled: Boolean(candidate) || Boolean(saved?.enabled) || autoIpv6,
+    host: saved?.customHost ?? "",
+    port: String(saved?.port ?? defPort),
+    ext: saved?.externalPort?.toString() ?? "",
+    allowRelay: primary ? saved?.allowRelay === true : (Boolean(candidate) || savedRelayOn),
+    allowVoiceEdge: savedVoiceEdgeOn,
   });
   const [status, setStatus] = useState(device.publicAccessStatus);
   const [retry, setRetry] = useState<Action>();
   const act = useKeyedAction();
   const busy = Boolean(act.busy);
-  const { enabled, host, port, ext, allowRelay } = f;
+  const { enabled, host, port, ext, allowRelay, allowVoiceEdge } = f;
   const set = <K extends keyof typeof f>(k: K) => (v: (typeof f)[K]) => setF((c) => ({ ...c, [k]: v }));
   useEffect(() => { setStatus(device.publicAccessStatus); }, [device.publicAccessStatus]);
 
   const title = primary ? t("公网直连设置", "Public direct access settings") : t("公网中继设置", "Public relay settings");
   const showRelay = primary && (view.devices.some((i) => i.clusterRole === "standby") || (view.primaryNodeId === device.id && device.id !== "local"));
+  const showRemoteRelay = !primary && (device.publicRelayCapable !== false || savedRelayOn || Boolean(candidate));
+  const showRemoteVoiceEdge = !primary && (device.voiceEdgeCapable !== false || savedVoiceEdgeOn);
   const origin = !saved?.customHost && status?.effectiveOrigin;
   const autoHost = status?.detectedPublicIps?.[0] ?? det?.detectedPublicIps[0] ?? det?.sshHost
     ?? (origin && URL.canParse(origin) ? new URL(origin).hostname : undefined);
+  const allowVoiceEdgeField = primary
+    ? (saved?.allowVoiceEdge !== undefined ? { allowVoiceEdge: saved.allowVoiceEdge } : {})
+    : (allowVoiceEdge ? { allowVoiceEdge: true } : saved?.allowVoiceEdge ? { allowVoiceEdge: false } : {});
   const cfg = validateNodePublicAccessConfig({
-    enabled: enabled || directOnly, port: parsePort(port),
+    enabled: primary ? enabled : (allowRelay || allowVoiceEdge || directOnly),
+    port: parsePort(port),
     ...(host.trim() && { customHost: host.trim() }),
     ...(ext.trim() && { externalPort: parsePort(ext) }),
-    allowRelay: primary ? allowRelay : enabled,
+    allowRelay,
+    ...allowVoiceEdgeField,
   });
-  const sameEp = cfg.ok && saved && cfg.config.port === saved.port
-    && cfg.config.customHost === saved.customHost && cfg.config.externalPort === saved.externalPort;
-  const showSt = savedOn && enabled;
-  const alertMsg = act.error ?? (showSt && status?.state === "unreachable" ? status.error : undefined);
+  const sameEp = Boolean(cfg.ok && (
+    saved
+      ? cfg.config.port === saved.port && cfg.config.customHost === saved.customHost && cfg.config.externalPort === saved.externalPort
+      : autoIpv6 && cfg.config.port === defPort && !cfg.config.customHost && !cfg.config.externalPort
+  ));
+  const currentOn = primary ? enabled : (allowRelay || allowVoiceEdge);
+  const showSt = savedOn && currentOn;
+  const statusErr = showSt && status?.state === "unreachable" ? formatPublicAccessError(status.error) : undefined;
+  const alertMsg = act.error ?? statusErr;
+  const alertTone: "danger" | "warning" = !act.error && autoIpv6 ? "warning" : "danger";
 
   const run = (action: Action) => {
     if (!view.canManagePublicAccess) return;
@@ -95,10 +145,10 @@ export function PublicAccessModal({ device, view, candidate, onClose, onSaved }:
       placeholder={ph} inputMode={num ? "numeric" : undefined} spellCheck={num ? undefined : false}
     />
   );
-  const sw = (k: "enabled" | "allowRelay", label: string) => (
+  const sw = (k: "enabled" | "allowRelay" | "allowVoiceEdge", label: string) => (
     <SwitchRow layout="form" label={label} isSelected={f[k]} onChange={set(k)} isDisabled={busy} />
   );
-  const stLabel = publicAccessBadge(status, primary)?.label
+  const stLabel = publicAccessBadge(status, primary, saved)?.label
     ?? (status?.state === "disabled" ? t("公网已停用", "Public access disabled") : t("尚未检测", "Not checked yet"));
   const verifyLabel = act.busy === "verify" ? t("检测中…", "Checking…") : t("重新检测", "Re-check");
   const saveLabel = act.busy === "save" ? t("保存中…", "Saving…") : t("保存", "Save");
@@ -118,7 +168,14 @@ export function PublicAccessModal({ device, view, candidate, onClose, onSaved }:
               id={formId} className="kulo-form-stack" noValidate autoComplete="off"
               onSubmit={onSubmitForm(() => run("save"))} onKeyDown={guardImeEnter} onChange={() => act.setError(undefined)}
             >
-              {sw("enabled", primary ? t("启用公网直连", "Enable public direct access") : t("启用公网中继", "Enable public relay"))}
+              {primary ? (
+                sw("enabled", t("启用公网直连", "Enable public direct access"))
+              ) : (
+                <>
+                  {showRemoteRelay && sw("allowRelay", t("启用公网中继", "Enable public relay"))}
+                  {showRemoteVoiceEdge && sw("allowVoiceEdge", t("启用音视频中继", "Enable voice edge relay"))}
+                </>
+              )}
               {showSt && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span role="status">{stLabel}</span>
@@ -127,7 +184,7 @@ export function PublicAccessModal({ device, view, candidate, onClose, onSaved }:
               )}
               <FoldSection
                 title={t("高级设置", "Advanced settings")}
-                defaultExpanded={Boolean(saved?.customHost || saved?.externalPort || (saved?.port !== undefined && saved.port !== defPort) || status?.state === "unreachable")}
+                defaultExpanded={Boolean(saved?.customHost || saved?.externalPort || (saved?.port !== undefined && saved.port !== defPort) || (!autoIpv6 && status?.state === "unreachable"))}
               >
                 {ff("host", t("公网地址或域名", "Public address or domain"), autoHost ?? t("自动检测", "Detect automatically"))}
                 <div className="kulo-form-grid kulo-form-grid--pair">
@@ -138,7 +195,7 @@ export function PublicAccessModal({ device, view, candidate, onClose, onSaved }:
               </FoldSection>
               {alertMsg && (
                 <StatusAlert
-                  status="danger" title={alertMsg}
+                  status={alertTone} title={alertMsg}
                   action={retry && actionBtn(t("重试", "Retry"), () => run(retry), { isDisabled: busy })}
                 />
               )}

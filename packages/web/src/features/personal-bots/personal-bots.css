@@ -86,15 +86,26 @@
 }
 
 .kulo-personal-bot-nav-status {
+  position: absolute;
+  inset-inline-end: 10px;
+  top: 50%;
+  z-index: 1;
+  transform: translateY(-50%);
   display: inline-flex;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
-  color: var(--muted);
-  border: 1px solid var(--separator);
+  color: color-mix(in oklab, var(--foreground) 64%, var(--background));
+  background: color-mix(in oklab, var(--foreground) 5%, transparent);
+  border: 1px solid color-mix(in oklab, var(--foreground) 14%, transparent);
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  cursor: pointer;
+}
+
+.kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-status {
+  inset-inline-end: 36px;
 }
 
 .kulo-personal-bot-nav-actions {
@@ -119,6 +130,14 @@
   padding-inline-end: 36px;
 }
 
+.kulo-personal-bot-nav-row[data-has-vendor="true"] .kulo-personal-bot-select {
+  padding-inline-end: 38px;
+}
+
+.kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"] .kulo-personal-bot-select {
+  padding-inline-end: 64px;
+}
+
 @media (hover: hover) {
   .kulo-personal-bot-nav-row:not([data-selected="true"]):hover {
     background: color-mix(in oklab, var(--foreground) 4%, transparent);
@@ -127,6 +146,11 @@
   .kulo-personal-bot-nav-row[data-editable="true"]:hover .kulo-personal-bot-nav-actions {
     opacity: 1;
     pointer-events: auto;
+  }
+  .kulo-personal-bot-nav-status:hover {
+    color: var(--foreground);
+    background: color-mix(in oklab, var(--foreground) 10%, transparent);
+    border-color: color-mix(in oklab, var(--foreground) 26%, transparent);
   }
 }
 
@@ -150,6 +174,38 @@
   gap: var(--kulo-control-gap);
 }
 
+.kulo-personal-bot-setup-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kulo-space-3);
+  min-width: 0;
+}
+
+.kulo-personal-bot-user-images {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--kulo-space-2);
+  max-width: 100%;
+}
+
+.kulo-personal-bot-user-image-btn {
+  display: block;
+  padding: 0;
+  border: 1px solid color-mix(in oklab, var(--border) 85%, transparent);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface-secondary);
+  cursor: pointer;
+}
+
+.kulo-personal-bot-user-image {
+  display: block;
+  max-width: 220px;
+  max-height: 180px;
+  object-fit: cover;
+}
+
 @media (pointer: coarse) {
   .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-actions {
     opacity: 1;
@@ -164,6 +220,12 @@
   }
   .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-select {
     padding-inline-end: 46px;
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"] .kulo-personal-bot-select {
+    padding-inline-end: 74px;
+  }
+  .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-status {
+    inset-inline-end: 46px;
   }
 }
 

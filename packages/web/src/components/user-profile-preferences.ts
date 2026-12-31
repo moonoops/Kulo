@@ -7,7 +7,7 @@ import {
 
 export type UserAvatarValue = AnimalAvatarId | CatAppearanceId | CustomAvatarUrl;
 
-export const DEFAULT_USER_AVATAR: UserAvatarValue = "shiba";
+export const DEFAULT_USER_AVATAR: UserAvatarValue = "marmot";
 export const USER_PROFILE_STORAGE_KEY = "kulo:user-profile";
 
 export interface UserProfilePreferences {

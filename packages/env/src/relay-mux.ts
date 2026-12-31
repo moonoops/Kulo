@@ -1,6 +1,6 @@
 import {
-  decodeRelayFrame, decodeRelayUint32, encodeRelayFrame, encodeRelayUint32,
-  KULO_RELAY_SUBPROTOCOL, RELAY_MAX_FRAME_PAYLOAD_BYTES, RelayFrameType as F, type RelayFrame,
+  decodeRelayFrame, decodeRelayUint32, encodeRelayFrame, encodeRelayUint32, ipFamilyOf,
+  KULO_RELAY_SUBPROTOCOL, RELAY_MAX_FRAME_PAYLOAD_BYTES, RelayFrameType as F, type IpFamily, type RelayFrame,
 } from "@kulo/protocol";
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
@@ -10,8 +10,11 @@ import type { PublicIngressConnection } from "./public-ingress.js";
 
 const WIN = 128 * 1024, MARK = 32 * 1024, HWM = 512 * 1024, RESERVE = 64 * 1024;
 const MAX_ID = 0x7fff_ffff, EMPTY = new Uint8Array(0), ERR_UP = 2, ERR_TO = 4, ERR_PROTO = 5;
+export const RELAY_META_HEADER = "x-kulo-relay-meta" as const;
+const metaCapableWs = new WeakSet<WebSocket>();
 
 export interface WsRelayTarget { url: string; envToken: string; deviceId: string; spkiSHA256?: string }
+export interface RelayOpenMeta { clientIpFamily?: IpFamily }
 export type RelayUpstream = { socket: Socket; release(): void } | { reason: 1 | 2 | 3 };
 interface Stream {
   id: number; sock: Socket; phase: "queued" | "opening" | "open"; pending: Uint8Array;
@@ -30,9 +33,13 @@ export function openRelayTunnel(t: WsRelayTarget): WebSocket {
     headers: { Authorization: `Bearer ${t.envToken}`, "X-Kulo-Device-Id": t.deviceId, "X-Kulo-Relay-Epoch": randomUUID() },
     maxPayload: 5 + RELAY_MAX_FRAME_PAYLOAD_BYTES, perMessageDeflate: false, handshakeTimeout: 5_000,
   };
-  return u.protocol === "wss:" && t.spkiSHA256 !== undefined
+  const ws = u.protocol === "wss:" && t.spkiSHA256 !== undefined
     ? createPinnedWebSocket(u, { ...o, protocols: KULO_RELAY_SUBPROTOCOL, expectedSpkiSHA256: t.spkiSHA256 })
     : new WebSocket(u, KULO_RELAY_SUBPROTOCOL, { ...o, followRedirects: false });
+  ws.once("upgrade", (res) => {
+    if (res.headers[RELAY_META_HEADER] === "1") metaCapableWs.add(ws);
+  });
+  return ws;
 }
 
 export class RelayMux {
@@ -42,7 +49,7 @@ export class RelayMux {
   #ctrlB = 0; #flushing = false; #nextId = 1; #closed = false; #cong = false;
   #imm?: NodeJS.Immediate; #drainT?: NodeJS.Timeout; #hb: NodeJS.Timeout; #waitHb = false; #seq = 0;
 
-  constructor(private readonly ws: WebSocket, private readonly openUp?: () => RelayUpstream) {
+  constructor(private readonly ws: WebSocket, private readonly openUp?: (meta?: RelayOpenMeta) => RelayUpstream) {
     ws.on("message", this.#onMsg).on("close", () => this.close()).on("error", this.#abort);
     this.#hb = setTimeout(this.#ping, 20_000).unref();
   }
@@ -53,7 +60,15 @@ export class RelayMux {
       s.destroy(); if (this.#nextId > MAX_ID) this.#abort(); return;
     }
     const st = this.#attach(this.#nextId++, s, inc.initialBuffer);
-    this.#ctrl(F.OPEN, st.id, WIN, () => { st.phase = "opening"; });
+    const family = metaCapableWs.has(this.ws) ? ipFamilyOf(s.remoteAddress) : undefined;
+    if (family) {
+      const payload = new Uint8Array(5);
+      payload.set(encodeRelayUint32(WIN), 0);
+      payload[4] = family === "ipv6" ? 6 : 4;
+      this.#ctrlPayload(F.OPEN, st.id, payload, () => { st.phase = "opening"; });
+    } else {
+      this.#ctrl(F.OPEN, st.id, WIN, () => { st.phase = "opening"; });
+    }
   }
 
   #half(s: Stream) { s.halfT ??= setTimeout(() => this.#reset(s, ERR_TO), 15_000).unref(); }
@@ -120,11 +135,14 @@ export class RelayMux {
     const s = this.#streams.get(connId);
     if (type === F.OPEN && this.openUp && !s) {
       const reused = connId < this.#nextId; this.#nextId = Math.max(this.#nextId, connId + 1);
-      if (reused || !v || v > WIN) return this.#ctrl(F.RST, connId, ERR_PROTO);
+      const openWin = payload.byteLength === 4 ? v : payload.byteLength === 5 ? decodeRelayUint32(payload.subarray(0, 4)) : undefined;
+      const code = payload.byteLength === 5 ? payload[4] : undefined;
+      const clientIpFamily: IpFamily | undefined = code === 6 ? "ipv6" : code === 4 ? "ipv4" : undefined;
+      if (reused || !openWin || openWin > WIN || (code !== undefined && code !== 0 && code !== 4 && code !== 6)) return this.#ctrl(F.RST, connId, ERR_PROTO);
       this.#touch();
-      const up = this.openUp();
+      const up = this.openUp(clientIpFamily ? { clientIpFamily } : undefined);
       if ("reason" in up) return this.#ctrl(F.RST, connId, up.reason);
-      this.#attach(connId, up.socket, EMPTY, v, up.release); return;
+      this.#attach(connId, up.socket, EMPTY, openWin, up.release); return;
     }
     if (!s) { if (connId >= this.#nextId && type !== F.RST) this.#ctrl(F.RST, connId, ERR_PROTO); return; }
     const ok = (() => {
@@ -189,8 +207,11 @@ export class RelayMux {
     if (c && !this.#closed && !this.#drainT) this.#drainT = setTimeout(() => { this.#drainT = undefined; this.#sched(); }, 25).unref();
   }
   #ctrl(type: F, connId: number, val?: number, sent?: () => void) {
+    this.#ctrlPayload(type, connId, val === undefined ? EMPTY : encodeRelayUint32(val), sent);
+  }
+  #ctrlPayload(type: F, connId: number, payload: Uint8Array, sent?: () => void) {
     if (this.#closed) return;
-    const bytes = encodeRelayFrame({ type, connId, payload: val === undefined ? EMPTY : encodeRelayUint32(val) });
+    const bytes = encodeRelayFrame({ type, connId, payload });
     if (this.#ctrlB + bytes.byteLength > RESERVE) return this.#abort();
     this.#ctrls.add({ type, connId, bytes, sent }); this.#ctrlB += bytes.byteLength; this.#flush();
   }

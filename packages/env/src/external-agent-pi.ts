@@ -136,11 +136,11 @@ interface PendingRpc {
   timer: NodeJS.Timeout;
 }
 
-function buildPiLaunchArgs(opts: {
+export function buildPiLaunchArgs(opts: {
   probe: boolean;
   noLocalClient: boolean;
   readOnly: boolean;
-  hasMcp: boolean;
+  mcpServerNames: readonly string[];
   agentDir: string;
   sessionDir: string;
   sessionId?: string;
@@ -169,7 +169,7 @@ function buildPiLaunchArgs(opts: {
     args.push(
       "--no-builtin-tools",
       "--no-extensions",
-      ...(opts.hasMcp ? ["-e", "builtin:mcp"] : []),
+      ...(opts.mcpServerNames.length ? ["-e", "builtin:mcp"] : []),
       ...(opts.extraExtensionPaths ?? []).flatMap((p) => ["-e", p]),
       "--no-skills",
       "--no-prompt-templates",
@@ -183,11 +183,15 @@ function buildPiLaunchArgs(opts: {
   } else {
     // Federated main brain or external coding worker: preserve Pi coding tools (or read-only subset).
     if (opts.readOnly) {
-      args.push("--tools", "read,grep,find,ls");
+      // Some Pi builds list the MCP server but omit its extension tools when
+      // an explicit read-only tool list is used. Scope patterns to our own servers.
+      const mcp = opts.mcpServerNames.filter(s => s === "kulo-task" || s === "kulo-brain")
+        .map(s => `mcp__${s.replaceAll("-", "_")}__*`);
+      args.push("--tools", ["read", "grep", "find", "ls", ...mcp].join(","));
     }
     args.push(
       "--no-extensions",
-      ...(opts.hasMcp ? ["-e", "builtin:mcp"] : []),
+      ...(opts.mcpServerNames.length ? ["-e", "builtin:mcp"] : []),
       ...(opts.extraExtensionPaths ?? []).flatMap((p) => ["-e", p]),
       "--no-prompt-templates",
       "--no-themes",
@@ -345,7 +349,7 @@ export async function connectPi(
     probe,
     noLocalClient: Boolean(ctx.noLocalClient),
     readOnly: ro,
-    hasMcp: !probe && ctx.servers.length > 0,
+    mcpServerNames: ctx.servers.map(s => s.name),
     agentDir: runDir.agentDir,
     sessionDir: runDir.sessionDir,
     sessionId: ctx.sessionId,

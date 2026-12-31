@@ -1,4 +1,5 @@
 import type { KuloSettingsView, RolePreset, WorkerReportRecord } from "./domain.js";
+import { isVerifiedImageBinaryPayload, isVisionImageMime } from "./image-payload.js";
 
 // --- Agent Routing & Dispatch Intent ---
 
@@ -142,8 +143,48 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
 // Native sessions cache MCP schemas and descriptions, including action-specific input rules.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 19;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 20;
+export const MCP_MAX_IMAGE_BLOCKS = 4;
+export const MCP_MAX_IMAGE_RAW_BYTES = 4 * 1024 * 1024;
+export const MCP_MAX_IMAGE_BASE64_BYTES = Math.ceil((MCP_MAX_IMAGE_RAW_BYTES * 4) / 3) + 64;
+export interface KuloMcpImageBlock { type: "image"; mimeType: string; data: string }
+export interface KuloMcpMultimodalResult {
+  __kuloMcpContent: "multimodal-v1";
+  data: unknown;
+  images: KuloMcpImageBlock[];
+}
+export function isKuloMcpImageBlock(v: unknown): v is KuloMcpImageBlock {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const r = v as Record<string, unknown>;
+  return r.type === "image" && typeof r.mimeType === "string" && isVisionImageMime(r.mimeType)
+    && typeof r.data === "string" && r.data.length > 0 && r.data.length <= MCP_MAX_IMAGE_BASE64_BYTES
+    && isVerifiedImageBinaryPayload(r.data, r.mimeType);
+}
+export function isKuloMcpMultimodalResult(v: unknown): v is KuloMcpMultimodalResult {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const r = v as Record<string, unknown>;
+  if (r.__kuloMcpContent !== "multimodal-v1" || !Array.isArray(r.images)) return false;
+  if (r.images.length === 0 || r.images.length > MCP_MAX_IMAGE_BLOCKS) return false;
+  let total = 0;
+  for (const img of r.images) {
+    if (!isKuloMcpImageBlock(img)) return false;
+    total += img.data.length;
+    if (total > MCP_MAX_IMAGE_BASE64_BYTES) return false;
+  }
+  return true;
+}
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
+/** A regular member's chat runs on the main MCP transport with narrower authority. */
+export function memberChatActionAllowed(name: string, action: unknown): boolean {
+  switch (name) {
+    case "kulo_skill": return action === "list" || action === "read" || action === "inspect";
+    case "kulo_connections": return action === undefined || action === "list" || action === "use";
+    case "kulo_tasks": return action !== "environment";
+    case "kulo_memory": return action === "history_search" || action === "history_recent" || action === "history_read";
+    case "kulo_present": return action !== "report_progress";
+    default: return true;
+  }
+}
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
 export type MainBrainPosture = "isolated_brain" | "federated_os";

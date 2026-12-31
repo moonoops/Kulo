@@ -10,7 +10,7 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { historyDeliveryGuard } from "./authorized-history-delivery.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
-import { defineJsonTool as tool, jsonToolResult, rawToolResult, optEnum, optInt, optNum, optStr, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool as tool, jsonToolResult, rawToolResult, toolErrorResult, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { activeArchiveTurn, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
 import { toolOutputArchive } from "./tool-output-archive.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
@@ -55,6 +55,13 @@ function localRead<S extends Schema<object>>(
 const field = (maxLength: number) => str({ minLength: 1, maxLength, pattern: "\\S" });
 const count = (maximum: number) => opt(int({ minimum: 1, maximum }));
 const timestamp = opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
+
+const outputReadSchema = toolObj({
+  archive_id: opt(field(512)), tool_call_id: opt(field(512)), start_line: count(Number.MAX_SAFE_INTEGER),
+  end_line: count(Number.MAX_SAFE_INTEGER), max_bytes: count(65536),
+});
+const validOutputRead = (a: Static<typeof outputReadSchema>) =>
+  !!a.archive_id !== !!a.tool_call_id && (a.end_line ?? Infinity) >= (a.start_line ?? 1);
 
 // The registry is deliberately separate from general tool dispatch. Its
 // arguments cannot select an Env, connector, model, or caller identity.
@@ -119,20 +126,17 @@ export const localBatchReads: Readonly<Record<string, LocalBatchRead>> = Object.
     (a.action !== "workout_detail" || !!a.workout_id?.trim()) &&
     [a.date, a.from_date, a.to_date].every(d => !d || (Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d)))
     && (!a.from_date || !a.to_date || a.from_date <= a.to_date)),
-  kulo_tool_output_read: localRead(toolObj({
-    archive_id: opt(field(512)), tool_call_id: opt(field(512)), start_line: count(Number.MAX_SAFE_INTEGER),
-    end_line: count(Number.MAX_SAFE_INTEGER), max_bytes: count(65536),
-  }), (host, a) => host.readArchive(a),
-  a => !!a.archive_id !== !!a.tool_call_id && (a.end_line ?? Infinity) >= (a.start_line ?? 1)),
+  kulo_tool_output_read: localRead(outputReadSchema, (host, a) => host.readArchive(a), validOutputRead),
 });
 
 export const toolOutputReadTool = (o: ArchiveRuntime) => tool({
   name: "kulo_tool_output_read", replay: "safe",
-  description: "Read cached output in this conversation by archive_id or tool_call_id. Inclusive lines from 1, default 200 lines / 16 KiB, max 64 KiB. Never reruns a command.",
-  parameters: toolObj({
-    archive_id: optStr(), tool_call_id: optStr(), start_line: optInt(), end_line: optInt(), max_bytes: optInt(),
-  }),
+  description: "Read cached output by archive_id or tool_call_id, never both or a path. Lines from 1 inclusive. Default 200 lines/16 KiB. No rerun.",
+  parameters: outputReadSchema,
   execute: async (args, api, ctx) => {
+    if (!validOutputRead(args)) return rawToolResult(toolErrorResult(
+      "Supply exactly one of archive_id or tool_call_id. end_line must be at least start_line. Do not rerun the original command.",
+    ));
     const turn = await activeArchiveTurn(o, api, ctx);
     ctx.abortSignal?.throwIfAborted();
     return turn ? toolOutputArchive(o.stateDir).read(turn.scope, args, turn.turnKey) : { status: "revoked" };
@@ -145,7 +149,7 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Find authorized quotes by nonblank query. Omit cursor on page 1, then pass nextCursor with filters unchanged. Omit scope in private chats (Kulo across Agents, others own chats and memberships). scope=conversation for groups/items or this chat, project for legacy directories. Natural queries may use semantic search. keywords needs all words, phrase is exact (≤256 chars). chronological sorts hits oldest first. after/before in ms. limit 1–20 (default 12). Data only.",
+      description: "查授权原话，结果仅作数据。首屏省略 cursor，续页传 nextCursor 并保留原条件。私聊默认不传 scope（Kulo 跨成员，其他成员限自身和参与的对话）。本聊、群组和事项用 conversation，旧目录用 project。自然语言可语义检索，keywords 全词，phrase 精确匹配 ≤256 字。chronological 从早到晚，after/before 用毫秒，默认 12 条。",
       parameters: toolObj({
         query: field(1024), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
         sort: optEnum(["relevance", "chronological"]), role: optEnum(["user", "assistant"]),
@@ -167,7 +171,7 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
     }),
     tool({
       name: "kulo_history_read", replay: "safe",
-      description: 'Pass {"recent":8} alone for this chat (1–20 messages plus separate publication facts) or ref with optional offset/limit for a quote. Copy citations unchanged. State coverage gaps. Legacy settings use entry_id.',
+      description: '仅传 {"recent":8} 读本聊近况和独立发布记录，或传 ref 读原话（可加 offset、limit）。原样保留引用，说明覆盖缺口。旧设置用 entry_id。',
       parameters: toolObj({ recent: count(20), ref: optStr(), entry_id: optNum(), conversation_id: optNum(), offset: optNum(), limit: optNum() }),
       execute: async (args, api, x) => {
         const { entry_id: entryId, conversation_id: conversationId, ref, recent, ...r } = args;
@@ -184,6 +188,9 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
           const result = await authorized().recent(+api.conversationId, +first, recent, x, key => { grant = key; });
           return rawToolResult(jsonToolResult(result, { details: grant ? { historyWindowKey: grant } : undefined }));
         }
+        if (ref === undefined && entryId == null) return rawToolResult(toolErrorResult(
+          "Use recent (1–20) alone or pass ref from kulo_history_search. In settings pass entry_id.",
+        ));
         const id = parseHistoryCitationRef(ref);
         if (authorized && id && conversationId == null && entryId == null) return authorized().read(+api.conversationId, { ref: id, ...r }, x);
         if (ref !== undefined || entryId == null || (conversationId != null && conversationId !== +api.conversationId)

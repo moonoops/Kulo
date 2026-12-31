@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { redactSecrets, supportsLiveVideo, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
+import { redactSecrets, supportsWebRtcLiveVideo, supportsWsLiveVideo, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { useAbortableResource, usePolling } from "../../lib/async-hooks";
 import { pauseOtherMedia } from "../chat/media-message";
@@ -61,7 +61,12 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
     if (ref.current.mounted) setSpeech(null);
   }, []);
 
-  const rawCall = useVoiceCall(clientId, stopSpeech, snapshot?.call.webrtc === true && supportsLiveVideo(snapshot.call), ui);
+  const videoTransport = snapshot?.call.webrtc === true && supportsWebRtcLiveVideo(snapshot.call)
+    ? "webrtc"
+    : snapshot?.call.video === true && supportsWsLiveVideo(snapshot.call)
+      ? "frames"
+      : undefined;
+  const rawCall = useVoiceCall(clientId, stopSpeech, videoTransport, ui);
   const call = useMemo(() => ({ ...rawCall }), [rawCall.call, rawCall.active, rawCall.canStartVideo, rawCall.start, rawCall.retry, rawCall.hangup, rawCall.toggleMute, rawCall.toggleVideo, rawCall.toggleCaptions, rawCall.minimize, rawCall.expand]);
   const fp = snapshot ? voiceTtsFingerprint(snapshot) : "";
   const res = useAbortableResource(voiceApi.get, [updateVersion], {

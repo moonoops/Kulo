@@ -6,7 +6,6 @@ import * as P from "@kulo/protocol";
 import { KuloActionConfirmations } from "../action-confirmations.js";
 import { SpecialistServices } from "../specialist-services.js";
 import { assertWorkspaceVoiceEnabled } from "../workspace-system-agents.js";
-import { KuloAndroidNotifications } from "../android-notifications.js";
 import { AssistantEchoSuppressor } from "../assistant-engine.js";
 import { AssistantDoc } from "../assistant-state.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
@@ -122,7 +121,6 @@ export interface HubInternals {
   superagent: HubSuperagentAssembly;
   reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
   setBackstageWakeHandler: (handler: ((ev: KuloBackstageWakeEvent) => boolean | void | Promise<boolean | void>) | undefined) => void;
-  androidNotifications: KuloAndroidNotifications;
   capAssembly?: HubCapabilityAssembly;
   watchdog: HubWatchdog; failureRecovery: HubFailureRecovery; projection: HubMessageProjection;
   contextGuard: HubContextGuard; topics: HubTopicManager; chat: HubChatPipeline;
@@ -196,11 +194,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   };
 
   const personality = new KuloPersonality({ harness, identityFiles });
-  const androidNotifications = new KuloAndroidNotifications({
-    stateDir: config.stateDir, hubId: () => _rt.androidHubId, redact,
-    completeBackgroundJson: (inp) => rt.ambientModel.completeDedicatedBackgroundJson(inp),
-  });
-  androidNotifications.setOnWrite(() => dirty("files"));
   uploads.setOnWrite(() => dirty("uploads"));
   identityFiles.setOnWrite(() => dirty("files"));
   const mcpApps = new McpAppBridgeService({ connections: cm });
@@ -210,7 +203,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ext.revalidateArchives(harness);
   });
   cm.localVault?.setOnChange(() => dirty("vault"));
-  em.setAndroidNotificationClassifier((req, sig) => androidNotifications.classify(req, sig));
 
   const acpRelay = async (relay: AcpMainBrainRelayDispatch, ctx: Context) => {
     await _rt.topics?.ensureTopicWatchedByConversation(relay.conversationId, ctx);
@@ -305,7 +297,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     migrateNativePlan: (plan) => migrateHubNativeSearchPlan(rt, plan), onChanged: bcastCaps,
   });
   const voice = new KuloVoiceService({
-    harness, credentials: p.credentialStore, onChanged: bcastVoice,
+    harness, credentials: p.credentialStore, stateDir: config.stateDir, onChanged: bcastVoice,
     resolveModel: (pid, mid) => pm?.resolveConfiguredModel(pid, mid) ?? Promise.resolve(undefined),
     asr: p.voiceAsr ?? new LocalVoiceAsr({ stateDir: config.stateDir, onStatus: () => void bcastVoice().catch(logErr("[KuloVoice]")) }),
   });
@@ -799,7 +791,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
   });
   Object.assign(_rt, {
-    runtimeGates, closeHealthBridge, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, androidNotifications, capAssembly, watchdog, failureRecovery,
+    runtimeGates, closeHealthBridge, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
     externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst, owner?.confirm),

@@ -56,7 +56,7 @@ describe("Kulo server-driven avatar catalog, manifest verification & Hub custom 
     expect(new Set(portraits).size).toBe(catIds.length);
   });
 
-  it("ships 40 verified high-DPI WebP avatars (24 animals + 16 characters) with matching v2 manifest", () => {
+  it("ships 44 verified high-DPI WebP avatars (24 animals + 20 characters) with matching v2 manifest", () => {
     const dir = fileURLToPath(new URL("../packages/web/public/mascots/animals/", import.meta.url));
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")) as {
       formatVersion: number;
@@ -74,13 +74,14 @@ describe("Kulo server-driven avatar catalog, manifest verification & Hub custom 
     };
 
     expect(manifest.formatVersion).toBe(2);
-    expect(manifest.defaultUserAvatar).toBe("shiba");
+    expect(manifest.defaultUserAvatar).toBe("marmot");
     expect(manifest.pickerCatIds).toEqual(catIds);
-    expect(ANIMAL_AVATARS).toHaveLength(40);
+    expect(ANIMAL_AVATARS).toHaveLength(44);
     expect(ANIMAL_AVATARS.filter((a) => a.style === "animal")).toHaveLength(24);
-    expect(ANIMAL_AVATARS.filter((a) => a.style === "character")).toHaveLength(16);
-    expect(new Set(ANIMAL_AVATARS.map((a) => a.id)).size).toBe(40);
-    expect(manifest.count).toBe(40);
+    expect(ANIMAL_AVATARS.filter((a) => a.style === "character")).toHaveLength(20);
+    expect(ANIMAL_AVATARS.slice(-4).map((a) => a.id)).toEqual(["agent-dots", "agent-muse", "agent-grok", "agent-gemini"]);
+    expect(new Set(ANIMAL_AVATARS.map((a) => a.id)).size).toBe(44);
+    expect(manifest.count).toBe(44);
     expect(manifest.displaySize).toBe(64);
     expect(manifest.pixelRatio).toBeGreaterThanOrEqual(4);
     expect(manifest.legacyAliases["paper-shiba"]).toBe("shiba");
@@ -117,15 +118,15 @@ describe("Kulo server-driven avatar catalog, manifest verification & Hub custom 
     const unauth = await fetch(`${base}/api/avatars/catalog`);
     expect(unauth.status).toBe(401);
 
-    // Authenticated catalog fetch returns 40 built-in avatars + ETag
+    // Authenticated catalog fetch returns 44 built-in avatars + ETag
     const res1 = await fetch(`${base}/api/avatars/catalog`, { headers });
     expect(res1.status).toBe(200);
     const etag1 = res1.headers.get("etag");
     expect(etag1).toBeTruthy();
     const cat1 = (await res1.json()) as P.KuloAvatarCatalogResponse;
-    expect(cat1.defaultUserAvatar).toBe("shiba");
+    expect(cat1.defaultUserAvatar).toBe("marmot");
     expect(cat1.pickerCatIds).toEqual(catIds);
-    expect(cat1.avatars).toHaveLength(40);
+    expect(cat1.avatars).toHaveLength(44);
     const marmot = cat1.avatars.find((a) => a.id === "marmot")!;
     expect(marmot.url).toMatch(/^\/api\/avatars\/assets\/marmot\/[a-f0-9]{12}$/);
 
@@ -151,7 +152,7 @@ describe("Kulo server-driven avatar catalog, manifest verification & Hub custom 
     expect(res2.status).toBe(200);
     const cat2 = (await res2.json()) as P.KuloAvatarCatalogResponse;
     expect(cat2.version).not.toBe(cat1.version);
-    expect(cat2.avatars).toHaveLength(41);
+    expect(cat2.avatars).toHaveLength(45);
     const dragon = cat2.avatars.find((a) => a.id === "server-dragon")!;
     expect(dragon.labelEn).toBe("Server Dragon");
     const dragonRes = await fetch(`${base}${dragon.url}`);

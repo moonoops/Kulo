@@ -2,13 +2,11 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import type { SparkCallRequest, ConnectorCallRequest, ConnectorCallResult } from "@kulo/protocol";
+import { isSparkEventDate, isSparkThreadId, type SparkCallRequest, type ConnectorCallRequest, type ConnectorCallResult } from "@kulo/protocol";
 import { augmentedNativePath } from "../external-agent-drivers.js";
 import { isExecutableFile, tryJson } from "../platform-fs.js";
 
 const MAX_OUTPUT_BYTES = 512 * 1024;
-const SAFE_ID_RE = /^[A-Za-z0-9._:@/+=-]{1,200}$/;
-const SAFE_ISO_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$/;
 
 export type SparkExecResult = { ok: boolean; stdout: string; stderr: string; code?: string };
 export type SparkExecRunner = (exe: string, args: string[], timeoutMs: number) => Promise<SparkExecResult>;
@@ -48,7 +46,7 @@ const noFlag = (v: string, label: string) => {
 };
 const validLimit = (raw: unknown) => (Number.isInteger(Number(raw)) && Number(raw) >= 1 && Number(raw) <= 50 ? Number(raw) : undefined);
 const checkSafeId = (v: string, msg: string) => {
-  if (!SAFE_ID_RE.test(v) || v.startsWith("-")) throw new Error(msg);
+  if (!isSparkThreadId(v)) throw new Error(msg);
   return v;
 };
 
@@ -245,7 +243,7 @@ export function buildSparkCliArgs(request: SparkCallRequest): string[] {
     case "list_events": {
       const from = safeLine(p.from, 40);
       const to = safeLine(p.to, 40);
-      return ["events", "--json", ...(from && SAFE_ISO_RE.test(from) ? ["--from", from] : []), ...(to && SAFE_ISO_RE.test(to) ? ["--to", to] : [])];
+      return ["events", "--json", ...(from && isSparkEventDate(from) ? ["--from", from] : []), ...(to && isSparkEventDate(to) ? ["--to", to] : [])];
     }
     case "create_draft": {
       const body = normalizeSparkDraftBody(p.body);

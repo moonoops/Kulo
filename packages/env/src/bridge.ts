@@ -14,10 +14,10 @@ import {
   pickBridgeDefaultWorkerEnvId, releaseBridgeWorkerEnv, retireIdleWorkerConnections, scopeHostActionForTarget,
 } from "./bridge-execution-env.js";
 import {
-  abortPeerStreamsIfOffline, attachBridgeRelaySocket, attachEnvWebSocket, BridgeRelayControl, cancelNotifications,
+  abortPeerStreamsIfOffline, attachBridgeRelaySocket, attachEnvWebSocket, BridgeRelayControl,
   dispatchConnectorBatch, displayDescriptor, endComputerPreview, failEnvChannels, sendExternalAgentRequest, teardownPeer,
-  type BridgeRpcChannels, type BridgeState, type ConnectorHandlers, type EnvClusterHandlers,
-  type NotificationClassifier, type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
+  type BridgeRpcChannels, type BridgeState, type ConnectorHandlers, type EnvClusterHandlers, type EnvVoiceEdgeHandlers,
+  type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
 } from "./bridge-ws.js";
 import { type ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 import { executeComputerUseWithCompat } from "./computer-browser-batch.js";
@@ -30,7 +30,7 @@ import { closeServer, listenServer } from "./platform-fs.js";
 import type { AuthorizeDirectoryInput } from "./project-directories.js";
 import { detectRuntimeInstallMode } from "./remote-device-update.js";
 import {
-  AbortableTaskMap, abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, failRpcMap,
+  abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, failRpcMap,
   isDesktopPlatform, isOpenWs, PendingRpcChannel, sameToken, sendWsJson, tryCall, type DeviceConnectionLeaseOptions,
 } from "./rpc-channel.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
@@ -89,7 +89,7 @@ export class EnvManager {
         const p = peers.get(id);
         if (this.#s.closed || !this.#s.remoteOn || revoked.has(id) || p?.state !== "online" ||
             !p.descriptor.online || !isOpenWs(p.ws) || p.descriptor.executionKind !== "pi-env" ||
-            !p.descriptor.capabilities.includes(P.PUBLIC_RELAY_CAPABILITY)) return;
+            (!p.descriptor.capabilities.includes(P.PUBLIC_RELAY_CAPABILITY) && !p.descriptor.capabilities.includes(P.PUBLIC_VOICE_EDGE_CAPABILITY))) return;
         if (leases.acceptsActive(id, p.lease)) return p.ws;
       },
       (id, st) => this.#s.cluster?.onRelayStatus?.(id, st),
@@ -105,7 +105,7 @@ export class EnvManager {
       peers, deviceTokens: new Map(), names: new Map(), revoked, revokedProjects: new Set(),
       workerConnections: new Map(), retiredWorkerConnections: new Set(), cleanupTasks: new Set(),
       pRev: new Map(), cStat: new Map(), tReqs: new Map(), previews: new Map(),
-      leases, relay, rpc, nTasks: new AbortableTaskMap(),
+      leases, relay, rpc,
       isLocalEnv: (id) => this.isLocalEnv(id), assertPiEnv: (id) => this.#assertPiEnv(id),
       getEnvDescriptor: (id) => this.getEnvDescriptor(id), hasWsPeer: (id) => peers.has(id),
       getWsPeerDescriptor: (id) => peers.get(id)?.descriptor,
@@ -146,7 +146,21 @@ export class EnvManager {
   handleEnvWebSocket(ws: WebSocket, transport?: P.DeviceTransport) { return attachEnvWebSocket(ws, this.#s, transport); }
   setClusterHandlers(h?: EnvClusterHandlers): void { this.#s.cluster = h; }
   setConnectorHandlers(h?: ConnectorHandlers): void { this.#s.connectors = h; }
+  setVoiceEdgeHandlers(h?: EnvVoiceEdgeHandlers): void { this.#s.voiceEdge = h; }
   sendRelayConfig(id: string, d: P.HubRelayConfigDirective): boolean { return this.#s.relay.sendConfig(id, d); }
+  sendVoiceEdgeOpen(id: string, msg: Omit<P.HubVoiceEdgeOpenMessage, "type">): boolean {
+    const p = this.#s.peers.get(id);
+    if (this.#s.closed || !this.#s.remoteOn || this.#s.revoked.has(id) || p?.state !== "online" || !p.descriptor.online ||
+        !isOpenWs(p.ws) || p.descriptor.executionKind !== "pi-env" || !p.descriptor.capabilities.includes(P.PUBLIC_VOICE_EDGE_CAPABILITY) ||
+        !this.#s.leases.acceptsActive(id, p.lease)) return false;
+    return sendWsJson(p.ws, { ...msg, type: "hub.voice_edge.open" });
+  }
+  sendVoiceEdgeCommand(id: string, msg: Omit<P.HubVoiceEdgeCommandMessage, "type">): boolean {
+    return this.#sendOnline(id, { ...msg, type: "hub.voice_edge.command" });
+  }
+  sendVoiceEdgeClose(id: string, msg: Omit<P.HubVoiceEdgeCloseMessage, "type">): boolean {
+    return this.#sendOnline(id, { ...msg, type: "hub.voice_edge.close" });
+  }
   getRelayStatus(id: string): P.EnvRelayStatusReport | undefined { return this.#s.relay.status(id); }
   requestPublicProbe(id: string, req: P.HubPublicProbeRequest): Promise<P.EnvPublicProbeResult> { return this.#s.relay.requestProbe(id, req); }
   setExternalAgentToolHandler(h: ExternalAgentToolHandler | undefined): void {
@@ -160,10 +174,6 @@ export class EnvManager {
   onExternalAgentStreamDelta(listener: (delta: P.ExternalAgentStreamDelta) => void): () => void {
     this.#streamDeltas.add(listener);
     return () => { this.#streamDeltas.delete(listener); };
-  }
-  setAndroidNotificationClassifier(h: NotificationClassifier | undefined): void {
-    this.#s.classifier = h;
-    if (!h) this.#s.nTasks.abortAll();
   }
   retireIdleWorkerEnvironments(): void { retireIdleWorkerConnections(this.#s.workerConnections, this.#s.retiredWorkerConnections, this.#s.cleanupTasks); }
   invalidateWorkerEnvironments(): void { invalidateAllWorkerConnections(this.#s.workerConnections, this.#s.cleanupTasks, undefined, this.#s.retiredWorkerConnections); }
@@ -373,7 +383,6 @@ export class EnvManager {
     s.leases.issue(id, lease, opts, p ? { connectionLease: p.lease } : undefined);
     if (opts.mode === "staged" || s.leases.acceptsActive(id, p?.lease)) return;
     s.relay.disconnect(p?.ws, "Device connection lease changed");
-    cancelNotifications(s, id);
     failEnvChannels(s, id, "lease");
     closeWs(p?.ws, 4009, "Stale connection lease");
   }
@@ -384,7 +393,6 @@ export class EnvManager {
     s.relay.close("Device interconnection disabled");
     this.invalidateWorkerEnvironments();
     for (const p of s.peers.values()) {
-      cancelNotifications(s, p.descriptor.id);
       failEnvChannels(s, p.descriptor.id, "disabled");
       teardownPeer(p, "Device interconnection disabled", true, [4003, "Device interconnection disabled"]);
     }
@@ -392,7 +400,6 @@ export class EnvManager {
   }
   removeDevice(id: string): void {
     const s = this.#s;
-    cancelNotifications(s, id);
     failEnvChannels(s, id, "removed");
     for (const m of [s.deviceTokens, s.leases, s.names] as const) m.delete(id);
     s.revoked.add(id);
@@ -420,7 +427,7 @@ export class EnvManager {
     if (!s.leases.acceptsActive(id, p.lease)) throw new Error("Android device connection lease changed");
     return this.#onlinePeer(id, "Android device is offline");
   }
-  async requestAndroid(id: string, input: P.AndroidRequest, signal?: AbortSignal, permitsAlert?: () => boolean): Promise<P.AndroidResult> {
+  async requestAndroid(id: string, input: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult> {
     if (!P.isAndroidRequest(input) || input.deviceId !== id) throw new Error("Invalid Android operation request");
     if (signal?.aborted) throw abortErr("Android operation cancelled");
     const request = clone(input);
@@ -428,7 +435,6 @@ export class EnvManager {
     if (!p.descriptor.android?.capabilities.some((c) => c.action === request.action)) {
       throw new Error("Android capability is not ready on this device");
     }
-    if (request.action === "notify" && permitsAlert?.() !== true) return P.suppressedAndroidNotification(request);
     const rem = Math.floor(request.deadline - Date.now());
     if (rem <= 0 || rem > 120_000) throw new Error("Android operation deadline is invalid or expired");
     return this.#s.rpc.android.open({
@@ -693,7 +699,6 @@ export class EnvManager {
     s.relay.close("Env manager closed");
     for (const id of s.previews.keys()) endComputerPreview(s, id, { state: "closed" });
     s.leases.clear();
-    this.setAndroidNotificationClassifier(undefined);
     this.setConnectorHandlers(undefined);
     this.#l?.notificationSensor?.close();
     const before = (w: string) => `Env manager closed before ${w}`;

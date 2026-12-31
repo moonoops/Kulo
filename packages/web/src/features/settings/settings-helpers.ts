@@ -1,9 +1,11 @@
 import type {
   BuiltinThinkingEffort, CustomModelConfig, CustomProviderApi, KuloSettingsView,
-  ModelModality, ModelProtocolAdapter, ModelPurpose, ProviderCatalogItem,
+  LiveModelAdaptation, ModelModality, ModelProtocolAdapter, ModelPurpose, ProviderCatalogItem,
   ProviderModelItem, RoleThinkingEffort, ThinkingEffort, ThinkingLevelOption,
 } from "@kulo/protocol";
-import { defaultProtocolAdapterForModel, defaultVoicesForAdapter, inferModelPurpose, isConversationModel } from "@kulo/protocol";
+import {
+  defaultProtocolAdapterForModel, defaultVoicesForAdapter, getLiveModelAdaptation, inferModelPurpose, isConversationModel,
+} from "@kulo/protocol";
 import type { KuloIconName } from "../../kulo-icons";
 import { getLanguage, translate, type KuloLanguage } from "../../kulo-i18n";
 import { distinctLabels } from "./option-labels";
@@ -118,6 +120,8 @@ const PRESET_ROWS: ReadonlyArray<readonly [string, string, CustomProviderApi, st
   ["groq", "Groq", "openai-completions", "https://api.groq.com/openai/v1"],
   ["mistral", "Mistral", "mistral-conversations", "https://api.mistral.ai"],
   ["fish-audio", "Fish Audio", "openai-completions", "https://api.fish.audio/v1"],
+  ["modelbest-cn", "ModelBest · 国内", "openai-completions", "https://api.modelbest.cn/v1"],
+  ["modelbest", "ModelBest · 国际", "openai-completions", "https://api.modelbest.ai/v1"],
 ];
 
 export const MAINSTREAM_PRESETS: readonly MainstreamPresetMeta[] = PRESET_ROWS.map(
@@ -232,6 +236,7 @@ export interface ConfiguredPurposeModelOption {
   selectionKey: string; providerId: string; providerName: string; modelId: string; modelName: string;
   label: string; api: CustomProviderApi; baseUrl: string; preset?: string;
   protocolAdapter?: ModelProtocolAdapter; voices: string[]; authenticated: boolean;
+  liveAdaptation?: LiveModelAdaptation;
 }
 
 const gatewayLabel = (v: KuloSettingsView["blocks"]["model"]["value"]) => v.gatewayName?.trim() || translate("兼容网关", "Compatible gateway");
@@ -263,13 +268,22 @@ export function buildConfiguredModelsForPurpose(
       seen.add(cleanId);
       const protocolAdapter = cm.protocolAdapter ?? defaultProtocolAdapterForModel(purpose, cleanId, src.api, src.preset);
       const modelName = cm.name?.trim() || cleanId;
+      const liveAdaptation = purpose === "live" ? getLiveModelAdaptation(protocolAdapter, cleanId) : undefined;
+      const defVoices = defaultVoicesForAdapter(protocolAdapter, cleanId);
+      const voices = liveAdaptation?.adapted || protocolAdapter === "gemini-tts"
+        ? [...new Set([...defVoices, ...(cm.voices ?? [])])]
+        : cm.voices?.length ? [...cm.voices] : defVoices;
       options.push({
         selectionKey: `${src.providerId}::${cleanId}`, providerId: src.providerId, providerName: src.providerName,
         modelId: cleanId, modelName, label: `${names.get(cleanId)} · ${providerLabels.get(src.providerId)}`, api: src.api, baseUrl: src.baseUrl,
         ...(src.preset ? { preset: src.preset } : {}), ...(protocolAdapter ? { protocolAdapter } : {}),
-        voices: cm.voices?.length ? [...cm.voices] : defaultVoicesForAdapter(protocolAdapter, cleanId), authenticated: src.authenticated,
+        ...(liveAdaptation ? { liveAdaptation } : {}),
+        voices, authenticated: src.authenticated,
       });
     }
+  }
+  if (purpose === "live") {
+    options.sort((a, b) => Number(Boolean(b.liveAdaptation?.adapted)) - Number(Boolean(a.liveAdaptation?.adapted)));
   }
   return options;
 }

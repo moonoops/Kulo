@@ -13,7 +13,7 @@ import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry, bareUserEntryTex
 import { ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
 import { ContentPublicationEntry, UiCardError, type UiAssetPublicationInput } from "./ui-cards.js";
 import { canUseUploadSource, conversationUploadScope } from "./upload-access.js";
-import type { KuloUploadStore } from "./uploads.js";
+import { resolvePublishedDisplayName, type KuloUploadStore } from "./uploads.js";
 
 type Uploads = Pick<KuloUploadStore, "getUpload" | "readUploadBytes">;
 type Ticket = Readonly<TicketRecord>;
@@ -196,8 +196,9 @@ export async function prepareAttachmentPublication(
   }
   const scope = await ticketReviewScope(tx);
   const digest = readableDigest(uploads, scope, cid, asset, false);
+  const targetName = resolvePublishedDisplayName(input?.name, asset);
   const prior = sent.find(p => p.receipt.digest === digest && p.receipt.ticketId === ticket?.id &&
-    p.asset.name === asset.name && p.asset.mimeType === asset.mimeType);
+    p.asset.name === targetName && p.asset.mimeType === asset.mimeType);
   if (prior && readableDigest(uploads, scope, cid, prior.asset, true) === digest) return { duplicate: prior.asset };
   return { receipt: compact({
     inputEntryId: turn.inputEntryId, sourceEntryId: turn.sourceEntryId, digest, ticketId: ticket?.id, runEpoch: ticket?.runEpoch,

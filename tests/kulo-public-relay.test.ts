@@ -320,12 +320,12 @@ describe("EnvManager connection leases & stream resumption", () => {
   function startOp(ws: MemSock, operationId: string) {
     ws.rx({
       type: "env.android_status",
-      status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["device"],
-        capabilities: [{ action: "system_info", available: true }] },
+      status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["observe"],
+        capabilities: [{ action: "capabilities", available: true }] },
     });
     const result = mgr.requestAndroid("phone", {
       version: 1, deviceId: "phone", hubId: "hub", ticketId: "T-1", conversationId: 1,
-      runEpoch: 1, operationId, action: "system_info", args: {}, deadline: Date.now() + 10_000,
+      runEpoch: 1, operationId, action: "capabilities", args: {}, deadline: Date.now() + 10_000,
     });
     const sent = ws.sent.at(-1);
     if (sent?.type !== "hub.android_request") throw new Error("Missing Android request");
@@ -333,7 +333,7 @@ describe("EnvManager connection leases & stream resumption", () => {
       result,
       reply: {
         type: "env.android_result" as const, requestId: sent.requestId,
-        result: { version: 1 as const, ticketId: "T-1", runEpoch: 1, action: "system_info", operationId, status: "completed" as const },
+        result: { version: 1 as const, ticketId: "T-1", runEpoch: 1, action: "capabilities", operationId, status: "completed" as const },
       },
     };
   }

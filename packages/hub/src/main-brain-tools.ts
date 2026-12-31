@@ -94,6 +94,7 @@ export interface MainBrainCapabilitySource {
   relayRequestId?: string;
   enabledTools?: readonly string[];
   scopedTools?: readonly string[];
+  supportsImages?: boolean;
   assistant?: TopicAssistant;
   conversationId: number;
   topicId: string;

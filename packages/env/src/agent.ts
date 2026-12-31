@@ -46,6 +46,9 @@ export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubR
   ) => Promise<P.RemoteDeviceUpdateResult>;
   onConnectionStateChange?: (registered: boolean, closeCode?: number) => void;
   onTransportFailure?: (wsUrl: string) => void;
+  onVoiceEdgeOpen?: (msg: P.HubVoiceEdgeOpenMessage) => void;
+  onVoiceEdgeCommand?: (msg: P.HubVoiceEdgeCommandMessage) => void;
+  onVoiceEdgeClose?: (msg: P.HubVoiceEdgeCloseMessage) => void;
   onLog?: (msg: string) => void;
 }
 
@@ -156,6 +159,9 @@ export class KuloEnvAgent {
   reconnectTransport(wsUrl: string, spkiSHA256?: string): void { this.#replaceTransport({ wsUrl, spkiSHA256 }, false); }
   sendSyncStatus(status: P.ClusterSyncStatus): void { if (this.registered) this.#send(this.#s.ws!, { type: "env.sync_status", status }); }
   sendRelayStatus(report: P.EnvRelayStatusReport): void { if (this.#s.ws && this.#isAct(this.#s.ws)) this.#send(this.#s.ws, { ...report, type: "env.relay_status" }); }
+  sendVoiceEdgeReady(msg: Omit<P.EnvVoiceEdgeReadyMessage, "type">): void { if (this.#s.ws && this.#isAct(this.#s.ws)) this.#send(this.#s.ws, { ...msg, type: "env.voice_edge.ready" }); }
+  sendVoiceEdgeEvent(msg: Omit<P.EnvVoiceEdgeEventMessage, "type">): void { if (this.#s.ws && this.#isAct(this.#s.ws)) this.#send(this.#s.ws, { ...msg, type: "env.voice_edge.event" }); }
+  sendVoiceEdgeClosed(msg: Omit<P.EnvVoiceEdgeClosedMessage, "type">): void { if (this.#s.ws && this.#isAct(this.#s.ws)) this.#send(this.#s.ws, { ...msg, type: "env.voice_edge.closed" }); }
   sendRemoteUpdateStatus(status: P.RemoteDeviceUpdateStatusReport): void {
     if (status.state === "up-to-date" || status.state === "error") this.#s.remoteUpdateBusy = false;
     if (this.registered) this.#send(this.#s.ws!, { type: "env.remote_update_status", status });
@@ -291,6 +297,14 @@ export class KuloEnvAgent {
       }
       case "hub.public_probe":
         return void (this.#isAct(ws) && probePublicEndpoint(msg, sig).then((res) => this.#isAct(ws) && this.#send(ws, { ...res, type: "env.public_probe_result" })));
+      case "hub.voice_edge.open":
+        if (!this.#isAct(ws)) return;
+        if (!this.#o.onVoiceEdgeOpen) return this.sendVoiceEdgeReady({ callId: msg.callId, ok: false, error: "Voice Edge is not supported on this Env" });
+        return void this.#o.onVoiceEdgeOpen(msg);
+      case "hub.voice_edge.command":
+        return void (this.#isAct(ws) && this.#o.onVoiceEdgeCommand?.(msg));
+      case "hub.voice_edge.close":
+        return void (this.#isAct(ws) && this.#o.onVoiceEdgeClose?.(msg));
       case "hub.execution_trust_mode": {
         const m = P.parseExecutionTrustMode(msg.mode);
         if (m) this.#s.trustMode = m;

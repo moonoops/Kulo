@@ -640,6 +640,27 @@ export class HubRuntime {
   }
   async _ingestConnectorBatch(envId: string, batch: P.ConnectorEventBatch): Promise<P.ConnectorBatchAck> {
     const base = { batchId: batch.batchId, driverId: batch.driverId, streamId: batch.streamId, sourceEpoch: batch.sourceEpoch, cursorAfter: batch.cursorAfter };
+    if (batch.driverId === "android-notifications") {
+      const env = this.envManager.getEnvDescriptor(envId);
+      const android = env && P.hasAndroidNativeCapability(env) ? env.android : undefined;
+      if (!env?.online || !android?.enabled || android.paused || !android.grants.includes("notifications") ||
+          batch.streamId !== `android-notifications:${envId}` ||
+          batch.events.some((ev) => ev.appId === "home-assistant" || ev.appId === "apple-health" || ev.appId.startsWith("lark:"))) {
+        return { ...base, status: "rejected", code: "source_disabled" };
+      }
+      const snap = await this.harness.snapshot(AssistantDoc, BG);
+      const muted = snap?.mutedApps ?? [];
+      const filtered = batch.events.filter((ev) => !hasMutedAssistantApp(muted, ev.appId) && !P.isSensitiveNotificationPayload(ev));
+      const { inserted } = await this.#recordEvents(envId, { ...batch, events: filtered });
+      if (inserted.length) {
+        if (!this._rt.assistantActive) {
+          this._rt.assistantActive = true;
+          void this._reconfigureOrchestratorConversations(BG).catch(() => {});
+        }
+        this.assistantSorter.enqueue(inserted);
+      }
+      return { ...base, status: "accepted" };
+    }
     // Lark and Home Assistant batches originate on the Hub, never from an Env.
     if (batch.driverId !== "macos-notifications" || batch.events.some(ev =>
       ev.appId === "home-assistant" || ev.appId === "apple-health" || ev.appId.startsWith("lark:"))) {

@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { EntryId, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
-  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText, androidMcpCallId, androidMcpRequestDigest,
+  AGENT_TASK_KINDS, memberChatActionAllowed, isKuloMcpMultimodalResult, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText, androidMcpCallId, androidMcpRequestDigest,
   type AgentTaskKind, type DispatchTargetScope,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type TicketCardView,
@@ -149,12 +149,18 @@ const ARG_HELPERS: MainBrainToolArgHelpers = { argsObj, reqText, optText, optBoo
 
 export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): MainBrainToolHandler {
   const redact = (t: string) => redactSensitiveText(deps.redact(t));
-  const clean = (val: unknown): unknown => {
+  const cleanJson = (val: unknown): unknown => {
     const raw = JSON.stringify(val);
     if (raw === undefined) fail("main_brain_result_invalid", "结果无效。");
     const safe = redact(raw);
     if (Buffer.byteLength(safe, "utf8") > MAIN_BRAIN_MCP_RESULT_MAX_BYTES) fail("main_brain_result_too_large", "结果过大。");
     return JSON.parse(safe);
+  };
+  const clean = (val: unknown): unknown => {
+    if (isKuloMcpMultimodalResult(val)) {
+      return { __kuloMcpContent: "multimodal-v1" as const, data: cleanJson(val.data), images: val.images };
+    }
+    return cleanJson(val);
   };
 
   return async (inv) => {
@@ -176,12 +182,8 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       deps.privateConnectionChat && !await deps.privateConnectionChat(turn.conversationId)) {
       fail("workspace_scope_denied", "当前会话未授权该工具。");
     }
-    if (turn.scopedTools && (!turn.scopedTools.includes(inv.name) ||
-      (inv.name === "kulo_skill" && (!isRecord(inv.args) || !["list", "read", "inspect"].includes(inv.args.action as string))) ||
-      (inv.name === "kulo_connections" && (!isRecord(inv.args) || ![undefined, "list", "use"].includes(inv.args.action as string))) ||
-      (inv.name === "kulo_tasks" && isRecord(inv.args) && inv.args.action === "environment") ||
-      (inv.name === "kulo_memory" && (!isRecord(inv.args) ||
-        (inv.args.action !== "history_search" && inv.args.action !== "history_recent" && inv.args.action !== "history_read"))))) {
+    if (turn.scopedTools && (!turn.scopedTools.includes(inv.name) || !isRecord(inv.args) ||
+        !memberChatActionAllowed(inv.name, inv.args.action))) {
       fail("workspace_scope_denied", "当前会话未授权该工具。");
     }
     if (!ALLOWED_TOOLS.has(inv.name)) fail("main_brain_tool_unknown", "不支持此工具。");

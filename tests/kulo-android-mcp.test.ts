@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AndroidRequest, AndroidResult, TicketRecord } from "@kulo/protocol";
+import { ANDROID_ACTIONS, type AndroidRequest, type AndroidResult, type TicketRecord } from "@kulo/protocol";
 import { startExternalAgentMcp, startMainBrainMcp, type LoopbackMcpServer } from "../packages/env/src/loopback-mcp-server.js";
 import { createHubCapabilityAssembly } from "../packages/hub/src/core/hub-capabilities-wiring.js";
 import { createMainBrainMcpDispatcher } from "../packages/hub/src/main-brain-wiring.js";
@@ -27,10 +27,12 @@ function client(mcp: LoopbackMcpServer, echo = true) {
       status: response.status, sessionIssued: Boolean(session),
       ok: response.ok && !msg.error && !msg.result?.isError,
       text: String(msg.error?.message ?? msg.result?.content?.[0]?.text ?? ""),
+      actions: msg.result?.tools?.find((tool: { name: string }) => tool.name === "kulo_android")?.inputSchema.properties.action.enum,
     };
   }
   return {
     init: () => rpc("initialize", 0, { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "agent", version: "1" } }),
+    actions: async () => (await rpc("tools/list", 1)).actions,
     close: () => rpc("DELETE", 0),
     call: (id: number, args: Record<string, unknown> = tap) => rpc("tools/call", id, { name: "kulo_android", arguments: args }),
   };
@@ -101,6 +103,22 @@ it("revokes device calls from an existing worker session when its member is disa
 });
 
 for (const kind of ["main", "task"] as const) describe("kulo_android " + kind, () => {
+  it("advertises only current phone actions and keeps retired calls off the device", async () => {
+    const f = await open(kind), c = client(f.mcp);
+    await c.init();
+    const actions = await c.actions();
+    expect(actions).toEqual(["list_devices", ...ANDROID_ACTIONS]);
+    for (const [i, action] of ["audio_status", "audio_stop", "notify", "apps", "file_export", "tap_xy"].entries()) {
+      expect(actions).not.toContain(action);
+      const denied = await c.call(i + 2, { action, device_id: "p1" });
+      expect(denied.ok).toBe(false);
+      expect(denied.text).toContain("list_devices");
+    }
+    expect(f.send).not.toHaveBeenCalled();
+    expect((await c.call(9, screen)).ok).toBe(true);
+    expect(f.send).toHaveBeenCalledOnce();
+  });
+
   it("isolates interleaved MCP sessions and never resends a write after a lost reply", async () => {
     const f = await open(kind), a = client(f.mcp), b = client(f.mcp);
     expect.soft((await a.init()).sessionIssued).toBe(true);
@@ -190,6 +208,7 @@ for (const kind of ["main", "task"] as const) describe("kulo_android " + kind, (
     expect.soft((await take()).ok).toBe(true);
     expect(f.last()).toEqual(first);
     expect.soft(f.send.mock.calls).toHaveLength(2);
+    const virtual = (operation: "status" | "stop") => ({ action: "virtual_screen", device_id: "p1", args_json: JSON.stringify({ operation }) });
     for (const paused of [true, false]) {
       f.phone.android = { ...f.phone.android, enabled: paused, paused };
       const before = f.send.mock.calls.length;
@@ -197,11 +216,11 @@ for (const kind of ["main", "task"] as const) describe("kulo_android " + kind, (
       expect.soft((await c.call(6, screen)).ok).toBe(false);
       expect.soft((await c.call(7, { ...screen, device_id: "p1" })).ok).toBe(false);
       expect.soft(f.send.mock.calls.length).toBe(before);
-      expect((await c.call(paused ? 10 : 11, { action: "audio_status", device_id: "p1" })).ok).toBe(true);
-      expect((await c.call(paused ? 12 : 13, { action: "audio_stop", device_id: "p1", args_json: '{"captureId":"cap-1"}' })).ok).toBe(true);
+      expect((await c.call(paused ? 10 : 11, virtual("status"))).ok).toBe(true);
+      expect((await c.call(paused ? 12 : 13, virtual("stop"))).ok).toBe(true);
     }
     f.phone.online = false;
-    expect((await c.call(14, { action: "audio_status", device_id: "p1" })).ok).toBe(false);
+    expect((await c.call(14, virtual("status"))).ok).toBe(false);
   });
 });
 

@@ -6,14 +6,16 @@ import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, createClusterAuthHeader, ID_RE,
 import { routeTier, type createPeerEndpointSelector, type PeerRouteTarget } from "./endpoint-selector.js";
 import { fetchPeerHub, sha256Json } from "./peer-config.js";
 import { fwdHeaders, jsonReply } from "./peer-http-helpers.js";
+import { parseUploadCacheRoute, type OfflineMediaLimits, type PeerOfflineCache } from "./peer-offline-cache.js";
+import { tryServeOfflineRest, tryServeOfflineUpload } from "./peer-offline-query.js";
 
 const COOKIE = "kulo_media", ROUTES_PATH = "/api/devices/peer-routes";
 const COOKIE_RE = /(?:^|;\s*)kulo_media=([a-f0-9]{48})(?:;|$)/, SET_COOKIE_RE = /^kulo_media=([a-f0-9]{48})(?:;|$)/;
 const UPLOAD_RE = /^\/api\/uploads\/[^/?#]+(?:\/meta|\/preview|\/view)?$/;
 const CLEAR_COOKIE = `${COOKIE}=; Path=/api/uploads/; HttpOnly; SameSite=Strict; Max-Age=0`;
 
-interface MediaEntry { upstreamCookie: string; expiresAt: number; hubScope: string; gen: number }
-export interface ResolvedPeerMediaRead { handle: string; upstreamCookie: string }
+interface MediaEntry { upstreamCookie: string; expiresAt: number; hubScope: string; gen: number; offlineOnly?: boolean }
+export interface ResolvedPeerMediaRead { handle: string; upstreamCookie: string; offlineOnly?: boolean }
 type PeerHubRoutes = Required<Pick<DevicePeerConfig, "hubId" | "hubSpkiSHA256" | "hubEndpoints">>;
 
 const isLoopback = (o: string) => ["127.0.0.1", "::1", "[::1]", "localhost"].includes(new URL(o).hostname);
@@ -149,7 +151,22 @@ export class PeerMediaSessionStore {
     if (e.gen !== this.#gen || (this.#scopes.get(e.hubScope) ?? e.hubScope) !== scope || e.expiresAt <= this.now()) {
       this.#sessions.delete(handle); return;
     }
-    return { handle, upstreamCookie: e.upstreamCookie };
+    return { handle, upstreamCookie: e.upstreamCookie, ...(e.offlineOnly ? { offlineOnly: true } : {}) };
+  }
+  mintOfflineSession({ hubOrigin, hubScope, expectedGeneration, ttlMs = 5 * 60_000 }: {
+    hubOrigin: string; hubScope?: string; expectedGeneration: number; ttlMs?: number;
+  }): { cookie: string; expiresAt: number } | undefined {
+    if (expectedGeneration !== this.#gen) return;
+    const now = this.now();
+    const expiresAt = now + Math.max(10_000, Math.min(ttlMs, 30 * 60_000));
+    for (const [id, e] of this.#sessions) if (e.expiresAt <= now || e.gen !== this.#gen) this.#sessions.delete(id);
+    if (this.#sessions.size >= 256) { const old = this.#sessions.keys().next().value; if (old) this.#sessions.delete(old); }
+    const handle = randomBytes(24).toString("hex");
+    this.#sessions.set(handle, { upstreamCookie: "", expiresAt, hubScope: hubScope ?? hubOrigin, gen: this.#gen, offlineOnly: true });
+    return {
+      cookie: `${COOKIE}=${handle}; Path=/api/uploads/; HttpOnly; SameSite=Strict; Max-Age=${Math.max(1, Math.floor((expiresAt - now) / 1_000))}`,
+      expiresAt,
+    };
   }
   mintFromUpstream({ setCookieHeader: sc, bodyJson: body, hubOrigin, hubScope, expectedGeneration }: {
     setCookieHeader: string | string[] | undefined; bodyJson: unknown; hubOrigin: string; hubScope?: string; expectedGeneration: number;
@@ -174,10 +191,21 @@ export interface ProxyPeerHttpOptions {
   clientToken: string; httpAgent: http.Agent; httpsAgent: https.Agent; activeSpkiSHA256?: string;
   pinnedHttpsRoute?: { origin: string; spkiSHA256?: string; agent: https.Agent };
   activeUpstreams: Set<http.ClientRequest>; proxyConnectTimeoutMs: number; mediaSessions: PeerMediaSessionStore; mediaRead?: ResolvedPeerMediaRead;
+  offlineCache?: PeerOfflineCache; isUpstreamOnline?: () => boolean;
+}
+
+const MAX_UPLOAD_WRITE_THROUGH_BYTES = 16 * 1024 * 1024;
+const MAX_REST_WRITE_THROUGH_BYTES = 8 * 1024 * 1024;
+const TOPIC_HIST_RE = /^\/api\/topics\/([^/]+)\/messages$/;
+const TOPIC_WIN_RE = /^\/api\/topics\/([^/]+)\/messages\/(\d+)$/;
+
+function firstHeader(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
 }
 
 export function proxyPeerHttpRequest(o: ProxyPeerHttpOptions): void {
   const { request: req, response: res, target, activeHub: hub, mediaSessions: media, mediaRead } = o, p = target.pathname;
+  const offlineCache = req.headers["x-kulo-live-probe"] === "1" ? undefined : o.offlineCache;
   const pushMut = /^(?:PUT|POST|PATCH|DELETE)$/i.test(req.method ?? "") &&
     /^\/api\/(?:mobile\/push\/(?:config$|devices\/)|push\/channels(?:\/|$))/.test(p);
   const pr = o.pinnedHttpsRoute;
@@ -194,11 +222,77 @@ export function proxyPeerHttpRequest(o: ProxyPeerHttpOptions): void {
   target.searchParams.delete("token");
   const isHttps = target.protocol === "https:", isMint = req.method === "POST" && p === "/api/media/session";
   const genBefore = media.generation, originBefore = hub.origin;
+  const fail503 = () => { if (res.headersSent || res.destroyed) res.destroy(); else jsonReply(res, 503, { error: "无法连接主脑，请检查网络连接。" }); };
+  const uploadRoute = (req.method === "GET" || req.method === "HEAD") ? parseUploadCacheRoute(p, target.searchParams) : undefined;
+  const histMatch = req.method === "GET" ? TOPIC_HIST_RE.exec(p) : null;
+  const winMatch = req.method === "GET" ? TOPIC_WIN_RE.exec(p) : null;
+
+  const respondOfflineMediaSession = (): boolean => {
+    if (!offlineCache || !offlineCache.canServeOffline() || res.headersSent || res.destroyed) return false;
+    const minted = media.mintOfflineSession({ hubOrigin: originBefore, hubScope: o.hubScope, expectedGeneration: genBefore });
+    if (!minted) return false;
+    const raw = Buffer.from(JSON.stringify({ expiresAt: minted.expiresAt, limits: offlineCache.getMediaLimits(), offline: true }), "utf8");
+    res.writeHead(200, {
+      "content-type": "application/json; charset=utf-8",
+      "content-length": String(raw.length),
+      "cache-control": "no-store",
+      "set-cookie": minted.cookie,
+      "x-kulo-cache": "offline",
+    }).end(raw);
+    return true;
+  };
+
+  const tryOfflineFallback = (): void => {
+    if (!offlineCache || res.headersSent || res.destroyed) return fail503();
+    void offlineCache.ready.then(async () => {
+      if (res.headersSent || res.destroyed) return;
+      if (isMint) {
+        if (!respondOfflineMediaSession()) fail503();
+        return;
+      }
+      if (uploadRoute) {
+        if (!(await tryServeOfflineUpload(offlineCache, req, res, target))) fail503();
+        return;
+      }
+      if (req.method === "GET" && tryServeOfflineRest(offlineCache, req, res, target)) return;
+      fail503();
+    }, () => fail503());
+  };
+
+  // Offline-only cookies never touch upstream. Upgrade to a real session as soon as Hub is online.
+  if (mediaRead?.offlineOnly) {
+    if (o.isUpstreamOnline?.()) {
+      media.evict(mediaRead.handle);
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "set-cookie": CLEAR_COOKIE })
+        .end(JSON.stringify({ error: "Unauthorized" }));
+      return;
+    }
+    tryOfflineFallback();
+    return;
+  }
+
+  // When the peer's reverse tunnel is already offline and local cache is ready,
+  // serve cached read-only uploads & history immediately without waiting for a 15s TCP timeout.
+  if (offlineCache && o.isUpstreamOnline && !o.isUpstreamOnline() && !isMint && (uploadRoute || req.method === "GET")) {
+    if (offlineCache.canServeOffline()) {
+      if (uploadRoute) {
+        void offlineCache.ready.then(async () => {
+          if (res.headersSent || res.destroyed) return;
+          if (!(await tryServeOfflineUpload(offlineCache, req, res, target))) fail503();
+        }, () => fail503());
+        return;
+      }
+      if (req.method === "GET" && tryServeOfflineRest(offlineCache, req, res, target)) return;
+    }
+  }
+
   const headersOut = fwdHeaders(req.headers, hub, o.clientToken);
   if (mediaRead) { delete headersOut.authorization; headersOut.cookie = mediaRead.upstreamCookie; }
-  const fail503 = () => { if (res.headersSent) res.destroy(); else jsonReply(res, 503, { error: "无法连接主脑，请检查网络连接。" }); };
   let timer: NodeJS.Timeout | undefined;
   const clearT = () => { clearTimeout(timer); timer = undefined; };
+  const connectTimeoutMs = isMint && offlineCache && o.isUpstreamOnline && !o.isUpstreamOnline()
+    ? Math.min(o.proxyConnectTimeoutMs || 1_500, 1_500)
+    : o.proxyConnectTimeoutMs;
 
   const up = (isHttps ? https : http).request(target, { method: req.method, headers: headersOut, agent: isHttps ? o.httpsAgent : o.httpAgent }, (upRes) => {
     clearT();
@@ -209,7 +303,67 @@ export function proxyPeerHttpRequest(o: ProxyPeerHttpOptions): void {
       if (loc.origin === hub.origin) hdrs.location = `${loc.pathname}${loc.search}${loc.hash}`;
     }
     if (mediaRead && status === 401) { media.evict(mediaRead.handle); hdrs["set-cookie"] = CLEAR_COOKIE; }
-    if (!isMint || status !== 200) { res.writeHead(status, hdrs); upRes.pipe(res); return; }
+    if (offlineCache) {
+      if (isMint && (status === 401 || status === 403)) offlineCache.invalidateAll("media_session_rejected");
+      if (uploadRoute && (status === 401 || status === 403 || status === 404)) offlineCache.evictUpload(uploadRoute.assetId);
+      const topicMatch = histMatch ?? winMatch;
+      if (topicMatch && (status === 403 || status === 404)) {
+        try { offlineCache.evictTopic(decodeURIComponent(topicMatch[1]!)); } catch {}
+      }
+    }
+    if (!isMint || status !== 200) {
+      const teeUpload = Boolean(
+        offlineCache && uploadRoute && !uploadRoute.download && req.method === "GET" && status === 200 &&
+        !req.headers.range && !upRes.headers["content-encoding"],
+      );
+      const teeTopic = !teeUpload && Boolean(
+        offlineCache && (histMatch || winMatch) && status === 200 && !upRes.headers["content-encoding"],
+      );
+      if (teeUpload || teeTopic) {
+        const limit = teeUpload ? MAX_UPLOAD_WRITE_THROUGH_BYTES : MAX_REST_WRITE_THROUGH_BYTES;
+        const chunks: Buffer[] = [];
+        let len = 0, overflow = false, aborted = false;
+        upRes.on("data", (chunk: Buffer | string) => {
+          if (overflow || aborted) return;
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if ((len += b.length) > limit) { overflow = true; chunks.length = 0; return; }
+          chunks.push(b);
+        });
+        upRes.once("error", () => { aborted = true; chunks.length = 0; });
+        upRes.once("aborted", () => { aborted = true; chunks.length = 0; });
+        upRes.once("end", () => {
+          if (overflow || aborted || !upRes.complete || !offlineCache) return;
+          const body = Buffer.concat(chunks, len);
+          if (teeUpload && uploadRoute) {
+            void offlineCache.putUpload({
+              assetId: uploadRoute.assetId,
+              variant: uploadRoute.variant,
+              body,
+              contentType: firstHeader(upRes.headers["content-type"]) || "application/octet-stream",
+              etag: firstHeader(upRes.headers.etag),
+              contentDisposition: firstHeader(upRes.headers["content-disposition"]),
+              csp: firstHeader(upRes.headers["content-security-policy"]),
+              referrerPolicy: firstHeader(upRes.headers["referrer-policy"]),
+              xContentTypeOptions: firstHeader(upRes.headers["x-content-type-options"]),
+              corp: firstHeader(upRes.headers["cross-origin-resource-policy"]),
+            });
+          } else if (teeTopic) {
+            const match = histMatch ?? winMatch;
+            if (!match) return;
+            try {
+              const tid = decodeURIComponent(match[1]!);
+              const parsed = JSON.parse(body.toString("utf8")) as { messages?: unknown[] };
+              if (Array.isArray(parsed?.messages)) {
+                offlineCache.observeRestPage(tid, parsed as never, histMatch ? "history" : "window");
+              }
+            } catch {}
+          }
+        });
+      }
+      res.writeHead(status, hdrs);
+      upRes.pipe(res);
+      return;
+    }
     const chunks: Buffer[] = []; let len = 0, over = false;
     upRes.on("data", (c: Buffer | string) => {
       if (over) return;
@@ -221,20 +375,23 @@ export function proxyPeerHttpRequest(o: ProxyPeerHttpOptions): void {
       if (genBefore !== media.generation) return jsonReply(res, 503, { error: "主脑已切换，请重试。" });
       const raw = Buffer.concat(chunks, len);
       let parsed: unknown; try { parsed = JSON.parse(raw.toString("utf8")); } catch {}
+      if (parsed && typeof parsed === "object" && "limits" in parsed) {
+        offlineCache?.recordMediaLimits((parsed as { limits?: OfflineMediaLimits }).limits);
+      }
       const minted = media.mintFromUpstream({ setCookieHeader: rawSet, bodyJson: parsed, hubOrigin: originBefore, hubScope: o.hubScope, expectedGeneration: genBefore });
       if (minted) hdrs["set-cookie"] = minted;
       delete hdrs["transfer-encoding"]; hdrs["content-length"] = String(raw.length);
       res.writeHead(200, hdrs).end(raw);
-    }).once("error", () => { if (!over) fail503(); });
+    }).once("error", () => { if (!over) tryOfflineFallback(); });
   });
 
   o.activeUpstreams.add(up);
   const cleanup = () => { clearT(); o.activeUpstreams.delete(up); };
-  up.once("close", cleanup).on("error", () => { cleanup(); fail503(); });
-  if (o.proxyConnectTimeoutMs > 0) {
+  up.once("close", cleanup).on("error", () => { cleanup(); tryOfflineFallback(); });
+  if (connectTimeoutMs > 0) {
     up.once("socket", (s) => {
       if (!s.connecting) return;
-      timer = setTimeout(() => { timer = undefined; up.destroy(new Error("Upstream connection timed out")); }, o.proxyConnectTimeoutMs).unref();
+      timer = setTimeout(() => { timer = undefined; up.destroy(new Error("Upstream connection timed out")); }, connectTimeoutMs).unref();
       s.once(isHttps ? "secureConnect" : "connect", clearT).once("error", clearT).once("close", clearT);
     });
   }

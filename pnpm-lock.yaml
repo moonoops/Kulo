@@ -345,6 +345,9 @@ importers:
       agent-desktop:
         specifier: 1.4.1
         version: 1.4.1
+      opusscript:
+        specifier: 0.1.1
+        version: 0.1.1
       undici:
         specifier: 8.14.1
         version: 8.14.1
@@ -3010,6 +3013,9 @@ packages:
         optional: true
       zod:
         optional: true
+
+  opusscript@0.1.1:
+    resolution: {integrity: sha512-mL0fZZOUnXdZ78woRXp18lApwpp0lF5tozJOD1Wut0dgrA9WuQTgSels/CSmFleaAZrJi/nci5KOVtbuxeWoQA==}
 
   own-keys@1.0.2:
     resolution: {integrity: sha512-19YVAg7T+WTrxggPukVq7DjTv6+PJ867TmhCvBsYwmbFCsZd344rq2Ld1p0wo8f8Qrrhgp82c6FJRqdXWtSEhg==}
@@ -6492,6 +6498,8 @@ snapshots:
       undici: 8.14.1
       ws: 8.23.4
       zod: 4.6.7
+
+  opusscript@0.1.1: {}
 
   own-keys@1.0.2:
     dependencies:

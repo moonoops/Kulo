@@ -37,8 +37,9 @@ async function fixture(host?: "desktop" | "headless") {
   vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
   const coder = await hub.collaboration.saveAgent({ name: "Coder", instructions: "稿件", memory: "private history", assistant });
   const agents = await hub.collaboration.listAgents();
+  const evolver = await hub.collaboration.saveAgent({ ...agents.find(a => a.id === "evolver")!, enabled: true });
   return { hub, coder, requests: hub._rt.specialists.requests, scripted: fx.scripted!,
-    evolver: agents.find(a => a.id === "evolver")!, orchestrator: agents.find(a => a.id === "orchestrator")! };
+    evolver, orchestrator: agents.find(a => a.id === "orchestrator")! };
 }
 
 async function input(hub: Hub, topicId = "root", text = "请帮我安排下周任务") {

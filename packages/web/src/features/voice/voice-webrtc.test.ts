@@ -847,4 +847,198 @@ describe("GPT-Live voice and video", () => {
     vi.stubGlobal("RTCRtpSender", { getCapabilities: () => ({ codecs: [{ mimeType: "video/VP8" }] }) });
     expect(supportsVoiceWebRtc()).toBe(false);
   });
+
+  it("passes session.iceServers to RTCPeerConnection and falls back once to WS audio on initial !opened failure", async () => {
+    const c = setup(true, true);
+    const rtcConfigs: Array<RTCConfiguration | undefined> = [];
+    const OrigPeer = globalThis.RTCPeerConnection;
+    vi.stubGlobal("RTCPeerConnection", class extends OrigPeer {
+      constructor(cfg?: RTCConfiguration) {
+        rtcConfigs.push(cfg);
+        super();
+      }
+    });
+    vi.stubGlobal("AudioContext", class {
+      sampleRate = 24000; state = "running"; currentTime = 0; destination = {};
+      audioWorklet = { addModule: async () => undefined };
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return { connect: () => ({ connect: vi.fn() }), disconnect: vi.fn() }; }
+      createBuffer(_c: number, len: number, rate: number) { return { duration: len / rate, copyToChannel: vi.fn() }; }
+      createBufferSource() { return { connect: vi.fn(), start: vi.fn(), stop: vi.fn(), disconnect: vi.fn(), onended: null }; }
+    });
+    vi.stubGlobal("AudioWorkletNode", class { port = { onmessage: null, close: vi.fn() }; disconnect = vi.fn(); });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const iceServers = [{ urls: ["turns:turn.example.com:5349?transport=tcp"], username: "123:abc", credential: "hmac-val" }];
+    c.createCall
+      .mockResolvedValueOnce({
+        id: "call-rtc", wsPath: "/socket-rtc", transport: "webrtc", inputSampleRate: 24000, outputSampleRate: 24000,
+        liveTools: true, callGroupId: "grp-fallback", iceServers,
+      })
+      .mockResolvedValueOnce({
+        id: "call-ws", wsPath: "/socket-ws", inputSampleRate: 24000, outputSampleRate: 24000,
+        callGroupId: "grp-fallback", audioCodec: "pcm16",
+      });
+
+    await c.start("video");
+    expect(rtcConfigs).toEqual([{ iceServers }]);
+    c.negotiate();
+
+    // Simulate ICE failed while !opened -> awaits closeCall BEFORE createCall (prevents 409 voice_call_active).
+    const closeGate = deferred<void>();
+    c.closeCall.mockReturnValueOnce(closeGate.promise);
+    c.peer.connectionState = "failed";
+    c.peer.onconnectionstatechange?.();
+    await tick();
+    expect(c.closeCall).toHaveBeenCalledWith("call-rtc", "client");
+    expect(c.createCall).toHaveBeenCalledTimes(1);
+
+    closeGate.resolve(undefined);
+    await tick();
+    await tick();
+
+    expect(c.createCall).toHaveBeenCalledTimes(2);
+    expect(c.createCall.mock.calls[1]![0]).toMatchObject({ webrtc: false, callGroupId: "grp-fallback" });
+    expect(c.render().call?.notice).toBe("实时视频链路不可用，已切换为语音通话");
+    expect(c.render().call?.video).toBeUndefined();
+
+    // Fallback WS enters listening cleanly and mic unmutes.
+    c.hub({ type: "state", state: "listening" });
+    await tick();
+    expect(c.render().call?.state).toBe("listening");
+    expect(c.mic.enabled).toBe(true);
+    expect(c.mic.stop).not.toHaveBeenCalled();
+
+    // Notice clears automatically after 6s.
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(c.render().call?.notice).toBeUndefined();
+    c.render().hangup();
+  });
+
+  it("does not loop WebRTC fallback if fallback WS fails, and never falls back after call already opened", async () => {
+    const c = setup(true, true);
+    vi.stubGlobal("AudioContext", class {
+      sampleRate = 24000; state = "running"; currentTime = 0; destination = {};
+      audioWorklet = { addModule: async () => undefined };
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return { connect: () => ({ connect: vi.fn() }), disconnect: vi.fn() }; }
+      createBuffer(_c: number, len: number, rate: number) { return { duration: len / rate, copyToChannel: vi.fn() }; }
+      createBufferSource() { return { connect: vi.fn(), start: vi.fn(), stop: vi.fn(), disconnect: vi.fn(), onended: null }; }
+    });
+    vi.stubGlobal("AudioWorkletNode", class { port = { onmessage: null, close: vi.fn() }; disconnect = vi.fn(); });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 1. Timeout (10s waitingForMedia) triggers fallback ONCE; if fallback WS closes, call ends cleanly without looping.
+    c.createCall
+      .mockResolvedValueOnce({
+        id: "call-t1", wsPath: "/socket-t1", transport: "webrtc", inputSampleRate: 24000, outputSampleRate: 24000,
+        liveTools: true, callGroupId: "grp-once",
+      })
+      .mockResolvedValueOnce({
+        id: "call-t2", wsPath: "/socket-t2", inputSampleRate: 24000, outputSampleRate: 24000,
+        callGroupId: "grp-once", audioCodec: "pcm16",
+      });
+    await c.start("video");
+    c.negotiate();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await tick();
+    expect(c.createCall).toHaveBeenCalledTimes(2);
+    c.ws.onclose?.();
+    expect(c.createCall).toHaveBeenCalledTimes(2);
+    expect(c.render().call?.state).toBe("ended");
+
+    // 2. Mid-call failure after WebRTC already opened does NOT fall back to WS.
+    c.createCall.mockResolvedValueOnce({
+      id: "call-open", wsPath: "/socket-open", transport: "webrtc", inputSampleRate: 24000, outputSampleRate: 24000,
+      liveTools: true, callGroupId: "grp-open",
+    });
+    c.mic.readyState = "live";
+    await c.connect("video");
+    c.peer.connectionState = "failed";
+    c.peer.onconnectionstatechange?.();
+    await tick();
+    expect(c.createCall).toHaveBeenCalledTimes(3);
+    expect(c.render().call?.state).toBe("ended");
+  });
+
+  it("connects to Stage 4 Voice Edge first and falls back to Hub wsPath on error or 3s timeout", async () => {
+    const { voiceEdgeSocketUrl } = await import("./voice-api");
+    expect(voiceEdgeSocketUrl({
+      origin: "https://edge.example:7790", spkiSHA256: "a".repeat(64),
+      wsPath: "/api/voice/edge/c1/socket", token: "tok123", connectTimeoutMs: 3000, nodeId: "e1", nodeName: "LAX",
+    }, "c-web")).toBe("wss://edge.example:7790/api/voice/edge/c1/socket?clientId=c-web&token=tok123");
+    expect(voiceEdgeSocketUrl({
+      origin: "http://edge.example:7790", spkiSHA256: "a".repeat(64),
+      wsPath: "/api/voice/edge/c1/socket", token: "tok123", connectTimeoutMs: 3000, nodeId: "e1", nodeName: "LAX",
+    }, "c-web")).toBeNull();
+
+    vi.useFakeTimers();
+    const mic = new Track("audio");
+    const sockets: Array<{
+      url: string; readyState: number; binaryType?: string; send: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>;
+      onopen: (() => void) | null; onmessage: ((e: { data: string }) => void) | null;
+      onerror: (() => void) | null; onclose: (() => void) | null;
+    }> = [];
+    vi.stubGlobal("WebSocket", class {
+      static OPEN = 1;
+      constructor(url: string) {
+        const s = { url, readyState: 1, send: vi.fn(), close: vi.fn(), onopen: null, onmessage: null, onerror: null, onclose: null };
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      }
+    });
+    vi.stubGlobal("AudioContext", class {
+      sampleRate = 24000; state = "running"; currentTime = 0; destination = {};
+      audioWorklet = { addModule: async () => undefined };
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return { connect: () => ({ connect: vi.fn() }), disconnect: vi.fn() }; }
+      createBuffer(_c: number, len: number, rate: number) { return { duration: len / rate, copyToChannel: vi.fn() }; }
+      createBufferSource() { return { connect: vi.fn(), start: vi.fn(), stop: vi.fn(), disconnect: vi.fn(), onended: null }; }
+    });
+    vi.stubGlobal("AudioWorkletNode", class { port = { onmessage: null, close: vi.fn() }; disconnect = vi.fn(); });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => new Stream([mic])) } });
+    vi.stubGlobal("window", { isSecureContext: true, document: new EventTarget(), location: new URL("http://localhost/") });
+
+    const edge = {
+      origin: "https://edge.example:7790", spkiSHA256: "a".repeat(64),
+      wsPath: "/api/voice/edge/call-edge/socket", token: "edge-tok", connectTimeoutMs: 3000, nodeId: "lax", nodeName: "LAX",
+    };
+    vi.spyOn(voiceApi, "createCall").mockResolvedValue({
+      id: "call-edge", wsPath: "/api/voice/calls/call-edge/socket",
+      inputSampleRate: 24000, outputSampleRate: 24000, audioCodec: "pcm16", edge,
+    });
+    vi.spyOn(voiceApi, "closeCall").mockResolvedValue(undefined);
+
+    const render = () => renderWithHooks(() => useVoiceCall("client", () => {}, false));
+    await render().start({ topicId: "t1", title: "Edge" }, "audio");
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.url).toBe("wss://edge.example:7790/api/voice/edge/call-edge/socket?clientId=client&token=edge-tok");
+
+    // 3s connect timeout triggers seamless fallback to Hub wsPath.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(sockets[0]!.close).toHaveBeenCalledOnce();
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]!.url).toBe("ws://localhost/api/voice/calls/call-edge/socket?clientId=client");
+
+    sockets[1]!.onmessage?.({ data: JSON.stringify({ type: "state", state: "listening" }) });
+    await tick();
+    expect(render().call?.state).toBe("listening");
+    render().hangup();
+
+    // Immediate TLS/socket error before open falls back immediately without waiting 3s.
+    mic.readyState = "live";
+    await render().start({ topicId: "t2", title: "EdgeErr" }, "audio");
+    expect(sockets).toHaveLength(3);
+    sockets[2]!.onerror?.();
+    expect(sockets[2]!.close).toHaveBeenCalledOnce();
+    expect(sockets).toHaveLength(4);
+    expect(sockets[3]!.url).toBe("ws://localhost/api/voice/calls/call-edge/socket?clientId=client");
+    sockets[3]!.onmessage?.({ data: JSON.stringify({ type: "state", state: "listening" }) });
+    await tick();
+    expect(render().call?.state).toBe("listening");
+    render().hangup();
+  });
 });

@@ -148,6 +148,12 @@ function subscribeSystemDark(fn: () => void) {
   return () => mql.removeEventListener("change", fn);
 }
 
+export function useResolvedAppearanceMode(): "light" | "dark" {
+  const { appearance, preview } = useSyncExternalStore(subscribe, getSnap, () => SERVER_SNAP);
+  const sysDark = useSyncExternalStore(subscribeSystemDark, systemPrefersDark, () => true);
+  return preview?.mode ?? resolveMode(appearance.mode, sysDark);
+}
+
 export function useKuloAppearance() {
   const { appearance, preview, error } = useSyncExternalStore(subscribe, getSnap, () => SERVER_SNAP);
   const sysDark = useSyncExternalStore(subscribeSystemDark, systemPrefersDark, () => true);

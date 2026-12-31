@@ -71,8 +71,8 @@ export function parseUfwNumberedStatus(output: string): ParsedUfwStatus | undefi
 }
 
 export const hasPreexistingUfwPublicTcpAllow = (rules: readonly ParsedUfwRule[], port: number, tag: string): boolean =>
-  rules.some((r) => r.comment !== tag && !r.ipv6 && !r.iface && r.direction === "IN" && (r.action === "ALLOW" || r.action === "LIMIT") &&
-    (r.from === "Anywhere" || r.from === "0.0.0.0/0") && matchesTcp(r.target, port));
+  rules.some((r) => r.comment !== tag && !r.iface && r.direction === "IN" && (r.action === "ALLOW" || r.action === "LIMIT") &&
+    (r.from === "Anywhere" || (!r.ipv6 && r.from === "0.0.0.0/0") || (r.ipv6 && r.from === "::/0")) && matchesTcp(r.target, port));
 
 export class PublicFirewallManager implements PublicFirewallController {
   readonly #tag: string; readonly #stateFile?: string; readonly #platform: NodeJS.Platform;
@@ -142,7 +142,9 @@ export class PublicFirewallManager implements PublicFirewallController {
       if (closed.size) this.#log(`Closed ${[...closed].map((p) => `${p}/tcp`).join(", ")} via ufw`);
     };
     if (port === null || hasPreexistingUfwPublicTcpAllow(parsed.rules, port, this.#tag)) return out(port === null ? "noop" : "preexisting", await del(owned(parsed.rules)));
-    if (!parsed.rules.some((r) => r.comment === this.#tag && !r.ipv6 && r.direction === "IN" && r.action === "ALLOW" && r.ownedPort === port)) {
+    const hasOwned = (ipv6: boolean) => parsed.rules.some((r) => r.comment === this.#tag && r.ipv6 === ipv6 && r.direction === "IN" && r.action === "ALLOW" && r.ownedPort === port);
+    const ufwHasIpv6 = parsed.rules.some((r) => r.ipv6);
+    if (!hasOwned(false) || (ufwHasIpv6 && !hasOwned(true))) {
       const add = await run(["allow", `${port}/tcp`, "comment", this.#tag], `ufw allow ${port}/tcp failed`);
       if (!add.ok) return out("error", add.error);
       this.#log(`Opened ${port}/tcp via ufw`);

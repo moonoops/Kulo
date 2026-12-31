@@ -881,6 +881,17 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
     eq([owned(), await mgr.sync(443), ufw.rules], [["48888/tcp", "48888/tcp (v6)"], uw(443, "preexisting"), baseRules]);
     eq([await mgr.sync(null), ufw.rules], [uw(null), baseRules]);
 
+    // Repair missing (v6) rule when UFW has IPv6 rules active & recognize preexisting ::/0 IPv6 rule
+    const v6Partial = mockUfw([
+      ["Anywhere (v6) on tailscale0", "Anywhere (v6)", "ts"],
+      ["47798/tcp", "Anywhere", "kulo-public-ingress-v6test"],
+      ["8443/tcp (v6)", "::/0", "manual-v6"],
+    ]);
+    const v6Mgr = mkUfw(v6Partial.runCommand, { instanceTag: "v6test" });
+    eq(await v6Mgr.sync(47798), uw(47798));
+    expect(v6Partial.log.some((a) => a.join(" ") === "allow 47798/tcp comment kulo-public-ingress-v6test")).toBe(true);
+    eq(await v6Mgr.sync(8443), uw(8443, "preexisting"));
+
     const [dirA, dirB] = [useTempDir("kulo-fw-a-"), useTempDir("kulo-fw-b-")];
     const iso = mockUfw(baseRules);
     const [instA, instB] = [mkUfw(iso.runCommand, { stateDir: dirA }), mkUfw(iso.runCommand, { stateDir: dirB })];

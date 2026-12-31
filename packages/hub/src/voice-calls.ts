@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type { RawData, WebSocket } from "ws";
-import { redactSecrets, type ChatDisplayItem, type LiveStreamState, type VoiceCallEvent, type VoiceCallSession, type VoiceCallUsage, type VoiceLiveProvider, type VoicePlaybackReport } from "@kulo/protocol";
+import { isVoiceOpusAvailable, VoiceOpusTranscoder } from "@kulo/env";
+import {
+  decodeVoiceBinaryFrame, encodeVoiceBinaryFrame, redactSecrets, supportsWebRtcLiveVideo, supportsWsLiveVideo,
+  VoiceBinaryFrameType, voiceBinaryPlaybackId,
+  type ChatDisplayItem, type LiveStreamState, type VoiceAudioCodec, type VoiceCallEvent, type VoiceCallSession,
+  type VoiceCallUsage, type VoiceIceServer, type VoiceLiveProvider, type VoicePlaybackReport,
+} from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { openVoiceLive, type VoiceLiveConnection } from "./voice-live-adapters.js";
 import { parseLiveOffer, VoiceCallTools, type SpokenRequest, type VoiceFrame } from "./voice-call-tools.js";
+import { validVoiceFrame } from "./voice-delegation.js";
 import { LiveMeter, type LiveMode, type SpeechEagerness } from "./voice-live-session.js";
 import { decodePcm16Base64, parseVoiceToken } from "./voice-tts.js";
 import { VoicePlaybackLedger } from "./voice-playback.js";
@@ -13,15 +20,17 @@ import { VOICE_CALL_MERGE_GAP_MS } from "./voice-call-projection.js";
 import { containsHighRiskSecret, isClearlyNonVisualRequest } from "./voice-frame-policy.js";
 import type { VoiceDelivery, VoiceReply } from "./voice-delivery.js";
 import { formatVoiceReply } from "./voice-reply-format.js";
-import { monitorLiveSocket, supportsLiveVideo, validVideoOffer } from "./voice-webrtc.js";
+import { monitorLiveSocket, validVideoOffer } from "./voice-webrtc.js";
+import { mapVoiceEdgeEventToCallEvent, type VoiceEdgeCoordinatorHandle, type VoiceEdgeLiveProxy } from "./voice-edge-coordinator.js";
 
 export class VoiceCallsError extends KuloHttpError {
   constructor(status: number, code: string, message: string) { super(status, code, message); this.name = "VoiceCallsError"; }
 }
-export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string; autoAttachFrame?: boolean }
+export interface VoiceCallConfiguration { provider: VoiceLiveProvider; baseUrl?: string; modelId: string; voice: string; apiKey: string; autoAttachFrame?: boolean; vertexProject?: string; vertexLocation?: string }
 export interface VoiceCallScope {
   topicId: string; clientId: string; principalId: string; commandId: string;
-  webrtc?: boolean; disallowVideo?: boolean; resumeCallId?: string; callGroupId?: string;
+  webrtc?: boolean; video?: boolean; disallowVideo?: boolean; resumeCallId?: string; callGroupId?: string;
+  audioCodecs?: VoiceAudioCodec[];
 }
 type Transcript = Extract<VoiceCallEvent, { type: "transcript" }>;
 export interface VoiceCallSummaryInput {
@@ -33,7 +42,10 @@ export interface VoiceCallSummaryInput {
 }
 type VoiceTarget = { topicId: string; conversationId?: number; projectScope?: string | null; callId: string };
 export interface KuloVoiceCallsOptions {
-  voice: { liveConfig(): Promise<VoiceCallConfiguration> };
+  voice: {
+    liveConfig(): Promise<VoiceCallConfiguration>;
+    resolveTurnIceServers?(): Promise<VoiceIceServer[] | undefined>;
+  };
   context(topicId: string, principalId: string, resumeCallId?: string, callGroupId?: string): Promise<{
     history: Array<{ role: "user" | "assistant"; text: string }>; instructions: string;
     conversationId?: number; messageIds?: Array<string | number>; priorFailureTaskId?: number | "router";
@@ -47,6 +59,7 @@ export interface KuloVoiceCallsOptions {
   delegate(input: VoiceTarget & { principalId: string; delegationId: string; text: string; delivery?: VoiceDelivery; frame?: VoiceFrame; uiContext?: string; callContext?: string }): Promise<void | { ticketId?: string; ticketIds?: string[] }>;
   summary?(input: VoiceCallSummaryInput): Promise<void>;
   openLive?: typeof openVoiceLive; canCreateCall?: (topicId: string) => Promise<void> | void;
+  voiceEdge?: VoiceEdgeCoordinatorHandle;
   pendingTimeoutMs?: number; drainTimeoutMs?: number; now?: () => number;
 }
 
@@ -61,7 +74,8 @@ interface Call {
   seen: Map<string, string>; interim: Map<string, { role: "user" | "assistant"; id?: string; text: string }>;
   finals: Map<string, string>; persistedCount: number;
   taskUpd: Map<string, string>; routerUpd: Map<string, { text: string; spoken: boolean; thinking?: boolean }>;
-  pendAudio: string[]; pendBytes: number; muted: boolean; budget: number; budgetAt: number;
+  pendAudio: string[]; pendBytes: number; pendFrame?: string; muted: boolean; budget: number; budgetAt: number;
+  frameBudget: number; frameBudgetAt: number;
   provider: VoiceLiveProvider; liveMode?: LiveMode;
   sharing?: "camera" | "screen" | "off";
   autoAttachFrame: boolean;
@@ -71,13 +85,17 @@ interface Call {
   requests: string[]; facts: string[]; submitted: number;
   savingFact?: boolean; revoked?: boolean;
   stopMonitor?: () => void;
+  opus?: VoiceOpusTranscoder;
+  opusOutSeq: number;
+  edgeProxy?: VoiceEdgeLiveProxy;
+  edgeArmed?: boolean;
 }
 
 const MAX_BUF = 2 * 1024 * 1024, MAX_FRAME = 96 * 1024, MAX_TXT = 64_000, MAX_RES = 1400;
 const TERMINAL = new Set(["completed", "failed", "stopped", "ready", "done"]);
 function fail(s: number, c: string, m: string): never { throw new VoiceCallsError(s, c, m); }
 const chkId = (v: unknown, name: string) => parseVoiceToken(v, () => fail(400, "invalid_voice_call", `${name}无效。`), 240);
-const cfgKey = (c: VoiceCallConfiguration) => JSON.stringify([c.provider, c.baseUrl ?? "", c.modelId, c.voice]);
+const cfgKey = (c: VoiceCallConfiguration) => JSON.stringify([c.provider, c.baseUrl ?? "", c.modelId, c.voice, c.vertexProject ?? "", c.vertexLocation ?? ""]);
 const isVoiceMsg = (m: ChatDisplayItem) => Boolean((m as ChatDisplayItem & { voiceCallId?: string }).voiceCallId || m.meta?.voiceCallId);
 const toBuf = (d: RawData) => (Buffer.isBuffer(d) ? d : Array.isArray(d) ? Buffer.concat(d) : Buffer.from(d));
 
@@ -90,9 +108,11 @@ export class KuloVoiceCalls {
   readonly #topicTasks = new Map<string, Map<string, string>>();
   readonly #creating = new Set<string>();
   readonly #q = new SerialQueue();
+  #voiceEdge?: VoiceEdgeCoordinatorHandle;
   #closed = false;
 
-  constructor(options: KuloVoiceCallsOptions) { this.#opts = options; }
+  constructor(options: KuloVoiceCallsOptions) { this.#opts = options; this.#voiceEdge = options.voiceEdge; }
+  setVoiceEdgeCoordinator(coordinator?: VoiceEdgeCoordinatorHandle) { this.#voiceEdge = coordinator; }
   #now = () => this.#opts.now?.() ?? Date.now();
   #log(phase: string, details: Record<string, unknown>) {
     console.warn("[KuloVoiceLive]", JSON.stringify(compact({ phase, ...details })));
@@ -125,7 +145,9 @@ export class KuloVoiceCalls {
       callGroupId: input?.callGroupId !== undefined ? chkId(input.callGroupId, "通话分组标识") : undefined,
     });
     scope.webrtc = input?.webrtc === true;
+    scope.video = input?.video === true;
     scope.disallowVideo = input?.disallowVideo === true;
+    if (input?.audioCodecs?.length) scope.audioCodecs = [...input.audioCodecs];
     return this.#q.run(async () => {
       if (this.#closed) fail(503, "voice_calls_closed", "语音服务已关闭。");
       const now = this.#now();
@@ -153,7 +175,22 @@ export class KuloVoiceCalls {
       const verifiedRecent = this.#findRecentGroup(scope.topicId, scope.resumeCallId ?? scope.callGroupId, startedAt, ctx.conversationId, ctx.projectScope ?? null);
       const callGroupId = ctx.callGroupId ?? verifiedRecent ?? id;
       const session: VoiceCallSession = { id, wsPath: `/api/voice/calls/${id}/socket`, inputSampleRate: rate, outputSampleRate: 24000, callGroupId };
-      if (scope.webrtc && supportsLiveVideo(cfg)) { session.transport = "webrtc"; session.liveTools = true; }
+      if (scope.webrtc && supportsWebRtcLiveVideo(cfg)) {
+        session.transport = "webrtc";
+        session.videoTransport = "webrtc";
+        session.liveTools = true;
+        const iceServers = await this.#opts.voice.resolveTurnIceServers?.();
+        if (iceServers?.length) session.iceServers = iceServers;
+      } else {
+        if (scope.audioCodecs?.length) {
+          session.audioCodec = scope.audioCodecs.includes("opus") && isVoiceOpusAvailable() ? "opus" : "pcm16";
+        }
+        if (scope.video && supportsWsLiveVideo(cfg)) {
+          if (scope.disallowVideo) fail(403, "turn_media_restricted", "当前通过官方中转连接，暂不支持高清视频通话，请切换直连、自建中继或 Tailscale 后重试。");
+          session.videoTransport = "frames";
+          session.liveTools = true;
+        }
+      }
       const tasks = this.#topicTasks.get(scope.topicId);
       const call: Call = {
         id, callGroupId, ...(ctx.conversationId !== undefined ? { conversationId: ctx.conversationId } : {}), startedAt, scope, cfgId: cfgKey(cfg), ctx, session,
@@ -165,27 +202,74 @@ export class KuloVoiceCalls {
         delegated: new Set(), openDelegations: [], initTasks: new Set(tasks?.keys()), tickets: new Set(),
         seen: new Map((this.#topicMsgs.get(scope.topicId) ?? []).map((m) => [String(m.id), m.text])),
         interim: new Map(), finals: new Map(), persistedCount: 0, taskUpd: new Map(tasks), routerUpd: new Map(),
-        pendAudio: [], pendBytes: 0, muted: false, budget: rate * 2 * 4, budgetAt: startedAt, provider: cfg.provider,
+        pendAudio: [], pendBytes: 0, muted: false, budget: rate * 2 * 4, budgetAt: startedAt, frameBudget: 6, frameBudgetAt: startedAt, provider: cfg.provider,
         highlights: [], recentTurns: [], requests: [], facts: [], meter: new LiveMeter(), submitted: 0, autoAttachFrame: cfg.autoAttachFrame === true,
+        opusOutSeq: 0,
       };
       for (const mid of ctx.messageIds ?? []) call.seen.set(String(mid), "");
       if (ctx.priorFailureTaskId !== undefined) call.taskUpd.set(`failure:${ctx.priorFailureTaskId}`, "failed");
       call.timer.unref?.(); this.#calls.set(id, call); this.#cmds.set(cmdKey, { id, topicId: scope.topicId, at: startedAt });
+      if (this.#voiceEdge && session.transport !== "webrtc") {
+        const edgeTarget = await this.#voiceEdge.prepareCall({
+          callId: id, ...cfg, instructions: ctx.instructions, history: ctx.history,
+          audioCodec: session.audioCodec ?? "pcm16", inputSampleRate: session.inputSampleRate, outputSampleRate: session.outputSampleRate,
+          videoTransport: session.videoTransport === "frames" ? "frames" : undefined,
+          liveMode: session.videoTransport === "frames" ? "video" : undefined,
+          speechEagerness: ctx.speechEagerness, connectTimeoutMs: this.#opts.pendingTimeoutMs ?? 30_000,
+        }, {
+          onClientConnected: (_cid, proxy) => this.#attachEdge(call, proxy),
+          onControlEvent: (_cid, ev) => this.#onEdgeEvent(call, ev),
+          onClosed: () => { if (call.edgeProxy) void this.#finish(call); else call.edgeArmed = false; },
+        });
+        if (edgeTarget && !call.closing && !call.sealed) { session.edge = edgeTarget; call.edgeArmed = true; }
+      }
       return { ...session };
     });
+  }
+
+  #attachEdge(c: Call, proxy: VoiceEdgeLiveProxy) {
+    if (c.closing || c.sealed || c.sock || c.edgeProxy) { proxy.close("duplicate_attach"); return; }
+    clearTimeout(c.timer); c.edgeProxy = proxy; c.conn = proxy;
+    if (c.session.videoTransport === "frames") {
+      c.video = true; c.liveMode = "video";
+      c.tools = new VoiceCallTools("video", {
+        now: this.#now, send: (ev) => this.#send(c, ev), live: (fn) => this.#toLive(c, fn),
+        remember: (text) => this.#remember(c, text), submit: (req) => this.#submit(c, req),
+        autoAttachFrame: () => c.autoAttachFrame, redact: this.#opts.redact,
+      });
+    }
+  }
+
+  #onEdgeEvent(c: Call, ev: import("@kulo/protocol").VoiceEdgeControlEvent) {
+    if (c.closing || c.sealed) return;
+    if (ev.kind === "delegation") return this.#delegate(c, compact({ id: ev.id, text: ev.text, delivery: ev.delivery, viewEpoch: ev.viewEpoch }));
+    if (ev.kind === "client_input") {
+      const p = ev.payload;
+      if (c.session.videoTransport === "frames" && p.type === "video" && Object.keys(p).length === 2 &&
+          (p.source === "camera" || p.source === "screen" || p.source === "off")) {
+        return this.#setVideoSource(c, p.source, false);
+      }
+      return void c.tools?.input(p);
+    }
+    const mapped = mapVoiceEdgeEventToCallEvent(ev);
+    if (mapped) this.#event(c, mapped, true);
   }
 
   async attach(id: string, principalId: string, sock: WebSocket): Promise<void> {
     const c = this.#calls.get(id);
     if (!c || c.closing || c.sealed) fail(410, "voice_call_ended", "通话不存在或已经结束。");
     if (c.scope.principalId !== principalId) fail(403, "voice_call_forbidden", "无权访问此通话。");
-    if (c.sock) fail(409, "voice_call_attached", "通话已连接。");
+    if (c.sock || c.edgeProxy) fail(409, "voice_call_attached", "通话已连接。");
+    if (c.edgeArmed) {
+      c.edgeArmed = false;
+      this.#voiceEdge?.cancelCall(c.id, "client_fallback_to_hub");
+    }
     c.sock = sock;
     sock.on("message", (d, bin) => this.#input(c, d, bin)).once("close", () => { void this.#finish(c); }).once("error", () => { void this.#finish(c); });
     this.#send(c, { type: "state", state: "connecting" });
     // Keep the pending-call deadline in force until the first (and only) offer.
     if (c.session.transport === "webrtc") return;
-    return this.#open(c);
+    return this.#open(c, undefined, c.session.videoTransport === "frames" ? "video" : undefined);
   }
 
   #open(c: Call, webrtcOffer?: string, liveMode?: LiveMode, resumeCallId?: string, offerCallGroupId?: string) {
@@ -229,7 +313,7 @@ export class KuloVoiceCalls {
           liveMode, speechEagerness: c.ctx.speechEagerness, autoAttachFrame: c.autoAttachFrame,
           viewEpoch: c.tools ? () => c.tools!.epoch : undefined,
           onUsage: raw => {
-            if (c.sealed || !supportsLiveVideo(cfg)) return;
+            if (c.sealed || !supportsWebRtcLiveVideo(cfg)) return;
             const usage = c.meter.sample(raw, this.#now());
             if (usage && c.tools) this.#send(c, { type: "usage", ...usage });
           },
@@ -245,6 +329,7 @@ export class KuloVoiceCalls {
           }, () => this.#send(c, { type: "heartbeat" }));
         }
         if (!webrtcOffer || c.muted) conn.setMuted(c.muted);
+        if (c.pendFrame) { conn.sendVideoFrame?.(c.pendFrame); c.pendFrame = undefined; }
         for (const chunk of c.pendAudio.splice(0)) if (!c.muted) conn.sendAudio(chunk);
         c.pendBytes = 0;
         void conn.closed.then(() => this.#finish(c), () => this.#fail(c, "语音连接已断开。", "voice_upstream_closed"));
@@ -258,10 +343,53 @@ export class KuloVoiceCalls {
     return c.opening;
   }
 
+  #opus(c: Call): VoiceOpusTranscoder {
+    return (c.opus ??= new VoiceOpusTranscoder({
+      inputSampleRate: c.session.inputSampleRate,
+      outputSampleRate: c.session.outputSampleRate,
+    }));
+  }
+
+  #enqueueAudio(c: Call, dec: Buffer, base64Pcm: string) {
+    if (c.muted) return;
+    const now = this.#now(), rate = c.session.inputSampleRate * 2;
+    c.budget = Math.min(rate * 4, c.budget + Math.max(0, now - c.budgetAt) / 1000 * rate); c.budgetAt = now;
+    if (dec.length > c.budget) { void this.#fail(c, "语音发送过快，请重新连接。", "voice_audio_rate_exceeded"); return; }
+    c.budget -= dec.length;
+    try {
+      if (c.conn) c.conn.sendAudio(base64Pcm);
+      else if (c.pendBytes + dec.length <= rate * 2) { c.pendAudio.push(base64Pcm); c.pendBytes += dec.length; }
+      else void this.#fail(c, "语音连接尚未就绪，请重新连接。", "voice_audio_not_ready");
+    } catch { void this.#fail(c, "语音发送失败，请重新连接。", "voice_audio_failed"); }
+  }
+
   #send(c: Call, ev: VoiceCallEvent) {
-    if (c.closing || c.sealed || !c.sock || c.sock.readyState !== 1) return;
+    if (c.closing || c.sealed) return;
+    if (c.edgeProxy && !c.sock) {
+      if (ev.type === "frame.request" || ev.type === "frame.closed" || ev.type === "watch" || ev.type === "notice" || ev.type === "error") {
+        c.edgeProxy.sendClientEvent(ev);
+      }
+      return;
+    }
+    if (!c.sock || c.sock.readyState !== 1) return;
     if (c.sock.bufferedAmount > MAX_BUF) { void this.#finish(c); return; }
+    if (ev.type === "interrupted") c.opus?.resetOutput();
     if (ev.type === "audio" && c.session.transport !== "webrtc") {
+      if (c.session.audioCodec === "opus") {
+        try {
+          const pcm = Buffer.from(ev.data, "base64");
+          const packets = this.#opus(c).encodePcm16Chunk(pcm);
+          const playback = c.playback ??= new VoicePlaybackLedger();
+          for (const pkt of packets) {
+            if (c.closing || c.sealed || c.sock.readyState !== 1 || c.sock.bufferedAmount > MAX_BUF) { void this.#finish(c); return; }
+            const seq = ++c.opusOutSeq;
+            playback.offerDuration(pkt.durationMs, voiceBinaryPlaybackId(seq));
+            const wire = encodeVoiceBinaryFrame({ type: VoiceBinaryFrameType.AudioOut, playbackSeq: seq, durationMs: pkt.durationMs, payload: pkt.opus });
+            c.sock.send(wire, { binary: true });
+          }
+        } catch { void this.#finish(c); }
+        return;
+      }
       const playback = c.playback ??= new VoicePlaybackLedger();
       ev = { ...ev, playbackId: playback.offer(Buffer.byteLength(ev.data, "base64"), ev.sampleRate) };
     }
@@ -338,7 +466,7 @@ export class KuloVoiceCalls {
     });
   }
 
-  #event(c: Call, ev: VoiceCallEvent) {
+  #event(c: Call, ev: VoiceCallEvent, fromEdge = false) {
     if (c.sealed) return;
     if (ev.type === "standby") {
       c.meter.update(this.#now(), { standby: ev.active });
@@ -350,7 +478,7 @@ export class KuloVoiceCalls {
         incomplete: ev.incomplete || ev.text.trim().length > MAX_TXT || undefined }));
       else if (!c.finals.has(`${ev.role}:${itemId ?? text}`)) c.interim.set(`${ev.role}:${itemId ?? "__anon__"}`, compact({ role: ev.role, id: itemId, text }));
     }
-    if (!c.closing) { this.#send(c, ev); if (ev.type === "error") void this.#finish(c); }
+    if (!c.closing) { if (!fromEdge) this.#send(c, ev); if (ev.type === "error") void this.#finish(c); }
   }
 
   #clean(text: string) { return redactSecrets(this.#opts.redact?.(text) ?? text); }
@@ -468,12 +596,43 @@ export class KuloVoiceCalls {
     });
   }
 
+  #setVideoSource(c: Call, source: "camera" | "screen" | "off", sendFallbackContext: boolean) {
+    if (c.scope.disallowVideo && source !== "off") {
+      void this.#fail(c, "当前通过官方中转连接，暂不支持开启摄像头或画面共享，仅支持低码率语音通话。", "turn_media_restricted");
+      return;
+    }
+    if (c.sharing === source) return;
+    c.sharing = source;
+    if (source !== "off") c.video = true;
+    else if (!sendFallbackContext) { c.pendFrame = undefined; c.conn?.clearVideoFrame?.(); }
+    c.meter.update(this.#now(), { sharing: source !== "off" });
+    if (c.tools) return c.tools.source(source);
+    if (sendFallbackContext) {
+      const update = source === "off"
+        ? "Video sharing stopped. Earlier views are history. You have no current view."
+        : `The caller is now sharing their ${source}. Use new frames to describe the current view.`;
+      this.#toLive(c, (x) => x.sendContext(update));
+    }
+  }
+
   #input(c: Call, raw: RawData, binary: boolean) {
     if (c.closing || c.sealed) return;
     const bad = () => { void this.#fail(c, "语音数据格式无效。", "invalid_voice_audio"); };
-    const buf = toBuf(raw); if (binary || buf.length > (c.tools ? 352 * 1024 : MAX_FRAME)) return bad();
+    const buf = toBuf(raw);
+    if (binary) {
+      if (c.session.audioCodec !== "opus" || c.session.transport === "webrtc") return bad();
+      let frame: ReturnType<typeof decodeVoiceBinaryFrame>;
+      try { frame = decodeVoiceBinaryFrame(buf); } catch { return bad(); }
+      if (frame.type !== VoiceBinaryFrameType.AudioIn) return bad();
+      if (c.muted) return;
+      let dec: Buffer;
+      try { dec = this.#opus(c).decodeToPcm16(frame.payload); } catch { return bad(); }
+      return this.#enqueueAudio(c, dec, dec.toString("base64"));
+    }
+    if (buf.length > (c.tools || c.session.videoTransport === "frames" ? 352 * 1024 : MAX_FRAME)) return bad();
     let v: unknown; try { v = JSON.parse(buf.toString("utf8")); } catch { return bad(); }
-    if (!isRecord(v) || (buf.length > MAX_FRAME && v.type !== "frame.reply")) return bad();
+    const allowLarge = isRecord(v) && (v.type === "frame.reply" || (v.type === "video.frame" && c.session.videoTransport === "frames"));
+    if (!isRecord(v) || (buf.length > MAX_FRAME && !allowLarge)) return bad();
     const keys = Object.keys(v);
     if (v.type === "audio.played" && keys.length === 2 && typeof v.playbackId === "string" && c.session.transport !== "webrtc") {
       c.playback?.played(v.playbackId);
@@ -499,20 +658,7 @@ export class KuloVoiceCalls {
       }
       if (c.conn && c.tools?.input(v)) return;
       if (v.type === "video" && c.conn && keys.length === 2 && (v.source === "camera" || v.source === "screen" || v.source === "off")) {
-        if (c.scope.disallowVideo && v.source !== "off") {
-          void this.#fail(c, "当前通过官方中转连接，暂不支持开启摄像头或画面共享，仅支持低码率语音通话。", "turn_media_restricted");
-          return;
-        }
-        if (c.sharing === v.source) return;
-        c.sharing = v.source;
-        if (v.source !== "off") c.video = true;
-        c.meter.update(this.#now(), { sharing: v.source !== "off" });
-        if (c.tools) return c.tools.source(v.source);
-        const update = v.source === "off"
-          ? "Video sharing stopped. Earlier views are history. You have no current view."
-          : `The caller is now sharing their ${v.source}. Use new frames to describe the current view.`;
-        this.#toLive(c, (x) => x.sendContext(update));
-        return;
+        return this.#setVideoSource(c, v.source, true);
       }
       this.#log("invalid_voice_signal", {
         msgType: typeof v.type === "string" ? v.type.slice(0, 40) : undefined,
@@ -522,19 +668,34 @@ export class KuloVoiceCalls {
       void this.#fail(c, "视频通话请求无效，请重新连接。", "invalid_voice_signal");
       return;
     }
+    if (c.session.videoTransport === "frames") {
+      if (c.conn && c.tools?.input(v)) return;
+      if (v.type === "video" && keys.length === 2 && (v.source === "camera" || v.source === "screen" || v.source === "off")) {
+        return this.#setVideoSource(c, v.source, false);
+      }
+      if (v.type === "video.frame" && keys.length === 2 && typeof v.jpeg === "string" && v.jpeg.length <= 349528) {
+        if (c.scope.disallowVideo) {
+          void this.#fail(c, "当前通过官方中转连接，暂不支持开启摄像头或画面共享，仅支持低码率语音通话。", "turn_media_restricted");
+          return;
+        }
+        const jpeg = Buffer.from(v.jpeg, "base64");
+        if (jpeg.toString("base64") !== v.jpeg || !validVoiceFrame(jpeg)) {
+          void this.#fail(c, "视频画面格式无效，请重新连接。", "invalid_voice_frame");
+          return;
+        }
+        const now = this.#now();
+        c.frameBudget = Math.min(6, c.frameBudget + (Math.max(0, now - c.frameBudgetAt) / 1000) * 2);
+        c.frameBudgetAt = now;
+        if (c.frameBudget < 1) return;
+        c.frameBudget -= 1;
+        if (c.conn) c.conn.sendVideoFrame?.(v.jpeg);
+        else c.pendFrame = v.jpeg;
+        return;
+      }
+    }
     if (v.type !== "audio" || keys.some((k) => k !== "type" && k !== "data")) return bad();
     const dec = decodePcm16Base64(v.data); if (typeof dec === "string") return bad();
-    if (c.muted) return;
-    const now = this.#now(), rate = c.session.inputSampleRate * 2;
-    c.budget = Math.min(rate * 4, c.budget + Math.max(0, now - c.budgetAt) / 1000 * rate); c.budgetAt = now;
-    if (dec.length > c.budget) { void this.#fail(c, "语音发送过快，请重新连接。", "voice_audio_rate_exceeded"); return; }
-    c.budget -= dec.length;
-    try {
-      const data = v.data as string;
-      if (c.conn) c.conn.sendAudio(data);
-      else if (c.pendBytes + dec.length <= rate * 2) { c.pendAudio.push(data); c.pendBytes += dec.length; }
-      else void this.#fail(c, "语音连接尚未就绪，请重新连接。", "voice_audio_not_ready");
-    } catch { void this.#fail(c, "语音发送失败，请重新连接。", "voice_audio_failed"); }
+    this.#enqueueAudio(c, dec, v.data as string);
   }
 
   topicUpdated(topicId: string, msgs: ChatDisplayItem[], live: LiveStreamState, conversationId?: number, getReplies?: () => VoiceReply[]) {
@@ -706,9 +867,11 @@ export class KuloVoiceCalls {
       }
     }).finally(() => { c.sealed = true; this.#rememberGroup(c, this.#now()); this.#calls.delete(c.id); });
     c.tools?.close();
+    c.opus?.close();
     c.meter.update(this.#now(), { sharing: false, standby: false });
     this.#send(c, { type: "state", state: "ended" });
     c.closing = true; clearTimeout(c.timer); c.stopMonitor?.(); c.pendAudio.length = 0; c.pendBytes = 0;
+    if (c.edgeArmed && !c.edgeProxy) { c.edgeArmed = false; this.#voiceEdge?.cancelCall(c.id, "call_ended"); }
     if (c.conn) c.conn.close(); else c.ctl.abort();
     if (c.sock && c.sock.readyState < 2) c.sock.close(1000, "Call ended");
     release();

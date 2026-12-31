@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import * as P from "@kulo/protocol";
 import type { ExternalDriverContext } from "./external-agent-drivers.js";
+import { verifiedMcpRequest } from "./main-brain-permission-policy.js";
+import { TASK_MCP_SERVER_NAME, type LoopbackMcpServer } from "./loopback-mcp-server.js";
 import { isTermState as isTerm } from "./external-agent-persist.js";
 
 type Answer = Extract<P.ExternalAgentRequest, { operation: "answer" }>;
@@ -31,13 +33,17 @@ function readIdentity(root: string | undefined, file: string | undefined) {
 export function inputHandlers(
   live: LiveInputs, run: P.ExternalAgentRun, assertWorkspace: (() => void) | undefined,
   redact: (v: string) => string, event: (type: "state" | "permission", text: string) => void,
-  executionRoot?: string,
+  executionRoot?: string, mcp?: LoopbackMcpServer,
 ): Pick<ExternalDriverContext, "permission" | "clarification"> {
   return {
     permission: async (id, title, choices, _toolName, detail) => {
       if (isTerm(run.state)) throw new Error("Permission scope expired");
       assertWorkspace?.();
       if (live.perms.has(id)) throw new Error("Duplicate permission");
+      if (run.kind === "antigravity" && mcp?.server.name === TASK_MCP_SERVER_NAME) {
+        const call = verifiedMcpRequest(TASK_MCP_SERVER_NAME, title, choices, _toolName, detail);
+        if (call && mcp.localCorrection(call.name, call.args)) return call.id;
+      }
       return new Promise<string>((resolve) => {
         const file = detail?.verifiedReadPath, identity = readIdentity(executionRoot, file);
         const readCurrent = identity ? () => readIdentity(executionRoot, file) === identity : undefined;

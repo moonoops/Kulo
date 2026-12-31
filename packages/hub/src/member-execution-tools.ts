@@ -362,7 +362,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
 
   const report = defineTool({
     name: "kulo_report", replay: "safe",
-    description: "Report this task's evidence. Use progress for a material milestone, blocked with one question when input is needed, failed for unresolved errors, ready after checking results. Files go to the original recipient for review. A final report ends this turn.",
+    description: "Report this task's evidence. Use progress for a material milestone, blocked with one question when input is needed, failed for unresolved errors, ready after checking results. Only ready may include files for the original recipient to review. A final report ends this turn.",
     parameters: toolObj({
       state: strEnum(["progress", "blocked", "failed", "ready"]), summary: reqStr("Concise factual result in the user's language."),
       question: optStr("Required for blocked."), deliverable: optStr("Evidence, checks, limits. For progress, quote a complete sentence from a verified read in both summary and deliverable."),

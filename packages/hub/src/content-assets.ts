@@ -6,7 +6,7 @@ import { hasDisallowedHiddenPathSegment, isHtmlArtifact, isSensitiveDeliverableF
 import { parse } from "acorn";
 import { parseHTML } from "linkedom";
 import { UiCardError, type UiAssetPublicationInput } from "./ui-cards.js";
-import { MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES, normalizeUploadMimeType, type KuloUploadStore } from "./uploads.js";
+import { MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES, normalizeUploadMimeType, resolvePublishedDisplayName, type KuloUploadStore } from "./uploads.js";
 
 export interface ExecutionAssetOptions {
   allowedRoot: string; protectedPaths: readonly string[];
@@ -290,7 +290,8 @@ export async function publishExecutionAsset(
 ): Promise<ChatAttachment> {
   const opened = await openExecutionAsset(input.path, api.env, context, options);
   try {
-    const name = input.name || opened.name;
+    const baseMime = normalizeUploadMimeType(input.mimeType, opened.name);
+    const name = resolvePublishedDisplayName(input.name, { name: opened.name, mimeType: baseMime });
     const mimeType = normalizeUploadMimeType(input.mimeType, name);
     async function* publishedChunks(): AsyncGenerator<Uint8Array> {
       if (!isHtmlArtifact({ name, mimeType })) return yield* opened.chunks();

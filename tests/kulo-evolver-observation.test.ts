@@ -41,7 +41,7 @@ async function fixture(foreground: ReturnType<typeof toolTurn>[] = [], enableLoc
   });
   vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
   const e = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
-  const agent = await hub.collaboration.saveAgent({ ...e, assistant: {
+  const agent = await hub.collaboration.saveAgent({ ...e, enabled: true, assistant: {
     defaultProvider: "openai", defaultModel: "reviewer", thinkingLevel: "off",
   } });
   const topicId = agent.topicId, cid = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![topicId]!.conversationId;

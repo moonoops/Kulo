@@ -55,7 +55,7 @@ async function fixture(withWebSource = false) {
   } };
   const pin = async (id: string) => {
     const agent = (await ws.listAgents()).find(a => a.id === id)!;
-    return ws.saveAgent({ ...agent, assistant });
+    return ws.saveAgent({ ...agent, ...(id === "evolver" ? { enabled: true } : {}), assistant });
   };
   const plan = await pin("orchestrator"), review = await pin("evolver");
   let current: MockExternalRunHelpers | undefined;

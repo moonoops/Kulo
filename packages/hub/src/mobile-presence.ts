@@ -224,11 +224,13 @@ export class MobilePresenceRegistry {
     return {
       online, foreground: !!fg, visibleTopicId: fg?.visibleTopicId, lastSeenAt: rec.lastSeenAt, deviceInfo: rec.deviceInfo,
       connectionMode: linked ? "companion-relay" : online && route ? DIRECT_MODES[route] : undefined,
-      ...(viaCompanion ? { viaCompanion: true } : online && observed?.transportRoute ? {
-        transportRoute: observed.transportRoute,
+      ...(viaCompanion ? { viaCompanion: true } : online && (observed?.transportRoute || observed?.ipFamily) ? {
+        ...(observed.transportRoute && { transportRoute: observed.transportRoute }),
         ...(observed.transportRoute === "relay" && observed.relayNodeId && { relayNodeId: observed.relayNodeId }),
         ...(observed.transportRoute === "p2p" && observed.p2pPath && { p2pPath: observed.p2pPath }),
         ...(observed.transportRoute === "p2p" && observed.p2pPath === "turn" && observed.turnPolicyMode && { turnPolicyMode: observed.turnPolicyMode }),
+        ...(observed.ipFamily && { ipFamily: observed.ipFamily }),
+        ...(observed.transportRoute === "relay" && observed.relayIpFamily && { relayIpFamily: observed.relayIpFamily }),
       } : undefined),
     };
   }

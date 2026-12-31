@@ -118,7 +118,7 @@ export class MainBrainAcpRunner {
       ...(a.scopedTools?.includes("kulo_evolve") && observationAccess(this.#d.harness, a, expired)),
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
       batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
-      androidCalls: a.androidCalls ??= new Map(),
+      androidCalls: a.androidCalls ??= new Map(), supportsImages: a.capabilityHints?.imageInput !== false,
       markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },
       assertScope: async () => {
         await a.assertScope?.();

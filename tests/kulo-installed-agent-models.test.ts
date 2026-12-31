@@ -87,7 +87,7 @@ async function fixture(reply = (_: Call) => "reply") {
     return { allowBackgroundInference: true, expectedModelRevision: model.revision, expectedRolesRevision: roles.revision };
   };
   const save = async (id: string, assistant: P.TopicAssistant | null, allow = false) =>
-    hub.collaboration.saveAgent({ ...await agent(id), assistant, ...allow && grant() });
+    hub.collaboration.saveAgent({ ...await agent(id), ...(id === "evolver" ? { enabled: true } : {}), assistant, ...allow && grant() });
   async function ask(id: string, text = "你好", selected?: P.WorkspaceAuthor) {
     const topicId = (await agent(id))?.topicId ?? id;
     const n = runs.length;
@@ -139,6 +139,7 @@ describe("installed Agent routing", () => {
       const result = await api.post("/api/collaboration/agents", {
         id, name, revision, instructions: "", memory: "", assistant: choice(c, effort), expectedRolesRevision: roles.revision,
         expectedModelRevision: model.revision, ...(id === "orchestrator" && { allowBackgroundInference: true }),
+        ...(id === "evolver" && { enabled: true }),
       });
       expect(result.status, id + ": " + JSON.stringify(result.data)).toBe(200);
     }

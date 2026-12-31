@@ -14,7 +14,7 @@ export const ASSISTANT_HA_ALERT_TTL_MS = 24 * 60 * 60 * 1_000;
 export const MAX_ASSISTANT_WATCH_RULES = 32;
 export const MAX_ASSISTANT_HISTORY_HOURS = 3650 * 24;
 
-export type ConnectorDriverId = "macos-notifications" | "spark-mail" | "home-assistant" | "lark-cli";
+export type ConnectorDriverId = "macos-notifications" | "android-notifications" | "spark-mail" | "home-assistant" | "lark-cli";
 export type ConnectorCallRequest = SparkCallRequest | (DeviceConnectorCall & { params?: Record<string, unknown> });
 export type SparkCallRequest = {
   driverId: "spark-mail";
@@ -196,7 +196,7 @@ export function isSensitiveNotificationPayload(input: { appId: string; title?: s
 const safeIdSchema = (max = 160) => z.string().min(1).max(max).regex(/^[^\x00-\x1f\x7f]*$/u);
 const safeTextSchema = (max: number) => z.string().max(max).refine((s) => !s.includes("\0"));
 const safeInt = (min: number) => z.number().refine((n) => Number.isSafeInteger(n) && n >= min);
-const DriverIdSchema = z.enum(["macos-notifications", "spark-mail", "home-assistant", "lark-cli"]);
+const DriverIdSchema = z.enum(["macos-notifications", "android-notifications", "spark-mail", "home-assistant", "lark-cli"]);
 const MutedAppsSchema = z.array(safeIdSchema(255)).max(256);
 
 const ConnectorSourceConfigSchema = z.object({ driverId: DriverIdSchema, enabled: z.boolean(), mutedApps: MutedAppsSchema, deviceIds: z.array(safeIdSchema(160)).max(256).optional(), sourceId: safeIdSchema(80).optional() });

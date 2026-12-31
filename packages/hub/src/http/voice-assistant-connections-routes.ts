@@ -12,6 +12,7 @@ import { compact, isRecord, readNonEmptyString } from "../core/validation.js";
 import { isNonPublicMcpUrl, textField } from "../mcp-presets.js";
 import { assertMediaTarget } from "../upload-access.js";
 import { VoiceError } from "../voice-service.js";
+import { readStaticLiveVoicePreview } from "../voice-call-preview.js";
 import {
   assertHttpSameOrigin, createHubRouter, decodeUriParam, jsonResponse, optBool, optStr, qStr,
   readCheckedObj, reqBool, reqStr, runHubRouter, writeResponse,
@@ -172,6 +173,12 @@ const router = createHubRouter<HubHttpRouteContext>([
       const key = isRecord(s) ? s.apiKey : undefined;
       if (typeof key === "string" && c.isHubSecret(key)) throw new VoiceError(400, "invalid_voice_credential", "语音服务需要独立的 API Key。");
     }
+    const turn = isRecord(c.body.call) && isRecord(c.body.call.turn) ? c.body.call.turn : undefined;
+    if (turn) {
+      for (const secret of [turn.sharedSecret, turn.credential]) {
+        if (typeof secret === "string" && c.isHubSecret(secret)) throw new VoiceError(400, "invalid_voice_turn", "TURN 凭据不能使用主脑访问密钥。");
+      }
+    }
     return c.hub.voice.configure(c.body as never);
   }, { json: "obj" }],
   ["POST", "/api/voice/asr/prepare", async (c) => {
@@ -179,6 +186,36 @@ const router = createHubRouter<HubHttpRouteContext>([
     return c.hub.voice.snapshot();
   }],
   ["POST", "/api/voice/call/probe", (c) => c.hub.voice.probeCall()],
+  ["GET", "/api/voice/previews/:pack/:lang/:voice", (c) => {
+    const clip = readStaticLiveVoicePreview(c.params.pack ?? "", c.params.lang ?? "", c.params.voice ?? "");
+    if (!clip) throw new VoiceError(404, "voice_preview_not_found", "未找到对应的预置试听音频。");
+    if (!c.res.destroyed) {
+      writeResponse(c.res, 200, {
+        "content-type": clip.mimeType, "content-length": clip.bytes.length,
+        "x-content-type-options": "nosniff", "cache-control": "public, max-age=31536000, immutable",
+      }, clip.bytes);
+    }
+  }],
+  ["POST", "/api/voice/call/preview", async (c) => {
+    const provider = optStr(c.body.provider, c.err) as P.VoiceLiveProvider | undefined;
+    const providerId = optStr(c.body.providerId, c.err);
+    const modelId = reqStr(c.body.modelId, c.err);
+    const voice = reqStr(c.body.voice, c.err);
+    const rawLang = optStr(c.body.lang, c.err);
+    const lang = rawLang === "en" ? "en" : "zh";
+    const encoding = optStr(c.body.encoding, c.err);
+    const audio = await c.hub.voice.previewCallVoice({ provider, providerId, modelId, voice, lang }, c.signal);
+    if (encoding === "base64") {
+      return { mimeType: audio.mimeType, audioBase64: audio.bytes.toString("base64"), cached: audio.cached, source: audio.source };
+    }
+    if (!c.res.destroyed) {
+      writeResponse(c.res, 200, {
+        "content-type": audio.mimeType, "content-length": audio.bytes.length,
+        "x-content-type-options": "nosniff",
+        "cache-control": audio.source === "static" ? "public, max-age=31536000, immutable" : "private, max-age=86400",
+      }, audio.bytes);
+    }
+  }, { keys: ["provider", "providerId", "modelId", "voice", "lang", "encoding"], err: () => new VoiceError(400, "invalid_voice_preview", "音色试听请求无效。") }],
   ["POST", "/api/voice/transcribe", async (c) => ({
     transcript: (await c.hub.transcribeVoiceAsset(reqStr(c.body.assetId, c.err), {
       topicId: optStr(c.body.topicId, c.err), projectId: optStr(c.body.projectId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
@@ -194,14 +231,18 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/voice/calls", async (c) => {
     const { disallowVideo } = assertTurnVoiceCallCreateAllowed(c.transportEvidence?.(c.req));
     const topicId = reqStr(c.body.topicId, c.err), projectId = optStr(c.body.projectId, c.err);
+    const rawCodecs = c.body.audioCodecs;
+    const audioCodecs = rawCodecs === undefined ? undefined : P.normalizeVoiceAudioCodecs(rawCodecs);
+    if (rawCodecs !== undefined && !audioCodecs) throw c.err();
     await assertMediaTarget(c.hub.harness, { topicId, projectId }, BACKGROUND_CONTEXT);
     return jsonResponse(201, await c.hub.voiceCalls.create(compact({
-      topicId, clientId: reqStr(c.body.clientId, c.err), webrtc: optBool(c.body.webrtc, c.err),
+      topicId, clientId: reqStr(c.body.clientId, c.err), webrtc: optBool(c.body.webrtc, c.err), video: optBool(c.body.video, c.err),
       disallowVideo: disallowVideo || undefined,
       commandId: reqStr(c.body.commandId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
       resumeCallId: optStr(c.body.resumeCallId, c.err), callGroupId: optStr(c.body.callGroupId, c.err),
+      audioCodecs,
     })));
-  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc", "resumeCallId", "callGroupId"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
+  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc", "video", "resumeCallId", "callGroupId", "audioCodecs"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
   ["GET", "/api/voice/calls/:callId/transcript", async (c) => ({ callId: c.params.callId!, turns: await c.hub.getVoiceCallTranscript(qStr(c, "topicId")?.trim() || "root", c.params.callId!) })],
   ["DELETE", "/api/voice/calls/:callId", async (c) => {
     await c.hub.voiceCalls.end(c.params.callId!, c.currentDevice(c.req, c.parsedUrl));

@@ -278,7 +278,7 @@ describe("Evolver offline delivery through isolated Hubs", () => {
       const mock = vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
       try {
         const e = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
-        const agent = await hub.collaboration.saveAgent({ ...e, assistant: {
+        const agent = await hub.collaboration.saveAgent({ ...e, enabled: true, assistant: {
           defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off",
         } });
         const cid = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![agent.topicId]!.conversationId;

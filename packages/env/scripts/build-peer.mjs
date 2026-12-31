@@ -39,7 +39,7 @@ export async function buildPeer(options = {}) {
   await build({
     absWorkingDir: pkgDir, entryPoints: [path.join(pkgDir, "src", "peer-entry.ts")],
     bundle: true, platform: "node", format: "esm", target: "node22", outfile, banner,
-    external: ["undici", "@anthropic-ai/claude-agent-sdk", "@earendil-works/pi-env", "ws", "agent-browser", "agent-desktop"],
+    external: ["undici", "@anthropic-ai/claude-agent-sdk", "@earendil-works/pi-env", "ws", "agent-browser", "agent-desktop", "opusscript"],
     define: {
       KULO_NATIVE_APPLICATIONS_BINARY: JSON.stringify(nativeApps),
       KULO_WINDOWS_SANDBOX_SOURCE: JSON.stringify(fs.readFileSync(new URL("../native/windows-sandbox.ps1", import.meta.url), "utf8")),

@@ -8,10 +8,14 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { deviceAddresses, errText, isPrimaryDevice } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
 import type { DesktopUpdaterState } from "./desktop-updater";
-import { buildTopology, deviceTime, hardwareModel, nodeRole, routeLabel, standbySyncState, standbyUpgradeLabel, syncLabel, systemName, type DeviceBranch, type StandbySyncState } from "./device-topology-model";
+import {
+  buildTopology, deviceTime, edgeIpFamily, hardwareModel, hopIpFamily, ipFamilyLabel, nodeRole,
+  routeBaseLabel, routeLabel, standbySyncState, standbyUpgradeLabel, syncLabel, systemName,
+  type DeviceBranch, type StandbySyncState,
+} from "./device-topology-model";
 import { TopologyLines } from "./device-topology-lines";
 import { ActionMenu } from "./model-selection-fields";
-import { publicAccessBadge } from "./public-access-modal";
+import { formatPublicAccessError, publicAccessBadge } from "./public-access-modal";
 import { statusChip } from "./settings-shared-utils";
 
 type Device = P.InterconnectedDevice;
@@ -206,9 +210,10 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
   const reconnectSsh = canUpgrade && !d.standbyUpgradeCapable && canManage && view.sshSupported !== false && d.kind === "reverse-ws" &&
     !d.sshConnectionId && !d.sshConfigHost && info?.platform.toLowerCase() === "linux" &&
     (!d.updateMode || d.updateMode === "unknown" || d.updateMode === "peer-bundle");
-  const canPublic = Boolean(view.canManagePublicAccess) && (primary || (isComputer && (d.publicRelayCapable || d.publicAccess?.enabled)));
-  const pubSt = d.publicAccess?.enabled && (primary || online) ? d.publicAccessStatus : undefined;
-  const badge = publicAccessBadge(pubSt, primary);
+  const autoIpv6 = primary && !d.publicAccess && d.publicAccessStatus?.autoIpv6 === true;
+  const canPublic = Boolean(view.canManagePublicAccess) && (primary || (isComputer && (d.publicRelayCapable || d.voiceEdgeCapable || d.publicAccess?.enabled)));
+  const pubSt = (d.publicAccess?.enabled || autoIpv6) && (primary || online) ? d.publicAccessStatus : undefined;
+  const badge = publicAccessBadge(pubSt, primary, d.publicAccess);
   const syncSt = standbySyncState(d, view);
   const baseItems: Array<{ id: string; label: string; separatorBefore?: boolean }> = [
     ...(canManage ? [{ id: "rename", label: t("重命名", "Rename") }] : []),
@@ -239,6 +244,10 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
       ) : null}
     </div>
   );
+  const connBase = routeLabel(d, view);
+  const connText = connBase && d.transportRoute === "relay" && d.relayIpFamily && path.length <= 2
+    ? `${connBase} · ${t("中继回程", "Relay backhaul")} ${ipFamilyLabel(d.relayIpFamily)}`
+    : connBase;
   const specs: [string, ReactNode][] = [
     [t("备用主机", "Standby host"), upgrade && !view.hubError && upgrade.phase !== "failed" && (
       <div className="flex flex-wrap items-center justify-end gap-2">
@@ -258,7 +267,7 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
     [t("处理器", "Processor"), info?.cpu !== model?.code && info?.cpu],
     [t("架构", "Architecture"), info?.arch],
     [t("内存", "Memory"), info && info.memoryBytes > 0 && Math.round(info.memoryBytes / 1024 ** 3 * 10) / 10 + " GB"],
-    [t("连接方式", "Connection"), routeLabel(d, view)],
+    [t("连接方式", "Connection"), connText],
     [t("接入方式", "Paired via"), d.kind === "ssh" && "SSH"],
     [t("关联 iPhone", "Paired iPhone"), paired?.name],
     [t("同步状态", "Sync status"), syncSt && <span role="status" className={syncSt === "error" ? "text-danger" : undefined}>{syncLabel(syncSt)}</span>],
@@ -287,14 +296,24 @@ function DeviceDetails({ view, busy, onAction, onPromote, failover, desktopUpdat
         {specs.map(([label, value]) => value ? <div key={label}><dt>{label}</dt><dd>{value}</dd></div> : null)}
       </dl>
       {[d.error, isComputer && updateUi?.updateError, syncSt === "error" && d.syncStatus?.error,
-        pubSt?.state === "unreachable" && pubSt.error].map((msg, i) => (
+        !autoIpv6 && pubSt?.state === "unreachable" && formatPublicAccessError(pubSt.error)].map((msg, i) => (
         msg && <p key={i} role="alert" className="break-words text-xs text-danger">{msg}</p>
       ))}
+      {autoIpv6 && pubSt?.state === "unreachable" && pubSt.error && (
+        <p role="status" className="break-words text-xs text-muted">{formatPublicAccessError(pubSt.error)}</p>
+      )}
       {path.length > 2 && <div className="kulo-device-hops">
         <h4 className="text-sm text-muted">{t("连接路径", "Connection path")}</h4>
-        <ol>{path.map((item) => <li key={item.id}>
-          {glyph(item, 20)}<span className="min-w-0 break-words">{item.name}</span>
-        </li>)}</ol>
+        <ol>{path.map((item, idx) => {
+          const fam = idx > 0 ? hopIpFamily(path, idx, view) : undefined;
+          const famLabel = ipFamilyLabel(fam);
+          return (
+            <li key={item.id}>
+              {glyph(item, 20)}<span className="min-w-0 break-words">{item.name}</span>
+              {famLabel && <span className="kulo-topology-ip-badge" data-family={fam}>{famLabel}</span>}
+            </li>
+          );
+        })}</ol>
       </div>}
     </>
   );
@@ -308,13 +327,13 @@ interface TreeContext {
   select: (id: string) => void;
 }
 
-function DeviceNode({ device: d, ctx, sync }: { device: Device; ctx: TreeContext; sync?: StandbySyncState }) {
+function DeviceNode({ device: d, ctx, sync, childrenBranches }: { device: Device; ctx: TreeContext; sync?: StandbySyncState; childrenBranches?: DeviceBranch[] }) {
   const description = useId();
   const { selected, view } = ctx;
   const role = nodeRole(d, view);
   const seen = d.status === "offline" && d.lastSeenAt && t("最后在线 ", "Last online ") + deviceTime(d.lastSeenAt, true);
   const subtitle = role || seen || systemName(d) || t("设备", "Device");
-  const link = routeLabel(d, view);
+  const link = routeLabel(d, view, childrenBranches);
   return (
     <div role="listitem" aria-label={d.name} className="kulo-topology-node" data-selected={selected === d} data-state={d.status}>
       {glyph(d, 26)}
@@ -337,17 +356,23 @@ function Branches({ nodes, ctx }: { nodes: DeviceBranch[]; ctx: TreeContext }) {
   return <div className="kulo-topology-branches">
     {nodes.map(({ device, children }) => {
       const sync = standbySyncState(device, ctx.view);
+      const baseRoute = routeBaseLabel(device, ctx.view);
+      const ipFam = edgeIpFamily(device, ctx.view, children);
+      const ipLabel = ipFamilyLabel(ipFam);
       return (
         <div key={device.id} className="kulo-topology-branch" data-active={ctx.path.includes(device)} data-sync={sync}
           data-connected={device.status === "online" && !ctx.view.hubError && ctx.view.enabled}>
           <div className="kulo-topology-edge" aria-hidden="true">
-            <span>{routeLabel(device, ctx.view)}</span>
+            <span className="kulo-topology-edge-label">
+              <span>{baseRoute}</span>
+              {ipLabel && <span className="kulo-topology-ip-badge" data-family={ipFam}>{ipLabel}</span>}
+            </span>
             {sync && <span className="kulo-topology-sync">
               <KuloIcon name={sync === "synced" ? "check-circle" : sync === "error" ? "error" : "refresh"} size={14} />
               {syncLabel(sync)}
             </span>}
           </div>
-          <DeviceNode device={device} ctx={ctx} sync={sync} />
+          <DeviceNode device={device} ctx={ctx} sync={sync} childrenBranches={children} />
           {children.length > 0 && <Branches nodes={children} ctx={ctx} />}
         </div>
       );

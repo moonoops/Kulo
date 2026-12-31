@@ -60,7 +60,8 @@ describe("specialist authority derives from the stored direct identity", () => {
     expect((await ws.listAgents()).map(a => a.id)).toEqual(["kulo", "orchestrator", "evolver"]);
     const before = await harness.snapshot(KuloStateDoc, BG);
     expect(Object.keys(before!.topics!)).toHaveLength(3);
-    const draft = { ...before!.workspaceAgents!.evolver!, enabled: false };
+    expect(before!.workspaceAgents!.evolver).toMatchObject({ enabled: false, avatar: "programmer" });
+    const draft = { ...before!.workspaceAgents!.evolver!, enabled: true };
     const notify = ws.onSystemAgentChange = vi.fn(async () => {});
     ws.onSystemAgentUpdate = async () => { throw new Error("fixture grant failure"); };
     await expect(ws.saveAgent(draft)).rejects.toThrow("fixture grant failure");
@@ -68,7 +69,7 @@ describe("specialist authority derives from the stored direct identity", () => {
     expect(await harness.snapshot(KuloStateDoc, BG)).toEqual(before);
     ws.onSystemAgentUpdate = undefined;
     const saved = await ws.saveAgent(draft);
-    expect(saved).toMatchObject({ enabled: false, bindingRevision: 2 });
+    expect(saved).toMatchObject({ enabled: true, bindingRevision: 2 });
     expect(notify).toHaveBeenCalledTimes(1);
     await expect(ws.saveAgent(draft)).rejects.toMatchObject({ code: "collaboration_changed" });
     await ws.ensureSystemAgents();

@@ -133,6 +133,8 @@ describe("controlled connection access", () => {
   });
   it("identifies the stored speaker independently of labels, specialist-like prompts, chat mode and transport", async () => {
     const f = await fixture();
+    const evolver = (await f.hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+    await f.hub.collaboration.saveAgent({ ...evolver, enabled: true });
     const dsh = await saveFixtureMember(f.hub, "Delegate", "dsh");
     for (const id of ["kulo", "orchestrator"]) {
       expect((await f.list(id)).connections.map(r => r.id)).toContain(f.hidden.id);

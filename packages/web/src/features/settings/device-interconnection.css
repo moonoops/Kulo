@@ -19,7 +19,7 @@
   --plot-bg: color-mix(in oklab, var(--surface) 82%, var(--background));
   --link: color-mix(in oklab, var(--foreground) 60%, var(--surface));
   --highlight: color-mix(in oklab, var(--accent) 62%, var(--foreground));
-  --edge-width: clamp(124px, 13cqi, 158px);
+  --edge-width: clamp(132px, 14cqi, 174px);
   --row-gap: clamp(20px, 2.2cqi, 32px);
   --joint: 20px;
   display: grid;
@@ -63,7 +63,44 @@
   line-height: var(--kulo-leading-caption);
 }
 .kulo-topology-edge > span { position: relative; z-index: 1; padding-inline: 5px; background: var(--plot-bg); text-align: center; }
+.kulo-topology-edge > .kulo-topology-edge-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  column-gap: var(--kulo-space-1);
+  row-gap: 2px;
+  max-width: 100%;
+  padding: 1px 5px;
+  border-radius: 6px;
+}
+.kulo-topology-ip-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 5px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in oklab, var(--foreground) 18%, var(--surface));
+  background: color-mix(in oklab, var(--foreground) 6%, var(--surface));
+  color: color-mix(in oklab, var(--foreground) 86%, var(--surface));
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.kulo-topology-ip-badge[data-family="ipv6"] {
+  border-color: color-mix(in oklab, var(--success) 38%, var(--surface));
+  background: color-mix(in oklab, var(--success) 13%, var(--surface));
+  color: color-mix(in oklab, var(--success) 72%, var(--foreground));
+}
 .kulo-topology-branch[data-active="true"] > .kulo-topology-edge { color: var(--highlight); }
+.kulo-topology-branch[data-active="true"] > .kulo-topology-edge .kulo-topology-ip-badge[data-family="ipv4"] {
+  border-color: color-mix(in oklab, var(--highlight) 42%, var(--surface));
+  background: color-mix(in oklab, var(--highlight) 11%, var(--surface));
+  color: var(--highlight);
+}
 .kulo-topology-branch[data-sync] > .kulo-topology-edge {
   display: grid;
   grid-template-rows: 1fr 1fr;
@@ -77,7 +114,7 @@
 [data-sync="synced"] > .kulo-topology-edge > .kulo-topology-sync { color: color-mix(in oklab, var(--success) 60%, var(--foreground)); }
 [data-sync="error"] > .kulo-topology-edge > .kulo-topology-sync { color: color-mix(in oklab, var(--danger) 75%, var(--foreground)); }
 .kulo-topology-branch .kulo-topology-branches { gap: 0; }
-.kulo-topology-branch .kulo-topology-branches .kulo-topology-edge { min-height: 42px; }
+.kulo-topology-branch .kulo-topology-branches .kulo-topology-edge { min-height: 42px; padding-block: 4px; }
 .kulo-topology-branch .kulo-topology-branches:has(> :nth-child(2)) { padding-inline-start: var(--kulo-space-4); }
 .kulo-topology-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke: var(--link); stroke-width: 1.25; }
 .kulo-topology-lines [data-active="true"] { stroke: var(--highlight); stroke-width: 1.75; }
@@ -131,6 +168,7 @@
 .kulo-device-specs dt { flex: none; color: var(--muted); }
 .kulo-device-specs dd { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; text-align: end; }
 .kulo-device-hops li { display: flex; position: relative; gap: var(--kulo-space-3); align-items: center; padding-block: var(--kulo-space-2); overflow-wrap: anywhere; }
+.kulo-device-hops li .kulo-topology-ip-badge { margin-inline-start: auto; }
 .kulo-device-hops li:not(:last-child)::after { content: ""; position: absolute; inset-inline-start: 10px; top: calc(50% + 12px); bottom: -6px; border-inline-start: 1px solid var(--muted); }
 .kulo-device-topology[data-single="true"] .kulo-topology-inspector { position: static; min-height: 0; }
 .kulo-device-topology[data-single="true"] .kulo-device-specs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: var(--kulo-space-8); }
@@ -172,6 +210,7 @@
   .kulo-topology-node { padding: var(--kulo-space-2); }
   .kulo-node-meta { flex-wrap: wrap; row-gap: 0; }
   .kulo-topology-edge > span { padding-inline: 2px; }
+  .kulo-topology-ip-badge { padding-inline: 4px; }
   .kulo-device-specs > div { flex-wrap: wrap; row-gap: 0; }
   .kulo-device-specs dd { margin-inline-start: auto; }
 }

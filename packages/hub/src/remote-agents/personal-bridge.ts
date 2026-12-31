@@ -5,18 +5,23 @@ import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-dur
 import * as P from "@kulo/protocol";
 import type { LocalConnectionVault } from "../connection-vault.js";
 import { KuloHttpError } from "../core/errors.js";
-import { hubFetch } from "../core/http-client.js";
 import { compact, isRecord } from "../core/validation.js";
 import { validateTargetUrl } from "../net-policy.js";
 import { cloneDurable } from "../ticket-card-view.js";
 import type { KuloUploadStore } from "../uploads.js";
 import {
-  buildAccountWebhookRequest, buildMcpDiscoverResult, buildMcpInitializeResult, deliverWebhookWithRetry,
+  buildMcpDiscoverResult, buildMcpInitializeResult, deliverWebhookWithRetry,
   deriveDeterministicSubscriptionId, findMatchingSubscriptionIdsForUnsubscribe, McpJsonRpcError,
   parseAndVerifyProviderWebhook, parseEventSubscribeInput, parseEventUnsubscribeInput,
   PERSONAL_BRIDGE_MCP_EVENTS_CATALOG, PersonalBridgeEventStateCache, PersonalBridgeInboxWaiter,
   verifySep3415CallbackEndpoint, type BridgeEventDeliveryPayloadInput,
 } from "./personal-bridge-events.js";
+import {
+  applyAccountOutboundPatch,
+  buildBridgeAccountView,
+  deliverAccountWebhookOutbound,
+  deliverMuseSdkOutbound,
+} from "./personal-bridge-outbound.js";
 import {
   decodeSignedArtifactToken, encodeSignedArtifactToken, PERSONAL_BRIDGE_CORE_MCP_TOOLS as MCP_TOOLS,
   safeEqualHex, sha256Hex, signStandardWebhook, verifyHmacSha256Signature,
@@ -44,6 +49,9 @@ export interface StoredBridgeAccount {
   tokenSha256: string;
   tokenVaultRef: string;
   webhookVaultRef?: string;
+  museSdkVaultRef?: string;
+  lastWebhookDeliveredAt?: number;
+  lastWebhookError?: string;
   privacyTier: P.RemoteAgentPrivacyTier;
   createdAt: number;
   updatedAt: number;
@@ -179,36 +187,7 @@ export class PersonalBridgeManager {
     const accounts: P.PersonalBridgeAccountView[] = await Promise.all(
       Object.values(doc?.accounts ?? {})
         .sort((a, b) => a.accountId.localeCompare(b.accountId))
-        .map(async (a) => {
-          const accSubs = subscriptions.filter((s) => s.active && s.accountId === a.accountId && (!s.expiresAt || s.expiresAt > now));
-          const hasEventSubscription = accSubs.length > 0;
-          const wh = a.webhookVaultRef && this.#o.vault ? await this.#o.vault.get(a.webhookVaultRef).catch(() => undefined) : undefined;
-          const webhookUrl = wh?.url?.trim() || undefined;
-          const hasWebhook = Boolean(webhookUrl || a.webhookVaultRef);
-          const deliveryMode: P.PersonalBridgeAccountView["deliveryMode"] = hasEventSubscription
-            ? "push_events"
-            : hasWebhook ? "push_webhook" : "poll";
-          const lastPushAt = accSubs.reduce<number | undefined>((max, s) => (
-            s.lastDeliveredAt && (!max || s.lastDeliveredAt > max) ? s.lastDeliveredAt : max
-          ), undefined);
-          const lastPushError = accSubs.find((s) => s.lastError)?.lastError;
-          return compact({
-            accountId: a.accountId,
-            agentKind: a.agentKind,
-            label: a.label,
-            enabled: a.enabled,
-            hasToken: Boolean(a.tokenSha256),
-            hasWebhook,
-            webhookUrl,
-            hasEventSubscription,
-            deliveryMode,
-            lastPushAt,
-            lastPushError,
-            privacyTier: a.privacyTier,
-            createdAt: a.createdAt,
-            updatedAt: a.updatedAt,
-          });
-        }),
+        .map((a) => buildBridgeAccountView(a, subscriptions, now, this.#o.vault)),
     );
     return { ingress, accounts, subscriptions };
   }
@@ -222,6 +201,10 @@ export class PersonalBridgeManager {
     webhookUrl?: string;
     webhookSecret?: string;
     clearWebhook?: boolean;
+    musePairingJson?: string;
+    museSdkToken?: string;
+    museSessionId?: string;
+    clearMuseSdk?: boolean;
     rotateToken?: boolean;
   }, ctx: Context = BG): Promise<{ account: P.PersonalBridgeAccountView; bearerToken?: string }> {
     const accountId = input.accountId.trim();
@@ -241,26 +224,21 @@ export class PersonalBridgeManager {
       this.#o.rememberSecrets?.([bearerToken]);
       if (this.#o.vault) await this.#o.vault.set(tokenVaultRef, { token: bearerToken });
     }
-    let webhookVaultRef = existing?.webhookVaultRef;
-    if (input.clearWebhook) {
-      if (webhookVaultRef && this.#o.vault) await this.#o.vault.delete(webhookVaultRef).catch(() => undefined);
-      webhookVaultRef = undefined;
-    } else if (input.webhookUrl !== undefined || input.webhookSecret !== undefined) {
-      const cleanUrl = input.webhookUrl?.trim();
-      if (cleanUrl) validateTargetUrl(cleanUrl, remoteUrlPolicy(this.#o.allowPrivateNetwork));
-      webhookVaultRef = `${REMOTE_BRIDGE_VAULT_PREFIX}webhook:${accountId}`;
-      const prev = this.#o.vault ? await this.#o.vault.get(webhookVaultRef) : undefined;
-      const nextUrl = input.webhookUrl !== undefined ? (cleanUrl || undefined) : prev?.url;
-      const sameOrigin = Boolean(nextUrl && prev?.url && URL.parse(nextUrl)?.origin === URL.parse(prev.url)?.origin);
-      const merged = compact({ url: nextUrl, signingSecret: input.webhookSecret?.trim() || (sameOrigin ? prev?.signingSecret : undefined) });
-      if (!merged.url) {
-        if (this.#o.vault) await this.#o.vault.delete(webhookVaultRef).catch(() => undefined);
-        webhookVaultRef = undefined;
-      } else {
-        if (merged.signingSecret) this.#o.rememberSecrets?.([merged.signingSecret]);
-        if (this.#o.vault) await this.#o.vault.set(webhookVaultRef, merged);
-      }
-    }
+    const outbound = await applyAccountOutboundPatch({
+      accountId,
+      agentKind: input.agentKind,
+      existing,
+      webhookUrl: input.webhookUrl,
+      webhookSecret: input.webhookSecret,
+      clearWebhook: input.clearWebhook,
+      musePairingJson: input.musePairingJson,
+      museSdkToken: input.museSdkToken,
+      museSessionId: input.museSessionId,
+      clearMuseSdk: input.clearMuseSdk,
+      vault: this.#o.vault,
+      allowPrivateNetwork: this.#o.allowPrivateNetwork,
+      rememberSecrets: this.#o.rememberSecrets,
+    });
     const now = this.#now();
     const record: StoredBridgeAccount = compact({
       accountId,
@@ -269,7 +247,10 @@ export class PersonalBridgeManager {
       enabled: input.enabled ?? existing?.enabled ?? true,
       tokenSha256,
       tokenVaultRef,
-      webhookVaultRef,
+      webhookVaultRef: outbound.webhookVaultRef,
+      museSdkVaultRef: outbound.museSdkVaultRef,
+      lastWebhookDeliveredAt: outbound.lastWebhookDeliveredAt,
+      lastWebhookError: outbound.lastWebhookError,
       privacyTier: input.privacyTier ?? existing?.privacyTier ?? "public_safe",
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -279,17 +260,18 @@ export class PersonalBridgeManager {
       doc.accounts[accountId] = cloneDurable(record);
     }, ctx);
     return {
-      account: {
+      account: compact({
         accountId: record.accountId,
         agentKind: record.agentKind,
         label: record.label,
         enabled: record.enabled,
         hasToken: true,
         hasWebhook: Boolean(record.webhookVaultRef),
+        hasMuseSdk: record.museSdkVaultRef ? true : undefined,
         privacyTier: record.privacyTier,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
-      },
+      }),
       ...(bearerToken ? { bearerToken } : {}),
     };
   }
@@ -308,6 +290,7 @@ export class PersonalBridgeManager {
     if (this.#o.vault) {
       await this.#o.vault.delete(existing.tokenVaultRef).catch(() => undefined);
       if (existing.webhookVaultRef) await this.#o.vault.delete(existing.webhookVaultRef).catch(() => undefined);
+      if (existing.museSdkVaultRef) await this.#o.vault.delete(existing.museSdkVaultRef).catch(() => undefined);
     }
   }
 
@@ -384,6 +367,7 @@ export class PersonalBridgeManager {
     followUp?: string;
     privacyTier: P.RemoteAgentPrivacyTier;
     viaOfficialRelay?: boolean;
+    directSdkDelivery?: boolean;
     webhookRef?: string;
     attachments?: readonly P.ExternalAgentInputAttachment[];
     eventType?: P.McpBridgeEventType;
@@ -391,8 +375,8 @@ export class PersonalBridgeManager {
     messageId?: string;
   }, ctx: Context = BG): Promise<P.PersonalBridgeTaskEnvelope> {
     assertRemotePrivacyGuard({
-      privacyTier: input.privacyTier,
-      viaOfficialRelay: input.viaOfficialRelay,
+      privacyTier: input.viaOfficialRelay ? "public_safe" : input.privacyTier,
+      viaOfficialRelay: Boolean(input.viaOfficialRelay && !input.directSdkDelivery),
       texts: [input.title, input.goal, input.scope, input.acceptance, input.contextSummary, input.followUp],
       attachments: input.attachments,
       isKnownSecret: this.#o.isKnownSecret,
@@ -511,32 +495,61 @@ export class PersonalBridgeManager {
       }, ctx));
     }
 
+    const recordPushOutcome = async (outcome: { ok: true } | { ok: false; error: string }) => {
+      await this.#o.harness.commit(async (tx) => {
+        const acc = (await tx.doc(PersonalBridgeDoc)).accounts[envelope.accountId];
+        if (!acc) return;
+        if (outcome.ok) { acc.lastWebhookDeliveredAt = this.#now(); delete acc.lastWebhookError; }
+        else acc.lastWebhookError = outcome.error;
+      }, ctx);
+      this.#o.chatHooks?.onSubscriptionsChanged?.(envelope.accountId);
+    };
+
+    if (
+      account?.agentKind === "muse"
+      && account.museSdkVaultRef
+      && this.#o.vault
+      && (eventType === "message.received" || eventType === "task.available" || eventType === "task.follow_up")
+    ) {
+      deliveries.push((async () => {
+        const outcome = await deliverMuseSdkOutbound({
+          envelope,
+          museSdkVaultRef: account.museSdkVaultRef!,
+          vault: this.#o.vault!,
+          uploads: this.#o.uploads,
+          baseFetch: this.#o.baseFetch,
+          allowPrivateNetwork: this.#o.allowPrivateNetwork,
+          redact: this.#o.redact,
+          rememberSecrets: this.#o.rememberSecrets,
+        });
+        await recordPushOutcome(outcome);
+        if (outcome.ok) {
+          await this.#o.chatHooks?.onTaskEvent?.({
+            accountId: envelope.accountId,
+            botLabel: account.label,
+            taskId: envelope.taskId,
+            status: "delivered",
+          });
+        }
+      })());
+    }
+
     const webhookRef = explicitWebhookRef?.trim() || account?.webhookVaultRef;
     if (webhookRef && this.#o.vault) {
       deliveries.push((async () => {
-        const wh = await this.#o.vault!.get(webhookRef);
-        if (!wh?.url) return;
-        const { headers, body } = buildAccountWebhookRequest({
+        const outcome = await deliverAccountWebhookOutbound({
+          envelope,
           eventType,
-          taskId: envelope.taskId,
-          runId: envelope.runId,
-          accountId: envelope.accountId,
-          agentKind: envelope.agentKind,
-          title: envelope.title,
-          text: envelope.goal,
+          webhookRef,
           messageId: opts?.messageId,
           mcpUrl,
-          now,
-        }, wh.signingSecret);
-        await hubFetch(wh.url, {
-          method: "POST",
-          headers,
-          body,
-          timeoutMs: 12_000,
+          vault: this.#o.vault!,
+          now: () => this.#now(),
           baseFetch: this.#o.baseFetch,
-          policy: remoteUrlPolicy(this.#o.allowPrivateNetwork),
+          allowPrivateNetwork: this.#o.allowPrivateNetwork,
           redact: this.#o.redact,
-        }).catch(() => undefined);
+        });
+        if (outcome) await recordPushOutcome(outcome);
       })());
     }
     if (deliveries.length) await Promise.allSettled(deliveries);
@@ -606,7 +619,11 @@ export class PersonalBridgeManager {
       }
       if (body.method === "notifications/initialized" || body.method === "ping") return ok({});
       if (body.method === "tools/list") {
-        return ok({ tools: [...MCP_TOOLS, ...(this.#o.chatHooks?.extraTools ?? [])] });
+        const allTools = [...MCP_TOOLS, ...(this.#o.chatHooks?.extraTools ?? [])];
+        const tools = P.isPersonalBotReceiveOnlyKind(account.agentKind)
+          ? allTools.filter((t) => t.name === "sync_bot_profile" || t.name === "post_message")
+          : allTools;
+        return ok({ tools });
       }
       if (body.method === "events/subscribe") return ok(await this.#mcpSubscribe(account, params, ctx));
       if (body.method === "events/unsubscribe") return ok(await this.#mcpUnsubscribe(account, params, ctx));

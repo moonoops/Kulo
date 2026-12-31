@@ -63,6 +63,9 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     targetDeviceId?: string;
     captureSeenSpeech?: () => number[];
     onSideQuestionSubmit?: (q: string) => Promise<boolean> | boolean;
+    canLoadHistory?: boolean;
+    historyCursor?: number;
+    onLoadEarlier?: (loadOpts?: { beforeCommit?: () => void }) => Promise<void> | void;
   } = {}) {
     const enqueued: Array<{ envelope: ClientToHubMessage; metadata?: unknown }> = [];
     const discarded: string[] = [];
@@ -87,6 +90,9 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     const retryQueuedWs = vi.fn();
     const sendWsWithAck = vi.fn(async (_input: ClientToHubMessage) => ({}));
     const waitForQueuedAck = vi.fn(async () => ({}));
+    const loadEarlierMessages = vi.fn(async (loadOpts?: { beforeCommit?: () => void }) => {
+      await opts.onLoadEarlier?.(loadOpts);
+    });
     const enqueueWs = vi.fn(async (envelope: ClientToHubMessage, metadata?: unknown) => {
       enqueued.push({ envelope, metadata });
       return {
@@ -143,7 +149,8 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         messages, assistantItems, tickets: [],
         newMessageIds: new Set<number>(),
         conversationLoaded,
-        canLoadHistory: false,
+        canLoadHistory: opts.canLoadHistory ?? false,
+        historyCursor: opts.historyCursor,
         historyLoading: false,
         showProcess: false,
         live,
@@ -158,7 +165,8 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         removeAcceptedWs: vi.fn(async () => {}),
         discardFailedWs,
         sendWsWithAck,
-        loadEarlierMessages: vi.fn(async () => {}),
+        loadEarlierMessages,
+        acceptPage: () => true,
       } as unknown as HubConnection;
 
       const conv = useConversationState(
@@ -288,6 +296,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       sendWsWithAck,
       discarded,
       discardFailedWs,
+      loadEarlierMessages,
       textarea,
       typeText,
       pressEnter,
@@ -520,6 +529,86 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     height += 80;
     resize();
     expect(scroll.scrollTop).toBe(200);
+  });
+
+  it("auto-loads earlier messages on scrolling near top in both live view and located history window", async () => {
+    let height = 2000, top = 1200;
+    let h!: Awaited<ReturnType<typeof mountWorkbench>>;
+    h = await mountWorkbench({
+      renderMessages: true,
+      canLoadHistory: true,
+      historyCursor: 20,
+      onLoadEarlier: async (loadOpts) => {
+        loadOpts?.beforeCommit?.();
+        height = 3100;
+        await h.setMessages([
+          { id: 10, role: "user", text: "更早的提问" },
+          { id: 20, role: "user", text: "最近的提问" },
+        ]);
+      },
+    });
+    await h.setMessages([{ id: 20, role: "user", text: "最近的提问" }]);
+    const scroll = document.querySelector<HTMLElement>(".mc-chat-scroll")!;
+    Object.defineProperties(scroll, {
+      scrollHeight: { get: () => height, configurable: true },
+      clientHeight: { value: 800, configurable: true },
+      scrollTop: { get: () => top, set: (v: number) => { top = v; }, configurable: true },
+    });
+
+    // At the bottom of an overflowing chat, nothing is fetched yet.
+    await act(async () => h.getConv().onScroll());
+    expect(h.loadEarlierMessages).not.toHaveBeenCalled();
+
+    // Scrolling near the top triggers automatic history loading and preserves scroll offset.
+    top = 120;
+    await act(async () => {
+      h.getConv().onScroll();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(h.loadEarlierMessages).toHaveBeenCalledTimes(1);
+    expect(top).toBe(1220);
+
+    // Located history window mode also auto-loads older pages on scroll and clears hasMore when exhausted.
+    const prevScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    try {
+      const winSpy = vi.spyOn(kuloRest, "getTopicMessageWindow").mockResolvedValue({
+        topicId: "root", conversationId: 1, messageId: 50,
+        messages: [{ id: 50, role: "user", text: "定位消息" }],
+        beforeEntryId: 50, hasMore: true,
+      });
+      const histSpy = vi.spyOn(kuloRest, "getTopicHistory").mockResolvedValue({
+        conversationId: 1,
+        messages: [{ id: 40, role: "user", text: "窗口更早消息" }],
+        hasMore: false,
+      });
+      top = 600;
+      await act(async () => {
+        h.getConv().navigate({ topicId: "root", messageId: 50 });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Wait for nav.jump's scrollIntoView rAF and the follow-up chatNavRef release rAF.
+      await act(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))));
+      });
+      expect(winSpy).toHaveBeenCalledWith("root", 50, expect.any(AbortSignal));
+      expect(h.getConv().canLoadHistory).toBe(true);
+      expect(histSpy).not.toHaveBeenCalled();
+
+      top = 60;
+      await act(async () => {
+        h.getConv().onScroll();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(histSpy).toHaveBeenCalledWith("root", 50);
+      expect(h.getConv().messages.map((m) => m.id)).toEqual([40, 50]);
+      expect(h.getConv().canLoadHistory).toBe(false);
+    } finally {
+      Element.prototype.scrollIntoView = prevScrollIntoView;
+    }
   });
 
   it("centers a newly created conversation while awaiting its first snapshot only", async () => {

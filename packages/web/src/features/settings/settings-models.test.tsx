@@ -55,9 +55,11 @@ describe("available and added models panes", () => {
     const tts = aml.buildManualModelConfig("gpt-4o-mini-tts", "tts", "openai-completions");
     const fish = aml.buildManualModelConfig("s3-pro-free", "tts", "openai-completions", "fish-audio");
     const live = aml.buildManualModelConfig("gemini-4-live", "live", "google-generative-ai", "google");
+    const minicpm = aml.buildManualModelConfig("MiniCPM-o-5.5", "live", "openai-completions", "modelbest-cn");
     mo(tts, { purpose: "tts", protocolAdapter: "openai-speech" });
     mo(fish, { purpose: "tts", protocolAdapter: "fish-tts", voices: ["default"] });
     mo(live, { purpose: "live", protocolAdapter: "gemini-live" });
+    mo(minicpm, { purpose: "live", protocolAdapter: "minicpmo-realtime", voices: ["zh", "en"] });
 
     const added = ssr(
       <aml.AddedModelsPane

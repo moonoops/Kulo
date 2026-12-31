@@ -178,11 +178,11 @@ export class WorkspaceCollaboration {
         const assistant = id === "orchestrator" ? legacyOrchestratorAssistant : undefined;
         if (assistant?.mainBrain) invalid("旧版后台设置不能指定外部客户端。");
         const scope: P.TopicCollaboration = {
-          kind: "direct", members: [id], enabled: true, avatar: defaults.avatar, revision: 1,
+          kind: "direct", members: [id], enabled: defaults.enabled, avatar: defaults.avatar, revision: 1,
         };
         const direct = await this.#create(tx, st, name, scope, assistant ?? memberAssistant(st, scope, id, cfg));
         agents[id] = compact({
-          id, systemRole: id, enabled: true, bindingRevision: 1, name, avatar: defaults.avatar,
+          id, systemRole: id, enabled: defaults.enabled, bindingRevision: 1, name, avatar: defaults.avatar,
           topicId: direct.id, revision: 1, assistant, instructions: "", memory: "",
         });
       }

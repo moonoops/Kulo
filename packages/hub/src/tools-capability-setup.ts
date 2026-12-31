@@ -462,7 +462,7 @@ export function createSkillToolsExtension(opts: SkillToolsOptions) {
       defineJsonTool({
         name: "kulo_skill_read", replay: "safe",
         description: "Read a Skill's `SKILL.md` (default) or bundled reference resource within the current Agent's audience and eligibility.",
-        parameters: toolObj({ id: reqStr(), resource: optStr(), version: optStr() }),
+        parameters: toolObj({ id: reqStr("Exact Skill id from the catalog."), resource: optStr("Relative path in the Skill."), version: optStr() }),
       execute: async (args, api, ctx) => {
         const audience = await opts.audience(api), rt = await skillRuntime(opts, audience, args.id, api, ctx), res = args.resource ?? "SKILL.md";
         const mount = audience === "worker" ? ["kulo_skill_materialize"] : audience === "chat" && args.id === "diagram-design" ? ["kulo_ui_diagram"] : [];

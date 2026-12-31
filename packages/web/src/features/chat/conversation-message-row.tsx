@@ -259,7 +259,7 @@ export interface ConversationMessageRowProps extends RowSharedProps {
   avatarFollow?: RefCallback<HTMLDivElement>; avatarFrom?: "thinking" | "speaking";
 }
 
-const isVisibleRow = (item: ChatViewItem, showProcess: boolean): boolean => {
+export const isVisibleMessageRow = (item: ChatViewItem, showProcess: boolean): boolean => {
   if (isSkipped(item.role)) return false;
   if (item.role === "user") return isConversationTurn(item);
   if (item.role === "system_note") return true;
@@ -459,8 +459,8 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
   const liveSince = useMemo(() => hasStandaloneLive ? Date.now() : undefined,
     [tid, hasStandaloneLive, live.workspaceTurnId, live.author?.id]);
   const groupMeta = useMemo(() => {
-    const visible = responseMessages.filter((item) => isVisibleRow(item, proc));
-    const pending = pendingMessages.filter((item) => isVisibleRow(item, proc));
+    const visible = responseMessages.filter((item) => isVisibleMessageRow(item, proc));
+    const pending = pendingMessages.filter((item) => isVisibleMessageRow(item, proc));
     const speakers: (BubbleSpeaker | null)[] = [];
     const positions = new Map<ChatViewItem, number>();
     let updateIndex = 0;

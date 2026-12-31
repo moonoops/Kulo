@@ -34,3 +34,17 @@ span.kulo-voice-call-topic { min-height: var(--kulo-control-height-compact); pad
 :root[data-reduce-motion="true"] .kulo-voice-call-pending-ring { animation: none; border-style: dashed; border-color: color-mix(in oklab, var(--foreground) 55%, transparent); }
 .kulo-voice-transcript-expanded { display: flex; align-items: flex-end; flex-direction: column; max-width: min(440px, 100%); padding: var(--kulo-space-2) 0; }
 .kulo-voice-transcript-expanded > p { margin: 0; font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.kulo-voice-picker-trigger { font-weight: 400; }
+.kulo-voice-picker-list { @apply scrollbar; height: 288px; overflow-y: auto; }
+.kulo-voice-picker-custom { min-height: 288px; }
+.kulo-voice-picker-row { display: flex; align-items: center; gap: var(--kulo-space-2); padding-inline-end: var(--kulo-space-2); border-bottom: 1px solid var(--separator); }
+.kulo-voice-picker-row:last-child { border-bottom: 0; }
+.kulo-voice-picker-select {
+  display: flex; flex: 1; min-width: 0; align-items: center; justify-content: space-between; gap: var(--kulo-space-2);
+  padding: var(--kulo-space-2) var(--kulo-space-3); text-align: start; background: transparent; border: 0; color: var(--foreground); cursor: pointer;
+}
+.kulo-voice-picker-select:hover { background: color-mix(in oklab, var(--foreground) 5%, transparent); }
+.kulo-voice-picker-select:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.kulo-voice-picker-info { display: flex; min-width: 0; flex-direction: column; }
+.kulo-voice-picker-name { font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kulo-voice-picker-meta { font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

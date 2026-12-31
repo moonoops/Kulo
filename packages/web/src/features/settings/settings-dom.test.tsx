@@ -916,4 +916,70 @@ describe("MemorySettingsPanel DOM", () => {
     expect(plainEv.defaultPrevented).toBe(true);
   });
 
+  it("supports independent public relay and voice edge toggles on remote devices and excludes voice-edge-only nodes from invitations", async () => {
+    const { deviceInvitationAddresses } = await import("./device-api");
+    const remote = { ...relay, voiceEdgeCapable: true };
+    const view = devices([primary, remote]);
+
+    // 1. Enable ONLY voice edge (allowRelay=false, allowVoiceEdge=true)
+    const reqs1 = mockHttp({ [paUrl("relay")]: view });
+    await mount(<PublicAccessModal device={remote} view={view} onClose={vi.fn()} onSaved={vi.fn()} />);
+    await toggleSwitch("启用音视频中继");
+    await submitForm("保存");
+    eq(reqs1[0]?.body, { enabled: true, port: 7790, allowRelay: false, allowVoiceEdge: true });
+    await unmount();
+
+    // 2. Enable BOTH public relay + voice edge
+    const reqs2 = mockHttp({ [paUrl("relay")]: view });
+    await mount(<PublicAccessModal device={remote} view={view} onClose={vi.fn()} onSaved={vi.fn()} />);
+    await toggleSwitch("启用公网中继");
+    await toggleSwitch("启用音视频中继");
+    await submitForm("保存");
+    eq(reqs2[0]?.body, { enabled: true, port: 7790, allowRelay: true, allowVoiceEdge: true });
+    await unmount();
+
+    // 3. Disable BOTH from a dual-enabled saved state -> enabled=false, both false
+    const dualSaved = { ...remote, publicAccess: { enabled: true, port: 7790, allowRelay: true, allowVoiceEdge: true }, publicAccessStatus: { state: "ready" as const } };
+    const reqs3 = mockHttp({ [paUrl("relay")]: view });
+    await mount(<PublicAccessModal device={dualSaved} view={devices([primary, dualSaved])} onClose={vi.fn()} onSaved={vi.fn()} />);
+    expect(statusTxt()).toBe("公网 + 音视频中继");
+    await toggleSwitch("启用公网中继");
+    await toggleSwitch("启用音视频中继");
+    await submitForm("保存");
+    eq(reqs3[0]?.body, { enabled: false, port: 7790, allowRelay: false, allowVoiceEdge: false });
+    await unmount();
+
+    // 4. Voice-edge-only remote device must not appear as a general relay invitation address
+    const voiceOnly = {
+      ...remote,
+      publicAccess: { enabled: true, port: 7790, allowRelay: false, allowVoiceEdge: true },
+      publicAccessStatus: { state: "ready" as const, effectiveOrigin: relayUrl },
+    };
+    expect(deviceInvitationAddresses(devices([primary, voiceOnly])).some((a) => a.url === relayUrl)).toBe(false);
+
+    // 5. Primary Hub with autoIpv6 default-on shows switch ON, supports Re-check, sanitizes raw EHOSTUNREACH calmly, and persists opt-out cleanly.
+    const autoHub = {
+      ...primary,
+      publicAccess: undefined,
+      publicAccessStatus: {
+        state: "unreachable" as const,
+        autoIpv6: true,
+        effectiveOrigin: "https://[3fff:1:2:3::1]:7790",
+        detectedPublicIps: ["3fff:1:2:3::1"],
+        error: "connect EHOSTUNREACH 3fff:1:2:3::1:7790 - Local (:::0)",
+      },
+    };
+    const autoView = devices([autoHub], { currentDeviceId: autoHub.id });
+    const reqsAuto = mockHttp({ [paUrl("host")]: autoView });
+    await mount(<PublicAccessModal device={autoHub} view={autoView} onClose={vi.fn()} onSaved={vi.fn()} />);
+    expect(statusTxt()).toBe("IPv6 暂不可达");
+    expect(named("重新检测").hasAttribute("disabled")).toBe(false);
+    expect(document.body.textContent).not.toContain("EHOSTUNREACH");
+    expect(document.body.textContent).toContain("路由器防火墙或 IPv6 入站策略");
+    await toggleSwitch("启用公网直连");
+    await submitForm("保存");
+    eq(reqsAuto[0]?.body, { enabled: false, port: 7790, allowRelay: false });
+    await unmount();
+  });
+
 });

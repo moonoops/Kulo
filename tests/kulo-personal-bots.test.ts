@@ -43,7 +43,7 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     });
     expect(ingressRes.status).toBe(200);
 
-    // 1. One-step connect for Gemini Agent
+    // 1. One-step connect for Gemini Agent (receive-only)
     const connectRes = await fetch(`${base}/api/remote-agents/bots/connect`, {
       method: "POST",
       headers: ownerHeaders,
@@ -51,12 +51,14 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     });
     expect(connectRes.status).toBe(200);
     const connectedBody = (await connectRes.json()) as {
-      bot: { accountId: string; agentKind: string; displayName: string; mcpUrl: string };
-      guide: { accountId: string; mcpUrl: string; oauthReady: boolean };
+      bot: { accountId: string; agentKind: string; displayName: string; mcpUrl: string; deliveryMode?: string };
+      guide: { accountId: string; mcpUrl: string; oauthReady: boolean; wakeupPrompt?: string };
     };
     expect(connectedBody.bot.accountId).toBe("gemini-agent");
     expect(connectedBody.bot.displayName).toBe("Gemini Agent");
+    expect(connectedBody.bot.deliveryMode).toBe("receive_only");
     expect(connectedBody.guide.oauthReady).toBe(true);
+    expect(connectedBody.guide.wakeupPrompt).toBeUndefined();
     const mcpUrl = connectedBody.guide.mcpUrl;
     expect(mcpUrl).toBe(`${base}/_bridge/personal/a/gemini-agent/mcp`);
 
@@ -304,7 +306,7 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
 
     const toolsRes = await mcpCall("tools/list");
     const toolNames = (toolsRes.result?.tools ?? []).map((x) => x.name);
-    expect(toolNames).toEqual(expect.arrayContaining(["poll_my_tasks", "sync_bot_profile", "post_message", "poll_messages"]));
+    expect(toolNames).toEqual(["sync_bot_profile", "post_message"]);
 
     await mcpCall("tools/call", {
       name: "sync_bot_profile",
@@ -323,42 +325,38 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
       },
     });
 
-    // Verify synced bot name, bio, connected state, and unread count in Kulo API
+    // Verify synced bot name, bio, connected state, receive_only deliveryMode, and unread count in Kulo API
     const botsSnap = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
-      bots: Array<{ accountId: string; displayName: string; bio: string; connected: boolean; unreadCount: number }>;
+      bots: Array<{ accountId: string; displayName: string; bio: string; connected: boolean; unreadCount: number; deliveryMode?: string }>;
     };
     const synced = botsSnap.bots.find((b) => b.accountId === "gemini-agent")!;
     expect(synced.displayName).toBe("Spark 晨报助手");
     expect(synced.bio).toBe("每天 8 点汇总 Gmail 与日历重点");
     expect(synced.connected).toBe(true);
+    expect(synced.deliveryMode).toBe("receive_only");
     expect(synced.unreadCount).toBe(1);
 
-    // 7. User sends a message from Kulo -> Bot polls & replies -> User sees replied status
+    // 7. Receive-only Gemini Agent rejects outbound messages & outbound webhook config from Kulo
     const sendRes = await fetch(`${base}/api/remote-agents/bots/gemini-agent/messages`, {
       method: "POST",
       headers: ownerHeaders,
       body: JSON.stringify({ text: "帮我整理今天下午会议的资料" }),
     });
-    expect(sendRes.status).toBe(200);
-    const { message: userMsg } = (await sendRes.json()) as { message: { taskId: string; status: string } };
-    expect(userMsg.status).toBe("queued");
+    expect(sendRes.status).toBe(400);
+    expect(await sendRes.json()).toMatchObject({ code: "bridge_receive_only" });
 
-    const polled = await mcpCall("tools/call", { name: "poll_messages", arguments: {} });
-    const pending = polled.result?.structuredContent?.messages as Array<{ task_id: string; text: string }>;
-    expect(pending).toHaveLength(1);
-    expect(pending[0]!.text).toBe("帮我整理今天下午会议的资料");
-
-    await mcpCall("tools/call", {
-      name: "post_message",
-      arguments: { text: "已整理好下午 2 点评审会的议程和文档摘要。", reply_to_task_id: userMsg.taskId },
+    const hookRes = await fetch(`${base}/api/remote-agents/bots/gemini-agent`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ webhookUrl: `${base}/unused` }),
     });
+    expect(hookRes.status).toBe(400);
+    expect(await hookRes.json()).toMatchObject({ code: "bridge_receive_only" });
 
     const msgListRes = (await (await fetch(`${base}/api/remote-agents/bots/gemini-agent/messages`, { headers: ownerHeaders })).json()) as {
       messages: Array<{ direction: string; text: string; status: string }>;
     };
     expect(msgListRes.messages.map((m) => [m.direction, m.status])).toEqual([
-      ["bot", "replied"],
-      ["user", "replied"],
       ["bot", "replied"],
     ]);
 
@@ -381,6 +379,165 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
     });
     expect(afterDel.status).toBe(401);
+  });
+
+  it("supports Grok Bot live two-way messaging via official Standard Webhooks (with retry, push status, and MCP reply)", async () => {
+    const { base, ownerHeaders } = await startTestHub();
+
+    await fetch(`${base}/api/remote-agents/bridge/ingress`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({ mode: "custom_https", publicBaseUrl: base }),
+    });
+
+    const connectRes = await fetch(`${base}/api/remote-agents/bots/connect`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentKind: "grok-bot", displayName: "我的 Grok" }),
+    });
+    expect(connectRes.status).toBe(200);
+    const { bot, guide } = (await connectRes.json()) as {
+      bot: { accountId: string; mcpUrl: string; deliveryMode?: string };
+      guide: { bearerToken?: string; wakeupPrompt?: string };
+    };
+    expect(bot.accountId).toBe("grok-bot");
+    expect(guide.wakeupPrompt).toContain("Webhook");
+    expect(guide.wakeupPrompt).toContain("whsec_");
+    expect(guide.wakeupPrompt).not.toContain("每 5 分钟");
+
+    const rawKey = randomBytes(32);
+    const grokSecret = `whsec_${rawKey.toString("base64")}`;
+    let webhookMode: "flaky_once" | "unauthorized" = "flaky_once";
+    let attempts = 0;
+    const hits: Array<{ headers: http.IncomingHttpHeaders; body: string }> = [];
+    const grokServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        attempts += 1;
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (webhookMode === "unauthorized") {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_signature" }));
+          return;
+        }
+        if (attempts === 1) {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "temporary_gateway_error" }));
+          return;
+        }
+        hits.push({ headers: req.headers, body });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted: true }));
+      });
+    });
+    await new Promise<void>((resolve) => grokServer.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => new Promise<void>((resolve) => grokServer.close(() => resolve())));
+    const grokWebhookUrl = `http://127.0.0.1:${(grokServer.address() as AddressInfo).port}/grok/webhook`;
+
+    const patchRes = await fetch(`${base}/api/remote-agents/bots/grok-bot`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ webhookUrl: grokWebhookUrl, webhookSecret: grokSecret }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchText = await patchRes.text();
+    expect(patchText).not.toContain(grokSecret);
+    expect(JSON.parse(patchText)).toMatchObject({
+      hasWebhook: true,
+      webhookUrl: grokWebhookUrl,
+      deliveryMode: "push_webhook",
+    });
+
+    // Send a message from Kulo -> retries transient 502, verifies Standard Webhooks whsec_ HMAC signature
+    const sendRes = await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ text: "帮我查一下 X 上今天的 AI 热榜" }),
+    });
+    expect(sendRes.status).toBe(200);
+    const { message: userMsg } = (await sendRes.json()) as { message: { id: string; taskId: string; status: string } };
+    expect(userMsg.status).toBe("queued");
+
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline && hits.length < 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(attempts).toBe(2);
+    expect(hits).toHaveLength(1);
+    const hit = hits[0]!;
+    const whId = String(hit.headers["webhook-id"] ?? "");
+    const whTs = String(hit.headers["webhook-timestamp"] ?? "");
+    const expectedSig = `v1,${createHmac("sha256", rawKey).update(`${whId}.${whTs}.${hit.body}`, "utf8").digest("base64")}`;
+    expect(hit.headers["webhook-signature"]).toBe(expectedSig);
+    expect(JSON.parse(hit.body)).toMatchObject({
+      event: "message.received",
+      message_id: userMsg.id,
+      task_id: userMsg.taskId,
+      account_id: "grok-bot",
+      agent_kind: "grok-bot",
+      text: "帮我查一下 X 上今天的 AI 热榜",
+    });
+
+    // Push success records lastPushAt and keeps lastPushError absent
+    const snapOk = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
+      bots: Array<{ accountId: string; lastPushAt?: number; lastPushError?: string }>;
+    };
+    const grokOk = snapOk.bots.find((b) => b.accountId === "grok-bot")!;
+    expect(grokOk.lastPushAt).toBeGreaterThan(0);
+    expect(grokOk.lastPushError).toBeUndefined();
+
+    // Grok replies immediately over MCP post_message(reply_to_task_id)
+    const mcpReply = await fetch(bot.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${guide.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "post_message",
+          arguments: { text: "今天 X 上最热的是开源模型与多智能体评测。", reply_to_task_id: userMsg.taskId },
+        },
+      }),
+    });
+    expect(mcpReply.status).toBe(200);
+    const msgList = (await (await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, { headers: ownerHeaders })).json()) as {
+      messages: Array<{ direction: string; status: string; text: string }>;
+    };
+    expect(msgList.messages.map((m) => [m.direction, m.status])).toEqual([
+      ["user", "replied"],
+      ["bot", "replied"],
+    ]);
+
+    // Webhook 401 surfaces lastPushError without retrying, and updating secret clears it
+    webhookMode = "unauthorized";
+    const attemptsBeforeFail = attempts;
+    const send2 = await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ text: "第二次测试" }),
+    });
+    expect(send2.status).toBe(200);
+    const failDeadline = Date.now() + 3_000;
+    let recordedErr: string | undefined;
+    while (Date.now() < failDeadline && !recordedErr) {
+      await new Promise((r) => setTimeout(r, 25));
+      const snapFail = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
+        bots: Array<{ accountId: string; lastPushError?: string }>;
+      };
+      recordedErr = snapFail.bots.find((b) => b.accountId === "grok-bot")?.lastPushError;
+    }
+    expect(attempts).toBe(attemptsBeforeFail + 1);
+    expect(recordedErr).toContain("HTTP 401");
+
+    const fixSecret = await fetch(`${base}/api/remote-agents/bots/grok-bot`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ webhookSecret: `whsec_${randomBytes(32).toString("base64")}` }),
+    });
+    expect(fixSecret.status).toBe(200);
+    expect(((await fixSecret.json()) as { lastPushError?: string }).lastPushError).toBeUndefined();
   });
 
   it("supports multiple named Personal Bots, SEP-3415 MCP Events, outbound webhooks, ack_messages, and wait_for_message wakeup", async () => {

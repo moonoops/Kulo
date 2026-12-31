@@ -20,5 +20,6 @@ export function ModelMark({ kind, name = "" }: { kind?: ExternalAgentKind; name?
   if (/grok|^xai/.test(key)) return svg(<path d="M2 21 17 2h5L7 21zM3 5h5l13 16h-5z" />);
   if (/glm|zhipu/.test(key)) return svg(<><ellipse cx="12" cy="12" rx="10" ry="6" fill="none" stroke="currentColor" strokeWidth="2" transform="rotate(-24 12 12)" /><ellipse cx="12" cy="12" rx="10" ry="6" fill="none" stroke="#577bf1" strokeWidth="2.5" /></>);
   if (key.includes("minimax")) return svg(<path d="M2 17V9m4 5V6m4 12V5m4 14V8m4 10V6m4 11v-6" stroke="#ed4669" strokeWidth="3" strokeLinecap="round" />);
+  if (/modelbest|minicpm/.test(key)) return svg(<path d="M3 18V6l5.5 6.5L14 6v12M17 12a3.5 3.5 0 1 0 3.5-3.5" fill="none" stroke="#ff6b2c" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />);
   return <KuloIcon name={kind ? "terminal" : "token"} size={18} className="shrink-0 text-muted" />;
 }

@@ -27,7 +27,7 @@ const ADAPTERS: Record<Exclude<ModelPurpose, "chat">, ReadonlyArray<readonly [Mo
   image: [["openai-image", "OpenAI Images"], ["gemini-image", "Gemini Image"], ["vertex-image", "Vertex AI Images"]],
   tts: [["openai-speech", "OpenAI Speech"], ["minimax-t2a", "MiniMax T2A"], ["gemini-tts", "Gemini TTS"], ["fish-tts", "Fish Audio TTS"]],
   asr: [["openai-asr", "OpenAI Transcriptions"]],
-  live: [["openai-realtime", "OpenAI Realtime"], ["gemini-live", "Gemini Live"], ["vertex-live", "Vertex Live"]],
+  live: [["openai-realtime", "OpenAI Realtime"], ["gemini-live", "Gemini Live"], ["vertex-live", "Vertex Live"], ["minicpmo-realtime", "MiniCPM-o Realtime"]],
   embedding: [["openai-embedding", "OpenAI Embeddings"], ["gemini-embedding", "Gemini Embeddings"], ["vertex-embedding", "Vertex AI Embeddings"]],
   rerank: [["standard-rerank", "Standard Rerank (/rerank)"], ["dashscope-rerank", "DashScope Rerank"]],
 };

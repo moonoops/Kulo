@@ -429,6 +429,8 @@ describe("Kulo subconscious selection and consent", () => {
 
   it("never lets an effort-only edit change an already approved Evolver comparison", async () => {
     const { api, draft, hub, read } = await setup();
+    const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+    await hub.collaboration.saveAgent({ ...evolver, enabled: true });
     const models = new SpecialistModels(hub.harness, hub.ambientModel);
     expect((await api.post(save, await draft({ assistant: external(pi, "low"), consent: "grant" }))).status).toBe(200);
     const before = await models.resolveModels();

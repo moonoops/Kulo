@@ -23,6 +23,7 @@ import {
   replaySqliteDocRevisions, scrubBuiltinMemorySecrets, sqliteTableExists, withCheckedSqliteDb,
   type ScrubWatermarkOptions,
 } from "./scrub-watermark.js";
+import { correctPiInput, isPiInputRejection } from "./pi-tool-input-correction.js";
 import { CoordinatorEventEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
@@ -444,7 +445,10 @@ export function createCredentialRedactionExtension(
       }),
       hook(ToolTask, {
         beforeTool: (call) => ({ arguments: redactCredentialData(call.arguments, redact) as unknown as JsonObject }),
-        afterTool: (_call, res) => redactCredentialData(res, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret }),
+        afterTool: (call, res, api, ctx) => {
+          const sanitize = (result: typeof res) => redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret });
+          return isPiInputRejection(call, res) ? correctPiInput(call, res, api, ctx).then(sanitize) : sanitize(res);
+        },
       }),
       hook(CompactionTask, {
         beforeCompact: options.beforeCompact ?? createRedactedBeforeCompact({

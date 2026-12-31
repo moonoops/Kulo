@@ -13,7 +13,8 @@ import { useTopicAttachments } from "../../kulo-composer";
 import { describeLocalizedKuloError, describeReplyFailure } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
 import { mergeLocatedMessages, visibleMessageId, type ConversationDestination } from "../chat/conversation-files-button";
-import { mergeResponseMessages } from "../chat/conversation-message-row";
+import { isVisibleMessageRow, mergeResponseMessages } from "../chat/conversation-message-row";
+import { useEarlierMessages } from "../chat/use-earlier-messages";
 import type { RetryOf } from "../chat/reply-status";
 import { visibleSpeechIds } from "../chat/speech-segments";
 import { consolidateVoiceCallSummaries } from "../chat/voice-call-summary";
@@ -244,6 +245,11 @@ export function useConversationState(
   const [showToBottom, setShowToBottom] = useState(false);
 
   const navReq = useRef<AbortController | null>(null);
+  const navRef = useRef(nav);
+  navRef.current = nav;
+  const navJumpTokenRef = useRef(0);
+  const cancelEarlierRef = useRef(() => {});
+  const checkEarlierRef = useRef(() => {});
   const editRevRef = useRef(0), editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
   const chatNavRef = useRef(false), skipAnchorRef = useRef(false), nearBottomRef = useRef(true), scrollLatestRef = useRef(false);
   const rt = useRef({
@@ -257,6 +263,7 @@ export function useConversationState(
 
   const clearNav = useCallback((createdId?: string) => {
     navReq.current?.abort();
+    cancelEarlierRef.current();
     setNav({ loading: false, locating: false, createdId });
   }, []);
   const topicDrafts = useMemo(() => new TopicDraftStore({
@@ -285,7 +292,8 @@ export function useConversationState(
     return historyWin.messages.filter(m => !blocked.has(m.id)).map(m => recent.get(m.id) ?? m);
   }, [localTopics.selected, historyWin, hub.messages, hub.threadProjection?.tombstones]);
   const live: LiveStreamState = localTopics.selected ? { busy: false, activeTools: [], queuedCount: 0 } : hub.live;
-  const canLoadHistory = !localTopics.selected && (historyWin ? historyWin.hasMore : hub.canLoadHistory);
+  const canLoadHistory = !localTopics.selected && (historyWin ? Boolean(historyWin.hasMore && historyWin.beforeEntryId !== undefined) : hub.canLoadHistory);
+  const historyCursorKey = !canLoadHistory ? undefined : historyWin ? `win:${historyWin.beforeEntryId}` : `live:${hub.historyCursor ?? "more"}`;
   const selectTopic = useCallback((id: string, source?: "created") => {
     clearNav(source === "created" ? id : undefined);
     if (topicDrafts.isLocal(id)) topicDrafts.select(id);
@@ -440,6 +448,7 @@ export function useConversationState(
     chatNavRef.current = true;
     skipAnchorRef.current = true;
     if (j.assetId) window.dispatchEvent(new CustomEvent("kulo:reveal-file", { detail: { assetId: j.assetId, messageId: id } }));
+    const token = ++navJumpTokenRef.current;
     const frame = requestAnimationFrame(() => {
       sc?.querySelectorAll("[data-message-located]").forEach((el) => el.removeAttribute("data-message-located"));
       if (rt.current.timer) clearTimeout(rt.current.timer);
@@ -450,6 +459,11 @@ export function useConversationState(
       rt.current.timer = setTimeout(() => node.removeAttribute("data-message-located"), 2600);
       setShowToBottom(true);
       setNav((c) => ({ ...c, jump: undefined }));
+      requestAnimationFrame(() => {
+        if (navJumpTokenRef.current !== token) return;
+        chatNavRef.current = false;
+        checkEarlierRef.current();
+      });
     });
     return () => cancelAnimationFrame(frame);
   }, [nav.jump, activeId, mode, pid, timeline.transcript, respMsgs, scrollRef]);
@@ -544,6 +558,44 @@ export function useConversationState(
     setActionError(null);
     hub.clearError();
   };
+  const visibleMessageCount = useMemo(() => respMsgs.reduce((n, m) => n + (isVisibleMessageRow(m, hub.showProcess) ? 1 : 0), 0), [respMsgs, hub.showProcess]);
+  const sceneReady = entryReady || hub.offlineCacheLoaded || viewingHistory || messages.length > 0 || nav.createdId === activeId;
+  const earlier = useEarlierMessages({
+    scrollRef,
+    streamKey,
+    enabled: !mode && !pid && !localTopics.selected && (connected || hub.offlineCacheLoaded) && sceneReady,
+    connected: connected || hub.offlineCacheLoaded,
+    canLoadHistory,
+    loading: viewingHistory ? nav.loading : hub.historyLoading,
+    cursorKey: historyCursorKey,
+    visibleCount: visibleMessageCount,
+    firstMessageId: respMsgs[0]?.id,
+    suppressed: nav.locating || Boolean(nav.jump),
+    isSuppressed: () => chatNavRef.current || scrollLatestRef.current,
+    nearBottomRef,
+    fetchPage: async ({ beforeCommit }) => {
+      if (!viewingHistory) return hub.loadEarlierMessages({ beforeCommit });
+      const cur = navRef.current.win;
+      if (!cur || navRef.current.loading || cur.beforeEntryId === undefined) return;
+      const startScope = rt.current.scope;
+      setNav((c) => ({ ...c, loading: true }));
+      try {
+        const page = await kuloRest.getTopicHistory(cur.topicId, cur.beforeEntryId);
+        if (rt.current.scope !== startScope) return;
+        if (page.conversationId !== undefined && cur.conversationId !== undefined && page.conversationId !== cur.conversationId) return;
+        if (!hub.acceptPage(page, cur.topicId)) return;
+        const older = threadPageItems(page.messages, cur.beforeEntryId, cur.messages, hub.threadProjection?.tombstones ?? [], m => m.id);
+        beforeCommit();
+        setNav((c) => (c.win === cur ? { ...c, win: { ...cur, ...page, beforeEntryId: page.beforeEntryId, messages: mergeLocatedMessages(older, cur.messages) } } : c));
+      } finally {
+        setNav((c) => ({ ...c, loading: false }));
+      }
+    },
+    onManualError: toastErr("加载历史失败", "Could not load history"),
+  });
+  cancelEarlierRef.current = earlier.cancelPendingAnchor;
+  checkEarlierRef.current = () => earlier.onScrollCheck();
+
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
@@ -554,7 +606,9 @@ export function useConversationState(
     nearBottomRef.current = next.nearBottom;
     scrollLatestRef.current = next.scrollingToLatest;
     setShowToBottom(next.showToBottom);
+    earlier.onScrollCheck();
   };
+  const onScrollUpIntent = () => earlier.onScrollCheck(true);
   const toLatest = () => {
     const el = scrollRef.current;
     if (!el) return;
@@ -566,28 +620,7 @@ export function useConversationState(
     scrollLatestRef.current = smooth && el.scrollHeight - el.scrollTop - el.clientHeight > 2;
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
   };
-  const loadEarlier = () => {
-    const node = scrollRef.current;
-    const prevH = node?.scrollHeight ?? 0;
-    const prevT = node?.scrollTop ?? 0;
-    nearBottomRef.current = false;
-    const req = !viewingHistory ? hub.loadEarlierMessages() : (async () => {
-      const cur = nav.win;
-      if (!cur || nav.loading || cur.beforeEntryId === undefined) return;
-      setNav((c) => ({ ...c, loading: true }));
-      try {
-        const page = await kuloRest.getTopicHistory(cur.topicId, cur.beforeEntryId);
-        if (page.conversationId !== undefined && cur.conversationId !== undefined && page.conversationId !== cur.conversationId) return;
-        if (!hub.acceptPage(page, cur.topicId)) return;
-        const older = threadPageItems(page.messages, cur.beforeEntryId, cur.messages, hub.threadProjection?.tombstones ?? [], m => m.id);
-        setNav((c) => (c.win === cur ? { ...c, win: { ...cur, ...page, messages: mergeLocatedMessages(older, cur.messages) } } : c));
-      } finally {
-        setNav((c) => ({ ...c, loading: false }));
-      }
-    })();
-    void req.then(() => requestAnimationFrame(() => void (node && (node.scrollTop = prevT + node.scrollHeight - prevH))))
-      .catch(toastErr("加载历史失败", "Could not load history"));
-  };
+  const loadEarlier = () => earlier.loadEarlier("manual");
   const isEditingSubmission = useCallback((sub: PendingSubmissionBackup) => {
     const edit = editSubRef.current.get(scopedKey(sub.draftKey, sub.outboxScope));
     return edit?.id === submissionKey(sub) && edit.sequence === sub.localSequence && edit.scope === sub.outboxScope;
@@ -639,6 +672,7 @@ export function useConversationState(
         if (res?.conversationId !== undefined && latestConv !== undefined && res.conversationId !== latestConv) return;
         if (res && dest.topicId === activeId && !hub.acceptPage(res, activeId)) return;
         leaveToChat();
+        earlier.cancelPendingAnchor();
         nearBottomRef.current = false;
         skipAnchorRef.current = true;
         if (dest.topicId !== activeId) selectTopic(dest.topicId);
@@ -750,10 +784,11 @@ export function useConversationState(
 
   return {
     localTopics, convId, streamKey, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
+    historyLoading: earlier.loading, historyError: earlier.error, historyAutoPaused: earlier.autoPaused,
     // A new topic can show its empty layout before the first snapshot. Read receipts still wait for the Hub.
-    sceneReady: entryReady || viewingHistory || messages.length > 0 || nav.createdId === activeId,
+    sceneReady,
     messages, turns, setCurrentDraft, targetDevice, sideQuestion, showToBottom,
-    chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, toLatest,
+    chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, onScrollUpIntent, toLatest,
     loadEarlier, recoverSub, openTopic, navigate, openFromNotify, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
     submissionSlice: {
       connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics, checkTarget,

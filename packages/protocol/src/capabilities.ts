@@ -98,7 +98,7 @@ export interface MediaJobSource {
   projectId?: string; envId?: string; runEpoch?: number; readOnly?: boolean;
 }
 interface MediaJobParamsBase {
-  operationId: string; kind: MediaKind; prompt: string; aspectRatio?: string; quality?: string;
+  operationId: string; kind: MediaKind; prompt: string; outputName?: string; aspectRatio?: string; quality?: string;
   durationSeconds?: number; parameters?: ImageGenerationParameters; intent?: ImageIntent;
   preference?: ImagePreference; source: MediaJobSource;
 }

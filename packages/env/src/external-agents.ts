@@ -413,10 +413,12 @@ export class ExternalAgentService {
       if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled || req.enabledMcpTools?.length || req.browserPoolEnabled || req.desktopEnabled || req.androidAvailable) && this.#s.handler && req.runEpoch >= 1) {
         const extMcpOpts: ExternalAgentMcpOptions = R.defined({
           runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
+          readOnly: req.readOnly || req.workspaceMode === "read_only",
           allowSubagents: Boolean(req.allowSubagents), hasConnections: Boolean(req.hasConnections),
           memoryEnabled: Boolean(req.memoryEnabled), memoryMode: req.memoryMode, redact: this.#redact,
           enabledTools: req.enabledMcpTools, browserPoolEnabled: req.browserPoolEnabled,
           desktopEnabled: req.desktopEnabled, androidAvailable: req.androidAvailable,
+          onCorrection: (tool: string, code: string) => this.#event(live, "state", `MCP input correction tool=${tool} code=${code}`),
           handler: async (inv: ExternalAgentMcpInvocation) => {
             if (expired() || (req.modelRequirement && !live.submitted)) throw new Error("Collaboration scope expired");
             this.#workspace(req, stored.cwd);
@@ -480,6 +482,7 @@ export class ExternalAgentService {
       modelRequirement: req.modelRequirement, accountRefDir: this.rootDir,
       connectionCheck: req.taskId.startsWith("agent-setup-") && req.requestId === req.taskId + ":verify",
       servers: live.mcp ? [live.mcp.server] : [],
+      systemPromptMetaAppend: binding.kind === "antigravity" && !req.mainBrain ? live.mcp?.callGuide() : undefined,
       pipe: async (spec) => {
         if (isTerm(run.state) || this.#s.closed || live.launchCtl?.signal.aborted) {
           throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: true });
@@ -561,7 +564,7 @@ export class ExternalAgentService {
         if (st === "cancelled" && live.requestedStop && !isTerm(run.state)) Evidence.markObserved(stored, "stop");
         this.#finish(live, st, err, st === "uncertain" ? "disconnect" : undefined);
       },
-      ...inputHandlers(live, run, assertWorkspace, this.#redact, (type, text) => this.#event(live, type, text), stored.executionCwd ?? stored.cwd),
+      ...inputHandlers(live, run, assertWorkspace, this.#redact, (type, text) => this.#event(live, type, text), stored.executionCwd ?? stored.cwd, live.mcp),
     };
   }
 

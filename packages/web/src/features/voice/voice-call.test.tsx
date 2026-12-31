@@ -320,6 +320,11 @@ describe("VoiceCall UI", () => {
       expect(controlsIn(reconnecting)).toContain('aria-label="挂断通话"');
       expect(controlsIn(reconnecting)).not.toContain('aria-label="重新通话"');
       expect(render(<VoiceCallPanel call={null} {...handlers()} />)).toBe("");
+
+      const fallbackNotice = renderPanel({ notice: "实时视频链路不可用，已切换为语音通话" });
+      expect(fallbackNotice).toContain('role="status"');
+      expect(fallbackNotice).toContain("实时视频链路不可用，已切换为语音通话");
+      expect(renderPanel({ state: "ended", notice: "实时视频链路不可用，已切换为语音通话" })).not.toContain("实时视频链路不可用，已切换为语音通话");
     });
   });
 });

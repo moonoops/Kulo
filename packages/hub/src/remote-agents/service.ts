@@ -27,6 +27,7 @@ import {
   updatePersonalBotFlow,
   type PersonalBotsBridgePorts,
 } from "./personal-bridge-chat.js";
+import { createPersonalBridgeDriver } from "./personal-bridge-driver.js";
 import { PersonalBridgeOAuthManager } from "./personal-bridge-oauth.js";
 import {
   assertRemotePrivacyGuard,
@@ -94,97 +95,6 @@ export interface RemoteAgentServiceOptions {
   extraDrivers?: readonly RemoteAgentDriver[];
 }
 
-function createPersonalBridgeDriver(
-  kind: P.PersonalExternalAgentKind,
-  bridge: PersonalBridgeManager,
-  ingress: RemoteBridgeIngressClient,
-): RemoteAgentDriver {
-  return {
-    kind,
-    plane: "hub",
-    requiresPublicIngress: true,
-    async probe(ctx): Promise<RemoteAgentProbeResult> {
-      const status = ingress.getStatus();
-      const snap = await bridge.getSnapshotView();
-      const accountId = ctx.binding.bridgeAccountId?.trim() || `${kind}:default`;
-      const acc = snap.accounts.find((a) => a.accountId === accountId && a.agentKind === kind);
-      if (!acc || !acc.enabled || !acc.hasToken) {
-        return {
-          ok: false,
-          authenticated: false,
-          models: [],
-          capabilities: { ...DEFAULT_REMOTE_CAPABILITIES },
-          error: `尚未在 Personal Bridge 中配置或启用账号「${accountId}」。`,
-        };
-      }
-      if (!status.publicMcpUrl) {
-        return {
-          ok: false,
-          authenticated: true,
-          models: [],
-          capabilities: { ...DEFAULT_REMOTE_CAPABILITIES },
-          error: "Personal Bridge 尚未配置公网 HTTPS 入口（Cloudflare Tunnel / 自有 VPS / Official Relay）。",
-        };
-      }
-      return {
-        ok: true,
-        version: `personal-bridge-${status.mode}`,
-        authenticated: true,
-        models: [],
-        capabilities: { ...DEFAULT_REMOTE_CAPABILITIES },
-      };
-    },
-    async start(ctx) {
-      const accountId = ctx.binding.bridgeAccountId?.trim() || `${kind}:default`;
-      const snap = await bridge.getSnapshotView();
-      const acc = snap.accounts.find((a) => a.accountId === accountId && a.enabled);
-      if (!acc) {
-        throw new KuloHttpError(409, "bridge_account_unavailable", `Personal Bridge 账号「${accountId}」不存在或已停用。`);
-      }
-      const viaOfficialRelay = ingress.isOfficialRelayActive();
-      const effectiveTier: P.RemoteAgentPrivacyTier = viaOfficialRelay ? "public_safe" : ctx.privacyTier;
-      await bridge.enqueueTask({
-        runId: ctx.runId,
-        taskId: ctx.taskId,
-        runEpoch: ctx.runEpoch,
-        accountId,
-        agentKind: kind,
-        title: ctx.title,
-        goal: ctx.goal,
-        scope: ctx.scope,
-        acceptance: ctx.acceptance,
-        contextSummary: ctx.contextSummary,
-        followUp: ctx.sessionId ? ctx.prompt : undefined,
-        privacyTier: effectiveTier,
-        viaOfficialRelay,
-        webhookRef: ctx.binding.webhookRef,
-        attachments: ctx.attachments,
-      });
-      return {
-        externalTaskId: ctx.runId,
-        sessionId: ctx.runId,
-        state: "running",
-        progressSummary: kind === "muse"
-          ? "任务已入队 Personal Bridge，等待 Meta Muse 定时拉单…"
-          : `已通过 Personal Bridge 唤醒 ${P.EXTERNAL_CLIENT_KIND_LABELS[kind]}，等待认领执行…`,
-        pollAfterMs: 60_000,
-        metadata: { accountId, bridgeMode: true },
-      };
-    },
-    async poll() {
-      // Personal Bridge runs advance primarily via MCP tool callbacks & webhooks.
-      return { state: "running", pollAfterMs: 60_000 };
-    },
-    async reply(ctx) {
-      await bridge.notifyFollowUp(ctx.runId, ctx.message, ctx.binding.webhookRef);
-      return { state: "running", progressSummary: "已通过 Personal Bridge 发送补充指令。", pollAfterMs: 60_000 };
-    },
-    async cancel(ctx) {
-      await bridge.cancelTask(ctx.runId, ctx.binding.webhookRef);
-    },
-  };
-}
-
 export class RemoteAgentService {
   readonly #o: RemoteAgentServiceOptions;
   readonly #drivers = new Map<P.ExternalAgentKind, RemoteAgentDriver>();
@@ -222,7 +132,7 @@ export class RemoteAgentService {
         onSubscriptionsChanged: (accountId) => options.onPersonalBotsChanged?.(accountId),
         onExtraTool: (acc, name, args, ctx) => this.chat.handleChatMcpTool(acc, name, args, ctx),
         onTaskEvent: async (ev) => {
-          if (ev.status === "claimed" || ev.status === "working") {
+          if (ev.status === "claimed" || ev.status === "working" || ev.status === "delivered") {
             await this.chat.updateMessageStatusByTask(ev.accountId, ev.taskId, ev.status);
           } else if (ev.text) {
             await this.chat.appendBotMessage(ev.accountId, ev.botLabel, {
@@ -350,7 +260,10 @@ export class RemoteAgentService {
   #botPorts(): PersonalBotsBridgePorts {
     return {
       getSnapshotView: (c) => this.bridge.getSnapshotView(c),
-      getStoredAccount: (id, c) => this.bridge.getStoredAccount(id, c),
+      getStoredAccount: async (id, c) => {
+        const acc = await this.bridge.getStoredAccount(id, c);
+        return acc ? { ...acc, hasMuseSdk: Boolean(acc.museSdkVaultRef) } : undefined;
+      },
       upsertAccount: (i, c) => this.bridge.upsertAccount(i, c),
       enqueueTask: (i, c) => this.bridge.enqueueTask(i, c),
       getIngressStatus: () => this.ingress.getStatus(),
@@ -369,6 +282,37 @@ export class RemoteAgentService {
           (sc) => sc.startsWith("personal-bot:"),
         );
       },
+      resolveMuseImages: (attachmentIds, accountId, ownerId) => {
+        const allowedMimes = new Set<string>(P.MUSE_SDK_IMAGE_MIME_TYPES);
+        const out: P.ExternalAgentInputAttachment[] = [];
+        for (const id of attachmentIds) {
+          const loaded = this.#o.uploads.getUpload(id);
+          if (!loaded || loaded.record.internalOnly || loaded.record.sourceProjectId) {
+            throw new KuloHttpError(404, "muse_sdk_attachment_not_found", "图片附件不存在或已过期，请重新上传。");
+          }
+          const mime = loaded.record.mimeType.split(";")[0]!.trim().toLowerCase();
+          if (!allowedMimes.has(mime)) {
+            throw new KuloHttpError(400, "muse_sdk_unsupported_file", "Muse Link SDK 仅支持发送 JPEG / PNG / GIF / WebP 图片。");
+          }
+          if (!loaded.record.size || loaded.record.size > P.MUSE_SDK_MAX_IMAGE_BYTES) {
+            throw new KuloHttpError(413, "muse_sdk_file_too_large", "Muse Link SDK 单张图片上限为 2 MiB，请压缩后重试。");
+          }
+          out.push({
+            id: loaded.record.id,
+            name: loaded.record.name,
+            path: loaded.filePath,
+            mimeType: mime,
+            size: loaded.record.size,
+          });
+        }
+        this.#o.uploads.bindAttachments(
+          [...attachmentIds],
+          `personal-bot:${accountId}`,
+          ownerId,
+          (sc) => sc.startsWith("personal-bot:"),
+        );
+        return out;
+      },
     };
   }
 
@@ -385,8 +329,14 @@ export class RemoteAgentService {
     return updatePersonalBotFlow(this.chat, this.#botPorts(), accountId, patch, ctx);
   }
 
-  sendPersonalBotMessage(accountId: string, text: string, markRead = true, ctx: Context = BG) {
-    return sendPersonalBotMessageFlow(this.chat, this.#botPorts(), accountId, text, markRead, ctx);
+  sendPersonalBotMessage(
+    accountId: string,
+    text: string,
+    markRead = true,
+    ctx: Context = BG,
+    opts?: { attachmentIds?: readonly string[]; ownerId?: string },
+  ) {
+    return sendPersonalBotMessageFlow(this.chat, this.#botPorts(), accountId, text, markRead, ctx, opts);
   }
 
   async saveVaultCredential(ref: string, fields: Record<string, string>): Promise<void> {

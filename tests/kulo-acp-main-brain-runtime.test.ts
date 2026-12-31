@@ -1818,15 +1818,17 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(capturedPrompt.indexOf(RECALLED_MEMORY_CLOSE)).toBeLessThan(capturedPrompt.indexOf("Which espresso roast do I prefer?"));
   });
 
-  it("19. JIT wake event call signatures guide deferred MCP tool loading without touching system prompt, and long benign python3 -c scripts pass trusted policy while redlines stay fail-closed", () => {
+  it("19. JIT wake event call signatures use available MCP tools without touching system prompt, and long benign python3 -c scripts pass trusted policy while redlines stay fail-closed", () => {
     const extPermAcp = formatExternalPermissionMessage({
       ticketId: "T-0001", title: "Analyze logs", permissionId: "acp:perm-1", runEpoch: 2,
       permissionTitle: "Run mcp_kulo-task_kulo_task_report",
       choicesJson: JSON.stringify([{ id: "allow", label: "Allow", kind: "allow_once" }]),
       acpMainBrain: true,
     });
-    expect(extPermAcp).toContain('kulo_tasks(action="approve_permission", task_id="T-0001", permission_id="acp:perm-1", run_epoch=2, mode="decide"|"ask_user", choice_id="<cid>")');
-    expect(extPermAcp).toContain("tool_describe");
+    expect(extPermAcp).toContain('kulo_tasks(action="approve_permission", task_id="T-0001", run_epoch=2, permission_id="acp:perm-1", mode="decide", choice_id=...)');
+    expect(extPermAcp).toContain('kulo_tasks(action="approve_permission", task_id="T-0001", run_epoch=2, permission_id="acp:perm-1", mode="ask_user", reason=...)');
+    expect(extPermAcp).not.toMatch(/mode="ask_user", choice_id/);
+    expect(extPermAcp).not.toContain("tool_describe");
     expect(extPermAcp).toContain("never web_search");
 
     const extPermBuiltIn = formatExternalPermissionMessage({
@@ -1842,7 +1844,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       summary: "Run brew install jq", commands: ["brew install jq"], acpMainBrain: true,
     });
     expect(hostReqAcp).toContain('kulo_tasks(action="decide_host_action", request_id="req-42", decision="approve"|"deny"|"ask_user")');
-    expect(hostReqAcp).toContain("tool_describe");
+    expect(hostReqAcp).not.toContain("tool_describe");
     expect(hostReqAcp).toContain("never web_search");
 
     const hostReqBuiltIn = formatHostActionRequestMessage({
@@ -1854,26 +1856,26 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
     const connAcp = formatConnectionRequestMessage('{"requestId":"conn-1"}', { acpMainBrain: true });
     expect(connAcp).toContain('kulo_connections(action="decide", request_id="<rid>", decision="approve"|"reject")');
-    expect(connAcp).toContain("tool_describe");
+    expect(connAcp).not.toContain("tool_describe");
 
     const manualAcp = formatUserTaskInstructionMessage({
       title: "Build", ticketId: "T-0003", requestId: "req-9", manualText: "继续", acpMainBrain: true,
     });
-    expect(manualAcp).toContain("tool_describe");
+    expect(manualAcp).not.toContain("tool_describe");
     expect(manualAcp).toContain('kulo_tasks(action="decide_host_action", request_id="req-9"');
 
     const watchdogAcp = formatWorkerWatchdogMessage({
       ticketId: "T-0004", title: "Index", role: "agy", externalKind: "antigravity",
       reason: "long_running", idleSec: 10, runningSec: 120, acpMainBrain: true,
     });
-    expect(watchdogAcp).toContain("tool_describe");
+    expect(watchdogAcp).not.toContain("tool_describe");
     expect(watchdogAcp).toContain('kulo_tasks(action="inspect", task_id="T-0004")');
 
     const recoveryAcp = formatWorkerRecoveryMessage({
       ticketId: "T-0005", title: "Parse", summary: "exit 1", attempt: 1, maxAttempts: 2,
       envId: "local", acpMainBrain: true,
     });
-    expect(recoveryAcp).toContain("tool_describe");
+    expect(recoveryAcp).not.toContain("tool_describe");
     expect(recoveryAcp).toContain('kulo_tasks(action="inspect", task_id="T-0005")');
 
     // Benign 6.8 KB inline python3 -c script (Apache error-log report generator) passes in trusted mode;

@@ -195,7 +195,10 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
       ["kulo_memory", { action: "history_recent", scope: "conversation", limit: 8 }, "history_recent_scope", /history_recent.*limit.*scope/],
       ["kulo_tool_output_read", { file_path: "/private/sample-not-for-logs/output.txt" }, "file_path_instead_of_id", /archive_id.*tool_call_id/],
       ["kulo_memory", { action: "history_search", query: "sample-not-for-logs", offset: 3 }, "history_search_offset", /cursor/],
-      ["kulo_life", { action: "status" }, "ambiguous_status", /health_status.*ha_status/],
+      ["kulo_life", { action: "status" }, "ambiguous_status", /health_status.*Home Assistant is unavailable/],
+      ["kulo_skill", { name: "interactive-html" }, "invalid_input", /"action":"read","id":/],
+      ["kulo_tool_output_read", { path: "sample-not-for-logs" }, "file_path_instead_of_id", /archive_id.*tool_call_id/],
+      ["kulo_tasks", { action: "apply", file_path: "sample-not-for-logs", task_id: "test" }, "invalid_input", /paths/],
       ["kulo_dispatch", { task: "sample-not-for-logs", target_device: "laptop", scope: "summary" }, "task_instead_of_goal", /No task was dispatched.*goal/],
     ] as const;
     for (const [name, args, code, message] of mistakes) {
@@ -210,6 +213,7 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
       ["kulo_tasks", { action: "status" }],
       ["kulo_memory", { action: "history_recent", limit: 8 }],
       ["kulo_tool_output_read", { archive_id: "from-receipt" }],
+      ["kulo_skill", { action: "read", id: "interactive-html" }],
     ] as const;
     for (const [name, args] of corrected) expect(await invoke(name, args)).not.toHaveProperty("isError", true);
     expect(calls.map(c => [c.name, c.args])).toEqual(corrected);
@@ -518,7 +522,7 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
     for (const extra of [{ maxChars: -1 }, { maxChars: 6001 }, { maxChars: null }, { offset: 1.5 }, { ref: "bad" },
       { limit: 10 }, { length: 10 }, { max_chars: 10 }, { query: "unknown" }, { extra: true }]) {
       const res = await rpc(9, "tools/call", { name: "kulo_memory", arguments: { ...typo, ...extra } });
-      expect(res.body.error).toMatchObject({ code: -32602 });
+      expect(res.body.result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     }
     expect(mcpCalls).toHaveLength(2);
     const corrected = { ...read, max_chars: 150 };

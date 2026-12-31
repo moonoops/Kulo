@@ -68,11 +68,11 @@ function memoryReadInputHint(args: Record<string, unknown>, validate: Validator)
 }
 
 function outputReadHint(args: Record<string, unknown>, schema: SchemaField): InputCorrection | undefined {
-  const { file_path, ...input } = args;
+  const { file_path = args.path, path: _, ...input } = args;
   if (!validBySchema(input, schema, true) || Number(input.end_line ?? Number.MAX_SAFE_INTEGER) < Number(input.start_line ?? 1)) return;
   const hasArchive = Object.hasOwn(input, "archive_id"), hasCall = Object.hasOwn(input, "tool_call_id");
   if ((hasArchive && !nonBlank(input.archive_id)) || (hasCall && !nonBlank(input.tool_call_id))) return;
-  if (Object.hasOwn(args, "file_path")) {
+  if (Object.hasOwn(args, "file_path") || Object.hasOwn(args, "path")) {
     if (hasArchive || hasCall || typeof file_path !== "string" || !file_path.trim() || file_path.length > 4096 || CTRL_RE.test(file_path)) return;
     return {
       code: "file_path_instead_of_id",
@@ -110,7 +110,7 @@ export function localInputCorrection(
   }
   if (name === "kulo_memory") return memoryReadInputHint(args, validate);
   if (name === "kulo_life" && args.action === "status" && keys.length === 1) {
-    return { code: "ambiguous_status", text: "No data was read. kulo_life needs a specific action. Use health_status for Apple Health or ha_status for Home Assistant only if requested. Otherwise skip this lookup." };
+    return { code: "ambiguous_status", text: "No data was read. kulo_life needs a specific action. Use health_status for Apple Health only if requested. Home Assistant is unavailable on this tool. Otherwise skip this lookup." };
   }
   if (name === "kulo_dispatch") {
     const { task, ...options } = args;

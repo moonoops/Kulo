@@ -1101,11 +1101,12 @@ describe("voice settings and isolation", () => {
     is(await f.svc.syncProviderModels([
       { purpose: "tts", providerId: "api-u", modelId: "t0", protocolAdapter: "openai-speech", voices: ["echo"], authenticated: false },
       { purpose: "tts", providerId: "api-a", modelId: "t1", protocolAdapter: "openai-speech", voices: ["nova", "alloy"], authenticated: true },
-      { purpose: "live", providerId: "api-a", modelId: "l1", protocolAdapter: "openai-realtime", voices: ["marin"], authenticated: true },
+      { purpose: "live", providerId: "api-a", modelId: "gpt-4o-realtime-preview", protocolAdapter: "openai-realtime", voices: ["marin"], authenticated: true },
+      { purpose: "live", providerId: "api-a", modelId: "gpt-live-1.2", protocolAdapter: "openai-realtime", voices: ["marin"], authenticated: true },
     ]), true);
     match(await f.snap(), {
       tts: { enabled: false, provider: "openai", providerId: "api-a", modelId: "t1", voice: "nova" },
-      call: { enabled: false, provider: "openai", providerId: "api-a", modelId: "l1", voice: "marin" },
+      call: { enabled: false, provider: "openai", providerId: "api-a", modelId: "gpt-live-1.2", voice: "marin" },
     });
     is(await f.svc.syncProviderModels([]), true);
     const cl = await f.snap();
@@ -1224,23 +1225,27 @@ describe("voice settings and isolation", () => {
       [`${OA_PID}::gpt-4o-transcribe`, mk("gpt-4o-transcribe", "asr", "openai-asr", [])],
       [`${OA_PID}::gpt-4o-mini-tts`, mk("gpt-4o-mini-tts", "tts", "openai-speech", ["alloy", "nova"])],
       [`${OA_PID}::gpt-4o-realtime-preview`, mk("gpt-4o-realtime-preview", "live", "openai-realtime", ["marin"])],
+      [`${OA_PID}::gpt-live-1.2`, mk("gpt-live-1.2", "live", "openai-realtime", ["marin"])],
       [`${FA}::s3-pro-free`, { baseUrl: "https://api.fish.audio/v1", apiKey: KEY, protocolAdapter: "fish-tts", preset: "fish-audio" }],
     ]);
     const resolveModel = async (p: string, m: string) => map.get(`${p}::${m}`) as never;
     const f = await mkSvc({ fetch: sdkFetch, probe, resolveModel });
+    await rejC(f.cfg(0, {
+      call: { enabled: true, provider: "openai", providerId: OA_PID, modelId: "gpt-4o-realtime-preview", voice: "marin" },
+    }), "voice_live_unsupported_model");
     match(await f.cfg(0, {
       asr: { enabled: true, source: "provider", providerId: OA_PID, modelId: "gpt-4o-transcribe" },
       tts: { enabled: true, provider: "openai", providerId: OA_PID, modelId: "gpt-4o-mini-tts", voice: "nova", speed: "fast" },
-      call: { enabled: true, provider: "openai", providerId: OA_PID, modelId: "gpt-4o-realtime-preview", voice: "marin" },
+      call: { enabled: true, provider: "openai", providerId: OA_PID, modelId: "gpt-live-1.2", voice: "marin" },
     }), {
       asr: { source: "provider", status: "ready", hasCredential: true },
       tts: { modelId: "gpt-4o-mini-tts", voice: "nova", hasCredential: true },
-      call: { modelId: "gpt-4o-realtime-preview", hasCredential: true },
+      call: { modelId: "gpt-live-1.2", hasCredential: true },
     });
     const wavFile = path.join(f.dir, "t.wav");
     writeFile(wavFile, Buffer.from("RIFF....WAVEfmt "));
     eq([await f.svc.transcribe(wavFile), await f.svc.synthesize("a"), (await f.svc.probeCall()).call.status], ["sdk", MP3_OUT, "ready"]);
-    match(probe.mock.calls[0]?.[0], { provider: "openai", baseUrl: BASE, modelId: "gpt-4o-realtime-preview", voice: "marin", apiKey: KEY });
+    match(probe.mock.calls[0]?.[0], { provider: "openai", baseUrl: BASE, modelId: "gpt-live-1.2", voice: "marin", apiKey: KEY });
 
     const g = await mkSvc({ fetch: sdkFetch, resolveModel });
     const fishCfg = { provider: "fish-audio" as const, providerId: FA, modelId: "s3-pro-free", voice: "default" };

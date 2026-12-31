@@ -1,3 +1,4 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import type http from "node:http";
 import { URL } from "node:url";
 import * as E from "@kulo/env";
@@ -13,8 +14,8 @@ import { StandbyUpgrades } from "../standby-upgrade.js";
 import type { KuloHub } from "../hub.js";
 import { MobileConnector } from "../mobile-connector.js";
 import { clusterEndpointCandidates, isDirectMobileEndpoint } from "../public-endpoint-candidates.js";
-import { PublicEndpointsService } from "../public-endpoints.js";
-import { RelayHubBridge } from "../public-endpoints.js";
+import { PublicEndpointsService, RelayHubBridge } from "../public-endpoints.js";
+import { VoiceEdgeCoordinator } from "../voice-edge-coordinator.js";
 import type { KuloHubServerOptions } from "../server.js";
 import { isTicketUnfinished } from "../state.js";
 import {
@@ -105,8 +106,10 @@ export function createClusterServerRuntime(
     restoreTimer = undefined;
     restoreAttempt = 0;
   };
+  let publicEndpoints!: PublicEndpointsService;
   const shouldRunMobileConnector = () => !state.closing && devices.enabled && (
     devices.hasMobileClients() || devices.hasPairedComputers() || devices.hasPublicOrRelayAccessConfigured() ||
+    Boolean(publicEndpoints?.isLocalAutoIpv6Eligible()) ||
     relayBridge.hasConnectedRelays() || state.isCloudP2pEnabled()
   );
   const scheduleMobileConnectorRestore = (delayMs?: number) => {
@@ -146,8 +149,30 @@ export function createClusterServerRuntime(
   });
 
   const transports = new ConnectorTransports();
+  const sshHostIpFamilies = new Map<string, P.IpFamily>();
+  const sshHostPending = new Set<string>();
+  const observeSshIpFamily = (host: string | undefined): P.IpFamily | undefined => {
+    if (!host) return undefined;
+    const direct = P.ipFamilyOf(host);
+    if (direct) return direct;
+    const cached = sshHostIpFamilies.get(host);
+    if (cached) return cached;
+    if (!sshHostPending.has(host)) {
+      sshHostPending.add(host);
+      void dnsLookup(host).then((res) => {
+        const fam: P.IpFamily | undefined = res.family === 6 ? "ipv6" : res.family === 4 ? "ipv4" : undefined;
+        if (fam) sshHostIpFamilies.set(host, fam);
+      }).catch(() => {}).finally(() => { sshHostPending.delete(host); });
+    }
+    return undefined;
+  };
   const relayBridge = new RelayHubBridge({
-    onRelayForward: (socket, id) => transports.track(socket, id),
+    onRelayForward: (socket, id, meta) => transports.track(socket, id, meta?.ipFamily, meta?.relayIpFamily),
+    getRelayBackhaulIpFamily: (req) => {
+      if (isMobileConnector(req)) return transportEvidence(req).ipFamily;
+      const norm = req.socket?.remoteAddress ? P.normalizeIp(req.socket.remoteAddress) : undefined;
+      return norm && norm !== "127.0.0.1" && norm !== "::1" ? P.ipFamilyOf(norm) : undefined;
+    },
     devices, getLocalConnectorPort: () => mobileConnector.activeListenPort,
     isRelayAllowed: (id) => {
       const cfg = devices.getNodePublicAccess(id);
@@ -165,8 +190,8 @@ export function createClusterServerRuntime(
     }
     return view;
   };
-  const publicEndpoints = new PublicEndpointsService({
-    onPublicForward: (socket) => transports.track(socket),
+  publicEndpoints = new PublicEndpointsService({
+    onPublicForward: (socket, meta) => transports.track(socket, undefined, meta?.clientIpFamily),
     devices, env: hub.envManager, connector: mobileConnector, ingress: publicIngress, getDeviceView: rawDeviceView,
     getClusterTopology: () => (isClusterActive() ? buildTopology() : undefined),
     getSshConnectionHost: serverOptions.getSshConnectionHost ?? ((id) => {
@@ -175,8 +200,14 @@ export function createClusterServerRuntime(
     }),
     getLocalSshHost: (deviceId) => devices.findSshResolvedHost(deviceId),
   });
+  const voiceEdge = new VoiceEdgeCoordinator({
+    env: hub.envManager,
+    listCandidates: () => publicEndpoints.listVoiceEdgeCandidates(),
+  });
+  hub.envManager.setVoiceEdgeHandlers(voiceEdge.envHandlers);
+  hub.voiceCalls.setVoiceEdgeCoordinator(voiceEdge);
 
-  const remoteRelay = (ip: string, port: number) => publicEndpoints.relayForSocket(ip, port);
+  const remoteRelay = (ip: string, port: number) => publicEndpoints.relayForwardForSocket(ip, port);
   const peerHubRoutes = (): Pick<P.DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints"> => {
     const transport = mobileConnector.activeStatus ?? (shouldRunMobileConnector() ? devices.savedMobileConnectorTransport : undefined);
     if (!transport) return { hubSpkiSHA256: devices.localMobileSpkiSHA256, hubEndpoints: [] };
@@ -324,7 +355,14 @@ export function createClusterServerRuntime(
       }
       const isComputer = !device.deviceKind || device.deviceKind === "computer";
       const updateStatus = isComputer ? deviceUpdates.getDeviceStatus(device.id) : undefined;
-      return { ...device, publicAccessStatus: status, ...(updateStatus ? { updateStatus } : {}),
+      const sshIpFamily = device.kind === "ssh" && device.status === "online" && !device.ipFamily
+        ? observeSshIpFamily(
+            device.sshConnectionId
+              ? (serverOptions.getSshConnectionHost?.(device.sshConnectionId) ?? hub.connectionManager.getConnectionRecord(device.sshConnectionId)?.host)
+              : devices.findSshResolvedHost(device.id),
+          )
+        : undefined;
+      return { ...device, ...(sshIpFamily ? { ipFamily: sshIpFamily } : {}), publicAccessStatus: status, ...(updateStatus ? { updateStatus } : {}),
         ...(isComputer && p.canManageStandby && standbyUpgrades.view(device)) };
     });
     const latestRelease = deviceUpdates.getLatestRelease();
@@ -424,6 +462,7 @@ export function createClusterServerRuntime(
     relayBridge.disconnectDevice(id);
   };
   const stopInterconnectionTransport = async (withCallbacks = false) => {
+    voiceEdge.cancelAll("interconnection_disabled");
     peerRouteUpdates.notify();
     cancelMobileConnectorRestore();
     await publicEndpoints.syncLocalPublicIngress();
@@ -514,7 +553,7 @@ export function createClusterServerRuntime(
 
   return {
     devices, deviceUpdates, standbyUpgrades, handover, roleTransitions, clusterPaths, peerRootDir: serverOptions.peerRootDir,
-    clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints, transports,
+    clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints, voiceEdge, transports,
     getActualPort: () => state.port, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
     shouldRunMobileConnector, cancelMobileConnectorRestore, restoreMobileConnector, stopInterconnectionTransport,
     peerHubRoutes, buildClusterClientSummary, isMobileConnector, requireMobileConnector, requestOrigin, transportEvidence,

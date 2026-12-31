@@ -167,7 +167,7 @@ export async function runDesktopRuntime(optionsOverride: {
     const macInventoryHash = process.platform === "darwin" ? release?.inventoryHash : undefined;
     const [
       { claimKuloRuntime, DeviceRoleTransitions, PublicIngressManager, readPeerConfig, startDevicePeer },
-      { createStandbyHostBridge, getClusterProtectedPaths, recoverInterruptedClusterTransition, resolveClusterPaths, runPreStartFence },
+      { createStandbyHostBridge, getClusterProtectedPaths, recoverInterruptedClusterTransition, resolveClusterPaths, runPreStartFence, systemKeyStore },
     ] = await Promise.all([import("@kulo/env"), import("@kulo/hub/cluster-lifecycle")]);
     if (stopping) return;
     owner = claimKuloRuntime(stateDir);
@@ -185,6 +185,7 @@ export async function runDesktopRuntime(optionsOverride: {
       return bind(await startDevicePeer(cfg, {
         runtimeOwner: owner, publicIngress, port, configPath: peerConfigPath, authToken: token, webDistDir: options.webDir,
         protectedPaths: [...sharedProt, ...managedProgramPaths], roleTransitions: roles, standbyHost: createStandbyHostBridge({ paths: clusterPaths }), onLog,
+        offlineCacheKeyStore: optionsOverride.keyStore ?? systemKeyStore(stateDir, dataDir),
         updateMode, macInventoryHash,
         ...(updateMode === "desktop" ? {
           onRemoteUpdate: async (req, ctx) => {

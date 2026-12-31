@@ -110,7 +110,8 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
       expect(JSON.parse(result.data).text).toContain(value);
     }
     const svc = hub.collaboration.discussions;
-    const topicId = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!.topicId;
+    const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+    const topicId = (await hub.collaboration.saveAgent({ ...evolver, enabled: true })).topicId;
     const excerpt = "可以对比两种排版，先试试" + value + "。";
     f.provider.setResponses([() => fauxAssistantMessage([fauxText(excerpt)])]);
     await sendAndWait(hub, "先提出建议", { topicId });
@@ -285,13 +286,19 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
       expect(r.status).toBe(200);
       return JSON.parse(r.data) as TopicSummary;
     };
+    const initialEvolver = (await f.hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
+    expect(initialEvolver).toMatchObject({ enabled: false, avatar: "programmer" });
+    expect(JSON.parse((await f.request(members, "GET", undefined, phone)).data).map((m: { id: string }) => m.id))
+      .toEqual(["kulo", "orchestrator", a.id]);
+    expect((await f.request(topics, "POST", { title: "Disabled", members: [initialEvolver.id] }, phone)).status).toBe(409);
+    const evolver = await f.hub.collaboration.saveAgent({ ...initialEvolver, enabled: true });
     for (const token of [phone, tablet]) {
       const roster = await f.request(members, "GET", undefined, token);
       expect(roster.status).toBe(200);
       expect(JSON.parse(roster.data)).toEqual([
         expect.objectContaining({ id: "kulo", systemRole: "kulo" }),
         { id: "orchestrator", name: "Orchestrator", avatar: "owl", systemRole: "orchestrator" },
-        { id: "evolver", name: "Evolver", avatar: "mini-astro", systemRole: "evolver" },
+        { id: "evolver", name: "Evolver", avatar: "programmer", systemRole: "evolver" },
         { id: a.id, name: "Coder", avatar: "gameboy-bot" },
       ]);
       expect(roster.data).not.toMatch(/instructions|memory|assistant|private|revision|topicId/);
@@ -303,7 +310,6 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
         .find((t: TopicSummary) => t.id === a.topicId);
       expect(direct.collaboration).toMatchObject({ kind: "direct", avatar: "gameboy-bot", members: [a.id] });
     }
-    const evolver = (await f.hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
     await f.hub.collaboration.saveAgent({ ...evolver, enabled: false });
     const hidden = await f.request(members, "GET", undefined, phone);
     expect(JSON.parse(hidden.data).map((a: { id: string }) => a.id)).toEqual(["kulo", "orchestrator", a.id]);

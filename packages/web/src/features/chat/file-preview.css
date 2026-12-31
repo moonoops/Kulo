@@ -65,5 +65,4 @@
   .kulo-artifact-collapsed .button, .kulo-artifact-feedback .button { min-height: 44px; min-width: 44px; }
 }
 
-.kulo-chat-artifact[data-kind="image"] { width: min(100%, 420px); }
 .kulo-file-dialog .modal__heading { min-width: 0; max-width: 100%; }

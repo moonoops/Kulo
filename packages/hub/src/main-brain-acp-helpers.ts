@@ -66,7 +66,7 @@ export type MainBrainToolScope = Pick<
 export interface MainBrainAuthorizedTurn {
   androidCalls?: AndroidCalls;
   output?: McpOutputTurn;
-  batchForeground?: boolean; enabledTools?: readonly string[];
+  batchForeground?: boolean; enabledTools?: readonly string[]; supportsImages?: boolean;
   scopedTools?: string[];
   markBackgroundDispatch?: () => void;
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;

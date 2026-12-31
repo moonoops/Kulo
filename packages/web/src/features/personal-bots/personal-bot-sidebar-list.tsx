@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { Button } from "@heroui/react";
+import { Button, Tooltip } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { BrandGlyph, PersonalBotAvatar } from "./personal-bot-avatar";
+import { BrandGlyph, PERSONAL_BOT_VENDOR_LABELS, PersonalBotAvatar } from "./personal-bot-avatar";
 import { personalBotDisplayName, personalBotStatusText } from "./personal-bot-catalog";
 import { PersonalBotIdentityPopover } from "./personal-bot-identity-editor";
 import "./personal-bots.css";
@@ -26,7 +26,8 @@ export function PersonalBotSidebarRow({
   const name = personalBotDisplayName(bot);
   const status = personalBotStatusText(bot);
   const unread = bot.unreadCount ?? 0;
-  const brand = t(`第三方 Agent · ${status.label}`, `Third-party Agent · ${status.label}`);
+  const vendorLabel = PERSONAL_BOT_VENDOR_LABELS[bot.agentKind];
+  const brand = `${vendorLabel} · ${status.label}`;
 
   return (
     <div
@@ -34,6 +35,7 @@ export function PersonalBotSidebarRow({
       data-selected={selected || undefined}
       data-menu-open={editing || undefined}
       data-editable={onUpdateBot ? "true" : undefined}
+      data-has-vendor="true"
       onDoubleClick={(e) => {
         if (!onUpdateBot || (e.target instanceof Element && e.target.closest(".kulo-personal-bot-nav-actions"))) return;
         setEditing(true);
@@ -54,10 +56,20 @@ export function PersonalBotSidebarRow({
         <PersonalBotAvatar kind={bot.agentKind} name={name} avatarUrl={bot.avatarUrl} size={32} />
         <span className="min-w-0 flex-1 truncate text-left">{name}</span>
         {unread > 0 && <span className="kulo-personal-bot-unread">{unread > 99 ? "99+" : unread}</span>}
-        <span className="kulo-personal-bot-nav-status" title={brand} aria-hidden="true">
-          <BrandGlyph kind={bot.agentKind} size={24} />
-        </span>
       </Button>
+      <Tooltip delay={180} closeDelay={0}>
+        <Tooltip.Trigger
+          className="kulo-personal-bot-nav-status"
+          data-vendor={bot.agentKind}
+          role="img"
+          tabIndex={-1}
+          aria-label={vendorLabel}
+          onClick={onSelect}
+        >
+          <BrandGlyph kind={bot.agentKind} size={24} />
+        </Tooltip.Trigger>
+        <Tooltip.Content placement="top">{vendorLabel}</Tooltip.Content>
+      </Tooltip>
       {onUpdateBot && (
         <div className="kulo-personal-bot-nav-actions">
           <PersonalBotIdentityPopover

@@ -5,7 +5,7 @@
 .kulo-conversation-loading { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: var(--kulo-conversation-width); margin-inline: auto; padding: 24px 16px; }
 .kulo-conversation-scene[data-intro] > .kulo-conversation-composer { transform: translateY(var(--kulo-intro-offset, 0px)); }
 .kulo-conversation-welcome { position: absolute; inset-inline: 16px; bottom: calc(100% + 16px); text-align: center; pointer-events: none; }
-.kulo-conversation-welcome > .kulo-page-title { margin: 0; }
+.kulo-conversation-welcome > .kulo-page-title { margin: 0; white-space: normal; overflow: visible; text-wrap: balance; }
 .kulo-conversation-recommendations { position: absolute; inset-inline: 16px; top: calc(100% + 4px); }
 .kulo-recommended-tasks { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--kulo-control-gap); }
 .kulo-conversation-welcome[data-exiting], .kulo-conversation-recommendations[data-exiting] { animation: kulo-conversation-welcome-out 140ms ease-out both; }

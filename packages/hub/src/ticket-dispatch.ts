@@ -50,7 +50,6 @@ const PROTECTED_WS_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure|\.ssh|\
 const SENSITIVE_READ_SEG = /(?:^|[\\/])(?:\.env(?:\.|$)|credentials\.json$)/i;
 const SENSITIVE_WRITE_SEG = /(?:^|[\\/])(?:\.git(?:[\\/]|$)|\.env(?:\.|$)|credentials\.json$|\.bashrc$|\.zshrc$|\.profile$|\.bash_profile$|\.zprofile$|\.github[\\/]workflows(?:[\\/]|$))/i;
 const EPHEMERAL_TABLE_RE = /(?:^|\/)table\/[A-Za-z0-9_-]+(?:-[a-z0-9-]{1,28})?$/i;
-const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export const isWinPath = (p: string) => /^[A-Za-z]:[\\/]|^\\\\/.test(p);
@@ -637,22 +636,10 @@ export function checkDispatchAdmission(i: {
   return prior;
 }
 
-export function parseStrictIsoScheduleMs(raw: string): number | undefined {
-  const m = ISO_RE.exec(raw);
-  if (!m) return undefined;
-  const yr = Number(m[1]), mo = Number(m[2]), dy = Number(m[3]), hr = Number(m[4]), mi = Number(m[5]);
-  const sc = m[6] === undefined ? 0 : Number(m[6]);
-  const oh = m[9] === undefined ? 0 : Number(m[9]), om = m[10] === undefined ? 0 : Number(m[10]);
-  if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59 || oh > 23 || om > 59) return undefined;
-  const cal = new Date(0);
-  cal.setUTCFullYear(yr, mo - 1, dy);
-  if (cal.getUTCFullYear() !== yr || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== dy) return undefined;
-  const ms = Date.parse(raw);
-  return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
-}
+export { parseStrictIsoScheduleMs } from "@kulo/protocol";
 
 export function parseDispatchSchedule(raw: string | undefined, repeatSec: number | undefined, hasRec: boolean) {
-  const executeAt = raw === undefined ? undefined : (typeof raw === "string" ? parseStrictIsoScheduleMs(raw) : undefined);
+  const executeAt = raw === undefined ? undefined : (typeof raw === "string" ? P.parseStrictIsoScheduleMs(raw) : undefined);
   if (raw !== undefined && executeAt === undefined) {
     failProject(400, "invalid_schedule", "执行时间必须是带时区的有效 ISO 8601 时间。");
   }

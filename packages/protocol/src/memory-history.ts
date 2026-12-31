@@ -48,3 +48,18 @@ export interface MemoryHistoryPage extends Omit<MemoryHistoryMatch, "excerpt"> {
 export interface MemoryHistoryOriginal extends MemoryHistoryPage {
   topicId: string; topicTitle: string; messageId: number; archived: boolean;
 }
+
+/** Parse a UTC `YYYY-MM-DD` date (`start` -> 00:00:00.000Z, `end` -> 23:59:59.999Z) or ISO-8601 timestamp. */
+export function parseMemoryDateBound(raw: string, edge: "start" | "end"): number {
+  const trimmed = raw.trim(), label = edge === "start" ? "after" : "before";
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i);
+  if (!m) throw new Error(`Invalid date bound '${trimmed}' (expected YYYY-MM-DD or ISO-8601 timestamp).`);
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const chk = new Date(Date.UTC(y, mo - 1, d));
+  const ms = m[4] ? Date.parse(trimmed)
+    : edge === "start" ? Date.UTC(y, mo - 1, d, 0, 0, 0, 0) : Date.UTC(y, mo - 1, d, 23, 59, 59, 999);
+  if (chk.getUTCFullYear() !== y || chk.getUTCMonth() !== mo - 1 || chk.getUTCDate() !== d || !Number.isFinite(ms)) {
+    throw new Error(m[4] ? `Invalid ISO-8601 timestamp for ${label}: '${trimmed}'.` : `Invalid date for ${label}: '${trimmed}' (expected valid YYYY-MM-DD or ISO-8601).`);
+  }
+  return ms;
+}

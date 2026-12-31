@@ -18,7 +18,7 @@ import {
   type ImageOutput, type MediaInput,
 } from "./media-adapters.js";
 import { clonePlain as clone, sha256Json } from "./provider-connections.js";
-import { KuloUploadStore, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES } from "./uploads.js";
+import { KuloUploadStore, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES, resolveGeneratedMediaName } from "./uploads.js";
 
 export interface MediaCapabilities {
   resolve(id: string | undefined, kind: MediaKind, format?: MediaOutputFormat, request?: Partial<MediaJobRequest>): Promise<{ capability: CapabilityRecord; connection: MediaConnectionView; selectionReason?: string }>;
@@ -83,6 +83,7 @@ function fingerprint(req: MediaJobRequest): string {
     : { conversationId: s.conversationId, topicId: s.topicId, projectId: s.projectId };
   return sha256Json(compact({
     capabilityId: req.capabilityId ?? null, kind: req.kind, prompt: req.prompt.trim(),
+    outputName: req.outputName?.trim() || undefined,
     inputAssetIds: req.inputAssetIds ?? [], format: req.format ?? null, aspectRatio: req.aspectRatio ?? null,
     quality: req.quality ?? null, durationSeconds: req.durationSeconds ?? null, count: req.count ?? 1, source,
     parameters: req.parameters, intent: req.intent, preference: req.preference, setupClientId: s.setupClientId,
@@ -231,7 +232,7 @@ export class KuloMediaJobs {
       const record: StoredMediaJob = compact({
         id: `media_${randomUUID().replaceAll("-", "")}`, operationId: req.operationId, capabilityId: capability.id,
         capabilityRevision: capability.revision, connectionId: connection.id, adapter: connection.adapter, modelId: capability.modelId,
-        kind: req.kind, prompt: req.prompt.trim(), inputAssetIds: req.inputAssetIds ?? [], format, count, source: req.source,
+        kind: req.kind, prompt: req.prompt.trim(), outputName: req.outputName?.trim() || undefined, inputAssetIds: req.inputAssetIds ?? [], format, count, source: req.source,
         status: "queued" as const, assets: [], parameters, imageProfile: profile ? clone(profile) : undefined, intent: req.intent,
         preference: req.preference, selectionReason, aspectRatio: req.aspectRatio, quality: parameters?.quality,
         durationSeconds: req.durationSeconds, createdAt: now, updatedAt: now, fingerprint: hash, connection: clone(connection),
@@ -256,6 +257,8 @@ export class KuloMediaJobs {
       req.kind === "image" && req.source && Number.isSafeInteger(req.source.conversationId) &&
       req.source.conversationId >= 1 && typeof req.source.topicId === "string" && req.source.topicId.length > 0 && req.source.topicId.length <= 180;
     check(okBase, 400, "invalid_media_request", "生成请求缺少有效意图、内容或来源。");
+    check(req.outputName === undefined || (strMax(req.outputName, 180) && !/[\x00-\x1f\x7f]/.test(req.outputName)),
+      400, "invalid_media_name", "输出文件名无效或过长。");
     check(req.inputAssetIds === undefined || (Array.isArray(req.inputAssetIds) && req.inputAssetIds.length <= 16 &&
       req.inputAssetIds.every((id) => typeof id === "string") && new Set(req.inputAssetIds).size === req.inputAssetIds.length),
       400, "invalid_media_references", "参考资源无效、重复或数量超过限制。");
@@ -514,7 +517,9 @@ export class KuloMediaJobs {
     for (const [index, artifact] of artifacts.entries()) {
       if (await this.#isStopped(job.id)) return;
       const att = await this.#o.uploads.saveUploadStream({
-        ...artifact, ownerId: `agent:${job.source.conversationId}`, signal, idempotencyKey: `media-job:${job.id}:${index}`,
+        ...artifact,
+        name: job.outputName ? resolveGeneratedMediaName(job.outputName, index, artifacts.length, job.format) : artifact.name,
+        ownerId: `agent:${job.source.conversationId}`, signal, idempotencyKey: `media-job:${job.id}:${index}`,
       });
       if (att.mimeType !== MEDIA_OUTPUT_MIMES[job.format] || (job.kind === "video" && att.kind !== "video") || (job.kind === "image" && att.kind !== "image" && att.mimeType !== "image/svg+xml")) {
         throw new MediaAdapterError("result_type_mismatch", "生成结果文件类型与请求不一致。", true);

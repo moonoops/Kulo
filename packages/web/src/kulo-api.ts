@@ -3,6 +3,9 @@ import { useCallback, useEffect, useRef, useState, type SetStateAction } from "r
 import type * as P from "@kulo/protocol";
 import { advanceThreadProjection, emptyThreadProjection, threadPageItems } from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
+import {
+  buildOfflineThreadProjection, deliveryScopeForIdentity, fetchOfflineCacheSnapshot, TopicMemoryCache,
+} from "./features/chat/offline-cache-client";
 import { checkQueuedProjectBinding, queuedProjectBinding, type ChatRoutes } from "./features/chat/project-delivery";
 import {
   bindSendAliases, outboxSubmissions, createIndexedDbOutboxStorage, deliveryIntentKey, isReliableEnvelope, mergeChatHistory,
@@ -63,7 +66,7 @@ function attachTrackingId(msg: P.ClientToHubMessage) {
 }
 
 const emptyTopicChat = (topicId: string, loaded: boolean) => ({
-  activeTopicId: topicId, conversationLoaded: loaded, newMessageIds: new Set<number>(),
+  activeTopicId: topicId, conversationLoaded: loaded, offlineCacheLoaded: false, newMessageIds: new Set<number>(),
   historyBefore: undefined as number | undefined, historyLoading: false,
   historyPage: { topicId, messages: [] as P.ChatDisplayItem[], hasMore: true } as ChatHistoryPage & { topicId: string },
   recentMessages: [] as P.ChatDisplayItem[], live: EMPTY_LIVE,
@@ -104,6 +107,9 @@ const createRuntime = (topic: string) => ({
   flights: new Map<string, Promise<KuloWsAckResult>>(),
   recentActions: new Map<string, { until: number; ack: KuloWsAckResult }>(),
   mergedHistory: null as { history: P.ChatDisplayItem[]; recent: P.ChatDisplayItem[]; merged: P.ChatDisplayItem[] } | null,
+  topicCache: new TopicMemoryCache(),
+  offlineHydrated: false,
+  hydrateOffline: undefined as ((topicId: string, expectedSelVer: number) => Promise<void>) | undefined,
 });
 export type HubRuntime = ReturnType<typeof createRuntime>;
 export type HubOps = ReturnType<typeof createStableActions>["ops"];
@@ -219,7 +225,8 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
     }
     // A restored snapshot may reuse old conversation ids. Never replay pending
     // messages from the replaced database into that new conversation history.
-    const scope = JSON.stringify([window.location.origin, id.hubId, id.principalId, ...(id.generation ? [id.generation] : [])]);
+    const scope = deliveryScopeForIdentity(id);
+    r.topicCache.setScope(scope);
     deviceInvitationCopies.setScope(scope);
     providerCatalog.setScope(scope);
     void providerCatalog.ensure();
@@ -299,13 +306,43 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
   const sendTopicSelection = () => sendWs({ type: "topic.select", topicId: r.topic, selectionVersion: r.selVer, requestId: `select:${r.selVer}` });
   const selectTopic = (topicId: string) => {
     if (topicId === r.topic && !r.changing) return;
+    const prevTopic = r.topic, prevConv = r.conv, prevThread = r.thread;
+    patch((s) => {
+      if (s.deliveryScope && s.activeTopicId === prevTopic && (s.recentMessages.length > 0 || s.historyPage.messages.length > 0)) {
+        r.topicCache.setScope(s.deliveryScope);
+        r.topicCache.save({
+          topicId: prevTopic, conversationId: prevConv, recentMessages: s.recentMessages,
+          historyBefore: s.historyBefore, historyPage: s.historyPage, projection: prevThread,
+        });
+      }
+      return s;
+    });
     cancelLive();
-    Object.assign(r, { topic: topicId, conv: undefined, selVer: r.selVer + 1, changing: true, seenIds: new Set<number>() });
+    const nextSelVer = r.selVer + 1;
+    const wsOpen = Boolean(r.ws && r.ws.readyState === WebSocket.OPEN);
+    Object.assign(r, { topic: topicId, conv: undefined, selVer: nextSelVer, changing: true, seenIds: new Set<number>() });
     if (r.thread) r.thread = {
       ...emptyThreadProjection({ ...r.thread.scope, topicId, conversationId: 0 }), retiredEpochs: r.thread.retiredEpochs,
     };
-    patch(emptyTopicChat(topicId, false));
     writeStored("kulo:active-topic", topicId);
+    if (!wsOpen) {
+      const mem = r.topicCache.get(topicId);
+      if (mem) {
+        r.conv = mem.conversationId;
+        if (mem.projection) r.thread = mem.projection;
+        r.offlineHydrated = true;
+        r.changing = false;
+        patch({
+          ...emptyTopicChat(topicId, false), offlineCacheLoaded: true,
+          recentMessages: mem.recentMessages, historyBefore: mem.historyBefore, historyPage: mem.historyPage,
+        });
+        return;
+      }
+      patch(emptyTopicChat(topicId, false));
+      void r.hydrateOffline?.(topicId, nextSelVer);
+      return;
+    }
+    patch(emptyTopicChat(topicId, false));
     sendTopicSelection();
   };
   const refreshSnapshot = async () => {
@@ -433,9 +470,64 @@ export function useKuloHubConnection() {
     };
     const resetRoot = (convId: number) => {
       ops.cancelLive();
+      r.topicCache.remove("root");
       Object.assign(r, { conv: convId, rootConv: convId, changing: false, seenIds: new Set<number>() });
       ops.patch((s) => ({ ...s, ...emptyTopicChat("root", true), agentTerminal: s.agentTerminal?.topicId === "root" ? null : s.agentTerminal }));
     };
+    let offlineCtrl: AbortController | undefined;
+    const hydrateOffline = async (topicId: string, expectedSelVer: number) => {
+      if (lc.closed || r.ready !== null || r.selVer !== expectedSelVer || r.topic !== topicId) return;
+      offlineCtrl?.abort();
+      const ctrl = (offlineCtrl = new AbortController());
+      const snap = await fetchOfflineCacheSnapshot(topicId, ctrl.signal);
+      if (!snap || ctrl.signal.aborted || lc.closed || r.ready !== null || r.selVer !== expectedSelVer || r.topic !== topicId) return;
+      const scope = deliveryScopeForIdentity(snap.deliveryIdentity);
+      r.topicCache.setScope(scope);
+      try {
+        localStorage.setItem(SCOPE_KEY, scope);
+        ops.bindOutbox(scope);
+      } catch { /* ignore storage errors while hydrating offline */ }
+      const resolvedTopic = snap.activeTopicId;
+      const nextProj = buildOfflineThreadProjection(snap, r.thread?.retiredEpochs);
+      if (snap.activeConversationId !== undefined) r.conv = snap.activeConversationId;
+      if (nextProj) r.thread = nextProj;
+      r.offlineHydrated = true;
+      r.changing = false;
+      const id = snap.deliveryIdentity;
+      const topicReadHubId = id.generation ? JSON.stringify([id.hubId, id.generation]) : id.hubId;
+      ops.patch((s) => {
+        if (s.connected || s.subscriptionsReady) return s;
+        const keepExistingRows = s.activeTopicId === resolvedTopic && s.recentMessages.length > 0;
+        const recentMessages = keepExistingRows ? s.recentMessages : snap.messages;
+        const historyBefore = keepExistingRows ? s.historyBefore : snap.historyBefore;
+        const historyPage = keepExistingRows && s.historyPage.topicId === resolvedTopic
+          ? s.historyPage
+          : { topicId: resolvedTopic, messages: [] as P.ChatDisplayItem[], hasMore: true };
+        r.topicCache.save({
+          topicId: resolvedTopic, conversationId: snap.activeConversationId,
+          recentMessages, historyBefore, historyPage, projection: nextProj,
+        });
+        return {
+          ...s,
+          deliveryScope: scope,
+          activeTopicId: resolvedTopic,
+          topics: s.topicsLoaded && s.topics.length ? s.topics : snap.topics,
+          topicsLoaded: s.topicsLoaded || snap.topics.length > 0,
+          projects: s.projects.length ? s.projects : snap.projects,
+          topicActivities: Object.keys(s.topicActivities).length ? s.topicActivities : snap.topicActivities,
+          ...(snap.topicReadAt && !s.topicReadAt ? { topicReadAt: snap.topicReadAt, topicReadHubId } : {}),
+          envs: s.envs.length ? s.envs : snap.envs,
+          cluster: s.cluster ?? snap.cluster,
+          ...(snap.settings && !s.settings ? { settings: snap.settings, settingsLoadFailed: false } : {}),
+          recentMessages,
+          historyBefore,
+          historyPage,
+          live: EMPTY_LIVE,
+          offlineCacheLoaded: true,
+        };
+      });
+    };
+    r.hydrateOffline = hydrateOffline;
     const disconnect = (reason: string) => {
       // Keep the rendered value in sync with the watermark if reconnecting
       // before the scheduled animation frame has painted.
@@ -466,12 +558,17 @@ export function useKuloHubConnection() {
     };
     const connect = async () => {
       if (lc.closed || lc.connecting || r.ws) return;
-      if (!navigator.onLine) return scheduleReconnect();
+      if (!navigator.onLine) {
+        void ensureMediaSession(true).catch(() => undefined).finally(() => void hydrateOffline(r.topic, r.selVer));
+        return scheduleReconnect();
+      }
       lc.connecting = true;
-      try { await ensureMediaSession(true); }
+      let session: Awaited<ReturnType<typeof ensureMediaSession>>;
+      try { session = await ensureMediaSession(true); }
       catch (e) {
         lc.connecting = false;
         if (!lc.closed) {
+          void hydrateOffline(r.topic, r.selVer);
           ops.patch({ globalError: errMsg(e, "媒体连接未就绪", "The media connection is not ready") });
           scheduleReconnect();
         }
@@ -479,6 +576,12 @@ export function useKuloHubConnection() {
       }
       lc.connecting = false;
       if (lc.closed) return;
+      if (session.offline) {
+        ops.patch((s) => (s.globalError ? { ...s, globalError: null } : s));
+        void hydrateOffline(r.topic, r.selVer);
+        scheduleReconnect();
+        return;
+      }
       const proto = window.location.protocol === "https:" ? "wss" : "ws", token = getAuthTokenFromUrl(), initVer = r.selVer;
       const params = new URLSearchParams({ ticketDeltas: "1", selectionVersion: String(initVer), ...(token ? { token } : {}), ...(r.topic ? { topic: r.topic } : {}) });
       const ws = new WebSocket(`${proto}://${window.location.host}/ws/client?${params}`), sock: SockState = { versioned: false, ping: false, tickets: [], resyncing: false };
@@ -533,9 +636,11 @@ export function useKuloHubConnection() {
       void ops.transmitAck({ type: lc.sock?.ping ? "client.ping" : "state.sync" }, 10_000)
         .catch(() => void (!lc.closed && r.ws === ws && disconnect(t("中枢连接无响应，正在重新连接", "The Hub connection is unresponsive. Reconnecting"))));
     });
-    every(60_000, () => void ensureMediaSession().catch((e: unknown) => void (!lc.closed && ops.patch({ globalError: errMsg(e, "媒体连接已过期", "The media connection has expired") }))));
+    every(60_000, () => void ensureMediaSession().catch((e: unknown) => void (!lc.closed && r.ready !== null && ops.patch({ globalError: errMsg(e, "媒体连接已过期", "The media connection has expired") }))));
     const offAll = [
       () => (lc.closed = true),
+      () => offlineCtrl?.abort(),
+      () => (r.hydrateOffline = undefined),
       ops.cancelLive,
       () => [lc.retry, lc.opening, settingsFallback].forEach(clearTimeout),
       () => (r.recovery = undefined),
@@ -568,8 +673,12 @@ export function useKuloHubConnection() {
     }
     return true;
   };
-  const hasHist = state.historyPage.topicId === state.activeTopicId &&
-    (state.historyPage.beforeEntryId !== undefined || !state.historyPage.hasMore || state.historyPage.messages.length > 0);
+  const hasTopicHistoryPage = (s: HubState) =>
+    s.historyPage.topicId === s.activeTopicId &&
+    (s.historyPage.beforeEntryId !== undefined || !s.historyPage.hasMore || s.historyPage.messages.length > 0);
+  const historyBeforeCursor = (s: HubState): number | undefined =>
+    hasTopicHistoryPage(s) ? (s.historyPage.hasMore ? s.historyPage.beforeEntryId : undefined) : s.historyBefore;
+  const hasHist = hasTopicHistoryPage(state);
   const hMsgs = state.historyPage.messages;
   let messages = state.recentMessages;
   if (hasHist) {
@@ -580,18 +689,21 @@ export function useKuloHubConnection() {
       messages = merged;
     }
   }
-  const canLoadHistory = hasHist ? state.historyPage.hasMore : state.historyBefore !== undefined;
-  const loadEarlierMessages = async () => {
-    const before = hasHist ? state.historyPage.beforeEntryId : state.historyBefore;
-    if (state.historyLoading || before === undefined) return;
+  const historyCursor = historyBeforeCursor(state);
+  const canLoadHistory = historyCursor !== undefined;
+  const loadEarlierMessages = async (opts?: { beforeCommit?: () => void }) => {
+    const cur = latest.current;
+    const before = historyBeforeCursor(cur);
+    if (cur.historyLoading || before === undefined) return;
     const requested = r.thread;
-    const [topicId, convId, sel, sock] = [state.activeTopicId, r.conv, r.selVer, r.ws];
+    const [topicId, convId, sel, sock] = [cur.activeTopicId, r.conv, r.selVer, r.ws];
     patch({ historyLoading: true });
     try {
       const page = await kuloRest.getTopicHistory(topicId, before);
       if (r.topic !== topicId || r.conv !== convId || r.selVer !== sel || r.ws !== sock) return;
       if (r.thread?.scope !== requested?.scope || !acceptPage(page, topicId)) return;
       const current = r.thread;
+      opts?.beforeCommit?.();
       patch(s => {
         const history = s.historyPage.topicId === topicId ? s.historyPage.messages : [];
         const older = threadPageItems(page.messages, before, [...history, ...s.recentMessages], current?.tombstones ?? [], x => x.id);
@@ -603,7 +715,7 @@ export function useKuloHubConnection() {
   };
   const { topicErrors, globalError, recentMessages: _rm, historyBefore: _hb, historyPage: _hp, agentTerminal, ...pub } = state;
   return {
-    ...pub, ...actions.public, messages, canLoadHistory, loadEarlierMessages, acceptPage, threadProjection: r.thread,
+    ...pub, ...actions.public, messages, canLoadHistory, historyCursor, loadEarlierMessages, acceptPage, threadProjection: r.thread,
     settingsLoadFailed: !state.settings && state.settingsLoadFailed,
     terminalEntries: agentTerminal?.topicId === state.activeTopicId ? agentTerminal.entries : EMPTY_TERMINAL,
     lastError: topicErrors[state.activeTopicId] ?? globalError,

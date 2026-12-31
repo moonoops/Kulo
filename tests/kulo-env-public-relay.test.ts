@@ -11,7 +11,8 @@ import { RelayServer } from "../packages/env/src/relay-server.js";
 import * as P from "@kulo/protocol";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fallbackNetworkInterfaces, selectDeviceNetworkIps } from "../packages/env/src/device-network.js";
+import { orderedCandidates, publicIps } from "../packages/hub/src/public-endpoint-candidates.js";
+import { fallbackNetworkInterfaces, selectDeviceNetworkIps, selectDevicePublicIps } from "../packages/env/src/device-network.js";
 import { makePeerConfig } from "./helpers/domain-fixtures.js";
 import { createDeferred, registerCleanup as clean } from "./helpers/temp-env.js";
 
@@ -137,24 +138,42 @@ class MemEnvWs extends EventEmitter {
 }
 
 function mockListener() {
-  let port = 0;
-  const server = Object.assign(new EventEmitter(), {
-    listening: false,
-    address: () => ({ family: "IPv4", address: "0.0.0.0", port }),
-    close(done?: () => void) {
-      server.listening = false;
-      server.emit("close");
-      done?.();
-    },
-  });
-  const listen = vi.fn((o: { port: number }, ready: () => void) => {
-    [port, server.listening] = [o.port, true];
+  const listeners: Array<EventEmitter & { listening: boolean; host?: string; address: () => { family: string; address: string; port: number }; close: (done?: () => void) => void }> = [];
+  const listen = vi.fn((o: { host?: string; port: number }, ready: () => void) => {
+    const srv = listeners.at(-1)!;
+    srv.host = o.host;
+    srv.listening = true;
+    srv.address = () => ({ family: o.host === "::" ? "IPv6" : "IPv4", address: o.host ?? "0.0.0.0", port: o.port });
     ready();
-    return server;
+    return srv;
   });
-  Object.assign(server, { listen });
-  createServer.mockImplementation((_o, accept) => server.on("connection", accept));
-  return { server, listen };
+  const facade = {
+    emit(ev: string, ...args: unknown[]) {
+      const target = listeners.find((s) => s.listening) ?? listeners[0];
+      return target ? target.emit(ev, ...args) : false;
+    },
+    emitV6(ev: string, ...args: unknown[]) {
+      const target = listeners.find((s) => s.listening && s.host === "::");
+      return target ? target.emit(ev, ...args) : false;
+    },
+  };
+  createServer.mockImplementation((_o, accept) => {
+    const srv = Object.assign(new EventEmitter(), {
+      listening: false,
+      host: undefined as string | undefined,
+      address: () => ({ family: "IPv4", address: "0.0.0.0", port: 0 }),
+      close(done?: () => void) {
+        srv.listening = false;
+        srv.emit("close");
+        done?.();
+      },
+      listen,
+    });
+    if (accept) srv.on("connection", accept);
+    listeners.push(srv);
+    return srv;
+  });
+  return { server: facade, listen };
 }
 
 function muxFix() {
@@ -211,7 +230,7 @@ describe("public ingress, relay mux & relay server", () => {
       E.collectDevicePublicIps(snap), selectDeviceNetworkIps(fallbackNetworkInterfaces("linux", snap)),
       hasSystemTailscaleInterface(noTs), hasSystemTailscaleInterface({ tailscale0: [ifa("100.64.10.1")] }),
       hasSystemTailscaleInterface({ utun7: [ifa("fd7a:115c:a1e0::1")] }),
-    ], [["8.8.8.8", "2606:4700:4700::1111"], ["192.168.10.2", "100.64.10.1", "fd7a:115c:a1e0::1"], false, true, true]);
+    ], [["2606:4700:4700::1111", "8.8.8.8"], ["192.168.10.2", "100.64.10.1", "fd7a:115c:a1e0::1"], false, true, true]);
 
     const { server, listen } = mockListener();
     const ing = new E.PublicIngressManager();
@@ -220,7 +239,10 @@ describe("public ingress, relay mux & relay server", () => {
     await ing.setRelayHandler(h1, { maxPerIpConnections: 1 });
     is(calls(createServer), 0);
     await ing.ensureListening(7790);
-    has(listen.mock.calls[0]?.[0], { port: 7790 });
+    eq(listen.mock.calls.slice(0, 2).map((c) => c[0]), [
+      { host: "0.0.0.0", port: 7790 },
+      { host: "::", port: 7790, ipv6Only: true },
+    ]);
     const push = (b?: Buffer) => {
       const s = new MemClient();
       server.emit("connection", s);
@@ -263,7 +285,7 @@ describe("public ingress, relay mux & relay server", () => {
     ing2.clearLocalHubTarget();
     await pair;
     await ing2.releaseIdleListener();
-    eq([ing2.ownsRelayHandler(relayFn), ing2.listenPort, calls(l2)], [true, 7790, 1]);
+    eq([ing2.ownsRelayHandler(relayFn), ing2.listenPort, calls(l2)], [true, 7790, 2]);
     ing2.clearTarget(relayFn);
     await ing2.releaseIdleListener();
     is(ing2.isListening(), false);
@@ -370,7 +392,7 @@ describe("public ingress, relay mux & relay server", () => {
     okTls.resolve();
     await inst;
     expect(probe).toHaveBeenCalledWith({ host: "127.0.0.1", port: 8443 }, target.expectedSpkiSHA256, expect.any(AbortSignal));
-    eq([r1.ingress.mode, r1.ingress.listenPort, calls(r1.listen), wire.readyState, c.destroyed], ["local-hub", 7790, 1, WebSocket.CLOSED, true]);
+    eq([r1.ingress.mode, r1.ingress.listenPort, calls(r1.listen), wire.readyState, c.destroyed], ["local-hub", 7790, 2, WebSocket.CLOSED, true]);
     await r1.stop();
 
     fakeClock();
@@ -379,7 +401,7 @@ describe("public ingress, relay mux & relay server", () => {
     await r2.relay.handOffToHub();
     eq(await at(3_001, () => [r2.ingress.mode, r2.ingress.isListening(), r2.dial().destroyed]), ["stopped", true, true]);
     await r2.ingress.setLocalHubTarget(target);
-    eq([r2.ingress.mode, calls(r2.listen)], ["local-hub", 1]);
+    eq([r2.ingress.mode, calls(r2.listen)], ["local-hub", 2]);
     await r2.stop();
 
     const [old, next] = [new MemTunnel(), new MemTunnel()];
@@ -550,5 +572,140 @@ describe("public endpoint probe & EnvManager relay control", () => {
     cur.close(1000);
     await disc;
     is(vi.getTimerCount(), 0);
+  });
+
+  it("binds dual-stack IPv4+IPv6 with graceful IPv6 fallback, prefers stable IPv6 > IPv4 & competes across relays", async () => {
+    // 1. PublicIngressManager binds 0.0.0.0 + :: (ipv6Only: true), and falls back cleanly to IPv4-only on EAFNOSUPPORT
+    const listenCalls: Array<Record<string, unknown>> = [];
+    const v4Ok = Object.assign(new EventEmitter(), {
+      listening: false,
+      address: () => ({ family: "IPv4", address: "0.0.0.0", port: 7790 }),
+      close(done?: () => void) { v4Ok.listening = false; done?.(); },
+      listen(o: Record<string, unknown>, ready: () => void) {
+        listenCalls.push(o);
+        v4Ok.listening = true;
+        ready();
+        return v4Ok;
+      },
+    });
+    const v6Fail = Object.assign(new EventEmitter(), {
+      close: vi.fn((done?: () => void) => done?.()),
+      listen(o: Record<string, unknown>) {
+        listenCalls.push(o);
+        queueMicrotask(() => v6Fail.emit("error", Object.assign(new Error("no ipv6"), { code: "EAFNOSUPPORT" })));
+        return v6Fail;
+      },
+    });
+    createServer.mockReturnValueOnce(v4Ok).mockReturnValueOnce(v6Fail);
+    const ing = new E.PublicIngressManager();
+    clean(() => ing.stop());
+    await ing.ensureListening(7790);
+    eq(listenCalls, [{ host: "0.0.0.0", port: 7790 }, { host: "::", port: 7790, ipv6Only: true }]);
+    is(v6Fail.close.mock.calls.length, 1);
+    is(ing.isListening(), true);
+    is(ing.listenPort, 7790);
+
+    // 2. selectDevicePublicIps prefers stable IPv6 over temporary/unusable and orders v6 before v4
+    eq(selectDevicePublicIps([
+      {
+        name: "en0", active: true, lan: true,
+        addresses: [
+          { address: "203.0.113.9", prefixLength: 24 },
+          { address: "2409:8a00:1::dead", prefixLength: 64, unusable: true },
+          { address: "2409:8a00:1::9999", prefixLength: 64, temporary: true },
+          { address: "2409:8a00:1::1", prefixLength: 64, temporary: false },
+        ],
+      },
+      { name: "utun2", active: true, lan: false, addresses: [{ address: "2606:4700::2", prefixLength: 64 }] },
+      { name: "ppp0", active: true, lan: false, addresses: [{ address: "198.51.100.5", prefixLength: 32 }] },
+    ]), ["2409:8a00:1::1", "198.51.100.5", "203.0.113.9"]);
+
+    // 3. Hub candidate ordering puts IPv6 > domain > IPv4 within public and relay routes
+    eq(publicIps(["8.8.8.8", "2409:8a00:1::1", "1.1.1.1"]), ["2409:8a00:1::1", "1.1.1.1", "8.8.8.8"]);
+    eq(orderedCandidates([
+      { route: "public", origin: "https://1.1.1.1:7790" },
+      { route: "public", origin: "https://hub.example.com:7790" },
+      { route: "public", origin: "https://[2409:8a00:1::1]:7790" },
+      { route: "relay", origin: "https://8.8.8.8:7790", relayNodeId: "r-us" },
+      { route: "relay", origin: "https://[2409:8a00:2::1]:7790", relayNodeId: "r-cn" },
+    ]).map((c) => c.origin), [
+      "https://[2409:8a00:1::1]:7790",
+      "https://hub.example.com:7790",
+      "https://1.1.1.1:7790",
+      "https://[2409:8a00:2::1]:7790",
+      "https://8.8.8.8:7790",
+    ]);
+
+    // 4. probePublicEndpoint tries IPv6 before IPv4 even when DNS lists IPv4 first, and falls back to IPv4 if IPv6 fails
+    const dualReq: P.HubPublicProbeRequest = {
+      requestId: "probe-dual", configRevision: 2, hubId: "primary",
+      origin: "https://dual.example:7790", probeNonce: "nonce-dual", expectedSpkiSHA256: spki, timeoutMs: 5_000,
+    };
+    const [a4, a6]: LookupAddress[] = [{ address: "203.0.113.8", family: 4 }, { address: "2606:4700::2222", family: 6 }];
+    const dialed: string[] = [];
+    lookup.mockResolvedValue([a4, a6]);
+    pinnedFetch.mockImplementation(async (_u: URL, _i: RequestInit, policy: PinnedTlsOptions) => {
+      let addr = "";
+      policy.lookup!("dual.example", {}, (_e, ip) => { addr = String(ip); });
+      dialed.push(addr);
+      if (addr === a6.address) throw new Error("ipv6 unreachable");
+      return Response.json({ hubId: "primary", proofHmac: "dual-proof" });
+    });
+    has(await E.probePublicEndpoint(dualReq), { ok: true, resolvedIp: a4.address, addressFamily: "ipv4", proofHmac: "dual-proof" });
+    eq(dialed, [a6.address, a4.address]);
+
+    // 5. Peer endpoint selector: public IPv6 staggers ahead of public IPv4 & upgrades steady-state; multi-relay switches to faster relay
+    const [pubV6, pubV4] = ["https://[2409:8a00:1::1]:7790", "https://203.0.113.10:7790"];
+    const [relayUs, relayCn] = ["https://198.51.100.20:7790", "https://198.51.100.21:7790"];
+    let nowMs = 0;
+    const peerCfg = makePeerConfig({
+      deviceId: "peer-1", name: "Peer", hubUrl: pubV4, rootDir: "/w", clientToken: "tok", envToken: "env",
+      hubSpkiSHA256: spki,
+      hubEndpoints: [
+        { route: "public", origin: pubV4, tlsPinned: true },
+        { route: "public", origin: pubV6, tlsPinned: true },
+      ],
+    });
+    const probeStarts: Array<[string, number]> = [];
+    vi.useFakeTimers();
+    const sel = createPeerEndpointSelector({ config: peerCfg, activeHub: new URL(pubV4) }, {
+      now: () => nowMs,
+      probe: async (t, sig) => {
+        probeStarts.push([t.origin, Date.now()]);
+        if (t.origin === pubV6) return;
+        await new Promise<void>((_, rej) => sig.addEventListener("abort", () => rej(sig.reason), { once: true }));
+      },
+    });
+    const tStart = Date.now();
+    const chosen = await sel.selectPrimaryRoute();
+    is(chosen.origin, pubV6);
+    eq(probeStarts, [[pubV6, tStart]]);
+    // Steady-state upgrade from public IPv4 -> public IPv6
+    const upgraded = await sel.probeBetterRoute();
+    is(upgraded?.origin, pubV6);
+    vi.useRealTimers();
+
+    // Multi-relay RTT competition (relay-us 300ms -> relay-cn 30ms over 3 wins)
+    const relayCfg = makePeerConfig({
+      deviceId: "peer-2", name: "Peer2", hubUrl: relayUs, rootDir: "/w", clientToken: "tok", envToken: "env",
+      hubSpkiSHA256: spki,
+      hubEndpoints: [
+        { route: "relay", origin: relayUs, relayNodeId: "us", tlsPinned: true },
+        { route: "relay", origin: relayCn, relayNodeId: "cn", tlsPinned: true },
+      ],
+    });
+    let rClock = 0;
+    const relaySel = createPeerEndpointSelector({ config: relayCfg, activeHub: new URL(relayUs) }, {
+      now: () => rClock,
+      probe: async (t) => {
+        rClock += t.origin === relayUs ? 300 : 30;
+      },
+    });
+    rClock = 70_000;
+    is(await relaySel.probeBetterRoute(), undefined);
+    rClock = 100_000;
+    is(await relaySel.probeBetterRoute(), undefined);
+    rClock = 130_000;
+    is((await relaySel.probeBetterRoute())?.origin, relayCn);
   });
 });

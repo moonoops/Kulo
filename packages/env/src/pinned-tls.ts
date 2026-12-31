@@ -25,7 +25,7 @@ export function verifyPeerSpkiSha256(cert: PeerCert | null | undefined, expected
   } catch (cause) { return new Error("Invalid TLS certificate", { cause }); }
 }
 
-export interface PinnedHttpsAgentOptions { nodeId?: string; lookup?: LookupFunction; keepAlive?: boolean; timeoutMs?: number; signal?: AbortSignal }
+export interface PinnedHttpsAgentOptions { nodeId?: string; lookup?: LookupFunction; keepAlive?: boolean; timeoutMs?: number; signal?: AbortSignal; servername?: string }
 export interface PinnedTlsOptions extends Omit<PinnedHttpsAgentOptions, "keepAlive"> { expectedSpkiSHA256: string }
 export type PinnedFetchResponse = Response;
 export interface PinnedWebSocketOptions extends PinnedTlsOptions,
@@ -34,7 +34,7 @@ export interface PinnedWebSocketOptions extends PinnedTlsOptions,
 class PinnedHttpsAgent extends Agent {
   readonly #pending = new Set<(err: Error) => void>();
   constructor(private readonly pin: string, private readonly opts: PinnedHttpsAgentOptions) { super({ keepAlive: opts.keepAlive ?? false, maxCachedSessions: 0 }); }
-  override getName(o?: RequestOptions) { return `${super.getName(o)}:${this.pin}:${this.opts.nodeId ?? ""}`; }
+  override getName(o?: RequestOptions) { return `${super.getName(o)}:${this.pin}:${this.opts.nodeId ?? ""}:${this.opts.servername ?? ""}`; }
   override destroy() {
     for (const fail of this.#pending) fail(tlsErr("kulo_tls_closed", "TLS agent closed"));
     super.destroy();
@@ -44,7 +44,7 @@ class PinnedHttpsAgent extends Agent {
     const cb = onConn as (err: Error | null, stream?: Duplex) => void, { timeoutMs = 10_000, lookup = o.lookup, signal } = this.opts;
     const host = (o.hostname ?? o.host ?? "localhost").replace(/^\[|\]$/g, "");
     const dial = {
-      host, port: Number(o.port ?? 443), servername: isIP(host) ? undefined : host,
+      host, port: Number(o.port ?? 443), servername: this.opts.servername ?? (isIP(host) ? undefined : host),
       rejectUnauthorized: false, ALPNProtocols: ["http/1.1"], signal, ...(lookup && { lookup, autoSelectFamily: false }),
     };
     let sock: tls.TLSSocket;
@@ -68,10 +68,24 @@ export function createPinnedHttpsAgent(pin: string, opts: PinnedHttpsAgentOption
   if (!isValidSpkiSha256(pin)) throw badPin();
   return new PinnedHttpsAgent(pin, { ...opts });
 }
-export async function verifyPinnedTarget(target: { host: string; port: number }, pin: string, signal?: AbortSignal) {
+export async function verifyPinnedTarget(
+  target: { host: string; port: number },
+  pin: string,
+  signal?: AbortSignal,
+  opts?: Pick<PinnedHttpsAgentOptions, "servername" | "lookup" | "timeoutMs">,
+) {
   signal?.throwIfAborted();
-  const ag = createPinnedHttpsAgent(pin, { timeoutMs: 5_000, signal });
-  await new Promise<void>((res, rej) => ag.createConnection(target, (err, s) => { if (err) return rej(err); s.destroy(); res(); }));
+  const ag = createPinnedHttpsAgent(pin, {
+    timeoutMs: opts?.timeoutMs ?? 5_000,
+    signal,
+    servername: opts?.servername,
+    lookup: opts?.lookup,
+  });
+  try {
+    await new Promise<void>((res, rej) => ag.createConnection(target, (err, s) => { if (err) return rej(err); s.destroy(); res(); }));
+  } finally {
+    ag.destroy();
+  }
 }
 export async function pinnedFetch(url: string | URL, init: RequestInit | undefined, opts: PinnedTlsOptions): Promise<PinnedFetchResponse> {
   const target = new URL(url), body = init?.body, { expectedSpkiSHA256: pin, timeoutMs } = opts;
@@ -99,8 +113,8 @@ export async function pinnedFetch(url: string | URL, init: RequestInit | undefin
 export function createPinnedWebSocket(url: string | URL, opts: PinnedWebSocketOptions): WebSocket {
   const target = new URL(url);
   if (target.protocol !== "wss:") throw new TypeError("Pinned WebSockets require WSS");
-  const { expectedSpkiSHA256: pin, nodeId, lookup, timeoutMs, protocols, ...rest } = opts, ht = rest.handshakeTimeout ?? timeoutMs;
-  const agent = createPinnedHttpsAgent(pin, { nodeId, lookup, timeoutMs: timeoutMs ?? ht, signal: opts.signal });
+  const { expectedSpkiSHA256: pin, nodeId, lookup, timeoutMs, protocols, servername, ...rest } = opts, ht = rest.handshakeTimeout ?? timeoutMs;
+  const agent = createPinnedHttpsAgent(pin, { nodeId, lookup, timeoutMs: timeoutMs ?? ht, signal: opts.signal, servername });
   const ws = new WebSocket(target, protocols, { ...rest, handshakeTimeout: ht, agent, followRedirects: false });
   ws.once("close", () => agent.destroy());
   return ws;

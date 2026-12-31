@@ -11,9 +11,9 @@ export function isSystemSpecialist(id: unknown): id is SystemSpecialist {
 }
 
 export const specialistDefaults = {
-  orchestrator: { name: "Orchestrator", avatar: "owl" },
-  evolver: { name: "Evolver", avatar: "mini-astro" },
-} satisfies Record<SystemSpecialist, { name: string; avatar: string }>;
+  orchestrator: { name: "Orchestrator", avatar: "owl", enabled: true },
+  evolver: { name: "Evolver", avatar: "programmer", enabled: false },
+} satisfies Record<SystemSpecialist, { name: string; avatar: string; enabled: boolean }>;
 
 /** A reserved member, its direct topic and the conversation index must agree.
  * Never repair a broken link by assigning somebody else's history. */

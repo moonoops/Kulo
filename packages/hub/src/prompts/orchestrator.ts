@@ -60,8 +60,8 @@ const formatUserNameLine = (userName?: string): string => {
 };
 
 const fileDelivery = (language?: KuloLanguage) => language === "en"
-  ? "Delegate with the user's write limits and destination. Keep read-only previews inline. Distinguish discussion of a quoted file from a resend request. Verify requested files and use kulo_publish_asset(path or asset_id). Only this turn's published receipt confirms delivery. Never link local paths."
-  : "委托时传达用户的写入限制和交付位置。只读预览在回复中展示。引用附件时区分讨论和重发。用户要附件时，核验最终文件后用 kulo_publish_asset(path 或 asset_id) 发送。只有本次 published 回执才算送达。禁止用本地路径做链接。";
+  ? "Delegate with the user's write limits and destination. Keep read-only previews inline. Distinguish discussion of a quoted file from a resend request. Verify requested files and use kulo_publish_asset(path or asset_id, name). Give files you create or publish clean, descriptive names in the user's language—avoid raw UUID or temp names. Only this turn's published receipt confirms delivery. Never link local paths."
+  : "委托时传达用户的写入限制和交付位置。只读预览在回复中展示。引用附件时区分讨论和重发。用户要附件时，核验最终文件后用 kulo_publish_asset(path 或 asset_id, name) 发送；自己生成或发送给用户的文件请起清晰易懂的文件名（贴合用户语言和内容，避免临时或 UUID 等怪名字）。只有本次 published 回执才算送达。禁止用本地路径做链接。";
 
 export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguage, executionTrustMode: ExecutionTrustMode = "trusted", userName?: string): string {
   const defaultLanguage = language === "en" ? "English" : "Chinese";
@@ -328,7 +328,7 @@ export function createOrchestratorSections(options: {
         + (plan?.ok && plan.previousReference ? ` Previous reference=${plan.previousReference}. Decide if this is a follow-up. For file attachments specify the source env_id.` : ""),
       "Choose by intent. For diagnostics use kulo_host_action(action=inspect, env_id). For tasks use kulo_dispatch with env_id, project_id or target_scope=sender_device|hub_local. For multiple computers call separately and verify each receipt. Never substitute an offline device.",
       ...mdTable(["env_id", "Name", "Platform", "Capabilities", "Root Directory"], envRows),
-      ...(hasAndroid ? ["Phone tasks use `execution_domain=android` (use `inline_wait_ms` up to 30000 for quick checks/screenshots)."] : []),
+      ...(hasAndroid ? ["Phone tasks require `execution_domain=android` via an external-capable member from `kulo_status(action=\"members\")` (runs asynchronously in the background)."] : []),
       ...(target ? [`Active target device constraint: ${target} (${targetDevice?.name ?? "unknown"}, ${targetKind})—never substitute another device.`] : []),
     ].join("\n");
   });

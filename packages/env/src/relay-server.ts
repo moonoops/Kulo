@@ -1,7 +1,7 @@
 import type { Socket } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import {
-  KULO_RELAY_SUBPROTOCOL, RELAY_MAX_DIRECT_FORWARDS, isValidSpkiSha256, normalizeIp,
+  ipFamilyOf, KULO_RELAY_SUBPROTOCOL, RELAY_MAX_DIRECT_FORWARDS, isValidSpkiSha256, normalizeIp,
   type EnvRelayStatusReport, type HubRelayConfigDirective as RelayDir, type RelayDirectForward, type RelayDirectTarget,
 } from "@kulo/protocol";
 import type WebSocket from "ws";
@@ -9,21 +9,32 @@ import { hasSystemTailscaleInterface } from "./device-network.js";
 import { verifyPinnedTarget } from "./pinned-tls.js";
 import { connectPublicIngress, type PublicIngressConnection, type PublicIngressHandler, type PublicIngressManager } from "./public-ingress.js";
 import { openRelayTunnel, RelayMux, type WsRelayTarget } from "./relay-mux.js";
+import type { VoiceEdgeServer } from "./voice-edge-server.js";
 export type { WsRelayTarget } from "./relay-mux.js";
 
 export interface RelayServerOptions {
-  publicIngress: PublicIngressManager; getWsRelayTarget(): WsRelayTarget | null; onStatusChange(report: EnvRelayStatusReport): void;
+  publicIngress: PublicIngressManager;
+  getWsRelayTarget(): WsRelayTarget | null;
+  onStatusChange(report: EnvRelayStatusReport): void;
+  voiceEdge?: VoiceEdgeServer;
 }
 interface Binding { cfg: RelayDir; bh: RelayBackhaul; handle: PublicIngressHandler; ready: Promise<void>; leaseT?: NodeJS.Timeout }
 
 const posInt = (n: number) => Number.isSafeInteger(n) && n > 0;
 const portOk = (p: number, min = 1) => Number.isInteger(p) && p >= min && p <= 65535;
+const wantsRelay = (d: RelayDir) => d.allowRelay !== false;
+const wantsVoiceEdge = (d: RelayDir) => d.allowVoiceEdge === true;
 const sameBh = (a: RelayDir, b: RelayDir) => a.hubId === b.hubId && a.expectedSpkiSHA256 === b.expectedSpkiSHA256 && isDeepStrictEqual(a.directTargets, b.directTargets);
 const sameCfg = (a: RelayDir, b: RelayDir) => a.listenPort === b.listenPort && a.maxConnections === b.maxConnections && a.maxPerIpConnections === b.maxPerIpConnections && sameBh(a, b);
-const validDir = (d: RelayDir) =>
-  typeof d.hubId === "string" && d.hubId.length > 0 && isValidSpkiSha256(d.expectedSpkiSHA256) && d.wsRelayPath === "/ws/relay" &&
-  posInt(d.maxConnections) && posInt(d.maxPerIpConnections) && portOk(d.listenPort, 0) &&
-  Array.isArray(d.directTargets) && d.directTargets.every((t) => t && (t.transport === "lan" || t.transport === "tailscale") && typeof t.host === "string" && t.host.length > 0 && portOk(t.port));
+const validDir = (d: RelayDir) => {
+  const relayOn = wantsRelay(d), edgeOn = wantsVoiceEdge(d);
+  if (!relayOn && !edgeOn) return false;
+  if (typeof d.hubId !== "string" || d.hubId.length === 0 || d.wsRelayPath !== "/ws/relay") return false;
+  if (!posInt(d.maxConnections) || !posInt(d.maxPerIpConnections) || !portOk(d.listenPort, 0)) return false;
+  if (!relayOn) return true;
+  return isValidSpkiSha256(d.expectedSpkiSHA256) &&
+    Array.isArray(d.directTargets) && d.directTargets.every((t) => t && (t.transport === "lan" || t.transport === "tailscale") && typeof t.host === "string" && t.host.length > 0 && portOk(t.port));
+};
 
 class RelayBackhaul {
   readonly #ac = new AbortController();
@@ -66,11 +77,17 @@ class RelayBackhaul {
     const t = this.#direct;
     if (t) {
       try {
-        await connectPublicIngress(inc, { ...t, onForward: (up) => {
+        await connectPublicIngress(inc, { ...t, onForward: (up, meta) => {
           // Publish one snapshot with the actual TCP source before forwarding ClientHello.
           const address = up.localAddress && normalizeIp(up.localAddress), port = up.localPort;
+          const clientIpFamily = meta?.clientIpFamily ?? ipFamilyOf(s.remoteAddress);
+          const backhaulIpFamily = ipFamilyOf(up.localAddress) ?? ipFamilyOf(up.remoteAddress) ?? ipFamilyOf(address);
           if (address && port && this.#forwards.size < RELAY_MAX_DIRECT_FORWARDS) {
-            this.#forwards.set(s, { address, port });
+            this.#forwards.set(s, {
+              address, port,
+              ...(clientIpFamily ? { clientIpFamily } : {}),
+              ...(backhaulIpFamily ? { backhaulIpFamily } : {}),
+            });
             up.once("close", closed);
           }
           this.onChange();
@@ -128,6 +145,7 @@ class RelayBackhaul {
 export class RelayServer {
   readonly #ing: PublicIngressManager;
   #latest?: RelayDir; #active?: Binding; #pending?: Binding;
+  #edgeCfg?: RelayDir; #edgeLeaseT?: NodeJS.Timeout;
   readonly #draining = new Map<RelayBackhaul, NodeJS.Timeout>();
   #closed = false; #bindErr?: Pick<EnvRelayStatusReport, "errorCode" | "error">; #lastJson?: string;
 
@@ -145,16 +163,75 @@ export class RelayServer {
     } else if (last) this.#latest = { ...last, enabled: false };
     this.#bindErr = undefined;
     if (dir?.enabled !== true || !Number.isSafeInteger(dir.leaseExpiresAt) || dir.leaseExpiresAt <= Date.now()) return this.#stop(false);
-    const ok = validDir(dir), pend = this.#pending;
-    if (pend && ok && sameCfg(pend.cfg, dir)) { this.#renew(pend, dir); return pend.ready; }
+    const ok = validDir(dir);
+    if (!ok) {
+      this.#clearPending();
+      await this.#disableVoiceEdge();
+      this.#bindErr = { errorCode: "relay_error", error: "Invalid relay config" };
+      this.#report(true);
+      return;
+    }
+    const relayOn = wantsRelay(dir), edgeOn = wantsVoiceEdge(dir);
+    if (edgeOn && this.opts.voiceEdge) {
+      try {
+        await this.opts.voiceEdge.enable(dir.listenPort, { maxConnections: dir.maxConnections, maxPerIpConnections: dir.maxPerIpConnections });
+        this.#edgeCfg = dir;
+        this.#renewEdge(dir);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        this.#bindErr = code === "EADDRINUSE" || code === "public_port_in_use"
+          ? { errorCode: "public_port_in_use", error: "Public port in use" } : { errorCode: "relay_error", error: "Voice edge listener failed" };
+        this.#report(true);
+        return;
+      }
+    } else {
+      await this.#disableVoiceEdge();
+    }
+    if (!relayOn) {
+      await this.#stopRelayOnly();
+      this.#report(true);
+      return;
+    }
+    const pend = this.#pending;
+    if (pend && sameCfg(pend.cfg, dir)) { this.#renew(pend, dir); return pend.ready; }
     this.#clearPending();
-    if (!ok) { this.#bindErr = { errorCode: "relay_error", error: "Invalid relay config" }; this.#report(true); return; }
     const act = this.#active, reuse = act && this.#auth(act.bh) && sameBh(act.cfg, dir) ? act : undefined;
     if (reuse && sameCfg(reuse.cfg, dir)) { this.#renew(reuse, dir); reuse.bh.refreshTunnel(); this.#report(true); return reuse.ready; }
     const bh = reuse?.bh ?? new RelayBackhaul(dir, this.opts, this.#auth, () => this.#report());
     const next: Binding = { cfg: dir, bh, handle: (inc) => bh.accept(inc), ready: Promise.resolve() };
     this.#pending = next; this.#renew(next, dir);
     return (next.ready = this.#bind(next));
+  }
+
+  #renewEdge(cfg: RelayDir) {
+    clearTimeout(this.#edgeLeaseT);
+    this.#edgeLeaseT = setTimeout(() => {
+      if (this.#edgeCfg === cfg && Date.now() >= cfg.leaseExpiresAt) {
+        void this.#disableVoiceEdge().then(() => this.#report(true));
+      } else if (this.#edgeCfg === cfg) {
+        this.#renewEdge(cfg);
+      }
+    }, Math.min(0x7fff_ffff, Math.max(0, cfg.leaseExpiresAt - Date.now()))).unref();
+  }
+
+  async #disableVoiceEdge() {
+    clearTimeout(this.#edgeLeaseT);
+    this.#edgeLeaseT = undefined;
+    this.#edgeCfg = undefined;
+    if (this.opts.voiceEdge?.enabled) await this.opts.voiceEdge.disable();
+  }
+
+  async #stopRelayOnly() {
+    const list = [this.#pending, this.#active];
+    this.#pending = this.#active = undefined;
+    for (const b of this.#draining.keys()) this.#endDrain(b);
+    const stops: Array<Promise<void>> = [];
+    for (const b of list) {
+      if (!b) continue;
+      this.#release(b);
+      stops.push(this.#ing.stop(b.handle));
+    }
+    await Promise.all(stops);
   }
 
   readonly #auth = (b: RelayBackhaul) => this.#active?.bh === b && this.#active.cfg.leaseExpiresAt > Date.now() && this.#ing.ownsRelayHandler(this.#active.handle);
@@ -227,6 +304,7 @@ export class RelayServer {
   close({ keepListening = false }: { keepListening?: boolean } = {}): Promise<void> { this.#closed = true; return this.#stop(keepListening); }
 
   async #stop(keep: boolean) {
+    await this.#disableVoiceEdge();
     const list = [this.#pending, this.#active];
     this.#pending = this.#active = this.#bindErr = undefined;
     for (const b of this.#draining.keys()) this.#endDrain(b);
@@ -242,12 +320,19 @@ export class RelayServer {
     let draining = 0;
     for (const b of this.#draining.keys()) if (!b.activeConnections) this.#endDrain(b); else draining += b.activeConnections;
     const act = this.#active && this.#ing.ownsRelayHandler(this.#active.handle) ? this.#active : undefined;
-    if (!this.#bindErr && !act && this.#pending) return;
-    const fw = act ? this.#ing.firewallStatus : undefined;
+    const edgeOn = Boolean(this.opts.voiceEdge?.enabled && this.#edgeCfg && this.#edgeCfg.leaseExpiresAt > Date.now() && this.#ing.isListening());
+    if (!this.#bindErr && !act && !edgeOn && this.#pending) return;
+    const listening = Boolean(act || edgeOn);
+    const fw = listening ? this.#ing.firewallStatus : undefined;
+    const edgeSpki = edgeOn ? this.opts.voiceEdge?.spkiSHA256 : undefined;
     const rep: EnvRelayStatusReport = {
-      configRevision: (!this.#bindErr && act ? act.cfg : this.#latest)?.configRevision ?? 0,
-      activeConnections: (act?.bh.activeConnections ?? 0) + draining, state: act ? "listening" : "stopped",
-      ...(act && { listenPort: this.#ing.listenPort }), ...(act?.bh.mode && { backhaulMode: act.bh.mode }), ...(fw && { firewall: fw }),
+      configRevision: (!this.#bindErr && (act?.cfg ?? (edgeOn ? this.#edgeCfg : undefined)) ? (act?.cfg ?? this.#edgeCfg)! : this.#latest)?.configRevision ?? 0,
+      activeConnections: (act?.bh.activeConnections ?? 0) + draining + (edgeOn ? (this.opts.voiceEdge?.activeSessionCount ?? 0) : 0),
+      state: listening ? "listening" : "stopped",
+      ...(listening && { listenPort: this.#ing.listenPort }),
+      ...(act?.bh.mode && { backhaulMode: act.bh.mode }),
+      ...(fw && { firewall: fw }),
+      ...(edgeOn && edgeSpki ? { voiceEdgeReady: true, voiceEdgeSpkiSHA256: edgeSpki } : {}),
     };
     if (this.#bindErr) Object.assign(rep, { state: "error", ...this.#bindErr });
     else if (act?.bh.unavailable) Object.assign(rep, { state: "error", errorCode: "backhaul_unavailable", error: "Relay backhaul unavailable" });

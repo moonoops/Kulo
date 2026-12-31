@@ -129,7 +129,7 @@ async function seedProjectAndTicket(hub: KuloHub, opts: {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
-  it("counts only enabled MCP argument failures, keeps their error format, and permits corrected calls", async () => {
+  it("returns non-executing tool errors only for enabled MCP tools and permits corrected calls", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const onCorrection = vi.fn();
     const mcp = await startMainBrainMcp({
@@ -153,7 +153,10 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
         if (name === "kulo_memory") {
           expect(bad.result).toMatchObject({ isError: true, structuredContent: data });
           expect(bad.text).toContain("No search was run");
-        } else expect(bad.error).toMatchObject({ code: -32602, data });
+        } else {
+          expect(bad.result).toMatchObject({ isError: true, structuredContent: data });
+          expect(bad.text).toContain("execute_at");
+        }
         expect(JSON.stringify(bad.body).includes("[KULO_RUNAWAY]")).toBe(i === 3);
       }
       expect((await call(name, args)).json).toMatchObject({ source: "runaway_guard", code: "runaway_action_blocked" });
@@ -161,7 +164,9 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect(handler).not.toHaveBeenCalled();
     expect((await call("kulo_dispatch", { goal: "review" })).json).toEqual({ ok: true });
     expect(handler).toHaveBeenCalledTimes(1);
-    expect(onCorrection.mock.calls).toEqual(Array(12).fill(["kulo_memory", "history_search_missing_query"]));
+    expect(onCorrection.mock.calls).toEqual([
+      ...Array(12).fill(["kulo_dispatch", "invalid_input"]), ...Array(12).fill(["kulo_memory", "history_search_missing_query"]),
+    ]);
   });
 
   it("treats only the exact empty history search cursor as a first page and preserves filters", async () => {
@@ -177,7 +182,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       expect((await call("kulo_memory", { ...search, cursor })).json).toEqual({ ...search, cursor });
     }
     for (const args of [{ ...search, cursor: null }, { ...search, cursor: "", ref: "other" }, { action: "history_recent", cursor: "" }]) {
-      expect((await call("kulo_memory", args)).error?.code).toBe(-32602);
+      expect((await call("kulo_memory", args)).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     }
     expect(handler).toHaveBeenCalledTimes(3);
   });
@@ -313,7 +318,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect(init.instructions).toContain("transfer(task_id,mode=supervisor|owner,member_id?)");
     expect(init.instructions).toMatch(/\[KULO_EXTERNAL_PERMISSION\].*approve_permission/);
     expect(init.instructions).toMatch(/\[KULO_HOST_ACTION_REQUEST\].*decide_host_action/);
-    expect(init.instructions).toContain("health_status for Apple Health and ha_status for Home Assistant");
+    expect(init.instructions).toContain("health_status for Apple Health");
+    expect(init.instructions).not.toContain("ha_status");
     expect(await cli.list()).toEqual([...MAIN_BRAIN_MCP_TOOL_NAMES]);
 
     fetchSpy.mockResolvedValueOnce({ status: 200, text: "x".repeat(48000) + "END" } as never);
@@ -332,7 +338,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       });
     }
     for (const args of [{ ...reference, max_bytes: 65537 }, { ...reference, conversation_id: 2 }, { ...reference, file_path: "other" }]) {
-      expect((await cli.call(read, args)).error?.code).toBe(-32602);
+      expect((await cli.call(read, args)).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     }
 
     // Unknown aliases (kulo_history / kulo_task) must not exist
@@ -415,7 +421,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await cli.call("kulo_schedule", skip)).isError).toBe(true);
     const move = { action: "checkin_move", checkin_id: chkId, plan_version: next.json.checkin.version, expected_at: next.json.checkin.nextRunAt };
     const nextAt = move.expected_at + 1800000;
-    expect((await cli.call("kulo_schedule", move)).error).toMatchObject({ code: -32602 });
+    expect((await cli.call("kulo_schedule", move)).text).toContain("next_at");
     expect((await cli.call("kulo_schedule", { ...move, next_at: nextAt })).json.checkin).toMatchObject({ id: chkId, nextRunAt: nextAt });
     expect((await cli.call("kulo_schedule", { action: "checkin_pause", checkin_id: chkId })).isError).toBe(false);
     expect((await cli.call("kulo_schedule", { action: "checkin_resume", checkin_id: chkId })).isError).toBe(false);
@@ -427,13 +433,13 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect((await cli.call("kulo_schedule", { action: "watch_delete", rule_id: wr.json.rule.id })).json.deleted).toBe(true);
     expect((await cli.call("kulo_schedule", { action: "checkin_create", title: "Bad", instruction: "x", schedule_kind: "cron" })).isError).toBe(true);
 
-    // 6. kulo_life (marks privateHealth + expression_set + rejects unknown)
+    // 6. kulo_life exposes only supported Apple Health reads, never a simulated success.
     expect((await cli.call("kulo_life", { action: "health_status" })).json.enabled).toBe(true);
     expect((await cli.call("kulo_life", { action: "health_digest", date: "2026-12-09" })).json.steps).toBe(8200);
     expect((await cli.call("kulo_life", { action: "health_summary", days: 7 })).json.ok).toBe(true);
-    expect((await cli.call("kulo_life", { action: "ha_status" })).json.ok).toBe(true);
-    expect((await cli.call("kulo_life", { action: "expression_set", face: "happy" })).json.face).toBe("happy");
-    expect((await cli.call("kulo_life", { action: "bogus_life_action" })).error?.code).toBe(-32602);
+    expect((await cli.call("kulo_life", { action: "ha_status" })).isError).toBe(true);
+    expect((await cli.call("kulo_life", { action: "expression_set", face: "happy" })).isError).toBe(true);
+    expect((await cli.call("kulo_life", { action: "bogus_life_action" })).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
 
     // 7. kulo_browser, kulo_desktop, kulo_android, kulo_skill, kulo_web
     expect((await cli.call("kulo_browser", { action: "open", url: "https://example.com" })).json.ok).toBe(true);
@@ -468,7 +474,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "app", sub_action: "notes.list", params_json: '{"folder":"work"}' });
     await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "mcp", sub_action: "list_tools", params_json: '{"query":"ping","limit":5}' });
     await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "mcp", sub_action: "call_tool", params_json: '{"tool":"ping","arguments":{"v":1}}' });
-    expect((await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "information" })).error?.code).toBe(-32602);
+    expect((await cli.call("kulo_connections", { action: "use", connection_id: "conn-1", operation: "information" })).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     expect(connUseSpy.mock.calls.map((c) => c[1])).toEqual([
       { connectionId: "conn-1", operation: { kind: "ssh", command: "uptime", timeoutMs: 5000 } },
       { connectionId: "conn-1", operation: { kind: "http", path: "/v1/ping", method: "POST", body: "{}", headers: { "Content-Type": "application/json" } } },
@@ -490,8 +496,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     });
     expect(updated.json.revision).toBe(2);
     expect(updated.json.actions[0].kind).toBe("cancel");
-    expect((await cli.call("kulo_present", { action: "ui_show", title: "Bad", spec_json: "{bad json" })).error?.code).toBe(-32602);
-    expect((await cli.call("kulo_present", { action: "ui_show", title: "Proto", spec_json: '{"__proto__":{"polluted":1}}' })).error?.code).toBe(-32602);
+    expect((await cli.call("kulo_present", { action: "ui_show", title: "Bad", spec_json: "{bad json" })).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
+    expect((await cli.call("kulo_present", { action: "ui_show", title: "Proto", spec_json: '{"__proto__":{"polluted":1}}' })).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     await expect(hub._rt.capAssembly!.capabilityKernel.present({ scope: "main", conversationId: 1 }, { action: "ui_show", title: "Bad", spec_json: "{bad json" })).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
     await expect(hub._rt.capAssembly!.capabilityKernel.present({ scope: "main", conversationId: 1 }, { action: "ui_show", title: "Proto", spec_json: '{"__proto__":{"polluted":1}}' })).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
     expect((await cli.call("kulo_present", { action: "diagram", title: "Arch", svg: OK_SVG, fallback_text: "Hub -> MCP" })).json.status).toBe("published");
@@ -616,7 +622,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const id = { archive_id: page.json.archive_id, start_line: 2, end_line: 2 };
     expect((await mcProj.call("kulo_tool_output_read", id)).json.text).toBe("p".repeat(240));
     expect((await mcProjB.call("kulo_tool_output_read", id)).json.status).toBe("revoked");
-    expect((await mcProjB.call("kulo_tool_output_read", { ...id, task_id: "T-PROJ" })).error?.code).toBe(-32602);
+    expect((await mcProjB.call("kulo_tool_output_read", { ...id, task_id: "T-PROJ" })).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     await runtime.outputBoundary(ticket, "complete");
     expect((await mcProj.call("kulo_tool_output_read", id)).json).toEqual({ status: "unavailable" });
     await runtime.outputBoundary(ticket, "begin");
@@ -646,7 +652,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     // Skill & Web
     expect((await mcProj.call("kulo_skill", { action: "materialize", id: wkSkillId })).json.content).toContain("Worker guide");
-    expect((await mcProj.call("kulo_skill", { action: "import", source: skillSrc })).error?.code).toBe(-32602);
+    expect((await mcProj.call("kulo_skill", { action: "import", source: skillSrc })).result).toMatchObject({ isError: true, structuredContent: { code: "unavailable_action", side_effect: false } });
     expect((await mcProj.call("kulo_web", { action: "search", query: "kulo" })).isError).toBe(false);
     expect((await mcProj.call("kulo_web", { action: "fetch", url: "http://169.254.169.254/latest/meta-data" })).isError).toBe(true);
     expect((await mcEph.call("kulo_web", { action: "search", query: "kulo" })).isError).toBe(true);
@@ -1013,7 +1019,11 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     // 4A. Get the eligible member on demand, with neither private notes nor connection details.
     const directory = await cli.call("kulo_tasks", { action: "members" });
-    expect(directory.json.members).toEqual([{ id: alt.id, name: "Editor", duty: "Maintains test code", available: true }]);
+    expect(directory.json.members).toEqual([{
+      id: alt.id, name: "Editor", duty: "Maintains test code",
+      available: true, execution: "external", capabilities: ["external_tools", "android"],
+    }]);
+    expect(directory.json.self).toEqual({ available: true, execution: "external", capabilities: ["external_tools", "android"] });
     expect(directory.text).not.toMatch(/private-only|second line|opencode:local|test-oc/);
     const dAlt = await cli.call("kulo_dispatch", {
       goal: "Update helper function", member_id: alt.id, project_id: proj.id, inline_wait_ms: 0,

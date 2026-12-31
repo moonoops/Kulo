@@ -48,7 +48,7 @@ describe("Evolver built-in Hub conversation", () => {
       executeReview, close: vi.fn(async () => {}),
     } as never);
     const member = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
-    const agent = await hub.collaboration.saveAgent({ ...member, assistant: {
+    const agent = await hub.collaboration.saveAgent({ ...member, enabled: true, assistant: {
       defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off",
     } });
     const topic = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![agent.topicId]!;
@@ -146,7 +146,7 @@ describe("Evolver built-in Hub conversation", () => {
     await configureFauxBackground(hub, "openai", "sorter");
     await hub.configureAssistantNotifications({ enabled: true });
     const member = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
-    const selected = await hub.collaboration.saveAgent({ ...member, assistant: {
+    const selected = await hub.collaboration.saveAgent({ ...member, enabled: true, assistant: {
       defaultProvider: "openai", defaultModel: "proposer", thinkingLevel: "off",
     } });
     const topic = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![selected.topicId]!;

@@ -2,7 +2,7 @@
   "formatVersion": 2,
   "displaySize": 64,
   "pixelRatio": 5.0,
-  "defaultUserAvatar": "shiba",
+  "defaultUserAvatar": "marmot",
   "pickerCatIds": [
     "sunglasses",
     "programmer",
@@ -36,8 +36,8 @@
     "clay-duck": "duck",
     "clay-frog": "frog"
   },
-  "count": 40,
-  "runtimeImageBytes": 594686,
+  "count": 44,
+  "runtimeImageBytes": 611288,
   "avatars": [
     {
       "id": "marmot",
@@ -478,6 +478,50 @@
       "height": 320,
       "bytes": 5716,
       "sha256": "8edc94a21c34e25e1d2ee69e46231545082ad81058c091482946ddf5b146aba1"
+    },
+    {
+      "id": "agent-dots",
+      "style": "character",
+      "labelZh": "OpenAI Dots",
+      "labelEn": "OpenAI Dots",
+      "file": "agent-dots.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 3272,
+      "sha256": "13e47999c0fe52cd16e5a216c5473939b30090ecbd03dcb6103cab209a980751"
+    },
+    {
+      "id": "agent-muse",
+      "style": "character",
+      "labelZh": "Meta Muse",
+      "labelEn": "Meta Muse",
+      "file": "agent-muse.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 5856,
+      "sha256": "ee56463a679d66bd2d441c4b90303bdefb3fae5ec9d8ee65c1faf708e1a18f6a"
+    },
+    {
+      "id": "agent-grok",
+      "style": "character",
+      "labelZh": "Grok Bot",
+      "labelEn": "Grok Bot",
+      "file": "agent-grok.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 2858,
+      "sha256": "d921bec8feaa1f42d039ff61f3348b5aa357bc230cf05c5c805258cc31107f14"
+    },
+    {
+      "id": "agent-gemini",
+      "style": "character",
+      "labelZh": "Gemini Agent",
+      "labelEn": "Gemini Agent",
+      "file": "agent-gemini.webp",
+      "width": 320,
+      "height": 320,
+      "bytes": 4616,
+      "sha256": "777d461e04a764de067050805002e9244d1b078b53da4a93ab177ea5f6e9c72d"
     }
   ]
 }

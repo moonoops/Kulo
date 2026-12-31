@@ -424,17 +424,26 @@ export const isValidModelMetadataCatalog = (raw: unknown): raw is ModelMetadataC
   && isRecord(raw.providers) && isRecord(raw.models);
 
 const GEMINI_LIVE_FALLBACK: Readonly<Record<string, ModelMetadataEntry>> = {
-  "gemini-4-live": { name: "Gemini 4 Live", contextWindow: 131_072, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
-  "gemini-4-live-translate": { name: "Gemini 4 Live Translate", contextWindow: 131_072, inputModalities: ["audio", "text"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
+  "gemini-3.8-live": { name: "Gemini 3.8 Live", contextWindow: 131_072, maxTokens: 65_536, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
+  "gemini-live-1": { name: "Gemini Live 1", contextWindow: 131_072, maxTokens: 65_536, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: true, reasoningEfforts: ["minimal", "low", "medium", "high"], purpose: "live", source: "models.dev" },
+  "gemini-live-duplex-1": { name: "Gemini Live Duplex 1", contextWindow: 131_072, maxTokens: 65_536, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: true, reasoningEfforts: ["low", "medium", "high"], purpose: "live", source: "models.dev" },
+  "gemini-4-live": { name: "Gemini 4 Live", contextWindow: 131_072, maxTokens: 65_536, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: true, reasoningEfforts: ["minimal", "low", "medium", "high"], purpose: "live", source: "models.dev" },
+  "gemini-4-live-translate": { name: "Gemini 4 Live Translate", contextWindow: 16_384, maxTokens: 16_384, inputModalities: ["audio"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
+  "gemini-live-2.5-flash-native-audio": { name: "Gemini 2.5 Flash Live Native Audio", contextWindow: 131_072, maxTokens: 65_536, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
 };
 const FISH_AUDIO_FALLBACK: Readonly<Record<string, ModelMetadataEntry>> = Object.fromEntries(
   [["s3-pro-free", "Fish Audio S3 Pro (Free)"], ["s3-pro", "Fish Audio S3 Pro"], ["s2.1-pro", "Fish Audio S2.1 Pro"], ["s2-pro", "Fish Audio S2 Pro"]]
     .map(([id, name]) => [id, { name, inputModalities: ["text"] as P.ModelModality[], outputModalities: ["audio"] as P.ModelModality[], reasoning: false, purpose: "tts" as const, source: "models.dev" as const }]),
 );
+const MODELBEST_FALLBACK: Readonly<Record<string, ModelMetadataEntry>> = {
+  "minicpm-o-5.5": { name: "MiniCPM-o 5.5", contextWindow: 32_768, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
+  "minicpm-o-5_5": { name: "MiniCPM-o 5.5", contextWindow: 32_768, inputModalities: ["text", "audio", "image", "video"], outputModalities: ["audio", "text"], reasoning: false, purpose: "live", source: "models.dev" },
+};
 const CURATED_PROVIDERS: Readonly<Record<string, Readonly<Record<string, ModelMetadataEntry>>>> = {
   google: GEMINI_LIVE_FALLBACK, "google-vertex": GEMINI_LIVE_FALLBACK, "fish-audio": FISH_AUDIO_FALLBACK,
+  "modelbest-cn": MODELBEST_FALLBACK, modelbest: MODELBEST_FALLBACK,
 };
-const CURATED_GLOBAL: Readonly<Record<string, ModelMetadataEntry>> = { ...GEMINI_LIVE_FALLBACK, ...FISH_AUDIO_FALLBACK };
+const CURATED_GLOBAL: Readonly<Record<string, ModelMetadataEntry>> = { ...GEMINI_LIVE_FALLBACK, ...FISH_AUDIO_FALLBACK, ...MODELBEST_FALLBACK };
 
 export function lookupModelInCatalog(
   catalog: ModelMetadataCatalog, modelId: string, options?: { preset?: string; api?: P.CustomProviderApi },

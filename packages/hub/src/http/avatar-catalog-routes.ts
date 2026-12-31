@@ -269,8 +269,8 @@ export function createAvatarCatalogRoutes(options: AvatarCatalogRoutesOptions): 
       }
     }
 
-    const rawDefault = typeof activeManifest?.defaultUserAvatar === "string" ? activeManifest.defaultUserAvatar : "shiba";
-    const defaultUserAvatar = assets.has(rawDefault) ? rawDefault : (items[0]?.id ?? "shiba");
+    const rawDefault = typeof activeManifest?.defaultUserAvatar === "string" ? activeManifest.defaultUserAvatar : "marmot";
+    const defaultUserAvatar = assets.has(rawDefault) ? rawDefault : (items[0]?.id ?? "marmot");
 
     const digestInput = JSON.stringify({
       defaultUserAvatar,

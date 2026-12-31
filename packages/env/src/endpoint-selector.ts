@@ -15,10 +15,20 @@ type RouteProbe<T> = (target: PeerRouteTarget, signal: AbortSignal) => Promise<T
 interface PeerState { readonly config: DevicePeerConfig; readonly activeHub: URL; readonly activeNodeId?: string }
 
 const isPub = (r: ConnectionRoute) => r === "public" || r === "relay";
-// Keep the wire order for older clients. Only pinned Tailscale endpoints
-// race a pinned relay. Legacy plaintext endpoints retain their fallback tier.
-export const routeTier = (t: PeerRouteTarget) => t.route === "tailscale" && t.origin.startsWith("https:") &&
-  t.tlsPinned !== false && isValidSpkiSha256(t.spkiSHA256) ? PRIO.relay : PRIO[t.route];
+const isIpv6Origin = (origin: string) => {
+  try { return new URL(origin).hostname.startsWith("["); } catch { return false; }
+};
+const REMOTE_COMPETE_TIER = PRIO.relay * 10;
+// Keep the wire order for older clients. Within direct public ingress, IPv6
+// strictly outranks IPv4/domain (Happy Eyeballs stagger + steady-state upgrade).
+// Pinned Tailscale endpoints race pinned relays in the shared remote tier.
+export const routeTier = (t: PeerRouteTarget) => {
+  if (t.route === "public") return PRIO.public * 10 + (isIpv6Origin(t.origin) ? 0 : 1);
+  if (t.route === "tailscale" && t.origin.startsWith("https:") && t.tlsPinned !== false && isValidSpkiSha256(t.spkiSHA256)) {
+    return REMOTE_COMPETE_TIER;
+  }
+  return PRIO[t.route] * 10;
+};
 const isUnsup = (s: number) => s === 404 || s === 405 || s === 501;
 const httpErr = (s: number) => Object.assign(new Error(`HTTP ${s}`), { status: s });
 const idErr = (m: string) => Object.assign(new Error(m), { code: "kulo_hub_identity_mismatch" });
@@ -273,8 +283,9 @@ export function createPeerEndpointSelector(peer: PeerState, o: { now?: () => num
       if (signal?.aborted || round !== history) return;
       if (first) { round.clear(); return first.target; }
     }
-    if (!active || rank !== PRIO.relay || signal?.aborted) return;
-    const others = available.filter((t) => routeTier(t) === rank && t.route !== active.route);
+    if (!active || rank !== REMOTE_COMPETE_TIER || signal?.aborted) return;
+    const activeId = routeIdentity(active);
+    const others = available.filter((t) => routeTier(t) === rank && routeIdentity(t) !== activeId);
     if (!others.length) { round.clear(); return; }
     if (!round.begin(clock())) return;
 

@@ -140,10 +140,10 @@ describe("chat display & user profile preferences", () => {
     expect(getUserBubblePreset("neutral").swatch.dark).not.toBe(getUserBubblePreset("graphite").swatch.dark);
   });
 
-  it("defaults user avatar to high-contrast shiba, migrates legacy aliases, and preserves sibling presentation fields on sync", async () => {
+  it("defaults user avatar to marmot, migrates legacy aliases, and preserves sibling presentation fields on sync", async () => {
     expect(parseUserProfilePreferences(undefined)).toEqual({
       userName: "",
-      userAvatar: "shiba",
+      userAvatar: "marmot",
     });
     expect(parseUserProfilePreferences({ userName: "小艺\n注入", userAvatar: "clay-capybara" })).toEqual({
       userName: "小艺 注入",

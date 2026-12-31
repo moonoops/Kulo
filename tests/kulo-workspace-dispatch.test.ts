@@ -70,8 +70,12 @@ describe("workspace participant dispatch", () => {
     await sendAndWait(hub, "按刚才说的流程走一遍样本。");
     await waitFor(() => !!directory);
     expect(directory).not.toMatch(/personal-memory|defaultModel|test-model/);
-    const { members, rules } = JSON.parse(directory);
-    expect(members).toContainEqual({ id: coder.id, name: "Coder", duty: "coder-specific-identity", available: true });
+    const { self, members, rules } = JSON.parse(directory);
+    expect(self).toEqual({ available: true, execution: "builtin", capabilities: ["preview_only"] });
+    expect(members).toContainEqual({
+      id: coder.id, name: "Coder", duty: "coder-specific-identity",
+      available: true, execution: "builtin", capabilities: ["preview_only"],
+    });
     expect(rules).toContainEqual(expect.objectContaining({ action: "assign", memberId: coder.id, version: 1 }));
     await waitFor(async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets ?? {})[0]?.finalRelay);
     const jobs = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);

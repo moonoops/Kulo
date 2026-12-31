@@ -540,6 +540,9 @@ describe("voice configuration UI and save policy", () => {
     eq(voiceAsrSourceInput(baseSnap), { expectedRevision: 4, asr: { enabled: false, source: "local", providerId: "", modelId: "" } });
     eq(voiceAsrSourceInput(baseSnap, { providerId: "api-openai", modelId: "gpt-4o-transcribe" }).asr?.source, "provider");
     eq(selectTtsModelOption(createVoiceSettingsEditor(baseSnap).draft.tts, { providerId: "api-fish", modelId: "s3", protocolAdapter: "fish-tts", preset: "fish-audio", voices: ["default"] }).provider, "fish-audio");
+    eq(selectCallModelOption(createVoiceSettingsEditor(baseSnap).draft.call, { providerId: "api-mb", modelId: "MiniCPM-o-5.5", protocolAdapter: "minicpmo-realtime", voices: ["zh", "en"] }), {
+      provider: "minicpmo", providerId: "api-mb", modelId: "MiniCPM-o-5.5", voice: "zh",
+    });
     eq(shortApiLabel("openai-completions", "fish-audio"), "Fish Audio TTS");
   });
 
@@ -557,5 +560,71 @@ describe("voice configuration UI and save policy", () => {
     newer.draft.tts.voice = "draft";
     expect(acceptVoiceSettings(newer, baseSnap)).toBe(newer);
     eq(discardVoiceSettingsScope(newer, baseSnap, "tts").draft.tts.voice, "new-voice");
+  });
+
+  it("handles restrained external TURN settings, SSRF validation, masked secrets, and clearing", async () => {
+    const { buildVoiceTurnInput, emptyCallTurnDraft, validateVoiceTurnDraft, voiceTurnDirty } = await import("./voice-turn-settings");
+    const withTurn: VoiceSnapshot = {
+      ...snapshot,
+      call: {
+        ...snapshot.call,
+        turn: { urls: ["turns:turn.example.com:5349?transport=tcp"], authMode: "hmac", hasSecret: true, hasCredential: false },
+      },
+    };
+    // Collapsed when unset; auto-expanded with masked SecretField when configured (never echoes secret).
+    const htmlConfigured = renF(withTurn);
+    has(htmlConfigured, ["高级网络（TURN）", "turns:turn.example.com:5349?transport=tcp", "已保存，留空保留", "清除 TURN 配置"]);
+
+    // Untouched TURN config is not dirty and omitted from unrelated toggle payloads.
+    const ed = createVoiceSettingsEditor(withTurn);
+    expect(voiceFormDirty(ed.draft, withTurn, "call")).toBe(false);
+    expect(voiceSettingsInput(ed.draft, withTurn, "call").call).not.toHaveProperty("turn");
+
+    // HMAC secret update + validation
+    ed.draft.call.turn = { ...ed.draft.call.turn!, sharedSecret: "  new-secret  " };
+    expect(voiceFormDirty(ed.draft, withTurn, "call")).toBe(true);
+    eq(voiceSettingsInput(ed.draft, withTurn, "call").call?.turn, {
+      urls: ["turns:turn.example.com:5349?transport=tcp"],
+      authMode: "hmac",
+      sharedSecret: "new-secret",
+    });
+
+    // Clear secret flag
+    ed.draft.call.turn = { ...ed.draft.call.turn!, sharedSecret: "", clearSecret: true };
+    eq(buildVoiceTurnInput(ed.draft.call.turn, withTurn.call.turn), {
+      urls: ["turns:turn.example.com:5349?transport=tcp"],
+      authMode: "hmac",
+      clearSecret: true,
+    });
+
+    // Static auth mode
+    const staticDraft = {
+      ...emptyCallTurnDraft(),
+      urlsText: "turn:turn.example.com:3478\nturns:[2001:4860:4860::8888]:5349?transport=tcp",
+      authMode: "static" as const,
+      username: "alice",
+      credential: "s3cr3t",
+    };
+    expect(voiceTurnDirty(staticDraft, undefined)).toBe(true);
+    expect(validateVoiceTurnDraft(staticDraft, undefined)).toEqual({});
+    eq(buildVoiceTurnInput(staticDraft, undefined), {
+      urls: ["turn:turn.example.com:3478", "turns:[2001:4860:4860::8888]:5349?transport=tcp"],
+      authMode: "static",
+      username: "alice",
+      credential: "s3cr3t",
+    });
+
+    // SSRF / invalid scheme rejection
+    expect(validateVoiceTurnDraft({ ...staticDraft, urlsText: "turn:127.0.0.1:3478" }, undefined).urlsError).toBeTruthy();
+    expect(validateVoiceTurnDraft({ ...staticDraft, urlsText: "https://turn.example.com" }, undefined).urlsError).toBeTruthy();
+
+    // Credentials entered without TURN URLs must be rejected instead of silently clearing to turn: null
+    expect(validateVoiceTurnDraft({ ...emptyCallTurnDraft(), sharedSecret: "orphan-secret" }, undefined).urlsError).toContain("TURN 服务器地址");
+    expect(validateVoiceTurnDraft({ ...emptyCallTurnDraft(), authMode: "static", username: "alice" }, undefined).urlsError).toContain("TURN 服务器地址");
+    expect(validateVoiceTurnDraft({ ...emptyCallTurnDraft(), authMode: "static", credential: "pw" }, undefined).urlsError).toContain("TURN 服务器地址");
+
+    // Clearing all fields on a saved TURN config is valid and produces turn: null
+    expect(validateVoiceTurnDraft(emptyCallTurnDraft(), withTurn.call.turn)).toEqual({});
+    eq(buildVoiceTurnInput(emptyCallTurnDraft(), withTurn.call.turn), null);
   });
 });

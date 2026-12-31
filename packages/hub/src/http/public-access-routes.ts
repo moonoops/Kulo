@@ -58,7 +58,7 @@ async function savePublicAccess(deps: PublicAccessRoutesDeps, id: string, config
   const sync = () => (local ? publicEndpoints.syncLocalPublicIngress() : publicEndpoints.syncRelayNode(id));
   const pending = (v: NodePublicAccessConfig | undefined) => {
     const st = publicEndpoints.peekNodeStatus(id)?.state;
-    return devices.enabled && target.online && !!v?.enabled && (local || v.allowRelay !== false) && (st === "starting" || st === "verifying");
+    return devices.enabled && target.online && !!v?.enabled && (local || v.allowRelay !== false || v.allowVoiceEdge === true) && (st === "starting" || st === "verifying");
   };
   write(config);
   const save = publicEndpoints.watchPortSave(id, async (resumePrevious) => {

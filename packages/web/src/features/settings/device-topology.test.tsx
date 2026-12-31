@@ -217,4 +217,86 @@ describe("device topology", () => {
       await click(`${dev.name}操作`);
     }
   });
+
+  it("renders IPv4/IPv6 badges on every live connecting segment and hop path, omitting non-IP and offline links", async () => {
+    const v6Relay = { ...relay, ipFamily: "ipv6" as const };
+    const v4RelayedPhone = { ...phone, transportRoute: "relay" as const, relayNodeId: v6Relay.id, ipFamily: "ipv4" as const, relayIpFamily: "ipv6" as const };
+    const v4Standby = { ...standby, ipFamily: "ipv4" as const };
+    const v6Direct = peer("MacBook", { transportRoute: "public", ipFamily: "ipv6" });
+    const offlineStale = peer("Offline", { status: "offline", transportRoute: "public", ipFamily: "ipv6" });
+    await show(makeDeviceView([host, v4Standby, v6Relay, v4RelayedPhone, watch, v6Direct, offlineStale]));
+
+    const edgeNodes = qa(".kulo-topology-edge");
+    const badgeOf = (edge: Element) => edge.querySelector(".kulo-topology-ip-badge")?.textContent ?? null;
+    expect(edgeNodes.map(badgeOf)).toEqual(["IPv4", "IPv6", "IPv4", null, "IPv6", null]);
+    expect(qa('.kulo-topology-ip-badge[data-family="ipv6"]')).toHaveLength(2);
+    expect(qa('.kulo-topology-ip-badge[data-family="ipv4"]')).toHaveLength(2);
+
+    await click("查看Watch详情");
+    const hopItems = qa("ol li", details());
+    expect(hopItems.map((li) => [li.querySelector("span")?.textContent, li.querySelector(".kulo-topology-ip-badge")?.textContent ?? null])).toEqual([
+      ["Host", null],
+      ["VPS", "IPv6"],
+      ["iPhone", "IPv4"],
+      ["Watch", null],
+    ]);
+
+    await click("查看MacBook详情");
+    expect(details().textContent).toContain("公网直连 · IPv6");
+
+    // Fallback: if relay itself omits ipFamily, Hub<->Relay segment uses child's observed relayIpFamily.
+    const relayNoFam = { ...relay, ipFamily: undefined };
+    await show(makeDeviceView([host, relayNoFam, v4RelayedPhone]));
+    expect(qa(".kulo-topology-edge").map(badgeOf)).toEqual(["IPv6", "IPv4"]);
+  });
+
+  it("distinguishes public relay, voice edge relay, and combined relay badges in device details", async () => {
+    const relayOnly = peer("RelayCN", {
+      publicRelayCapable: true, voiceEdgeCapable: true,
+      publicAccess: { enabled: true, port: 7790, allowRelay: true, allowVoiceEdge: false },
+      publicAccessStatus: { state: "ready" },
+    });
+    const voiceOnly = peer("EdgeUS", {
+      publicRelayCapable: false, voiceEdgeCapable: true,
+      publicAccess: { enabled: true, port: 7790, allowRelay: false, allowVoiceEdge: true },
+      publicAccessStatus: { state: "ready" },
+    });
+    const both = peer("DualSG", {
+      publicRelayCapable: true, voiceEdgeCapable: true,
+      publicAccess: { enabled: true, port: 7790, allowRelay: true, allowVoiceEdge: true },
+      publicAccessStatus: { state: "ready" },
+    });
+    await show(makeDeviceView([host, relayOnly, voiceOnly, both]));
+
+    for (const [dev, expected] of [[relayOnly, "公网中继"], [voiceOnly, "音视频中继"], [both, "公网 + 音视频中继"]] as const) {
+      await click(`查看${dev.name}详情`);
+      expect(named(expected, '[data-slot="chip"]', details()).classList.contains("chip--success")).toBe(true);
+    }
+    await click("查看EdgeUS详情");
+    await click("EdgeUS操作");
+    expect(qa('[role="menuitem"]').map((m) => m.textContent)).toContain("公网中继设置");
+
+    // Primary Hub autoIpv6 default-on displays calm chips and sanitized diagnostics without raw EHOSTUNREACH.
+    const autoHostUnverified = {
+      ...host,
+      publicAccess: undefined,
+      publicAccessStatus: { state: "unverified_local" as const, autoIpv6: true, effectiveOrigin: "https://[3fff:1::1]:7790" },
+    };
+    await show(makeDeviceView([autoHostUnverified]));
+    expect(named("IPv6 待实测", '[data-slot="chip"]', details()).classList.contains("chip--default")).toBe(true);
+
+    const autoHostBlocked = {
+      ...host,
+      publicAccess: undefined,
+      publicAccessStatus: {
+        state: "unreachable" as const,
+        autoIpv6: true,
+        error: "connect EHOSTUNREACH 3fff:1::1:7790 - Local (:::0)",
+      },
+    };
+    await show(makeDeviceView([autoHostBlocked]));
+    expect(named("IPv6 暂不可达", '[data-slot="chip"]', details()).classList.contains("chip--warning")).toBe(true);
+    expect(details().textContent).not.toContain("EHOSTUNREACH");
+    expect(qa('[role="alert"]', details())).toHaveLength(0);
+  });
 });

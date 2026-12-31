@@ -457,13 +457,13 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, rt.specialists, hub.mainCheckins, rt.superagent, rt.checkBackRuntime, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
-    rt.androidNotifications, hub.personality, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
+    hub.personality, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
   ];
   for (const svc of closeables) {
     if (svc) await finish(() => svc.close());
   }
   const teardownSteps = [
-    rt.closeHealthBridge, () => hub.connectionManager.closeAsync(), () => hub.envManager.setAndroidNotificationClassifier(undefined),
+    rt.closeHealthBridge, () => hub.connectionManager.closeAsync(),
     () => hub.envManager.setConnectorHandlers(undefined), () => hub.haLanAudio.clear(), () => rt.topics.closeTitles(),
     () => rt.computer.closeAllHandoffs(), () => rt.topics.drainPendingActivity(), ...rt.watchdog.drainDetachers(),
     () => hub.settingsAssistant.close(), () => rt.capAssembly?.closeBrowserPools(),

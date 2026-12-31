@@ -1,6 +1,7 @@
 import type { TicketStatus, WorkerReportRecord } from "./tickets.js";
 import type { DeviceTransport } from "./devices.js";
 import type { MainBrainPosture, MainBrainProviderId } from "./external-agents.js";
+import { liveVoiceCatalogForModel } from "./live-voices.js";
 export type { MainBrainPosture, MainBrainProviderId } from "./external-agents.js";
 export {
   isMainBrainProviderId, mainBrainPostureForKind, mainBrainProviderId, parseMainBrainProviderId,
@@ -279,14 +280,14 @@ export type ModelPurpose = (typeof MODEL_PURPOSES)[number];
 export const MODEL_PROTOCOL_ADAPTERS = [
   "openai-image", "gemini-image", "vertex-image", "custom-image",
   "openai-speech", "minimax-t2a", "gemini-tts", "fish-tts",
-  "openai-asr", "openai-realtime", "gemini-live", "vertex-live",
+  "openai-asr", "openai-realtime", "gemini-live", "vertex-live", "minicpmo-realtime",
   "openai-embedding", "gemini-embedding", "vertex-embedding",
   "standard-rerank", "dashscope-rerank",
 ] as const;
 export type ModelProtocolAdapter = (typeof MODEL_PROTOCOL_ADAPTERS)[number];
 
 const IMAGE_MODEL_ID_PATTERN = /(?:^|\/)(?:gpt-image(?:-|$)|chatgpt-image(?:-|$)|dall-e(?:-|$)|imagen(?:[-.@]|$)|nano-banana(?:[-.@]|$)|gemini-(?:nano-banana(?:[-.@]|$)|[^/]*-image(?:[-.@]|$)))/i;
-const LIVE_MODEL_ID_PATTERN = /(?:^|[/-])(?:gpt-realtime|gpt-4o-realtime|gpt-live|gemini-live|gemini-[^/]*-live|gemini-[^/]*-native-audio)(?:[-.@]|$)/i;
+const LIVE_MODEL_ID_PATTERN = /(?:^|[/-])(?:gpt-realtime|gpt-4o-realtime|gpt-live|gemini-live|gemini-[^/]*-live|gemini-[^/]*-native-audio|minicpm-o(?:[-_]?5[._-]5|[^/]*-realtime))(?:[-.@]|$)/i;
 const TTS_MODEL_ID_PATTERN = /(?:^|[/-])(?:tts-\d|gpt-4o[^/]*-tts|gpt-audio[^/]*-tts|gemini-[^/]*-tts|speech-\d[\d.]*|qwen\d*-tts|cosyvoice|fish-speech|s[23](?:\.\d+)?-pro(?:-free)?|kokoro)(?:[-.@]|$)/i;
 const ASR_MODEL_ID_PATTERN = /(?:^|[/-])(?:whisper(?:[-.@]|$)|gpt-4o[^/]*-transcribe|sensevoice|paraformer|funasr|canary-qwen)(?:[-.@]|$)/i;
 const RERANK_MODEL_ID_PATTERN = /(?:^|[/-])(?:rerank(?:er)?(?:[-.:@\d]|$)|bge-reranker|jina-reranker|qwen\d*-reranker|gte-rerank)/i;
@@ -316,7 +317,10 @@ export function defaultProtocolAdapterForModel(purpose: ModelPurpose, modelId: s
     return isGoogle || /(?:^|\/)gemini-/.test(lower) ? "gemini-tts" : "openai-speech";
   }
   if (purpose === "asr") return "openai-asr";
-  if (purpose === "live") return isVertex ? "vertex-live" : isGoogle || /(?:^|\/)gemini-/.test(lower) ? "gemini-live" : "openai-realtime";
+  if (purpose === "live") {
+    if (preset === "modelbest-cn" || preset === "modelbest" || /(?:^|[/-])minicpm-o(?:[-_\d]|$)/.test(lower)) return "minicpmo-realtime";
+    return isVertex ? "vertex-live" : isGoogle || /(?:^|\/)gemini-/.test(lower) ? "gemini-live" : "openai-realtime";
+  }
   if (purpose === "embedding") {
     return isVertex ? "vertex-embedding"
       : isGoogle || /(?:^|\/)(?:gemini-embedding|text-embedding-00\d|embedding-001)/.test(lower) ? "gemini-embedding" : "openai-embedding";
@@ -329,17 +333,14 @@ export function defaultProtocolAdapterForModel(purpose: ModelPurpose, modelId: s
 
 const ADAPTER_DEFAULT_VOICES: Partial<Record<ModelProtocolAdapter, readonly string[]>> = {
   "minimax-t2a": ["male-qn-qingse", "female-shaonv", "male-qn-jingying", "female-yujie"],
-  "gemini-tts": ["Kore", "Aoede", "Puck", "Charon", "Zephyr", "Fenrir", "Leda", "Orus"],
   "fish-tts": ["default"],
   "openai-speech": ["marin", "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"],
-  "openai-realtime": ["marin", "quartz", "ripple", "vesper", "willow", "gleam", "meridian"],
-  "gemini-live": ["Aoede", "Kore", "Puck", "Charon", "Zephyr", "Fenrir", "Leda", "Orus"],
-  "vertex-live": ["Aoede", "Kore", "Puck", "Charon", "Zephyr", "Fenrir", "Leda", "Orus"],
 };
 export function defaultVoicesForAdapter(adapter: ModelProtocolAdapter | undefined, modelId?: string): string[] {
-  const voices = adapter ? [...(ADAPTER_DEFAULT_VOICES[adapter] ?? [])] : [];
-  if (adapter === "openai-realtime" && modelId === "gpt-live-1.2") voices.push("bailin", "tanyang");
-  return voices;
+  if (adapter === "openai-realtime" || adapter === "gemini-live" || adapter === "vertex-live" || adapter === "gemini-tts" || adapter === "minicpmo-realtime") {
+    return liveVoiceCatalogForModel(adapter, modelId).map((v) => v.id);
+  }
+  return adapter ? [...(ADAPTER_DEFAULT_VOICES[adapter] ?? [])] : [];
 }
 
 export interface ThinkingLevelOption { id: string; label: string; value: string }

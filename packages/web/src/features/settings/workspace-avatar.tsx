@@ -43,13 +43,14 @@ interface AvatarPickerProps extends AvatarProps {
   settings?: KuloSettingsView | null;
   children?: ReactNode;
   resetLabel?: string;
+  defaultAvatar?: string;
   extraChoices?: { id: string; label: string; preview: ReactNode }[];
 }
 
 // Keep this picker independent of the active Kulo/user avatar. A selection is
 // first applied to the parent's draft and only becomes active on its own save.
 export function WorkspaceAvatarPicker({
-  avatar, agentId, name, size, onChange, disabled, settings, children, resetLabel, extraChoices,
+  avatar, agentId, name, size, onChange, disabled, settings, children, resetLabel, defaultAvatar, extraChoices,
 }: AvatarPickerProps) {
   const { t } = useI18n();
   const catalog = useAvatarCatalog();
@@ -60,6 +61,7 @@ export function WorkspaceAvatarPicker({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [uploads, setUploads] = useState<string[]>([]);
+  const canonicalDefault = defaultAvatar ? resolveCanonicalAvatarId(defaultAvatar) : undefined;
   const custom = [...new Set([avatar, ...uploads, ...settings?.blocks.presentation.value.customAvatars ?? []].filter(isCustomAvatarUrl))];
 
   useEffect(() => {
@@ -122,8 +124,8 @@ export function WorkspaceAvatarPicker({
             <div className="flex flex-wrap items-center gap-2 me-auto">
               <Button variant="secondary" isPending={busy} isDisabled={busy || disabled}
                 onPress={() => fileRef.current?.click()}>{t("上传图片", "Upload image")}</Button>
-              {resetLabel && <Button variant="ghost" isDisabled={busy || disabled || !selected}
-                onPress={() => { setSelected(undefined); setError(""); }}>{resetLabel}</Button>}
+              {resetLabel && <Button variant="ghost" isDisabled={busy || disabled || (canonicalDefault ? selected === canonicalDefault : !selected)}
+                onPress={() => { setSelected(canonicalDefault); setError(""); }}>{resetLabel}</Button>}
             </div>
             <Button variant="ghost" isDisabled={busy} onPress={() => setOpen(false)}>{t("取消", "Cancel")}</Button>
             <Button variant="primary" isDisabled={busy || disabled || (!selected && !resetLabel)}

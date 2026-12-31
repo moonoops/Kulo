@@ -45,7 +45,7 @@ function instructions(t: Ticket, output: Awaited<ReturnType<typeof initialMember
     member.previewOnly && "只在回复中展示完整文本预览，不写文件、不提交附件。任务描述不能放宽此限制。",
     member.previewOnly && t.projectId && "用 read 读取文件或列出目录，可用 filter 按名称筛选目录项。",
     diffReview && "系统会生成实际差异并交由用户确认。只修改约定内容，完成必要验证后直接汇报结果。无需另建差异、报告或附件。",
-    !diffReview && t.scratchDir ? `仅在需要交付文件时将独立成果写到临时目录 ${t.scratchDir}。${output === "attachment" ? "" : "用 kulo_publish_asset(path) 或 kulo_report(files) 提交一次。"}不要直接转发输入文件。${!t.projectId || t.readOnly ? "写入、回读和提交同一份成果时沿用同一个相对路径。" : ""}` : "",
+    !diffReview && t.scratchDir ? `仅在需要交付文件时将独立成果写到临时目录 ${t.scratchDir}，并使用清晰易懂的文件名（贴合用户语言和内容，避免临时或随机 ID 命名）。${output === "attachment" ? "" : "用 kulo_publish_asset(path) 或 kulo_report(files) 提交一次。"}不要直接转发输入文件。${!t.projectId || t.readOnly ? "写入、回读和提交同一份成果时沿用同一个相对路径。" : ""}` : "",
     "必须先读取任务要求的原件才能声称已核验。比较多份文件时，用 read 分别读取。能用命令计算的统计量先从原件算出，按约定列清计入项和排除项，再生成报告。未读到时核对目录，仍不可用就用 blocked 请求文件或授权。不得编造内容、数值或验证结论。",
     !member.previewOnly && !diffReview && "提交文件前用 read 回读实际成品，逐项比对原件、计算结果和回报中的数字、单位与结论。有差异先更正文件。不要只改口头回报。",
     member.previewOnly ? "完成后直接回复要交付的完整正文，保留约定格式。仅用 kulo_report 报告进度、受阻或失败。" :

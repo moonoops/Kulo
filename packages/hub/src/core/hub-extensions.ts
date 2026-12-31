@@ -55,7 +55,7 @@ import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveTi
 import { inspectRuntime } from "../runtime-inspection.js";
 import { createFailureRecoveryTask } from "../task-recovery.js";
 import type { TicketBoardProjection } from "../ticket-inspection.js";
-import { collectExecutionTools, composeOrchestratorExtensions, createSettingsTierExtension, type OrchestratorExtensionParts } from "../tool-surface.js";
+import { collectExecutionTools, composeOrchestratorExtensions, createSettingsTierExtension, isToolSurfaceAllowed, type OrchestratorExtensionParts } from "../tool-surface.js";
 import { createAgentConfigurationToolsExtension, createGlobalSettingsToolsExtension, createModelConfigurationToolsExtension } from "../tools-agent-configuration.js";
 import { createAssistantToolsExtension } from "../tools-assistant.js";
 import {
@@ -580,8 +580,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       const host = h(), st = await host.harness.snapshot(KuloStateDoc, ctx);
       const mediaKinds = async (isW: boolean): Promise<P.MediaKind[]> => !req.media ? [] : [...new Set(
         (await host.capabilities.snapshot()).capabilities.filter((c) => c.enabled && (!isW || c.allowTaskGeneration !== false)).map((c) => c.kind))];
-      const androidChat = () => req.android && em.listEnvs().some((e) =>
-        P.hasAndroidNativeCapability(e) && e.android?.enabled !== false && (req.catalogOnly || (e.online && !e.android?.paused)));
       const isOrch = isOrchestratorConversation(api.conversationId, st);
       if (isOrch && isScopedWorkspace(st, cidOf(api))) {
         return { capabilities: [], reactWorkspace: false, mediaKinds: [], androidAvailable: false, customizationEnabled: false };
@@ -590,9 +588,15 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
         const target = isOrch && req.targetDevice
           ? await resolveHubOrchestratorSkillTarget(host, cidOf(api), api.taskId !== undefined ? Number(api.taskId) : undefined, ctx, Boolean(req.catalogOnly))
           : { capabilities: [] as string[] };
+        const chatState = isOrch ? host._surfaceRuntimeState("chat") : undefined;
+        const capabilities = chatState
+          ? filterComputerCapabilities(target.capabilities, computerController.settings).filter((c) =>
+            (c !== "agent-browser" || isToolSurfaceAllowed("kulo_browser", chatState))
+            && (c !== "agent-desktop" || isToolSurfaceAllowed("kulo_desktop", chatState)))
+          : [];
         return {
-          ...compact({ platform: target.platform }), capabilities: filterComputerCapabilities(target.capabilities, computerController.settings), reactWorkspace: false,
-          mediaKinds: await mediaKinds(false), androidAvailable: androidChat(),
+          ...compact({ platform: target.platform }), capabilities, reactWorkspace: false,
+          mediaKinds: await mediaKinds(false), androidAvailable: false,
           customizationEnabled: Boolean(config.customization),
         };
       }

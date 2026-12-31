@@ -56,7 +56,7 @@ it("sends independent effort levels on the same model in direct and group chats,
   const root = await ws.saveAgent({ ...(await ws.listAgents())[0], assistant: assistant("high") });
   const [, planner, reviewer] = await ws.listAgents();
   const orchestrator = await ws.saveAgent({ ...planner, assistant: assistant("low") });
-  const evolver = await ws.saveAgent({ ...reviewer, assistant: assistant("deep") });
+  const evolver = await ws.saveAgent({ ...reviewer, enabled: true, assistant: assistant("deep") });
   const coder = await ws.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: assistant("medium") });
   const members = [root, evolver, coder];
   const group = await legacyPlanTopic(hub, "Team", [root, orchestrator, evolver, coder].map(m => m.id));
@@ -111,7 +111,7 @@ it("sends three role-specific efforts for review and uses the configured subcons
   const [, planner, reviewer] = await ws.listAgents();
   const orchestrator = await ws.saveAgent({ ...planner, assistant: assistant("low"),
     allowBackgroundInference: true, expectedModelRevision: hub.getSettingsView().blocks.model.revision });
-  const evolver = await ws.saveAgent({ ...reviewer, assistant: assistant("deep") });
+  const evolver = await ws.saveAgent({ ...reviewer, enabled: true, assistant: assistant("deep") });
   const review = new SpecialistModels(hub.harness, hub.ambientModel);
   const input = { systemPrompt: "Review", userContent: "Example", signal: AbortSignal.timeout(10000), maxTokens: 400 };
   const run = async () => {

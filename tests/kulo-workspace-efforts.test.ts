@@ -71,7 +71,8 @@ it("preserves pins through group edits but forgets them on removal or an incompa
 
 it("edits a following specialist's private default without pinning a model, other specialists or other Agents", async () => {
   const { ws, update, ask, coder } = await fixture();
-  const [main, planner, reviewer] = await ws.listAgents();
+  const [main, planner, rawReviewer] = await ws.listAgents();
+  const reviewer = await ws.saveAgent({ ...rawReviewer!, enabled: true });
   await update("root", "low", "kulo");
   await expect(ws.saveAgent({ ...main, assistant: reasoning })).rejects.toMatchObject({ status: 409 });
   expect(await ask(planner!.topicId)).toBe("low");

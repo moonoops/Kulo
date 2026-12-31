@@ -226,6 +226,8 @@ const CURATED_PRESETS: ReadonlyArray<readonly [string, string, P.CustomProviderA
   ["xai", "xAI Grok"], ["moonshotai-cn", "Kimi"], ["minimax-cn", "MiniMax · 国内"], ["minimax", "MiniMax · 国际"],
   ["zai-coding-cn", "智谱 GLM"], ["qwen-token-plan-cn", "通义千问"], ["groq", "Groq"], ["mistral", "Mistral"],
   ["fish-audio", "Fish Audio", "openai-completions", "https://api.fish.audio/v1", true],
+  ["modelbest-cn", "ModelBest · 国内", "openai-completions", "https://api.modelbest.cn/v1", true],
+  ["modelbest", "ModelBest · 国际", "openai-completions", "https://api.modelbest.ai/v1", true],
 ];
 
 const BUILTIN_PROVIDERS = new Map(builtinProviders().map((p) => [p.id, p]));
@@ -447,7 +449,10 @@ export function toProviderModelItem(
   const inferred = P.inferModelPurpose(customCfg ?? m);
   const purpose = customCfg?.purpose ?? (inferred !== "chat" ? inferred : undefined);
   const protocolAdapter = customCfg?.protocolAdapter ?? (purpose && purpose !== "chat" ? P.defaultProtocolAdapterForModel(purpose, m.id, m.api, preset) : undefined);
-  const voices = customCfg?.voices?.length ? [...customCfg.voices] : protocolAdapter ? P.defaultVoicesForAdapter(protocolAdapter, m.id) : undefined;
+  const defVoices = protocolAdapter ? P.defaultVoicesForAdapter(protocolAdapter, m.id) : [];
+  const voices = purpose === "live" && P.isAdaptedLiveModel(protocolAdapter, m.id)
+    ? [...new Set([...defVoices, ...(customCfg?.voices ?? [])])]
+    : customCfg?.voices?.length ? [...customCfg.voices] : defVoices;
   return compact({
     id: m.id, purpose, protocolAdapter, voices: voices?.length ? voices : undefined,
     ...commonModelFields(customCfg, modalities),
@@ -464,13 +469,18 @@ export function toProviderModelItem(
 export function nonChatConfigToProviderModelItem(cfg: P.CustomModelConfig, providerApi?: P.CustomProviderApi, preset?: string): P.ProviderModelItem {
   const purpose = P.inferModelPurpose(cfg);
   const raw = cfg.protocolAdapter ?? P.defaultProtocolAdapterForModel(purpose, cfg.id, providerApi, preset);
-  const protocolAdapter = purpose === "image" && providerApi === "google-vertex" && raw === "gemini-image" ? "vertex-image" : raw;
+  const protocolAdapter = purpose === "image" && providerApi === "google-vertex" && raw === "gemini-image" ? "vertex-image"
+    : purpose === "live" && providerApi === "google-vertex" && raw === "gemini-live" ? "vertex-live"
+    : raw;
   const defVoices = P.defaultVoicesForAdapter(protocolAdapter, cfg.id);
+  const liveMergedVoices = purpose === "live" && P.isAdaptedLiveModel(protocolAdapter, cfg.id)
+    ? [...new Set([...defVoices, ...(cfg.voices ?? [])])]
+    : cfg.voices?.length ? [...cfg.voices] : defVoices;
   const imagePreset = purpose === "image" && ["openai-image", "gemini-image", "vertex-image"].includes(protocolAdapter ?? "")
     ? P.getImageModelPreset(protocolAdapter as "openai-image" | "gemini-image" | "vertex-image", cfg.id) : undefined;
   const modalities: P.ModelModality[] = cfg.modalities?.length ? [...cfg.modalities] : ["text"];
   return compact({
-    id: cfg.id, purpose, protocolAdapter, voices: cfg.voices?.length ? [...cfg.voices] : defVoices.length ? defVoices : undefined,
+    id: cfg.id, purpose, protocolAdapter, voices: liveMergedVoices.length ? liveMergedVoices : undefined,
     ...commonModelFields(cfg, modalities, cfg.imageProfile ?? imagePreset?.profile, cfg.imageDefaults ?? imagePreset?.defaults),
     outputModalities: cfg.outputModalities ? [...cfg.outputModalities] : purpose === "image" ? (["image"] as P.ModelModality[]) : undefined,
     name: cfg.name?.trim() || imagePreset?.name || cfg.id, api: providerApi, reasoning: false, thinkingEnabled: false,

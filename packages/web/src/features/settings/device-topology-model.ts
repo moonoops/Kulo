@@ -1,4 +1,4 @@
-import type { ClusterSyncState, DeviceInterconnectionView as View, InterconnectedDevice as Device, StandbyUpgradeStatus } from "@kulo/protocol";
+import type { ClusterSyncState, DeviceInterconnectionView as View, InterconnectedDevice as Device, IpFamily, StandbyUpgradeStatus } from "@kulo/protocol";
 import { deviceDisplayKind } from "../../components/device-identity";
 import { getLanguage, translate as t } from "../../kulo-i18n";
 import { appleDeviceModel } from "./apple-device-models";
@@ -83,7 +83,31 @@ export function nodeRole(d: Device, view: View) {
   return [role, view.currentDeviceKnown !== false && d.id === view.currentDeviceId && t("本机", "This device")].filter(Boolean).join(" · ");
 }
 
-export function routeLabel(d: Device, view: View) {
+export function ipFamilyLabel(family?: IpFamily): "IPv4" | "IPv6" | undefined {
+  return family === "ipv6" ? "IPv6" : family === "ipv4" ? "IPv4" : undefined;
+}
+
+export function edgeIpFamily(d: Device, view: View, children?: readonly DeviceBranch[]): IpFamily | undefined {
+  if (isPrimaryDevice(d) || !view.enabled || view.hubError || d.status !== "online") return undefined;
+  if (d.viaCompanion && deviceDisplayKind(d) === "watchos") return undefined;
+  if (d.ipFamily) return d.ipFamily;
+  return children?.find((c) => c.device.status === "online" && c.device.transportRoute === "relay" && c.device.relayIpFamily)?.device.relayIpFamily;
+}
+
+export function hopIpFamily(path: readonly Device[], index: number, view: View): IpFamily | undefined {
+  if (index <= 0) return undefined;
+  const d = path[index];
+  if (!d || isPrimaryDevice(d) || !view.enabled || view.hubError || d.status !== "online") return undefined;
+  if (d.viaCompanion && deviceDisplayKind(d) === "watchos") return undefined;
+  if (d.ipFamily) return d.ipFamily;
+  const next = path[index + 1];
+  if (next && next.status === "online" && next.transportRoute === "relay" && next.relayNodeId === d.id && next.relayIpFamily) {
+    return next.relayIpFamily;
+  }
+  return undefined;
+}
+
+export function routeBaseLabel(d: Device, view: View) {
   if (isPrimaryDevice(d) || !view.enabled) return;
   if (view.hubError) return t("主机不可达", "Host unreachable");
   if (d.status === "pending") return t("等待接入", "Pending");
@@ -97,6 +121,13 @@ export function routeLabel(d: Device, view: View) {
     case "p2p": return d.p2pPath === "direct" ? t("P2P 直连", "P2P direct") : d.p2pPath === "turn" ? t("TURN 中继", "TURN relay") : "P2P";
     default: return t("路径未知", "Unknown path");
   }
+}
+
+export function routeLabel(d: Device, view: View, children?: readonly DeviceBranch[]) {
+  const base = routeBaseLabel(d, view);
+  if (!base) return undefined;
+  const fam = ipFamilyLabel(edgeIpFamily(d, view, children));
+  return fam ? `${base} · ${fam}` : base;
 }
 
 export interface DeviceBranch { device: Device; children: DeviceBranch[] }

@@ -12,6 +12,7 @@ import { KuloIcon } from "./kulo-icon";
 import type { PendingSubmissionBackup } from "./features/chat/reliable-outbox";
 import { HistoryCitationContext } from "./features/chat/memory-source";
 import { ConversationMessageList } from "./features/chat/conversation-message-row";
+import { ConversationHistoryTop } from "./features/chat/use-earlier-messages";
 import { ConversationOutline, ConversationScene, KuloTurnErrorCard, visibleTaskSubmissionStatus } from "./features/chat/conversation-scene";
 import { listenAll } from "./features/chat/message-motion";
 import { PreviewCommandProvider } from "./features/chat/modal-footer-composer";
@@ -267,7 +268,7 @@ function AppShell() {
         <PreviewCommandProvider value={workspace.historyOnly ? null : activePreviewCmd}>
           <ConversationScene
             conversationKey={composerKey}
-            empty={!workspace.historyOnly && !updates.length && !ov.preview.state.sessions.length && !conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !hub.historyLoading}
+            empty={!workspace.historyOnly && !updates.length && !ov.preview.state.sessions.length && !conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !conv.historyLoading}
             ready={conv.sceneReady}
             onChooseRecommendation={(task) => { conv.setCurrentDraft(task.prompt); focusRef(composerRef); }}
             transcript={(
@@ -279,15 +280,22 @@ function AppShell() {
                     conv.scrollLatestRef.current = false;
                     conv.onScroll();
                   }}
-                  onWheel={() => void (conv.chatNavRef.current = false)}
+                  onWheel={(e) => {
+                    conv.chatNavRef.current = false;
+                    if (e.deltaY < 0) conv.onScrollUpIntent();
+                  }}
+                  onPointerDown={() => void (conv.chatNavRef.current = false)}
                   onTouchStart={() => void (conv.chatNavRef.current = false)}
                 >
                   <div key={streamKey} className="kulo-conversation-stream">
-                    {conv.canLoadHistory && (
-                      <Button variant="ghost" size="sm" className="self-center" isDisabled={hub.historyLoading || conv.winLoading} onPress={conv.loadEarlier}>
-                        {hub.historyLoading || conv.winLoading ? t("加载中…", "Loading…") : t("更早的消息", "Earlier messages")}
-                      </Button>
-                    )}
+                    <ConversationHistoryTop
+                      canLoadHistory={conv.canLoadHistory}
+                      loading={conv.historyLoading}
+                      error={conv.historyError}
+                      autoPaused={conv.historyAutoPaused}
+                      connected={connected}
+                      onLoadEarlier={conv.loadEarlier}
+                    />
                     <HistoryCitationContext.Provider value={{ topicId: s.activeTopicId, navigate: conv.navigate, input: composerRef }}>
                       <ConversationMessageList {...ml} updates={updates} readOnly={!!workspace.historyOnly} topic={s.activeTopic} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
                     </HistoryCitationContext.Provider>

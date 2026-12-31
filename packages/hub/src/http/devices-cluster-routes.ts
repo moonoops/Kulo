@@ -115,7 +115,7 @@ export interface DevicesClusterRoutesDeps {
   ensurePrimaryClusterKeys: () => Promise<{ x25519PublicKey: string; ed25519PublicKey: string }>;
   persistPrimaryClusterMembership: (origin?: string) => void;
   requireMobileConnector: (req: http.IncomingMessage) => void;
-  publicEndpoints: Pick<PublicEndpointsService, "buildMobileMetadata" | "computeProbeProof" | "discoverableRelays" | "getNodeStatus" | "routeForOrigin">;
+  publicEndpoints: Pick<PublicEndpointsService, "buildMobileMetadata" | "computeProbeProof" | "discoverableRelays" | "getNodeStatus" | "routeForOrigin" | "isLocalAutoIpv6Eligible">;
   deviceView: (req: http.IncomingMessage, url: URL) => P.DeviceInterconnectionView;
   setInterconnectionFromHttp: (res: http.ServerResponse, enabled: boolean, force?: boolean) => Promise<void>;
   prepareJoinPeer: (input: P.DeviceChatInvitation, force: boolean, id?: string, rootDir?: string) => Promise<E.PreparedDeviceRoleChange>;
@@ -318,7 +318,7 @@ async function computerInvitationTarget(c: DeviceCtx, rawUrl: unknown, requirePi
   const upgrade = lan && requirePinned && target.protocol === "http:" && localView(c.deps).hubUrls.includes(hubUrl);
   const local = lan && (target.protocol === "https:" || upgrade);
   let external = false;
-  if (!lan && target.protocol === "https:" && devices.hasPublicOrRelayAccessConfigured()) {
+  if (!lan && target.protocol === "https:" && (devices.hasPublicOrRelayAccessConfigured() || publicEndpoints.isLocalAutoIpv6Eligible())) {
     target.hostname = target.hostname.replace(/\.+$/u, "");
     const view = localView(c.deps);
     for (const d of view.devices) publicEndpoints.getNodeStatus(d.id, view);

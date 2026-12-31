@@ -4,9 +4,22 @@ import * as P from "@kulo/protocol";
 import { stripBrackets } from "./net-policy.js";
 
 type Cand = P.MobileConnectionCandidate;
+const hostFamilyRank = (host: string) => {
+  if (host.includes(":")) return 0;
+  const parsed = P.validatePublicHost(host);
+  return parsed.ok && parsed.kind === "domain" ? 1 : 2;
+};
+const originFamilyRank = (origin: string, route: P.ConnectionRoute) => {
+  if (route !== "public" && route !== "relay") return 0;
+  try {
+    const h = stripBrackets(new URL(origin).hostname);
+    return hostFamilyRank(h);
+  } catch { return 2; }
+};
 export const publicHost = (v: unknown) => { const c = P.validatePublicHost(v); return c.ok ? c.host : undefined; };
 export const publicIps = (addrs: readonly string[] = []) =>
-  [...new Set(addrs.flatMap((a) => { const c = P.validatePublicHost(a); return c.ok && c.kind !== "domain" ? [c.host] : []; }))].sort();
+  [...new Set(addrs.flatMap((a) => { const c = P.validatePublicHost(a); return c.ok && c.kind !== "domain" ? [c.host] : []; }))]
+    .sort((a, b) => hostFamilyRank(a) - hostFamilyRank(b) || a.localeCompare(b, "en"));
 export const publicOrigin = (h: string, p: number) => new URL(`https://${h.includes(":") ? `[${h}]` : h}:${p}`).origin;
 
 export function configuredPublicOrigins(cfg: P.NodePublicAccessConfig | undefined, detected: (string | undefined)[]) {
@@ -19,7 +32,11 @@ export function orderedCandidates(entries: Cand[]): Cand[] {
   const seen = new Set<string>();
   return entries
     .map((c) => ({ ...c, tlsPinned: c.tlsPinned ?? true, priority: P.CONNECTION_ROUTE_PRIORITY[c.route] }))
-    .sort((a, b) => a.priority - b.priority || a.origin.localeCompare(b.origin, "en") || (a.relayNodeId ?? "").localeCompare(b.relayNodeId ?? "", "en"))
+    .sort((a, b) =>
+      a.priority - b.priority ||
+      originFamilyRank(a.origin, a.route) - originFamilyRank(b.origin, b.route) ||
+      a.origin.localeCompare(b.origin, "en") ||
+      (a.relayNodeId ?? "").localeCompare(b.relayNodeId ?? "", "en"))
     .filter((c) => { const k = `${c.route}\0${c.origin}`; return !seen.has(k) && (seen.add(k), true); });
 }
 

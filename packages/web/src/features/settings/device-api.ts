@@ -235,9 +235,10 @@ export function deviceInvitationAddresses(view: P.DeviceInterconnectionView) {
   const labels = new Map<string, string>();
   for (const d of view.enabled ? view.devices : []) {
     const { publicAccess: pa, publicAccessStatus: st } = d;
-    if (!pa?.enabled || !st?.effectiveOrigin || st.state === "disabled" || st.state === "unreachable") continue;
     const primary = isPrimaryDevice(d);
-    if (deviceDisplayKind(d) !== "computer" || (!primary && (d.status !== "online" || pa.allowRelay === false || d.publicRelayCapable === false))) continue;
+    const pubActive = Boolean(pa?.enabled) || (primary && !pa && st?.autoIpv6 === true);
+    if (!pubActive || !st?.effectiveOrigin || st.state === "disabled" || st.state === "unreachable") continue;
+    if (deviceDisplayKind(d) !== "computer" || (!primary && (d.status !== "online" || pa?.allowRelay === false || d.publicRelayCapable === false))) continue;
     const url = shareableInvitationOrigin(st.effectiveOrigin);
     if (!url || !isPeer({ route: "public", origin: url }) || (!primary && labels.has(url))) continue;
     urls.add(url);
