@@ -14,7 +14,8 @@ import { FileIcon } from "./features/chat/file-icon";
 import { formatMediaTime, MediaMessage } from "./features/chat/media-message";
 import { MessageReply } from "./features/chat/message-actions";
 import type { ComposerDeviceJoin } from "./features/chat/use-chat-submission";
-import { MicrophoneGlyph, RecordingStopGlyph, RecordingWaveform, useVoiceRecorder, type TranscribeVoice } from "./features/chat/voice-recorder";
+import { MicrophoneGlyph, RecordingStopGlyph, RecordingWaveform, useVoiceRecorder, type SendVoice, type TranscribeVoice, type WaveformMode } from "./features/chat/voice-recorder";
+import { useVoiceGesture, VOICE_CHARGE_RING_CIRC, VOICE_CHARGE_RING_RADIUS, VOICE_MIN_HOLD_SECONDS } from "./features/chat/voice-gesture";
 import { hasBlockingOverlay, isComposingKeyboardEvent } from "./features/shortcuts/shortcuts";
 import { requestSystemPermissionHelp } from "./features/system-permissions/system-permissions";
 import { VoiceCallPicker } from "./features/voice/voice-call-picker";
@@ -256,12 +257,14 @@ export interface KuloComposerProps {
   placeholder?: string; textareaRef?: RefObject<HTMLTextAreaElement | null>; allowAttachments?: boolean;
   fileAccept?: string; inputDisabled?: boolean;
   allowVoice?: boolean; isSendDisabled?: boolean;
-  firstChat?: FirstChatSetup; onConfigure?: () => void; conversationKey?: string; onTranscribeVoice?: TranscribeVoice;
+  firstChat?: FirstChatSetup; onConfigure?: () => void; conversationKey?: string; onTranscribeVoice?: TranscribeVoice; onSendVoice?: SendVoice;
   voiceCallTarget?: VoiceCallTarget; onResolveVoiceCallTarget?: () => Promise<VoiceCallTarget>;
   voiceScope?: string; checkVoiceTarget?: VoiceCallTarget["checkTarget"];
   onOpenCall?: () => void; onConfigureVoice?: () => void; replyTo?: ChatReplyReference;
   onCancelReply?: () => void; deviceJoin?: ComposerDeviceJoin;
 }
+
+const ZERO_LEVEL_REF: Readonly<{ current: number }> = { current: 0 };
 
 const CtrlBtn = ({ className = "kulo-composer-button kulo-composer-control", variant = "tertiary", ...rest }: ComponentProps<typeof Button>) => (
   <Button isIconOnly variant={variant} className={className} {...rest} />
@@ -283,6 +286,14 @@ export function KuloComposer(p: KuloComposerProps) {
   const voiceWs = useVoiceWorkspace();
   const [callActive, call] = [Boolean(voiceWs?.call.active), voiceWs?.call.call];
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const cancelWrapRef = useRef<HTMLSpanElement>(null);
+  const micWrapRef = useRef<HTMLSpanElement>(null);
+  const micHaloRef = useRef<HTMLSpanElement>(null);
+  const chargeArcRef = useRef<SVGCircleElement>(null);
+  const slideCueRef = useRef<HTMLSpanElement>(null);
+  const timerGroupRef = useRef<HTMLSpanElement>(null);
+  const beaconWrapRef = useRef<HTMLSpanElement>(null);
   const micRef = useRef<HTMLButtonElement>(null);
   const voiceBtnRef = useRef<HTMLButtonElement>(null);
   const localRef = useRef<HTMLTextAreaElement>(null);
@@ -327,9 +338,31 @@ export function KuloComposer(p: KuloComposerProps) {
     const cur = rt.current.draft;
     updateDraft(`${cur}${cur && !/\s$/.test(cur) ? "\n" : ""}${text}`, rt.current.draftMentions);
     focusInput();
+  }, p.onSendVoice);
+  const [isReq, isRec, isSending, isTrans] = [
+    voice.phase === "requesting",
+    voice.phase === "recording",
+    voice.phase === "sending",
+    voice.phase === "transcribing",
+  ];
+  const voiceActive = allowVoice && (isReq || isRec || isSending || isTrans);
+  const canSendVoice = Boolean(p.onSendVoice && canQueueMessages && !isSendDisabled);
+  const canTranscribeVoice = Boolean(p.onTranscribeVoice);
+  const voiceCapable = canSendVoice || canTranscribeVoice;
+  const micDisabled = callActive || !p.connected || isSendDisabled || !voiceCapable || voice.canRetry;
+  const gesture = useVoiceGesture({
+    disabled: micDisabled,
+    voiceActive,
+    voiceError: voice.phase === "error",
+    canHoldSend: canSendVoice,
+    levelRef: voice.levelRef ?? ZERO_LEVEL_REF,
+    refs: { composerRef, cancelWrapRef, micWrapRef, micHaloRef, chargeArcRef, slideCueRef, timerGroupRef, beaconWrapRef },
+    onStartRecording: () => void voice.start(),
+    onHoldSend: () => voice.stop("send", { minDurationSec: VOICE_MIN_HOLD_SECONDS }),
+    onCancel: () => voice.discard(),
   });
-  const [isRec, isTrans] = [voice.phase === "recording", voice.phase === "transcribing"];
-  const voiceActive = allowVoice && (voice.phase === "requesting" || isRec || isTrans);
+  const isHolding = gesture.mode === "holding";
+  const showVoiceBar = allowVoice && gesture.mode !== "pressing" && (voiceActive || isHolding);
   const callCfg = Boolean(voiceWs?.snapshot?.call.enabled && voiceWs.snapshot.call.hasCredential);
   const callDisabled = !callActive && (!p.connected || Boolean(voiceWs?.loading) || Boolean(voiceWs?.recordingActive) || voiceActive || ui.prep || busy);
   const groupRevision = p.voiceCallTarget?.groupRevision;
@@ -370,16 +403,17 @@ export function KuloComposer(p: KuloComposerProps) {
     return () => void rt.current.callOp++;
   }, [p.conversationKey, p.voiceScope, p.voiceCallTarget?.topicId, groupRevision]);
   useEffect(() => {
-    if (!p.onTranscribeVoice) return;
+    if (!voiceCapable) return;
     voiceWs?.setRecordingActive(voiceActive);
     return () => voiceWs?.setRecordingActive(false);
-  }, [p.onTranscribeVoice, voiceActive, voiceWs?.setRecordingActive]);
-  useEffect(() => void (voiceActive && voiceBtnRef.current?.focus({ preventScroll: true })), [voiceActive]);
+  }, [voiceCapable, voiceActive, voiceWs?.setRecordingActive]);
+  useEffect(() => void (showVoiceBar && !isHolding && voiceBtnRef.current?.focus({ preventScroll: true })), [showVoiceBar, isHolding]);
 
   const voiceTimeId = useId();
-  const chatEfforts = !!p.chatEfforts && !voiceActive && !p.deviceJoin && !configure && !parseBtwCommand(shownDraft).matched;
+  const chatEfforts = !!p.chatEfforts && !showVoiceBar && !p.deviceJoin && !configure && !parseBtwCommand(shownDraft).matched;
   const mentions = useComposerMentions(chatEfforts, inputRef, shownDraft, updateDraft, p.conversationKey, draftMentions, p.mentionGroup, p.draftRevision);
   const discardVoice = () => {
+    gesture.reset();
     voice.discard();
     requestAnimationFrame(() => micRef.current?.focus({ preventScroll: true }));
   };
@@ -465,15 +499,28 @@ export function KuloComposer(p: KuloComposerProps) {
     (action === "call" || (action === "send" && !canSend)) && "kulo-composer-control",
   ].filter(Boolean).join(" ");
 
+  const waveformMode: WaveformMode = isHolding && gesture.cancelArmed ? "cancel" : (isSending || isTrans) ? "processing" : "recording";
+  const voiceCancelLabel = isSending ? tr("取消发送", "Cancel sending") : isTrans ? tr("取消转写", "Cancel transcription") : tr("取消录音", "Cancel recording");
+  const voiceStatusText = isRec || isHolding
+    ? formatMediaTime(voice.duration).padStart(5, "0")
+    : isSending
+      ? (voice.progress !== undefined && voice.progress < 100 ? tr(`发送中 ${voice.progress}%`, `Sending ${voice.progress}%`) : tr("发送中", "Sending"))
+      : isTrans
+        ? (voice.progress !== undefined && voice.progress < 100 ? tr(`上传中 ${voice.progress}%`, `Uploading ${voice.progress}%`) : tr("转写中", "Transcribing"))
+        : tr("连接中", "Connecting");
+  const showMicSlot = allowVoice && allowAttachments && !configure && !p.deviceJoin && (!showVoiceBar || isHolding);
+
   return (
     <div
-      {...focusProps} className="kulo-composer" data-disabled={inputDisabled || undefined} data-drag-active={ui.drag || undefined} data-keyboard-focus={isFocusVisible || undefined}
+      {...focusProps} ref={composerRef} className="kulo-composer" data-disabled={inputDisabled || undefined} data-drag-active={ui.drag || undefined}
+      data-keyboard-focus={isFocusVisible || undefined} data-voice-active={showVoiceBar || undefined}
+      data-voice-cancel-armed={(isHolding && gesture.cancelArmed) || undefined}
       onDragEnter={onDrag("enter")} onDragOver={onDrag("over")} onDragLeave={onDrag("leave")} onDrop={onDrag("drop")}
       onKeyDown={(e) => {
         if (e.key !== "Escape" || e.defaultPrevented || rt.current.composing || isComposingKeyboardEvent(e)) return;
-        if (!voiceActive && !(p.deviceJoin && !joining) && !(p.replyTo && p.onCancelReply)) return;
+        if (!voiceActive && !isHolding && !(p.deviceJoin && !joining) && !(p.replyTo && p.onCancelReply)) return;
         e.preventDefault();
-        if (voiceActive) discardVoice();
+        if (voiceActive || isHolding) discardVoice();
         else if (p.deviceJoin) cancelJoin();
         else {
           p.onCancelReply?.();
@@ -481,6 +528,15 @@ export function KuloComposer(p: KuloComposerProps) {
         }
       }}
     >
+      {isHolding && gesture.showUpCancel && (
+        <div className="kulo-voice-up-cancel" data-cancel-armed={gesture.cancelArmed || undefined} aria-hidden="true">
+          <KuloIcon name="close" size={14} />
+          <span>{gesture.cancelArmed ? tr("松手取消录音", "Release to cancel") : tr("继续上滑取消", "Drag up to cancel")}</span>
+        </div>
+      )}
+      {!showVoiceBar && voice.notice && (
+        <div className="kulo-voice-notice" role="status" aria-live="polite">{voice.notice}</div>
+      )}
       {allowAttachments && !inputDisabled && (
         <input ref={fileInputRef} type="file" multiple accept={fileAccept} hidden onChange={(e) => {
           const files = Array.from(e.currentTarget.files ?? []);
@@ -504,7 +560,9 @@ export function KuloComposer(p: KuloComposerProps) {
           phase="error" message={voice.error} dismissLabel={tr("丢弃录音", "Discard recording")} onDismiss={discardVoice}
           action={voice.permissionRequired
             ? <Button size="sm" variant="secondary" onPress={() => requestSystemPermissionHelp({ kind: "microphone" })}>{tr("检查权限", "Check permissions")}</Button>
-            : <Button size="sm" variant="ghost" isDisabled={!p.connected || (callActive && !voice.canRetry)} onPress={voice.retry}>{voice.canRetry ? tr("重试转写", "Retry transcription") : tr("重试", "Retry")}</Button>}
+            : <Button size="sm" variant="ghost" isDisabled={!p.connected || (callActive && !voice.canRetry)} onPress={voice.retry}>
+                {voice.canRetry ? (voice.pendingAction === "send" ? tr("重试发送", "Retry sending") : tr("重试转写", "Retry transcription")) : tr("重试", "Retry")}
+              </Button>}
         />
       )}
       {ui.err && <ErrorBar message={ui.err} dismissLabel={tr("关闭通话错误", "Dismiss call error")} onDismiss={() => setUi((c) => ({ ...c, err: undefined }))} />}
@@ -536,100 +594,214 @@ export function KuloComposer(p: KuloComposerProps) {
           })}
         </div>
       )}
-      <div className="kulo-composer-input-row flex w-full items-end gap-2" data-action={action} data-voice-active={voiceActive || undefined}>
-        {voiceActive ? (
-          <>
-            <CtrlBtn aria-label={isTrans ? tr("取消转写", "Cancel transcription") : tr("取消录音", "Cancel recording")} onPress={discardVoice}><KuloIcon name="close" size={20} /></CtrlBtn>
-            <RecordingWaveform levels={voice.levels} />
-            <span id={voiceTimeId} className="kulo-composer-recording-time" role={isRec ? "timer" : "status"} aria-live={isRec ? "off" : "polite"}>
-              {isRec ? formatMediaTime(voice.duration).padStart(5, "0") : isTrans ? (voice.progress !== undefined && voice.progress < 100 ? tr(`上传中 ${voice.progress}%`, `Uploading ${voice.progress}%`) : tr("转写中", "Transcribing")) : tr("连接中", "Connecting")}
-            </span>
-            <CtrlBtn ref={voiceBtnRef} aria-describedby={voiceTimeId} isPending={!isRec} onPress={voice.stop} aria-label={isRec ? tr("停止录音并转写", "Stop recording and transcribe") : isTrans ? tr("正在转写", "Transcribing") : tr("正在连接麦克风", "Connecting to microphone")}>
-              {isRec ? <RecordingStopGlyph /> : <Spinner size="sm" color="current" />}
+      <div className="kulo-composer-input-row flex w-full items-end gap-2" data-action={action} data-voice-active={showVoiceBar || undefined}>
+        {showVoiceBar ? (
+          <span ref={cancelWrapRef} className="kulo-voice-cancel-wrap">
+            <CtrlBtn
+              className="kulo-composer-button kulo-composer-control kulo-composer-voice-cancel"
+              data-cancel-armed={(isHolding && gesture.cancelArmed) || undefined}
+              aria-label={voiceCancelLabel}
+              onPress={discardVoice}
+            >
+              <span className="kulo-voice-left-icon" aria-hidden="true"><KuloIcon name="add" size={20} /></span>
             </CtrlBtn>
-          </>
+          </span>
         ) : (
           <>
             {p.deviceJoin && p.deviceJoin.phase !== "conflict" && <CtrlBtn isDisabled={joining} aria-label={tr("取消接入", "Cancel joining")} onPress={cancelJoin}><KuloIcon name="close" size={18} /></CtrlBtn>}
             {allowAttachments && !p.deviceJoin && (
-              <CtrlBtn isDisabled={inputDisabled} aria-label={addAttLbl} onPress={() => fileInputRef.current?.click()}>
-                <KuloIcon name="add" size={20} />
-              </CtrlBtn>
+              <span className="kulo-voice-cancel-wrap">
+                <CtrlBtn isDisabled={inputDisabled} aria-label={addAttLbl} onPress={() => fileInputRef.current?.click()}>
+                  <span className="kulo-voice-left-icon" aria-hidden="true"><KuloIcon name="add" size={20} /></span>
+                </CtrlBtn>
+              </span>
             )}
-            <div className={mentions.active ? "kulo-mention-field relative flex min-w-0 flex-1" : "contents"}>
-              <TextArea
-                {...mentions.inputProps}
-                ref={inputRef} data-kulo-companion-input="" rows={1} aria-label={p.deviceJoin ? tr("接入邀请", "Device invitation") : placeholder}
-                aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`}
-                variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={mentions.value}
-                disabled={inputDisabled} readOnly={joining}
-                onChange={mentions.onChange} onKeyDown={onKeyDown} onPaste={allowAttachments && !inputDisabled ? onPaste : undefined}
-                onCompositionStart={() => { rt.current.composing = true; mentions.startComposition(); }}
-                onCompositionEnd={() => { rt.current.composing = false; mentions.endComposition(); }}
-              />
-              {mentions.layer}
-            </div>
-            {allowVoice && allowAttachments && !configure && !p.deviceJoin && (
-              <div className="kulo-composer-voice-control">
-                {chatEfforts && <DirectEffortMenu />}
-                <CtrlBtn ref={micRef} aria-label={tr("语音输入", "Voice input")} isDisabled={callActive || !p.connected || isSendDisabled || !p.onTranscribeVoice || voice.canRetry} className="kulo-composer-microphone kulo-composer-button kulo-composer-control" onPress={() => void voice.start()}><MicrophoneGlyph /></CtrlBtn>
-              </div>
-            )}
-            <div className="kulo-composer-actions">
-              {showStop && (
-                <Tooltip delay={350}>
-                  <CtrlBtn aria-label={stopLbl} data-composer-action="stop" onPress={abortBtn}><span className="kulo-composer-action-icon" aria-hidden="true"><KuloIcon name="stop" size={18} fill="currentColor" stroke="none" /></span></CtrlBtn>
-                  <Tooltip.Content placement="top">{stopLbl}</Tooltip.Content>
-                </Tooltip>
-              )}
-              {action === "configure" && p.firstChat ? (
-                <FirstChatAIButton {...p.firstChat} connected={p.connected} open={!!ui.choosing} onOpenChange={setChoosing} />
-              ) : action === "configure" ? chooseAIButton(p.onConfigure)
-              : action === "call" && !callActive && callCfg && groupRevision !== undefined && p.voiceCallTarget ? (
-                <VoiceCallPicker key={JSON.stringify([p.voiceScope, p.conversationKey, p.voiceCallTarget.topicId, groupRevision])}
-                  topicId={p.voiceCallTarget.topicId} revision={groupRevision} connected={p.connected} video={!!voiceWs?.call.canStartVideo} onDial={openCall}>
-                  <CtrlBtn aria-label={tr("选择通话对象", "Choose who to call")} data-composer-action="call" className={primaryCls}
-                    isDisabled={callDisabled && p.connected} isPending={ui.prep}>
-                    <span className="kulo-composer-action-icon" aria-hidden="true">{ui.prep ? <Spinner size="sm" /> : <KuloIcon name="phone" size={20} />}</span>
-                  </CtrlBtn>
-                </VoiceCallPicker>
-              ) : action === "call" && !callActive && callCfg && voiceWs?.call.canStartVideo ? (
-                <Dropdown>
-                  <CtrlBtn aria-label={tr("选择通话方式", "Choose call type")} data-composer-action="call" className={primaryCls}
-                    isDisabled={callDisabled} isPending={ui.prep}>
-                    <span className="kulo-composer-action-icon" aria-hidden="true">{ui.prep ? <Spinner size="sm" /> : <KuloIcon name="phone" size={20} />}</span>
-                  </CtrlBtn>
-                  <Dropdown.Popover placement="top end" className="motion-reduce:animate-none">
-                    <Dropdown.Menu aria-label={tr("选择通话方式", "Choose call type")} onAction={(key) => {
-                      if (key === "audio" || key === "video") void openCall(key);
-                    }}>
-                      <Dropdown.Item id="audio" textValue={callLabel}><KuloIcon name="phone" size={20} /><Label>{callLabel}</Label></Dropdown.Item>
-                      <Dropdown.Item id="video" textValue={tr("视频通话", "Video call")}><KuloIcon name="video" size={20} /><Label>{tr("视频通话", "Video call")}</Label></Dropdown.Item>
-                    </Dropdown.Menu>
-                  </Dropdown.Popover>
-                </Dropdown>
-              ) : (
-                <Tooltip key={p.deviceJoin ? "join" : action} delay={350}>
-                  <CtrlBtn
-                    variant={action === "stop" || (action === "send" && canSend) ? "primary" : "tertiary"}
-                    isDisabled={action === "call" ? callDisabled : action === "send" ? !canSend : false}
-                    isPending={joining || (action === "call" && ui.prep)} aria-label={actionLbl} data-composer-action={p.deviceJoin ? "join" : action} className={primaryCls}
-                    onPress={action === "stop" ? abortBtn : action === "call" ? () => void openCall() : () => {
-                      p.onSubmit();
-                      if (!p.deviceJoin) focusInput();
-                    }}
-                  >
-                    <span key={action} className="kulo-composer-action-icon" aria-hidden="true">
-                      {action === "stop" ? <KuloIcon name="stop" size={18} fill="currentColor" stroke="none" />
-                        : action === "call" ? <CallStatusIcon state={ui.prep ? "connecting" : callActive ? call?.state ?? "listening" : "idle"} muted={call?.muted} />
-                        : joining || uploading ? <Spinner size="sm" /> : <KuloIcon name="send" size={18} />}
-                    </span>
-                  </CtrlBtn>
-                  <Tooltip.Content placement="top">{actionLbl}</Tooltip.Content>
-                </Tooltip>
-              )}
-            </div>
           </>
+        )}
+
+        {showVoiceBar ? (
+          <div className="kulo-voice-stage">
+            {isHolding && (
+              <span ref={slideCueRef} className="kulo-voice-slide-cue" data-cancel-armed={gesture.cancelArmed || undefined} aria-hidden="true">
+                {!gesture.cancelArmed && (
+                  <span className="kulo-voice-chevrons">
+                    <span className="kulo-voice-chev kulo-voice-chev--second">‹</span>
+                    <span className="kulo-voice-chev">‹</span>
+                  </span>
+                )}
+                <span>{gesture.cancelArmed ? tr("松手取消", "Release to cancel") : tr("左滑取消", "Slide to cancel")}</span>
+              </span>
+            )}
+            <RecordingWaveform levelRef={voice.levelRef ?? ZERO_LEVEL_REF} levels={voice.levels} mode={waveformMode} cancelProgressRef={gesture.cancelProgressRef} />
+            <span ref={timerGroupRef} className="kulo-voice-timer-group">
+              <span className="kulo-voice-rec-dot" data-processing={(isSending || isTrans || isReq) || undefined} aria-hidden="true" />
+              <span id={voiceTimeId} className="kulo-composer-recording-time" role={isRec || isHolding ? "timer" : "status"} aria-live={isRec || isHolding ? "off" : "polite"}>
+                {voiceStatusText}
+              </span>
+            </span>
+          </div>
+        ) : (
+          <div className={mentions.active ? "kulo-mention-field relative flex min-w-0 flex-1" : "contents"}>
+            <TextArea
+              {...mentions.inputProps}
+              ref={inputRef} data-kulo-companion-input="" rows={1} aria-label={p.deviceJoin ? tr("接入邀请", "Device invitation") : placeholder}
+              aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`}
+              variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={mentions.value}
+              disabled={inputDisabled} readOnly={joining}
+              onChange={mentions.onChange} onKeyDown={onKeyDown} onPaste={allowAttachments && !inputDisabled ? onPaste : undefined}
+              onCompositionStart={() => { rt.current.composing = true; mentions.startComposition(); }}
+              onCompositionEnd={() => { rt.current.composing = false; mentions.endComposition(); }}
+            />
+            {mentions.layer}
+          </div>
+        )}
+
+        {showMicSlot && (
+          <div className="kulo-composer-voice-control">
+            {!showVoiceBar && chatEfforts && <DirectEffortMenu />}
+            <span
+              ref={micWrapRef}
+              className="kulo-voice-mic-wrap"
+              data-voice-gesture={gesture.mode !== "idle" ? gesture.mode : undefined}
+              data-cancel-armed={(isHolding && gesture.cancelArmed) || undefined}
+              {...gesture.handlers}
+            >
+              <span ref={micHaloRef} className="kulo-voice-mic-halo" aria-hidden="true" />
+              <span className="kulo-voice-mic-burst" aria-hidden="true" />
+              <svg className="kulo-voice-charge-ring" data-charging={gesture.charging || undefined} viewBox="0 0 44 44" aria-hidden="true">
+                <circle cx="22" cy="22" r={VOICE_CHARGE_RING_RADIUS} className="kulo-voice-charge-track" />
+                <circle
+                  ref={chargeArcRef}
+                  cx="22"
+                  cy="22"
+                  r={VOICE_CHARGE_RING_RADIUS}
+                  className="kulo-voice-charge-arc"
+                  strokeDasharray={VOICE_CHARGE_RING_CIRC}
+                  strokeDashoffset={VOICE_CHARGE_RING_CIRC}
+                />
+              </svg>
+              <CtrlBtn
+                ref={micRef}
+                aria-label={tr("语音输入", "Voice input")}
+                isDisabled={micDisabled}
+                data-voice-gesture={gesture.mode !== "idle" ? gesture.mode : undefined}
+                data-cancel-armed={(isHolding && gesture.cancelArmed) || undefined}
+                className="kulo-composer-microphone kulo-composer-button kulo-composer-control"
+                onPress={gesture.onPressFallback}
+              >
+                <MicrophoneGlyph />
+              </CtrlBtn>
+            </span>
+          </div>
+        )}
+
+        {showVoiceBar ? (
+          isHolding ? (
+            <span ref={beaconWrapRef} className="kulo-voice-beacon-wrap" aria-hidden="true">
+              <span className="kulo-voice-beacon">
+                <KuloIcon name="send" size={18} />
+              </span>
+            </span>
+          ) : (
+            <div className="kulo-composer-actions">
+              {canTranscribeVoice && !isSending && (
+                canSendVoice ? (
+                  <Button
+                    variant="tertiary"
+                    className="kulo-composer-control kulo-composer-voice-transcribe"
+                    isDisabled={isReq || isTrans}
+                    isPending={isTrans}
+                    aria-label={isTrans ? tr("正在转写", "Transcribing") : tr("转文字", "Transcribe to text")}
+                    onPress={() => voice.stop("transcribe")}
+                  >
+                    {isTrans ? <Spinner size="sm" color="current" /> : <KuloIcon name="text" size={16} />}
+                    <span>{isTrans ? tr("转写中", "Transcribing") : tr("转文字", "Transcribe")}</span>
+                  </Button>
+                ) : (
+                  <CtrlBtn
+                    ref={voiceBtnRef}
+                    aria-describedby={voiceTimeId}
+                    isPending={!isRec}
+                    onPress={() => voice.stop("transcribe")}
+                    aria-label={isRec ? tr("停止录音并转写", "Stop recording and transcribe") : isTrans ? tr("正在转写", "Transcribing") : tr("正在连接麦克风", "Connecting to microphone")}
+                  >
+                    {isRec ? <RecordingStopGlyph /> : <Spinner size="sm" color="current" />}
+                  </CtrlBtn>
+                )
+              )}
+              {canSendVoice && !isTrans && (
+                <Tooltip delay={350}>
+                  <CtrlBtn
+                    ref={voiceBtnRef}
+                    variant="primary"
+                    className="kulo-composer-button kulo-composer-send"
+                    aria-describedby={voiceTimeId}
+                    isPending={isSending || isReq}
+                    aria-label={isRec ? tr("发送语音", "Send voice message") : isSending ? tr("正在发送语音", "Sending voice message") : tr("正在连接麦克风", "Connecting to microphone")}
+                    onPress={() => voice.stop("send")}
+                  >
+                    {isRec ? <KuloIcon name="send" size={18} /> : <Spinner size="sm" color="current" />}
+                  </CtrlBtn>
+                  <Tooltip.Content placement="top">{tr("发送语音", "Send voice message")}</Tooltip.Content>
+                </Tooltip>
+              )}
+            </div>
+          )
+        ) : (
+          <div className="kulo-composer-actions">
+            {showStop && (
+              <Tooltip delay={350}>
+                <CtrlBtn aria-label={stopLbl} data-composer-action="stop" onPress={abortBtn}><span className="kulo-composer-action-icon" aria-hidden="true"><KuloIcon name="stop" size={18} fill="currentColor" stroke="none" /></span></CtrlBtn>
+                <Tooltip.Content placement="top">{stopLbl}</Tooltip.Content>
+              </Tooltip>
+            )}
+            {action === "configure" && p.firstChat ? (
+              <FirstChatAIButton {...p.firstChat} connected={p.connected} open={!!ui.choosing} onOpenChange={setChoosing} />
+            ) : action === "configure" ? chooseAIButton(p.onConfigure)
+            : action === "call" && !callActive && callCfg && groupRevision !== undefined && p.voiceCallTarget ? (
+              <VoiceCallPicker key={JSON.stringify([p.voiceScope, p.conversationKey, p.voiceCallTarget.topicId, groupRevision])}
+                topicId={p.voiceCallTarget.topicId} revision={groupRevision} connected={p.connected} video={!!voiceWs?.call.canStartVideo} onDial={openCall}>
+                <CtrlBtn aria-label={tr("选择通话对象", "Choose who to call")} data-composer-action="call" className={primaryCls}
+                  isDisabled={callDisabled && p.connected} isPending={ui.prep}>
+                  <span className="kulo-composer-action-icon" aria-hidden="true">{ui.prep ? <Spinner size="sm" /> : <KuloIcon name="phone" size={20} />}</span>
+                </CtrlBtn>
+              </VoiceCallPicker>
+            ) : action === "call" && !callActive && callCfg && voiceWs?.call.canStartVideo ? (
+              <Dropdown>
+                <CtrlBtn aria-label={tr("选择通话方式", "Choose call type")} data-composer-action="call" className={primaryCls}
+                  isDisabled={callDisabled} isPending={ui.prep}>
+                  <span className="kulo-composer-action-icon" aria-hidden="true">{ui.prep ? <Spinner size="sm" /> : <KuloIcon name="phone" size={20} />}</span>
+                </CtrlBtn>
+                <Dropdown.Popover placement="top end" className="motion-reduce:animate-none">
+                  <Dropdown.Menu aria-label={tr("选择通话方式", "Choose call type")} onAction={(key) => {
+                    if (key === "audio" || key === "video") void openCall(key);
+                  }}>
+                    <Dropdown.Item id="audio" textValue={callLabel}><KuloIcon name="phone" size={20} /><Label>{callLabel}</Label></Dropdown.Item>
+                    <Dropdown.Item id="video" textValue={tr("视频通话", "Video call")}><KuloIcon name="video" size={20} /><Label>{tr("视频通话", "Video call")}</Label></Dropdown.Item>
+                  </Dropdown.Menu>
+                </Dropdown.Popover>
+              </Dropdown>
+            ) : (
+              <Tooltip key={p.deviceJoin ? "join" : action} delay={350}>
+                <CtrlBtn
+                  variant={action === "stop" || (action === "send" && canSend) ? "primary" : "tertiary"}
+                  isDisabled={action === "call" ? callDisabled : action === "send" ? !canSend : false}
+                  isPending={joining || (action === "call" && ui.prep)} aria-label={actionLbl} data-composer-action={p.deviceJoin ? "join" : action} className={primaryCls}
+                  onPress={action === "stop" ? abortBtn : action === "call" ? () => void openCall() : () => {
+                    p.onSubmit();
+                    if (!p.deviceJoin) focusInput();
+                  }}
+                >
+                  <span key={action} className="kulo-composer-action-icon" aria-hidden="true">
+                    {action === "stop" ? <KuloIcon name="stop" size={18} fill="currentColor" stroke="none" />
+                      : action === "call" ? <CallStatusIcon state={ui.prep ? "connecting" : callActive ? call?.state ?? "listening" : "idle"} muted={call?.muted} />
+                      : joining || uploading ? <Spinner size="sm" /> : <KuloIcon name="send" size={18} />}
+                  </span>
+                </CtrlBtn>
+                <Tooltip.Content placement="top">{actionLbl}</Tooltip.Content>
+              </Tooltip>
+            )}
+          </div>
         )}
       </div>
       {p.deviceJoin?.message && (
@@ -646,7 +818,7 @@ export function KuloComposer(p: KuloComposerProps) {
           )}
         </div>
       )}
-      <span className="sr-only" role="status">{joining ? actionLbl : isRec ? tr("正在录音", "Recording") : ""}</span>
+      <span className="sr-only" role="status">{joining ? actionLbl : isRec || isHolding ? tr("正在录音", "Recording") : ""}</span>
     </div>
   );
 }

@@ -810,7 +810,32 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     expect(h.getConv().composerProps.attachments[0]).toMatchObject({ status: "error", error: expect.stringContaining("授权") });
     await expect(h.getSub().transcribeVoice({ id: "rec", duration: 1, file: new File(["test"], "sample.webm") },
       { signal: new AbortController().signal, onProgress: vi.fn() })).rejects.toThrow("授权");
+    await expect(h.getSub().sendVoice({ id: "rec-send", duration: 2, file: new File(["test"], "sample.webm") },
+      { signal: new AbortController().signal, onProgress: vi.fn() })).rejects.toThrow("授权");
     expect(kuloRest.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it("uploads and sends a direct voice message without clearing an existing text draft", async () => {
+    const h = await mountWorkbench();
+    await h.typeText("未发出的文字草稿");
+    const voiceAsset = {
+      id: "voice-1", name: "语音消息.webm", kind: "audio" as const, presentation: "voice" as const,
+      mimeType: "audio/webm", size: 256, url: "/api/uploads/voice-1", recordedDuration: 2.4,
+    };
+    const upload = vi.spyOn(kuloRest, "uploadFile").mockResolvedValue(voiceAsset);
+    await act(async () => {
+      await h.getSub().sendVoice(
+        { id: "rec-voice-1", duration: 2.4, file: new File(["audio"], "语音消息.webm", { type: "audio/webm" }) },
+        { signal: new AbortController().signal, onProgress: vi.fn() },
+      );
+    });
+    expect(upload).toHaveBeenCalledWith(expect.any(File), "语音消息.webm", expect.objectContaining({
+      presentation: "voice", recordedDuration: 2.4, idempotencyKey: "rec-voice-1",
+    }));
+    expect(h.enqueued.map(({ envelope }) => envelope)).toEqual([
+      expect.objectContaining({ type: "chat.send", content: "", attachments: [voiceAsset] }),
+    ]);
+    expect(h.textarea().value).toBe("未发出的文字草稿");
   });
 
   it("rejects a project topic still pinned to another device and keeps the text editable", async () => {

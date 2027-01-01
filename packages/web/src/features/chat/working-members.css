@@ -2,77 +2,126 @@
 
 .kulo-working-members {
   position: relative; container-type: inline-size;
-  --work-height: 28px;
-  --work-background: color-mix(in srgb, var(--accent) 8%, var(--surface-secondary));
+  --work-height: 30px;
+  --work-tint: var(--kulo-action, var(--accent));
+  --work-background: color-mix(in oklab, var(--work-tint) 16%, var(--surface-secondary));
+  --work-background-active: color-mix(in oklab, var(--work-tint) 23%, var(--surface-secondary));
+  --work-border: color-mix(in oklab, var(--work-tint) 40%, var(--surface-secondary));
+  --work-border-active: color-mix(in oklab, var(--work-tint) 64%, var(--surface-secondary));
+  --work-sheen: inset 0 1px 0 color-mix(in oklab, var(--work-tint) 22%, transparent);
+  --work-glow: 0 4px 16px -4px color-mix(in oklab, var(--work-tint) 30%, transparent);
+  --work-name-color: color-mix(in oklab, var(--accent) 74%, var(--foreground));
+  --work-label-color: color-mix(in oklab, var(--foreground) 80%, var(--work-tint));
+  --work-dot-color: var(--work-tint);
+  --work-elapsed-color: color-mix(in oklab, var(--foreground) 88%, var(--work-tint));
+  --work-divider-color: color-mix(in oklab, var(--work-tint) 30%, transparent);
+}
+:root[data-theme="light"] .kulo-working-members {
+  --work-background: color-mix(in oklab, var(--work-tint) 16%, var(--surface));
+  --work-background-active: color-mix(in oklab, var(--work-tint) 24%, var(--surface));
+  --work-border: color-mix(in oklab, var(--work-tint) 44%, var(--surface));
+  --work-border-active: color-mix(in oklab, var(--work-tint) 68%, var(--surface));
+  --work-sheen: inset 0 1px 0 color-mix(in oklab, var(--surface) 75%, transparent);
+  --work-glow: 0 4px 14px -4px color-mix(in oklab, var(--accent) 24%, transparent);
+  --work-name-color: color-mix(in oklab, var(--accent) 88%, var(--foreground));
+  --work-label-color: color-mix(in oklab, var(--foreground) 78%, var(--accent));
+  --work-dot-color: color-mix(in oklab, var(--work-tint) 62%, var(--accent));
+  --work-elapsed-color: color-mix(in oklab, var(--foreground) 84%, var(--accent));
+  --work-divider-color: color-mix(in oklab, var(--accent) 24%, transparent);
 }
 .kulo-work-list {
   @apply scrollbar;
-  position: relative; display: flex; flex-wrap: wrap; gap: 6px; overflow-y: auto; overscroll-behavior: contain;
-  max-height: calc(2 * var(--work-height) + 18px);
+  position: relative; display: flex; flex-wrap: wrap; gap: 7px; overflow-y: auto; overscroll-behavior: contain;
+  max-height: calc(2 * var(--work-height) + 22px);
 }
-.kulo-work-list:not(:empty) { padding: 4px 6px 8px; }
+.kulo-work-list:not(:empty) { padding: 4px 6px 10px; }
 .kulo-work-exits { position: absolute; bottom: 0; inset-inline: 0; pointer-events: none; }
 .kulo-work-pill {
-  --work-inset: 11px; --work-gap: 4px;
-  display: flex; position: relative; isolation: isolate; max-width: 100%; min-width: 0; height: var(--work-height); white-space: nowrap;
+  --work-inset: 12px; --work-gap: 5px;
+  display: flex; align-items: center; position: relative; isolation: isolate; max-width: 100%; min-width: 0;
+  height: var(--work-height); white-space: nowrap; transform-origin: left center;
 }
+.kulo-work-pill[data-springing="true"] { overflow: clip; will-change: width, transform; }
+.kulo-work-pill[data-springing="true"] .kulo-work-summary { flex-shrink: 0; }
 .kulo-work-plate {
-  position: absolute; inset: 0; pointer-events: none; z-index: -1; transform-origin: left; border-radius: 999px;
-  background: var(--work-background); border: 1px solid color-mix(in srgb, var(--accent) 16%, var(--work-background));
-  transition: background-color .2s, border-color .2s;
+  position: absolute; inset: 0; pointer-events: none; z-index: -1; border-radius: 999px;
+  background: var(--work-background); border: 1px solid var(--work-border); box-shadow: var(--work-sheen);
+  transition: background-color 200ms ease, border-color 200ms ease, box-shadow 220ms ease;
 }
-.kulo-work-pill:is([data-open="true"], :hover) .kulo-work-plate {
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--work-background));
-  background: color-mix(in srgb, var(--accent) 11%, var(--surface-secondary));
+.kulo-work-pill:is([data-open="true"], :hover, :focus-within) .kulo-work-plate {
+  border-color: var(--work-border-active);
+  background: var(--work-background-active);
+  box-shadow: var(--work-sheen), var(--work-glow);
 }
-.kulo-work-summary, .kulo-work-stop, .kulo-work-stopped {
+.kulo-work-summary, .kulo-work-stop, .kulo-work-stopped, .kulo-work-ghost {
   font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption);
   height: var(--work-height); min-height: 0; align-items: center;
 }
 .kulo-work-summary, .kulo-work-stopped {
   min-width: 0; flex-shrink: 1; padding: 0 var(--work-inset); gap: var(--work-gap);
 }
+.kulo-work-pill[data-open="true"] .kulo-work-summary { padding-inline-end: 8px; }
 .kulo-work-name {
-  overflow: hidden; text-overflow: ellipsis; font-weight: 550;
-  color: color-mix(in srgb, var(--accent) 47%, var(--foreground));
+  overflow: hidden; text-overflow: ellipsis; font-weight: 600; letter-spacing: -0.01em;
+  color: var(--work-name-color);
 }
-.kulo-work-label { color: color-mix(in srgb, var(--foreground) 73%, var(--work-background)); font-weight: 400; }
+.kulo-work-label { color: var(--work-label-color); font-weight: 450; }
 .kulo-work-label[data-error="true"] { color: var(--danger); }
-.kulo-work-dots { display: inline-flex; align-items: center; gap: 3px; margin-left: 2px; color: var(--accent); }
-.kulo-work-dots i { width: 3px; height: 3px; background: currentColor; border-radius: 50%; }
-.kulo-work-elapsed { margin-left: 5px; font-variant-numeric: tabular-nums; font-weight: 500; }
-.kulo-work-stop { min-width: 58px; padding: 0 12px 0 10px; flex-shrink: 0; }
-.kulo-work-stop-label { display: inline-flex; align-items: center; gap: 5px; color: var(--danger); }
-.kulo-work-pill[data-coordinating] .kulo-work-stop-label { color: var(--foreground); }
-.kulo-work-stop-label::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 1.5px; }
-.kulo-work-stop-label::after { content: ""; position: absolute; left: 0; width: 1px; height: 12px; background: color-mix(in srgb, var(--foreground) 17%, transparent); }
-.kulo-work-stopped { background: var(--surface-secondary); border-radius: 999px; color: var(--muted); }
-.kulo-work-stopped .kulo-work-name { color: inherit; }
+.kulo-work-dots { display: inline-flex; align-items: center; gap: 3px; margin-left: 1px; color: var(--work-dot-color); }
+.kulo-work-dots i { width: 3.5px; height: 3.5px; background: currentColor; border-radius: 50%; }
+.kulo-work-elapsed, .kulo-work-ghost-elapsed {
+  margin-left: 5px; font-variant-numeric: tabular-nums; font-weight: 500; color: var(--work-elapsed-color);
+}
+.kulo-work-divider {
+  width: 1px; height: 12px; flex: none; margin-inline: 1px 4px; border-radius: 1px;
+  background: var(--work-divider-color);
+}
+.kulo-work-stop, .kulo-work-ghost-stop {
+  display: inline-flex; align-items: center; min-width: 52px;
+  height: calc(var(--work-height) - var(--work-stop-inset, 6px));
+  margin-inline-end: 3px; padding: 0 9px; flex-shrink: 0;
+}
+.kulo-work-stop-label { display: inline-flex; align-items: center; gap: 5px; color: var(--danger); font-weight: 500; }
+.kulo-work-pill[data-coordinating] .kulo-work-stop-label,
+.kulo-work-ghost-stop[data-coordinating="true"] .kulo-work-stop-label { color: var(--foreground); }
+.kulo-work-stop-label::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 1.5px; flex: none; }
+.kulo-work-ghost { display: inline-flex; flex: none; align-items: center; pointer-events: none; }
+.kulo-work-ghost-elapsed { margin-left: -2px; margin-right: 8px; }
+.kulo-work-stopped {
+  display: inline-flex; background: var(--surface-secondary); border: 1px solid var(--border);
+  border-radius: 999px; color: var(--muted);
+}
+.kulo-work-stopped .kulo-work-name { color: inherit; font-weight: 500; }
 
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-reduce-motion="true"]) .kulo-work-dots i {
-    animation: kulo-work-wave 1.48s ease-in-out infinite;
-    animation-delay: calc(var(--work-phase, 0s) + var(--work-dot, 0s) - 1.48s);
+    animation: kulo-work-wave 1.42s ease-in-out infinite;
+    animation-delay: calc(var(--work-phase, 0s) + var(--work-dot, 0s) - 1.42s);
   }
   .kulo-work-pill:nth-child(3n+2) { --work-phase: -.19s; }
   .kulo-work-pill:nth-child(3n) { --work-phase: -.38s; }
-  .kulo-work-dots i:nth-child(2) { --work-dot: .18s; }
-  .kulo-work-dots i:nth-child(3) { --work-dot: .36s; }
-  :root:not([data-reduce-motion="true"]) :is(.kulo-work-elapsed, .kulo-work-stop-label) { animation: kulo-work-reveal 175ms ease-out 55ms backwards; }
+  .kulo-work-dots i:nth-child(2) { --work-dot: .16s; }
+  .kulo-work-dots i:nth-child(3) { --work-dot: .32s; }
 }
 @keyframes kulo-work-wave {
-  0%, 64%, 100% { transform: translateY(.4px); opacity: .36; }
-  30% { transform: translateY(-1.8px); opacity: 1; }
+  0%, 62%, 100% { transform: translateY(.5px) scale(.88); opacity: .38; }
+  28% { transform: translateY(-2px) scale(1.08); opacity: 1; }
 }
-@keyframes kulo-work-reveal { from { opacity: 0; transform: translateX(-5px); } }
-@media (pointer: coarse) { .kulo-working-members { --work-height: 44px; } }
+@media (prefers-reduced-motion: reduce) {
+  .kulo-work-plate { transition: none; }
+}
+:root[data-reduce-motion="true"] .kulo-work-plate { transition: none; }
+@media (pointer: coarse) {
+  .kulo-working-members { --work-height: 44px; --work-stop-inset: 0px; }
+  .kulo-work-stop { margin-inline-end: 0; }
+}
 @container (max-width: 340px) {
-  .kulo-work-pill { --work-inset: 7px; --work-gap: 3px; }
+  .kulo-work-pill { --work-inset: 8px; --work-gap: 3px; }
   .kulo-work-elapsed { margin-left: 2px; }
-  .kulo-work-stop { min-width: 48px; padding-inline: 8px; }
+  .kulo-work-stop { min-width: 46px; padding-inline: 8px; }
 }
 @container (max-width: 263px) { .kulo-work-pill[data-open="true"] .kulo-work-dots { display: none; } }
 @container (max-width: 230px) {
   .kulo-work-pill[data-open="true"]:not([data-coordinating]) .kulo-work-label:not([data-error="true"]) { display: none; }
-  .kulo-work-pill[data-coordinating] .kulo-work-stop { display: none; }
+  .kulo-work-pill[data-coordinating] :is(.kulo-work-divider, .kulo-work-stop) { display: none; }
 }

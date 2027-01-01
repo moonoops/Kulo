@@ -19,7 +19,7 @@ import {
   type PendingSubmissionBackup, type ReliableOutboxMetadata, type ReliableOutboxRecord, type SubmissionBackupInput,
 } from "./reliable-outbox";
 import { resolveFailedChatRetryEnvelope } from "./target-device-menu";
-import { transcribeVoiceRecording, type TranscribeVoice } from "./voice-recorder";
+import { transcribeVoiceRecording, uploadVoiceRecording, type SendVoice, type TranscribeVoice } from "./voice-recorder";
 import { verifyDraftTargets, workspaceDraft, type DraftMention, type WorkspaceDraft } from "./workspace-draft";
 
 export interface IssuedInvitation { instruction: string; expiresAt: number }
@@ -405,6 +405,90 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     const projectId = ticket?.projectId ?? topic?.projectId ?? undefined;
     return transcribeVoiceRecording(recording, { topicId, projectId, clientId: p.clientId }, options, () => p.checkTarget?.(p.activeTopicId, p.projectedTicketId));
   };
+  const sendVoice: SendVoice = async (recording, options) => {
+    if (!p.connected) throw new KuloWsDisconnectedError(t("当前与中枢连接已断开，录音已保留", "Disconnected from the hub. Your recording is saved."));
+    if (!p.outboxReady) throw new Error(notReady());
+    const srcTopicId = p.activeTopicId;
+    const srcTicketId = p.projectedTicketId;
+    const srcDraftKey = p.currentDraftKey;
+    const srcReply = p.currentReply;
+    const reference = srcReply ? { ...srcReply } : undefined;
+    if (reference) delete reference.authorName;
+    const checkTarget = () => p.checkTarget?.(srcTopicId, srcTicketId);
+    checkTarget();
+    const ticket = projectedTicket();
+    const uploadTopicId = srcTicketId ? (ticket?.originTopicId ?? "root") : p.topicDrafts.isLocal(srcTopicId) ? undefined : srcTopicId;
+    const uploadTopic = srcTicketId ? p.topics?.find((x) => x.id === uploadTopicId) : p.activeTopic;
+    const projectId = ticket?.projectId ?? uploadTopic?.projectId ?? undefined;
+    const asset = await uploadVoiceRecording(recording, { topicId: uploadTopicId, projectId }, options, checkTarget);
+    options.signal.throwIfAborted();
+    checkTarget();
+    const seenSpeechIds = srcTopicId === "root" && !srcTicketId && !p.viewingHistory ? p.captureSeenSpeech?.() : undefined;
+    if (!srcTicketId) {
+      if (p.viewingHistory) p.clearMessageWindow();
+      p.nearBottomRef.current = true;
+      p.setShowToBottom(false);
+    }
+    const targetTopic = srcTicketId ? (ticket?.originTopicId ?? "root") : await ensureTopic(srcTopicId, "", [asset.name]);
+    options.signal.throwIfAborted();
+    const attachments = [asset];
+    const consumeReply = () => {
+      if (srcReply) p.setReplyDrafts((cur) => consumeReplyDraft(cur, srcDraftKey, srcReply));
+    };
+    if (srcTicketId) {
+      if (ticket?.status === "stopped" || ticket?.status === "closed") {
+        const topic = targetTopic === p.activeTopicId ? p.activeTopic : p.topics?.find((x) => x.id === targetTopic);
+        const content = `[关于任务「${ticket.title}」]`;
+        await dispatchSubmissionWithAck({
+          ...draftMeta(targetTopic, content, composerDraftKey(targetTopic), []),
+          state: "sending",
+          envelope: chatEnv(targetTopic, content, {
+            expectedConversationId: targetTopic === "root" ? p.rootConversationId : undefined,
+            replyTo: reference,
+            attachments,
+            workspace: verifyDraftTargets(workspaceDraft(content, topic), topic, p.workspaceAgents),
+            expectedAssistantRevision: topic?.assistantRevision ?? 0,
+          }),
+        });
+        consumeReply();
+        if (p.projectedTicketRef.current === srcTicketId) {
+          p.closeProjection();
+          if (targetTopic !== p.activeTopicId) p.selectTopic(targetTopic);
+        }
+        return;
+      }
+      await dispatchSubmissionWithAck({
+        ...draftMeta(targetTopic, "", p.currentConversationDraftKey, []),
+        state: "sending",
+        envelope: steerEnv(srcTicketId, "", { replyTo: reference, attachments }),
+      });
+      consumeReply();
+      return;
+    }
+    const topic = targetTopic === p.activeTopicId ? p.activeTopic : p.topics?.find((x) => x.id === targetTopic);
+    const convId = targetTopic === "root" ? (p.activeTopic?.id === "root" ? p.activeTopic.conversationId : p.rootConversationId) : undefined;
+    const devId = !p.activeTopic?.projectId && (p.selectedTargetDeviceId !== "" || p.persistedTargetDeviceId !== "") ? p.selectedTargetDeviceId : undefined;
+    await dispatchSubmissionWithAck({
+      ...draftMeta(targetTopic, "", composerDraftKey(targetTopic), []),
+      state: "sending",
+      envelope: chatEnv(targetTopic, "", {
+        expectedConversationId: convId,
+        replyTo: reference,
+        seenSpeechIds,
+        attachments,
+        targetDeviceId: devId,
+        workspace: verifyDraftTargets(workspaceDraft("", topic), topic, p.workspaceAgents),
+        expectedAssistantRevision: topic?.assistantRevision ?? 0,
+      }),
+    });
+    if (targetTopic !== srcTopicId && Object.hasOwn(p.topicTargetOverrides, srcTopicId)) {
+      p.setTopicTargetOverrides((cur) => {
+        const { [srcTopicId]: _old, ...rest } = cur;
+        return p.selectedTargetDeviceId ? { ...rest, [targetTopic]: p.selectedTargetDeviceId } : rest;
+      });
+    }
+    consumeReply();
+  };
   const sendFrozen = async (
     target: ModalFooterComposerTarget, rawText: string, check: { topics?: readonly TopicSummary[]; tickets?: readonly TicketCardView[] },
     build: (raw: string) => Promise<{ envelope: ClientToHubMessage; metadata: ReliableOutboxMetadata }>,
@@ -442,5 +526,5 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       return { envelope: steerEnv(target.ticketId!, raw), metadata: draftMeta(topicId, raw, composerDraftKey(topicId, target.ticketId)) };
     });
   };
-  return { resumingQueuedTopic, dispatchSubmissionWithAck, resumeQueuedMessages, submitMessage, sendToFrozenTopic, steerFrozenTicket, transcribeVoice };
+  return { resumingQueuedTopic, dispatchSubmissionWithAck, resumeQueuedMessages, submitMessage, sendToFrozenTopic, steerFrozenTicket, transcribeVoice, sendVoice };
 }

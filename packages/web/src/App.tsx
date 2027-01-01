@@ -186,7 +186,7 @@ function AppShell() {
   }), []);
 
   const sharedComposer = {
-    ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
+    ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onSendVoice: sub.sendVoice, onOpenCall: openCallPanel,
     ...workspaceComposerSetup(s.activeTopic, workspace.value, ws.firstChat, settings, ws.openModels), onConfigureVoice: ws.openVoice,
     onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: composerPlaceholder(),
   };

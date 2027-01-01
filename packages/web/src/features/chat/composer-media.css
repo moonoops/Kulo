@@ -14,17 +14,84 @@
 .kulo-composer-type { display: grid; width: 70px; height: 70px; flex: none; place-items: center; padding: 0 8px 22px 0; border-radius: 12px; background: var(--surface); color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); }
 .kulo-composer-input { max-height: 200px; min-height: var(--kulo-control-height); padding-block: calc((var(--kulo-control-height) - 1lh) / 2); border: 0; border-radius: 0; background: transparent; box-shadow: none; outline: none; }
 .kulo-composer-input:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.kulo-composer-input-row > .button, .kulo-composer-actions > .button, .kulo-composer-microphone { height: var(--kulo-control-height); }
+.kulo-composer-input-row > .button, .kulo-composer-actions > .button, .kulo-composer-microphone, .kulo-composer-voice-transcribe { height: var(--kulo-control-height); }
 .kulo-composer-button { width: var(--kulo-control-height); min-width: var(--kulo-control-height); height: var(--kulo-control-height); flex-shrink: 0; }
 .kulo-composer-voice-status { display: flex; align-items: center; gap: var(--kulo-control-gap); min-width: 0; padding: var(--kulo-space-1) var(--kulo-space-3); font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 .kulo-composer-voice-status > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .kulo-composer-voice-control, .kulo-composer-actions { display: flex; align-items: center; gap: var(--kulo-control-gap); flex: none; }
 .kulo-composer-input-row[data-voice-active] { align-items: center; flex-wrap: nowrap; }
-.kulo-composer-waveform { min-width: 0; height: 32px; flex: 1; color: var(--muted); }
-.kulo-composer-waveform line { stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; }
-.kulo-composer-recording-time { flex: none; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.kulo-composer-microphone { transition-property: background-color, color, box-shadow, transform; }
+.kulo-composer-waveform { display: block; min-width: 36px; width: 100%; height: 32px; flex: 1; color: var(--muted); }
+.kulo-composer-recording-time { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kulo-composer-microphone { transition-property: background-color, color, box-shadow, transform; touch-action: none; }
+.kulo-composer-voice-transcribe { padding-inline: var(--kulo-space-3); white-space: nowrap; flex-shrink: 0; animation: kulo-voice-bar-in 200ms cubic-bezier(0.22, 1.24, 0.36, 1) both; }
 .kulo-composer-legacy-attachments { display: flex; min-width: 0; width: 100%; flex-direction: column; gap: var(--kulo-space-2); }
+
+/* Dual-path voice composer surfaces & motion */
+.kulo-composer[data-voice-active="true"] {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--kulo-action, var(--focus)) 14%, transparent), var(--kulo-composer-shadow);
+}
+.kulo-composer[data-voice-cancel-armed="true"] {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 6%, var(--field-background));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 16%, transparent), var(--kulo-composer-shadow);
+}
+.kulo-voice-cancel-wrap { display: inline-flex; flex: none; transition: transform 140ms cubic-bezier(0.22, 1.24, 0.36, 1); }
+.kulo-voice-left-icon { display: inline-grid; place-items: center; transition: transform 240ms cubic-bezier(0.22, 1.28, 0.36, 1); }
+.kulo-composer[data-voice-active="true"] .kulo-voice-left-icon { transform: rotate(45deg); }
+.kulo-voice-stage { display: flex; flex: 1; min-width: 0; align-items: center; gap: var(--kulo-space-2); animation: kulo-voice-bar-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.kulo-voice-timer-group { display: inline-flex; flex: none; align-items: center; gap: 6px; }
+.kulo-voice-rec-dot { width: 7px; height: 7px; flex: none; border-radius: 999px; background: var(--kulo-action, var(--accent)); animation: kulo-voice-dot-breathe 1.15s ease-in-out infinite; }
+.kulo-composer[data-voice-cancel-armed="true"] .kulo-voice-rec-dot { background: var(--danger); animation: none; }
+.kulo-voice-rec-dot[data-processing="true"] { opacity: 0.55; animation: none; }
+
+.kulo-voice-slide-cue { display: inline-flex; align-items: center; gap: 3px; flex: none; font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-weight: 500; color: var(--muted); white-space: nowrap; transition: color 140ms ease-out; }
+.kulo-voice-slide-cue[data-cancel-armed="true"] { color: var(--danger); }
+.kulo-voice-chevrons { display: inline-flex; align-items: center; }
+.kulo-voice-chev { display: inline-block; animation: kulo-voice-chev 1.15s ease-in-out infinite; }
+.kulo-voice-chev--second { animation-delay: 220ms; }
+
+.kulo-voice-mic-wrap { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; touch-action: none; user-select: none; z-index: 2; transition: transform 180ms cubic-bezier(0.22, 1.24, 0.36, 1); }
+.kulo-voice-mic-wrap[data-voice-gesture="pressing"] { transform: scale(0.92); }
+.kulo-voice-mic-wrap[data-voice-gesture="holding"] { transition: none; }
+.kulo-voice-mic-halo { position: absolute; inset: -5px; border-radius: 999px; background: color-mix(in srgb, var(--kulo-action, var(--accent)) 26%, transparent); opacity: 0; pointer-events: none; transform: scale(0.85); transition: opacity 160ms ease-out, background-color 160ms ease-out; }
+.kulo-voice-mic-wrap[data-voice-gesture="holding"] .kulo-voice-mic-halo { opacity: 1; }
+.kulo-voice-mic-wrap[data-voice-gesture="holding"][data-cancel-armed="true"] .kulo-voice-mic-halo { background: color-mix(in srgb, var(--danger) 24%, transparent); }
+.kulo-voice-mic-burst { position: absolute; inset: 0; border-radius: 999px; border: 2px solid var(--kulo-action, var(--accent)); pointer-events: none; opacity: 0; }
+.kulo-voice-mic-wrap[data-voice-gesture="holding"] .kulo-voice-mic-burst { animation: kulo-voice-burst 380ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards; }
+.kulo-voice-charge-ring { position: absolute; inset: -4px; width: calc(100% + 8px); height: calc(100% + 8px); pointer-events: none; transform: rotate(-90deg); opacity: 0; transition: opacity 100ms ease-out; }
+.kulo-voice-charge-ring[data-charging="true"] { opacity: 1; }
+.kulo-voice-charge-track { fill: none; stroke: currentColor; stroke-opacity: 0.16; stroke-width: 2.2; }
+.kulo-voice-charge-arc { fill: none; stroke: var(--kulo-action, var(--accent)); stroke-width: 2.4; stroke-linecap: round; }
+
+.kulo-voice-beacon-wrap { display: inline-flex; flex: none; pointer-events: none; transition: opacity 120ms ease-out, transform 140ms ease-out; }
+.kulo-voice-beacon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: var(--kulo-control-height); height: var(--kulo-control-height); border-radius: 50%;
+  background: color-mix(in srgb, var(--kulo-action, var(--accent)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--kulo-action, var(--accent)) 36%, transparent);
+  color: var(--kulo-action, var(--accent));
+}
+
+.kulo-voice-up-cancel, .kulo-voice-notice {
+  position: absolute; inset-inline-start: 50%; bottom: calc(100% + 10px); z-index: 12;
+  display: inline-flex; align-items: center; gap: 6px; padding: var(--kulo-space-1) var(--kulo-space-3);
+  border-radius: 999px; border: 1px solid var(--border); background: var(--overlay); color: var(--muted);
+  font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-weight: 500; white-space: nowrap;
+  box-shadow: var(--kulo-sheet-shadow); pointer-events: none; transform: translateX(-50%);
+  animation: kulo-voice-float-in 180ms cubic-bezier(0.22, 1.24, 0.36, 1) both;
+}
+.kulo-voice-up-cancel[data-cancel-armed="true"] {
+  background: var(--danger); border-color: var(--danger); color: var(--danger-foreground);
+  transform: translateX(-50%) translateY(-3px) scale(1.05);
+}
+
+@keyframes kulo-voice-bar-in { from { opacity: 0; transform: translateX(6px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes kulo-voice-dot-breathe { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.76); } }
+@keyframes kulo-voice-chev { 0%, 100% { opacity: 0.28; transform: translateX(2px); } 50% { opacity: 1; transform: translateX(-2px); } }
+@keyframes kulo-voice-burst { from { opacity: 0.7; transform: scale(1); } to { opacity: 0; transform: scale(1.85); } }
+@keyframes kulo-voice-float-in { from { opacity: 0; transform: translateX(-50%) translateY(6px) scale(0.94); } to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); } }
+
 @container kulo-composer (max-width: 420px) {
   .kulo-composer-input-row:not([data-voice-active]) { flex-wrap: wrap; }
   .kulo-composer-input-row:not([data-voice-active]) .kulo-composer-input { order: -1; flex-basis: 100%; }
@@ -42,5 +109,9 @@
   .kulo-composer-media-item .kulo-composer-media-info { inset-inline-end: 48px; }
   .kulo-composer-media-item .kulo-composer-attachment-action, .kulo-composer-media-item .kulo-composer-retry-upload { position: static; width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .kulo-composer-media-item[data-status="error"] { width: min(100%, 280px); border: 1px solid var(--danger); }
-  .kulo-composer-media-item > .button, .kulo-composer-input-row > .button, .kulo-composer-actions > .button, .kulo-composer-microphone { min-width: 44px; min-height: 44px; }
+  .kulo-composer-media-item > .button, .kulo-composer-input-row > .button, .kulo-composer-actions > .button, .kulo-composer-microphone, .kulo-composer-voice-transcribe { min-width: 44px; min-height: 44px; }
 }
+@media (prefers-reduced-motion: reduce) {
+  .kulo-voice-cancel-wrap, .kulo-voice-left-icon, .kulo-voice-stage, .kulo-voice-rec-dot, .kulo-voice-chev, .kulo-voice-mic-wrap, .kulo-voice-mic-halo, .kulo-voice-mic-burst, .kulo-voice-charge-ring, .kulo-voice-up-cancel, .kulo-voice-notice, .kulo-composer-voice-transcribe { animation: none; transition: none; }
+}
+:root[data-reduce-motion="true"] :is(.kulo-voice-cancel-wrap, .kulo-voice-left-icon, .kulo-voice-stage, .kulo-voice-rec-dot, .kulo-voice-chev, .kulo-voice-mic-wrap, .kulo-voice-mic-halo, .kulo-voice-mic-burst, .kulo-voice-charge-ring, .kulo-voice-up-cancel, .kulo-voice-notice, .kulo-composer-voice-transcribe) { animation: none; transition: none; }

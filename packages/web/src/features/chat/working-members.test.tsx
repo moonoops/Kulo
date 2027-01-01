@@ -14,8 +14,11 @@ function working(id: string, epoch = 1, elapsed = 87_000): WorkingMember {
 }
 const a = working("Neon"), b = working("Astra", 4, 3_599_000);
 const summary = (name: string) => dom.named(name + " 正在工作");
+const pillOf = (name: string) => summary(name).closest<HTMLElement>(".kulo-work-pill")!;
 const currentTimer = () => dom.q('[role="timer"]')?.textContent;
 const stopLabel = (name: string) => `停止 ${name} 的本次任务`;
+const pointer = (type: "pointerover" | "pointerout", pointerType = "mouse", relatedTarget: EventTarget | null = null) =>
+  Object.assign(new Event(type, { bubbles: true, cancelable: true }), { pointerType, relatedTarget });
 
 describe("WorkingMembers", () => {
   beforeAll(async () => {
@@ -164,5 +167,79 @@ describe("WorkingMembers", () => {
     expect(dom.q("button")).toBeNull();
     await mount(working(a.id, 2));
     expect(summary(a.name).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("expands on mouse hover after a brief intent delay, switches immediately across pills, and collapses on mouse leave", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now });
+    const onStop = vi.fn().mockResolvedValue(undefined);
+    await dom.mount(<WorkingMembers members={[a, b]} onStop={onStop} connected />);
+
+    // Touch pointers never trigger hover expansion.
+    await act(async () => { pillOf(a.name).dispatchEvent(pointer("pointerover", "touch")); });
+    await act(async () => vi.advanceTimersByTime(200));
+    expect(summary(a.name).getAttribute("aria-expanded")).toBe("false");
+
+    // Mouse hover opens after the intent delay and cancels if the cursor leaves early.
+    await act(async () => { pillOf(a.name).dispatchEvent(pointer("pointerover", "mouse")); });
+    await act(async () => vi.advanceTimersByTime(20));
+    expect(summary(a.name).getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { pillOf(a.name).dispatchEvent(pointer("pointerout", "mouse")); });
+    await act(async () => vi.advanceTimersByTime(100));
+    expect(summary(a.name).getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => { pillOf(a.name).dispatchEvent(pointer("pointerover", "mouse")); });
+    await act(async () => vi.advanceTimersByTime(45));
+    expect(summary(a.name).getAttribute("aria-expanded")).toBe("true");
+    expect(currentTimer()).toBe("01:27");
+
+    // Clicking summary right after hover opened does not snap it shut in the user's face.
+    await dom.press(summary(a.name));
+    expect(summary(a.name).getAttribute("aria-expanded")).toBe("true");
+
+    // Moving directly to another pill switches immediately without waiting for the enter delay.
+    await act(async () => {
+      pillOf(a.name).dispatchEvent(pointer("pointerout", "mouse", pillOf(b.name)));
+      pillOf(b.name).dispatchEvent(pointer("pointerover", "mouse", pillOf(a.name)));
+    });
+    expect(summary(a.name).getAttribute("aria-expanded")).toBe("false");
+    expect(summary(b.name).getAttribute("aria-expanded")).toBe("true");
+    expect(currentTimer()).toBe("59:59");
+
+    // Leaving with the mouse collapses after the grace buffer.
+    await act(async () => { pillOf(b.name).dispatchEvent(pointer("pointerout", "mouse")); });
+    await act(async () => vi.advanceTimersByTime(100));
+    expect(summary(b.name).getAttribute("aria-expanded")).toBe("true");
+    await act(async () => vi.advanceTimersByTime(50));
+    expect(summary(b.name).getAttribute("aria-expanded")).toBe("false");
+    expect(dom.q(".kulo-work-stop")).toBeNull();
+  });
+
+  it("keeps pending and failed stop controls pinned open when the mouse leaves or hovers another pill", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now });
+    let rejectStop!: (err: Error) => void;
+    const onStop = vi.fn(() => new Promise<void>((_, reject) => { rejectStop = reject; }));
+    await dom.mount(<WorkingMembers members={[a, b]} onStop={onStop} connected />);
+
+    await act(async () => { pillOf(a.name).dispatchEvent(pointer("pointerover", "mouse")); });
+    await act(async () => vi.advanceTimersByTime(45));
+    await dom.click(stopLabel(a.name));
+
+    // Pending stop stays pinned even on leave and hover over another pill.
+    await act(async () => {
+      dom.named("Neon 正在停止").closest<HTMLElement>(".kulo-work-pill")!.dispatchEvent(pointer("pointerout", "mouse"));
+      pillOf(b.name).dispatchEvent(pointer("pointerover", "mouse"));
+    });
+    await act(async () => vi.advanceTimersByTime(300));
+    expect(dom.named("Neon 正在停止").getAttribute("aria-expanded")).toBe("true");
+    expect(summary(b.name).getAttribute("aria-expanded")).toBe("false");
+
+    // Failed stop remains pinned so the retry control stays visible.
+    await act(async () => { rejectStop(new Error("网络异常")); });
+    await act(async () => {
+      dom.named("Neon 停止失败").closest<HTMLElement>(".kulo-work-pill")!.dispatchEvent(pointer("pointerout", "mouse"));
+    });
+    await act(async () => vi.advanceTimersByTime(300));
+    expect(dom.named("Neon 停止失败").getAttribute("aria-expanded")).toBe("true");
+    expect(dom.named(stopLabel(a.name)).textContent).toContain("重试");
   });
 });
