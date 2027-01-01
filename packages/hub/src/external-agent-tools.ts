@@ -3,16 +3,43 @@ import { privateCall, privateMetadata } from "./orchestrator-tool-overflow.js";
 import { sliceHeadTail } from "./report-overflow.js";
 import { toolOutputArchive, type ToolArchiveScope } from "./tool-output-archive.js";
 import {
-  EXTERNAL_AGENT_MCP_TOOL_NAMES, isEffectiveExternalReadOnly, redactSensitiveText,
+  EXTERNAL_AGENT_MCP_TOOL_NAMES, isArtifactPreviewArgs, isEffectiveExternalReadOnly, isKuloMcpMultimodalResult,
+  mcpOutcome, mcpReceipt, mcpTextBudget, MCP_TEXT_MAX_BYTES, redactSensitiveText,
   type ConnectionUseOperation, type ExternalAgentMcpToolName, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 import type { AndroidCalls } from "./capability-kernel.js";
 import { ProgressEvidence } from "./work-progress-evidence.js";
+import { executionInput } from "./prompts/external-agent.js";
 
-interface OutputCall { name: string; args: Record<string, unknown>; callId?: string }
+interface OutputCall { name: string; args: Record<string, unknown>; callId?: string; inlineTextBytes?: number }
 const readFields = new Set(["archive_id", "tool_call_id", "start_line", "end_line", "max_bytes"]);
 const safeOutputs = new Set(["kulo_skill", "kulo_web", "kulo_browser", "kulo_android", "kulo_desktop"]);
+
+// The archive is already redacted. Keep its receipt usable even when the
+// preview itself needs escaping on the way into the text block.
+function outputPreview(text: string, budget: number, facts: Record<string, unknown>, callId: string,
+  saved?: { archive_id: string; line_count: number; bytes: number }) {
+  const fits = (result: unknown) => Buffer.byteLength(JSON.stringify(result)) <= budget;
+  const receipt = saved ? { ...facts, ...saved, tool_call_id: callId, read_with: "kulo_tool_output_read" }
+    : { ...facts, archive_status: "unavailable" };
+  const preview = (size: number) => ({ ...receipt, ...sliceHeadTail(text, size * 2, size) });
+  const full = preview(2000);
+  if (fits(full)) return full;
+  let lo = 0, hi = 2000;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (fits(preview(mid))) lo = mid;
+    else hi = mid;
+  }
+  if (lo) return preview(lo);
+  if (fits(receipt)) return receipt;
+  if (saved) {
+    const compact = { ...facts, archive_id: saved.archive_id, read_with: "kulo_tool_output_read" };
+    if (fits(compact)) return compact;
+  }
+  return { ...facts, archive_status: "unavailable" };
+}
 
 /** One native run owns its pending results. Cancellation, a private call or an
  * unjoined RPC closes this object permanently, including for late callbacks. */
@@ -74,10 +101,10 @@ export class McpOutputTurn {
     } finally { this.discard(); }
   }
 
-  async read(args: Record<string, unknown>) {
+  async read(args: Record<string, unknown>, inlineTextBytes?: number) {
     if (!isRecord(args) || Object.keys(args).some(k => !readFields.has(k))) return { status: "unavailable" };
     if (!await this.#check()) return { status: "revoked" };
-    return this.#store.read(this.scope, args, this.key);
+    return this.#store.read(this.scope, args, this.key, mcpTextBudget(inlineTextBytes));
   }
 
   async invoke(call: OutputCall, execute: () => Promise<unknown>) {
@@ -94,18 +121,29 @@ export class McpOutputTurn {
       if (this.#closed || !eligible) return value;
       if (name === "kulo_web") this.#progress.record(name, call.callId || randomUUID(), value);
       const raw = JSON.stringify(value);
-      if (!raw || Buffer.byteLength(raw) <= 32 * 1024) return value;
+      if (!raw) return value;
+      const budget = mcpTextBudget(call.inlineTextBytes);
+      const threshold = Math.min(32 * 1024, budget);
+      const size = Buffer.byteLength(raw);
       if (/"type":"(?:image|audio|video)"|"mimeType":"(?:image|audio|video)\//.test(raw)) return value;
-      if (Buffer.byteLength(raw) > 8 * 1024 * 1024) return { truncated: true, status: "unavailable" };
-      if (name === "kulo_tasks" && typeof args.task_id === "string") this.#tasks.add(args.task_id.trim());
+      const outcome = () => {
+        const facts = mcpOutcome(value);
+        for (const [key, fact] of Object.entries(facts)) {
+          if (typeof fact === "string") facts[key] = this.redact(fact);
+        }
+        return { ...facts, truncated: true };
+      };
+      if (size > 8 * 1024 * 1024) return { ...outcome(), archive_status: "unavailable" };
       const text = this.redact(raw);
-      if (this.redact(text) !== text || !await this.#check()) return { truncated: true, status: "unavailable" };
+      if (size <= threshold && Buffer.byteLength(text) <= threshold) return value;
+      if (name === "kulo_tasks" && typeof args.task_id === "string") this.#tasks.add(args.task_id.trim());
+      if (!await this.#check()) return { truncated: true, status: "revoked" };
+      const facts = outcome();
+      if (this.redact(text) !== text) return { ...facts, archive_status: "unavailable" };
       const toolCallId = call.callId ?? randomUUID();
       const saved = this.#store.stage(this.scope, this.key, { text, toolName: name, toolCallId, inputEntryId: this.inputEntryId });
       this.#staged ||= Boolean(saved);
-      const { head, tail } = sliceHeadTail(text, 4000, 2000);
-      return { truncated: true, head, tail, ...(saved
-        ? { ...saved, tool_call_id: toolCallId, read_with: "kulo_tool_output_read" } : { status: "unavailable" }) };
+      return outputPreview(text, budget, facts, toolCallId, saved);
     } finally { this.#inflight--; }
   }
 }
@@ -116,12 +154,15 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 
 export interface ExternalAgentToolScope {
+  inlineTextBytes?: number;
   envId: string; runId: string; taskId: string; runEpoch: number; callId?: string; androidCalls?: AndroidCalls;
 }
 export interface ExternalAgentToolCall extends ExternalAgentToolScope, OutputCall {}
 export interface ExternalAgentReportFile { path: string; name?: string; mimeType?: string; caption?: string; }
 export interface ExternalAgentToolSnapshot { ticket: TicketRecord; children: Record<string, { taskId: string; fingerprint: string }>; }
 export interface ExternalAgentToolHost {
+  artifact?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
+  execution?(s: ExternalAgentToolScope, name: "kulo_work" | "kulo_context" | "kulo_context_recall", args: Record<string, unknown>): Promise<unknown>;
   output?(s: ExternalAgentToolScope): McpOutputTurn | undefined;
   readOutput?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   service?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
@@ -265,8 +306,13 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
   };
   const cleanResult = (v: unknown): unknown => {
     const s = JSON.stringify(v);
-    if (s === undefined || s.length > 128 * 1024) fail("external_task_result_too_large", "结果过大。");
-    return JSON.parse(redact(s));
+    if (s !== undefined && Buffer.byteLength(s) <= MCP_TEXT_MAX_BYTES) {
+      const safe = redact(s);
+      if (Buffer.byteLength(safe) <= MCP_TEXT_MAX_BYTES) return JSON.parse(safe);
+    }
+    const receipt = mcpReceipt(v);
+    if (!receipt) fail("external_task_result_too_large", "结果过大，请先核对原状态，勿重复操作。");
+    return JSON.parse(redact(JSON.stringify(receipt)));
   };
   const runGuarded = async (s: ExternalAgentToolScope, fn: () => Promise<unknown>) => { await read(s); return fn(); };
   const noSecret = (code: string, msg: string, ...vals: Array<string | undefined>) => { if (vals.some((v) => v !== undefined && redact(v) !== v)) fail(code, msg); };
@@ -288,7 +334,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
   };
 
   return async (call) => {
-    const scope: ExternalAgentToolScope = { envId: call.envId, runId: call.runId, taskId: call.taskId, runEpoch: call.runEpoch };
+    const scope: ExternalAgentToolScope = { envId: call.envId, runId: call.runId, taskId: call.taskId, runEpoch: call.runEpoch, inlineTextBytes: mcpTextBudget(call.inlineTextBytes) };
     const snap = await read(scope);
     if (!ALLOWED_TOOLS.has(call.name)) fail("external_task_tool_unknown", "不支持此工具。");
 
@@ -297,11 +343,28 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     }
     const output = host.output?.(scope);
     const run = () => dispatch(call, scope, snap);
-    return cleanResult(await (output ? output.invoke(call, run) : run()));
+    const result = await (output ? output.invoke(call, run) : run());
+    // Clean bounded text only. Image payloads are verified independently.
+    if ((call.name === "kulo_artifact" || (call.name === "kulo_work" && call.args.action === "inspect")
+        || (call.name === "kulo_browser" && call.args.action === "screenshot"))
+        && isKuloMcpMultimodalResult(result)) {
+      return { __kuloMcpContent: result.__kuloMcpContent, data: cleanResult(result.data), images: result.images };
+    }
+    return cleanResult(result);
   };
 
   async function dispatch(call: ExternalAgentToolCall, scope: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot) {
     switch (call.name as ExternalAgentMcpToolName) {
+      case "kulo_artifact":
+        if (!host.artifact || snap.ticket.executionRoute?.version !== 1 || !snap.ticket.memberExecution ||
+            snap.ticket.memberExecution.previewOnly || isEffectiveExternalReadOnly(snap.ticket)) fail("capability_disabled", "当前任务不能预览草稿。");
+        if (!isArtifactPreviewArgs(call.args)) badArg("请用 preview 和相对 HTML 文件名，可选 root（cwd 或 scratch）、widths、motion。");
+        return host.artifact(scope, call.args);
+      case "kulo_work":
+      case "kulo_context_recall":
+      case "kulo_context":
+        if (!host.execution || snap.ticket.executionRoute?.version !== 1) fail("external_task_scope_invalid", "本次执行未开放此工具。");
+        return host.execution(scope, call.name as "kulo_context" | "kulo_work" | "kulo_context_recall", plainArgs(call.args));
       case "kulo_service":
         if (!snap.ticket.memberExecution || snap.ticket.parentTicketId || snap.ticket.schedule) {
           fail("external_task_scope_invalid", "只有当前委托的执行成员可以提交申请。");
@@ -312,8 +375,11 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         const t = snap.ticket;
         const e = t.externalExecution;
         const stagedCwd = e?.stagedAppliedAt ? undefined : e?.stagedCwd;
+        const { title, own, amended } = executionInput(t);
         return compact({
-          taskId: t.id, title: t.title, goal: t.goal, scope: t.scope, acceptance: t.acceptance, projectId: t.projectId,
+          taskId: t.id, title, goal: t.goal, goalSource: own ? "user request" : undefined,
+          correctionPriority: amended ? "Latest confirmed user corrections apply." : undefined,
+          scope: own && t.scope === t.goal ? undefined : t.scope, acceptance: t.acceptance, projectId: t.projectId,
           workspaceDir: stagedCwd ?? (e?.workspaceMode === "staged" ? undefined : t.workspaceDir), workspaceMode: e?.workspaceMode,
           stagedCwd, scratchNotesDir: t.scratchDir ? `${t.scratchDir}/notes` : undefined,
           readOnly: isEffectiveExternalReadOnly(t), member: t.memberExecution?.name, allowSubagents: false,

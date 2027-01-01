@@ -15,6 +15,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { EnvManager } from "@kulo/env";
+import * as isolation from "../packages/env/src/isolation.js";
 import {
   formatDeviceChatInvitation, formatDeviceInstallerInstructions, redactSensitiveText,
 } from "@kulo/protocol";
@@ -544,8 +545,9 @@ describe("credential-safe durable history", () => {
     seedRawSqlite(tmpFile, [[1, { text: secret }]]);
     const leftV2 = copyBackup(tmpRoot, tmpFile, "kulo-before-state-v2.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea40.tmp");
     const leftV3 = copyBackup(tmpRoot, tmpFile, "kulo-before-state-v3.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea41.tmp");
-    eq(await scrub(tmpRoot), { databases: 3, rows: 3 });
-    assertCleanFiles([leftV2, leftV3], [secret]);
+    const leftV4 = copyBackup(tmpRoot, tmpFile, "kulo-before-state-v4.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea42.tmp");
+    eq(await scrub(tmpRoot), { databases: 4, rows: 4 });
+    assertCleanFiles([leftV2, leftV3, leftV4], [secret]);
     withSqliteDb(leftV2, (v) => eq((v.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check, "ok"), true);
 
     const [symRoot, extFile] = [useTempDir("kulo-hist-sym-"), j(useTempDir("kulo-hist-ext-"), "external.sqlite")];
@@ -1178,13 +1180,18 @@ describe("P0 foundation hardening", () => {
     has(res.headers.get("content-security-policy") ?? "", "default-src 'self'", "frame-src 'self' about:", "object-src 'none'", "'sha256-");
 
     const rootDir = useTempDir("kulo-p0-nosandbox-");
-    const envManager = new EnvManager({ enableLocal: true, localRootDir: rootDir, authToken: tok });
-    await envManager.start();
-    registerCleanup(() => envManager.close());
-    const caps = envManager.getEnvDescriptor("local")!.capabilities as string[];
-    const idx = caps.indexOf("worker-isolation");
-    if (idx >= 0) caps.splice(idx, 1);
-    expect(() => envManager.createExecutionEnv("local", rootDir, { sandboxed: true, offline: true })).toThrow(/refusing unsandboxed fallback/i);
+    // The displayed capabilities are a filtered copy. Simulate an unavailable
+    // isolation backend at discovery, not by mutating a returned descriptor.
+    const discovery = vi.spyOn(isolation, "workerIsolationCapabilities").mockReturnValue(["worker-isolation-unavailable"]);
+    try {
+      const envManager = new EnvManager({ enableLocal: true, localRootDir: rootDir, authToken: tok });
+      registerCleanup(() => envManager.close());
+      await envManager.start();
+      const caps = envManager.getEnvDescriptor("local")!.capabilities;
+      expect(caps).toContain("worker-isolation-unavailable");
+      expect(caps).not.toContain("worker-isolation");
+      expect(() => envManager.createExecutionEnv("local", rootDir, { sandboxed: true, offline: true })).toThrow(/refusing unsandboxed fallback/i);
+    } finally { discovery.mockRestore(); }
     let capturedArgs: Record<string, unknown> | undefined;
     const guardExt = createOrchestratorCodingGuardExtension({
       stateDir: rootDir,

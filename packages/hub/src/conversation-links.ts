@@ -4,6 +4,7 @@ import * as D from "@earendil-works/pi-durable";
 import { KULO_VERSION } from "@kulo/protocol";
 import { chatRoutingData } from "./chat-submissions.js";
 import { appendInterruptions } from "./conversation-interruptions.js";
+import type { MainBrainRecovery } from "./main-brain-recovery.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
 import { combineObservation, type GenerationClock, type ModelObservation } from "./runtime-observation.js";
@@ -174,7 +175,7 @@ export async function recoverExternalInputs(h: D.Harness) {
 
 export type ExternalRecall = ExternalHandoff & { result: RecallObservation };
 type Holder = { conversationId: number; handoffs?: ExternalHandoff[]; workspaceAuthor?: { id: string }; cancelled?: boolean;
-  modelObservation?: ModelObservation; recall?: ExternalRecall };
+  modelObservation?: ModelObservation; recall?: ExternalRecall; recovery?: MainBrainRecovery };
 
 export function externalRecallInput(a: Holder & { topicId: string; inputEntryIds: number[] }): MainBrainTurnContextInput {
   const input: MainBrainTurnContextInput = { conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds] };
@@ -226,7 +227,7 @@ export async function endExternal(h: D.Harness, a: Holder, reason: string) {
     const notices = [];
     for (const { id, p, model } of await owned(tx, a, false)) {
       const outcome = reason === "external_result_unknown" && !p.startedAt ? "handoff_interrupted" : reason;
-      notices.push({ ...p, id, reason: outcome });
+      notices.push({ ...p, id, reason: outcome, recovery: p.startedAt && !a.cancelled ? a.recovery : undefined });
       await settle(tx, id, p, outcome, undefined, a.workspaceAuthor?.id, model);
     }
     const notes = await appendInterruptions(tx, notices, "acp");

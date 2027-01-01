@@ -29,7 +29,9 @@ export function readStateMarker(dir: string, supported: number): ReadResult {
     const preparedAt = safeInt(raw.preparedAt);
     const backupFile = raw.backupFile;
     if (backupFile === undefined) return { kind: "present", marker: { version, preparedAt } };
-    if (backupFile !== "backups/kulo-before-state-v2.sqlite" && backupFile !== `backups/kulo-before-state-v${supported}.sqlite`) {
+    // Older valid markers retain the name of the backup made on that
+    // migration. Recognizing a path never authorizes an older writer.
+    if (typeof backupFile !== "string" || ![2, 3, supported].some(v => v <= version && backupFile === `backups/kulo-before-state-v${v}.sqlite`)) {
       return { kind: "invalid" };
     }
     return { kind: "present", marker: { version, preparedAt, backupFile } };
@@ -61,6 +63,18 @@ export function inspectDataFormat(dataDir: string, hostVersion: number): Recover
 
 export function allowsLaunch(format: RecoveryDataFormat) {
   return format.status === "matched" || format.status === "uninitialized";
+}
+
+// The Hub owns decryption, backup and marker replacement. The desktop only
+// recognizes an existing protection record, without reading any key material.
+export function canUnlockForUpgrade(dataDir: string, format: RecoveryDataFormat, from: number) {
+  if (format.hostVersion !== 4 || format.status !== "incompatible" || format.diskVersion !== from ||
+      (from !== 2 && from !== 3)) return false;
+  const dir = join(dataDir, "hub", ".secure");
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st || !isPlainDir(st)) return false;
+  const key = fs.lstatSync(join(dir, "data-key.json"), { throwIfNoEntry: false });
+  return !!key && isPlainFile(key) && key.nlink === 1 && key.size > 0 && key.size < 2048;
 }
 
 export function repairAdvice(format: RecoveryDataFormat) {

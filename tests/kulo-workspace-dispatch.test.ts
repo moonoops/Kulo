@@ -51,21 +51,27 @@ describe("workspace participant dispatch", () => {
     await sendAndWait(hub, "以后编程实现都交给 Coder。");
     await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy);
     expect((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets).toEqual({});
-    let directory = "";
-    const discover = toolTurn("kulo_status", { action: "members" });
+    let directory = "", taskId = "", step = 0;
     scripted!.setHandlers({
-      orchestrator: [
-        discover,
-        transcript => {
-          directory = toolResultText(allToolResults(transcript, "kulo_status").at(-1));
-          return toolTurn("kulo_dispatch", {
-            command_id: randomUUID(), title: "本地检查", scope: "只读", goal: "检查样本",
-            member_id: coder.id, assignment_versions: [1], inline_wait_ms: 0,
-          });
-        },
-        "已安排", "已验收",
-      ],
-      worker: [reportTurn("样本通过"), "完成"],
+      orchestrator: [toolTurn("kulo_dispatch", { title: "本地检查", scope: "只读" }), "已安排", "已验收"],
+      worker: transcript => {
+        if (!collectContextTools(transcript).has("kulo_work")) return reportTurn("样本通过");
+        const result = () => toolResultText(allToolResults(transcript, "kulo_work").at(-1));
+        switch (step++) {
+          case 0: return toolTurn("kulo_work", { action: "members" });
+          case 1: {
+            directory = result();
+            const rule = JSON.parse(directory).rules.find((r: { memberId: string }) => r.memberId === coder.id);
+            return toolTurn("kulo_work", {
+              action: "delegate", member_id: rule.memberId, assignment_versions: [rule.version], goal: "检查样本",
+            });
+          }
+          case 2: taskId = JSON.parse(result()).task_id; return toolTurn("kulo_work", { action: "wait" });
+          case 3: return toolTurn("kulo_work", { action: "inspect", task_id: taskId });
+          case 4: return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: "样本已核对" });
+          default: return reportTurn("样本已验收");
+        }
+      },
     });
     await sendAndWait(hub, "按刚才说的流程走一遍样本。");
     await waitFor(() => !!directory);
@@ -77,13 +83,18 @@ describe("workspace participant dispatch", () => {
       available: true, execution: "builtin", capabilities: ["preview_only"],
     });
     expect(rules).toContainEqual(expect.objectContaining({ action: "assign", memberId: coder.id, version: 1 }));
-    await waitFor(async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets ?? {})[0]?.finalRelay);
+    await waitFor(async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets ?? {})
+      .some(t => t.finalRelay?.state === "submitted"));
     const jobs = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0]?.memberExecution).toMatchObject({ memberId: coder.id, authorId: "kulo", ruleVersions: [1] });
+    expect(jobs).toHaveLength(2);
+    const parent = jobs.find(t => t.executionRoute?.kind === "own")!;
+    const child = jobs.find(t => t.id === taskId)!;
+    expect(child.executionRoute).toMatchObject({ kind: "assignment", parentId: parent.id, accepted: { runEpoch: child.runEpoch } });
+    expect(child.memberExecution).toMatchObject({ memberId: coder.id, authorId: "kulo", ruleVersions: [1] });
+    expect(child.finalRelay).toBeUndefined();
 
     let denied = "";
-    scripted!.setHandlers({ orchestrator: [discover, transcript => {
+    scripted!.setHandlers({ orchestrator: [toolTurn("kulo_status", { action: "members" }), transcript => {
       denied = toolResultText(allToolResults(transcript, "kulo_status").at(-1));
       return "只处理我的工作";
     }] });
@@ -347,7 +358,9 @@ describe("workspace participant dispatch", () => {
     expect(tools[0]?.has("kulo_dispatch")).toBe(true);
     expect(tools[1]?.has("kulo_dispatch")).toBe(true);
     for (const name of ["read", "write", "edit", "bash", "kulo_memory_retain", "kulo_memory_recall"]) expect(tools[1]?.has(name)).toBe(false);
-    expect(prompts[1]).toContain('kulo_status(action=\\"members\\")');
+    expect(prompts[1]).toContain("本人执行会话");
+    expect(prompts[1]).not.toMatch(/member_id|assignment_versions|\bkulo_work\b/);
+    expect(tools[1]?.has("kulo_work")).toBe(false);
   });
 
   it("streams one answer per invited member, durably records authors and never duplicates user text on replay", async () => {

@@ -9,6 +9,7 @@ import { sha256 } from "./capability-helpers.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
 import { isMemberTextPreview } from "./member-preview.js";
+import { currentAmendment, isInternalAssignment } from "./execution-wait-guard.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry, bareUserEntryText, isOrchestratorConversation } from "./state.js";
 import { ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
 import { ContentPublicationEntry, UiCardError, type UiAssetPublicationInput } from "./ui-cards.js";
@@ -38,15 +39,19 @@ async function attachmentTurn(tx: Tx, cid: number, inputEntryId?: number): Promi
     const last = live?.inputs.at(-1);
     if (!last) return;
     const input = await tx.submission(last);
-    if (input?.conversationId !== cid || !input.entry) return;
-    inputEntryId = Number(input.entry);
+    if (input?.conversationId !== cid) return;
+    // A durable continuation has no entry of its own. Only the original
+    // entry bound to this live run can carry its receipts across a retry.
+    const bound = input.entry ?? (input.type === "continue" ? live?.first : undefined);
+    if (!bound) return;
+    inputEntryId = Number(bound);
   }
   const entry = await tx.entry(inputEntryId as EntryId);
   if (!entry || entry.conversationId !== cid || (!KuloUserEntry.is(entry) && !isRelay(entry))) return;
   const state = await tx.doc(KuloStateDoc);
   if (!isOrchestratorConversation(cid, state)) return;
   const topicId = state.conversationToTopic?.[String(cid)] ?? "root";
-  const belongs = (t: Ticket) => t.originConversationId === cid && t.originTopicId === topicId && !t.schedule;
+  const belongs = (t: Ticket) => t.originConversationId === cid && t.originTopicId === topicId && !t.schedule && !isInternalAssignment(t);
   let source = entry;
   let tickets: Ticket[];
   let deferred = false;
@@ -75,10 +80,13 @@ async function attachmentTurn(tx: Tx, cid: number, inputEntryId?: number): Promi
   if (!KuloUserEntry.is(source)) return;
   const text = source.data.text;
   const policy = chatAttachmentPolicy(text);
-  const preview = tickets.length ? tickets.some(t => t.memberExecution?.previewOnly) : isMemberTextPreview(text);
+  // A later instruction can narrow the original request, including after a
+  // worker has already produced the file. Recheck at import and publication.
+  const restricted = tickets.length ? tickets.some(t =>
+    t.memberExecution?.previewOnly || chatAttachmentPolicy(currentAmendment(t) ?? "") === "withheld") : isMemberTextPreview(text);
   return {
     cid, inputEntryId, sourceEntryId: Number(source.id), tickets, deferred, text,
-    explicit: policy === "requested", withheld: preview || policy === "withheld",
+    explicit: policy === "requested", withheld: restricted || policy === "withheld",
     english: !/\p{Script=Han}/u.test(text),
   };
 }
@@ -209,15 +217,29 @@ async function checkAnswer(tx: Tx, uploads: Uploads, cid: number, text: string, 
   const turn = await attachmentTurn(tx, cid, inputEntryId);
   if (!turn?.explicit || turn.withheld) return;
   const { sent, retried, written } = await evidence(tx, turn);
+  const ids = expected(turn).map(a => a.id);
+  const confirmed = new Set<string>();
   if (sent.length) {
     const scope = await ticketReviewScope(tx);
-    try {
-      if (sent.every(({ asset, receipt }) => readableDigest(uploads, scope, cid, asset, true) === receipt.digest)) return;
-    } catch (err) {
-      console.warn("[KuloAttachment] Could not confirm delivery", cid, err instanceof Error ? err.name : "unreadable");
+    for (const { asset, receipt } of sent) {
+      try {
+        if (readableDigest(uploads, scope, cid, asset, true) === receipt.digest) confirmed.add(asset.id);
+      } catch (err) {
+        console.warn("[KuloAttachment] Could not confirm delivery", cid, err instanceof Error ? err.name : "unreadable");
+      }
     }
+    if (ids.length ? ids.every(id => confirmed.has(id)) : sent.every(s => confirmed.has(s.asset.id))) return;
   }
   const claimsDelivery = /已(?:经)?.{0,12}(?:发送|发出|发给|发到|送达|交付|附上|发附件)|(?:请)?(?:查收|见附件)|附件.{0,10}(?:已|可下载|可打开)|\b(?:sent|attached|delivered|published|see (?:the )?attachment)\b/iu.test(text);
+  // A report can contain more than the user chose to receive. Count only
+  // readable receipts. A partial set never authorizes sending the remainder.
+  if (confirmed.size) {
+    const qualifies = /(?:未|没|无法|不能|尚待|待)(?:能|确认|全部|完成|成功|已|被|再|直接)*(?:发|传|附|交付|送达)|\b(?:not|never|couldn['’]t|unable to) (?:yet |been |be )*(?:sen[dt]|deliver(?:ed)?|attach(?:ed)?|publish(?:ed)?)\b/iu.test(text);
+    if (!claimsDelivery || qualifies) return;
+    return { replacement: turn.english
+      ? `I can confirm ${confirmed.size} ${confirmed.size === 1 ? "attachment" : "attachments"} in this chat. Delivery of the rest is unconfirmed.`
+      : `当前对话中可确认收到 ${confirmed.size} 份附件，其余附件的送达情况尚未确认。` };
+  }
   if (turn.deferred) {
     if (!claimsDelivery) return;
     return { replacement: turn.english ? "The task was assigned. The attachment has not been delivered yet." : "任务已委派，附件尚未送达。" };
@@ -233,7 +255,6 @@ async function checkAnswer(tx: Tx, uploads: Uploads, cid: number, text: string, 
           quoted.data.parts.some(p => "assetId" in p && p.assetId)) return;
     }
   }
-  const ids = expected(turn).map(a => a.id);
   const missing = turn.english ? "I couldn't confirm a readable attachment in this chat." : "附件未送达或无法在此对话中打开。";
   // A worker relay without an actual file cannot start a delivery recovery.
   // Leave the model's explanation intact. An internal handoff is not a file
@@ -243,7 +264,12 @@ async function checkAnswer(tx: Tx, uploads: Uploads, cid: number, text: string, 
   }
   const blocked = /(?:无法|未能|失败|未送达|未交付|还没|缺少|缺失|未找到|没找到|不一致|有误|无权|请确认|请提供|[?？]\s*$|\b(?:unable|cannot|failed|missing|not yet|not delivered|not sent|couldn't|can't)\b)/iu.test(text);
   const lookupFailed = ids.length && /(?:查询|查找|检索|回传|读取).{0,8}(?:失败|超时)|(?:未|没)找到|\b(?:lookup|query|inspection|retrieval) (?:failed|timed out)\b/iu.test(text);
-  if (!claimsDelivery && blocked && !lookupFailed) return;
+  // Having a result available doesn't obligate the foreground to send it.
+  // A response that makes no delivery claim is not a failed publication.
+  // Keep the actual explanation, irrespective of how it phrases a decision
+  // to hold the result. Still recover empty replies and failed lookups.
+  const stagedReply = ids.length > 0 && !sent.length && !retried && text.trim().length > 0;
+  if (!claimsDelivery && !lookupFailed && (blocked || stagedReply)) return;
   const replacement = missing + (turn.english
     ? " An existing file can be resent without redoing the work." : "已有的文件可以直接补发，无需重做。");
   if (retried || inputEntryId || sent.length || (await tx.doc(InboxDoc, cid as ConversationId)).items.length) return { replacement };

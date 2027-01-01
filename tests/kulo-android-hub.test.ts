@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { EnvManager } from "@kulo/env";
 import {
   ANDROID_ACTIONS, ANDROID_CATALOG_VERSION, ANDROID_INITIAL_ACTION_TOOLS,
@@ -16,6 +17,8 @@ import {
   type AndroidResult, type ConnectorEventBatch, type TicketRecord,
 } from "@kulo/protocol";
 import { KuloStateDoc, ticketsShareWriteScope, toTicketCardView } from "../packages/hub/src/state.js";
+import { canReadTicketUpload } from "../packages/hub/src/ticket-review.js";
+import { snapshotUploadScope } from "../packages/hub/src/upload-access.js";
 import { startExternalAgentMcp } from "../packages/env/src/loopback-mcp-server.js";
 import { createCapabilityKernel, type CapabilityCallContext } from "../packages/hub/src/capability-kernel.js";
 import { McpOutputTurn } from "../packages/hub/src/external-agent-tools.js";
@@ -24,13 +27,14 @@ import { isValidExternalToolRequestMessage } from "../packages/env/src/external-
 import { callMcpJsonRpc } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import {
-  createHubFixture,
+  createHubFixture, lastUserText,
   sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
 import {
   installMockExternalWorker, type MockExternalRunHelpers,
 } from "./helpers/mock-external-worker.js";
 import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor } from "./helpers/temp-env.js";
@@ -425,6 +429,8 @@ describe("Hub-hosted Android member tasks", () => {
     f.native.mockClear();
     f.setData({ screen: "s2", packageName: "com.shop", text: "home", attachment: staged, ephemeralObservation: true });
     const results: unknown[] = [];
+    let stageError: Error | undefined;
+    let accessAtFirstStage: Record<string, boolean | undefined> | undefined;
     f.onWorker(async (x) => {
       const handle = f.hub._rt.externalRuntime.createToolHandler();
       const mcp = await startExternalAgentMcp({
@@ -440,24 +446,84 @@ describe("Hub-hosted Android member tasks", () => {
       };
       try {
         const args = { action: "screen", stage_for_user: true };
-        for (const id of [1, 1]) results.push(JSON.parse((await rpc(id, "tools/call", args)).content[0]!.text));
+        for (const id of [1, 1]) {
+          const result = await rpc(id, "tools/call", args);
+          if (result.isError) {
+            stageError = new Error(result.content[0]!.text);
+            x.finish("failed", "Screenshot staging failed");
+            return;
+          }
+          results.push(JSON.parse(result.content[0]!.text));
+          if (results.length === 1) {
+            const scope = await snapshotUploadScope(f.hub.harness, BG);
+            const record = f.hub.uploads.getUpload(staged.id)!.record;
+            const { taskId: ticketId, runEpoch } = x.run;
+            const conversationId = scope.state.tickets[ticketId]!.workerConversationId;
+            const callback = { ticketId, runEpoch, conversationId, androidDeviceId: PA };
+            accessAtFirstStage = {
+              producingCallback: canReadTicketUpload(scope, record, false, callback),
+              ordinary: canReadTicketUpload(scope, record, false),
+              personal: canReadTicketUpload(scope, record, true, callback),
+              ticketOnly: canReadTicketUpload(scope, record, false, ticketId),
+              wrongDevice: canReadTicketUpload(scope, record, false, { ...callback, androidDeviceId: PB }),
+              ungrantedOwner: canReadTicketUpload(scope, { ...record, ownerId: PB }, false, { ...callback, androidDeviceId: PB }),
+              otherEpoch: canReadTicketUpload(scope, record, false, { ...callback, runEpoch: runEpoch + 1 }),
+              otherConversation: canReadTicketUpload(scope, record, false, { ...callback, conversationId: ephemT.workerConversationId }),
+              otherTicket: canReadTicketUpload(scope, record, false, { ...callback, ticketId: ephemT.id }),
+            };
+          }
+        }
         results.push((await rpc(1, "tools/call", { action: "screen", marks: false, image: true })).isError);
         await rpc(0, "initialize");
         results.push((await rpc(1, "tools/call", { action: "screen" })).isError);
         results.push((await rpc(2, "tools/call", { action: "shell", command: "getprop ro.product.model" })).isError);
       } finally { await mcp.close(); }
-      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "截图已暂存，已查询设备型号。" });
       x.finish("completed");
     });
-    const out = await f.hub.dispatchTicketForModel({
-      commandId: "inline-1", title: "t", goal: "g", scope: "s", memberId: f.coder.id,
-      envId: PA, executionDomain: "android", originToolTaskId: 1, inlineWaitMs: 10_000,
+    // The coordinator runs on the separate, isolated computer. Never create a file workspace on Android.
+    f.envs.find(e => e.id === "local")!.capabilities.push("worker-isolation");
+    vi.spyOn(f.hub.envManager, "pickDefaultWorkerEnvId").mockReturnValue("local");
+    f.fsCreate.mockImplementation((id, cwd) => {
+      if (id !== "local") throw new Error("No filesystem on the phone");
+      return new NodeExecutionEnv({ cwd });
     });
-    const doneT = await f.done(out.ticket.id);
+    f.fsRelease.mockImplementation(async id => {
+      if (id !== "local") throw new Error("No filesystem on the phone");
+      return { cleanupPending: false };
+    });
+    let started = false;
+    f.scripted!.setHandlers({
+      orchestrator: ctx => {
+        if (started || !lastUserText(ctx).includes("请让 Coder")) return "已收到。";
+        started = true;
+        return toolTurn("kulo_dispatch", { command_id: "inline-1", inline_wait_ms: 10_000 });
+      },
+      worker: assignmentWorker(() => f.coder.id, "截取当前手机画面并查询设备型号", "已核对截图"),
+    });
+    await sendAndWait(f.hub, "请让 Coder 截取手机画面并查询设备型号。", {
+      principalId: PA, requestId: "android-screen", source: { deviceId: PA, kind: "android", name: PA },
+    });
+    const doneT = await waitFor(async () => {
+      if (stageError) throw stageError;
+      return Object.values((await f.snap())!.tickets).find(t => t.commandId === "inline-1" && t.status === "ready" && !t.cleanupPending);
+    }, {
+      diagnose: async () => Object.values((await f.snap())!.tickets).map(t => [t.status, t.latestReport?.summary]),
+    });
+    mo(doneT, { role: "kulo", executionDomain: "computer", executionRoute: { kind: "own", requiredMemberIds: [f.coder.id] } });
+    const child = Object.values((await f.snap())!.tickets).find(t => t.executionRoute?.kind === "assignment" && t.executionRoute.parentId === doneT.id);
+    mo(child, { role: f.coder.id, executionDomain: "android", androidDeviceIds: [PA],
+      executionRoute: { kind: "assignment", inspected: { runEpoch: 1 }, accepted: { runEpoch: 1 } } });
     mo(results[0], { stagedAssets: [{ id: staged.id, name: "shop.jpg", mimeType: "image/jpeg" }] });
+    // Only the producing callback may continue to ordinary owner/scope checks. It never grants read access.
+    expect(accessAtFirstStage).toStrictEqual({
+      producingCallback: undefined, ordinary: false, personal: false, ticketOnly: false, wrongDevice: false,
+      ungrantedOwner: false, otherEpoch: false, otherConversation: false, otherTicket: false,
+    });
     eq(results, [results[0], results[0], true, undefined, undefined]);
     const requests = f.native.mock.calls.map(([, req]) => req);
     len(requests, 4);
+    expect(f.native.mock.calls.every(([id, req]) => id === PA && req.ticketId === child!.id)).toBe(true);
     eq(requests[1], requests[0]);
     expect(requests[2]!.operationId).not.toBe(requests[0]!.operationId);
     mo(requests[3], { action: "shell", args: { command: "getprop ro.product.model" } });

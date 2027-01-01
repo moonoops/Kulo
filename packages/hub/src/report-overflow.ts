@@ -89,7 +89,7 @@ export function spillOversizedReport(o: {
   const missing = extractMarkdownSourceLinks(full).filter((l) => !head.includes(l.url));
   const sources = missing.length ? `\n\nPreserved Sources:\n${missing.slice(0, 15).map((l) => `- [${l.title}](${l.url})`).join("\n")}` : "";
   if (!o.uploads) {
-    return { ...bounded, deliverable: `${head}\n\n[Deliverable truncated to ${head.length} of ${full.length} chars]${sources}` };
+    return { ...bounded, deliverable: `${head}\n\n[Deliverable truncated to ${head.length} of ${full.length} chars. Full report unavailable. Preview only.]${sources}` };
   }
   const safeT = o.ticketId.replace(/[^A-Za-z0-9._-]/g, "_");
   const safeV = String(o.version).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 40);

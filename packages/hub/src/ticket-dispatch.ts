@@ -14,6 +14,7 @@ import type { HubServices } from "./core/hub-kernel.js";
 import { compact, isRecord, readNonEmptyString as nonEmpty } from "./core/validation.js";
 import { writeDeliveryReceipt, type DeliveryIntent } from "./delivery-receipts.js";
 import * as ER from "./env-routing-policy.js";
+import { isLegacyExecution } from "./execution-wait-guard.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
@@ -254,6 +255,12 @@ export async function requeueTicketRunInTx(
     pauseMissedWrite(t, o.now);
     return { created: false };
   }
+  // Retire the prior receipt even when a revision must wait for the device.
+  if (t.executionRoute?.kind === "assignment") {
+    delete t.executionRoute.receipt;
+    delete t.executionRoute.inspected;
+    delete t.executionRoute.accepted;
+  }
   if (!o.devicesOnline || o.cleanupPending || S.hasActiveSubagents(st, t.id)) {
     t.resumePrompt = o.prompt;
     if (o.attachmentIds) t.resumeAttachmentIds = o.attachmentIds;
@@ -280,6 +287,7 @@ export async function requeueTicketRunInTx(
     delete t.externalExecution.stagedAppliedAt;
   }
   const taskId = await spawnWorkerTaskInTx(tx, o.workerTask, t, { runEpoch: next, promptOverride: o.prompt, attachmentIds: o.attachmentIds });
+  S.rebindExecutionAssignments(st, t, next);
   t.runEpoch = next;
   if (o.preserveEscalation !== false) bumpModelEscalationEpoch(t, prev, next);
   const mode = o.execMode ?? S.ownRecordValue(st.ticketExecutionModes, t.id)?.mode;
@@ -602,7 +610,7 @@ export function bindDispatchedAttachments(uploads: KuloUploadStore, t: Readonly<
 }
 
 export function bindTicketUpload(uploads: KuloUploadStore, saved: P.ChatAttachment, t: Readonly<P.TicketRecord>, ownerId: string) {
-  for (const s of [`ticket:${t.id}`, `conversation:${t.workerConversationId}`, ...(t.originConversationId !== undefined ? [`conversation:${t.originConversationId}`] : [])]) {
+  for (const s of [`ticket:${t.id}`, `conversation:${t.workerConversationId}`, ...(isLegacyExecution(t) && t.originConversationId !== undefined ? [`conversation:${t.originConversationId}`] : [])]) {
     uploads.bindAttachments([saved], s, ownerId);
   }
 }
@@ -654,7 +662,7 @@ export function resolveDispatchDomain(i: {
   params: Readonly<DispatchTicketInput>; sender: ReturnType<typeof chatRoutingData>; dispatchSource: DispatchSourceContext;
   recoveryTicket?: Readonly<P.TicketRecord>; originTopic?: Readonly<DurableTopic>; reviewTarget?: Readonly<P.TicketRecord>;
   inputAttachmentIds: readonly string[]; priorUserTurns: readonly ER.PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
-  activeRoles: Readonly<Record<string, P.RolePreset>>; activeBrowserEnvId?: string;
+  activeRoles: Readonly<Record<string, P.RolePreset>>;
   getEnvDescriptor: (id: string) => P.EnvNodeDescriptor | undefined;
 }) {
   const { params: p, recoveryTicket: rec, dispatchSource: src, getEnvDescriptor: getEnv } = i;
@@ -678,7 +686,7 @@ export function resolveDispatchDomain(i: {
   const namedCompAgent = src.intent?.targets.some(({ kind, agentId }) => kind || Boolean(S.ownRecordValue(i.activeRoles, agentId)?.external))
     || Boolean(src.inheritedAssignment && S.ownRecordValue(i.activeRoles, src.inheritedAssignment.agentId)?.external);
   const inferPhone = !domainEnv && !reqProj && !namedCompAgent && p.targetScope !== "hub_local"
-    && !(p.inheritBrowserSession && i.activeBrowserEnvId) && !i.inputAttachmentIds.length
+    && !i.inputAttachmentIds.length
     && i.sender.source?.kind === "android" && P.hasAndroidNativeCapability(i.sender.source.deviceId ? getEnv(i.sender.source.deviceId) : undefined);
   const executionDomain: "android" | "computer" = p.executionDomain ?? rec?.executionDomain
     ?? (inferPhone || P.hasAndroidNativeCapability(domainEnv ? getEnv(domainEnv) : undefined) ? "android" : "computer");
@@ -699,10 +707,10 @@ export function resolveDispatchAgentAndEnv(i: {
   member: { routing: ReturnType<typeof AR.resolveAgentDispatch>; externalBinding?: P.ExternalAgentBinding };
   params: Readonly<DispatchTicketInput>; domain: ReturnType<typeof resolveDispatchDomain>; project?: Readonly<P.ProjectRecord>;
   modelDispatch: boolean; recoveryTicket?: Readonly<P.TicketRecord>; originTopic?: Readonly<DurableTopic>;
-  inputs: readonly EntryRecord[]; sender: ReturnType<typeof chatRoutingData>; dispatchSource: DispatchSourceContext;
+  inputs: readonly EntryRecord[]; sender: ReturnType<typeof chatRoutingData>; sourced?: boolean; dispatchSource: DispatchSourceContext;
   envs: readonly P.EnvNodeDescriptor[]; localEnvId: string; localEnv?: P.EnvNodeDescriptor;
   getEnvDescriptor: (id: string) => P.EnvNodeDescriptor | undefined;
-  isLocalEnv: (id: string) => boolean; executionTrustMode?: P.ExecutionTrustMode; inheritedBrowserEnvId?: string;
+  isLocalEnv: (id: string) => boolean; executionTrustMode?: P.ExecutionTrustMode;
   pickDefaultWorkerEnvId: () => string;
 }) {
   const { params: p, domain: d, project: proj, recoveryTicket: rec, getEnvDescriptor: getEnv } = i;
@@ -731,7 +739,9 @@ export function resolveDispatchAgentAndEnv(i: {
   const { routing, externalBinding } = i.member;
   const signals = {
     sourceRootDir, proposedEnvId: d.proposedEnv, externalBindingDeviceId: externalBinding?.envId, envs: i.envs,
-    userMessage: i.sender.text, goal: p.goal, scope: p.scope, targetScope: p.targetScope,
+    // Retain all file/location signals, but only the selected sender can
+    // bind a device. The user's words are not a second dispatch constraint.
+    userMessage: i.sourced ? p.goal : i.sender.text, goal: i.sourced ? undefined : p.goal, scope: p.scope, targetScope: p.targetScope,
   };
   const roleId = routing.role;
   const isHubRemote = P.isHubRemoteAgentBinding(externalBinding);
@@ -765,12 +775,12 @@ export function resolveDispatchAgentAndEnv(i: {
     const resolved = ER.resolveComputerEnvBinding({
       projectDeviceId: proj?.deviceId, explicitWorkspaceDir: nonEmpty(p.workspaceDir),
       messageTargetDeviceId: !rec ? i.sender.targetDeviceId : undefined, topicTargetDeviceId: i.originTopic?.targetDeviceId,
-      ...signals, namedEnvId: d.namedEnv, recoveryTicket: rec, sourceEnvId: sourceEnv, inheritedBrowserEnvId: i.inheritedBrowserEnvId,
+      ...signals, namedEnvId: d.namedEnv, recoveryTicket: rec, sourceEnvId: sourceEnv,
       localEnv: i.localEnv, executionTrustMode: trustMode, pickFallbackEnvId: i.pickDefaultWorkerEnvId,
     });
     if (resolved.conflictWithSource) failProject(409, "source_device_conflict", srcConflictMsg);
     if (!boundEnv && (!d.proposedEnv || d.proposedEnv === sourceEnv) && sourceEnv && resolved.envId === sourceEnv && !ER.hasExplicitSenderReference(i.sender.text)) {
-      const brief = [...new Set(AR.namedDispatchDevices(`${p.goal}\n${p.scope}`, i.envs).filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
+      const brief = [...new Set(AR.namedDispatchDevices(`${signals.goal ?? ""}\n${p.scope}`, i.envs).filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
       if (brief.length === 1 && brief[0] !== sourceEnv) {
         const intended = getEnv(brief[0]!)?.name ?? brief[0]!;
         failProject(409, "target_device_mismatch", `工单内容指向设备「${intended}」，但未传入目标 env_id 而默认落到了发信设备「${i.sender.source?.name}」。请确认用户意图后显式传入目标设备的 env_id，避免误派到发信设备。`);

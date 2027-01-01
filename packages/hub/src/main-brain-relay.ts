@@ -7,8 +7,9 @@ import { CoordinatorEventEntry, WorkerRelayEntry } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { isParallelWorkspaceEntry, withoutRevokedEntries } from "./workspace-memory-replay.js";
 import { KuloUserEntry } from "./ui-cards.js";
+import { isWorkerRelayRequest } from "./worker-relay-request.js";
 
-export const isTicketWake = (id?: string) => Boolean(isWorkerDecisionRequest(id) || id?.startsWith("kulo:relay:") || id?.startsWith("kulo:external-permission:"));
+export const isTicketWake = (id?: string) => isWorkerDecisionRequest(id) || isWorkerRelayRequest(id);
 
 export async function relayIsCurrent(harness: Harness, cid: number, requestId?: string) {
   return !isTicketWake(requestId) || harness.commit((tx) => isWorkerRelayWakeCurrent(tx, requestId, cid), BG);

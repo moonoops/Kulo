@@ -6,6 +6,7 @@ import {
 import { isObj } from "./external-agent-rpc.js";
 import type { ToolContracts } from "./mcp-action-contract.js";
 import { tryJson } from "./platform-fs.js";
+import { I, S } from "./mcp-input-schema.js";
 
 type Args = Record<string, unknown>;
 const nonblank = (value: unknown): value is string => typeof value === "string" && !!value.trim();
@@ -92,15 +93,12 @@ function checkSchedule(a: Args): string | undefined {
 function checkMessages(a: Args): string | undefined {
   const issue = nonblankFields(a);
   if (issue) return issue;
-  if ((a.action === "lark_search" || a.action === "lark_read") && Number(a.hours) > 168)
-    return "Lark reads and searches cover up to 168 hours.";
   if (a.action === "event_read" && !populated(a.event_ids)) return "Use 1–10 event_ids from the digest.";
   if (a.action === "lark_propose_reply" && a.thread_id !== undefined && !nonblank(a.reply_to_message_id))
     return "Keep the thread_id and provide reply_to_message_id from the original thread. Never fall back to sending to the group.";
-  if (a.action === "lark_search" && String(a.query ?? "").length > 120) return "Use a search query up to 120 characters.";
-  if (a.action === "spark_search" && (String(a.query).length > 300 || String(a.query).trim().startsWith("-")))
+  if (a.action === "spark_search" && String(a.query).trim().startsWith("-"))
     return "Supply a search query up to 300 characters that does not start with a dash.";
-  if (a.action === "spark_emails" && (String(a.folder ?? "").length > 80 || String(a.folder ?? "").trim().startsWith("-")))
+  if (a.action === "spark_emails" && String(a.folder ?? "").trim().startsWith("-"))
     return "Supply a folder up to 80 characters that does not start with a dash.";
   if ((a.action === "spark_thread" || a.action === "spark_propose_draft") && typeof a.thread_id === "string" && !isSparkThreadId(a.thread_id.trim()))
     return "Use the exact thread_id from the original Spark result.";
@@ -152,7 +150,7 @@ const customizationActions = Object.fromEntries(Object.entries(CUSTOMIZATION_REQ
 
 export const opsContracts: ToolContracts = {
   kulo_dispatch: {
-    usage: "Supply goal, optional scope and target_device. Keep the original task_id after dispatch. Never repeat a submitted task.",
+    usage: "Use {} for the original request. context_summary adds necessary new shareable context. context_entry_ids takes visible earlier user IDs, never history refs. Use goal for non-chat triggers. Keep task_id. Never repeat a submitted task.",
     check: a => {
       const issue = nonblankFields(a);
       if (issue) return issue;
@@ -171,8 +169,8 @@ export const opsContracts: ToolContracts = {
       conversation: { only: ["limit"], usage: "Optional limit 1–20." },
       inspect: taskId, stop: { ...taskId, only: ["reason"] },
       steer: { required: ["task_id", "text"], only: ["interrupt"] },
-      diff: { ...taskId, only: ["file_path"], usage: "Use file_path for a single file." },
-      apply: { ...taskId, only: ["paths", "allow_conflicts", "ask_user", "command_id"], usage: "For selected files use a nonempty paths array. Omit paths only for all changes." },
+      diff: { ...taskId, only: ["file_path"], usage: "Staged projects only. Use file_path for a single file." },
+      apply: { ...taskId, only: ["paths", "allow_conflicts", "ask_user", "command_id"], usage: "Staged projects only. For selected files use a nonempty paths array. Omit paths only for all changes." },
       approve_permission: {
         required: ["task_id", "permission_id", "run_epoch"], only: ["mode", "choice_id", "reason"],
         usage: "Use mode=ask_user to ask. For mode=decide supply an authorized choice_id from the permission request.",
@@ -200,15 +198,15 @@ export const opsContracts: ToolContracts = {
       event_read: { required: ["event_ids"], only: [], usage: "Supply 1–10 event IDs from digests." },
       lark_status: { only: [], usage: "No additional fields." }, lark_sync: { only: [], usage: "No additional fields." },
       lark_chats: { only: ["query", "profile", "limit"], usage: "Filter chat names with query." },
-      lark_read: { required: ["chat_id"], only: ["profile", "hours", "limit"], usage: "Read at most 168 hours. Use lark_search for a query." },
-      lark_search: { only: ["query", "profile", "hours", "limit", "chat_id"], usage: "Use query (up to 120 chars) and optionally chat_id. Max 168 hours." },
+      lark_read: { required: ["chat_id"], only: ["profile", "hours", "limit"], fields: { hours: I(1, 168) }, usage: "Use lark_search for a query." },
+      lark_search: { only: ["query", "profile", "hours", "limit", "chat_id"], fields: { query: S(120), hours: I(1, 168) } },
       lark_propose_reply: {
         required: ["chat_id", "text"], only: ["profile", "thread_id", "reply_to_message_id", "title"],
         usage: "For thread replies supply both thread_id and reply_to_message_id. User confirms before sending.",
       },
       spark_status: { only: ["env_id"], usage: "Select a device using env_id." },
-      spark_emails: { only: ["env_id", "folder", "unread", "limit"], usage: "List by folder and unread. Use spark_search for a query." },
-      spark_search: { required: ["query"], only: ["limit", "env_id"], usage: "Query up to 300 characters." },
+      spark_emails: { only: ["env_id", "folder", "unread", "limit"], fields: { folder: S(80) }, usage: "List by folder and unread. Use spark_search for a query." },
+      spark_search: { required: ["query"], only: ["limit", "env_id"], fields: { query: S(300) } },
       spark_thread: { required: ["thread_id"], only: ["env_id"] },
       spark_events: { only: ["env_id", "from", "to"], usage: "Use ISO dates in from and to." },
       spark_propose_draft: { required: ["body"], only: ["title", "to", "subject", "thread_id", "env_id"], usage: "User confirms before saving the draft." },
@@ -236,6 +234,7 @@ export const opsContracts: ToolContracts = {
       plan_pause_until: { required: ["plan_json"], only: [], usage: planUsage.pause_until },
       prefs_read: { only: [], usage: "Read the latest preferences and version first." },
       prefs_write: { required: ["summary", "directory_revision", "expected_sha256"], only: ["content", "backup_id", "expected_preferences_revision", "plan_version"],
+        signature: "summary,directory_revision,expected_sha256,content|backup_id",
         usage: "Use the revision from prefs_read. Send exactly one of content or backup_id." },
     },
     check: checkSchedule,

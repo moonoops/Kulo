@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WINDOWS_ICONS } from "./icon-assets.mjs";
 import { check, desktopRoot, resolveTarget, run, slug, stageElectronApp, verifyPackagedBundle, writeSha256File } from "./payload.mjs";
 
-const WIN_ASSETS = ["assets/kulo.ico", "assets/kulo-tray-light.png", "assets/kulo-tray-dark.png"], E = process.env;
+const E = process.env;
 
 async function resolveMakensis() {
   const list = [E.KULO_MAKENSIS_PATH, "makensis.exe", "C:\\Program Files (x86)\\NSIS\\makensis.exe", "C:\\Program Files\\NSIS\\makensis.exe"];
@@ -22,7 +23,7 @@ async function signWin(file, opts = {}) {
   return true;
 }
 export const verifyWindowsApp = (bundleDir, opts = {}) =>
-  verifyPackagedBundle(bundleDir, { platform: "win32", resourcesRel: "resources", executableRel: `${resolveTarget(opts).appName}.exe`, extraFiles: WIN_ASSETS });
+  verifyPackagedBundle(bundleDir, { platform: "win32", resourcesRel: "resources", executableRel: `${resolveTarget(opts).appName}.exe`, extraFiles: WINDOWS_ICONS });
 
 export async function packageWindowsApp(opts = {}) {
   check(process.platform === "win32", "当前 Windows 打包仅支持在 Windows 上运行。");

@@ -1297,18 +1297,24 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
   });
 
   it("isolates personality tools from Workers", async () => {
-    let memberId: string;
+    const workerTools: Set<string>[] = [];
     const f = await httpFx({
       localEnv: true,
       config: { roles: {} },
-      reply: (ctx) => collectContextTools(ctx).has("kulo_dispatch")
-        ? (ctx.messages.some((m) => m.role === "toolResult") ? txt("已安排。") : call("kulo_dispatch", { command_id: "p-wc", title: "边界", goal: "汇报", scope: "只读", member_id: memberId, inline_wait_ms: 0 }))
-        : reportTurn("完成"),
+      reply: (ctx) => {
+        const tools = collectContextTools(ctx);
+        if (tools.has("kulo_report")) {
+          workerTools.push(tools);
+          return reportTurn("完成");
+        }
+        if (ctx.messages.some(m => m.role === "toolResult")) return txt("已安排。");
+        return call("kulo_dispatch", { command_id: "p-own", title: "边界", goal: "汇报", scope: "只读", inline_wait_ms: 0 });
+      },
     });
     const extReqs: P.ExternalAgentRequest[] = [];
     const toolRejects: string[] = [];
     const pTools = [PROP_TOOL, "kulo_soul_read"];
-    memberId = (await saveFixtureMember(f.hub, "Coder", "codex")).id;
+    const memberId = (await saveFixtureMember(f.hub, "Coder", "codex")).id;
     installMockExternalWorker(f.hub, {
       confirmSelectedModel: true,
       onRun: async (h) => {
@@ -1321,8 +1327,12 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
         h.finish("completed");
       },
     });
-    await f.hub.sendUserMessage("检查 Worker 边界。");
+    await sendAndWait(f.hub, "检查 Worker 边界。");
     await waitFor(async () => (await f.hub.getBoardSnapshot()).tickets[0]?.status === "ready");
+    expect(workerTools.length).toBeGreaterThan(0);
+    for (const tools of workerTools) for (const t of pTools) expect(tools.has(t)).toBe(false);
+    const external = await f.hub.dispatchTicket({ commandId: "p-wc", title: "边界", goal: "汇报", scope: "只读", memberId });
+    await waitFor(async () => (await f.hub.getBoardSnapshot()).tickets.find(t => t.id === external.id)?.status === "ready");
     const deferredNames = (await f.hub.rootConversation.agent(BG)).deferred.map((t) => t.name);
     eq(deferredNames, expect.arrayContaining([PROP_TOOL]));
     no(deferredNames.includes("kulo_relationship_update"));

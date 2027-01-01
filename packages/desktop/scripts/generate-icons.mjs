@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { DESKTOP_ICONS, WINDOWS_ICONS } from "./icon-assets.mjs";
 
-const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256];
-const TRAY_ICONS = ["light", "dark"].flatMap((t) => ["", "@2x"].map((s) => `kulo-tray-${t}${s}.png`));
+// Native 16 and 32 px slots at 100, 125, 150, 175 and 200%, plus Explorer sizes.
+const ICO_SIZES = [16, 20, 24, 28, 32, 40, 48, 56, 64, 128, 256];
 
 export function encodeIcoFromPngFrames(frames) {
   const hdr = Buffer.alloc(6), dir = Buffer.alloc(frames.length * 16);
@@ -19,25 +20,23 @@ export function encodeIcoFromPngFrames(frames) {
   }
   return Buffer.concat([hdr, dir, ...frames.map((f) => f.png)]);
 }
-function resizeWithSips(src, sizes) {
-  if (process.platform !== "darwin" || !fs.existsSync("/usr/bin/sips")) throw new Error("Generating kulo.ico requires macOS /usr/bin/sips.");
+
+export function generateCrossPlatformIcons() {
+  const root = fileURLToPath(new URL("../", import.meta.url));
   const tmp = fs.mkdtempSync(join(os.tmpdir(), "kulo-ico-"));
   try {
-    return sizes.map((size) => {
-      const out = join(tmp, `icon-${size}.png`), s = String(size);
-      execFileSync("/usr/bin/sips", ["-z", s, s, src, "--out", out], { stdio: "ignore" });
-      return { size, png: fs.readFileSync(out) };
-    });
+    execFileSync("swift", [join(root, "scripts/generate-icons.swift"), tmp, ...ICO_SIZES.map(String)], { stdio: "inherit" });
+    for (const file of WINDOWS_ICONS) {
+      const base = basename(file, ".ico");
+      const frames = ICO_SIZES.map(size => ({ size, png: fs.readFileSync(join(tmp, `${base}-${size}.png`)) }));
+      fs.writeFileSync(join(root, file), encodeIcoFromPngFrames(frames));
+    }
+    for (const file of DESKTOP_ICONS) {
+      if (!fs.existsSync(join(root, file))) throw new Error(`Missing desktop icon: ${file}`);
+    }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
-export function generateCrossPlatformIcons(assetsDir) {
-  const icoPath = join(assetsDir, "kulo.ico");
-  fs.writeFileSync(icoPath, encodeIcoFromPngFrames(resizeWithSips(join(assetsDir, "kulo-icon.png"), ICO_SIZES)));
-  const trayIcons = TRAY_ICONS.map((n) => join(assetsDir, n));
-  for (const f of trayIcons) if (!fs.existsSync(f)) throw new Error(`Missing tray icon asset: ${f}`);
-  return { icoPath, trayIcons };
-}
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const r = generateCrossPlatformIcons(fileURLToPath(new URL("../assets", import.meta.url)));
-  console.log(`Generated ${r.icoPath} and verified ${r.trayIcons.length} cross-platform tray icons.`);
+  generateCrossPlatformIcons();
+  console.log(`Generated ${WINDOWS_ICONS.length} Windows icons with ${ICO_SIZES.length} sizes each.`);
 }

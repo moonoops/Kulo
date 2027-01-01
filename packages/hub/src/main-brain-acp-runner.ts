@@ -1,4 +1,5 @@
 import { externalRetry } from "./main-brain-retry.js";
+import { failureEvidence, observeFailedRun } from "./main-brain-recovery.js";
 import { beginExternal, endExternal, externalRecallInput, prepareExternalPublication } from "./conversation-links.js";
 import { externalObservation } from "./runtime-observation.js";
 import { externalReviewReceipt } from "./delivery-observation.js";
@@ -17,8 +18,8 @@ import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  absorbMeta, after, prepareExternalPrompt, queuedHandoffs, turnInputs, isAutoTurnItem, cancelRemoteExternalRun, closeExternalTurn, computeNextConsumedPublications, computeNextSyncedEntryId,
-  createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
+  absorbMeta, after, pickTurnSourceFields, prepareExternalPrompt, queuedHandoffs, turnInputs, isAutoTurnItem, cancelRemoteExternalRun, closeExternalTurn, computeNextConsumedPublications, computeNextSyncedEntryId,
+  createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions, waitForNextPoll,
   canReuseMainBrainSession, mainBrainRestoreContext, scanMainBrainDeltaEntries,
   type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainPromptSource, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
@@ -114,10 +115,13 @@ export class MainBrainAcpRunner {
     if (expired()) return undefined;
     const inputId = a.inputEntryIds.at(-1);
     return {
-      markBackgroundDispatch: () => { if (!expired() && !a.isWake) a.dispatchedInput = inputId; },
+      markBackgroundDispatch: ticketId => {
+        if (!expired() && !a.isWake) { a.dispatchedInput = inputId; a.dispatchedTicketId = ticketId; }
+      },
+      markAssetPublished: () => { if (!expired()) a.assetPublished = true; },
       ...(a.scopedTools?.includes("kulo_evolve") && observationAccess(this.#d.harness, a, expired)),
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
-      batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
+      batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, source: a.source, sourceDeviceId: a.source?.deviceId ?? a.sourceDeviceId,
       androidCalls: a.androidCalls ??= new Map(), supportsImages: a.capabilityHints?.imageInput !== false,
       markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },
       assertScope: async () => {
@@ -215,7 +219,8 @@ export class MainBrainAcpRunner {
   async retryConversation(topicId: string, cid: number, ctx: Context = BG, onAdmit?: (tx: D.Tx) => Promise<void>): Promise<boolean> {
     const conv = this.#closed || this.isBusy(cid) ? undefined : await this.#conv(cid, ctx);
     if (!conv) return false;
-    const next = await externalRetry(this.#d.harness, conv, topicId, ctx, { uploads: this.#d.uploads, redact: this.#redact, onAdmit });
+    const next = await externalRetry(this.#d.harness, conv, topicId, ctx, { uploads: this.#d.uploads, redact: this.#redact, onAdmit,
+      failure: this.#overlays.get(cid)?.runFailure?.reason });
     if (!next) return false;
     this.#overlays.delete(cid);
     this.enqueueTurn(next);
@@ -317,8 +322,9 @@ export class MainBrainAcpRunner {
     const prior = active.topicId === "root" && !active.detached ? undefined : prev;
     await saveMainBrainBinding(this.#d.harness, cid, prior, next, active.detached, active, tx => assertTurnAuthority(tx, active), suppressReuse || !!active.checkObservation);
   }
-  async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind) {
+  async #handleFailure(a: ActiveTurn, item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind, unverified = false) {
     const fb = await DS.generateMainBrainFallback({
+      evidence: failureEvidence(a, unverified),
       error, userMessage: item.promptText, language: settings.presentation?.language, clientKind, ambientModel: this.#d.ambientModel,
       alternatives: DS.buildMainBrainFallbackAlternatives({
         externalClients: settings.externalClients, defaultProvider: settings.model.defaultProvider,
@@ -326,6 +332,7 @@ export class MainBrainAcpRunner {
       }),
       redact: this.#redact,
     });
+    a.recovery = fb.recovery;
     const provider = clientKind ? P.mainBrainProviderId(clientKind) : settings.model.mainBrain?.provider;
     console.warn(`[KuloMainBrain] Turn failed (conv=${item.conversationId}, provider=${clientKind ?? "unknown"}, category=${fb.category})`);
     this.#overlay(item.topicId, item.conversationId, {
@@ -398,7 +405,7 @@ export class MainBrainAcpRunner {
     const { promise: finished, resolve: resolveFinished } = deferred();
     const a: ActiveTurn = {
       voiceReply: item.voiceReply, turnId: item.turnId, turnToken: randomUUID().replace(/-/g, ""), topicId: tid, conversationId: cid, envId: "", runId: "",
-      handoffs: queuedHandoffs([item]), inputEntryIds: entryIds, sourceDeviceId: [...items].reverse().map((s) => s.source?.deviceId ?? s.sourceDeviceId).find(Boolean),
+      handoffs: queuedHandoffs([item]), inputEntryIds: entryIds, ...pickTurnSourceFields(items),
       privateHealth: Boolean(item.carriedPrivateHealth), cancelled: false, dispatched: false, committing: false,
       relayIds: new Set(), relayRequestId: item.relayRequestId, isWake: Boolean(item.relayRequestId), preLaunchSteers: [], steerChain: Promise.resolve(), deferredSteers: [],
       doneResolvers: [...(item.carriedDoneResolvers ?? []), ...items.map((s) => s.resolveDone)], finished, resolveFinished,
@@ -453,7 +460,7 @@ export class MainBrainAcpRunner {
         const msg = requestedKind === "antigravity"
           ? "no_online_antigravity: 没有在线的 Antigravity 客户端"
           : `offline: 没有在线的 ${P.EXTERNAL_CLIENT_KIND_LABELS[requestedKind] ?? requestedKind} 客户端`;
-        return await this.#handleFailure(item, new Error(msg), settings, undefined, requestedKind);
+        return await this.#handleFailure(a, item, new Error(msg), settings, undefined, requestedKind);
       }
       selectedId = client.id;
       a.verifying = client.kind === "codex";
@@ -700,17 +707,7 @@ export class MainBrainAcpRunner {
       for (const d of pendingDeltas.splice(0).sort((x, y) => x.sequence - y.sequence)) applyDelta(d);
       let pollErrs = 0;
       while ((!DS.isTerminalExternalRunState(stream.run.state) || stream.needReconcile) && !stopped()) {
-        if (!stream.needReconcile) {
-          await new Promise<void>((res) => {
-            const fin = () => {
-              clearTimeout(t);
-              if (a.wakePoll === fin) a.wakePoll = undefined;
-              res();
-            };
-            const t = after(stream.pollMs(pollErrs), fin);
-            a.wakePoll = fin;
-          });
-        }
+        if (!stream.needReconcile) await waitForNextPoll(a, stream.pollMs(pollErrs));
         if (stopped()) break;
         if (DS.isTerminalExternalRunState(stream.run.state) && !stream.needReconcile) break;
         try {
@@ -740,9 +737,11 @@ export class MainBrainAcpRunner {
         }
       }
       const run = stream.run;
-      unverifiedEffects = run.state === "uncertain" || run.events.some(e => e.type === "tool");
       a.committing = true;
       submitted = submitted || stream.submitted;
+      if (run.state === "uncertain" || run.state === "failed") a.failedRun = observeFailedRun(a, run, submitted);
+      unverifiedEffects = a.dispatchedInput !== undefined || !!a.assetPublished ||
+        (a.failedRun ? a.failedRun.receipt === "unconfirmed" : run.state !== "completed" || !!a.sawTool);
       let sp: Promise<void> | undefined;
       while (a.steerChain !== sp) await (sp = a.steerChain);
       const syncedId = computeNextSyncedEntryId({
@@ -876,7 +875,7 @@ export class MainBrainAcpRunner {
         }
         await this.#commitCarried(item, a);
         if (a.deferredSteers.length) this.#queue(cid, a.deferredSteers.splice(0), true);
-        await this.#handleFailure(item, error, settings, selectedId, selectedKind);
+        await this.#handleFailure(a, item, error, settings, selectedId, selectedKind, unverifiedEffects);
       }
     } finally {
       a.output?.discard();

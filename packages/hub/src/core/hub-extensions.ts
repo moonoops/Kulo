@@ -24,12 +24,12 @@ import * as ER from "../env-routing-policy.js";
 import { createHubHealthExtensions } from "../health-wiring.js";
 import { createEvolverExtension } from "../tools-evolver.js";
 import { createSpecialistExtension } from "../tools-specialist.js";
-import { HubComputerController } from "../hub-computer-controller.js";
+import { HubComputerControl } from "../computer/computer-wiring.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
 import { MediaNoticesDoc } from "../hub-media-delivery.js";
 import { HubMemoryRuntime } from "../hub-memory-runtime.js";
 import { createMemberExecutionExtension, memberToolNames } from "../member-execution-tools.js";
-import { computerAccess, filterComputerCapabilities } from "../execution-capabilities.js";
+import { canPreviewArtifact, computerAccess, filterComputerCapabilities } from "../execution-capabilities.js";
 import { isLoopbackHost } from "../mcp-presets.js";
 import { executeMemoryForget } from "../personality.js";
 import { preferenceMarkdown } from "../memory-preferences.js";
@@ -122,6 +122,7 @@ export interface HubEventListener {
   onUrgentPush?: (event: P.MainSessionNotificationEvent) => void;
   onQuietHours?: (q: P.EffectiveQuietHours) => void;
   onNotification?: (e: P.MainSessionNotificationEvent) => void;
+  onComputerSurfaces?: (topicId: string, surfaces: import("../computer/computer-surfaces.js").CompactSurfaceSummary[]) => void;
 }
 
 export interface BuildHubExtensionsParams {
@@ -181,7 +182,7 @@ export async function resolveHubOrchestratorTargetEnvId(rt: HubRuntime, cid: num
   const projectDeviceId = topic.projectId ? (await rt.projects.get(topic.projectId, ctx)).deviceId : undefined;
   const res = ER.planChatDevice({
     routings, priorUserTurns, envs, projectDeviceId, topicTargetDeviceId: topic.targetDeviceId,
-    localEnvId: rt.envManager.localEnvId, activeTopicBrowserEnvId: rt._rt.computer.activeOrchestratorBrowserEnvId(topicId),
+    localEnvId: rt.envManager.localEnvId,
   });
   if (!res.ok) throw new ProjectError(409, res.code === "target_device_unavailable" ? "browser_device_unavailable" : res.code, res.message);
   return { topicId, envId: res.envId, descriptor: res.descriptor };
@@ -291,8 +292,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const connections = lazyProxy<ConnectionToolController>(() => hr().connectionsBridge);
   const hostActions = lazyProxy<HostActionController>(() => hr().hostActions);
-  const { controller: computerController, extension: computerUseExt } = HubComputerController.createShell({
-    envManager: em, orchestratorBrowserIdleMs: params.orchestratorBrowserIdleMs,
+  const { controller: computerController, extension: computerUseExt } = HubComputerControl.createShell({
+    envManager: em, surfaceIdleMs: params.orchestratorBrowserIdleMs,
   });
 
   const memoryRuntime = new HubMemoryRuntime({
@@ -328,7 +329,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const publishAsset = createAssetPublisher({
     cards: () => h().uiCards, projects: pr, envManager: em, uploads,
     chatDevice: (...args) => chatToolPlan(h(), ...args),
-    protectedPaths: () => [config.stateDir, liveIdDir()], redact,
+    protectedPaths: () => [config.stateDir, liveIdDir()], redact, knownSecrets: () => cm.knownSecrets,
   });
   const publishDiagram = createDiagramPublisher({ cards: () => h().uiCards, uploads, redact });
   const contentExt = createContentToolsExtension({
@@ -358,6 +359,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     const access = computerAccess(envDesc(tk.envId), computerController.settings, tk);
     return h()._surfaceRuntimeState("computer-worker", {
       readOnly: tk.readOnly, executionTrustMode: "sandboxed",
+      artifactPreviewEnabled: canPreviewArtifact(envDesc(tk.envId), computerController.settings, tk),
       computerUseBrowserEnabled: access.browserEnabled, computerUseDesktopEnabled: access.desktopEnabled,
     });
   };
@@ -420,6 +422,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       await memoryRuntime.onTicketSettled(tid, key, ctx);
     },
     onInlineCandidateSettled: (tid) => gh()?._rt.inlineWaiters.notify(tid),
+    canReceiveInline: (t, result) => gh()?._rt.inlineWaiters.canReceive(t, result) ?? false,
     prepareMemberRelay: (tx, ticket) => gh()?._rt.chat.prepareMemberRelay(tx, ticket) ?? Promise.resolve("withheld" as const),
     onOriginConversationRelayed: async (cid, ctx) => void (await gh()?._rt.topics.ensureTopicWatchedByConversation(cid, ctx)),
     onAcpMainBrainRelay: async (relay, ctx) => {
@@ -758,6 +761,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const executionProviders = [skillExt, toolSearchExt, computerUseExt];
   const provided = new Set(executionProviders.flatMap(ext => ext.tools ?? []));
   const memberExecutionExt = createMemberExecutionExtension({
+    protectedPaths: () => [config.stateDir, liveIdDir()],
+    execution: (t, name, args, id, ctx) => hr().ticketDispatch.executionAction(t, name, args, id, bm().isEffectiveActive(), ctx),
     requests: memberRequests, computerSurface, sharedTools: sharedTools.filter(tool => !provided.has(tool)),
     uploads, connections, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
     connectionScopeCurrent: tk => !tk.connectionIds?.length || liveTicketConnections(cm, tk).length === tk.connectionIds.length,

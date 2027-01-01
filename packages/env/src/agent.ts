@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import * as P from "@kulo/protocol";
+import { ARTIFACT_PREVIEW_CONCURRENCY, artifactPreviewError } from "./agent-artifact-preview.js";
 import {
   buildAgentCoreProtectedPaths, buildAgentSandboxProtectedPaths, createLocalEnvServices,
   ownRuntimeProtectedPaths, prepareAgentDaemonSpawn, recoverLocalEnvServices, runAgentProjectRequest,
@@ -64,20 +65,23 @@ export class KuloEnvAgent {
   readonly #m = new WsStreamMux<AgentStreamMeta>();
   readonly #cl = new Map<number, Promise<boolean>>();
   readonly #extTools = new PendingRpcChannel<unknown, ExternalAgentToolPayload>();
-  readonly #t = { connector: new AbortableTaskMap(), computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(), quota: new AbortableTaskMap(), inference: new AbortableTaskMap() };
+  readonly #t = {
+    connector: new AbortableTaskMap(), computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(),
+    quota: new AbortableTaskMap(), inference: new AbortableTaskMap(), artifactPreview: new AbortableTaskMap(),
+  };
   readonly #w: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   readonly #s = {
     ws: null as WebSocket | null, life: undefined as AbortController | undefined, hubId: undefined as string | undefined,
     trustMode: LEGACY_MODE as P.ExecutionTrustMode, connOn: false, resumeOn: false,
     graceT: undefined as NodeJS.Timeout | undefined, reg: false, ctrlQ: Promise.resolve(),
     stopped: false, retryN: 0, retryT: undefined as NodeJS.Timeout | undefined, connAt: 0,
-    remoteUpdateBusy: false,
+    remoteUpdateBusy: false, artifactPreviewOn: false,
   };
 
   get registered(): boolean { return this.#s.reg && isOpenWs(this.#s.ws); }
   get hasActiveExecution(): boolean {
     return [...this.#m.streams.values()].some((e) => !e.meta.exited) ||
-      this.#v.externalAgents.hasActiveRuns || this.#t.hostAction.size > 0 || this.#t.computer.size > 0;
+      this.#v.externalAgents.hasActiveRuns || this.#v.artifactPreview.active || this.#t.hostAction.size > 0 || this.#t.computer.size > 0;
   }
 
   constructor(options: KuloEnvAgentOptions) {
@@ -142,7 +146,7 @@ export class KuloEnvAgent {
     await this.#v.externalAgents.close();
     this.#v.notificationSensor?.close();
     await this.#killAll();
-    const cleanup = Promise.allSettled([this.#v.computer.suspend(), this.#v.hostActions.suspend()]);
+    const cleanup = Promise.allSettled([this.#v.artifactPreview.drain(), this.#v.computer.suspend(), this.#v.hostActions.suspend()]);
     await drained;
     if ((await cleanup).some((r) => r.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
@@ -166,6 +170,8 @@ export class KuloEnvAgent {
     if (status.state === "up-to-date" || status.state === "error") this.#s.remoteUpdateBusy = false;
     if (this.registered) this.#send(this.#s.ws!, { type: "env.remote_update_status", status });
   }
+  addLocalProtectedPort(port: number): void { this.#v.computer.addLocalProtectedPort(port); }
+  removeLocalProtectedPort(port: number): void { this.#v.computer.removeLocalProtectedPort(port); }
 
   #isCur(ws: WebSocket) { return ws === this.#s.ws && !this.#s.stopped; }
   #isAct(ws: WebSocket) { return this.#isCur(ws) && this.#s.reg; }
@@ -239,10 +245,12 @@ export class KuloEnvAgent {
       this.#lv.armProbeTimeout(ws, "Hub registration timed out");
       const capabilities = (this.#o.capabilities ?? []).filter((c) => c !== P.DEVICE_SSH_ONBOARDING_CAPABILITY);
       if (this.#canOnboardSsh()) capabilities.push(P.DEVICE_SSH_ONBOARDING_CAPABILITY);
-      this.#send(ws, buildPiEnvRegistration({ ...this.#o, capabilities, remoteUpdateCapable: Boolean(this.#o.onRemoteUpdate) }, {
+      const registration = buildPiEnvRegistration({ ...this.#o, capabilities, remoteUpdateCapable: Boolean(this.#o.onRemoteUpdate) }, {
         rootDir: this.#root, hubInstanceId: this.#s.hubId, activeStreams: this.#m.activeStates(),
         computerCapabilities: this.#v.computer.capabilities(),
-      }));
+      });
+      this.#s.artifactPreviewOn = registration.capabilities.includes(P.ARTIFACT_PREVIEW_CAPABILITY);
+      this.#send(ws, registration);
     });
     const rec = () => this.#lv.recordActivity(ws);
     ws.on("pong", rec).on("ping", rec).on("error", (e) => ws === this.#s.ws && this.#log(`WebSocket error: ${e.message}`));
@@ -258,9 +266,10 @@ export class KuloEnvAgent {
           onGap: (e) => { void this.#stopStream(e.streamId, true).catch(() => {}); },
         });
       }
-      const msg = tryCall(() => JSON.parse(data.toString("utf8")) as P.HubToEnvControlMessage);
+      const raw = data.toString("utf8");
+      const msg = tryCall(() => JSON.parse(raw) as P.HubToEnvControlMessage);
       if (!msg || (!this.#s.reg && msg.type !== "hub.registered" && msg.type !== "hub.ping")) return;
-      this.#dispatch(ws, msg, life.signal);
+      this.#dispatch(ws, msg, life.signal, Buffer.isBuffer(data) ? data.length : Buffer.byteLength(raw));
     });
     ws.on("close", (code, reasonBuf) => {
       life.abort();
@@ -286,7 +295,7 @@ export class KuloEnvAgent {
     });
   }
 
-  #dispatch(ws: WebSocket, msg: P.HubToEnvControlMessage, sig: AbortSignal) {
+  #dispatch(ws: WebSocket, msg: P.HubToEnvControlMessage, sig: AbortSignal, rawBytes: number) {
     const svc = this.#v;
     switch (msg.type) {
       case "hub.registered": return this.#onReg(ws, msg);
@@ -338,6 +347,17 @@ export class KuloEnvAgent {
           this.#send(ws, await runAgentProjectRequest(msg.requestId, msg.request, svc, this.#scopeMap(), (id) => this.#stopStream(id)));
         }).catch((e: unknown) => this.#log(errMsg(e, "Project control request failed")));
         return;
+      case "hub.artifact_preview_cancel":
+        return void this.#t.artifactPreview.abort(msg.requestId, ws);
+      case "hub.artifact_preview_request":
+        return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
+          tasks: this.#t.artifactPreview, limit: ARTIFACT_PREVIEW_CONCURRENCY, resultType: "env.artifact_preview_result",
+          invalidError: "artifact_preview_invalid_request", limitError: "artifact_preview_busy",
+          validateRequest: (r): r is P.ArtifactPreviewRequest => this.#s.artifactPreviewOn && Object.keys(msg).length === 3 &&
+            rawBytes <= P.ARTIFACT_PREVIEW_MAX_REQUEST && P.isArtifactPreviewRequest(r),
+          validateResult: P.isArtifactPreviewResult, execute: (req, _active, signal) => svc.artifactPreview.render(req, signal!),
+          formatError: artifactPreviewError,
+        });
       case "hub.computer_request":
         return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
           tasks: this.#t.computer, limit: 32, resultType: "env.computer_result", invalidError: "Invalid computer-use request",
@@ -348,9 +368,11 @@ export class KuloEnvAgent {
       case "hub.computer_cancel":
       case "hub.host_action_cancel":
         return void (this.#isAct(ws) && typeof msg.requestId === "string" && this.#t[msg.type === "hub.computer_cancel" ? "computer" : "hostAction"].abort(msg.requestId, ws));
-      case "hub.computer_preview_subscribe": return this.#previews.subscribe(ws, msg.subscriptionId, msg.target, svc.computer, (w) => this.#isLive(w), (w, m) => this.#send(w, m));
+      case "hub.computer_preview_subscribe": return this.#previews.subscribe(ws, msg.subscriptionId, msg.target, svc.computer, (w) => this.#isLive(w), (w, m) => this.#send(w, m), msg.quality);
+      case "hub.computer_preview_quality": return void (this.#isAct(ws) && (msg.quality === "mini" || msg.quality === "interactive") && this.#previews.setQuality(ws, msg.subscriptionId, msg.quality, svc.computer));
       case "hub.computer_preview_unsubscribe": return this.#previews.unsubscribe(ws, msg.subscriptionId);
       case "hub.computer_preview_input": return void (this.#isAct(ws) && svc.computer.sendPreviewInput(msg.target, msg.event));
+      case "hub.computer_protected_origins": return void (this.#isAct(ws) && P.isComputerProtectedOriginsConfig(msg.config) && svc.computer.setProtectedOrigins(msg.config));
       case "hub.host_action_request":
         return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
           tasks: this.#t.hostAction, limit: 16, resultType: "env.host_action_result", invalidError: "Invalid host action request",
@@ -425,6 +447,9 @@ export class KuloEnvAgent {
       resumeOn: Boolean(msg.streamResumeSupported), connOn: Boolean(msg.connectorsSupported), reg: true,
     });
     const sensor = this.#v.notificationSensor;
+    if (msg.protectedOrigins && P.isComputerProtectedOriginsConfig(msg.protectedOrigins)) {
+      this.#v.computer.setProtectedOrigins(msg.protectedOrigins);
+    }
     if (this.#s.connOn && sensor && msg.hubId) sensor.setHubIdentity(msg.hubId);
     this.#lv.clearProbe();
     if (this.#s.connOn && sensor) this.#send(ws, { type: "env.connector_status", status: sensor.status });
@@ -526,7 +551,8 @@ export class KuloEnvAgent {
   async #runTaskRpc<Q, R>(
     ws: WebSocket, requestId: string, request: Q,
     c: {
-      tasks?: AbortableTaskMap; limit?: number; resultType: "env.computer_result" | "env.host_action_result" | "env.external_agent_result";
+      tasks?: AbortableTaskMap; limit?: number;
+      resultType: "env.computer_result" | "env.host_action_result" | "env.external_agent_result" | "env.artifact_preview_result";
       invalidError?: string; limitError?: string; validateRequest: (r: unknown) => r is Q;
       validateResult?: (res: unknown, r: Q) => res is R; execute: (r: Q, active: () => boolean, sig?: AbortSignal) => Promise<R>;
       formatError: (err: unknown) => string; replyOnError?: (ws: WebSocket) => boolean; replyOnOk?: (ws: WebSocket) => boolean;
@@ -566,6 +592,7 @@ export class KuloEnvAgent {
       limitError: "External task tool request limit reached", timeoutError: "Hub task tool request timed out; inspect task state before retrying",
       dispatch: (e) => this.#send(ws, {
         type: "env.external_agent_tool_request", requestId: e.id, ...mainScopeMeta(scope), runId, taskId, runEpoch, cwd, allowSubagents, name, args,
+        inlineTextBytes: scope.inlineTextBytes,
         ...(name === "kulo_android" && scope.callId && { callId: scope.callId }),
       }),
     });

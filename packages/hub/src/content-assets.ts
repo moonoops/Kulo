@@ -210,7 +210,8 @@ export async function bundleHtmlArtifact(
   return result;
 }
 
-async function openExecutionAsset(inputPath: string, rawEnv: ExecutionEnv | undefined, ctx: Context, opts: ExecutionAssetOptions) {
+/** Shared read boundary for publication and observing a single, unpublished draft. */
+export async function openExecutionAsset(inputPath: string, rawEnv: ExecutionEnv | undefined, ctx: Context, opts: ExecutionAssetOptions) {
   checkAborted(ctx);
   if (!rawEnv) refuse("当前执行环境不可用，无法发布资源。");
   if (!opts.trustedSandbox) refuse("当前执行环境尚未提供受保护的资源访问。");

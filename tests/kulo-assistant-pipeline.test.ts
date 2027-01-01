@@ -956,6 +956,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
             fauxToolCall("kulo_dispatch",
               { command_id: "b1", title: "b", goal: "b", scope: "b",
               member_id: memberId }),
+            fauxToolCall("kulo_dispatch", { command_id: "b2", goal: "仅开启本人执行" }),
                 fauxToolCall("kulo_ui_show", { title: "b", spec: {},
               actions: [{ id: "ok", label: "OK", kind: "submit" }] }),
                 fauxToolCall("kulo_assistant_watch",
@@ -996,6 +997,10 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
       {}).filter((t) => t.origin === "proactive")).toHaveLength(0);
     const findT = (n: string, sub?: string) => seen.find((r) => r.toolName === n &&
       (!sub || r.text.includes(sub)));
+    const invalid = seen.find(r => r.toolName === "kulo_dispatch" && !r.text.includes("安全护栏"));
+    expect(invalid?.isError).toBe(true);
+    expect(invalid?.text).toContain("Invalid arguments for kulo_dispatch");
+    expect(invalid?.text).toContain("Remove undeclared fields");
     for (const [n, sub] of [["bash", "安全护栏"], ["kulo_dispatch", "安全护栏"], ["kulo_ui_show", "安全护栏"],
       ["kulo_assistant_watch", "只读安全模式"], ["kulo_lark_bridge", "原触发会话"], ["kulo_lark_bridge", "不可超过 400 字"],
     ] as const) expect(findT(n, sub)?.isError, `${n}:${sub}`).toBe(true);

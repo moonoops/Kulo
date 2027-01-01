@@ -44,6 +44,38 @@ it.each([
   expect(detection.capabilities.resume).toBe(Boolean(method));
 });
 
+function resumeAcp(method: string, response: Record<string, unknown>) {
+  const fake = createFakeAcpPipe({ resume: method === "session/resume", handlers: { [method]: () => response } });
+  const cwd = useTempDir("worker-session-");
+  const session = vi.fn(), submitted = vi.fn();
+  const connection = connectAcp({
+    binding: { kind: "acp", envId: "local" }, executable: process.execPath, cwd, timeoutMs: 4000,
+    sessionId: "original", modelId: "test-model", prompt: "follow up", readOnly: true, controlRoot: join(cwd, "control"),
+    servers: [], pipe: fake.pipeFactory, permission: async () => "deny", event: vi.fn(), session, submitted, complete: vi.fn(),
+  });
+  return { fake, session, submitted, connection };
+}
+
+it.each([
+  ["session/resume", "other"], ["session/load", "other"], ["session/load", null], ["session/resume", ""],
+] as const)("blocks %s before sending work to a changed or invalid session (%s)", async (method, sessionId) => {
+  const { fake, session, submitted, connection } = resumeAcp(method, { sessionId });
+  const error = await connection.then(({ driver }) => driver.close(), (err: Error) => err.message);
+  expect(fake.sent.filter(m => m.method?.startsWith("session/")).map(m => [m.method, m.params?.sessionId]))
+    .toEqual([[method, "original"]]);
+  expect(error).toMatch(/native session ID/i);
+  expect(session).not.toHaveBeenCalled();
+  expect(submitted).not.toHaveBeenCalled();
+});
+
+it.each(["session/resume", "session/load"])("keeps the requested session when %s omits the optional ID", async method => {
+  const { fake, session, connection } = resumeAcp(method, {});
+  const { driver } = await connection;
+  driver.close();
+  expect(session).toHaveBeenCalledWith("original");
+  expect(fake.sent.filter(m => m.method === "session/prompt").map(m => m.params?.sessionId)).toEqual(["original"]);
+});
+
 type Outcome = "hold" | "admitting" | "permission" | "complete" | P.ExternalAgentUncertainReason;
 const unsupported = { status: 409, code: "worker_session_resume_unsupported", message: expect.stringContaining("原会话") };
 

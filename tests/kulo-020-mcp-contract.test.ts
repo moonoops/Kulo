@@ -11,16 +11,23 @@ import { arbitrateCapabilities, type KuloHub } from "@kulo/hub";
 import {
   CapabilityKernelError, createCapabilityKernel,
 } from "../packages/hub/src/capability-kernel.js";
+import { ComputerService } from "../packages/hub/src/computer/computer-service.js";
+import { ComputerSurfaceRegistry } from "../packages/hub/src/computer/computer-surfaces.js";
+import { createComputerUseTools } from "../packages/hub/src/tools-computer-use.js";
 import {
   createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES, MainBrainMcpDispatchError,
 } from "../packages/hub/src/main-brain-wiring.js";
 import {
-  defaultRolePresets, EXTERNAL_AGENT_KINDS, isSupportedExternalAgentKind, MAIN_BRAIN_MCP_TOOL_NAMES,
+  defaultRolePresets, EXTERNAL_AGENT_KINDS, isSupportedExternalAgentKind,
+  KULO_BROWSER_ACTIONS, KULO_BROWSER_TOOL_SCHEMA, KULO_DESKTOP_ACTIONS, KULO_DESKTOP_TOOL_SCHEMA,
+  MAIN_BRAIN_MCP_TOOL_NAMES,
   mainBrainPostureForKind, parseMainBrainProviderId,
   type CapabilityArbitrationInput, type EnvNodeDescriptor, type ExternalAgentKind,
   type ExternalAgentStreamDelta, type TicketRecord,
 } from "@kulo/protocol";
-import { startExternalAgentMcp, startMainBrainMcp } from "../packages/env/src/loopback-mcp-server.js";
+import {
+  EXTERNAL_AGENT_MCP_TOOLS, MAIN_BRAIN_MCP_TOOLS, startExternalAgentMcp, startMainBrainMcp,
+} from "../packages/env/src/loopback-mcp-server.js";
 import {
   dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainToolArgHelpers,
@@ -364,8 +371,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     // 2. kulo_dispatch + 3. kulo_tasks
     const disp = await cli.call("kulo_dispatch", {
-      goal: "Inspect codebase", project_id: proj.id, read_only: true, target_scope: "hub_local",
-      scope: "packages/hub", acceptance: "report",
+      project_id: proj.id, read_only: true, target_scope: "hub_local",
+      scope: "packages/hub", context_summary: "The team uses a short report.",
     });
     expect(disp.isError).toBe(false);
     const tid = disp.json.ticket.id as string;
@@ -443,7 +450,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     // 7. kulo_browser, kulo_desktop, kulo_android, kulo_skill, kulo_web
     expect((await cli.call("kulo_browser", { action: "open", url: "https://example.com" })).json.ok).toBe(true);
-    expect((await cli.call("kulo_browser", { action: "handoff", reason: "2FA login", url: "https://example.com" })).json.status).toBe("awaiting_user_handoff");
+    expect((await cli.call("kulo_browser", { action: "request_user", reason: "2FA login" })).json).toMatchObject({ ok: true, action: "request_user", reason: "2FA login" });
+    expect((await cli.call("kulo_browser", { action: "devices" })).json).toMatchObject({ ok: true, action: "devices" });
     expect((await cli.call("kulo_desktop", { action: "snapshot", app: "Finder" })).json.ok).toBe(true);
     expect((await cli.call("kulo_android", { action: "list_devices" })).json).toHaveLength(2);
     expect((await cli.call("kulo_android", { action: "tap", device_id: "phone-1", ref: "btn:1" })).json.status).toBe("completed");
@@ -631,12 +639,13 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     await runtime.outputBoundary(ticket, "discard");
     await runtime.outputBoundary(other, "discard");
 
-    // Browser & Desktop: RO allows snapshot/RO-batch, blocks click/handoff/mutating-batch/permissions; RW allows click
+    // Browser & Desktop: RO allows snapshot/RO-batch/tabs(list), blocks click/request_user/mutating-batch/permissions; RW allows click
     expect((await mcRo.call("kulo_browser", { action: "snapshot" })).isError).toBe(false);
+    expect((await mcRo.call("kulo_browser", { action: "tabs", tab_op: "list" })).isError).toBe(false);
     expect((await mcRo.call("kulo_browser", { action: "batch", steps: [{ action: "snapshot" }, { action: "get-url" }] })).isError).toBe(false);
     expect((await mcRo.call("kulo_browser", { action: "click", ref: "e1" })).text).toContain("只读");
     expect((await mcRo.call("kulo_browser", { action: "batch", steps: [{ action: "click", ref: "e1" }] })).isError).toBe(true);
-    expect((await mcRo.call("kulo_browser", { action: "handoff", reason: "2FA" })).isError).toBe(true);
+    expect((await mcRo.call("kulo_browser", { action: "request_user", reason: "2FA" })).isError).toBe(false);
     expect((await mcRo.call("kulo_browser", { action: "close" })).isError).toBe(false);
     expect((await mcProj.call("kulo_browser", { action: "click", ref: "e1" })).isError).toBe(false);
     expect((await mcRo.call("kulo_desktop", { action: "snapshot", app: "Finder" })).isError).toBe(false);
@@ -729,21 +738,33 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     });
     expect(rep.json.recorded).toBe(true);
     expect(rep.json.stagedAssets).toHaveLength(1);
-    expect((await mcProj.call("kulo_desktop", { action: "handoff", reason: "Auth" })).json.status).toBe("awaiting_user_handoff");
-    expect((await mcProj.call("kulo_web", { action: "search", query: "blocked" })).isError).toBe(true);
+    expect((await mcProj.call("kulo_desktop", { action: "request_user", reason: "Auth" })).json).toMatchObject({ ok: true, action: "request_user", reason: "Auth" });
+    // request_user is non-blocking (no handoff lock), so subsequent tool calls continue cleanly
+    expect((await mcProj.call("kulo_web", { action: "search", query: "unblocked" })).isError).toBe(false);
   }, 30_000);
 
   it("3. Fuzzes CapabilityKernel, main-brain-tools, MainBrainWiring & 0.2.0 validators (__proto__/constructor, bad enums, oversized payloads, readOnly)", async () => {
     // 3A. CapabilityKernel fuzzing
-    const poolCalls: string[] = [];
+    const envCalls: string[] = [];
+    const envDesc = makeEnvDescriptor({ id: "local", name: "Local", capabilities: ["agent-browser", "agent-browser-v2", "agent-desktop"] });
+    const registry = new ComputerSurfaceRegistry({
+      getEnvDescriptor: (id) => (id === "local" ? envDesc : undefined),
+      closeEnvSession: async () => {},
+    });
+    registerCleanup(() => registry.closeAll(false));
+    const computerSvc = new ComputerService({
+      registry, isEnabled: () => true, listEnvs: () => [envDesc], getEnvDescriptor: (id) => (id === "local" ? envDesc : undefined),
+      localEnvId: "local", getHubTrustMode: () => "sandboxed", getTopicTargetDeviceId: async () => undefined,
+      requestComputerUse: async (_e, req) => { envCalls.push(`${req.tool}:${req.action}`); return { ok: true, tool: req.tool, action: req.action, platform: "darwin", data: {} }; },
+      markTicketDeviceStateTouched: async () => {}, redact: (s) => s,
+    });
     const kernel = createCapabilityKernel({
-      browserPool: {
-        acquire: vi.fn(() => { poolCalls.push("acq"); return { profileRef: "default", ownerId: "x", sessionId: "s" } as never; }),
-        release: vi.fn(() => true), transfer: vi.fn(), completeHandoff: vi.fn(),
-        execute: vi.fn(async () => { poolCalls.push("exec"); return { ok: true, tool: "browser", action: "status", data: {} }; }),
-        beginHandoff: vi.fn(() => ({ status: "awaiting_user_handoff", cardId: "c", resumeToken: "r", profileRef: "default" } as never)),
-      } as never,
-      computerUse: { execute: vi.fn(async () => ({ ok: true, tool: "desktop", action: "status", data: {} })), defaultEnvId: () => "local" },
+      computer: {
+        execute: (tool, args, c) => computerSvc.execute(tool, args, {
+          scope: c.scope ?? "main", topicId: c.topicId ?? "root", conversationId: c.conversationId,
+          ticketId: c.ticketId, workerDefaultEnvId: c.envId, readOnly: c.readOnly, actorId: c.ticketId ? `ticket:${c.ticketId}` : "main:1",
+        }),
+      },
       android: { hubId: () => "h", execute: vi.fn(async () => ({ status: "completed", data: {} } as never)), grantedDeviceIds: () => ["p1"] },
       skills: { snapshot: async () => ({ revision: 1, skills: [] }), read: async () => "", manage: vi.fn(async () => ({})) },
       search: { search: vi.fn(async () => ({ results: [] })), fetch: vi.fn(async () => ({ ok: true })) } as never,
@@ -762,10 +783,12 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       await expect(kernel.desktop({ scope: "main" }, bad)).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
       await expect(kernel.web({ scope: "main" }, bad)).rejects.toMatchObject({ name: "CapabilityKernelError", code: "invalid_arguments" });
     }
-    expect(poolCalls).toEqual([]);
-    // Invalid browser action must fail BEFORE acquiring any lease
+    expect(envCalls).toEqual([]);
+    // Invalid browser action / eval must fail BEFORE calling env
     await expect(kernel.browser({ scope: "main" }, { action: "bogus" })).rejects.toMatchObject({ code: "invalid_arguments" });
-    expect(poolCalls).toEqual([]);
+    await expect(kernel.browser({ scope: "main" }, { action: "eval", code: "1+1" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(kernel.browser({ scope: "main" }, { action: "evaluate", expression: "1+1" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    expect(envCalls).toEqual([]);
 
     // Invalid enums & bounds
     await expect(kernel.web({ scope: "main" }, { action: "search", query: "k", time_range: "century" })).rejects.toMatchObject({ code: "invalid_arguments" });
@@ -782,8 +805,8 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     // readOnly enforcement across every capability
     const roCtx = { scope: "worker" as const, ticketId: "T-1", projectId: "P-1", readOnly: true, androidDeviceIds: ["p1"] };
     await expect(kernel.browser(roCtx, { action: "click", ref: "e1" })).rejects.toMatchObject({ code: "capability_readonly" });
-    await expect(kernel.browser(roCtx, { action: "transfer", to_owner_id: "main:1" })).rejects.toMatchObject({ code: "capability_readonly" });
-    await expect(kernel.browser(roCtx, { action: "complete_handoff", resume_token: "r" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.browser(roCtx, { action: "tabs", tab_op: "new", url: "https://example.com" })).rejects.toMatchObject({ code: "capability_readonly" });
+    await expect(kernel.browser(roCtx, { action: "press", key: "Enter" })).rejects.toMatchObject({ code: "capability_readonly" });
     await expect(kernel.desktop(roCtx, { action: "type", app: "Notes", ref: "t1", text: "hi" })).rejects.toMatchObject({ code: "capability_readonly" });
     await expect(kernel.desktop({ scope: "main" }, { action: "permissions" })).rejects.toMatchObject({ code: "capability_forbidden" });
     await expect(kernel.android(roCtx, { action: "tap", device_id: "p1", ref: "btn:1" })).rejects.toMatchObject({ code: "capability_readonly" });
@@ -1025,14 +1048,18 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     }]);
     expect(directory.json.self).toEqual({ available: true, execution: "external", capabilities: ["external_tools", "android"] });
     expect(directory.text).not.toMatch(/private-only|second line|opencode:local|test-oc/);
-    const dAlt = await cli.call("kulo_dispatch", {
-      goal: "Update helper function", member_id: alt.id, project_id: proj.id, inline_wait_ms: 0,
+    const legacy = await cli.call("kulo_dispatch", { goal: "Update helper function", member_id: alt.id, project_id: proj.id });
+    expect(legacy.result).toMatchObject({ isError: true, structuredContent: { side_effect: false } });
+    expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(0);
+    const own = await cli.call("kulo_dispatch", { project_id: proj.id });
+    expect(own.isError, own.text).toBe(false);
+    expect(own.json.task_id).toBe(own.json.ticket.id);
+    expect(own.json.background_running).toBe(true);
+    expect(await snapshot(own.json.task_id)).toMatchObject({
+      memberExecution: { memberId: "kulo", authorId: "kulo", mode: "self" },
+      executionRoute: { kind: "own", sourceEntryIds: [seed] },
+      externalExecution: { clientId: "antigravity:local", modelId: "test-agy", allowSubagents: false },
     });
-    expect(dAlt.isError, dAlt.text).toBe(false);
-    expect(dAlt.json.task_id).toBe(dAlt.json.ticket.id);
-    expect(dAlt.json.background_running).toBe(true);
-    expect((await snapshot(dAlt.json.task_id)).memberExecution).toMatchObject({ memberId: alt.id, authorId: "kulo", mode: "delegated" });
-    expect((await snapshot(dAlt.json.task_id)).externalExecution).toMatchObject({ clientId: "opencode:local", modelId: "test-oc", allowSubagents: false });
 
     // 4B. A raw connection / legacy role is never an agent and cannot override a model.
     for (const old of [{ agent: "ext-alt" }, { agent: "antigravity:local" }, { member_id: alt.id, model_id: "test-agy" }, { member_id: "ext-default" }]) {
@@ -1045,7 +1072,16 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       expect(missing.text).toContain("task_id");
     }
     const status = await cli.call("kulo_tasks", { action: "status" });
-    expect(status.json.tickets[0].task_id).toBe(dAlt.json.task_id);
+    expect(status.json.tickets[0].task_id).toBe(own.json.task_id);
+
+    // An explicit manual assignment still uses the member’s selected client.
+    const manual = await hub.dispatchTicket({ commandId: "manual-editor", title: "Update helper function", goal: "Edit helper", scope: "code",
+      memberId: alt.id, originConversationId: convId, workspaceMode: "read_only" }, BG);
+    expect(await snapshot(manual.id)).toMatchObject({
+      memberExecution: { memberId: alt.id, authorId: "kulo", mode: "delegated" },
+      externalExecution: { clientId: "opencode:local", modelId: "test-oc", allowSubagents: false },
+    });
+    await hub.stopTicket(manual.id, "manual binding checked", BG);
 
     // 4C. Even coding defaults to the speaker when no member is selected.
     const dInf = await cli.call("kulo_dispatch", {
@@ -1056,37 +1092,37 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     // 4D. Bind projects by ID, validate mode and reject all raw paths, including authorized subdirectories.
     const dWsProj = await cli.call("kulo_dispatch", {
-      goal: "Edit api route", member_id: alt.id, project_id: proj.id, workspace_mode: "staged", inline_wait_ms: 0,
+      goal: "Edit api route", project_id: proj.id, workspace_mode: "staged", inline_wait_ms: 0,
     });
     expect(dWsProj.isError).toBe(false);
     expect(dWsProj.json.ticket.projectId).toBe(proj.id);
 
     const dWsDirectSandboxed = await cli.call("kulo_dispatch", {
-      goal: "Edit directly", member_id: alt.id, project_id: proj.id, workspace_mode: "direct", inline_wait_ms: 0,
+      goal: "Edit directly", project_id: proj.id, workspace_mode: "direct", inline_wait_ms: 0,
     });
     expect(dWsDirectSandboxed.isError).toBe(true);
     expect(dWsDirectSandboxed.text).toMatch(/staged|direct/);
 
     const dWsManaged = await cli.call("kulo_dispatch", {
-      goal: "Write temp output", member_id: alt.id, workspace_dir: managedSub, inline_wait_ms: 0,
+      goal: "Write temp output", workspace_dir: managedSub, inline_wait_ms: 0,
     });
     expect(dWsManaged.isError).toBe(true);
     expect(dWsManaged.text).toContain("project_id");
     expect((await cli.call("kulo_dispatch", { goal: "No-op", workspace_dir: subDir })).isError).toBe(true);
     const scratch = await cli.call("kulo_dispatch", {
-      goal: "Write temp output", member_id: alt.id, inline_wait_ms: 0,
+      goal: "Write temp output", inline_wait_ms: 0,
     });
     expect(scratch.isError, scratch.text).toBe(false);
     expect(scratch.json.ticket.workspaceDir).not.toBe(managedSub);
 
     const dWsOutside = await cli.call("kulo_dispatch", {
-      goal: "Write outside", member_id: alt.id, workspace_dir: outsideDir, inline_wait_ms: 0,
+      goal: "Write outside", workspace_dir: outsideDir, inline_wait_ms: 0,
     });
     expect(dWsOutside.isError).toBe(true);
     expect(dWsOutside.text).toContain("project_id");
 
     const dWsProtected = await cli.call("kulo_dispatch", {
-      goal: "Read ssh", member_id: alt.id, workspace_dir: "/Users/demo/.ssh", read_only: true, inline_wait_ms: 0,
+      goal: "Read ssh", workspace_dir: "/Users/demo/.ssh", read_only: true, inline_wait_ms: 0,
     });
     expect(dWsProtected.isError).toBe(true);
 
@@ -1120,7 +1156,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect(applyRes.json.appliedModified).toBeUndefined();
 
     // Clear earlier slow tickets so 4F/4G/4H have immediate free slots and no write conflicts on proj.id
-    for (const tid of [dAlt.json.ticket.id, dInf.json.ticket.id, scratch.json.ticket.id]) {
+    for (const tid of [own.json.ticket.id, dInf.json.ticket.id, scratch.json.ticket.id]) {
       await hub.stopTicket(tid, "cleanup before inline test", BG).catch(() => {});
     }
 
@@ -1131,8 +1167,11 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       goal: "Quick check", read_only: true, inline_wait_ms: 4_000,
     });
     expect(dInline.isError).toBe(false);
-    expect((await snapshot(dInline.json.task_id)).memberExecution?.mode).toBe("self");
-    expect(dInline.json.inline_delivery).toMatchObject({ state: "ready", deliverable: "Fast inline worker answer" });
+    const inlineTicket = await snapshot(dInline.json.task_id);
+    expect(inlineTicket.memberExecution?.mode).toBe("self");
+    expect(inlineTicket.inlineResult).toMatchObject({ summary: "Fast inline worker answer", deliverable: "Fast inline worker answer" });
+    expect(dInline.json.inline_delivery).toMatchObject({ state: "ready", summary: "Fast inline worker answer" });
+    expect(dInline.json.inline_delivery).not.toHaveProperty("deliverable");
     const afterRelays = (await hub.rootConversation.entries({}, 200, undefined, BG)).items.filter((e) => WorkerRelayEntry.is(e)).length;
     expect(afterRelays).toBe(beforeRelays);
 
@@ -1146,7 +1185,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       goal: "Edit app.ts in project", project_id: proj2.id, inline_wait_ms: 4_000,
     });
     expect(dPerm.isError).toBe(false);
-    expect(dPerm.json.inline_delivery?.deliverable).toBe("Resolved in-scope permission cleanly");
+    expect(dPerm.json.inline_delivery?.summary).toBe("Resolved in-scope permission cleanly");
     expect(respondedPerms.some((r) => r.permissionId === "perm-in-scope" && r.choiceId === "allow-once")).toBe(true);
     expect(enqueueRelaySpy).not.toHaveBeenCalled();
 
@@ -1197,7 +1236,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       };
     }, BG);
     runs.set("r-fallback-1", {
-      id: "r-fallback-1", taskId: dPerm.json.ticket.id, runEpoch: 1, kind: "opencode",
+      id: "r-fallback-1", taskId: dPerm.json.ticket.id, runEpoch: 1, kind: "antigravity",
       state: "waiting", text: "", events: [], permissions: [], nextSequence: 3, quiescent: false,
     });
     // Replacing a run id cannot reopen a settled inline delivery or authorize its permission.
@@ -1219,7 +1258,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     // 4H. Deterministic prelaunch rejection clears runId and fails cleanly with real error (not "Run not found" / stuck waiting)
     mode = "prelaunch_reject";
     const dRej = await cli.call("kulo_dispatch", {
-      goal: "Trigger prelaunch conflict", member_id: alt.id, read_only: true, inline_wait_ms: 0,
+      goal: "Trigger prelaunch conflict", read_only: true, inline_wait_ms: 0,
     });
     expect(dRej.isError).toBe(false);
     const rejTid = dRej.json.ticket.id as string;
@@ -1276,5 +1315,45 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     });
     expect(historical.prompt.split("Historical scope")).toHaveLength(2);
     expect(workerRunReq.livingSummary).toBeUndefined();
+  });
+
+  it("5. Verifies canonical @kulo/protocol schema parity across MCP (Main/Worker) and Pi computer tools", () => {
+    const piTools = createComputerUseTools({ execute: async () => ({ ok: true }) });
+    const piByName = new Map(piTools.map((t) => [t.name, t]));
+    const mainByName = new Map(MAIN_BRAIN_MCP_TOOLS.map((t) => [t.name, t]));
+    const workerByName = new Map(EXTERNAL_AGENT_MCP_TOOLS.map((t) => [t.name, t]));
+
+    const specs = [
+      { name: "kulo_browser", actions: KULO_BROWSER_ACTIONS, schema: KULO_BROWSER_TOOL_SCHEMA },
+      { name: "kulo_desktop", actions: KULO_DESKTOP_ACTIONS, schema: KULO_DESKTOP_TOOL_SCHEMA },
+    ] as const;
+
+    for (const { name, actions, schema } of specs) {
+      const mainTool = mainByName.get(name)!;
+      const workerTool = workerByName.get(name)!;
+      const piTool = piByName.get(name)!;
+      expect(mainTool).toBeDefined();
+      expect(workerTool).toBeDefined();
+      expect(piTool).toBeDefined();
+
+      // Main & Worker MCP consume the exact same canonical schema from @kulo/protocol
+      expect(mainTool.inputSchema.properties!.action!.enum).toEqual([...actions]);
+      expect(workerTool.inputSchema.properties!.action!.enum).toEqual([...actions]);
+      expect(Object.keys(mainTool.inputSchema.properties!).sort()).toEqual(Object.keys(schema.properties).sort());
+      expect(Object.keys(workerTool.inputSchema.properties!).sort()).toEqual(Object.keys(schema.properties).sort());
+
+      // Pi tool exposes exact same action enum and property set (minus snake/camel normalization handled in protocol)
+      const piParams = (piTool.parameters as unknown as { properties: Record<string, { enum?: string[] }> }).properties;
+      expect(piParams.action?.enum).toEqual([...actions]);
+      expect(Object.keys(piParams).sort()).toEqual(Object.keys(schema.properties).sort());
+
+      // Forbidden legacy / unsafe actions must never appear
+      for (const banned of ["eval", "evaluate", "handoff", "complete_handoff", "acquire", "release", "transfer"]) {
+        expect(actions).not.toContain(banned);
+      }
+    }
+    expect(piByName.has("kulo_computer_handoff")).toBe(false);
+    expect(mainByName.has("kulo_computer_handoff")).toBe(false);
+    expect(workerByName.has("kulo_computer_handoff")).toBe(false);
   });
 });

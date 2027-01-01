@@ -14,7 +14,7 @@ import {
   EnvManager, ExternalAgentService, isValidExternalStreamDelta,
   launchMainBrainAcpTurn, prepareAgentSkillLaunch, prepareMainBrainAcpLaunchConfig,
   projectKuloSkillsForAgent, resolveMainBrainPosture, resolveWarmAcpArgs,
-  SharedBrowserPool, WarmSessionPool,
+  WarmSessionPool,
 } from "@kulo/env";
 import {
   defaultRolePresets,
@@ -26,7 +26,8 @@ import { isExternalAgentRequest } from "../packages/env/src/external-agent-valid
 import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
 import { startExternalAgentMcp, startMainBrainMcp } from "../packages/env/src/loopback-mcp-server.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
-import { SharedBrowserPoolError } from "../packages/env/src/shared-browser-pool.js";
+import { ComputerService } from "../packages/hub/src/computer/computer-service.js";
+import { ComputerSurfaceRegistry } from "../packages/hub/src/computer/computer-surfaces.js";
 import { resolveAgentDispatch } from "../packages/hub/src/agent-routing.js";
 import { createHubCapabilityAssembly } from "../packages/hub/src/core/hub-capabilities-wiring.js";
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
@@ -428,7 +429,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     const retained: Array<{ title?: string; content: string }> = [];
     const cap = createHubCapabilityAssembly({
       stateDir: dir, harness: h, envManager: mockEnv,
-      computer: { settings: { browserEnabled: false, desktopEnabled: false } } as never,
+      computer: { settings: { browserEnabled: false, desktopEnabled: false }, service: { hasAnyOnlineCapableComputer: () => false } } as never,
       settingsStore: { getExecutionTrustMode: () => "sandboxed", getRoles: () => defaultRolePresets() } as never,
       ambientModel: {} as never,
       memoryRuntime: {
@@ -772,46 +773,55 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     expect(stateEvents.some((e) => e.includes("Unknown ACP command"))).toBe(false);
   });
 
-  it("9. SharedBrowserPool: enforces exclusive lease, supports release/transfer, cleans up idle TTL, and runs non-blocking handoff", async () => {
+  it("9. ComputerSurfaceRegistry & ComputerService: topic-scoped surfaces, worker reuse, idle TTL, and non-blocking request_user", async () => {
     const calls: Array<{ action: string; sessionId?: string }> = [];
-    const expired: string[] = [];
-    const pool = new SharedBrowserPool({
-      idleTimeoutMs: 40,
-      onIdleExpired: (l) => { expired.push(l.profileRef); },
-      port: {
-        request: async (req) => {
-          calls.push({ action: req.action, sessionId: req.sessionId });
-          return { ok: true, tool: "browser", action: req.action, data: { ok: true } };
-        },
-      },
+    const env = makeEnvDescriptor({ id: "local", name: "Local Mac", capabilities: ["agent-browser", "agent-browser-v2", "agent-desktop"] });
+    const resolved: string[] = [];
+    const registry = new ComputerSurfaceRegistry({
+      idleTtlMs: 40,
+      getEnvDescriptor: (id) => (id === env.id ? env : undefined),
+      closeEnvSession: async (_envId, _tool, sessionId) => { calls.push({ action: "close", sessionId }); },
+      onResolveUserRequest: async (_s, req) => { resolved.push(req.reason); },
     });
-    registerCleanup(() => pool.closeAll());
+    registerCleanup(() => registry.closeAll(false));
+    const service = new ComputerService({
+      registry, isEnabled: () => true, listEnvs: () => [env], getEnvDescriptor: (id) => (id === env.id ? env : undefined),
+      localEnvId: env.id, getHubTrustMode: () => "trusted", getTopicTargetDeviceId: async () => undefined,
+      requestComputerUse: async (_envId, req) => {
+        calls.push({ action: req.action, sessionId: "sessionId" in req ? req.sessionId : undefined });
+        return { ok: true, tool: req.tool, action: req.action, platform: env.platform, data: { url: "https://example.test" } };
+      },
+      markTicketDeviceStateTouched: async () => {}, redact: (s) => s,
+    });
 
-    expect(pool.acquire("main:1").ownerId).toBe("main:1");
-    expect(() => pool.acquire("ticket:T-1")).toThrow(expect.objectContaining({ code: "LEASE_CONFLICT" }));
-    await expect(pool.execute("ticket:T-1", { tool: "browser", action: "status" })).rejects.toMatchObject({ code: "LEASE_CONFLICT" });
+    // Main brain opens default `main` surface; Worker explicitly reuses `session: "main"` without lease conflicts!
+    const mainRes = await service.execute("browser", { action: "open", url: "https://example.test" }, {
+      scope: "main", topicId: "root", actorId: "main:1",
+    }) as Record<string, unknown>;
+    expect(mainRes).toMatchObject({ ok: true, surfaceName: "main", envId: "local" });
+    const surfId = mainRes.surfaceId as string;
 
-    expect(pool.transfer("main:1", "ticket:T-1").ownerId).toBe("ticket:T-1");
-    await expect(pool.execute("main:1", { tool: "browser", action: "status" })).rejects.toMatchObject({ code: "LEASE_CONFLICT" });
-    await pool.execute("ticket:T-1", { tool: "browser", action: "open", url: "https://example.test" });
-    expect(calls.at(-1)).toEqual({ action: "open", sessionId: "kulo-pool-default" });
+    const workerReuse = await service.execute("browser", { action: "snapshot", session: "main" }, {
+      scope: "worker", topicId: "root", ticketId: "T-1", workerDefaultEnvId: "local", actorId: "ticket:T-1",
+    }) as Record<string, unknown>;
+    expect(workerReuse).toMatchObject({ ok: true, surfaceId: surfId, surfaceName: "main", otherActorSinceLastCall: { kind: "agent", id: "main:1" } });
 
-    const ho = pool.beginHandoff("ticket:T-1", "default", { reason: "Complete 2FA", url: "https://example.test/login" });
-    expect(ho.status).toBe("awaiting_user_handoff");
-    expect(pool.getLease("default")?.status).toBe("awaiting_user_handoff");
-    await expect(pool.execute("ticket:T-1", { tool: "browser", action: "snapshot" })).rejects.toMatchObject({ code: "HANDOFF_PENDING" });
+    // Non-blocking request_user does NOT lock execution and suppresses idle TTL until resolved
+    const reqUser = await service.execute("browser", { action: "request_user", session: "main", reason: "Complete 2FA" }, {
+      scope: "worker", topicId: "root", ticketId: "T-1", workerDefaultEnvId: "local", actorId: "ticket:T-1",
+    });
+    expect(reqUser).toMatchObject({ ok: true, action: "request_user", surfaceId: surfId, reason: "Complete 2FA" });
+    expect((await service.execute("browser", { action: "snapshot", session: "main" }, {
+      scope: "main", topicId: "root", actorId: "main:1",
+    }))).toMatchObject({ ok: true, surfaceId: surfId });
 
-    const waiter = pool.waitForHandoff(ho.resumeToken);
-    const resumed = pool.completeHandoff(ho.resumeToken, { status: "resumed", nextOwnerId: "main:1", note: "User signed in" });
-    expect(await waiter).toEqual(resumed);
-    expect(resumed).toMatchObject({ status: "active", ownerId: "main:1", handoff: { status: "resumed" } });
+    const done = await registry.resolveUserRequest(surfId, "root");
+    expect(done.ok).toBe(true);
+    expect(resolved).toEqual(["Complete 2FA"]);
 
-    expect(() => pool.release("ticket:T-1")).toThrow(SharedBrowserPoolError);
-    expect([pool.release("main:1"), pool.release("main:1")]).toEqual([true, false]);
-
-    pool.acquire("main:1", "work-prof");
-    await waitFor(() => !pool.getLease("work-prof") && expired.includes("work-prof"), { timeoutMs: 2_000, intervalMs: 10 });
-    expect(calls.some((c) => c.action === "close" && c.sessionId === "kulo-pool-work-prof")).toBe(true);
+    // After userRequest resolves with no viewers, idle TTL closes the surface cleanly
+    await waitFor(() => !registry.get(surfId), { timeoutMs: 2_000, intervalMs: 10 });
+    expect(calls.some((c) => c.action === "close")).toBe(true);
   });
 
   it("10. Star collaboration depth/cycle guards + Decision #2 coding fallback & isolated_brain self-dispatch", async () => {
@@ -1173,7 +1183,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const capW = createHubCapabilityAssembly({
       stateDir: j(root, "st-cap-w"), harness: hPre, envManager: { localEnvId: "local", listEnvs: () => [] } as never,
-      computer: { settings: { browserEnabled: true, desktopEnabled: true } } as never,
+      computer: { settings: { browserEnabled: true, desktopEnabled: true }, service: { hasAnyOnlineCapableComputer: () => true } } as never,
       settingsStore: {
         getExecutionTrustMode: () => "sandboxed",
         getRoles: () => defaultRolePresets(),

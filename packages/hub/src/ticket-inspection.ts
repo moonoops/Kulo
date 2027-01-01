@@ -6,9 +6,12 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { assertExactWorkerAccess } from "./agent-routing.js";
+import { foregroundTicket } from "./assistant-ticket-access.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS } from "./builtin-memory-entries.js";
 import { compact } from "./core/validation.js";
 import { writeExecutionFile } from "./execution-files.js";
+import { executionBindingValid, executionRouteCurrent, isInternalAssignment, isLegacyExecution } from "./execution-wait-guard.js";
+import { projectDelivery } from "./execution-brief.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import {
   listTaskDeliverables, readTaskDeliverable, reportFileReferences, taskDeliverableError,
@@ -20,13 +23,13 @@ import { boundInspectResult, inferBuiltInWorkerPhaseAndFiles } from "./report-ov
 import { sanitizeExternalSessionMode } from "./scheduler-external-settle.js";
 import { SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
-import { isWorkerRelayCommitted, matchesWorkerRelayRun } from "./scheduler-relay.js";
+import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
 import { aggregateTicketSubagentSummaries, buildTicketSubagentViews } from "./ticket-subagent-compat.js";
 import { cloneDurable, sha256Hex, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
-import { isStagedDraft, projectHandoff } from "./ticket-handoff.js";
+import { isStagedDraft, projectHandoff, ticketHandoff } from "./ticket-handoff.js";
 import {
   canReadTicketFiles, pendingTicketResult, safeTicketCard, safeTicketDetail, ticketResultReview, ticketReviewScope,
   type TicketDetail,
@@ -143,6 +146,32 @@ const sameVoiceFields = (a: P.TicketCardView, b: P.TicketCardView) =>
   && isDeepStrictEqual(a.latestReport, b.latestReport) && isDeepStrictEqual(a.waiting, b.waiting)
   && isDeepStrictEqual(a.closure, b.closure) && isDeepStrictEqual(a.recovery, b.recovery);
 
+// Device handover and stop guards need the active task and its device. Keep
+// child drafts, raw permission titles and private wait payloads off the board.
+function assignmentCard(t: Readonly<P.TicketRecord>, actionable: boolean): P.TicketCardView | undefined {
+  if (!actionable && TERMINAL_TICKET_STATUSES.has(t.status) && !t.cleanupPending) return;
+  const card: P.TicketCardView = {
+    id: t.id, title: actionable ? "成员任务待处理" : "成员任务", status: t.status,
+    envId: t.envId, role: "", roleLabel: "", workspaceDir: "", createdAt: t.createdAt, updatedAt: t.updatedAt,
+  };
+  if (t.cleanupPending) card.cleanupPending = true;
+  if (!actionable) return card;
+  const ext = t.externalExecution;
+  if (t.status === "running" && ext?.pendingPermissions?.length) {
+    card.pendingExternalPermission = { count: ext.pendingPermissions.length };
+    if (ext.pendingPermissions.some(p => ext.userPromptedPermissions?.includes(p.id))) card.pendingExternalPermission.awaitingUser = true;
+  }
+  if (S.hasPendingWorkspaceApply(t) && !isStagedDraft(t)) card.pendingWorkspaceApply = true;
+  if (t.waiting) card.waiting = { reason: t.waiting.reason, since: t.waiting.since };
+  if (t.quotaPause) {
+    card.quotaPause = { ...t.quotaPause, errorMessage: "额度已暂停" };
+    card.externalAgentKind = ext?.binding.kind;
+    card.externalClientId = ext?.clientId;
+    card.requestedModelId = ext?.modelRequirement?.modelId;
+  }
+  return card;
+}
+
 export class TicketBoardProjection {
   #state?: Readonly<S.KuloDurableState>;
   #lastProjected?: Readonly<S.KuloDurableState>;
@@ -237,6 +266,14 @@ export class TicketBoardProjection {
     const allIds = () => new Set([...this.#cards.keys(), ...Object.keys(st.tickets)]);
     let rev = currentRedactionRev();
     let ids = this.#dirty && roles === this.#roles && clients === this.#externalClients && this.#redactionRev === rev ? this.#dirty : allIds();
+    // A parent-only change can revoke an outstanding child interaction.
+    if (ids === this.#dirty && [...ids].some(id => S.ownRecordValue(st.tickets, id)?.executionRoute?.kind === "own"
+        || S.ownRecordValue(this.#lastProjected?.tickets, id)?.executionRoute?.kind === "own")) {
+      for (const t of Object.values(st.tickets)) {
+        const r = t.executionRoute;
+        if (r?.kind === "assignment" && ids.has(r.parentId)) ids.add(t.id);
+      }
+    }
     const upsert: P.TicketCardView[] = [];
     const removed: string[] = [];
     const voiceChanges = new Set<string>();
@@ -249,8 +286,14 @@ export class TicketBoardProjection {
           continue;
         }
         const review = ticketResultReview({ state: st, projects: this.#projects, settings: this.#settings }, t);
-        const card = review || pendingTicketResult(t) ? safeTicketCard(t, review)
+        const card = isInternalAssignment(t)
+          ? assignmentCard(t, !review && !pendingTicketResult(t) && foregroundTicket(st, t))
+          : review || pendingTicketResult(t) ? safeTicketCard(t, review)
           : redactCredentialData(S.toTicketCardView(t, roles, clients, subSums.get(id)), redact);
+        if (!card) {
+          if (this.#cards.has(id)) removed.push(id);
+          continue;
+        }
         if (!isDeepStrictEqual(this.#cards.get(id), card)) upsert.push(card);
       }
       const now = currentRedactionRev();
@@ -289,6 +332,10 @@ export class TicketBoardProjection {
       if (!prev || !sameVoiceFields(prev, card)) voiceChanges.add(card.id);
     }
     for (const id of voiceChanges) for (const p of S.ownRecordValue(st.tickets, id)?.supersedes ?? []) voiceChanges.add(p);
+    for (const id of voiceChanges) {
+      const t = S.ownRecordValue(st.tickets, id);
+      if (t && isInternalAssignment(t)) voiceChanges.delete(id);
+    }
     this.#lastProjected = st;
     this.#dirty = new Set();
     this.#roles = roles;
@@ -308,8 +355,17 @@ export class TicketBoardProjection {
   snapshot(originConversationId?: number) {
     if (this.#failure) throw this.#failure;
     this.#ordered ??= [...this.#cards.values()].sort(P.compareTicketCards);
-    const tickets = originConversationId === undefined ? this.#ordered : this.#ordered.filter((card) =>
-      !card.resultReview && card.resultDelivery !== "pending" && S.ownRecordValue(this.#state?.tickets, card.id)?.originConversationId === originConversationId);
+    const tickets = originConversationId === undefined ? this.#ordered : this.#ordered.flatMap(card => {
+      const state = this.#state, t = S.ownRecordValue(state?.tickets, card.id);
+      if (!state || !t || t.originConversationId !== originConversationId || card.resultReview || card.resultDelivery === "pending") return [];
+      if (!isInternalAssignment(t)) return [card];
+      // Operational placeholders omit review keys and delivery state. A
+      // scoped view must still honor a revoked origin or deferred delivery.
+      if (!foregroundTicket(state, t) || pendingTicketResult(t) ||
+          ticketResultReview({ state, projects: this.#projects, settings: this.#settings }, t)) return [];
+      return [{ ...safeTicketCard(t), title: "成员任务待处理", pendingExternalPermission: card.pendingExternalPermission,
+        pendingWorkspaceApply: card.pendingWorkspaceApply, waiting: card.waiting && { reason: card.waiting.reason, since: card.waiting.since } }];
+    });
     return structuredClone({ tickets, slots: this.#slots, ticketRevision: this.#revision });
   }
   close(): void {
@@ -321,7 +377,7 @@ export class TicketBoardProjection {
 const TERMINAL_TICKET_STATUSES = new Set(["ready", "closed", "failed", "stopped"]);
 export const BACKGROUND_TASK_HINT = "Task accepted. Do NOT poll kulo_tasks in a loop. Briefly acknowledge it and end your turn. Await [KULO_WORKER_RELAY].";
 
-function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean, id: string): {
+function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean, id: string, execution = false): {
   completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string;
 } {
   if (!TERMINAL_TICKET_STATUSES.has(status)) {
@@ -331,11 +387,12 @@ function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean
     };
   }
   const state_label = status === "ready"
-    ? "completed (ready for delivery)"
+    ? execution ? "execution finished" : "completed (ready for delivery)"
     : status === "closed" ? "completed (closed)" : status === "failed" ? "failed (terminal)" : "stopped (terminal)";
   const next_action = status === "ready"
     ? (hasPendingStagedDiff
       ? `Changes are staged. Review via kulo_tasks(action='diff', task_id=${JSON.stringify(id)}). Only after authorization use kulo_tasks(action='apply', task_id=${JSON.stringify(id)}). A failed lookup is no reason to repeat a write.`
+      : execution ? "Use the current execution checks. Report supported facts and gaps. Ready alone cannot confirm approval or delivery."
       : "Execution completed. Check the result against the request. Report supported facts and gaps. Do NOT wait or poll further.")
     : status === "closed"
       ? "Task closed. Report only verified outcomes when asked."
@@ -350,6 +407,7 @@ function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean
 
 function hasPendingStagedDiffRecord(t: P.TicketRecord): boolean {
   if (t.status !== "ready" || isStagedDraft(t)) return false;
+  if (!isLegacyExecution(t)) return projectDelivery(t) === "staged";
   if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt && Boolean(t.workspaceStaging.stagedCwd)) return true;
   return Boolean(t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt && t.externalExecution.stagedCwd);
 }
@@ -362,7 +420,7 @@ export function enrichInspectResult(inspected: unknown, taskId: string): unknown
   const ext = rec.external && typeof rec.external === "object" ? rec.external as Record<string, unknown> : undefined;
   const hasPendingStagedDiff = status === "ready" && !rec.stagedDraft && (rec.pendingWorkspaceApply === true
     || (ext?.workspaceMode === "staged" && Boolean(ext?.stagedCwd) && !ext?.stagedAppliedAt));
-  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff, taskId);
+  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff, taskId, typeof rec.pendingWorkspaceApply === "boolean");
   const terminalPhase = TERMINAL_TICKET_STATUSES.has(status)
     ? (status === "ready" || status === "closed" ? "completed" : status)
     : rec.phase;
@@ -370,18 +428,67 @@ export function enrichInspectResult(inspected: unknown, taskId: string): unknown
 }
 
 export const sumTicket = (t: P.TicketRecord, redact: (s: string) => string) => compact({
-  id: t.id, task_id: t.id, title: redact(t.title), status: t.status, executor: t.memberExecution?.name, envId: t.envId, projectId: t.projectId,
+  id: t.id, task_id: t.id, title: isInternalAssignment(t) ? "成员任务待处理" : redact(t.title), status: t.status, executor: t.memberExecution?.name, envId: t.envId, projectId: t.projectId,
   runEpoch: t.runEpoch, waiting: Boolean(t.waiting), updatedAt: t.updatedAt, schedule: t.schedule,
   stagedDraft: isStagedDraft(t) || undefined,
-  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t), t.id),
+  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t), t.id, !isLegacyExecution(t)),
   pendingPermissions: t.status === "running" && t.externalExecution?.pendingPermissions?.length
     ? t.externalExecution.pendingPermissions.map((p) => ({
         id: p.id, title: redact(p.title).slice(0, 200),
         choices: p.choices.map((c) => ({ id: c.id, label: redact(c.label) })),
       }))
     : undefined,
-  summary: t.latestReport?.summary ? redact(t.latestReport.summary).slice(0, 2000) : undefined,
+  summary: !isInternalAssignment(t) && t.latestReport?.summary ? redact(t.latestReport.summary).slice(0, 2000) : undefined,
 });
+
+// Even the owner's transcript contains child tool results. Build a user-facing
+// detail from the public outcome and controls without opening live sessions.
+function executionDetail(t: Readonly<P.TicketRecord>, internal: boolean): TicketDetail {
+  const detail = safeTicketDetail(t, undefined, !internal);
+  const out = detail.ticket, ext = t.externalExecution;
+  out.title = internal ? "成员任务待处理" : t.title;
+  out.envId = t.envId;
+  out.originTopicId = t.originTopicId;
+  out.startedRunningAt = t.startedRunningAt;
+  out.accumulatedRunningMs = t.accumulatedRunningMs;
+  detail.live.busy = t.status === "running";
+  if (!internal) {
+    out.role = t.role;
+    out.goal = t.goal;
+    out.scope = t.scope;
+    out.userSummary = t.userSummary;
+    out.projectId = t.projectId;
+    out.handoff = ticketHandoff(t);
+    out.providerOverride = t.providerOverride;
+    out.modelOverride = t.modelOverride;
+    out.schedule = t.schedule;
+    out.stoppedReason = t.stoppedReason;
+    out.recovery = t.recovery;
+    out.runHealthStuck = t.runHealthStuck;
+  }
+  if (t.waiting) {
+    const w = t.waiting;
+    out.waiting = { reason: w.reason, since: w.since, until: w.until };
+    if (!internal || (w.reason === "user" && (w.cardId || w.requestId || w.waitToken))) {
+      out.waiting.detail = w.detail;
+      out.waiting.options = w.options;
+    }
+  }
+  if (t.quotaPause) out.quotaPause = internal ? { ...t.quotaPause, errorMessage: "额度已暂停" } : t.quotaPause;
+  if (ext && (!internal || t.quotaPause)) {
+    out.externalExecution = {
+      binding: { kind: ext.binding.kind, envId: ext.binding.envId }, clientId: ext.clientId,
+      requestedModelId: ext.modelRequirement?.modelId, confirmedModelId: ext.confirmedModelId,
+    };
+  }
+  if (S.hasPendingWorkspaceApply(t) && !isStagedDraft(t)) {
+    // The authorized review action retrieves the actual diff separately.
+    out.workspaceStaging = { mode: "staged", stagedDiff: {
+      hasChanges: true, added: [], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "", truncated: true,
+    } };
+  }
+  return cloneDurable(detail);
+}
 
 type InspectionDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "uploads" | "connectionManager" | "liveSettings"> & {
   watchdog: Pick<HubWatchdog, "getLastActivityAt">; stateDir: string; defaultIdentityDir: string;
@@ -484,13 +591,20 @@ export class TicketInspectionService {
         return safeTicketDetail(expected, { state: "unavailable" });
       }
       const review = ticketResultReview(scope, t);
+      if (isInternalAssignment(t) || isInternalAssignment(expected)) {
+        if (review || pendingTicketResult(t) || !isInternalAssignment(t) || !foregroundTicket(scope.state, t)) {
+          return safeTicketDetail(t, { state: "unavailable" });
+        }
+        return redactCredentialData(executionDetail(t, true), this.#redact);
+      }
       if (review?.state === "unavailable" || review?.state === "stopped") return safeTicketDetail(t, review);
       if (key !== undefined) {
         if (!review || !("key" in review) || review.key !== key || !t.finalRelay) return safeTicketDetail(t, { state: "unavailable" });
         if (review.state === "unread") t.finalRelay.readKey = key;
         return redactCredentialData(safeTicketDetail(t, { state: "read", key }, true), this.#redact);
       }
-      return review || pendingTicketResult(t) ? safeTicketDetail(t, review) : undefined;
+      if (review || pendingTicketResult(t)) return safeTicketDetail(t, review);
+      if (!isLegacyExecution(t)) return redactCredentialData(executionDetail(t, false), this.#redact);
     }, ctx);
   }
 
@@ -584,13 +698,32 @@ export class TicketInspectionService {
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
     const check = () => this.d.harness.commit(async (tx) => {
       const scope = await ticketReviewScope(tx), live = S.ownRecordValue(scope.state.tickets, ticketId);
-      if (!live || !matchesWorkerRelayRun(live, t) || (originConversationId !== undefined && live.originConversationId !== originConversationId)
+      if (!live || !matchesWorkerRelayRun(live, t) || !executionBindingValid(t) || !executionBindingValid(live)
+        || (isInternalAssignment(live) && !executionRouteCurrent(scope.state, live))
+        || (originConversationId !== undefined && live.originConversationId !== originConversationId)
+        || (originConversationId !== undefined && live.executionRoute !== undefined &&
+          (!foregroundTicket(scope.state, live) || !await isWorkerRelayOriginCurrent(tx, live)))
         || t.finalRelay?.key !== live.finalRelay?.key || ticketResultReview(scope, live) || pendingTicketResult(live)
         || (live.finalRelay?.runEpoch === live.runEpoch && !await isWorkerRelayCommitted(tx, ticketId, live.finalRelay.key))) {
         TD.failProject(403, "ticket_scope_denied", "当前会话无法读取本次任务结果。");
       }
     }, ctx);
     await check();
+    // Main models may inspect status, never execution drafts, raw tool results
+    // or private rework. Approval calls also return this safe status view.
+    if (!isLegacyExecution(t)) {
+      const ext = t.externalExecution;
+      return compact({
+        ticketId: t.id, title: isInternalAssignment(t) ? "成员任务待处理" : this.#redact(t.title),
+        pendingWorkspaceApply: t.status === "ready" ? projectDelivery(t) === "staged" : undefined,
+        role: t.role, status: t.status, runEpoch: t.runEpoch, startedRunningAt: t.firstStartedAt ?? t.startedRunningAt,
+        runningDurationSec: t.status === "running" ? Math.max(0, Math.floor((Date.now() - t.createdAt) / 1000)) : undefined,
+        busy: t.status === "running", activeTools: [], recentEntries: [],
+        external: ext?.pendingPermissions?.length && (!isInternalAssignment(t) || originConversationId !== undefined) ? {
+          kind: ext.binding.kind, permissions: redactCredentialData(ext.pendingPermissions, this.#redact),
+        } : undefined,
+      });
+    }
     const result = await this.#inspectWorker(t, ctx);
     await check();
     return result;

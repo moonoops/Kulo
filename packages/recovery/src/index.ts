@@ -7,7 +7,7 @@ export { RecoveryManager } from "./manager.js";
 export { readStateMarker } from "./data-format.js";
 export {
   RecoveryError, redact as redactDiagnosticText, acquireCustomizationOperationLock, acquireReleaseOperationLock, recoverCustomizationExecutions,
-  RELEASE_MANIFEST_FILE, RELEASE_IDENTITY_FILE, createReleaseManifest, readReleaseManifest, readReleaseIdentity,
+  RELEASE_MANIFEST_FILE, RELEASE_IDENTITY_FILE, RECOVERY_DATA_VERSION, createReleaseManifest, readReleaseManifest, readReleaseIdentity,
   writeReleaseManifest, releaseIdentity, validateReleaseManifest, validateReleaseIdentity, verifyInstalledRelease, verifyRelease, verifyReleaseIdentity,
   type RecoveryManagerOptions, type CustomizationExecutionScope, type CustomizationExecutionRecovery,
 } from "./manifest.js";

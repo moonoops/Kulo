@@ -3,6 +3,8 @@ import net from "node:net";
 import type { Connection } from "@earendil-works/pi-env";
 import type { WebSocket } from "ws";
 import * as P from "@kulo/protocol";
+import { artifactPreviewError } from "./agent-artifact-preview.js";
+import { canRouteArtifactPreview } from "./bridge-artifact-preview.js";
 import { connectorConfigForDevice } from "./connectors/device-connectors.js";
 import type { BridgeExecutionContext } from "./bridge-execution-env.js";
 import { isValidExternalStreamDelta, isValidExternalToolRequestMessage } from "./external-agent-validation.js";
@@ -34,11 +36,12 @@ export interface BridgeRpcChannels {
   externalAgent: PendingRpcChannel<P.ExternalAgentResponse, P.ExternalAgentRequest>;
   project: PendingRpcChannel<ProjectResultValue>;
   computer: PendingRpcChannel<P.ComputerUseResult, P.ComputerUseRequest>;
+  artifactPreview: PendingRpcChannel<P.ArtifactPreviewResult, P.ArtifactPreviewRequest>;
   hostAction: PendingRpcChannel<P.HostActionResult, P.HostActionRequest>;
   connector: PendingRpcChannel<P.ConnectorCallResult>;
   remoteUpdate: PendingRpcChannel<P.RemoteDeviceUpdateResult, P.RemoteDeviceUpdateRequest>;
 }
-export interface PreviewSub { envId: string; ws?: WebSocket; lease?: string; listener: (u: P.ComputerPreviewUpdate) => void; stop?: () => void; }
+export interface PreviewSub { envId: string; target: P.ComputerPreviewTarget; quality?: P.ComputerPreviewQuality; ws?: WebSocket; lease?: string; listener: (u: P.ComputerPreviewUpdate) => void; stop?: () => void; }
 export interface StreamMeta {
   sock: net.Socket; ready: boolean; timer: NodeJS.Timeout; workspaceDir?: string; scratchDir?: string;
   projectId?: string; executionKey?: string; paused?: boolean; rem?: Buffer;
@@ -68,6 +71,7 @@ export interface BridgeState extends BridgeExecutionContext {
   readonly rpc: BridgeRpcChannels;
   cluster?: EnvClusterHandlers; connectors?: ConnectorHandlers; voiceEdge?: EnvVoiceEdgeHandlers; extTool?: ExternalAgentToolHandler;
   mainTool?: MainBrainToolHandler;
+  protectedOrigins?: P.ComputerProtectedOriginsConfig;
   onExternalAgentStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
   makeRelayConn: (id: string) => Connection; revokeProjectDirectory: (id: string, pid: string) => Promise<{ cleanupPending: boolean }>; notifyChange: () => void;
 }
@@ -83,7 +87,8 @@ export function displayDescriptor(s: BridgeState, d: P.EnvNodeDescriptor): P.Env
   // The stream resume grace period preserves scheduling state, never a stale socket path.
   const peer = s.peers.get(d.id);
   const transport = d.online && peer && isOpenWs(peer.ws) ? peer.transport : undefined;
-  return { ...d, ...transport, name: s.names.get(d.id) ?? d.name, ...(d.publicIps ? { publicIps: [...d.publicIps] } : {}) };
+  const capabilities = d.capabilities.filter(c => c !== P.ARTIFACT_PREVIEW_CAPABILITY || canRouteArtifactPreview(s, d));
+  return { ...d, ...transport, capabilities, name: s.names.get(d.id) ?? d.name, ...(d.publicIps ? { publicIps: [...d.publicIps] } : {}) };
 }
 export const isExclusiveCredential = (s: BridgeState, id: string, token: string | undefined) =>
   typeof token === "string" && token.length > 0 && !sameToken(token, s.options.authToken) &&
@@ -106,6 +111,7 @@ function validRegMeta(m: EnvMsg<"env.register">) {
 
 function matchExtResp(res: unknown, req: P.ExternalAgentRequest, rawLen: number): res is P.ExternalAgentResponse {
   if (!isExternalAgentResponse(res) || rawLen >= 1_500_000) return false;
+  if (req.operation === "read_report_file") return res.type === "report_file" && res.offset === req.offset;
   if (res.type === "detection") {
     return (req.operation === "detect" && res.detection.kind === req.kind) ||
       ((req.operation === "probe" || req.operation === "prewarm") && res.detection.kind === req.binding.kind);
@@ -127,6 +133,7 @@ export function sendExternalAgentRequest(
     if (!p.descriptor.capabilities.includes(cap)) throw new Error(`The selected device must update its Kulo Env before ${what}`);
   };
   needCap("external-agents", "connecting external agents");
+  if (request.operation === "read_report_file") needCap(P.EXTERNAL_AGENT_REPORT_FILE_CAPABILITY, "retrieving an offline report file");
   if (request.operation === "quota") needCap(P.EXTERNAL_AGENT_QUOTA_CAPABILITY, "checking external agent quotas");
   if (request.operation === "run" && (request.developerInstructions !== undefined || request.attachments !== undefined)) {
     needCap(P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, "using structured external agent dispatch");
@@ -423,6 +430,7 @@ export function failEnvChannels(s: BridgeState, id: string, kind: "reconnected" 
     : kind === "removed" ? "External agent device removed before confirming the operation" : msg("External agent device");
   failRpcMap(s.rpc, {
     computer: msg("Computer-use device"),
+    artifactPreview: msg("Artifact preview device"),
     hostAction: kind === "reconnected" || kind === "disconnected" ? `Device ${kind} before confirming the host action` : msg("Device"),
     android: msg("Android device"), androidControl: msg("Android device"),
     ...(kind === "reconnected" || kind === "disconnected" ? { project: msg("Device") } : {}),
@@ -458,6 +466,7 @@ function sendRegAck(s: BridgeState, ws: WebSocket, d: P.EnvNodeDescriptor, resum
     cluster: meta?.cluster, standby: meta?.standby, hubSpkiSHA256: meta?.hubSpkiSHA256, hubEndpoints: meta?.hubEndpoints,
     relayConfig: relay ? meta?.relayConfig : undefined,
     executionTrustMode: trusted ? s.executionTrustMode : undefined, executionTrustModeRevision: trusted ? s.trustRev : undefined,
+    protectedOrigins: pi ? s.protectedOrigins : undefined,
   } satisfies HubMsg<"hub.registered">);
   if (conn) sendWsJson(ws, { type: "hub.connector_config", config: connectorConfigForDevice(s.cCfg, d.id, d.capabilities) });
 }
@@ -577,7 +586,7 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
 
 function dispatchEnvMsg(
   s: BridgeState, envId: string, lease: string | undefined, peer: RemoteWsPeer,
-  ws: WebSocket, msg: P.EnvToHubControlMessage, rawLen: number,
+  ws: WebSocket, msg: P.EnvToHubControlMessage, rawLen: number, rawBytes: number,
 ) {
   const ch = s.rpc;
   const isLive = () => s.peers.get(envId)?.ws === ws && !s.closed;
@@ -680,6 +689,7 @@ function dispatchEnvMsg(
       const { requestId, runId, taskId, runEpoch, cwd, allowSubagents, name, args } = msg;
       const base = { type: "hub.external_agent_tool_result" as const, ...meta, requestId, runId, taskId, runEpoch };
       void handler({ ...meta, runId, taskId, runEpoch, cwd, allowSubagents, name, args, envId,
+        ...(msg.inlineTextBytes !== undefined && { inlineTextBytes: msg.inlineTextBytes }),
         ...(name === "kulo_android" && msg.callId && { callId: msg.callId }),
       } as never)
         .then((result) => isLive() && sendWsJson(ws, { ...base, result }), (e: unknown) => isLive() && sendWsJson(ws, { ...base, error: redactErr(errMsg(e, "Kulo task tool failed")) }))
@@ -714,6 +724,14 @@ function dispatchEnvMsg(
       }
       return void dispatchConnectorBatch(s, envId, raw).then((ack) => isLive() && sendWsJson(ws, { type: "hub.connector_ack", ack }));
     }
+    case "env.artifact_preview_result":
+      return ch.artifactPreview.resolveReply(msg.requestId, envId, ws, {
+        error: msg.error, mapError: err => new Error(artifactPreviewError(err)),
+        invalidError: "artifact_preview_invalid_result",
+        parse: request => msg.error === undefined && Object.keys(msg).length === 3 &&
+          rawBytes <= P.ARTIFACT_PREVIEW_MAX_RESULT &&
+          P.isArtifactPreviewResult(msg.result, request) ? msg.result : undefined,
+      });
     case "env.computer_result":
       return platReply(
         ch.computer, msg.requestId, msg.result, msg.error, P.isComputerUseResult, P.COMPUTER_USE_MAX_RESULT,
@@ -792,7 +810,7 @@ export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.D
     }
     if (!conn.envId) return void closeWs(ws, 4003, "Must register first");
     const peer = activePeer(true);
-    if (peer) dispatchEnvMsg(s, conn.envId, conn.lease, peer, ws, msg as P.EnvToHubControlMessage, raw.length);
+    if (peer) dispatchEnvMsg(s, conn.envId, conn.lease, peer, ws, msg as P.EnvToHubControlMessage, raw.length, bytes);
   });
   ws.on("close", (code) => {
     s.relay.disconnect(ws, "Env disconnected before public probe completed");

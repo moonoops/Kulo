@@ -431,6 +431,28 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     await c.hub.remoteAgents.deleteBridgeAccount(id);
     return { ok: true, accountId: id };
   }],
+  ["GET", "/api/remote-agents/bots/:accountId/muse-ble-pair", (c) => {
+    assertPersonalBotAccess(c, false);
+    const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
+    return c.hub.remoteAgents.getMuseBlePairingStatus(id);
+  }],
+  ["POST", "/api/remote-agents/bots/:accountId/muse-ble-pair", (c) => {
+    assertPersonalBotAccess(c, true);
+    const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
+    const sdkToken = optStr(c.body.sdkToken, badReq("Muse SDK Token 无效。"));
+    if (sdkToken && sdkToken.length > 256) throw badReq("Muse SDK Token 长度超出上限。")();
+    const rawMode = optStr(c.body.advertisementMode, badReq("蓝牙广播模式无效。"));
+    if (rawMode && rawMode !== "name-only" && rawMode !== "name-and-service") throw badReq("蓝牙广播模式无效。")();
+    return c.hub.remoteAgents.startMuseBlePairing(id, compact({
+      sdkToken,
+      advertisementMode: rawMode as P.MuseBleAdvertisementMode | undefined,
+    }));
+  }, { keys: ["sdkToken", "advertisementMode"], err: badReq("启动 Muse 蓝牙配对参数无效。") }],
+  ["DELETE", "/api/remote-agents/bots/:accountId/muse-ble-pair", (c) => {
+    assertPersonalBotAccess(c, true);
+    const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
+    return c.hub.remoteAgents.stopMuseBlePairing(id);
+  }],
   ["GET", "/api/remote-agents/bots/:accountId/messages", async (c) => {
     assertPersonalBotAccess(c, false);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));

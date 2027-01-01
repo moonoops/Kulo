@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import type { ConversationId, SubmissionId } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
 import { workerRelayGroup } from "../packages/hub/src/scheduler-relay.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
@@ -7,7 +8,9 @@ import { memberInScope, memberTicketInScope } from "../packages/hub/src/workspac
 import { workspaceActor } from "../packages/hub/src/workspace-executor.js";
 import { hasOpenWorkspaceWork } from "../packages/hub/src/workspace-ticket-source.js";
 import { workspaceWatches } from "../packages/hub/src/workspace-watch.js";
-import { allToolResultsText, createHubFixture, extractSystemText, lastUserText, reportTurn, toolTurn } from "./helpers/hub-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
+import { allToolResultsText, collectContextTools, createHubFixture, extractSystemText, lastUserText, reportTurn, toolTurn } from "./helpers/hub-harness.js";
+import { restoreLegacyTicket } from "./helpers/legacy-ticket.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
 import { mainMember, picked } from "./selected-mentions.js";
 
@@ -83,14 +86,56 @@ describe("parallel group member work", () => {
     await waitFor(async () => (await rows()).some(m => m.text === "外出人数已核完" && m.author?.id === a.id));
   });
 
-  it("routes a public question and its answer to the original delegated worker even as another member speaks", async () => {
+  it("keeps a parallel assignment private through acceptance and returns only Kulo's answer on its original message", async () => {
+    const started = createGate(), release = createGate();
+    const progress = "内部横屏核对记录", result = "内部复核结论";
+    let member = "", step = 0;
+    const coordinate = assignmentWorker(() => member, "核对横屏布局", result);
+    const fx = await createHubFixture({
+      enableLocalEnv: true, config: { roles: {}, externalClients: {}, executor: { maxConcurrentWorkers: 1 } },
+      orchestrator: [
+        async () => { started.resolve(); await release.promise; return "名单齐全"; },
+        toolTurn("kulo_dispatch", { command_id: "layout" }), "我来跟进", "横屏已核实",
+      ],
+      worker: (ctx, call) => !collectContextTools(ctx).has("kulo_work") && step++ === 0
+        ? reportTurn(progress, { state: "progress" }) : coordinate(ctx, call),
+    });
+    const { hub } = fx;
+    const a = await hub.collaboration.saveAgent({ name: "Amia", memory: "", instructions: "" });
+    const c = await hub.collaboration.saveAgent({ name: "Coder", memory: "", instructions: "" });
+    member = c.id;
+    const topic = await hub.collaboration.saveTopic({ title: "工作", members: ["kulo", a.id, c.id] });
+    const rows = async () => (await hub.getTopicView(topic.id, BG)).messages;
+    try {
+      const first = "@Amia 整理一下名单", second = "@Kulo 让 Coder 看一下布局，你跟进。";
+      await hub.sendUserMessage(first, { topicId: topic.id, requestId: "first", ...picked(first, a) }, BG);
+      await started.promise;
+      await hub.sendUserMessage(second, { topicId: topic.id, requestId: "second", ...picked(second, mainMember) }, BG);
+      const review = await waitFor(async () => (await rows()).find(m => m.text === "横屏已核实"), 6500);
+      const messages = await rows(), jobs = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
+      const [parent, child] = jobs;
+      expect(jobs).toHaveLength(2);
+      expect(parent).toMatchObject({ role: "kulo", executionRoute: { kind: "own", requiredMemberIds: [c.id] } });
+      expect(parent!.originConversationId).not.toBe(topic.conversationId);
+      expect(child).toMatchObject({ role: c.id, originConversationId: parent!.originConversationId, latestReport: { summary: result },
+        executionRoute: { kind: "assignment", parentId: parent!.id, accepted: { runEpoch: 1 } } });
+      expect(child!.finalRelay).toBeUndefined();
+      expect(review).toMatchObject({ author: { id: "kulo" }, workspaceSourceMessageId: messages.find(m => m.requestId === "second")!.id });
+      expect(messages.filter(m => m.text === review.text)).toHaveLength(1);
+      expect(messages.some(m => m.author?.id === c.id)).toBe(false);
+      const publicContext = JSON.stringify([messages, fx.scripted!.calls.filter(c => c.role === "orchestrator")]);
+      for (const marker of [progress, result]) expect(publicContext).not.toContain(marker);
+    } finally { release.resolve(); }
+    await waitFor(async () => (await rows()).some(m => m.text === "名单齐全" && m.author?.id === a.id));
+  });
+
+  it("routes a pre-upgrade public question and its answer to the original delegated worker even as another member speaks", async () => {
     const started = createGate(), release = createGate();
     const question = "平板横屏改为上下排列吗？";
     const fx = await createHubFixture({
       enableLocalEnv: true, config: { roles: {}, externalClients: {} },
       orchestrator: [
         async () => { started.resolve(); await release.promise; return "已整理名单"; },
-        toolTurn("kulo_dispatch", { command_id: "check", title: "横屏", goal: "确认布局", scope: "只读", inline_wait_ms: 0 }),
         "我来跟进", "横屏已核实",
       ],
       worker: [
@@ -114,12 +159,23 @@ describe("parallel group member work", () => {
       await hub.sendUserMessage(first, { topicId: topic.id, requestId: "first", ...picked(first, a) }, BG);
       await started.promise;
       await hub.sendUserMessage(second, { topicId: topic.id, requestId: "second", ...picked(second, mainMember) }, BG);
+      await waitFor(async () => (await rows()).some(m => m.text === "我来跟进"));
+      const originTurn = await hub.harness.commit(async tx => {
+        const st = await tx.doc(KuloStateDoc);
+        const [cid] = Object.entries(st.workspaceLanes!).find(([, lane]) =>
+          lane.groupCid === topic.conversationId && lane.memberId === "kulo")!;
+        const source = st.workspaceReplies![cid]!.sourceSubmissionId as SubmissionId;
+        return { conversationId: Number(cid), inputEntryIds: [Number((await tx.submission(source))!.entry)] };
+      }, BG);
+      await restoreLegacyTicket(fx, { commandId: "check", title: "横屏", goal: "确认布局", scope: "只读",
+        memberId: c.id, originConversationId: originTurn.conversationId, originTurn });
       const ask = await waitFor(async () => (await rows()).find(m => m.author?.id === c.id && m.text.includes(question)),
         { timeoutMs: 6000, diagnose: diagnostic });
       const request = (await rows()).find(m => m.requestId === "second")!;
       expect(ask.workspaceSourceMessageId).toBe(request.id);
       expect((await rows()).filter(m => m.author?.id === c.id && m.text.includes("手机布局已确认"))).toHaveLength(1);
       const ticket = (await jobs())[0]!;
+      expect(ticket.executionVersion).toBe("member-v1");
       expect(ticket.originConversationId).not.toBe(topic.conversationId);
       const replyTo = { role: "assistant" as const, messageId: ask.id, text: "伪造的改写", authorName: "Amia" };
       await hub.sendUserMessage("可以，横屏就上下排。", { topicId: topic.id, requestId: "reply", replyTo }, BG);
@@ -134,7 +190,7 @@ describe("parallel group member work", () => {
     await waitFor(async () => (await rows()).some(m => m.text === "已整理名单" && m.author?.id === a.id));
   });
 
-  it.each(["complete", "cancel watch", "stop worker"] as const)("follows an open worker after the foreground answer — %s", async action => {
+  it.each(["complete", "cancel watch", "stop worker", "stop after removal"] as const)("follows an open worker after the foreground answer — %s", async action => {
     const release = createGate();
     const source = "@Amia 核对现场人数";
     const update = "现场有三十六人";
@@ -182,13 +238,28 @@ describe("parallel group member work", () => {
         await send("@Neon 不用等人数了，先按四辆", b, "correction");
         await until(async () => (await rows()).some(m => m.text === "就按四辆车" && m.author?.id === b.id));
         expect(workspaceWatches(await state(), topic.conversationId)).toHaveLength(0);
-      } else if (action === "stop worker") {
+      } else if (action === "stop worker" || action === "stop after removal") {
         const ticket = Object.values((await state()).tickets)[0]!;
+        expect(ticket).toMatchObject({ executionVersion: "member-v2", executionRoute: { kind: "own" } });
+        if (action === "stop after removal") await hub.harness.commit(async tx => {
+          const st = await tx.doc(KuloStateDoc);
+          st.topics![topic.id]!.collaboration!.members = [b.id];
+          expect(memberTicketInScope(st, ticket)).toBe(false);
+        }, BG);
         const stopping = hub.stopTicket(ticket.id, "private-stop-reason", BG);
         try { await until(async () => (await state()).tickets[ticket.id]?.status === "stopped"); } finally { release.resolve(); }
         await stopping;
       }
     } finally { release.resolve(); }
+    if (action === "stop after removal") {
+      const ended = await hub.harness.commit(async tx => (await tx.scanEntries({
+        conversationId: topic.conversationId as ConversationId, order: "descending",
+      }, 100)).items.filter(e => e.kind === "kulo.workspace.ended"), BG);
+      expect(ended).toHaveLength(0);
+      expect((await state()).workspaceWakes ?? []).toHaveLength(0);
+      expect((await rows()).filter(m => m.author?.id === b.id).map(m => m.text)).toEqual(["先备好车辆"]);
+      return;
+    }
     if (action === "cancel watch") {
       await until(async () => (await rows()).some(m => m.text === update && m.author?.id === a.id) && !Object.keys((await state()).workspaceRuns ?? {}).length);
       expect((await state()).workspaceWakes ?? []).toHaveLength(0);

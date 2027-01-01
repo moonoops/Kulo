@@ -50,15 +50,18 @@ describe("Kulo device input contracts", () => {
     const dRef = { app: "Notes", ref: "@s1:e1" };
     const fixtures: Record<string, Record<string, Record<string, unknown>>> = {
       [browser]: {
-        status: {}, open: { url: "https://example.com" }, snapshot: { snapshot_mode: "compact" }, "get-url": {}, "get-text": {},
+        status: {}, devices: {}, open: { url: "https://example.com" }, snapshot: { snapshot_mode: "compact" }, "get-url": {}, "get-text": {},
         click: { ref: "e2", snapshot: true }, fill: bInput, type: bInput, "set-value": bInput,
+        press: { key: "Enter" }, select: { ref: "@e1", values: ["a"] }, hover: { ref: "@e1" },
+        upload: { ref: "@e1", files: ["report.pdf"] }, tabs: { tab_op: "list" },
+        screenshot: { full_page: false }, click_xy: { x: 100, y: 200, button: "left" },
         read_all: { rowRole: "row", fields: [{ key: "title", value: "text" }] },
         scroll: { direction: "down" }, wait: { text: "Done", timeout_ms: 1000 }, back: {}, forward: {},
-        batch: { steps: [{ action: "snapshot", mode: "interactive" }] }, close: {}, handoff: { reason: "Login" },
+        batch: { steps: [{ action: "snapshot", mode: "interactive" }] }, close: {}, request_user: { reason: "Login" },
       },
       [desktop]: {
-        status: {}, snapshot: { app: "Notes" }, click: dRef, type: { ...dRef, text: "abc" }, "set-value": { ...dRef, text: "" },
-        scroll: { ...dRef, direction: "up" }, wait: { app: "Notes", text: "Ready" }, close: {}, handoff: { reason: "Login" },
+        status: {}, devices: {}, snapshot: { app: "Notes" }, click: dRef, type: { ...dRef, text: "abc" }, "set-value": { ...dRef, text: "" },
+        scroll: { ...dRef, direction: "up" }, wait: { app: "Notes", text: "Ready" }, close: {}, request_user: { reason: "Login" },
       },
       [life]: {
         health_status: {}, health_summary: { days: 7 }, health_sleep: {}, health_trends: { metric: "steps" },
@@ -104,7 +107,7 @@ describe("Kulo device input contracts", () => {
       [browser, { action: "batch", steps: Array(4).fill({ action: "wait", ref: "e1" }) }, /15000/],
       [browser, { action: "batch", steps: [{ action: "type", ref: "e1", text: "猫".repeat(6800) }] }, /20000/],
       [desktop, { action: "click", ref: "@e1", app: "Notes" }, /@s1:e1/],
-      [desktop, { action: "close", app: "Notes" }, /without app/],
+      [desktop, { action: "close", app: "Notes" }, /action:"close"/],
       [desktop, { action: "type", app: "Notes", ref: "@s1:e1", text: "猫".repeat(3400) }, /10,000/],
       [android, { action: "key", key: "home" }, /args_json.*back/],
       [android, { action: "scroll", direction: "down" }, /screen/],

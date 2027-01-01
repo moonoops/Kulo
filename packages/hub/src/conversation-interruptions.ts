@@ -1,6 +1,7 @@
 import * as D from "@earendil-works/pi-durable";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloStateDoc } from "./state.js";
+import { recoveryText, type MainBrainRecovery } from "./main-brain-recovery.js";
 
 const labels = {
   handoff_interrupted: ["admission", "消息已收到，但本轮交接中断，未确认外部助手开始执行。"],
@@ -12,22 +13,29 @@ const labels = {
 } as const;
 
 type Detail = {
+  recovery?: MainBrainRecovery;
   path: "builtin" | "acp"; reason: keyof typeof labels;
   sourceMessageId: number; at: number; version: string;
 };
 export const InterruptionNotice = D.defineEntry<Detail & D.JsonObject>("kulo.input-interrupted");
 export function interruptionDisplay(data: Detail) {
   const [failureStage, text] = labels[data.reason];
-  return { text, meta: { sourceMessageId: data.sourceMessageId, failureStage, hubVersion: data.version, path: data.path } };
+  const recovery = data.recovery;
+  return { text: recovery ? recoveryText(recovery) : text, meta: {
+    sourceMessageId: data.sourceMessageId, failureStage, hubVersion: data.version, path: data.path,
+    ...(recovery && { failureReason: recovery.reason }),
+    ...(recovery?.totalTimeout && { timeoutCategory: "total_timeout" }),
+    ...(recovery?.cause === "disconnect" && { failureSignal: "connection_error" }),
+  } };
 }
 
-type Item = { id: number; cid: number; reason: string; version: string; attempt?: string };
+type Item = { id: number; cid: number; reason: string; version: string; attempt?: string; recovery?: MainBrainRecovery };
 
 // Append in the same commit as settlement, after all table reads. One
 // notice per joined request. Group and delegated inputs have their own UI.
 export async function appendInterruptions(tx: D.Tx, items: Item[], path: Detail["path"]) {
   const notices = new Map<string, { cid: D.ConversationId; data: Detail }>();
-  for (const { id, cid, reason, version, attempt } of items) {
+  for (const { id, cid, reason, version, attempt, recovery } of items) {
     if (!Object.hasOwn(labels, reason)) continue;
     const key = attempt ?? String(cid);
     if (notices.has(key)) continue;
@@ -39,7 +47,9 @@ export async function appendInterruptions(tx: D.Tx, items: Item[], path: Detail[
     const st = await tx.doc(KuloStateDoc), topic = st.topics?.[st.conversationToTopic?.[cid] ?? ""];
     if (!topic || topic.conversationId !== cid || topic.archived || topic.deletedAt ||
         (topic.collaboration && topic.collaboration.kind !== "direct")) continue;
-    notices.set(key, { cid: e.conversationId, data: { path, reason: reason as Detail["reason"], sourceMessageId: +e.id, at: Date.now(), version } });
+    notices.set(key, { cid: e.conversationId, data: {
+      path, reason: reason as Detail["reason"], sourceMessageId: +e.id, at: Date.now(), version, ...(recovery && { recovery }),
+    } });
   }
   const receipts = [];
   for (const [attempt, { cid, data }] of notices) {

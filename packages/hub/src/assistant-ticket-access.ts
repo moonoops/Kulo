@@ -1,8 +1,10 @@
 import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import type { TicketRecord, TopicAssistant } from "@kulo/protocol";
+import { executionRouteCurrent, isInternalAssignment } from "./execution-wait-guard.js";
 import { bindingKey, MainBrainStateDoc } from "./main-brain-state.js";
 import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 import { KuloSettingsDoc } from "./settings.js";
+import { hasPendingWorkspaceApply, type KuloDurableState } from "./state.js";
 import { pendingTicketResult, ticketResultReview, ticketReviewScope } from "./ticket-review.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
 import type { StoredUploadRecord } from "./uploads.js";
@@ -32,6 +34,17 @@ export function matchesReportUpload(t: Readonly<TicketRecord>, r: StoredUploadRe
 }
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
+
+/** An internal report goes to the owner execution. Only an actual request for
+ * consent, paused work or a manual apply needs its own foreground action. */
+export function foregroundTicket(st: Readonly<KuloDurableState>, t: Readonly<TicketRecord>) {
+  if (!isInternalAssignment(t)) return true;
+  if (!executionRouteCurrent(st, t)) return false;
+  const w = t.waiting;
+  return !!(t.externalExecution?.pendingPermissions?.length || t.externalExecution?.pendingClarifications?.length ||
+    t.quotaPause || hasPendingWorkspaceApply(t) || w?.waitToken || w?.requestId || w?.cardId ||
+    (w && ["project", "connection", "env", "quota"].includes(w.reason)));
+}
 
 export async function isNativeConversationTicketRelayCurrentInTx(
   tx: ReadTx,
@@ -72,7 +85,7 @@ export async function visibleAssistantTickets(
     : Object.hasOwn(tickets, taskId) ? [tickets[taskId]!] : [];
   const out: TicketRecord[] = [];
   for (const t of all) {
-    if (ticketResultReview(scope, t) || pendingTicketResult(t)) continue;
+    if (!foregroundTicket(scope.state, t) || ticketResultReview(scope, t) || pendingTicketResult(t)) continue;
     const ctrl = await resolveTicketControlConversationInTx(tx, scope.state, t);
     if (ctrl.effectiveConversationId !== cid) continue;
     if (!ctrl.transferredOwner) {

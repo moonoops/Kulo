@@ -172,7 +172,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
   try {
     const m = current.memberExecution;
     const cid = current.originConversationId;
-    if (!m || m.mode !== "delegated" || m.authorId !== "kulo" || !m.sourceEntryId || current.schedule || current.parentTicketId || !cid) {
+    if (current.executionRoute || !m || m.mode !== "delegated" || m.authorId !== "kulo" || !m.sourceEntryId || current.schedule || current.parentTicketId || !cid) {
       return { kind: "none" };
     }
     const sourceEntry = await tx.entry(m.sourceEntryId as EntryId);

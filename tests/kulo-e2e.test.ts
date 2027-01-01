@@ -83,40 +83,81 @@ const thr = (fn: () => unknown, m?: string | RegExp) => (m ? expect(fn).toThrow(
 const rej = (p: Promise<unknown>, o: object) => expect(p).rejects.toMatchObject(o);
 const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
 
+// A foreground turn opens its own execution. Only that execution can assign
+// another member, inspect the returned work, and accept it for the user.
+function withMember(memberId: () => string, goal: string, summary: string) {
+  let step = 0, taskId = "";
+  return (c: TranscriptContext) => {
+    switch (step++) {
+      case 0: return toolTurn("kulo_work", { action: "delegate", member_id: memberId(), goal });
+      case 1:
+        taskId = JSON.parse(toolResultText(allToolResults(c, "kulo_work").at(-1)) || "{}").task_id;
+        return toolTurn("kulo_work", { action: "wait" });
+      case 2: return toolTurn("kulo_work", { action: "inspect", task_id: taskId });
+      case 3: return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: "Checked the member report." });
+      default: return reportTurn(summary);
+    }
+  };
+}
+
 describe("Kulo Core Hub + Pi Env End-to-End", () => {
   it("runs local CodingTools dispatch, relays back, persists SQLite across restart", async () => {
+    const privateSummary = "Engineer checked the greeting file.";
     const fx = await mkHub({
       config: { roles: {}, externalClients: {} },
       orchestrator: (c) =>
         allUserText(c).includes("[KULO_WORKER_RELAY]") ? "verified"
           : allToolResults(c).length ? "dispatched"
-            : dispTool("cmd-hello-1", { member_id: engineer.id }),
+            : dispTool("cmd-hello-1", { inline_wait_ms: 0 }),
+      worker: withMember(() => engineer.id, "write greeting", "match"),
     });
     const engineer = await saveFixtureMember(fx.hub, "Engineer", "codex");
     installMockExternalWorker(fx.hub, {
       confirmSelectedModel: true,
       onRun: async (h) => {
         writeFile(j(h.req.cwd, "greeting.txt"), "Hello from Kulo Pi Env!\n");
-        await h.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "match", deliverable: "greeting.txt" });
+        await h.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: privateSummary, deliverable: "greeting.txt" });
         h.finish("completed");
       },
     });
-    eq((await sendAndWait(fx.hub, "write greeting")).status, "done");
+    const submitted = vi.spyOn(fx.hub._rt.ticketDispatch, "dispatchTicketForModel");
+    eq((await sendAndWait(fx.hub, "请让 Engineer 写问候文件。")).status, "done");
     await waitFor(async () => {
       const s = await fx.hub.getFullClientSnapshot();
       return s.tickets[0]?.status === "ready" && s.messages.some((m) => m.text.includes("verified"));
     });
     const b = await brd(fx.hub);
-    const executed = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[b.tickets[0]!.id]!;
-    mo(executed, { memberExecution: { memberId: engineer.id }, externalExecution: {
-      clientId: "codex:local", modelRequirement: { version: "1.2.3", accountRef: "c".repeat(64) }, confirmedModelId: "mock-model-default",
-    } });
-    eq([b.tickets.length, b.slots.used, rd(b.tickets[0]!.workspaceDir, "greeting.txt")], [1, 0, "Hello from Kulo Pi Env!\n"]);
+    const original = submitted.mock.calls[0]![0];
+    expect(original).toMatchObject({ commandId: "cmd-hello-1", goal: "cmd-hello-1", originToolTaskId: expect.any(Number) });
+    await expect(fx.hub.dispatchTicketForModel({ ...original, memberId: engineer.id })).rejects.toMatchObject({ code: "member_delegation_denied" });
+    await expect(fx.hub.dispatchTicketForModel({ ...original, goal: "different task" })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
+    expect((await fx.hub.dispatchTicketForModel({ ...original })).ticket.id).toBe("T-0001");
+    const checkStored = async (hub: KuloHub) => {
+      const tickets = (await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets;
+      eq(Object.keys(tickets).sort(), ["T-0001", "T-0002"]);
+      mo(tickets["T-0001"], { id: "T-0001", status: "ready", latestReport: { summary: "match" },
+        memberExecution: { memberId: "kulo" }, executionRoute: { kind: "own" } });
+      const executed = tickets["T-0002"]!;
+      mo(executed, { id: "T-0002", status: "ready", latestReport: { summary: privateSummary },
+        executionRoute: { kind: "assignment", parentId: "T-0001", accepted: { runEpoch: 1 } },
+        memberExecution: { memberId: engineer.id }, externalExecution: {
+          clientId: "codex:local", modelRequirement: { version: "1.2.3", accountRef: "c".repeat(64) }, confirmedModelId: "mock-model-default",
+        } });
+      return executed;
+    };
+    const executed = await checkStored(fx.hub);
+    const publicTasks = [{ id: "T-0001", status: "ready", latestReport: { summary: "match" } }];
+    mo(b.tickets, publicTasks);
+    noStr(b.tickets, privateSummary);
+    eq([b.slots.used, rd(executed.workspaceDir, "greeting.txt")], [0, "Hello from Kulo Pi Env!\n"]);
     await fx.close();
 
-    const p = await (await reopenHub(fx.stateDir)).hub.getFullClientSnapshot();
+    const reopened = await reopenHub(fx.stateDir);
+    await checkStored(reopened.hub);
+    const p = await reopened.hub.getFullClientSnapshot();
     eq(p.messages.some((m) => m.text.includes("verified")), true);
-    mo(p.tickets[0], { id: "T-0001", status: "ready", latestReport: { summary: "match" } });
+    mo(p.tickets, publicTasks);
+    noStr([p.messages, p.tickets], privateSummary);
   });
 
   it("executes Worker tools on remote KuloEnvAgent over /ws/env and verifies /ws/client", async () => {
@@ -233,7 +274,7 @@ describe("Kulo Core Hub + Pi Env End-to-End", () => {
           return "[WATCHDOG_OK]";
         }
         if (u.includes("[KULO_WORKER_RELAY]")) return "build-done";
-        return ts.includes("kulo_dispatch") ? "dispatched" : dispTool("wd-1", { member_id: engineer.id });
+        return "dispatched";
       },
     });
     installMockExternalWorker(fx.hub, {
@@ -245,7 +286,7 @@ describe("Kulo Core Hub + Pi Env End-to-End", () => {
       },
     });
     const engineer = await saveFixtureMember(fx.hub, "Engineer");
-    await fx.hub.sendUserMessage("run build");
+    await disp(fx.hub, "wd-1", { memberId: engineer.id, goal: "run build" });
     await waitFor(async () => {
       const [b, v] = await Promise.all([brd(fx.hub), tv(fx.hub)]);
       return inspected && b.tickets[0]?.status === "ready" && v.messages.some((m) => m.text.includes("build-done"));
@@ -292,15 +333,17 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
     const webDistDir = useTempDir("kulo-web-");
     writeFile(j(webDistDir, "index.html"), '<!doctype html><div id="root"></div>');
     const extCfg = defaultMockRolesAndClients();
+    const identityCheck = withMember(() => coder.id, "check isolation", "已核对私有身份目录隔离结果。");
     const fx = await mkHub({
       http: { webDistDir },
+      worker: c => st.mode === "id" ? identityCheck(c) : reportTurn("ok"),
       scripted: { models: [{ id: "gpt-4o", input: ["text", "image"] }] },
       config: { ...extCfg },
       orchestrator: (c) => {
         if (st.mode === "id") {
           st.rootCtx = JSON.stringify(c);
           if (allUserText(c).includes("[KULO_WORKER_RELAY]")) return "iso-ok";
-          return allToolResults(c).length ? "handed" : dispTool("cmd-id", { member_id: coder.id });
+          return allToolResults(c).length ? "handed" : dispTool("cmd-id", { inline_wait_ms: 0 });
         }
         const lastU = [...c.messages].reverse().find((m) => m.role === "user");
         if (lastU) captured.push(lastU.content);
@@ -311,16 +354,19 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
             : "green";
         }
         if (allUserText(c).includes("[KULO_WORKER_RELAY]")) return "task-done";
-        return allToolResults(c).length ? "scheduled-progress" : dispTool("cmd-topic", { user_summary: "s", member_id: coder.id });
+        return allToolResults(c).length ? "scheduled-progress" : dispTool("cmd-topic", { user_summary: "s", inline_wait_ms: 0 });
       },
     });
     installMockExternalWorker(fx.hub, {
+      confirmSelectedModel: true,
       onRun: async (h) => {
         if (st.mode === "id") {
           st.workerCtx = js(h.req);
           st.wBlk = !st.workerCtx.includes(fx.identityDir) && isProtectedAcpPath(j(os.homedir(), ".kulo", "SOUL.md"), false);
         }
-        await h.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+        await h.callHubTool(fx.hub, "kulo_task_report", {
+          state: "ready", summary: "已检查任务上下文。", deliverable: "执行请求不包含私有身份目录。",
+        });
         h.finish("completed");
       },
     });
@@ -405,8 +451,9 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
     has((await idf.read("SOUL.md")).content, "SECRET_NICKNAME=KakaBoss");
 
     const idTopic = await h.createTopic("id-check");
-    await h.sendUserMessage("check", { topicId: idTopic.id });
-    await waitFor(async () => (await brd(h)).tickets.find((t) => t.title === "cmd-id")?.status === "ready");
+    const isolationRequest = "请让 Coder 检查隔离。";
+    await h.sendUserMessage(isolationRequest, { topicId: idTopic.id });
+    await waitFor(async () => (await brd(h)).tickets.find((t) => t.title === isolationRequest)?.status === "ready");
     eq([st.rootCtx.includes("SECRET_NICKNAME=KakaBoss"), st.workerCtx.includes("SECRET_NICKNAME=KakaBoss"), st.wBlk], [true, false, true]);
 
     const idx = await api.get("/");
@@ -756,19 +803,9 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
 
     let scen: "fast" | "slow" | "blocked" = "fast";
     let runs = 0;
-    const payloads: Array<Record<string, unknown>> = [];
     const fh = (await mkHub({
       config: { inlineDispatchWaitMs: 3_000, ...defaultMockRolesAndClients() },
-      orchestrator: (c) => {
-        if (lastUserText(c).includes("[KULO_WORKER_RELAY]")) return `rel:${scen}`;
-        const d = toolResults(c, "kulo_dispatch");
-        if (d.length) {
-          const p = JSON.parse(toolResultText(d[0]) || "{}") as Record<string, unknown>;
-          payloads.push(p);
-          return "inline_delivery" in p ? `inline:${(p.inline_delivery as { summary: string }).summary}` : "bg";
-        }
-        return dispTool(`cmd-${scen}`, { scope: "ws", member_id: coder.id, inline_wait_ms: scen === "slow" ? 120 : 3_000 });
-      },
+      orchestrator: () => `rel:${scen}`,
     })).hub;
     const coder = await saveFixtureMember(fh);
     installMockExternalWorker(fh, {
@@ -789,35 +826,40 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
     });
     const waitRelay = (id: string) =>
       waitFor(async () => (await items(fh, 250)).filter((x) => WorkerRelayEntry.is(x) && x.data.ticketId === id).length === 1);
-    const runScen = async (next: typeof scen, msg: string) => {
+    // Explicit member tasks still reach the same delivery and replay path
+    // from the trusted operator API, with no foreground tool authorization.
+    const runScen = async (next: typeof scen) => {
       scen = next;
-      payloads.length = 0;
       runs = 0;
       const t0 = Date.now();
-      await sendAndWait(fh, msg);
-      return { payload: payloads[0]!, id: (payloads[0]!.ticket as { id: string }).id, elapsed: Date.now() - t0 };
+      const commandId = `cmd-${scen}`;
+      const payload = await fh.dispatchTicketForModel({
+        commandId, title: commandId, goal: commandId, scope: "ws", memberId: coder.id,
+        inlineWaitMs: scen === "slow" ? 120 : 3_000,
+      });
+      return { payload, id: payload.ticket.id, elapsed: Date.now() - t0 };
     };
 
     const submitted = vi.spyOn(fh._rt.ticketDispatch, "dispatchTicketForModel");
-    const fast = await runScen("fast", "fast");
-    eq(["inline_delivery" in fast.payload, (await brd(fh)).tickets.some((t) => t.id === fast.id)], [false, true]);
+    const fast = await runScen("fast");
+    eq(["inlineDelivery" in fast.payload, (await brd(fh)).tickets.some((t) => t.id === fast.id)], [false, true]);
     await waitRelay(fast.id);
     eq(runs, 1);
     const original = submitted.mock.calls[0]![0];
-    expect(original).toMatchObject({ commandId: "cmd-fast", goal: "cmd-fast", originToolTaskId: expect.any(Number) });
+    expect(original).toMatchObject({ commandId: "cmd-fast", goal: "cmd-fast", memberId: coder.id });
     await expect(fh.dispatchTicketForModel({ ...original, goal: "different task" }))
       .rejects.toMatchObject({ code: "dispatch_command_conflict" });
     const rep = await fh.dispatchTicketForModel({ ...original });
     eq([rep.ticket.id, runs], [fast.id, 1]);
 
-    const slow = await runScen("slow", "slow");
-    eq(["inline_delivery" in slow.payload, (await brd(fh)).tickets.some((t) => t.id === slow.id)], [false, true]);
+    const slow = await runScen("slow");
+    eq(["inlineDelivery" in slow.payload, (await brd(fh)).tickets.some((t) => t.id === slow.id)], [false, true]);
     await waitRelay(slow.id);
     await waitFor(async () => !(await tv(fh)).live.busy);
     eq(runs, 1);
 
-    const blk = await runScen("blocked", "blk");
-    eq([blk.elapsed < 2_200, "inline_delivery" in blk.payload], [true, false]);
+    const blk = await runScen("blocked");
+    eq([blk.elapsed < 2_200, "inlineDelivery" in blk.payload], [true, false]);
     await waitRelay(blk.id);
     eq(runs, 1);
   });
@@ -874,7 +916,7 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
         inlineDispatchWaitMs: 10_000,
         roles: { codex_ext: makeRolePreset({ id: "codex_ext", label: "Codex", external: { kind: "codex", envId: "local", verifiedAt: 1 } }) },
       },
-      orchestrator: [() => dispTool("ext-0", { scope: "ro", member_id: selected.id, env_id: "local", inline_wait_ms: 15_000 }), "ok"],
+      orchestrator: "ok",
     })).hub;
     const selected = await saveFixtureMember(extH, "Engineer", "codex");
     vi.spyOn(extH.envManager, "requestExternalAgent").mockImplementation(async (_e, req) => ({
@@ -885,7 +927,11 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
       },
     }));
     const tStart = Date.now();
-    await sendAndWait(extH, "use codex");
+    const outcome = await extH.dispatchTicketForModel({
+      commandId: "ext-0", title: "Codex", goal: "use codex", scope: "ro",
+      memberId: selected.id, envId: "local", inlineWaitMs: 15_000,
+    });
+    expect(outcome.inlineDelivery).toBeUndefined();
     const storedExt = Object.values((await extH.harness.snapshot(KuloStateDoc, ctx))?.tickets ?? {})[0]!;
     eq([Date.now() - tStart < 3_000, storedExt.deliveryClaim, (await brd(extH)).tickets.some((t) => t.id === storedExt.id)], [true, "escalated", true]);
   }, 20_000);

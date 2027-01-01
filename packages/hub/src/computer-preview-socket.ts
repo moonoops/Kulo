@@ -1,44 +1,86 @@
 import {
-  isComputerPreviewInputEvent, isComputerPreviewUpdate,
-  type ComputerPreviewInputEvent, type ComputerPreviewServerMessage,
+  isComputerPreviewClientMessage, isComputerPreviewPayloadWithinLimit, isComputerPreviewUpdate,
+  type ComputerPreviewInputEvent, type ComputerPreviewQuality, type ComputerPreviewServerMessage,
   type ComputerPreviewSessionView, type ComputerPreviewUpdate,
 } from "@kulo/protocol";
 import type { RawData, WebSocket } from "ws";
-import { asRecord } from "./core/validation.js";
 
 export interface ComputerPreviewSource {
-  listComputerPreviews(topicId: string): Promise<ComputerPreviewSessionView[]>;
-  subscribeComputerPreview(id: string, topicId: string, onUpdate: (u: ComputerPreviewUpdate) => void): Promise<() => void>;
-  sendComputerPreviewInput?(id: string, topicId: string, event: ComputerPreviewInputEvent): Promise<boolean>;
+  listComputerPreviews(topicId: string, opts?: { isMobile?: boolean }): Promise<ComputerPreviewSessionView[]>;
+  subscribeComputerPreview(
+    id: string,
+    topicId: string,
+    onUpdate: (u: ComputerPreviewUpdate) => void,
+    opts?: { quality?: ComputerPreviewQuality; isMobile?: boolean },
+  ): Promise<() => void>;
+  setComputerPreviewQuality?(id: string, topicId: string, quality: ComputerPreviewQuality): boolean | void;
+  sendComputerPreviewInput?(
+    id: string,
+    topicId: string,
+    event: ComputerPreviewInputEvent,
+    opts?: { isMobile?: boolean; principalId?: string },
+  ): Promise<boolean>;
 }
 
-const hasKeys = (o: Record<string, unknown>, keys: readonly string[]) => Object.keys(o).every((k) => keys.includes(k));
+export interface AttachComputerPreviewSocketOptions {
+  pollMs?: number;
+  isPrincipalActive?: () => boolean;
+  /** Server-enforced input permission (false for mobile/watch principals — I3). */
+  canSendInput?: boolean;
+  isMobile?: boolean;
+  principalId?: string;
+}
+
+const INTERACTIVE_FRAME_INTERVAL_MS = 66;
+const MINI_FRAME_INTERVAL_MS = 200;
 
 /** A separate transport keeps image backpressure out of the conversation socket. */
 export function attachComputerPreviewSocket(
-  ws: WebSocket, source: ComputerPreviewSource, topicId: string,
-  options: { pollMs?: number; isPrincipalActive?: () => boolean } = {},
+  ws: WebSocket,
+  source: ComputerPreviewSource,
+  topicId: string,
+  options: AttachComputerPreviewSocketOptions = {},
 ): () => void {
-  const subs = new Map<string, { dispose?: () => void }>();
+  const isMobile = Boolean(options.isMobile ?? (options.canSendInput === false));
+  const canSendInput = options.canSendInput !== false && !isMobile;
+  const subs = new Map<string, { dispose?: () => void; quality: ComputerPreviewQuality }>();
+  const requestedQuality = new Map<string, ComputerPreviewQuality>();
   const frames = new Map<string, ComputerPreviewUpdate>();
+  const lastFrameSentAt = new Map<string, number>();
   const retryAfter = new Map<string, number>();
   let sessions = new Map<string, ComputerPreviewSessionView>();
   let frameTimer: ReturnType<typeof setInterval> | undefined;
+  let frameIntervalMs = MINI_FRAME_INTERVAL_MS;
+  let defaultQuality: ComputerPreviewQuality = "mini";
   let signature: string | undefined;
   let lastError: string | undefined;
   let visible = true;
   let closed = false;
   let polling = false;
 
+  const targetIntervalMs = () => {
+    for (const sub of subs.values()) {
+      if (sub.quality === "interactive") return INTERACTIVE_FRAME_INTERVAL_MS;
+    }
+    return MINI_FRAME_INTERVAL_MS;
+  };
   const syncFrames = () => {
     const need = !closed && visible && sessions.size > 0 && frames.size > 0;
-    if (need && !frameTimer) (frameTimer = setInterval(flushFrames, 100)).unref();
-    else if (!need && frameTimer) frameTimer = (clearInterval(frameTimer), undefined);
+    const desired = targetIntervalMs();
+    if (need && (!frameTimer || frameIntervalMs !== desired)) {
+      if (frameTimer) clearInterval(frameTimer);
+      frameIntervalMs = desired;
+      (frameTimer = setInterval(flushFrames, frameIntervalMs)).unref();
+    } else if (!need && frameTimer) {
+      clearInterval(frameTimer);
+      frameTimer = undefined;
+    }
   };
   const dropSub = (id: string) => {
     const sub = subs.get(id);
     subs.delete(id);
     frames.delete(id);
+    lastFrameSentAt.delete(id);
     sub?.dispose?.();
     syncFrames();
   };
@@ -49,7 +91,9 @@ export function attachComputerPreviewSocket(
     clearInterval(pollTimer);
     dropAll();
     frames.clear();
+    lastFrameSentAt.clear();
     retryAfter.clear();
+    requestedQuality.clear();
     syncFrames();
     ws.off("message", onMessage).off("close", cleanup).off("error", cleanup);
   };
@@ -73,15 +117,30 @@ export function attachComputerPreviewSocket(
   };
   const flushFrames = () => {
     if (closed || !visible || ws.readyState !== ws.OPEN) return syncFrames();
+    const now = Date.now();
     for (const [id, update] of frames) {
       if (ws.bufferedAmount > 512 * 1024) break;
       frames.delete(id);
-      if (sessions.has(id) && subs.has(id)) emit(id, update);
+      if (sessions.has(id) && subs.has(id)) {
+        lastFrameSentAt.set(id, now);
+        emit(id, update);
+      }
     }
     syncFrames();
   };
+  const applyQuality = (id: string, quality: ComputerPreviewQuality) => {
+    const eff: ComputerPreviewQuality = isMobile ? "mini" : quality;
+    requestedQuality.set(id, eff);
+    const sub = subs.get(id);
+    if (sub && sub.quality !== eff) {
+      sub.quality = eff;
+      source.setComputerPreviewQuality?.(id, topicId, eff);
+      syncFrames();
+    }
+  };
   const subscribe = (id: string) => {
-    const sub: { dispose?: () => void } = {};
+    const quality: ComputerPreviewQuality = isMobile ? "mini" : (requestedQuality.get(id) ?? defaultQuality);
+    const sub: { dispose?: () => void; quality: ComputerPreviewQuality } = { quality };
     subs.set(id, sub);
     const live = () => !closed && visible && subs.get(id) === sub && sessions.has(id);
     const retry = (ms: number, update: ComputerPreviewUpdate) => {
@@ -89,27 +148,42 @@ export function attachComputerPreviewSocket(
       retryAfter.set(id, Date.now() + ms);
       emit(id, update);
     };
-    void source.subscribeComputerPreview(id, topicId, (u) => {
-      if (!live()) return;
-      if (!isComputerPreviewUpdate(u)) return emit(id, { state: "unavailable", message: "画面格式无效。" }, true);
-      if (u.state === "closed") return retry(500, u);
-      if (!u.frame) return emit(id, u, true);
-      frames.set(id, u);
-      flushFrames();
-    }).then(
+    void source.subscribeComputerPreview(
+      id,
+      topicId,
+      (u) => {
+        if (!live()) return;
+        if (!isComputerPreviewUpdate(u)) return emit(id, { state: "unavailable", message: "画面格式无效。" }, true);
+        if (u.state === "closed") return retry(500, u);
+        if (!u.frame) return emit(id, u, true);
+        const now = Date.now();
+        const interval = sub.quality === "interactive" ? INTERACTIVE_FRAME_INTERVAL_MS : MINI_FRAME_INTERVAL_MS;
+        if (now - (lastFrameSentAt.get(id) ?? 0) >= interval && ws.bufferedAmount <= 512 * 1024) {
+          frames.delete(id);
+          lastFrameSentAt.set(id, now);
+          emit(id, u);
+        } else {
+          frames.set(id, u);
+          syncFrames();
+        }
+      },
+      { quality, isMobile },
+    ).then(
       (dispose) => (live() ? (sub.dispose = dispose) : dispose()),
       () => (!closed && subs.get(id) === sub ? retry(2000, { state: "unavailable", message: "暂时无法连接操作画面。" }) : undefined),
     );
+    syncFrames();
   };
   const poll = async () => {
     if (closed || polling || !checkAuth()) return;
     polling = true;
     try {
-      const available = (await source.listComputerPreviews(topicId)).slice(0, 16);
+      const available = (await source.listComputerPreviews(topicId, { isMobile })).slice(0, 16);
       if (closed) return;
       const next = new Map(available.map((s) => [s.id, s]));
       for (const id of subs.keys()) if (!next.has(id)) dropSub(id);
       for (const id of retryAfter.keys()) if (!next.has(id)) retryAfter.delete(id);
+      for (const id of requestedQuality.keys()) if (!next.has(id)) requestedQuality.delete(id);
       sessions = next;
       syncFrames();
       const sig = JSON.stringify(available);
@@ -132,24 +206,60 @@ export function attachComputerPreviewSocket(
   const onMessage = (raw: RawData, binary: boolean) => {
     if (closed) return;
     const bytes = Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
-    if (binary || bytes.byteLength > 2048) return close(1008, "Invalid preview command");
-    let msg: Record<string, unknown> | undefined;
+    if (binary || !isComputerPreviewPayloadWithinLimit(bytes.byteLength)) {
+      return close(1008, "Invalid preview command");
+    }
+    let parsed: unknown;
     try {
-      msg = asRecord(JSON.parse(bytes.toString("utf8")));
+      parsed = JSON.parse(bytes.toString("utf8"));
     } catch { return close(1008, "Invalid preview command"); }
-    if (msg?.type === "preview.visibility" && hasKeys(msg, ["type", "visible"]) && typeof msg.visible === "boolean") {
-      visible = msg.visible;
+    if (!isComputerPreviewClientMessage(parsed)) return close(1008, "Invalid preview command");
+    if (parsed.type === "preview.visibility") {
+      visible = parsed.visible;
+      if (parsed.quality) {
+        defaultQuality = isMobile ? "mini" : parsed.quality;
+        for (const id of subs.keys()) applyQuality(id, defaultQuality);
+      }
       if (visible) return void poll();
       dropAll();
       return syncFrames();
     }
-    if (msg?.type === "preview.input") {
-      if (hasKeys(msg, ["type", "id", "event"]) && typeof msg.id === "string" && sessions.has(msg.id) && isComputerPreviewInputEvent(msg.event) && checkAuth()) {
-        void source.sendComputerPreviewInput?.(msg.id, topicId, msg.event).catch(() => {});
+    if (parsed.type === "preview.subscribe") {
+      const q = parsed.quality ?? defaultQuality;
+      if (parsed.id) {
+        applyQuality(parsed.id, q);
+        if (visible && sessions.has(parsed.id) && !subs.has(parsed.id)) subscribe(parsed.id);
+      } else {
+        defaultQuality = isMobile ? "mini" : q;
+        for (const id of sessions.keys()) {
+          applyQuality(id, defaultQuality);
+          if (visible && !subs.has(id)) subscribe(id);
+        }
       }
       return;
     }
-    close(1008, "Invalid preview command");
+    if (parsed.type === "preview.quality") {
+      if (parsed.id) applyQuality(parsed.id, parsed.quality);
+      else {
+        defaultQuality = isMobile ? "mini" : parsed.quality;
+        for (const id of subs.keys()) applyQuality(id, defaultQuality);
+      }
+      return;
+    }
+    if (parsed.type === "preview.input") {
+      if (!canSendInput) {
+        send({ type: "preview.error", message: "当前设备仅支持只读预览。" });
+        return;
+      }
+      const sess = sessions.get(parsed.id);
+      if (sess?.interactive && checkAuth()) {
+        void source.sendComputerPreviewInput?.(parsed.id, topicId, parsed.event, {
+          isMobile,
+          principalId: options.principalId,
+        }).catch(() => {});
+      }
+      return;
+    }
   };
   const pollTimer = setInterval(() => void poll(), options.pollMs ?? 500);
   pollTimer.unref();

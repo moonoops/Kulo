@@ -75,6 +75,21 @@ describe("device topology", () => {
     expect(edges()).toEqual(["Tailscale", "P2P 直连"]);
     expect(details().textContent).toContain("关联 iPhone");
     expect(qa("ol", details())).toHaveLength(0);
+
+    // Watch online solely via nearby companion link (no direct route and no recent relayActive transfer)
+    // must nest under its online iPhone instead of dangling directly under Hub with "路径未知".
+    const nearbyCompanionOnly = { ...watch, viaCompanion: undefined, connectionMode: "companion-relay" as const, transportRoute: undefined, ipFamily: "ipv4" as const };
+    await show(makeDeviceView([host, { ...phone, ipFamily: "ipv4" as const }, nearbyCompanionOnly]));
+    expect(edges()).toEqual(["TailscaleIPv4", "经 iPhone 中继"]);
+    await click("查看Watch详情");
+    expect(details().textContent).toContain("经 iPhone 中继");
+    expect(details().textContent).not.toContain("路径未知");
+    expect(qa("ol li", details()).map((li) => [li.querySelector("span")?.textContent, li.querySelector(".kulo-topology-ip-badge")?.textContent ?? null])).toEqual([
+      ["Host", null],
+      ["iPhone", "IPv4"],
+      ["Watch", null],
+    ]);
+
     await show(makeDeviceView([host, phone, { ...direct, status: "offline" }]));
     expect(edges()).toEqual(["Tailscale", "已断开"]);
     expect(details().textContent).toContain("离线");

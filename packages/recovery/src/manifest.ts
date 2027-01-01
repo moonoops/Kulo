@@ -11,9 +11,10 @@ import type {
 export const IS_WIN = process.platform === "win32", HASH_RE = /^[a-f0-9]{64}$/;
 export const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 export const RELEASE_MANIFEST_FILE = "kulo-release.json", RELEASE_IDENTITY_FILE = "kulo-release.identity.json";
+export const RECOVERY_DATA_VERSION = 4;
 export const HOST_DEFAULTS = {
   platform: process.platform, arch: process.arch, nodeMajor: Number.parseInt(process.versions.node, 10),
-  shellVersion: "1", protocolVersion: 1, dataVersion: 3,
+  shellVersion: "1", protocolVersion: 1, dataVersion: RECOVERY_DATA_VERSION,
 } as const;
 
 export interface RecoveryManagerOptions {

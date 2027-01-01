@@ -626,7 +626,7 @@ export async function scrubStoredConversationSecrets(
     if (!fs.lstatSync(backups).isDirectory()) throw new Error("Conversation backup directory is invalid");
     for (const entry of fs.readdirSync(backups)) {
       if (/^kulo-[a-zA-Z0-9_.-]+\.sqlite$/.test(entry)
-        || /^kulo-before-state-v[23]\.sqlite\.[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp$/.test(entry)) {
+        || /^kulo-before-state-v[234]\.sqlite\.[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp$/.test(entry)) {
         files.push(path.join(backups, entry));
       }
     }

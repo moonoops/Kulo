@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { LINUX_TRAY_ICONS } from "./icon-assets.mjs";
 import {
   APP_ID, APP_NAME, assertClosedLinks, check, copyTree, desktopRoot, finalizeArchive, preparePackagedStage,
   readJson, resolveTarget, run, runPackagedSmokeTest, slug,
@@ -8,8 +9,7 @@ import {
 } from "./payload.mjs";
 
 const linuxAssetsDir = fileURLToPath(new URL("./linux", import.meta.url));
-const ICON = join(desktopRoot, "assets/kulo-icon.png");
-const LINUX_ASSETS = ["assets/kulo-tray-light.png", "assets/kulo-tray-dark.png"];
+const ICON = join(desktopRoot, "assets/kulo-icon-512.png");
 const hasTool = (cmd, args = ["--version"]) => run(cmd, args, { timeout: 5_000 }).then(() => true, () => false);
 
 async function writeTpl(srcName, dest, replacements, exec = false) {
@@ -35,7 +35,7 @@ export const renderLinuxRuntimeHostWrapper = () => [
 
 export const verifyLinuxApp = (bundleDir, opts = {}) =>
   verifyPackagedBundle(bundleDir, {
-    platform: "linux", resourcesRel: "resources", executableRel: resolveTarget(opts).appName, extraFiles: LINUX_ASSETS,
+    platform: "linux", resourcesRel: "resources", executableRel: resolveTarget(opts).appName, extraFiles: LINUX_TRAY_ICONS,
   });
 
 export async function packageLinuxRuntime(opts = {}) {

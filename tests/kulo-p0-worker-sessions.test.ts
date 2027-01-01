@@ -110,9 +110,9 @@ describe("P0 worker session grants", () => {
     await launch(2);
     const t = (await h.snapshot(KuloStateDoc, ctx))!.tickets.T1!;
     const saveUpload = vi.fn();
-    const readBinaryFile = vi.fn(async () => { await revoke(); return { ok: true, value: Buffer.from("abc") }; });
+    const requestExternalAgent = vi.fn(async () => { await revoke(); return { type: "report_file", offset: 0, data: "YWJj" }; });
     const external = new TicketExternalRuntime({
-      harness: h, uploads: { saveUpload }, envManager: { createExecutionEnv: () => ({ readBinaryFile }) },
+      harness: h, uploads: { saveUpload }, envManager: { requestExternalAgent },
     } as never);
     const report = {
       reportId: "offline", state: "ready" as const, summary: "obsolete", at: 1,
@@ -121,7 +121,11 @@ describe("P0 worker session grants", () => {
     };
     await expect(external.consumePendingReports(t, [report], ctx)).rejects.toThrow("权限已变更");
     expect(await external.consumePendingReports(t, [report], ctx)).toEqual([]);
-    expect(readBinaryFile).toHaveBeenCalledOnce();
+    expect(requestExternalAgent).toHaveBeenCalledOnce();
+    expect(requestExternalAgent).toHaveBeenCalledWith("mac", {
+      operation: "read_report_file", runId: t.externalExecution!.runId, taskId: t.id, runEpoch: t.runEpoch,
+      reportId: "offline", fileIndex: 0, offset: 0,
+    }, ctx.abortSignal);
     expect(saveUpload).not.toHaveBeenCalled();
     const live = (await h.snapshot(KuloStateDoc, ctx))!.tickets.T1!;
     expect(live.externalExecution?.consumedPendingReportIds).toBeUndefined();

@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as P from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
-import { atomicReplaceFile, ensurePrivateDir as privDir, isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
+import { atomicReplaceFile, ensurePrivateDir as privDir, hasForbiddenPosixPermissions, isOwnerMismatch, isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
 import { isValidQuotaProbeResult } from "./external-agent-quota.js";
 import { CTRL_RE, defined, ignore, isObj, isSafeId, relUnder, sha256, trim, tryOr } from "./external-agent-rpc.js";
 import { isValidExternalContextUsage } from "./external-agent-validation.js";
@@ -140,6 +140,18 @@ export class RunReceiptPersister<T extends { fingerprint: string; run: { id: str
       this.#slots.delete(st.run.id);
     }
     writePrivateJsonAtomic(this.#file(st.run.id), st, { pretty: false, fsync: false });
+  }
+  // An ACK must be durable before removing any bytes it refers to. Drain an older
+  // in-flight write and commit the current receipt without yielding in between.
+  async commitUpdate(st: T, prepare: () => T | undefined): Promise<void> {
+    const id = st.run.id;
+    while (this.#slots.get(id)?.busy) await this.whenIdle(id);
+    const next = prepare();
+    if (!next) return;
+    writePrivateJsonAtomic(this.#file(id), next, { pretty: false, fsync: true });
+    const slot = this.#slots.get(id);
+    if (slot) { this.#clear(slot); this.#slots.delete(id); }
+    Object.assign(st, next);
   }
   schedule(st: T, ms = 250): void { void this.#enqueue(st, ms); }
   flush(st: T): Promise<void> { return this.#enqueue(st); }
@@ -294,18 +306,117 @@ export function recordFinishWorkspaceDiff(st: StoredRun, staged: StoredStagedTas
     }
   });
 }
-export function ackPendingReports(st: StoredRun, ackIds?: readonly string[]): boolean {
-  if (!ackIds?.length || !st.pendingReports?.length) return false;
+type ReportFile = P.ExternalAgentPendingReportFile;
+const validReportFile = (file: ReportFile) => Number.isSafeInteger(file?.size) && file.size > 0 &&
+  file.size <= P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES && typeof file.sha256 === "string" && /^[a-f0-9]{64}$/.test(file.sha256) &&
+  typeof file.originalPath === "string" && file.originalPath.length > 0 && file.originalPath.length <= 4096;
+const reportFilename = (id: string, index: number, source: string) =>
+  `${id}-${index}-${safeSeg(path.basename(source)).slice(0, 80) || "file"}`;
+class InvalidReportFile extends Error {
+  constructor() { super("Offline report file unavailable"); }
+}
+
+function outboxDirectory(root: string, runId: string, create = false) {
+  const bucket = sha256(runId);
+  const outbox = path.join(root, "outbox"), dir = path.join(outbox, bucket);
+  for (const item of [root, outbox, dir]) {
+    if (create && !fs.existsSync(item)) privDir(item);
+    const stat = fs.lstatSync(item);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || isOwnerMismatch(stat) ||
+        hasForbiddenPosixPermissions(stat, 0o022)) throw new InvalidReportFile();
+  }
+  if (fs.realpathSync(dir) !== path.join(fs.realpathSync(root), "outbox", bucket)) throw new InvalidReportFile();
+  return dir;
+}
+
+function sameSnapshot(a: fs.Stats | undefined, b: fs.Stats) {
+  return a?.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs &&
+    b.isFile() && b.nlink === 1 && !isOwnerMismatch(b) && !hasForbiddenPosixPermissions(b);
+}
+
+// Verify restored snapshots once per unchanged file identity, without retaining their bytes.
+const verified = new WeakMap<ReportFile, fs.Stats>();
+function withReportFile<T>(
+  root: string, runId: string, id: string, index: number, file: ReportFile, consume: (fd: number) => T,
+): { value: T; target: string } {
+  if (!/^outbox-[a-f0-9]{20}$/.test(id) || !Number.isSafeInteger(index) || index < 0 || index >= 16 ||
+      !validReportFile(file)) throw new InvalidReportFile();
+  const dir = outboxDirectory(root, runId);
+  const name = reportFilename(id, index, file.originalPath);
+  const target = path.join(dir, name);
+  if (target !== file.snapshotPath) throw new InvalidReportFile();
+  const stat = fs.lstatSync(target);
+  if (!stat.isFile() || stat.size !== file.size || stat.isSymbolicLink() ||
+      fs.realpathSync(target) !== path.join(fs.realpathSync(dir), name)) throw new InvalidReportFile();
+  const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    if (!sameSnapshot(stat, fs.fstatSync(fd))) throw new InvalidReportFile();
+    if (!sameSnapshot(verified.get(file), stat)) {
+      const hash = createHash("sha256");
+      const buf = Buffer.alloc(Math.min(file.size, P.EXTERNAL_AGENT_REPORT_FILE_CHUNK_BYTES));
+      for (let pos = 0; pos < file.size;) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, file.size - pos), pos);
+        if (!n) throw new InvalidReportFile();
+        hash.update(buf.subarray(0, n));
+        pos += n;
+      }
+      if (hash.digest("hex") !== file.sha256) throw new InvalidReportFile();
+    }
+    const value = consume(fd);
+    if (!sameSnapshot(stat, fs.fstatSync(fd)) || !sameSnapshot(stat, fs.lstatSync(target)) ||
+        dir !== outboxDirectory(root, runId)) throw new InvalidReportFile();
+    verified.set(file, stat);
+    return { value, target };
+  } finally { fs.closeSync(fd); }
+}
+
+export function readPendingReportFile(
+  st: StoredRun, root: string, req: Extract<P.ExternalAgentRequest, { operation: "read_report_file" }>,
+): Extract<P.ExternalAgentResponse, { type: "report_file" }> {
+  const { runId, taskId, runEpoch, reportId, fileIndex, offset } = req;
+  if (st.run.id !== runId || st.run.taskId !== taskId || st.run.runEpoch !== runEpoch ||
+      !Array.isArray(st.pendingReports) || st.pendingReports.length > 16) throw new InvalidReportFile();
+  const matches = st.pendingReports.filter(r => r?.reportId === reportId);
+  const files = matches[0]?.files;
+  if (matches.length !== 1 || !Array.isArray(files) || files.length > 16 || !files.every(validReportFile) ||
+      files.reduce((n, f) => n + f.size, 0) > 50 * 1024 * 1024) throw new InvalidReportFile();
+  const file = files[fileIndex];
+  if (!file || !Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) throw new InvalidReportFile();
+  try {
+    const { value } = withReportFile(root, runId, reportId, fileIndex, file, fd => {
+      const size = Math.min(P.EXTERNAL_AGENT_REPORT_FILE_CHUNK_BYTES, file.size - offset);
+      const bytes = Buffer.alloc(size);
+      if (fs.readSync(fd, bytes, 0, size, offset) !== size) throw new InvalidReportFile();
+      return bytes.toString("base64");
+    });
+    return { type: "report_file", offset, data: value };
+  } catch { throw new InvalidReportFile(); }
+}
+
+export async function ackPendingReports(
+  st: StoredRun, root: string, ackIds: readonly string[], persister: RunReceiptPersister<StoredRun>,
+): Promise<void> {
   const ack = new Set(ackIds);
-  const rem = st.pendingReports.filter((p) => {
-    if (!ack.has(p.reportId)) return true;
-    for (const f of p.files ?? []) ignore(() => fs.rmSync(f.snapshotPath, { force: true }));
-    return false;
+  const removed: Report[] = [];
+  await persister.commitUpdate(st, () => {
+    if (!st.pendingReports?.length) return;
+    const keep = st.pendingReports.filter(p => {
+      if (!ack.has(p.reportId)) return true;
+      removed.push(p);
+      return false;
+    });
+    if (removed.length) return { ...st, pendingReports: keep.length ? keep : undefined };
   });
-  if (rem.length === st.pendingReports.length) return false;
-  if (rem.length) st.pendingReports = rem;
-  else delete st.pendingReports;
-  return true;
+  for (const report of removed) {
+    for (const [index, file] of (report.files ?? []).entries()) {
+      try {
+        const { target } = withReportFile(root, st.run.id, report.reportId, index, file, () => undefined);
+        fs.unlinkSync(target);
+      } catch (err) {
+        if (!(err instanceof InvalidReportFile) && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+  }
 }
 export function inferPhase(type: Run["events"][number]["type"], text: string, hasPerms: boolean, cur?: P.WorkerExecutionPhase): P.WorkerExecutionPhase {
   if (hasPerms || type === "permission") return "waiting_permission";
@@ -358,7 +469,7 @@ export function buildOfflineReport(
     const base = canon(lexBase);
     const lexScratch = st.scratchNotesDir ? path.resolve(st.scratchNotesDir) : undefined;
     const scratch = lexScratch ? canon(lexScratch) : undefined;
-    const dir = privDir(path.join(root, "outbox", sha256(st.run.id)));
+    const dir = outboxDirectory(root, st.run.id, true);
     let total = 0;
     for (const [i, item] of raw.files.entries()) {
       if (!isObj(item)) throw new Error("Invalid file entry");
@@ -393,11 +504,16 @@ export function buildOfflineReport(
       let bytes: Buffer;
       try {
         const ls = fs.fstatSync(fd);
-        if (!ls.isFile() || ls.size <= 0 || ls.size > 25 * 1024 * 1024 || (total += ls.size) > 50 * 1024 * 1024) throw new Error(`Invalid snapshot file: ${rawP}`);
-        bytes = fs.readFileSync(fd);
+        if (!ls.isFile() || ls.size <= 0 || ls.size > P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES || (total += ls.size) > 50 * 1024 * 1024) throw new Error(`Invalid snapshot file: ${rawP}`);
+        bytes = Buffer.alloc(ls.size);
+        const read = fs.readSync(fd, bytes, 0, bytes.length, 0);
+        const after = fs.fstatSync(fd);
+        if (read !== ls.size || after.size !== ls.size || after.ctimeMs !== ls.ctimeMs || after.mtimeMs !== ls.mtimeMs) {
+          throw new Error("Offline report source changed");
+        }
       } finally { fs.closeSync(fd); }
-      const snap = path.join(dir, `${reportId}-${i}-${safeSeg(path.basename(c)).slice(0, 80) || "file"}`);
-      fs.writeFileSync(snap, bytes, { mode: 0o600 });
+      const snap = path.join(dir, reportFilename(reportId, i, rawP));
+      fs.writeFileSync(snap, bytes, { mode: 0o600, flag: "wx" });
       files.push(defined({
         originalPath: rawP, snapshotPath: snap, size: bytes.byteLength, sha256: sha256(bytes),
         name: trim(item.name, 180), mimeType: trim(item.mime_type, 120), caption: trim(item.caption, 500),
@@ -428,7 +544,7 @@ export function buildOfflineReport(
     }),
     result: defined({
       recorded: true as const, queuedOffline: true as const, reportId, pendingNativeCompletion: true as const,
-      instruction: ["ready", "blocked", "failed"].includes(state) ? "Report recorded. End your turn immediately with one brief sentence." : undefined,
+      instruction: ["ready", "blocked", "failed"].includes(state) ? "Report queued. End your turn immediately. No further text needed. Do not make further edits." : undefined,
     }),
   };
 }

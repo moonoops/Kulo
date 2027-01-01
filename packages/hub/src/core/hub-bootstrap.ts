@@ -63,6 +63,7 @@ import { canUseUploadSource, snapshotUploadScope } from "../upload-access.js";
 import { KuloUploadStore } from "../uploads.js";
 import type { SyncedVoiceModelCandidate } from "../voice-service.js";
 import { VoiceInboxPolicy } from "../voice-delivery.js";
+import { DEFAULT_SURFACE_IDLE_TTL_MS } from "../computer/computer-surfaces.js";
 import { reconcileDispatchedConfirmations } from "./hub-confirmations.js";
 import { buildHubExtensions, normalizeModelConfig, resolveAgentModelAndThinking, type KuloHubInitOptions } from "./hub-extensions.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
@@ -325,6 +326,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     hub.skills.initialize(),
     hub.capabilities.initialize().then(async () => {
       rt.computer.setInitialSettings((await hub.capabilities.computerUseSettings()).computerUse);
+      await rt.computer.hydratePersistedSurfaces(ctx);
       await hub._syncProviderImageCapabilities();
     }),
     hub.search.initialize().then(async () => {
@@ -446,7 +448,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   hub.releaseHandoverBarrier();
   await finish(() => rt.clusterCloseHook?.());
   rt.inlineWaiters.notifyAll();
-  await rt.computer.closeAllOrchestratorBrowserSessions();
+  await rt.computer.closeAll(true);
   if (rt.cleanupRetryTimer) clearTimeout(rt.cleanupRetryTimer);
   rt.cleanupRetryTimer = null;
   rt.watchdog.stopTimer();
@@ -465,8 +467,8 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   const teardownSteps = [
     rt.closeHealthBridge, () => hub.connectionManager.closeAsync(),
     () => hub.envManager.setConnectorHandlers(undefined), () => hub.haLanAudio.clear(), () => rt.topics.closeTitles(),
-    () => rt.computer.closeAllHandoffs(), () => rt.topics.drainPendingActivity(), ...rt.watchdog.drainDetachers(),
-    () => hub.settingsAssistant.close(), () => rt.capAssembly?.closeBrowserPools(),
+    () => rt.topics.drainPendingActivity(), ...rt.watchdog.drainDetachers(),
+    () => hub.settingsAssistant.close(),
   ];
   for (const step of teardownSteps) {
     await finish(step);
@@ -578,7 +580,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
 
     const ext = buildHubExtensions({
       config, mainWorkspaceDir, envManager: em, uploads, connectionManager: cm, settingsStore: ss, images,
-      orchestratorBrowserIdleMs: init.orchestratorBrowserIdleMs ?? 60_000, getHost: () => hostRef,
+      orchestratorBrowserIdleMs: init.orchestratorBrowserIdleMs ?? DEFAULT_SURFACE_IDLE_TTL_MS, getHost: () => hostRef,
     });
     const turns = ext.turns;
     const getNativeTools = (prov: string, id: string) => {

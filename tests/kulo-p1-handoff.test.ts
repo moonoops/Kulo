@@ -15,7 +15,7 @@ import { contentText, createHubFixture } from "./helpers/hub-harness.js";
 import { registerCleanup, stubEnv, waitFor } from "./helpers/temp-env.js";
 
 const requested = "fixture-astra";
-const command = { goal: "Inspect synthetic module", member_id: "member-check", target_device: "local", inline_wait_ms: 0 };
+const command = { goal: "Inspect synthetic module", target_device: "local", inline_wait_ms: 0 };
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -46,7 +46,7 @@ it("distinguishes immediate and scheduled dispatch without accepting placeholder
 });
 
 it("rejects stale direct built-in dispatch calls without accidentally creating self work", async () => {
-  const dispatchTicket = vi.fn(async () => ({ id: "T-1" }));
+  const dispatchTicket = vi.fn(async (_input: unknown) => ({ id: "T-1" }));
   const ext = createOrchestratorToolsExtension({ dispatchTicket } as unknown as OrchestratorController, []);
   const tool = ext.tools!.find(t => t.name === "kulo_dispatch")!;
   const invoke = (args: Record<string, unknown>) => tool.execute({
@@ -59,18 +59,19 @@ it("rejects stale direct built-in dispatch calls without accidentally creating s
   ]) {
     expect((await invoke(args)).isError, JSON.stringify(args)).toBe(true);
   }
+  expect((await invoke({ member_id: "member-1", assignment_versions: [2] })).isError).toBe(true);
   expect(dispatchTicket).not.toHaveBeenCalled();
-  await invoke({ member_id: "member-1", assignment_versions: [2] });
-  expect(dispatchTicket).toHaveBeenCalledWith(expect.objectContaining({ memberId: "member-1", assignmentVersions: [2] }), BG);
   await invoke({});
-  expect(dispatchTicket).toHaveBeenLastCalledWith(expect.objectContaining({ memberId: undefined }), BG);
+  expect(dispatchTicket).toHaveBeenCalledTimes(1);
+  expect(dispatchTicket.mock.calls[0]![0]).not.toHaveProperty("memberId");
 });
 
-it("accepts member IDs and rule versions but rejects legacy target and model overrides", () => {
+it("accepts self execution but rejects all member, rule and model overrides in the main MCP", () => {
   const valid = (args: Record<string, unknown>) => validateMainBrainToolArguments("kulo_dispatch", args);
   expect(valid(command)).toBe(true);
   expect(valid({ goal: command.goal })).toBe(true);
-  expect(valid({ ...command, assignment_versions: [1, 2] })).toBe(true);
+  expect(valid({ ...command, member_id: "member-check" })).toBe(false);
+  expect(valid({ ...command, assignment_versions: [1, 2] })).toBe(false);
   for (const assignment_versions of [["1"], [0], [false], [1.1], [Number.MAX_SAFE_INTEGER + 1], [null], true]) {
     expect(valid({ ...command, assignment_versions })).toBe(false);
   }
@@ -125,7 +126,7 @@ it("takes a verified Codex client from quick-connect through the live main MCP a
     if (pending && (req === pending || ("runId" in req && req.runId === pending.requestId))) {
       return { type: "run", run: {
         id: pending.requestId, kind: pending.binding.kind, taskId: pending.taskId, runEpoch: pending.runEpoch,
-        state: finish ? "completed" : "running", permissions: [], events: [], nextSequence: 1,
+        state: finish ? "completed" : "running", permissions: [], events: [], nextSequence: 1, confirmedModelId: pending.modelId,
         text: finish ? "checked" : "", quiescent: finish,
       } };
     }
@@ -157,42 +158,54 @@ it("takes a verified Codex client from quick-connect through the live main MCP a
       provider: "acp:codex", clientId: saved.id, modelId: requested, thinkingLevel: "medium",
     } },
   });
-  const answering = hub.sendUserMessage("Please let Reviewer inspect the module.", {}, BG);
-  const active = await waitFor(() => pending, 5000);
-  const { conversationId, turnToken } = active.mainBrain!;
-  const mcp = await startMainBrainMcp({
-    runId: active.requestId, taskId: active.taskId, runEpoch: active.runEpoch, cwd: dir, conversationId, turnToken,
-    handler: inv => main({ ...inv, envId: "local" }),
-  });
-  registerCleanup(() => mcp.close());
-  const call = async (name: string, args: Record<string, unknown>) => {
-    const res = await callMcpJsonRpc(mcp.server.url, mcp.server.headers[0]!.value, {
-      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+  const turn = async (topicId: string, message: string) => {
+    pending = undefined;
+    finish = false;
+    const answering = hub.sendUserMessage(message, {topicId}, BG);
+    const active = await waitFor(() => pending, 5000);
+    const { conversationId, turnToken } = active.mainBrain!;
+    const mcp = await startMainBrainMcp({
+      runId: active.requestId, taskId: active.taskId, runEpoch: active.runEpoch, cwd: dir, conversationId, turnToken,
+      handler: inv => main({ ...inv, envId: "local" }),
     });
-    const result = res.body.result as { isError?: boolean; content: { text: string }[] };
-    expect(result.isError, result.content[0]?.text?.slice(0, 140)).not.toBe(true);
-    return result.content[0]!.text;
+    registerCleanup(() => mcp.close());
+    const call = async (name: string, args: Record<string, unknown>, rejected = false) => {
+      const res = await callMcpJsonRpc(mcp.server.url, mcp.server.headers[0]!.value, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      });
+      const result = res.body.result as { isError?: boolean; content: { text: string }[] };
+      expect(Boolean(result.isError), result.content[0]?.text?.slice(0, 140)).toBe(rejected);
+      return result.content[0]!.text;
+    };
+    return {active, call, done: async () => { finish = true; await (await answering).wait(BG); }};
   };
+  const root = await turn("root", "Which members can inspect this module?");
   try {
-    const env = await call("kulo_tasks", { action: "environment" });
-    const members = await call("kulo_tasks", { action: "members" });
+    const env = await root.call("kulo_tasks", { action: "environment" });
+    const members = await root.call("kulo_tasks", { action: "members" });
     expect(members).toContain(reviewer.id);
     expect(members).not.toContain(saved.accountRef!);
     expect(members).not.toContain(requested);
     expect(env).not.toContain(requested);
     expect(env).not.toContain(saved.accountRef!);
-    expect(active.prompt).not.toContain(saved.accountRef!);
-    const ticketId = JSON.parse(await call("kulo_dispatch", { ...command, member_id: reviewer.id })).ticket.id;
+    expect(root.active.prompt).not.toContain(saved.accountRef!);
+    await root.call("kulo_dispatch", { ...command, member_id: reviewer.id }, true);
+    expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(0);
+  } finally { await root.done(); }
+  const direct = await turn(reviewer.topicId, "Please inspect the module.");
+  try {
+    const ticketId = JSON.parse(await direct.call("kulo_dispatch", command)).ticket.id;
     const read = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[ticketId]!;
     await waitFor(async () => ["ready", "failed", "blocked", "waiting"].includes((await read()).status), 6000);
     expect((await read()).memberExecution?.memberId).toBe(reviewer.id);
+    expect((await read()).executionRoute?.kind).toBe("own");
+    expect((await read()).originTopicId).toBe(reviewer.topicId);
     expect((await read()).status).toBe("ready");
     expect((await read()).externalExecution?.confirmedModelId).toBe(requested);
     expect(turns).toEqual(["default-A", requested]);
     expect(pipe.sent.filter(m => m.method === "thread/start").map(m => m.params?.ephemeral)).toEqual([true, undefined]);
     expect(JSON.stringify(await hub.inspectTicketDetail(ticketId))).not.toContain(saved.accountRef!);
   } finally {
-    finish = true;
-    await answering;
+    await direct.done();
   }
 });

@@ -5,10 +5,10 @@
  */
 
 export const KULO_DISPATCH_DESCRIPTION =
-  "Run as yourself with your model. Omit execute_at and repeat_every_seconds to run now. Kulo alone can choose member_id from kulo_status(action='members'). Include applicable assignment_versions. Set project_id for authorized directories, omit for scratch work. Use target_scope when ungrouped and execution_domain='android' for phones. Pass attachment_ids/board_id/review_ticket_id instead of prose. Reuse command_id on retry. Keep ticket_id for follow-up.";
+  "Use {} for your own execution. The original request and authorized attachments carry over. Add only needed context, preserve assignments and limits. Omit schedule fields to run now. Use project_id for authorized directories, omit for scratch. Use target_scope when ungrouped and execution_domain='android' for phones. Reuse command_id on retry. Keep ticket_id for follow-up.";
 
 export const KULO_DISPATCH_GOAL_DESCRIPTION =
-  "Self-contained goal. Include only authorized context. Omit private notes, identity documents and secrets.";
+  "Task for a trigger without a chat request. Omit for chat.";
 
 export const KULO_DISPATCH_EXECUTE_AT_DESCRIPTION =
   "First scheduled run in ISO 8601 with timezone. Use [KULO_MESSAGE_SOURCE] sentAt as reference.";

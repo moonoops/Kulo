@@ -8,7 +8,7 @@ import { authorityEpoch, contextAuthorityStampInTx } from "./native-memory-scope
 import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
-import { memberBindingBlock, memberTicketInScope } from "./workspace-binding.js";
+import { memberBindingBlock, memberTicketGrantInScope, memberTicketInScope } from "./workspace-binding.js";
 import { assertAssistantAllowed, assistantFromModel, memberAssistant, resolveConversationAssistant, withEffort } from "./topic-assistant.js";
 import { executorGrantKey } from "./worker-model.js";
 
@@ -81,12 +81,25 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
 /** A changed model cannot claim an earlier result. A member's effort is
  * frozen for this request, independently of their next conversation. */
 export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
+  return checkedOwnerKey(tx, t, memberTicketInScope);
+}
+
+/** An earlier assignment is never eligible for routing, publication or
+ * recovery. Check only whether the owner may retain what it already read. */
+export async function priorAssignmentGrantCurrent(tx: ReadTx, owner: Ticket, t: Ticket): Promise<boolean> {
+  const parent = owner.executionRoute, child = t.executionRoute;
+  if (parent?.kind !== "own" || child?.kind !== "assignment" || child.parentId !== owner.id ||
+      child.revision >= parent.revision || !(child.inspected || child.accepted || child.history?.length)) return false;
+  return !!await checkedOwnerKey(tx, t, memberTicketGrantInScope);
+}
+
+async function checkedOwnerKey(tx: ReadTx, t: Ticket, inScope: typeof memberTicketInScope) {
   const a = t.relayAssistant, d = t.delegation, cid = t.originConversationId;
   if (!a || !d || !cid || await ownerKey(tx, t) !== t.relayOwnerKey || d.executor.bindingKey !== executorGrantKey(t)) return;
   const { owner, executor } = d;
   const cfg = await tx.doc(KuloSettingsDoc);
   if (executor.accountRef && (!executor.clientId || executor.accountRef !== cfg.externalClients?.[executor.clientId]?.accountRef)) return;
-  if ((t.executionVersion !== undefined || t.memberExecution) && (!memberTicketInScope(await tx.doc(KuloStateDoc), t) || memberBindingBlock(t, cfg.externalClients, cfg.model))) return;
+  if ((t.executionVersion !== undefined || t.memberExecution) && (!inScope(await tx.doc(KuloStateDoc), t) || memberBindingBlock(t, cfg.externalClients, cfg.model))) return;
   if (owner.sessionKey) {
     const binding = await getMainBrainBinding(tx, cid, a);
     if (!binding || sessionProof(binding) !== owner.sessionKey) return;

@@ -6,7 +6,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { evaluateWorkVerification } from "../packages/hub/src/work-verification.js";
 import { assertWorkspaceDispatchOrder, workspaceAssignmentRules, workspaceDispatchPolicy } from "../packages/hub/src/workspace-assignment.js";
 import { chooseWorkspaceMembers } from "../packages/hub/src/workspace-routing.js";
-import { allToolResultsText, createHubFixture, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
+import { allToolResultsText, createHubFixture, lastUserText, reportTurn, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
 import { picked } from "./selected-mentions.js";
 
@@ -30,6 +30,37 @@ async function submit(fx: HubFixture, text: string, topicId = "root", selected?:
 }
 
 describe("workspace addressees and stable member assignments", () => {
+  it("does not let a conditional inside a task veto a model's own work or confer a member assignment", async () => {
+    const fx = await createHubFixture({ fallback: "ok", enableLocalEnv: true, config: { roles: {}, externalClients: {} } });
+    const c = await fx.hub.collaboration.saveAgent(input("Coder"));
+    for (const topic of ["root", c.topicId]) {
+      for (const text of [
+        "请整理测量数据，如果发现异常就另列出来。",
+        "假如会场改在室内，请做一份备选布置图。",
+        "Prepare a worksheet on demand. Include a what if section.",
+      ]) {
+        const original = await submit(fx, text, topic);
+        const decision = await original.policy();
+        expect(decision.blocked, text).toBeUndefined();
+        expect(decision.requiredMemberIds).toEqual([]);
+        expect(original.data.agentDispatchIntent?.targets ?? []).toEqual([]);
+      }
+    }
+    for (const text of ["如果让 Coder 改项目，会怎样？", "假如以后都交给 Coder 做。", "我并没有要求你执行。", "“帮我改成新方案。”"]) {
+      const original = await submit(fx, text);
+      expect((await original.policy()).blocked, text).toBeTruthy();
+      expect(original.data.agentDispatchIntent?.targets ?? []).toEqual([]);
+    }
+    expect(workspaceAssignmentRules(await state(fx), root(fx))).toEqual([]);
+    expect((await state(fx)).tickets).toEqual({});
+    await submit(fx, "以后编程实现都交给 Coder。");
+    for (const text of ["是否应该修改代码", "要不要取消原来的计划", "Should we change this", "What if we change the design"]) {
+      const decision = await (await submit(fx, text)).policy();
+      expect(decision.blocked, text).toBeTruthy();
+      expect(decision.requiredMemberIds).toEqual([]);
+    }
+  });
+
   it("blocks a standing assignment without reassigning it until the same Agent returns", async () => {
     const fx = await createHubFixture({ fallback: "ok" });
     const ws = fx.hub.collaboration;
@@ -331,13 +362,17 @@ describe("workspace addressees and stable member assignments", () => {
     const fx = await createHubFixture({ enableLocalEnv: true, fallback: "ok", config: { roles: {}, externalClients: {} } });
     const c = await fx.hub.collaboration.saveAgent(input("Coder"));
     await submit(fx, "以后这种操作流程对比别交给 Coder。");
-    fx.scripted!.setHandlers({ orchestrator: [toolTurn("kulo_dispatch", {
-      command_id: randomUUID(), title: "报告", goal: "检查步骤", scope: "只读", member_id: c.id, inline_wait_ms: 0,
-    }), "ok"] });
+    fx.scripted!.setHandlers({
+      orchestrator: [toolTurn("kulo_dispatch", {
+        command_id: randomUUID(), title: "报告", goal: "检查步骤", scope: "只读", inline_wait_ms: 0,
+      }), "ok", "已检查"],
+      worker: [toolTurn("kulo_work", { action: "delegate", member_id: c.id, goal: "检查步骤" }), reportTurn("已自行检查")],
+    });
     await submit(fx, "帮我看看新旧版哪个操作更省事。");
-    await waitFor(() => fx.scripted!.calls.some(c => allToolResultsText(c.ctx, "kulo_dispatch").length > 0), 2500);
-    expect(fx.scripted!.calls.map(c => allToolResultsText(c.ctx)).join("")).toContain("分工");
-    expect(fx.scripted!.calls.filter(c => c.role === "worker")).toHaveLength(0);
-    expect((await state(fx)).tickets).toEqual({});
+    await waitFor(() => fx.scripted!.calls.some(c => allToolResultsText(c.ctx, "kulo_work").length > 0), 2500);
+    expect(fx.scripted!.calls.map(c => allToolResultsText(c.ctx, "kulo_work")).join("")).toContain("分工");
+    expect(Object.values((await state(fx)).tickets)).toMatchObject([{
+      role: "kulo", executionRoute: { kind: "own", excludedMemberIds: [c.id] },
+    }]);
   });
 });

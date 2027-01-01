@@ -6,8 +6,9 @@ import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { workspaceMemoryForExecution, workspaceMemoryGrantCurrent } from "../packages/hub/src/workspace-memory-grant.js";
-import { allToolResultsText, createHubFixture, extractSystemText, lastUserText, reportTurn, sendAndWait, textTurn, toolTurn } from "./helpers/hub-harness.js";
+import { allToolResultsText, createHubFixture, extractSystemText, lastUserText, sendAndWait, textTurn, toolTurn } from "./helpers/hub-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { waitFor } from "./helpers/temp-env.js";
 import { picked } from "./selected-mentions.js";
 
@@ -48,11 +49,11 @@ describe("workspace memory", () => {
     const { hub, scripted } = await createHubFixture({
       config: { roles: {}, model: { subscriptionModels: { openai: models } } },
       scripted: { models }, enableLocalEnv: true,
-      worker: [reportTurn("检查完成"), "完成"],
+      worker: assignmentWorker(() => target, "核对两版设置的操作流程", "检查完成"),
       orchestrator: ctx => lastUserText(ctx).includes(question) && !allToolResultsText(ctx, "kulo_dispatch")
         ? toolTurn("kulo_dispatch", {
           command_id: "compare", title: "对比", goal: "核对两版设置的操作流程", scope: "只读",
-          member_id: target, inline_wait_ms: 0,
+          inline_wait_ms: 0,
         }) : textTurn("收到"),
     });
     const coder = await hub.collaboration.saveAgent({ name: "Coder", assistant: api, instructions: "", memory: "手填私聊信息" });
@@ -64,15 +65,17 @@ describe("workspace memory", () => {
     await hub.collaboration.saveAgent({ ...updated, assistant: other });
     await sendAndWait(hub, question, { topicId: "root" });
     const job = await waitFor(async () => {
-      const t = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)[0];
-      return t?.finalRelay?.state === "submitted" && t;
+      const [owner, child] = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
+      return owner?.finalRelay?.state === "submitted" && child;
     }, { timeoutMs: 5000, diagnose: async () => ({
       requests: scripted!.calls.map(c => [c.modelId, c.role, allToolResultsText(c.ctx).slice(-200)]),
       jobs: Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets).map(t => [t.status, t.latestReport?.summary]),
     }) });
     expect(job.memberExecution).toMatchObject({ memberId: target, mode: "delegated" });
     expect(job.memberExecution?.memoryGrant?.records).toHaveLength(1);
-    const run = scripted!.calls.find(c => c.role === "worker")!;
+    expect(job.executionRoute).toMatchObject({ kind: "assignment", accepted: { runEpoch: job.runEpoch } });
+    expect(job.finalRelay).toBeUndefined();
+    const run = scripted!.calls.find(c => c.role === "worker" && c.modelId === other.defaultModel)!;
     expect(run.modelId).toBe(other.defaultModel);
     expect(extractSystemText(run.ctx)).toContain("按约定口径从原件复算");
     expect(job.memberExecution?.previewOnly).toBeUndefined();

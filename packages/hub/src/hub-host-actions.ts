@@ -103,7 +103,7 @@ export interface HubHostActionsDeps {
   connectionManager: Pick<KuloConnections, "redact">; inlineWaiters: Pick<InlineDispatchWaiters, "notify">;
   runtimeGates: Pick<HubRuntimeGates, "resumeIfNotRecovering" | "broadcastTickets" | "recordTicketOutwardAction">;
   turnContext?: TurnContextReader;
-  steerTicket: (params: { ticketId: string; commandId: string; text: string; originConversationId?: number; internalResume?: boolean }, context?: Context) => Promise<unknown>;
+  steerTicket: (params: { ticketId: string; commandId: string; text: string; originConversationId?: number; internalResume?: boolean; systemFollowUp?: true }, context?: Context) => Promise<unknown>;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
 }
 
@@ -374,7 +374,7 @@ export class HubHostActions {
       if (payload.ticketId) {
         const reasonText = input.reason ? this.#redact(input.reason) : "主智能体评估后拒绝了该本机操作。";
         await steerTicket({
-          ticketId: payload.ticketId, commandId: `host-action:${resolved.id}:denied`, originConversationId: caller.conversationId,
+          ticketId: payload.ticketId, commandId: `host-action:${resolved.id}:denied`, originConversationId: caller.conversationId, systemFollowUp: true,
           text: `主智能体拒绝了在 ${payload.envName} (${payload.envId}) 上执行的本机操作「${payload.summary}」。原因/指引：${reasonText}\n请勿重复同一操作，按指引调整方案或向主智能体汇报。`,
         }, context);
       }
@@ -390,7 +390,7 @@ export class HubHostActions {
     if (exec.status === "failed") throw exec.error;
     if (payload.ticketId) {
       await steerTicket({
-        ticketId: payload.ticketId, commandId: `host-action:${resolved.id}:approved`,
+        ticketId: payload.ticketId, commandId: `host-action:${resolved.id}:approved`, systemFollowUp: true,
         text: exec.summaryText + RESUME_AFTER_EXEC, originConversationId: caller.conversationId,
       }, context);
     }

@@ -15,7 +15,7 @@ export async function recordedExternal(hub: KuloHub, recorder: Recorder, root: s
     models: [{ id: models.external, name: "Recorded", isDefault: true, effortCapability: "supported", efforts: ["high"] }],
     capabilities: { mainBrain: true, resume: true, cancel: true, models: true, permissions: true, collaboration: true, terminalEvidence: "native" },
   };
-  const runs = new Map<string, ExternalAgentRun>();
+  const runs = recorder.runs;
   hub.envManager.requestExternalAgent = async (envId, req) => {
     if (req.operation === "quota") return { type: "quota", quota: { kind: client.kind, status: "unavailable", source: "live", fetchedAt: Date.now(), windows: [] } };
     if (req.operation === "inspect" || req.operation === "close" || req.operation === "cancel") {

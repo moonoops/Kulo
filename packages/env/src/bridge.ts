@@ -9,8 +9,9 @@ import type { WebSocket } from "ws";
 import * as P from "@kulo/protocol";
 import { buildNodeCapabilities, createLocalEnvServices, executeLocalProjectAction, recoverLocalEnvServices, type LocalEnvServices } from "./agent-stream-spawn.js";
 import { setDeviceCredential, tryRetireSshPeer } from "./bridge-credentials.js";
+import { requestArtifactPreview } from "./bridge-artifact-preview.js";
 import {
-  createBridgeExecutionEnv, createBridgeWorkerExecutionEnv, invalidateAllWorkerConnections,
+  createBridgeExecutionEnv, createBridgeWorkerExecutionEnv, invalidateAllWorkerConnections, isApprovedWorkerEnv,
   pickBridgeDefaultWorkerEnvId, releaseBridgeWorkerEnv, retireIdleWorkerConnections, scopeHostActionForTarget,
 } from "./bridge-execution-env.js";
 import {
@@ -20,7 +21,7 @@ import {
   type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
 } from "./bridge-ws.js";
 import { type ComputerUseService, computerUseConfiguration } from "./computer-use.js";
-import { executeComputerUseWithCompat } from "./computer-browser-batch.js";
+import { executeComputerUseWithCompat } from "./browser-actions.js";
 import { callDeviceConnector, normalizedConnectorConfig } from "./connectors/connector-rpc.js";
 import { connectorConfigForDevice } from "./connectors/device-connectors.js";
 import { collectDeviceSystemInfo } from "./device-info.js";
@@ -31,7 +32,7 @@ import type { AuthorizeDirectoryInput } from "./project-directories.js";
 import { detectRuntimeInstallMode } from "./remote-device-update.js";
 import {
   abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, failRpcMap,
-  isDesktopPlatform, isOpenWs, PendingRpcChannel, sameToken, sendWsJson, tryCall, type DeviceConnectionLeaseOptions,
+  isDesktopPlatform, isOpenWs, PendingRpcChannel, runDeviceRpc, sameToken, sendWsJson, tryCall, type DeviceConnectionLeaseOptions,
 } from "./rpc-channel.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
 
@@ -39,7 +40,7 @@ const STDIO_RELAY_PATH = fileURLToPath(new URL("../bin/stdio-relay.mjs", import.
 export const BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST: readonly P.ExternalAgentMcpToolName[] = P.EXTERNAL_AGENT_MCP_TOOL_NAMES;
 type ProjReq<A extends P.ProjectEnvRequest["action"]> = Omit<Extract<P.ProjectEnvRequest, { action: A }>, "action">;
 const hasTrusted = P.hasTrustedHostExecutionCapability;
-const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "computer", "hostAction", "connector", "remoteUpdate"] as const;
+const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "computer", "artifactPreview", "hostAction", "connector", "remoteUpdate"] as const;
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 const hasTyped = (r: object, k: string, t: string) => k in r && typeof (r as Record<string, unknown>)[k] === t;
 function moveKey<V>(m: Map<string, V>, from: string, to: string, overwrite = true) {
@@ -192,7 +193,10 @@ export class EnvManager {
     s.executionTrustMode = mode;
     if (revision !== undefined && Number.isSafeInteger(revision) && revision >= 1) s.trustRev = revision;
     else if (changed) s.trustRev += 1;
-    if (changed) this.retireIdleWorkerEnvironments();
+    if (changed) {
+      s.rpc.artifactPreview.fail("artifact_preview_unavailable");
+      this.retireIdleWorkerEnvironments();
+    }
     this.#broadcastPi(
       (p) => hasTrusted(p.descriptor.capabilities),
       () => ({ type: "hub.execution_trust_mode", mode: s.executionTrustMode, revision: s.trustRev }),
@@ -205,6 +209,7 @@ export class EnvManager {
     const clean = nextId.trim();
     if (!ENV_ID_RE.test(clean) || clean === s.localEnvId) return;
     const prev = s.localEnvId;
+    s.rpc.artifactPreview.fail("artifact_preview_unavailable", prev);
     s.localEnvId = clean;
     if (s.localDescriptor) s.localDescriptor = { ...s.localDescriptor, id: clean };
     moveKey(s.names, prev, clean, false);
@@ -334,6 +339,8 @@ export class EnvManager {
         onNotificationBatch: (b, sensor) => { void dispatchConnectorBatch(s, s.localEnvId, b).then((ack) => sensor.handleAck(ack)); },
       });
       this.#l = local;
+      local.computer.addLocalProtectedPort(s.bridgePort);
+      if (s.protectedOrigins) local.computer.setProtectedOrigins(s.protectedOrigins);
       local.externalAgents.setStreamDeltaHandler((delta) => this.#emitStreamDelta(delta));
       await recoverLocalEnvServices(local);
       const now = Date.now();
@@ -483,7 +490,7 @@ export class EnvManager {
     }
     const bound = "binding" in request;
     if (bound && request.binding.envId !== id) throw new Error("External agent binding belongs to another device");
-    if (bound && !this.isLocalEnv(id) && !this.#o.workerEnvIds?.includes(id) && !this.#s.deviceTokens.has(id)) {
+    if ((bound || request.operation === "read_report_file") && !this.isLocalEnv(id) && !isApprovedWorkerEnv(this.#s, id)) {
       throw new Error(`Env '${id}' has not been approved for isolated Worker execution`);
     }
     if (signal?.aborted) throw new Error("External agent request was aborted");
@@ -502,31 +509,8 @@ export class EnvManager {
       timeoutError: "The device did not confirm the directory operation in time",
     });
   }
-  #runRpc<Q, R>(
-    ch: PendingRpcChannel<R, Q>, envId: string, ws: WebSocket | undefined, request: Q,
-    c: {
-      timeoutMs: number; signal?: AbortSignal; limit: number; limitError: string; abortMsg: string; timeoutMsg: string;
-      reqType: "hub.computer_request" | "hub.host_action_request"; cancelType: "hub.computer_cancel" | "hub.host_action_cancel";
-      invalidMsg: string; localRun: (active: () => boolean, sig: AbortSignal) => Promise<R>; validate: (r: unknown, q: Q) => r is R; mapLocalErr: (e: unknown) => Error;
-    },
-  ) {
-    return ch.open({
-      envId, ws, meta: request, timeoutMs: c.timeoutMs, signal: c.signal, limit: c.limit, limitError: c.limitError,
-      abortError: () => abortErr(c.abortMsg), timeoutError: c.timeoutMsg,
-      onError: (e) => { if (e.ws) tryCall(() => sendWsJson(e.ws, { type: c.cancelType, requestId: e.id })); },
-      dispatch: (e, isActive) => {
-        if (e.ws) return void sendWsJson(e.ws, { type: c.reqType, requestId: e.id, request });
-        const active = () => !this.#s.closed && isActive();
-        void Promise.resolve().then(() => (active() ? c.localRun(active, e.controller.signal) : Promise.reject(new Error(c.abortMsg)))).then(
-          (res) => {
-            if (!active()) return;
-            const ok = c.validate(res, request);
-            ch.finish(e.id, ok ? res : undefined, ok ? undefined : new Error(c.invalidMsg));
-          },
-          (err) => ch.finish(e.id, undefined, c.mapLocalErr(err)),
-        );
-      },
-    });
+  requestArtifactPreview(id: string, request: P.ArtifactPreviewRequest, signal?: AbortSignal): Promise<P.ArtifactPreviewResult> {
+    return requestArtifactPreview(this.#s, this.#l?.artifactPreview, id, request, signal);
   }
   async requestComputerUse(id: string, request: P.ComputerUseRequest, signal?: AbortSignal): Promise<P.ComputerUseResult> {
     return executeComputerUseWithCompat({
@@ -539,7 +523,7 @@ export class EnvManager {
           "Computer use requires the target device's authenticated Env connection",
           "Computer-use device connection lease changed", { leaseFirst: true },
         );
-        return this.#runRpc(this.#s.rpc.computer, id, ws, scoped, {
+        return runDeviceRpc(this.#s, this.#s.rpc.computer, id, ws, scoped, {
           timeoutMs, signal: rpcSignal, limit: 32, limitError: "Computer-use request limit reached",
           abortMsg: "Computer-use operation cancelled; observe the target before retrying",
           timeoutMsg: "Computer-use operation was not confirmed in time; observe the target before retrying",
@@ -560,7 +544,7 @@ export class EnvManager {
     if (!desc.capabilities.includes("host-actions")) throw new Error("目标设备端版本尚未支持本机诊断或运维操作，请更新该设备上的 Kulo 客户端");
     const ws = this.#targetWs(id, Boolean(this.#l?.hostActions), "本机操作需要目标设备的有效节点连接", "Device connection lease changed");
     const scoped = scopeHostActionForTarget(request, this.#s.executionTrustMode, desc.capabilities, this.isLocalEnv(id));
-    return this.#runRpc(this.#s.rpc.hostAction, id, ws, scoped, {
+    return runDeviceRpc(this.#s, this.#s.rpc.hostAction, id, ws, scoped, {
       timeoutMs: scoped.kind === "run" ? Math.min((scoped.timeoutMs ?? 120_000) + 15_000, 620_000) : 20_000,
       signal, limit: 16, limitError: "Host action request limit reached", abortMsg: "本机操作已取消", timeoutMsg: "本机操作超时未响应",
       reqType: "hub.host_action_request", cancelType: "hub.host_action_cancel", invalidMsg: "Invalid host action response",
@@ -568,7 +552,10 @@ export class EnvManager {
       mapLocalErr: (e) => (e instanceof Error ? e : new Error("本机操作执行失败")),
     });
   }
-  subscribeComputerPreview(id: string, target: P.ComputerPreviewTarget, listener: (u: P.ComputerPreviewUpdate) => void): () => void {
+  subscribeComputerPreview(
+    id: string, target: P.ComputerPreviewTarget, listener: (u: P.ComputerPreviewUpdate) => void,
+    options?: { quality?: P.ComputerPreviewQuality },
+  ): () => void {
     this.#assertOpen();
     if (!P.isComputerPreviewTarget(target)) throw new Error("Invalid computer preview target");
     const d = this.getEnvDescriptor(id);
@@ -578,16 +565,39 @@ export class EnvManager {
     if (s.previews.size >= 16) throw new Error("Computer preview subscription limit reached");
     const ws = this.#targetWs(id, Boolean(this.#l?.computer), "Computer preview requires an authenticated Env connection", "Computer preview device authorization changed", { checkAuth: true });
     const subId = randomBytes(16).toString("hex");
-    const preview: PreviewSub = { envId: id, ...(ws ? { ws, lease: s.peers.get(id)?.lease } : {}), listener };
+    const quality = options?.quality === "interactive" ? "interactive" : options?.quality === "mini" ? "mini" : undefined;
+    const preview: PreviewSub = { envId: id, target: { ...target }, ...(quality ? { quality } : {}), ...(ws ? { ws, lease: s.peers.get(id)?.lease } : {}), listener };
     s.previews.set(subId, preview);
     try {
-      if (ws) sendWsJson(ws, { type: "hub.computer_preview_subscribe", subscriptionId: subId, target });
-      else preview.stop = this.#l!.computer.subscribePreview(target, (u) => s.previews.get(subId) === preview && P.isComputerPreviewUpdate(u) && listener(u));
+      if (ws) sendWsJson(ws, { type: "hub.computer_preview_subscribe", subscriptionId: subId, target, ...(quality ? { quality } : {}) });
+      else preview.stop = this.#l!.computer.subscribePreview(target, (u) => s.previews.get(subId) === preview && P.isComputerPreviewUpdate(u) && listener(u), quality ? { quality } : undefined);
     } catch (err) {
       endComputerPreview(s, subId);
       throw err;
     }
     return () => endComputerPreview(s, subId);
+  }
+  setComputerPreviewQuality(id: string, target: P.ComputerPreviewTarget, quality: P.ComputerPreviewQuality): void {
+    const s = this.#s;
+    if (s.closed || !P.isComputerPreviewTarget(target) || (quality !== "mini" && quality !== "interactive")) return;
+    if (this.isLocalEnv(id)) {
+      this.#l?.computer.setPreviewQuality(target, quality);
+      return;
+    }
+    for (const [subId, p] of s.previews) {
+      if (p.envId === id && p.target.tool === target.tool && p.target.sessionId === target.sessionId && isOpenWs(p.ws)
+        && !s.revoked.has(id) && s.remoteOn && s.leases.acceptsActive(id, p.lease)) {
+        p.quality = quality;
+        tryCall(() => sendWsJson(p.ws!, { type: "hub.computer_preview_quality", subscriptionId: subId, quality }));
+      }
+    }
+  }
+  setComputerProtectedOrigins(config: P.ComputerProtectedOriginsConfig): void {
+    if (!P.isComputerProtectedOriginsConfig(config)) throw new Error("Invalid computer protected origins config");
+    const saved = clone(config);
+    this.#s.protectedOrigins = saved;
+    this.#l?.computer.setProtectedOrigins(saved);
+    this.#broadcastPi(() => true, () => ({ type: "hub.computer_protected_origins", config: saved }));
   }
   sendComputerPreviewInput(id: string, target: P.ComputerPreviewTarget, event: P.ComputerPreviewInputEvent): boolean {
     const s = this.#s;
@@ -705,11 +715,14 @@ export class EnvManager {
     failRpcMap(s.rpc, {
       android: before("Android operation completed"), androidControl: before("Android stop was confirmed"),
       computer: before("computer-use operation completed"), hostAction: before("host action completed"),
+      artifactPreview: before("artifact preview completed"),
       externalAgent: "Env manager closed; inspect existing external runs before retrying",
       connector: () => codedErr("Env manager closed", "env_manager_closed"),
       remoteUpdate: before("remote update request completed"),
     });
-    const localCleanup = Promise.allSettled([this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close()]);
+    const localCleanup = Promise.allSettled([
+      this.#l?.artifactPreview.drain(), this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close(),
+    ]);
     this.invalidateWorkerEnvironments();
     await Promise.all(s.cleanupTasks);
     s.rpc.project.fail(before("directory operation completed"));

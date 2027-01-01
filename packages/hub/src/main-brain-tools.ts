@@ -90,6 +90,7 @@ export interface MainBrainScheduleTurn {
 }
 
 export interface MainBrainCapabilitySource {
+  inlineTextBytes?: number;
   progressEvidence?: import("./work-progress-evidence.js").ProgressEvidence;
   relayRequestId?: string;
   enabledTools?: readonly string[];
@@ -100,6 +101,7 @@ export interface MainBrainCapabilitySource {
   topicId: string;
   envId: string;
   inputEntryIds: number[];
+  source?: import("./chat-submissions.js").ChatMessageSource;
   sourceDeviceId?: string;
   callId: string;
   androidCalls?: AndroidCalls;

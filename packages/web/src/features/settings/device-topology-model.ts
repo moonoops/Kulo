@@ -87,9 +87,14 @@ export function ipFamilyLabel(family?: IpFamily): "IPv4" | "IPv6" | undefined {
   return family === "ipv6" ? "IPv6" : family === "ipv4" ? "IPv4" : undefined;
 }
 
+export function isWatchCompanionPath(d: Device): boolean {
+  if (deviceDisplayKind(d) !== "watchos") return false;
+  return Boolean(d.viaCompanion || (d.connectionMode === "companion-relay" && !d.transportRoute));
+}
+
 export function edgeIpFamily(d: Device, view: View, children?: readonly DeviceBranch[]): IpFamily | undefined {
   if (isPrimaryDevice(d) || !view.enabled || view.hubError || d.status !== "online") return undefined;
-  if (d.viaCompanion && deviceDisplayKind(d) === "watchos") return undefined;
+  if (isWatchCompanionPath(d)) return undefined;
   if (d.ipFamily) return d.ipFamily;
   return children?.find((c) => c.device.status === "online" && c.device.transportRoute === "relay" && c.device.relayIpFamily)?.device.relayIpFamily;
 }
@@ -98,7 +103,7 @@ export function hopIpFamily(path: readonly Device[], index: number, view: View):
   if (index <= 0) return undefined;
   const d = path[index];
   if (!d || isPrimaryDevice(d) || !view.enabled || view.hubError || d.status !== "online") return undefined;
-  if (d.viaCompanion && deviceDisplayKind(d) === "watchos") return undefined;
+  if (isWatchCompanionPath(d)) return undefined;
   if (d.ipFamily) return d.ipFamily;
   const next = path[index + 1];
   if (next && next.status === "online" && next.transportRoute === "relay" && next.relayNodeId === d.id && next.relayIpFamily) {
@@ -112,7 +117,7 @@ export function routeBaseLabel(d: Device, view: View) {
   if (view.hubError) return t("主机不可达", "Host unreachable");
   if (d.status === "pending") return t("等待接入", "Pending");
   if (d.status !== "online") return t("已断开", "Disconnected");
-  if (d.viaCompanion && deviceDisplayKind(d) === "watchos") return t("经 iPhone 中继", "Via iPhone");
+  if (isWatchCompanionPath(d)) return t("经 iPhone 中继", "Via iPhone");
   switch (d.transportRoute) {
     case "lan": return t("局域网直连", "LAN direct");
     case "tailscale": return "Tailscale";
@@ -147,7 +152,7 @@ export function buildTopology(view: View, selectedId?: string) {
     if (d === primary) continue;
     let hop: DeviceBranch | undefined;
     if (primary?.status === "online" && view.enabled && !view.hubError && d.status === "online") {
-      if (deviceDisplayKind(d) === "watchos" && d.viaCompanion && d.companionDeviceId) {
+      if (isWatchCompanionPath(d) && d.companionDeviceId) {
         const phone = nodes.get(d.companionDeviceId);
         if (phone && deviceDisplayKind(phone.device) === "ios" && phone.device.info?.formFactor !== "tablet") hop = phone;
       } else if (d.transportRoute === "relay" && d.relayNodeId) {

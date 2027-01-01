@@ -118,9 +118,6 @@ export function historyEntryText(e: Rec): SrcText | undefined {
   if (D.UserEntry.is(e)) return P.isInternalCoordinatorPromptText(t) ? undefined : mk("user", t);
   if (D.AssistantEntry.is(e)) return e.model?.some((m) => m.role === "assistant" && STOPS.has(m.stopReason)) || P.isSilentCoordinatorReplyText(t) ? undefined : mk("assistant", t);
   if (D.ToolResultEntry.is(e)) return e.model?.[0]?.role === "toolResult" && !ME.messageUsesTool(e.model[0], ME.MEMORY_TOOL_ECHO_SKIP_NAMES) ? mk("tool_result", t) : undefined;
-  if (e.kind !== "kulo.worker_relay") return;
-  const d = asRecord(e.data);
-  return mk("assistant", t || [d?.summary, d?.deliverable, d?.question].filter((v): v is string => isStr(v) && Boolean(v)).join("\n\n"));
 }
 async function scanAdjacent(cv: Pick<Conv, "entries">, edge: Rec, dir: "ascending" | "descending", x: Context, max?: number) {
   const back = dir === "descending";

@@ -29,7 +29,7 @@ describe("shared execution capabilities", () => {
     // Separate grants cover workspace files, reporting, connections and specialist services.
     // Agent management, private data and host privileges are never inherited by default.
     const local = [
-      "read", "write", "edit", "bash", "kulo_report", "kulo_tool_output_read", "kulo_publish_asset", "kulo_service",
+      "read", "write", "edit", "bash", "kulo_report", "kulo_tool_output_read", "kulo_publish_asset", "kulo_service", "kulo_artifact",
       "kulo_connections", "kulo_connection_use", "kulo_connection_request", "kulo_host_action", "kulo_subagent",
       "kulo_media_capabilities", "kulo_generate_image", "kulo_media_job", "kulo_synthesize_speech", "kulo_memory_recall", "kulo_memory_retain",
     ];
@@ -61,7 +61,9 @@ describe("shared execution capabilities", () => {
       expect(shared({ ...ticket, memberExecution: grant })).toEqual(executionToolNames);
     }
     expect(shared({ ...ticket, scratchDir: undefined }).has("kulo_skill_materialize")).toBe(false);
-    expect(shared({ ...ticket, readOnly: true }).has("kulo_computer_handoff")).toBe(false);
+    expect(executionToolNames.has("kulo_computer_handoff")).toBe(false);
+    expect(shared({ ...ticket, readOnly: true }).has("kulo_browser")).toBe(true);
+    expect(shared({ ...ticket, readOnly: true }).has("kulo_desktop")).toBe(true);
   });
 
   it("fails closed on incomplete, invalid and non-interactive grants even when a device is available", () => {

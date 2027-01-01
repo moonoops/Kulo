@@ -13,6 +13,7 @@ import {
 import { NodeBridgeWebSocket } from "../packages/bridge-relay/src/adapters/node-ws.js";
 import { extractAgentDispatchIntent, resolveAgentDispatch } from "../packages/hub/src/agent-routing.js";
 import { MCP_PRESET_CATALOG } from "../packages/hub/src/mcp-presets.js";
+import { isTicketWake, relayIsCurrent } from "../packages/hub/src/main-brain-relay.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { resumePrecutoverRemote } from "./helpers/precutover.js";
@@ -607,6 +608,12 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
       runEpoch: settledDots!.runEpoch, relayKey: settledDots!.finalRelay!.key, deliverableRevision: expect.any(String),
       pendingAssets: settledDots!.latestReport!.attachments!.map(a => a.id),
     });
+    const remoteWake = `kulo:remote-relay:${dotsTicket.id}:${settledDots!.runEpoch}:${settledDots!.finalRelay!.key}`;
+    const cid = Number(hub.rootConversation.id);
+    expect(await relayIsCurrent(hub.harness, cid, remoteWake)).toBe(true);
+    expect(await relayIsCurrent(hub.harness, cid, remoteWake + "stale")).toBe(false);
+    expect(await relayIsCurrent(hub.harness, cid + 1, remoteWake)).toBe(false);
+    expect(isTicketWake(remoteWake)).toBe(true);
 
     // --- Grok Bot Standard Webhooks (`whsec_`) verification ---
     const grokBinding: P.ExternalAgentBinding = {

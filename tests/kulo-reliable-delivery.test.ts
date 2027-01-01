@@ -42,6 +42,7 @@ import {
 import { HubDeliveryCoordinator } from "../packages/hub/src/hub-delivery-coordinator.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { withHubTestAuth } from "./helpers/hub-auth.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import {
   createHubFixture, isOrchestratorContext,
   sendAndWait, toolTurn,
@@ -1094,11 +1095,14 @@ describe("Durable Chat Interjections & Response Ownership", () => {
     let [rCalls, wStart, wAb, wDone] = [0, false, false, false];
     let memberId: string;
     const bgCtxs: TranscriptContext[] = [];
+    const goal = "核算两批货物的总数，第一批 2 件，第二批 3 件。";
+    const finding = "成员检查明细，2 件加 3 件，共 5 件。";
     const fx3 = await openHub({
       enableLocalEnv: true,
-      respond: async (req, call) => {
+      worker: assignmentWorker(() => memberId, goal, "已检查"),
+      orchestrator: async (req, call) => {
         bgCtxs.push(req);
-        if (++rCalls === 1) return toolTurn("kulo_dispatch", { command_id: "bg-stop", title: "B", goal: "w", scope: "d", member_id: memberId, inline_wait_ms: 0 });
+        if (++rCalls === 1) return toolTurn("kulo_dispatch", { command_id: "bg-stop", title: "后台核算", inline_wait_ms: 0 });
         if (rCalls === 2) await waitGate(fg.promise, call.options?.signal);
         const ab = Boolean(call.options?.signal?.aborted);
         return fauxAssistantMessage(ab ? "" : "done", { stopReason: ab ? "aborted" : "stop" });
@@ -1111,7 +1115,7 @@ describe("Durable Chat Interjections & Response Ownership", () => {
         wStart = true;
         await wk.promise;
         if (!wAb) {
-          await x.callHubTool(fx3.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+          await x.callHubTool(fx3.hub, "kulo_task_report", { state: "ready", summary: finding });
           wDone = true;
           x.finish("completed");
         }
@@ -1120,19 +1124,37 @@ describe("Durable Chat Interjections & Response Ownership", () => {
         if (!wDone) wAb = true;
       },
     });
-    await fx3.hub.sendUserMessage("run-bg", { requestId: "bg-s" });
-    await waitFor(async () => wStart && rCalls === 2 && (await fx3.hub.getBoardSnapshot()).tickets.length === 1, 8_000);
-    expect(Object.values((await snap(fx3.hub, KuloStateDoc))!.tickets)[0]?.memberExecution).toMatchObject({ memberId, mode: "delegated" });
+    registerCleanup(() => { wk.resolve(); fg.resolve(); });
+    const jobs = async () => Object.values((await fx3.hub.harness.snapshot(KuloStateDoc, ctx))!.tickets);
+    await fx3.hub.sendUserMessage("请让 Engineer 在后台" + goal, { requestId: "bg-s" });
+    await waitFor(async () => wStart && rCalls === 2 && (await jobs()).some(t => t.waiting?.reason === "members"), 8_000);
+    const initial = await jobs();
+    expect(initial).toHaveLength(2);
+    const root = initial.find(t => t.executionRoute?.kind === "own")!;
+    const child = initial.find(t => t.executionRoute?.kind === "assignment")!;
+    expect(root.memberExecution).toMatchObject({ memberId: "kulo", mode: "self" });
+    expect(child).toMatchObject({ memberExecution: { memberId, mode: "delegated" }, executionRoute: { parentId: root.id } });
+    eq((await fx3.hub.getBoardSnapshot(ctx, Number(fx3.hub.rootConversation.id))).tickets.map(t => t.id), [root.id]);
     await fx3.hub.sendUserMessage("keep-sup", { requestId: "bg-k" });
     await fx3.hub.abortForegroundTurn("root");
-    eq([(await fx3.hub.getBoardSnapshot()).tickets[0]?.status, wAb], ["running", false]);
+    eq([(await jobs()).find(t => t.id === child.id)?.status, wAb], ["running", false]);
     wk.resolve();
-    await waitFor(async () => (await fx3.hub.getBoardSnapshot()).tickets[0]?.status === "ready", 7_000);
+    await waitFor(async () => (await jobs()).find(t => t.id === root.id)?.status === "ready", {
+      timeoutMs: 7_000,
+      diagnose: async () => ({ wAb, wDone, rCalls, tickets: (await jobs()).map(t => ({
+        id: t.id, epoch: t.runEpoch, status: t.status, waiting: t.waiting, route: t.executionRoute,
+        relay: t.finalRelay?.state, summary: t.latestReport?.summary, verification: t.verification?.verdict,
+      })) }),
+    });
+    const completed = (await jobs()).find(t => t.id === child.id)!;
+    expect(completed).toMatchObject({ status: "ready", executionRoute: { accepted: { runEpoch: child.runEpoch } } });
+    expect(completed.finalRelay).toBeUndefined();
     eq(wAb, false);
     await waitFor(async () => (await findReq(fx3.hub, "bg-k"))?.delivery === "paused");
     await fx3.hub.sendUserMessage("change", { requestId: "bg-r" });
     await waitFor(async () => !(await rootV(fx3.hub)).live.busy && !(await findReq(fx3.hub, "bg-k"))?.delivery);
     eq(bgCtxs.some((x) => JSON.stringify(x.messages).includes("[KULO_WORKER_RELAY]")), true);
+    expect(JSON.stringify(bgCtxs)).not.toContain(finding);
   });
 
   it("tracks response ownership across tools, publications, continuations, recovery & windows", async () => {

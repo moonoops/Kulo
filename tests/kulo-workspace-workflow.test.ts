@@ -1,15 +1,22 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { InlineDispatchWaiters } from "../packages/hub/src/hub-kernel-ports.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { explicitMemberProject } from "../packages/hub/src/workspace-executor.js";
-import { allToolResultsText, allUserText, createHubFixture, extractSystemText, reportTurn, toolTurn, type HubFixture, type ScriptedHandler } from "./helpers/hub-harness.js";
+import { allToolResults, allToolResultsText, allUserText, createHubFixture, extractSystemText, reportTurn, toolResultText, toolTurn, type HubFixture, type ScriptedHandler } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
 import { picked } from "./selected-mentions.js";
 
 const models = [{ id: "test-model" }, { id: "coder-api" }, { id: "designer-api" }];
-const assign = (id: string, key: string) => toolTurn("kulo_dispatch", {
-  command_id: key, title: "设置", goal: "在授权范围内完成指定部分", scope: "设置页", member_id: id, inline_wait_ms: 0,
+const own = (key: string) => toolTurn("kulo_dispatch", {
+  command_id: key, title: "设置", goal: "在授权范围内完成指定部分", scope: "设置页", inline_wait_ms: 0,
 });
+const delegate = (member_id: string, goal: string, context_summary?: string) => toolTurn("kulo_work", {
+  action: "delegate", member_id, goal, ...(context_summary && {context_summary}),
+});
+const inspect = (task_id: string) => toolTurn("kulo_work", {action: "inspect", task_id});
+const accept = (task_id: string) => toolTurn("kulo_work", {action: "accept", task_id, feedback: "已按要求核对结果。"});
+const wait = () => toolTurn("kulo_work", {action: "wait"});
 const jobs = async (fx: HubFixture) => Object.values((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
 const traces = (fx: HubFixture) => fx.scripted!.calls.map(c => [c.role, c.modelId, allToolResultsText(c.ctx).slice(-150)]);
 const until = (fx: HubFixture, done: () => Promise<boolean>) => waitFor(done, { timeoutMs: 7000, diagnose: async () => ({
@@ -30,37 +37,107 @@ async function scenario(orchestrator: ScriptedHandler, worker: ScriptedHandler) 
 }
 
 describe("delegated work shared by one user message", () => {
-  it("returns both verified parallel results to Kulo in one review, once", async () => {
+  it("returns progress to a delayed inline waiter when a member has already resumed the same execution", async () => {
+    const waiter = createGate(), reviewing = createGate();
+    let target = "", taskId = "", step = 0;
+    const { fx, coder } = await scenario([
+      toolTurn("kulo_dispatch", {command_id: "fast", inline_wait_ms: 4000}), "正在验收。", "结果汇总完成",
+    ], async (ctx, call) => {
+      if (call.model.id !== "test-model") return reportTurn("private-review");
+      switch (step++) {
+        case 0: return delegate(target, "检查实现");
+        case 1: taskId = JSON.parse(toolResultText(allToolResults(ctx, "kulo_work").at(-1))).task_id; return wait();
+        case 2: await reviewing.promise; return inspect(taskId);
+        case 3: return accept(taskId);
+        default: return reportTurn("已经核对实现。");
+      }
+    });
+    target = coder.id;
+    const pause = vi.spyOn(InlineDispatchWaiters.prototype, "wait").mockImplementationOnce(async () => waiter.promise);
+    try {
+      await fx.hub.sendUserMessage("你安排 Coder 检查实现。", {topicId: "root", requestId: "fast"}, BG);
+      await until(fx, async () => step === 3);
+      expect(pause).toHaveBeenCalledTimes(1);
+      waiter.resolve();
+      await until(fx, async () => (await messages(fx)).some(m => m.text.includes("正在验收。")));
+      const response = fx.scripted!.calls.filter(c => c.role === "orchestrator").at(-1)!;
+      expect(allToolResultsText(response.ctx)).not.toMatch(/已失效|ticket_relay_expired|private-review/);
+      expect(allToolResultsText(response.ctx)).toContain((await jobs(fx))[0]!.id);
+      expect((await jobs(fx))[0]!.deliveryClaim).toBe("escalated");
+    } finally {
+      pause.mockRestore(); waiter.resolve(); reviewing.resolve();
+    }
+    await until(fx, async () => (await messages(fx)).some(m => m.text.includes("结果汇总完成")));
+  });
+
+  it("returns parallel receipts to one Kulo execution for review and delivers only its final result", async () => {
     const gate = createGate();
-    let left = "", right = "";
+    let left = "", right = "", work = 0, code = "", layout = "";
     const { fx, coder, designer } = await scenario([
-      () => assign(left, "left"), () => assign(right, "right"), "我来汇总。", "结果汇总完成",
-    ], async (_, call) => {
+      own("joint"), "我来汇总。", "结果汇总完成",
+    ], async (ctx, call) => {
+      if (call.model.id === "test-model") {
+        const result = () => JSON.parse(toolResultText(allToolResults(ctx, "kulo_work").at(-1)));
+        switch (work++) {
+          case 0: return delegate(left, "检查代码");
+          case 1: code = result().task_id; return delegate(right, "检查布局");
+          case 2: layout = result().task_id; return wait();
+          case 3: return inspect(code);
+          case 4: return accept(code);
+          case 5: return inspect(layout);
+          case 6: return accept(layout);
+          default: return reportTurn("已核对代码和布局，全部检查完成。");
+        }
+      }
       if (call.model.id === "designer-api") await gate.promise;
       return reportTurn(call.model.id === "designer-api" ? "layout-receipt" : "code-receipt");
     });
     left = coder.id; right = designer.id;
     const send = () => fx.hub.sendUserMessage("你安排 Coder 检查代码，Designer 检查布局，最后一起交付。", { topicId: "root", requestId: "joint" }, BG);
     await send();
-    await until(fx, async () => (await jobs(fx)).length === 2 && (await jobs(fx)).some(t => t.status === "ready"));
-    expect((await messages(fx)).some(m => m.text.includes("结果汇总完成"))).toBe(false);
-    gate.resolve();
+    try {
+      await until(fx, async () => (await jobs(fx)).length === 3 && (await jobs(fx)).some(t => t.status === "ready"));
+      expect((await messages(fx)).some(m => m.text.includes("结果汇总完成"))).toBe(false);
+    } finally { gate.resolve(); }
     await until(fx, async () => (await messages(fx)).some(m => m.text.includes("结果汇总完成")));
     await send();
-    await until(fx, async () => (await jobs(fx)).every(t => t.finalRelay?.state === "submitted" && !t.finalRelayPending));
+    await until(fx, async () => (await jobs(fx))[0]?.finalRelay?.state === "submitted");
     const reviews = fx.scripted!.calls.filter(c => c.role === "orchestrator" && allUserText(c.ctx).includes("[KULO_WORKER_RELAY]"));
     expect(reviews).toHaveLength(1);
-    for (const receipt of ["layout-receipt", "code-receipt"]) expect(allUserText(reviews[0]!.ctx)).toContain(receipt);
+    const execution = fx.scripted!.calls.filter(c => c.role === "worker" && c.modelId === "test-model").at(-1)!;
+    for (const receipt of ["layout-receipt", "code-receipt"]) {
+      expect(allToolResultsText(execution.ctx)).toContain(receipt);
+      expect(allUserText(reviews[0]!.ctx)).not.toContain(receipt);
+    }
     expect((await messages(fx)).filter(m => m.text.includes("结果汇总完成"))).toHaveLength(1);
-    expect((await jobs(fx)).map(t => t.runEpoch)).toEqual([1, 1]);
+    expect((await jobs(fx)).map(t => t.runEpoch)).toEqual([2, 1, 1]);
+    for (const child of (await jobs(fx)).slice(1)) {
+      expect(child.finalRelay).toBeUndefined();
+      expect(child.executionRoute).toMatchObject({kind: "assignment", accepted: {runEpoch: 1}});
+    }
   });
 
   it("rejects premature execution then passes the approved design alone on relay", async () => {
     const gate = createGate();
-    let first = "", second = "";
+    let first = "", second = "", work = 0, design = "", code = "", approved = "";
     const { fx, coder, designer } = await scenario([
-      () => assign(first, "design"), () => assign(second, "too-soon"), "等定稿。", () => assign(second, "code"), "在实现。", "实现完成",
-    ], async (_, call) => {
+      own("design"), "等定稿。", own("unauthorized-review"), "实现完成",
+    ], async (ctx, call) => {
+      if (call.model.id === "test-model") {
+        const result = () => JSON.parse(toolResultText(allToolResults(ctx, "kulo_work").at(-1)));
+        switch (work++) {
+          case 0: return delegate(first, "定布局");
+          case 1: design = result().task_id; return delegate(second, "过早实现");
+          case 2: return wait();
+          case 3: return inspect(design);
+          case 4: approved = result().report.deliverable; return accept(design);
+          case 5: return delegate(second, "按定稿实现", approved);
+          case 6: code = result().task_id; return wait();
+          case 7: return inspect(code);
+          case 8: return accept(code);
+          default: return reportTurn("已按定稿完成实现并核对成果。");
+        }
+      }
       if (call.model.id === "designer-api") {
         await gate.promise;
         return reportTurn("设计完成", { deliverable: "layout-final-42" });
@@ -69,14 +146,17 @@ describe("delegated work shared by one user message", () => {
     });
     first = designer.id; second = coder.id;
     await fx.hub.sendUserMessage("你安排 Designer 定布局，Coder 按定稿实现，最后给我一份结果。", { topicId: "root", requestId: "ordered" }, BG);
-    await until(fx, async () => (await messages(fx)).some(m => m.text.includes("等定稿")));
-    expect(await jobs(fx)).toHaveLength(1);
-    expect(JSON.stringify(traces(fx))).toContain("上一步");
-    gate.resolve();
+    try {
+      await until(fx, async () => (await jobs(fx))[0]?.waiting?.reason === "members");
+      expect(await jobs(fx)).toHaveLength(2);
+      expect(JSON.stringify(traces(fx))).toContain("先验收");
+    } finally { gate.resolve(); }
     await until(fx, async () => (await messages(fx)).some(m => m.text.includes("实现完成")));
     const tasks = await jobs(fx);
-    expect(tasks.map(t => t.commandId)).toEqual(["design", expect.stringMatching(/^relay-advance:/)]);
+    expect(tasks.map(t => t.role)).toEqual(["kulo", first, second]);
+    expect(tasks.map(t => t.runEpoch)).toEqual([3, 1, 1]);
     expect(JSON.stringify(traces(fx))).toMatch(/验收回合禁止模型自行新建派单|rework_same_ticket/);
+    expect(tasks[2]!.memberExecution?.sourceEntryId).toBe(tasks[1]!.memberExecution?.sourceEntryId);
     expect(tasks[1]!.memberExecution?.sourceEntryId).toBe(tasks[0]!.memberExecution?.sourceEntryId);
     const ctx = fx.scripted!.calls.find(c => c.modelId === "coder-api" && c.role === "worker")!.ctx;
     expect(allUserText(ctx)).toContain("layout-final-42");
@@ -85,11 +165,9 @@ describe("delegated work shared by one user message", () => {
 
   it("restores the original speaker after a different member has answered", async () => {
     const gate = createGate();
-    let id = "";
-    const { fx, coder, designer } = await scenario([() => assign(id, "group"), "正在核对。", "我建议保留布局", "核对结束"], async () => {
+    const { fx, coder, designer } = await scenario([own("group"), "正在核对。", "我建议保留布局", "核对结束"], async () => {
       await gate.promise; return reportTurn("group-evidence");
     });
-    id = coder.id;
     const topic = await fx.hub.collaboration.saveTopic({ title: "工作", members: [coder.id, designer.id] });
     const send = (text: string, target: typeof coder, requestId: string) =>
       fx.hub.sendUserMessage(text, { topicId: topic.id, requestId, ...picked(text, target) }, BG);

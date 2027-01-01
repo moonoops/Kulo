@@ -279,7 +279,7 @@ async function runDrill() {
     const hub = join(synthDir, "hub"), diagnostics = join(synthDir, "recovery/diagnostics");
     for (const dir of [hub, diagnostics]) await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     const statePath = join(hub, "state-version.json"), sentinelPath = join(hub, "sentinel.txt");
-    const marker = JSON.stringify({ version: sourceId.dataVersion + 1 });
+    const marker = JSON.stringify({ version: sourceId.dataVersion + 1, preparedAt: 1 });
     await fsp.writeFile(statePath, marker);
     await fsp.writeFile(sentinelPath, proofContent);
     const event = { at: Date.now(), kind: "launch-failed" };
@@ -295,6 +295,7 @@ async function runDrill() {
     }
     const report = await runRescueJson(["export", "--json", "--data-dir", synthDir], 30_000, "导出诊断失败。");
     if (!refused || report.inspection?.dataFormat?.status !== "incompatible" ||
+        report.inspection.dataFormat.diskVersion !== sourceId.dataVersion + 1 ||
         report.events?.length !== 1 || report.events[0].at !== event.at || report.events[0].kind !== event.kind ||
         Object.keys(report.events[0]).length !== 2 || JSON.stringify(report).includes(scratch)) fail(STAGE_MSGS.refusal);
     const after = await snapshot();

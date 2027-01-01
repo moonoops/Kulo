@@ -83,6 +83,22 @@ describe("GeneratedCard SSR and catalog", () => {
 
     has(gcHtml({ ...sampleCard(), revision: 2, status: "submitted", committedState: { plan: "focus" }, resultSummary: "已将选择发送给 Agent" }, { onAdjust: noop }),
       ["已提交", "已将选择发送给 Agent", "专注", 'aria-expanded="false"', "以此调整"]);
+
+    const nonFormCard: P.UiCardSnapshot = {
+      ...sampleCard("confirm-only"),
+      revision: 2,
+      status: "submitted",
+      resultSummary: "已确认操作",
+      actions: [{ id: "confirm", label: "确认", kind: "submit", fields: [] }],
+      spec: {
+        root: "root",
+        elements: {
+          root: { type: "Card", props: { title: "确认操作" }, children: ["msg"] },
+          msg: { type: "Text", props: { text: "是否继续执行？" } },
+        },
+      },
+    };
+    has(gcHtml(nonFormCard, { onAdjust: noop }), ["已提交", "已确认操作"], ["以此调整"]);
   });
 
   it("renders read-only/selectable/paged tables, full catalog, code disclosure, fallbacks", () => {

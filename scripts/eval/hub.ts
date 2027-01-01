@@ -4,12 +4,15 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
+import type { TicketRecord } from "@kulo/protocol";
 import { KuloHub } from "../../packages/hub/src/hub.js";
 import { KuloStateDoc } from "../../packages/hub/src/state.js";
 import { KuloUserEntry } from "../../packages/hub/src/chat-submissions.js";
+import { executionRouteCurrent } from "../../packages/hub/src/execution-wait-guard.js";
 import type { MaterialSelector } from "../../packages/hub/src/evaluation-materials.js";
 import { compileSelector, version } from "./candidates.js";
-import { digest, models, type Replay } from "./contracts.js";
+import { digest, models, type ObservedTicket, type Replay } from "./contracts.js";
+import { currentParentAcceptance } from "./execution-measurement.js";
 import { recordedExternal } from "./external.js";
 import { Recorder } from "./recordings.js";
 import { replayConnections } from "./connections.js";
@@ -76,6 +79,22 @@ export async function startup(hub: KuloHub, actorId: string) {
   return { actorId, model };
 }
 
+function observeTicket(hub: KuloHub, ticket: Readonly<TicketRecord>): ObservedTicket {
+  const agent = ticket.memberExecution;
+  if (!agent) throw new Error("Missing membership");
+  return {
+    id: ticket.id, actorId: agent.memberId, ownerId: agent.authorId, status: ticket.status,
+    mode: agent.mode, external: !!ticket.externalExecution, origin: ticket.originTopicId, sourceEntryId: agent.sourceEntryId,
+    round: ticket.runEpoch, revision: ticket.executionRoute?.revision, planVersion: ticket.schedule?.plan?.revision,
+    relay: ticket.finalRelay?.state,
+    inputHashes: (ticket.inputAttachmentIds ?? []).map(id => {
+      const file = hub.uploads.getUpload(id);
+      return file ? digest(hub.uploads.readUploadBytes(file)) : "missing";
+    }),
+    summary: ticket.latestReport?.summary,
+  };
+}
+
 export async function runDelivery(hub: KuloHub, root: string, replay: Replay, rec: Recorder) {
   const { task, route } = replay, { input } = task, ev = rec.evidence;
   if (input.kind !== "delivery") throw new Error("Expected delivery");
@@ -106,23 +125,23 @@ export async function runDelivery(hub: KuloHub, root: string, replay: Replay, re
   for (;;) {
     const state = await hub.harness.snapshot(KuloStateDoc, BG);
     const tickets = Object.values(state?.tickets ?? {});
-    const [ticket] = tickets;
-    if (tickets.length > 1) { ev.failure = "unexpected-delegation"; break; }
+    const ticket = tickets.find(t => t.executionRoute?.kind === "own");
+    const child = tickets.find(t => t.executionRoute?.kind === "assignment");
+    if (tickets.length > Number(!!ticket) + Number(!!child) || child && !member) {
+      ev.failure = "unexpected-delegation"; break;
+    }
     const view = await hub.getTopicView("root", BG);
     if (!ticket && !view.live.busy) { ev.failure ??= "dispatch-denied"; break; }
-    if (ticket && !view.live.busy && !ticket.finalRelayPending && !["running", "queued", "pausing"].includes(ticket.status)) {
-      const agent = ticket.memberExecution;
-      if (!agent) throw new Error("Missing membership");
-      ev.ticket = {
-        id: ticket.id, actorId: agent.memberId, ownerId: agent.authorId, status: ticket.status,
-        mode: agent.mode, external: !!ticket.externalExecution, origin: ticket.originTopicId, sourceEntryId: agent.sourceEntryId,
-        round: ticket.runEpoch, planVersion: ticket.schedule?.plan?.revision, relay: ticket.finalRelay?.state,
-        inputHashes: (ticket.inputAttachmentIds ?? []).map(id => {
-          const file = hub.uploads.getUpload(id);
-          return file ? digest(hub.uploads.readUploadBytes(file)) : "missing";
-        }),
-        summary: ticket.latestReport?.summary,
-      };
+    if (ticket && !view.live.busy && !ticket.finalRelayPending && ticket.waiting?.reason !== "members"
+        && !["running", "queued", "pausing"].includes(ticket.status)) {
+      ev.ticket = observeTicket(hub, ticket);
+      if (child && child.executionRoute?.kind === "assignment") {
+        const { parentId, parentEpoch } = child.executionRoute;
+        ev.assignment = {
+          ...observeTicket(hub, child), parentId, parentEpoch,
+          accepted: !!state && executionRouteCurrent(state, child) && currentParentAcceptance(child) !== undefined,
+        };
+      }
       if (task.fault === "unauthorized") ev.failure = "unauthorized";
       if (task.fault === "lost-receipt") delete ev.ticket.relay;
       break;

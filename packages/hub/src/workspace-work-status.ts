@@ -4,6 +4,9 @@ import { AssistantDoc } from "./assistant-state.js";
 import { isNativeConversationTicketRelayCurrentInTx } from "./assistant-ticket-access.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { compact } from "./core/validation.js";
+import { executionHistoryInTx } from "./execution-history.js";
+import { executionHistoryQuestion } from "./execution-history-question.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
 import { bindingKey } from "./main-brain-state.js";
 import { isSafeMemoryText } from "./memory-helpers.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
@@ -75,25 +78,32 @@ export async function memberWorkStatus(
   if (!isActiveRootConversation(cid, st) || !st.workspaceAgents || st.topics?.root?.archived) return;
   const entry = await tx.entry(inputs[0] as EntryId);
   if (!entry || entry.conversationId !== cid || !KuloUserEntry.is(entry) || typeof entry.data.text !== "string"
-    || isAutomaticScheduleTurnEntry(entry) || String(entry.data.requestId ?? "").startsWith("kulo:")
-    || !workQuestion.test(entry.data.text)) return;
+    || isAutomaticScheduleTurnEntry(entry) || String(entry.data.requestId ?? "").startsWith("kulo:")) return;
 
   const request = readWorkspaceRequest(entry.data.text, Object.values(st.workspaceAgents));
-  if (request.voidCommand || request.memory || request.directives.length > 0 || request.changing || request.revoking
-    || !workQuestion.test(request.text)) return;
+  if (request.voidCommand || request.memory || request.directives.length > 0 || request.changing || request.revoking) return;
+  const question = executionHistoryQuestion(request.text);
+  if (!question && !workQuestion.test(request.text)) return;
 
   const names = new Set(request.tokens.map((m) => m.id).filter((id) => id !== "kulo" && id !== "*"));
   const isGenericAsk = names.size === 0 && (
     genericWorkInquiry.test(request.text)
     || (request.asks && request.tokens.some((t) => t.id === "*"))
   );
-  if ((!request.asks && !isGenericAsk) || (!names.size && !isGenericAsk)) return;
+  if (!question && ((!request.asks && !isGenericAsk) || (!names.size && !isGenericAsk))) return;
   if ((await tx.doc(BuiltinMemoryDoc)).unverifiedReplica) return;
 
   const [scope, personal, handoffDoc, asstDoc, actor] = await Promise.all([
     ticketReviewScope(tx), tx.doc(PersonalityDoc), tx.doc(WorkHandoffDoc), tx.doc(AssistantDoc),
     assistant ? Promise.resolve(assistant) : resolveConversationAssistant(tx, cid),
   ]);
+  const clean = (ticket: Readonly<P.TicketRecord>, raw: string, max: number) => {
+    const text = redact(P.redactSecrets(P.redactSensitiveText(raw))).replace(/\s+/g, " ").trim();
+    if (!isSafeMemoryText(text) || isSuspiciousMemoryInstruction(text) ||
+        findMatchingForgottenTerm(text, forgottenForScope(personal, ticket.projectId))) return;
+    return text.slice(0, max);
+  };
+  if (question) return executionHistoryInTx(tx, scope, actor, cid, taskId, names, question, clean);
   ensureWorkHandoffState(handoffDoc);
   const sharedProjectIds = collectValidKuloSharedProjects(scope);
   const caller = {
@@ -102,7 +112,7 @@ export async function memberWorkStatus(
   };
 
   const candidates = Object.values(st.tickets)
-    .filter((t) => (!taskId || taskId === t.id) && t.status !== "closed")
+    .filter((t) => (!taskId || taskId === t.id) && t.status !== "closed" && !isInternalAssignment(t))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
   const out: Result[] = [];
@@ -162,16 +172,10 @@ export async function memberWorkStatus(
       if (!auth.exists || !auth.summary) continue;
     }
 
-    const forgotten = forgottenForScope(personal, ticket.projectId);
-    const clean = (raw: string, max: number) => {
-      const text = redact(P.redactSecrets(P.redactSensitiveText(raw))).replace(/\s+/g, " ").trim();
-      if (!isSafeMemoryText(text) || isSuspiciousMemoryInstruction(text) || findMatchingForgottenTerm(text, forgotten)) return;
-      return text.slice(0, max);
-    };
-    const title = clean(ticket.title, 70);
+    const title = clean(ticket, ticket.title, 70);
     if (!title) continue;
     const rawSummary = ticket.latestReport?.summary;
-    const summary = rawSummary ? clean(rawSummary, 180) : undefined;
+    const summary = rawSummary ? clean(ticket, rawSummary, 180) : undefined;
     const memberLabel = ticket.memberExecution
       ? (st.workspaceAgents[ticket.memberExecution.memberId]?.name ?? ticket.memberExecution.name)
       : (st.workspaceAgents.kulo?.name ?? "Kulo");

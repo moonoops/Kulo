@@ -3,20 +3,22 @@ import path from "node:path";
 import WebSocket from "ws";
 import {
   COMPUTER_PREVIEW_MAX_DATA, isComputerPreviewInputEvent, isComputerPreviewTarget, isComputerPreviewUpdate,
-  type ComputerPreviewInputEvent, type ComputerPreviewTarget, type ComputerPreviewUpdate,
+  type ComputerPreviewInputEvent, type ComputerPreviewQuality, type ComputerPreviewTarget, type ComputerPreviewUpdate,
 } from "@kulo/protocol";
 import type { AgentCliInvocation, AgentCliRunner } from "./agent-cli.js";
 import { asRecord, check, defined, isSafePort, rmTree, withNoFollowFd } from "./computer-browser-host.js";
 
 interface Entry {
-  target: ComputerPreviewTarget; listeners: Set<(u: ComputerPreviewUpdate) => void>; update: ComputerPreviewUpdate;
-  ctrl: AbortController; socket?: WebSocket; starting?: boolean; capturing?: boolean; again?: boolean;
-  binding?: string; timer?: NodeJS.Timeout; attempt?: number;
+  target: ComputerPreviewTarget; listeners: Map<(u: ComputerPreviewUpdate) => void, ComputerPreviewQuality>;
+  update: ComputerPreviewUpdate; ctrl: AbortController; socket?: WebSocket; starting?: boolean;
+  capturing?: boolean; again?: boolean; binding?: string; timer?: NodeJS.Timeout; attempt?: number;
+  qualityOverride?: ComputerPreviewQuality; streamPort?: number; lastUrl?: string; lastTitle?: string;
 }
 interface Options {
   rootDir: string; runner: AgentCliRunner;
   browserInvocation(id: string): Omit<AgentCliInvocation, "tool" | "timeoutMs" | "signal"> | undefined;
   browserDisconnectMessage?(id: string): string | undefined;
+  onStreamPort?(id: string, port: number | undefined): void;
   desktopTarget(id: string): { app: string; windowId?: string } | undefined;
   desktopEnvironment(): NodeJS.ProcessEnv;
   queueDesktop(work: () => Promise<void>): void;
@@ -25,6 +27,9 @@ interface Options {
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const dim = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 16384 ? Math.trunc(v) : undefined);
 const keyOf = (t: ComputerPreviewTarget) => `${t.tool}:${t.sessionId}`;
+const fpsForQuality = (q: ComputerPreviewQuality): number => (q === "interactive" ? 15 : 5);
+const cleanText = (v: unknown, max: number): string | undefined =>
+  typeof v === "string" && !v.includes("\0") ? v.slice(0, max) : undefined;
 const readPng = (file: string) => withNoFollowFd(file, fs.constants.O_RDONLY, (fd) => {
   const st = fs.fstatSync(fd);
   check(st.isFile() && st.size >= 8 && st.size <= (COMPUTER_PREVIEW_MAX_DATA * 3) / 4, "Invalid preview");
@@ -38,19 +43,45 @@ export class ComputerPreviewService {
   readonly #map = new Map<string, Entry>();
   constructor(options: Options) { this.#opts = options; }
 
-  subscribe(target: ComputerPreviewTarget, listener: (u: ComputerPreviewUpdate) => void): () => void {
+  #effectiveQuality(e: Entry): ComputerPreviewQuality {
+    if (e.qualityOverride) return e.qualityOverride;
+    for (const q of e.listeners.values()) if (q === "interactive") return "interactive";
+    return "mini";
+  }
+
+  #pushQuality(e: Entry): void {
+    const ws = e.socket;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try { ws.send(JSON.stringify({ type: "config", maxFps: fpsForQuality(this.#effectiveQuality(e)) })); } catch { /* ignore */ }
+  }
+
+  subscribe(target: ComputerPreviewTarget, listener: (u: ComputerPreviewUpdate) => void, options?: { quality?: ComputerPreviewQuality }): () => void {
     check(isComputerPreviewTarget(target), "Invalid preview target");
-    const key = keyOf(target);
+    const key = keyOf(target), quality: ComputerPreviewQuality = options?.quality === "interactive" ? "interactive" : "mini";
     let e = this.#map.get(key);
     if (!e) {
       check(this.#map.size < 16, "Preview subscription limit reached");
-      e = { target: { ...target }, listeners: new Set(), update: { state: "connecting" }, ctrl: new AbortController() };
+      e = { target: { ...target }, listeners: new Map(), update: { state: "connecting" }, ctrl: new AbortController() };
       this.#map.set(key, e);
     }
-    e.listeners.add(listener);
+    const prevFps = fpsForQuality(this.#effectiveQuality(e));
+    e.listeners.set(listener, quality);
     listener(e.update);
+    if (target.tool === "browser" && fpsForQuality(this.#effectiveQuality(e)) !== prevFps) this.#pushQuality(e);
     this.changed(target);
-    return () => { e!.listeners.delete(listener); if (!e!.listeners.size && this.#map.get(key) === e) this.#dispose(key, e!); };
+    return () => {
+      e!.listeners.delete(listener);
+      if (!e!.listeners.size && this.#map.get(key) === e) this.#dispose(key, e!);
+      else if (target.tool === "browser") this.#pushQuality(e!);
+    };
+  }
+
+  setQuality(target: ComputerPreviewTarget, quality: ComputerPreviewQuality): void {
+    if (!isComputerPreviewTarget(target) || target.tool !== "browser" || (quality !== "mini" && quality !== "interactive")) return;
+    const e = this.#map.get(keyOf(target));
+    if (!e) return;
+    e.qualityOverride = quality;
+    this.#pushQuality(e);
   }
 
   changed(t: ComputerPreviewTarget): void {
@@ -91,11 +122,12 @@ export class ComputerPreviewService {
     if (e.timer) clearTimeout(e.timer);
     e.socket?.terminate();
     e.listeners.clear();
+    if (e.streamPort !== undefined) { e.streamPort = undefined; this.#opts.onStreamPort?.(e.target.sessionId, undefined); }
   }
   #pub(e: Entry, u: ComputerPreviewUpdate): void {
     if (e.ctrl.signal.aborted || !isComputerPreviewUpdate(u)) return;
     e.update = u;
-    for (const l of e.listeners) l(u);
+    for (const l of e.listeners.keys()) l(u);
   }
   #unavail(e: Entry, message: string, permissionRequired?: "accessibility" | "screen"): void {
     this.#pub(e, { state: "unavailable", message, ...defined({ permissionRequired }) });
@@ -117,11 +149,17 @@ export class ComputerPreviewService {
         this.#unavail(e, "画面流不可用");
         return this.#reconnect(e);
       }
-      const ws = new WebSocket(`ws://127.0.0.1:${st.port}/?pacing=ack&maxFps=5`, {
+      e.streamPort = st.port;
+      this.#opts.onStreamPort?.(e.target.sessionId, st.port);
+      const initialFps = fpsForQuality(this.#effectiveQuality(e));
+      const ws = new WebSocket(`ws://127.0.0.1:${st.port}/?pacing=ack&maxFps=${initialFps}`, {
         maxPayload: COMPUTER_PREVIEW_MAX_DATA + 16_384, handshakeTimeout: 5000, perMessageDeflate: false,
       });
       e.socket = ws;
-      ws.on("open", () => { e.attempt = 0; });
+      ws.on("open", () => {
+        e.attempt = 0;
+        this.#pushQuality(e);
+      });
       ws.on("message", (bytes, bin) => {
         if (bin || e.ctrl.signal.aborted) return;
         let msg: Record<string, unknown> | undefined;
@@ -135,10 +173,24 @@ export class ComputerPreviewService {
               capturedAt: typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? Math.trunc(ts) : Date.now(),
               ...defined({ deviceWidth: dim(meta?.deviceWidth), deviceHeight: dim(meta?.deviceHeight) }),
             },
+            ...defined({ url: e.lastUrl, title: e.lastTitle }),
           };
           if (!isComputerPreviewUpdate(u)) { this.#unavail(e, "画面格式无效"); ws.terminate(); return; }
           this.#pub(e, u);
           if (Number.isSafeInteger(msg.seq) && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ack", seq: msg.seq }));
+        } else if (msg?.type === "url") {
+          const url = cleanText(msg.url, 4096), title = cleanText(msg.title, 512);
+          if (url !== undefined) e.lastUrl = url;
+          if (title !== undefined) e.lastTitle = title;
+          if (url !== undefined || title !== undefined) this.#pub(e, { state: "live", ...defined({ url: e.lastUrl, title: e.lastTitle }) });
+        } else if (msg?.type === "tabs" && Array.isArray(msg.tabs)) {
+          const active = msg.tabs.map(asRecord).find((t) => t?.active === true);
+          const url = cleanText(active?.url, 4096), title = cleanText(active?.title, 512);
+          if ((url && url !== e.lastUrl) || (title && title !== e.lastTitle)) {
+            if (url !== undefined) e.lastUrl = url;
+            if (title !== undefined) e.lastTitle = title;
+            this.#pub(e, { state: "live", ...defined({ url: e.lastUrl, title: e.lastTitle }) });
+          }
         } else if (msg?.type === "status" && msg.connected === false) this.#unavail(e, disc());
         else if (msg?.type === "status" && msg.connected === true && e.update.state === "unavailable") this.#pub(e, { state: "connecting" });
       });

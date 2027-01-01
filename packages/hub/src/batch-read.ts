@@ -4,7 +4,7 @@ import type { Api, Model, Message } from "@earendil-works/pi-ai";
 import { CodemodeSandbox, renderDeclarations, renderToolSignature, type CodemodeTool } from "@earendil-works/pi-codemode";
 import { defineExtension, GenerationTask, hook, type HookApi, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, compile, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { redactSensitiveText } from "@kulo/protocol";
+import { mcpTextBudget, redactSensitiveText } from "@kulo/protocol";
 import { findActiveProactiveWakeInDescending, permitsForegroundBatch } from "./assistant-proactive-guard.js";
 import { assertSafeObject, permitsBatchRead } from "./capability-kernel.js";
 import { defineJsonTool, jsonToolResult, rawToolResult, toolObj } from "./core/tool-helpers.js";
@@ -125,9 +125,26 @@ function clip(value: unknown, budget: number, depth = 0): unknown {
   return bytes(value) <= budget ? value : null;
 }
 
-function bounded(value: unknown) {
+function bounded(value: unknown, inlineTextBytes?: number) {
   const originalBytes = bytes(value), full = { ok: true, value, truncated: false, originalBytes };
-  if (bytes(full) <= MAX_OUT) return full;
+  const budget = Math.min(MAX_OUT, inlineTextBytes ?? MAX_OUT);
+  if (bytes(full) <= budget) return full;
+  if (inlineTextBytes !== undefined) {
+    // A sandbox can return arbitrary JSON, including nested status and range
+    // fields. Only page whole array elements. Never advance past a partial row
+    // or automatically persist the result of user-defined code.
+    if (Array.isArray(value)) {
+      const page = { ...full, truncated: true, value: [] as unknown[], originalItems: value.length, nextOffset: value.length };
+      let left = budget - bytes(page);
+      for (const item of value) {
+        left -= bytes(item) + (page.value.length ? 1 : 0);
+        if (left < 0) break;
+        page.value.push(item);
+      }
+      if (page.value.length) return { ...page, nextOffset: page.value.length };
+    }
+    return { ...full, value: null, truncated: true, hint: "No result fits. Return a smaller read-only selection." };
+  }
   const part = clip(value, MAX_OUT - 256);
   return { ...full, value: part, truncated: true,
     ...(Array.isArray(part) && Array.isArray(value) ? { originalItems: value.length, nextOffset: part.length } : {}) };
@@ -146,7 +163,7 @@ const description = [
   })) }),
 ].join("\n");
 
-export async function runBatchRead(input: unknown, access: BatchAccess) {
+export async function runBatchRead(input: unknown, access: BatchAccess, inlineTextBytes?: number) {
   const started = performance.now(), stop = new AbortController();
   const signal = access.signal ? AbortSignal.any([access.signal, stop.signal]) : stop.signal;
   const privacy: BatchPrivacy = {
@@ -229,7 +246,7 @@ export async function runBatchRead(input: unknown, access: BatchAccess) {
     if (!result.ok) return failure(result.error.kind === "timeout" ? "BATCH_TIMEOUT" : "BATCH_EXECUTION_FAILED");
     for (const name of grants) if (!await authorize(name)) return denied;
     // Ignore storeWrites, output, error messages, stacks and call diagnostics.
-    const out = bounded(redactCredentialData(result.value ?? null, access.redact));
+    const out = bounded(redactCredentialData(result.value ?? null, access.redact), inlineTextBytes);
     return performance.now() - started > WALL_MS ? failure("BATCH_TIMEOUT") : out;
   };
   try {
@@ -413,6 +430,7 @@ const trajectories = new WeakMap<object, RunawayTrajectory>();
 export async function runMainBrainBatch(
   input: unknown, turn: MainBrainAuthorizedTurn,
   reauthorize: () => Promise<MainBrainAuthorizedTurn | undefined>, redact: (text: string) => string,
+  inlineTextBytes?: number,
 ) {
   const isolated = valid(input) && input.sources?.length === 0;
   const output = isolated ? undefined : turn.output;
@@ -431,9 +449,11 @@ export async function runMainBrainBatch(
         { scope: "main", conversationId: now.conversationId }, name, now.enabledTools ?? [], now.scopedTools,
       );
     },
-    read: (_name, args) => output?.read(args) ?? Promise.resolve(denied),
+    // Only the final result crosses MCP. Keep local computations independent
+    // from the client's page size and bounded by the sandbox's input limit.
+    read: (_name, args) => output?.read(args, MAX_INPUT) ?? Promise.resolve(denied),
     blocked: (name, args) => trajectory?.isBlocked(name, args) ?? false,
     record: calls => { if (trajectory) recordBatchSubcallTrajectory(trajectory, calls); },
-  });
+  }, mcpTextBudget(inlineTextBytes));
   return privacy.privateContext ? denied : result;
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { amendExecution, type RetiredAssignment } from "./execution-amendment.js";
 import { checkDeclinedDraft } from "./staged-review.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
@@ -6,11 +7,10 @@ import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
 import * as AR from "./agent-routing.js";
-import { chatRoutingData } from "./chat-submissions.js";
+import { chatRoutingData, KuloUserEntry } from "./chat-submissions.js";
 import { memberFileBoundary } from "./member-preview.js";
 import { workspaceDispatchPolicy } from "./workspace-assignment.js";
 import { asRecord } from "./core/validation.js";
-import { formatComputerHandoffResumePrompt } from "./action-confirmations.js";
 import type { ChatVoiceTarget } from "./chat-attachment-deliveries.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { KuloConnections } from "./connections.js";
@@ -19,7 +19,6 @@ import { compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
 import { executeApprovedHostAction } from "./hub-host-actions.js";
 import { replyContext, userDisplayEntry } from "./hub-chat-pipeline.js";
-import type { HubComputerController } from "./hub-computer-controller.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubHostActions } from "./hub-host-actions.js";
 import type { HubRuntimeGates, LiveSettingsStore, TurnContextReader } from "./hub-kernel-ports.js";
@@ -89,7 +88,7 @@ export type StopTicketOrigin =
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
-  computer: Pick<HubComputerController, "clearHandoff">; hostActions: Pick<HubHostActions, "execDeps">;
+  hostActions: Pick<HubHostActions, "execDeps">;
   stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
   remoteAgents?: { isRemoteTicket: (t: Readonly<P.TicketRecord>) => boolean; request: (req: P.ExternalAgentRequest, ctx?: Context) => Promise<P.ExternalAgentResponse> };
   ticketDispatch: Pick<TicketDispatchService, "agentDispatchSource">; mediaJobs: () => KuloMediaJobs;
@@ -237,9 +236,13 @@ export class TicketControlService {
       if (originConvId !== undefined) await checkDeclinedDraft(tx, live.id, memberSource?.input?.id);
       // A terminal ticket cannot be reassigned. Its original private chat may now be a historical item.
       const member = isTicketClosed(live) ? undefined : live.memberExecution;
+      if (live.executionRoute?.kind === "assignment" && !p.internalResume && !p.onWorkspaceResponse &&
+          !(live.status === "waiting" && (live.waiting?.cardId || live.waiting?.requestId || live.waiting?.waitToken))) {
+        fail(409, "assignment_managed", "请向原执行会话补充要求，由它协调成员修改。");
+      }
       if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {
         const limit = originConvId === undefined ? memberFileBoundary(p.text) : memberSource?.fileBoundary;
-        if (limit === "preview" || (limit === "read_only" && !live.readOnly)) {
+        if (limit === "preview" || (limit === "read_only" && !(live.executionRoute?.kind === "own" ? live.executionRoute.assignmentScope?.readOnly ?? live.readOnly : live.readOnly))) {
           fail(409, "member_preview_required", "原任务的写入权限超出本次限制。补充未转达，此操作不会停止原任务。请先核对已有改动和执行状态，安全停止旧工作后再按新范围安排。");
         }
       }
@@ -281,7 +284,7 @@ export class TicketControlService {
     const cfg = d.liveSettings.get();
     const conf = d.actionConfirmations;
     let deferredConfResolution: {
-      id: string; status: "approved" | "denied"; choiceId: string; summary: string; clearHandoff?: boolean;
+      id: string; status: "approved" | "denied"; choiceId: string; summary: string;
     } | undefined;
     let deferredStandaloneCardSettle: { cardId: string; summary: string } | undefined;
     if (originConvId === undefined && p.decisionOptionId) {
@@ -307,15 +310,6 @@ export class TicketControlService {
     if (t.externalExecution?.modelRequirement) await d.harness.commit((tx) => checkWorkerModelInTx(tx, d.envManager, t), ctx);
     if (originConvId === undefined && t.waiting?.requestId) {
       const pend = await conf.getById(t.waiting.requestId, ctx);
-      if (pend?.payload.kind === "computer_handoff" && pend.status === "pending") {
-        deferredConfResolution = {
-          id: pend.id, status: "approved", choiceId: "confirm", summary: "已在任务详情完成人工接管", clearHandoff: true,
-        };
-        text = formatComputerHandoffResumePrompt({
-          action: "done", target: pend.payload.target, reason: pend.payload.reason,
-          manualInstruction: p.decisionOptionId ? undefined : p.text,
-        });
-      }
       if (pend?.payload.kind === "host_action" && isPendingConf(pend.status)) {
         const pay = pend.payload;
         if (p.decisionOptionId === "confirm") {
@@ -391,7 +385,7 @@ export class TicketControlService {
       }
     }
 
-    const freeText = originConvId === undefined && !p.internalResume && !p.decisionOptionId && text === p.text;
+    const freeText = originConvId === undefined && !p.systemFollowUp && !p.internalResume && !p.decisionOptionId && text === p.text;
     const src: TD.DispatchSourceContext = memberSource ?? (originConvId !== undefined
       ? await d.ports.ticketDispatch.agentDispatchSource(originConvId, p.originToolTaskId, ctx, undefined, norm)
       : freeText && !t.memberExecution ? { intent: AR.extractAgentDispatchIntent(text, cfg.roles, d.envManager.listEnvs(), cfg.externalClients) } : {});
@@ -446,6 +440,7 @@ export class TicketControlService {
     const prepared = d.uploads.buildMultimodalContent(`【主控补充引导】\n${modelPrompt}`, p.attachments);
     const attIds = resolvedAtts.map((i) => i.record.id);
     type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string; settledUiCard?: P.UiCardSnapshot };
+    let retiring: RetiredAssignment[] = [];
     const res = await d.harness.commit<SteerOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const live = S.ownRecordValue(st.tickets, eff.ticketId);
@@ -510,6 +505,17 @@ export class TicketControlService {
         return noop();
       }
       if (alreadyActive) return noop();
+      if ((freeText || memberSource?.input) && !p.systemFollowUp && !reviewRequestId && !p.internalResume && !p.decisionOptionId &&
+          !p.onWorkspaceResponse && !live.waiting?.requestId && !live.waiting?.cardId && !live.waiting?.waitToken) {
+        // Only retain a correction attributable to this chat. A model's
+        // steer text or a different supervisor's private turn is not a quote.
+        const entry = memberSource?.input;
+        const correction = freeText && live.memberExecution?.scope === "private" ? prompt :
+          entry && KuloUserEntry.is(entry) && !entry.data.workspaceAnswer && originConvId === live.originConversationId &&
+          entry.conversationId === originConvId && !chatRoutingData(entry).requestId?.startsWith("kulo:")
+            ? chatRoutingData(entry).text : undefined;
+        retiring = await amendExecution(tx, st, live, correction && this.#redact(correction));
+      }
       if (freeText && !reviewRequestId && live.status === "ready") live.requestedReplyEpoch = live.runEpoch + 1;
       if (replyTo) await tx.appendEntry(workerConv.id, userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, { createdAt: Date.now() }, replyTo));
       live.resumePrompt = [live.resumePrompt, `[Follow-Up / Resume Instructions]\n${modelPrompt}`].filter(Boolean).join("\n\n");
@@ -535,7 +541,11 @@ export class TicketControlService {
       return compact({ card: this.#card(live), created, injected: false, settledUiCard });
     }, ctx);
 
-    if (deferredConfResolution?.clearHandoff) d.ports.computer.clearHandoff(p.ticketId);
+    for (const {ticket, ...stop} of retiring) {
+      await TS.finalizeTicketStop(this.finalizeTicketStopDeps(), {
+        ...stop, ticket, ticketId: ticket.id, reason: stop.stoppedReason, snapshot: snap,
+      }, ctx);
+    }
     if (res.settledUiCard) await d.uiCards.notifyCardChanged(res.settledUiCard);
 
     d.uploads.bindAttachments(p.attachments, `conversation:${Number(workerConv.id)}`, p.principalId);
@@ -583,8 +593,8 @@ export class TicketControlService {
   finalizeTicketStopDeps(): TS.FinalizeTicketStopDeps {
     const d = this.#d;
     return {
+      memberWake: {workerTask: d.ports.workerTicketTask, online: t => this.#online(t)},
       harness: d.harness, actionConfirmations: d.actionConfirmations, uiCards: d.uiCards, getRoles: () => d.liveSettings.get().roles,
-      clearComputerHandoff: (id) => { d.ports.computer.clearHandoff(id); },
       cancelConnectionRequests: (id) => { d.connectionManager.cancelRequests(id); },
       stopChildTicket: (cid, r, c) => d.delivery.queueTicket(cid, () => this.#stopTicket(cid, r, c, undefined, undefined)),
       stopMediaJobs: async (id) => {
@@ -711,7 +721,7 @@ export class TicketControlService {
       ctx,
     );
     const stopped = S.ownRecordValue((await this.#snap(ctx))?.tickets, ticketId);
-    if (stopped) {
+    if (stopped && stopped.executionRoute?.kind !== "assignment") {
       void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, stopped, "ticket_stopped", { detail: reason?.trim() || stopped.stoppedReason }, ctx).catch(() => {});
       if (stopped.status === "stopped") return { ...this.#card(stopped), stoppedReason: reason?.trim() };
     }
@@ -719,7 +729,7 @@ export class TicketControlService {
   }
 
   #resumeWorkspace(t: Readonly<P.TicketRecord>) {
-    if (t.memberExecution && t.memberExecution.scope !== "private" && t.originTopicId && t.originConversationId) {
+    if (t.executionRoute?.kind !== "assignment" && t.memberExecution && t.memberExecution.scope !== "private" && t.originTopicId && t.originConversationId) {
       this.#d.ports.onWorkspaceTaskEnded?.(t.originTopicId, t.originConversationId);
     }
   }

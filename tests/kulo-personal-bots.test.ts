@@ -402,7 +402,7 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     };
     expect(bot.accountId).toBe("grok-bot");
     expect(guide.wakeupPrompt).toContain("Webhook");
-    expect(guide.wakeupPrompt).toContain("whsec_");
+    expect(guide.wakeupPrompt).toContain("POST URL");
     expect(guide.wakeupPrompt).not.toContain("每 5 分钟");
 
     const rawKey = randomBytes(32);
@@ -538,6 +538,80 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     });
     expect(fixSecret.status).toBe(200);
     expect(((await fixSecret.json()) as { lastPushError?: string }).lastPushError).toBeUndefined();
+
+    // Grok Bot official Cursor/Automations Webhook (`Authorization: Bearer <key>`):
+    // works both when pasting raw Key (`crsr_...`) and when pasting the full Header (`Authorization: Bearer crsr_...`)
+    const bearerHits: Array<{ headers: http.IncomingHttpHeaders; body: string }> = [];
+    const expectedBearer = "crsr_grok_automation_token_123456";
+    const bearerServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.headers["authorization"] !== `Bearer ${expectedBearer}`) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        bearerHits.push({ headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => bearerServer.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => new Promise<void>((resolve) => bearerServer.close(() => resolve())));
+    const bearerUrl = `http://127.0.0.1:${(bearerServer.address() as AddressInfo).port}/automations/webhook/test`;
+
+    // Reject CR/LF header injection and empty Bearer/Authorization header
+    for (const badSecret of ["Authorization: Bearer bad\r\nX-Injected: 1", "Authorization:", "Bearer   "]) {
+      const badRes = await fetch(`${base}/api/remote-agents/bots/grok-bot`, {
+        method: "PATCH",
+        headers: ownerHeaders,
+        body: JSON.stringify({ webhookUrl: bearerUrl, webhookSecret: badSecret }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 1) Raw Key (`密钥`)
+    const saveRawKey = await fetch(`${base}/api/remote-agents/bots/grok-bot`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ webhookUrl: bearerUrl, webhookSecret: expectedBearer }),
+    });
+    expect(saveRawKey.status).toBe(200);
+    expect(await saveRawKey.text()).not.toContain(expectedBearer);
+    expect((await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ text: "Bearer raw key test" }),
+    })).status).toBe(200);
+    const bearerDeadline1 = Date.now() + 3_000;
+    while (Date.now() < bearerDeadline1 && bearerHits.length < 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(bearerHits).toHaveLength(1);
+    expect(bearerHits[0]!.headers["authorization"]).toBe(`Bearer ${expectedBearer}`);
+    expect(bearerHits[0]!.headers["webhook-signature"]).toBeUndefined();
+
+    // 2) Full Header (`标头`: `Authorization: Bearer <key>`) — no duplicate Bearer prefix
+    const saveHeader = await fetch(`${base}/api/remote-agents/bots/grok-bot`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ webhookUrl: bearerUrl, webhookSecret: `Authorization: Bearer ${expectedBearer}` }),
+    });
+    expect(saveHeader.status).toBe(200);
+    expect(await saveHeader.text()).not.toContain(expectedBearer);
+    expect((await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ text: "Bearer header line test" }),
+    })).status).toBe(200);
+    const bearerDeadline2 = Date.now() + 3_000;
+    while (Date.now() < bearerDeadline2 && bearerHits.length < 2) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(bearerHits).toHaveLength(2);
+    expect(bearerHits[1]!.headers["authorization"]).toBe(`Bearer ${expectedBearer}`);
+    expect(bearerHits[1]!.headers["webhook-signature"]).toBeUndefined();
   });
 
   it("supports multiple named Personal Bots, SEP-3415 MCP Events, outbound webhooks, ack_messages, and wait_for_message wakeup", async () => {

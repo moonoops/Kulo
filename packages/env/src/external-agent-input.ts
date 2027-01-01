@@ -42,7 +42,7 @@ export function inputHandlers(
       if (live.perms.has(id)) throw new Error("Duplicate permission");
       if (run.kind === "antigravity" && mcp?.server.name === TASK_MCP_SERVER_NAME) {
         const call = verifiedMcpRequest(TASK_MCP_SERVER_NAME, title, choices, _toolName, detail);
-        if (call && mcp.localCorrection(call.name, call.args)) return call.id;
+        if (call && (mcp.localCorrection(call.name, call.args) || mcp.grantedTaskCall(call.name, call.args))) return call.id;
       }
       return new Promise<string>((resolve) => {
         const file = detail?.verifiedReadPath, identity = readIdentity(executionRoot, file);

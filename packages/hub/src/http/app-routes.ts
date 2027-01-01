@@ -13,7 +13,6 @@ import { ModelConfigurationError } from "../model-configuration.js";
 import { assertProjectDataPolicy, ProjectError } from "../projects.js";
 import { SideQuestionError } from "../side-questions.js";
 import { SkillError } from "../skills.js";
-import { assertTicketOperationInTx } from "../ticket-review.js";
 import { UiCardError } from "../ui-cards.js";
 import { hasPersonalAccess, isDesktopOwnerAuth } from "./authority.js";
 import { parseCheckpointCommand, workspaceCheckpoints } from "../workspace-checkpoints.js";
@@ -363,12 +362,12 @@ const router = createHubRouter<Ctx>([
       "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox",
     }, bytes);
   }],
-  ["POST", "/api/tickets/:id/computer-handoff", async (c) => {
-    const action = c.body.action === "done" || c.body.action === "cancel" ? c.body.action : undefined;
-    if (!action) return jsonResponse(400, { error: "无效的人工接管操作。" });
-    await c.hub.harness.commit((tx) => assertTicketOperationInTx(tx, pid(c)), BG);
-    return c.hub.resolveComputerHandoff(pid(c), action, typeof c.body.note === "string" ? c.body.note.slice(0, 1000) : undefined);
-  }, { json: "obj" }],
+  ["POST", "/api/computer-surfaces/:id/complete-user-request", (c) => c.hub.completeComputerUserRequest(
+    pid(c), reqStr(c.body.topicId, () => projErr("invalid_topic", "会话标识无效。"), 256),
+  ), { keys: ["topicId"], err: () => projErr("invalid_surface_request", "请求参数无效。") }],
+  ["POST", "/api/computer-surfaces/:id/close", (c) => c.hub.closeComputerSurface(
+    pid(c), reqStr(c.body.topicId, () => projErr("invalid_topic", "会话标识无效。"), 256),
+  ), { keys: ["topicId"], err: () => projErr("invalid_surface_request", "请求参数无效。") }],
   ["POST", "/api/tickets/:id/retry", async (c) => ({ ticket: await c.hub.retryTicket(pid(c)) })],
   ["GET", "/api/conversations/search", (c) => c.hub.searchConversations(
     compact({

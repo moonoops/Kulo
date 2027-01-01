@@ -5,9 +5,10 @@ import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
 import remarkGfm from "remark-gfm";
-import { AssetImage, safeContentUrl, type PreviewableImage } from "./features/chat/asset-preview";
+import { AssetImage, FileMessage, safeContentUrl, type PreviewableImage } from "./features/chat/asset-preview";
 import { indexMessageSources, remarkSourceCitations, safeSourceUrl, shouldRenderCitationPill, type IndexedWebSource } from "./features/chat/citation-sources";
 import { MemorySourceCitation } from "./features/chat/memory-source";
+import { inlineMarkdown, markdownMode } from "./features/chat/markdown-document";
 import { CodeBlock } from "./features/chat/code-block";
 import { streamingProse } from "./features/chat/streaming-prose";
 import { translate as tr, useI18n } from "./kulo-i18n";
@@ -109,8 +110,8 @@ const MemoChunk = memo(({ text, remarkPlugins, components }: {
   text: string; remarkPlugins: ComponentProps<typeof Markdown>["remarkPlugins"]; components: Components;
 }) => <Markdown skipHtml remarkPlugins={remarkPlugins} urlTransform={markdownUrlTransform} components={components}>{text}</Markdown>);
 
-export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highlightedSourceUrl, onHighlightSource, onPreviewImage, streaming = false, animateStream = false }: {
-  text: string; sources?: readonly WebSource[]; highlightedSourceUrl?: string;
+export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highlightedSourceUrl, onHighlightSource, onPreviewImage, documentBlocks = false, streaming = false, animateStream = false }: {
+  text: string; documentBlocks?: boolean; sources?: readonly WebSource[]; highlightedSourceUrl?: string;
   onHighlightSource?: (url?: string) => void; onPreviewImage?: (image: PreviewableImage) => void; streaming?: boolean; animateStream?: boolean;
 }) {
   const { language } = useI18n();
@@ -123,7 +124,10 @@ export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highligh
       const code = node?.children.find((c) => c.type === "element" && c.tagName === "code");
       if (!code || code.type !== "element") return <pre>{children}</pre>;
       const lang = (Array.isArray(code.properties.className) ? code.properties.className : []).map(String).find((n) => n.startsWith("language-"))?.slice(9);
-      return <CodeBlock code={code.children.map((c) => (c.type === "text" ? c.value : "")).join("").replace(/\n$/, "")} language={lang} />;
+      const value = code.children.map((c) => (c.type === "text" ? c.value : "")).join("").replace(/\n$/, "");
+      const mode = documentBlocks && markdownMode(lang);
+      return mode ? <FileMessage asset={inlineMarkdown(value, mode)} markdownOptions={{ sources, onHighlightSource, onPreviewImage }} />
+        : <CodeBlock code={value} language={lang} />;
     },
     code: ({ children }) => <code className="kulo-chat-inline-code">{children}</code>,
     a: ({ href, children, node, ...rest }) => {
@@ -147,7 +151,7 @@ export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highligh
       return <blockquote className={/🧠/.test(content) ? "kulo-chat-memory-callout" : undefined}>{children}</blockquote>;
     },
     input: ({ checked }) => <span className="kulo-chat-task-mark" role="img" aria-label={checked ? tr("已完成", "Complete") : tr("未完成", "Incomplete")}>{checked ? "☑" : "☐"}</span>,
-  }), [onPreviewImage, language, sourceMap, animateStream]);
+  }), [onPreviewImage, language, sourceMap, animateStream, documentBlocks, sources, onHighlightSource]);
 
   const blocks = useMemo(() => (streaming ? (splitStreamingMarkdownBlocks(text) ?? [text]) : null), [streaming, text]);
   if (!text) return null;

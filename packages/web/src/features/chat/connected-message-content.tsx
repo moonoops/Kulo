@@ -12,10 +12,12 @@ import { KuloMarkdown } from "../../kulo-markdown";
 import { useAbortableResource } from "../../lib/async-hooks";
 import { McpAppFrame } from "../genui/mcp-app-frame";
 import { deviceApi } from "../settings/device-api";
-import { AssetImageGallery, type PreviewableImage } from "./asset-preview";
+import { AssetImageGallery, FileMessage, type PreviewableImage } from "./asset-preview";
 import { BubbleTime } from "./bubble-meta";
 import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import { CodeBlock } from "./code-block";
+import { filePreviewKind } from "./file-actions";
+import { inlineMarkdown, isStandaloneMarkdown, markdownMode } from "./markdown-document";
 import { MemberEffortMenu } from "./effort-menu";
 import { MediaMessage } from "./media-message";
 import { formatMessageTime, MessageActions, MessageReply, type WrapBubble } from "./message-actions";
@@ -176,6 +178,8 @@ export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage,
   const rows = snap.scope === scope ? snap.rows : toRows(false);
   const inlineTime = !sources && item.sourceDeviceKind !== "watchos" && bubbleTime;
 
+  const hasMarkdownFile = groups.some(g => g.parts.some(p => p.type === "file" && (!p.asset || filePreviewKind(p.asset) === "markdown")));
+  const markdownOptions = { sources, highlightedSourceUrl, onHighlightSource: sources ? setHighlightedSourceUrl : undefined, onPreviewImage };
   const renderPart = (group: ContentGroup) => {
     const part = group.parts[0]!;
     if (part.type === "markdown") {
@@ -185,9 +189,13 @@ export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage,
             ? <MentionedText text={part.text} mentions={item.workspaceMentions} readOnly={readOnly} /> : part.text}{group === groups.at(-1) && inlineTime}
         </div>
       );
-      return <KuloMarkdown text={part.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />;
+      return <KuloMarkdown text={part.text} documentBlocks={item.role === "assistant"} {...markdownOptions} />;
     }
-    if (part.type === "code") return <CodeBlock code={part.code} language={part.language} fileName={part.fileName} />;
+    if (part.type === "code") {
+      const mode = item.role === "assistant" && markdownMode(part.language, part.fileName);
+      return mode ? <FileMessage asset={inlineMarkdown(part.code, mode, part.fileName)} markdownOptions={markdownOptions} />
+        : <CodeBlock code={part.code} language={part.language} fileName={part.fileName} />;
+    }
     if (part.type === "ui") return renderUiPart ? renderUiPart(part) : <KuloMarkdown text={part.fallbackText} sources={sources} onPreviewImage={onPreviewImage} />;
     if (part.type === "mcp-app") return renderMcpAppPart ? renderMcpAppPart(part) : <KuloMarkdown text={part.fallbackText} sources={sources} onPreviewImage={onPreviewImage} />;
     if (part.type === "device-invitation") return item.role === "assistant" && renderDeviceInvitation ? renderDeviceInvitation(part) : <span>{messagePartFallback(part)}</span>;
@@ -202,6 +210,12 @@ export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage,
   const renderGroup = (group: ContentGroup) => {
     const part = group.parts[0]!;
     const lastGroup = group === groups.at(-1);
+    if (item.role === "assistant" && part.type === "markdown" && !hasMarkdownFile && isStandaloneMarkdown(part.text)) {
+      return renderBlock(<>
+        {group === groups[0] && !item.replyTo && bubbleSender}
+        <FileMessage asset={inlineMarkdown(part.text, "preview")} markdownOptions={markdownOptions} />
+      </>, part.text, lastGroup);
+    }
     if (!bubbleMode || item.role !== "assistant" || part.type !== "markdown") {
       return renderBlock(renderPart(group), group.parts.map(messagePartFallback).filter(Boolean).join("\n\n"), lastGroup);
     }
@@ -214,7 +228,7 @@ export function MessageContent({ item, readOnly, workspaceGroup, onPreviewImage,
           const content = (
             <div className={seg.kind === "prose" ? "kulo-assistant-bubble" : "kulo-chat-breakout"}>
               {group === groups[0] && idx === 0 && !item.replyTo && bubbleSender}
-              <KuloMarkdown text={seg.text} sources={sources} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={sources ? setHighlightedSourceUrl : undefined} onPreviewImage={onPreviewImage} />
+              <KuloMarkdown text={seg.text} documentBlocks={item.role === "assistant"} {...markdownOptions} />
               {last && seg.kind === "prose" && inlineTime}
             </div>
           );

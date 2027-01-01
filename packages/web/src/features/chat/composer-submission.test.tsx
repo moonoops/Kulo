@@ -351,6 +351,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     await h.setMessages(interrupted.slice(1));
     expect(offered()).toBe(false);
     for (const meta of [target, { ...target, retryable: 1 }, { ...target, retryable: true, failureTaskId: "9" },
+      { ...target, retryable: true, path: "acp" }, { ...target, retryable: true, failureReason: "main_brain_partial" },
       { ...target, retryable: true, sourceMessageId: 14 }, { ...target, retryable: true, failureTaskId: 1.5 }]) {
       await h.setMessages(interrupted.map(item => item.role === "system_note" ? { ...item, meta } : item));
       expect(offered()).toBe(false);

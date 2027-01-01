@@ -34,7 +34,6 @@ import {
 } from "../packages/hub/src/prompts/external-agent.js";
 import type { SettingsAssistantState } from "../packages/hub/src/settings-doc.js";
 import { resolveSurfaceTools, type ToolSurfaceRuntimeState } from "../packages/hub/src/tool-surface.js";
-import { createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
 import { makeRolePreset } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, textTurn } from "./helpers/hub-harness.js";
@@ -75,9 +74,9 @@ const RK = "memory-router-test-00000000000000001";
 const WK = "memory-worker-test-00000000000000001";
 const T42 = "T-0042";
 const S42 = "T-0042:S-01";
-const KH = "kulo_computer_handoff";
 const KR = "kulo_connection_request";
 const KB = "kulo_browser";
+const KD = "kulo_desktop";
 const KA = "kulo_host_action";
 const CLUSTER = { version: 1 as const, hubId: "hub", primaryNodeId: "p", preferredPrimaryNodeId: "p", epoch: 1, updatedAt: 1, hubs: [] };
 type HubReg = Extract<HubToEnvControlMessage, { type: "hub.registered" }>;
@@ -478,21 +477,16 @@ describe("worker & subagent templates", () => {
     });
     eq([noCollabCaps.suppressedReasons.kulo_collab_call, noCollabCaps.suppressedReasons.kulo_connections], ["collab_disabled", "no_connections"]);
 
-    const mockTools = [KB, KH, "kulo_connections", KR].map((name) => ({ name, deferred: true })) as never;
+    const mockTools = [KB, KD, "kulo_connections", KR].map((name) => ({ name, deferred: true })) as never;
     const baseSurf: Omit<ToolSurfaceRuntimeState, "audience" | "readOnly"> = {
       memoryEnabled: false, sharedMemoryEnabled: false, ttsEnabled: false, webSearchAvailable: false,
       customizationEnabled: false, deviceInviteAvailable: false, computerUseBrowserEnabled: true, computerUseDesktopEnabled: false, allowSubagents: true,
     };
     const hasPair = (audience: ToolSurfaceRuntimeState["audience"], readOnly: boolean) => {
       const ns = resolveSurfaceTools(mockTools, { ...baseSurf, computerUseDesktopEnabled: true, allowSubagents: false, audience, readOnly }).map((t) => t.name);
-      return [ns.includes(KH), ns.includes(KR)];
+      return [ns.includes(KB), ns.includes(KR)];
     };
-    eq([hasPair("computer-worker", false), hasPair("computer-worker", true), hasPair("computer-subagent", false)], [[true, true], [false, true], [false, false]]);
-
-    const reqHandoff = vi.fn(cuHandoff);
-    const subScope: ComputerUseScope = { ticketId: T42, conversationId: 99, runEpoch: 1, envId: "local", readOnly: false, isSubagent: true, assertActive: async () => {} };
-    const hTool = createComputerUseTools({ scope: async () => subScope, execute: cuExec, requestHandoff: reqHandoff }).find((t) => t.name === KH)!;
-    eq([(await hTool.execute({ target: "browser", reason: "login" }, { callId: "c1" } as never, BG)).isError, reqHandoff.mock.calls.length], [true, 0]);
+    eq([hasPair("computer-worker", false), hasPair("computer-worker", true), hasPair("computer-subagent", false)], [[true, true], [true, true], [true, false]]);
 
     const ctrl = Object.fromEntries(["list", "describe", "request", "decide", "grant", "use"].map((k) => [k, vi.fn()])) as unknown as ConnectionToolController;
     const reqTool = createConnectionTools(ctrl, "worker").find((t) => t.name === KR)!;

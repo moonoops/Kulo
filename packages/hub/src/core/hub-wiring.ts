@@ -21,7 +21,7 @@ import { ExternalAgentQuotaService } from "../external-agent-quotas.js";
 import { ExternalClientAdminService } from "../external-agent-quotas.js";
 import type { createHubAppleHealthService } from "../health-wiring.js";
 import { HubChatPipeline } from "../hub-chat-pipeline.js";
-import type { HubComputerController } from "../hub-computer-controller.js";
+import type { HubComputerControl } from "../computer/computer-wiring.js";
 import { getTelegramStatus } from "../push-telegram-status.js";
 import { connectionPermitted, privateConnectionChat } from "../connection-access.js";
 import { HubConnectionsBridge } from "../hub-connections-bridge.js";
@@ -64,6 +64,7 @@ import { isSilentRecoveryFailure } from "../task-recovery.js";
 import { TicketBoardProjection } from "../ticket-inspection.js";
 import { TicketControlService } from "../ticket-control-service.js";
 import { TicketDispatchService } from "../ticket-dispatch-service.js";
+import { isOnlineTicket } from "../ticket-dispatch.js";
 import { TicketExternalRuntime } from "../ticket-reconciler.js";
 import { TicketInspectionService } from "../ticket-inspection.js";
 import { TicketQuotaResumeService } from "../ticket-quota-pause.js";
@@ -87,7 +88,7 @@ import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstra
 import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
 import { customizationToolsHost, handleExternalAgentPermission } from "./hub-confirmations.js";
 import {
-  resolveHubOrchestratorTargetEnvId, type HubEventListener, type HubExtensionsBundle,
+  type HubEventListener, type HubExtensionsBundle,
 } from "./hub-extensions.js";
 import type { ClusterDirtyKind, HubServiceRegistry } from "./hub-kernel.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
@@ -103,7 +104,7 @@ export interface HubInternals {
   bootWasFailover: boolean; kuloScrubDigest?: string; memScrubDigest?: string; hasCustomStorage: boolean;
   activeRootConversation: Conversation; listeners: Set<HubEventListener>; inlineWaiters: InlineDispatchWaiters;
   ticketBoard: TicketBoardProjection; externalTelemetry: ExternalTelemetryCache; delivery: HubDeliveryCoordinator;
-  turnContext: TurnContextReader; computer: HubComputerController;
+  turnContext: TurnContextReader; computer: HubComputerControl;
   voiceTranscriptions: Map<string, Promise<P.ChatAttachment>>;
   lanHttpEndpointProvider?: () => { lanReachable: boolean; port: number } | undefined;
   customizationService?: Promise<KuloCustomizationService>; customizationInstance?: KuloCustomizationService;
@@ -504,7 +505,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       projectTopicLiveState: (val, cid, conv) => chat.inbox.overlay(cid, chat.members.overlay(cid, projection.projectTopicLiveState(val, cid, conv))),
     },
     cleanup: {
-      closeOrchestratorBrowserSession: (tid) => computer.closeOrchestratorBrowserSession(tid),
+      closeOrchestratorBrowserSession: (tid) => computer.closeTopic(tid),
       discardTicketStagedWorkspace: (tk) => stagedApply.discardTicketStagedWorkspace(tk),
       onParticipantsChanged: ctx => chat.members.reconcile(ctx),
       onTopicDeleted: async (tid, cid, ctx) => {
@@ -558,7 +559,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const hostActions = new HubHostActions({ ...core, steerTicket: steer, onAcpMainBrainRelay: acpRelay });
   const stagedApply = new TicketStagedApplyService({ ...core, workerTicketTask: ext.workerTicketTask });
   const remoteAgents = createHubRemoteAgentsService({
-    harness, connectionManager: cm, uploads, providerManager: pm,
+    harness, stateDir: config.stateDir, connectionManager: cm, uploads, providerManager: pm,
+    memberWake: {workerTask: ext.workerTicketTask, online: t => isOnlineTicket(em, t)},
     hubId: () => _rt.androidHubId || config.localEnvId || "kulo-hub",
     broadcastTickets: (ctx) => rt._broadcastTickets(ctx),
     resumeIfNotRecovering: () => runtimeGates.resumeIfNotRecovering(),
@@ -573,7 +575,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const ticketDispatch = new TicketDispatchService({
     materialSelector: p.materialSelector,
     ...core, getRootConversation: () => _rt.activeRootConversation, inlineDispatchWaitMs: config.inlineDispatchWaitMs ?? 0,
-    computerTransfer: computer,
     workerOps: {
       workerTicketTask: ext.workerTicketTask,
       discardTicketStagedWorkspace: (tk) => stagedApply.discardTicketStagedWorkspace(tk),
@@ -587,11 +588,23 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     onAcpMainBrainRelay: acpRelay,
   });
   computer.attachRuntime({
-    ...core, getRootConversationId: rootId, capabilities, mediaDelivery, steerTicket: steer,
-    resolveOrchestratorTargetEnvId: (cid, tid, ctx) => resolveHubOrchestratorTargetEnvId(rt, cid, tid, ctx),
+    ...core, capabilities, mediaDelivery, steerTicket: steer,
+    resolveChatTurnSource: async (cid, tid, ctx) => {
+      const st = await harness.snapshot(KuloStateDoc, ctx);
+      const topicId = st?.conversationToTopic?.[String(cid)] ?? "root";
+      const topic = st?.topics?.[topicId];
+      if (!topic || topic.deletedAt) throw new Error("会话已删除。");
+      const turn = await turnContext.deviceContext(cid, ctx, tid, topic);
+      const r0 = turn.routings[0];
+      const devId = r0?.sourceDeviceId;
+      const source = devId
+        ? { deviceId: devId, name: em.getEnvDescriptor(devId)?.name ?? devId, kind: r0?.sourceKind ?? "computer" as const }
+        : undefined;
+      return { topicId, source };
+    },
     reconfigureConversations: (ctx) => rt._reconfigureAllConversations(ctx),
-    stopTicket: (tid, r, ctx, cid) => rt.stopTicket(tid, r, ctx, cid),
     onAcpMainBrainRelay: acpRelay,
+    onComputerSurfacesChanged: (tid, surfaces) => emit((l) => l.onComputerSurfaces?.(tid, surfaces)),
   });
   const mainArchive: MainConversationArchiveService = new MainConversationArchiveService({
     ...core, topics, voiceCalls, contextGuard, memoryRuntime: mr,
@@ -602,7 +615,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     hooks: {
       getAgentName: () => live().presentation.agentName,
       isLongTermMemoryActive: () => bm.isEffectiveActive(),
-      closeOrchestratorBrowserSessionByConversation: (cid) => computer.closeOrchestratorBrowserSessionByConversation(cid),
+      closeOrchestratorBrowserSessionByConversation: (cid) => computer.closeByConversation(cid),
       onActiveRootChanged: (conv) => { _rt.activeRootConversation = conv; },
       broadcastTicketsAndBoards: (ctx) => rt._broadcastTickets(ctx),
     },
@@ -643,7 +656,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     stateDir: config.stateDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
     memoryRuntime: mr, personality, skills, search, uploads, uiCards,
     proposeSkill: (cid, input) => settingsAssistant.proposeMainSkillChange(cid, input),
-    voice, mediaJobs, appleHealth, connectionsBridge, mediaDelivery, getAndroidHubId: () => _rt.androidHubId, redact,
+    voice, mediaJobs, appleHealth, connectionsBridge, mediaDelivery, getAndroidHubId: () => _rt.androidHubId, redact, knownSecrets: () => cm.knownSecrets,
     prepareDeviceAlert: input => _rt.quietDelivery.prepareDeviceAlert(input),
     canNotify: () => _rt.quietDelivery.canAlert(), permitsAlert: () => _rt.quietDelivery.allowsLocal(),
   });
@@ -653,6 +666,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getSettingsView: settingsView, emitSettings: (v) => rt._emitSettings(v),
   });
   const externalRuntime = new TicketExternalRuntime({
+    execution: (t, name, args, id, ctx, bytes) => ticketDispatch.executionAction(t, name, args, id, bm.isSharedEffectiveActive(), ctx, bytes),
     service: (t, args) => _rt.specialists.requests.call({
       conversationId: t.workerConversationId, ticket: { id: t.id, runEpoch: t.runEpoch },
     }, args),
@@ -683,6 +697,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     memory: { builtinMemory: bm, getForgottenTerms: (pid, source) => personality.getForgottenTerms(pid, source) },
     history,
     capabilities: capAssembly.mainBrainCapabilities,
+    listComputerSurfaces: (tid) => computer.registry.listViews(tid),
     getPreferences: (pid, query) => preferenceMarkdown({ harness, memory: bm, redact }, { projectId: pid }, query),
     getLivingSummary: pid => capAssembly.livingSummary.readForScope({ scope: "main", projectId: pid }),
     updateLivingSummary: async (inp) => {

@@ -45,16 +45,35 @@ it("refuses absent, invalid and too-new state before a writer runs and preserves
     const marker = (dir: string) => join(dir, "hub/state-version.json");
     await stage(dir => {
       fs.mkdirSync(join(dir, "hub"));
-      fs.writeFileSync(marker(dir), JSON.stringify({ version: 3, preparedAt: 1 }));
+      fs.writeFileSync(marker(dir), JSON.stringify({ version: 4, preparedAt: 1 }));
     });
     for (const kind of ["absent", "invalid", "newer"]) {
       await expect(stage(dir => {
         if (kind === "absent") fs.unlinkSync(marker(dir));
         if (kind === "invalid") fs.writeFileSync(marker(dir), "{}");
-        checkMigrationMarker(api, dir, 2);
+        checkMigrationMarker(api, dir, 3);
       })).rejects.toThrow(kind);
     }
-    await stage(dir => checkMigrationMarker(api, dir, 3));
+    await stage(dir => checkMigrationMarker(api, dir, 4));
+  });
+});
+
+it("reads the recognized v2 and v3 backup markers on a v4 host without granting an old writer access to v4", async () => {
+  await withMigrationCopies(async ({ begin }: Workspace) => {
+    await begin()(profile => {
+      const state = join(profile, "hub"), file = join(state, "state-version.json");
+      fs.mkdirSync(state);
+      for (const version of [2, 3, 4]) {
+        const marker = { version, preparedAt: 1, backupFile: `backups/kulo-before-state-v${version}.sqlite` };
+        fs.writeFileSync(file, JSON.stringify(marker));
+        expect(readStateMarker(state, 4)).toEqual({ kind: "present", marker });
+        if (version === 4) expect(readStateMarker(state, 3)).toEqual({ kind: "newer", version });
+      }
+      for (const backupFile of ["backups/kulo-before-state-v5.sqlite", "../kulo-before-state-v3.sqlite", "backups/kulo-before-state-v03.sqlite"]) {
+        fs.writeFileSync(file, JSON.stringify({ version: 4, preparedAt: 1, backupFile }));
+        expect(readStateMarker(state, 4).kind).toBe("invalid");
+      }
+    });
   });
 });
 

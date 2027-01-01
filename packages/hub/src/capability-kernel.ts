@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { SharedBrowserPool } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
+import { ComputerServiceError } from "./computer/computer-service.js";
 import { compact, isRecord } from "./core/validation.js";
 import type { DeviceAlertPermit, PrepareDeviceAlert } from "./device-alert.js";
 import type { KuloSearch } from "./search.js";
@@ -37,23 +37,18 @@ export interface CapabilityCallContext {
   reportReview?: { requestId: string; assistant: P.TopicAssistant };
   scope?: "main" | "worker"; conversationId?: number; workerConversationId?: number; topicId?: string; ticketId?: string;
   taskId?: string; runId?: string; runEpoch?: number; envId?: string; projectId?: string;
+  source?: { deviceId?: string; name?: string; kind?: P.DeviceClientKind };
   readOnly?: boolean; ownerId?: string; audience?: P.SkillAudience; androidDeviceIds?: readonly string[];
   androidCalls?: AndroidCalls; assertScope?: () => Promise<void>;
-  executionMode?: P.ExecutionTrustMode; signal?: AbortSignal; callId?: string; desktopSessionId?: string;
-  browserSessionId?: string;
+  executionMode?: P.ExecutionTrustMode; workerFrozenMode?: P.ExecutionTrustMode;
+  signal?: AbortSignal; callId?: string;
   skillRuntime?: SkillRuntimeContext;
   scopedChat?: boolean;
   supportsImages?: boolean;
+  inlineTextBytes?: number;
 }
-export interface CapabilityHandoffCardInput {
-  ctx: CapabilityCallContext; target: P.ComputerUseTool; profileRef?: string;
-  cardId: string; resumeToken: string; reason: string; url?: string; app?: string;
-}
-export interface CapabilityHandoffCardResult { requestId?: string; cardId?: string; expiresAt?: number }
-export interface DesktopComputerUsePort {
-  execute(envId: string, request: P.ComputerUseRequest, signal?: AbortSignal, ctx?: CapabilityCallContext): Promise<P.ComputerUseResult>;
-  isEnabled?: () => boolean; defaultEnvId?: () => string | undefined;
-  onHandoff?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
+export interface ComputerCapabilityPort {
+  execute(tool: P.ComputerUseTool, args: Record<string, unknown>, ctx: CapabilityCallContext): Promise<unknown>;
 }
 export interface AndroidCapabilityPort {
   hubId(): string;
@@ -94,10 +89,7 @@ export interface LivingSummaryReadInput {
   projectId?: string; ticketId?: string; conversationId?: number;
 }
 export interface CapabilityKernelDeps {
-  browserPool?: SharedBrowserPool; isBrowserEnabled?: () => boolean;
-  resolveBrowserPool?: (ctx: CapabilityCallContext) => SharedBrowserPool;
-  onHandoffCard?: (input: CapabilityHandoffCardInput) => Promise<CapabilityHandoffCardResult | void> | CapabilityHandoffCardResult | void;
-  computerUse?: DesktopComputerUsePort; defaultEnvId?: () => string | undefined;
+  computer?: ComputerCapabilityPort;
   android?: AndroidCapabilityPort;
   skills?: Pick<KuloSkills, "snapshot" | "read">
     & Partial<Pick<KuloSkills, "catalog" | "resources" | "describe" | "manage" | "listProjectableSkillBundles">>;
@@ -142,12 +134,11 @@ const reqStr = (v: unknown, label: string): string => optStr(v) ?? fail("invalid
 const optNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const optStrArr = (v: unknown): string[] | undefined =>
   Array.isArray(v) && v.every((i) => typeof i === "string") ? [...v] : undefined;
-const toJson = <T>(v: T): unknown => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
+const toJson = <T>(v: T): unknown => {
+  if (P.isKuloMcpMultimodalResult(v)) return v;
+  return v === undefined ? null : JSON.parse(JSON.stringify(v));
+};
 const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-const ownerIdFor = (ctx: CapabilityCallContext) =>
-  ctx.ownerId?.trim() || (ctx.ticketId ? `ticket:${ctx.ticketId}` : `main:${ctx.conversationId ?? 0}`);
-export const resolveDesktopSessionId = (ctx: CapabilityCallContext) => ctx.desktopSessionId ??
-  `kulo-${sha(`${ctx.ticketId ?? `main:${ctx.conversationId ?? 0}`}:${ctx.conversationId ?? 0}:${ctx.runEpoch ?? 1}`).slice(0, 32)}`;
 
 export function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
   if (!isRecord(v)) fail("invalid_arguments", `${label}必须是 JSON 对象。`);
@@ -179,18 +170,6 @@ export function permitsBatchRead(ctx: CapabilityCallContext, name: string, enabl
     && allows("kulo_batch_read") && allows(name);
 }
 
-function normalizeBrowserSteps(raw: unknown): Array<Record<string, unknown>> | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  return raw.map((step) => {
-    if (!isRecord(step)) fail("invalid_arguments", "浏览器批处理步骤无效。");
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(step)) {
-      if (v !== undefined) out[k === "timeout_ms" && step.timeoutMs === undefined ? "timeoutMs" : k] = v;
-    }
-    return out;
-  });
-}
-
 function mergeAndroidArgs(action: P.AndroidAction, args: Record<string, unknown>): Record<string, unknown> {
   let detail: Record<string, unknown> = {};
   if (args.args_json !== undefined) {
@@ -205,114 +184,20 @@ function mergeAndroidArgs(action: P.AndroidAction, args: Record<string, unknown>
 
 /** Creates the unified Hub capability execution kernel shared across Main Brain and Workers. */
 export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKernel {
-  const triggerHandoff = async (
-    target: P.ComputerUseTool, ctx: CapabilityCallContext,
-    input: { reason: string; url?: string; app?: string; profileRef?: string; cardId?: string },
-  ) => {
-    const ownerId = ownerIdFor(ctx);
-    const pool = target === "browser" && !ctx.browserSessionId ? deps.resolveBrowserPool?.(ctx) ?? deps.browserPool : undefined;
-    // SharedBrowserPool.beginHandoff defaults profileRef to "default" as const, narrowing its inferred parameter type.
-    const handoff = target === "browser" && !ctx.browserSessionId
-      ? pool!.beginHandoff(ownerId, input.profileRef as "default" | undefined, compact({ reason: input.reason, url: input.url, cardId: input.cardId }))
-      : { status: "awaiting_user_handoff" as const, cardId: input.cardId ?? `handoff-${randomUUID().slice(0, 12)}`, resumeToken: randomUUID(), profileRef: input.profileRef };
-    const cb = target === "desktop" ? (deps.computerUse?.onHandoff ?? deps.onHandoffCard) : deps.onHandoffCard;
-    const cardMeta = await cb?.(compact({
-      ctx, target, profileRef: handoff.profileRef, cardId: handoff.cardId, resumeToken: handoff.resumeToken,
-      reason: input.reason, url: input.url, app: input.app,
-    }));
-    return toJson(compact({
-      status: handoff.status, target, handoffRequired: target === "browser" ? true : undefined, cardId: cardMeta?.cardId ?? handoff.cardId, requestId: cardMeta?.requestId,
-      resumeToken: handoff.resumeToken, profileRef: handoff.profileRef, expiresAt: cardMeta?.expiresAt,
-      reason: input.reason, url: input.url, app: input.app,
-    }));
+  const runComputer = async (tool: P.ComputerUseTool, ctx: CapabilityCallContext, rawArgs: Record<string, unknown>) => {
+    const port = reqPort(deps.computer, `${tool === "browser" ? "浏览器" : "桌面"}操控服务未启用。`);
+    const args = assertSafeObject(rawArgs, `${tool} args`);
+    try {
+      return toJson(await port.execute(tool, args, ctx));
+    } catch (err) {
+      if (err instanceof ComputerServiceError) fail(err.code, err.message);
+      throw err;
+    }
   };
 
   return {
-    async browser(ctx, rawArgs) {
-      if (deps.isBrowserEnabled && !deps.isBrowserEnabled()) fail("capability_disabled", "浏览器操控已关闭，请在设置中开启。");
-      if (ctx.skillRuntime && !ctx.skillRuntime.capabilities.includes("agent-browser")) fail("capability_disabled", "当前设备未授权浏览器操控。");
-      const args = assertSafeObject(rawArgs, "browser args"), action = reqStr(args.action, "action");
-      const ownerId = ownerIdFor(ctx), profileRef = optStr(args.profile_ref ?? args.profileRef);
-      const pool = () => {
-        if (ctx.browserSessionId) fail("capability_forbidden", "独立浏览器会话不能操作共享租约。");
-        return reqPort(deps.resolveBrowserPool?.(ctx) ?? deps.browserPool, "浏览器池未启用。");
-      };
-
-      if (action === "acquire") return toJson({ lease: pool().acquire(ownerId, profileRef) });
-      if (action === "release") return toJson({ released: pool().release(ownerId, profileRef), profileRef: profileRef ?? "default" });
-      if (action === "transfer") {
-        if (ctx.readOnly) fail("capability_readonly", "只读模式下禁止转移浏览器租约。");
-        return toJson({ lease: pool().transfer(optStr(args.from_owner_id ?? args.fromOwnerId) ?? ownerId, reqStr(args.to_owner_id ?? args.toOwnerId, "to_owner_id"), profileRef) });
-      }
-      if (action === "complete_handoff") {
-        if (ctx.readOnly) fail("capability_readonly", "只读模式下禁止完成人工接管。");
-        const outcome = isRecord(args.outcome) ? args.outcome : optStr(args.outcome);
-        return toJson({ lease: pool().completeHandoff(reqStr(args.resume_token ?? args.resumeToken, "resume_token"), outcome as never) });
-      }
-      const steps = action === "batch" ? normalizeBrowserSteps(args.steps) : undefined;
-      if (ctx.readOnly && !P.isReadOnlyComputerAction("browser", action)) {
-        if (action !== "batch" || !steps?.length || !P.isBrowserBatchReadOnly(steps as P.BrowserBatchStep[])) {
-          fail("capability_readonly", "当前角色只读，禁止修改浏览器状态。");
-        }
-      }
-      if (action === "handoff") {
-        return triggerHandoff("browser", ctx, {
-          reason: reqStr(args.reason, "reason").slice(0, 400),
-          url: optStr(args.url)?.slice(0, 2000), profileRef, cardId: optStr(args.card_id ?? args.cardId),
-        });
-      }
-      const snapshotMode = optStr(args.snapshot_mode ?? args.snapshotMode);
-      const baseReq = compact({
-        tool: "browser" as const, action,
-        sessionId: action === "status" ? undefined : (ctx.browserSessionId ?? "kulo-pool-default"),
-        url: optStr(args.url), ref: optStr(args.ref),
-        rootRef: args.rootRef, rowRole: args.rowRole, fields: args.fields, limit: args.limit, cursor: args.cursor,
-        text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
-        amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
-        returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,
-        mode: action === "snapshot" ? snapshotMode : undefined,
-        snapshotMode: action !== "snapshot" ? snapshotMode : undefined,
-        steps, executionMode: ctx.executionMode,
-      });
-      if (!P.isComputerUseRequest(baseReq)) fail("invalid_arguments", "浏览器操作参数无效。");
-      const res = ctx.browserSessionId
-        ? await reqPort(deps.computerUse, "浏览器会话未启用。").execute(reqPort(ctx.envId, "缺少浏览器设备。"), baseReq, ctx.signal, ctx)
-        : await pool().execute(ownerId, compact({ ...baseReq, sessionId: undefined, profileRef }) as never, ctx.signal);
-      if (!ctx.readOnly && isRecord(res.data) && (res.data.handoffRequired === true || res.data.requiresHandoff === true || res.data.needsHuman === true)) {
-        return triggerHandoff("browser", ctx, {
-          reason: optStr(res.data.handoffReason ?? res.data.reason) ?? "页面需要人工完成验证或登录。",
-          url: optStr(res.data.url ?? args.url)?.slice(0, 2000), profileRef,
-        });
-      }
-      return toJson(res);
-    },
-
-    async desktop(ctx, rawArgs) {
-      const cu = reqPort(deps.computerUse, "桌面控制能力未启用。");
-      if (cu.isEnabled && !cu.isEnabled()) fail("capability_disabled", "桌面操控已关闭，请在设置中开启。");
-      if (ctx.skillRuntime && !ctx.skillRuntime.capabilities.includes("agent-desktop")) fail("capability_disabled", "当前设备未授权桌面操控。");
-      const args = assertSafeObject(rawArgs, "desktop args"), action = reqStr(args.action, "action");
-      if (action === "permissions" || action === "permission-guide") fail("capability_forbidden", "系统权限须由用户在设置中检查和授权。");
-      if (ctx.readOnly && !P.isReadOnlyComputerAction("desktop", action)) fail("capability_readonly", "当前角色只读，仅允许执行桌面只读观察操作。");
-      if (action === "handoff") {
-        return triggerHandoff("desktop", ctx, {
-          reason: reqStr(args.reason, "reason").slice(0, 400),
-          app: optStr(args.app)?.slice(0, 200), cardId: optStr(args.card_id ?? args.cardId),
-        });
-      }
-      const envId = ctx.envId ?? cu.defaultEnvId?.() ?? deps.defaultEnvId?.();
-      if (!envId) fail("capability_unavailable", "桌面控制缺少可用设备 envId。");
-      const request = compact({
-        tool: "desktop" as const, action,
-        sessionId: action === "status" ? undefined : resolveDesktopSessionId(ctx),
-        app: optStr(args.app), ref: optStr(args.ref),
-        text: typeof args.text === "string" ? args.text : undefined,
-        direction: optStr(args.direction), amount: optNum(args.amount),
-        timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs), executionMode: ctx.executionMode,
-      });
-      if (!P.isComputerUseRequest(request)) fail("invalid_arguments", "桌面操作参数无效。");
-      return toJson({ envId, ...(await cu.execute(envId, request, ctx.signal, ctx)) });
-    },
+    browser: (ctx, rawArgs) => runComputer("browser", ctx, rawArgs),
+    desktop: (ctx, rawArgs) => runComputer("desktop", ctx, rawArgs),
 
     async android(ctx, rawArgs) {
       const port = reqPort(deps.android, "Android 设备控制未启用。");

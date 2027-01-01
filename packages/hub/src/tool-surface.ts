@@ -14,7 +14,7 @@ export interface ToolSurfaceRuntimeState {
   audience: ToolSurfaceAudience; isRootTopic?: boolean;
   memoryEnabled: boolean; sharedMemoryEnabled: boolean;
   ttsEnabled: boolean; webSearchAvailable: boolean; customizationEnabled: boolean;
-  deviceInviteAvailable: boolean; computerUseBrowserEnabled?: boolean; computerUseDesktopEnabled?: boolean;
+  deviceInviteAvailable: boolean; computerUseBrowserEnabled?: boolean; computerUseDesktopEnabled?: boolean; artifactPreviewEnabled?: boolean;
   executionTrustMode?: P.ExecutionTrustMode; readOnly?: boolean; allowSubagents?: boolean; hasScratch?: boolean;
   settingsModule?: P.SettingsAssistantModule; settingsActive?: boolean;
   hasStagedDeviceJoin?: boolean; assistantActive?: boolean; androidTargets?: readonly P.EnvNodeDescriptor[];
@@ -65,8 +65,8 @@ const rSet = (s: S): ToolSurfaceTier => (s.audience === "settings" ? R : D);
 const rOn = (...ms: Mod[]) => (s: S): ToolSurfaceTier => s.audience === "settings" && Boolean(s.settingsModule && ms.includes(s.settingsModule)) ? R : D;
 const dUn = (...ms: Mod[]) => (s: S): ToolSurfaceTier => s.audience === "settings" && (!s.settingsModule || !ms.includes(s.settingsModule)) ? D : R;
 
-const S_BB = kset("snapshot screenshot get-url get_url get-text get_text read read_all");
-const S_BW = kset("click fill type set-value press navigate open scroll back forward close");
+const S_BB = kset("devices snapshot screenshot get-url get_url get-text get_text read read_all");
+const S_BW = kset("click click_xy fill type set-value press select hover upload tabs navigate open scroll back forward close request_user");
 const S_LR = kset("list_chats read_chat search_messages");
 const S_SR = kset("status emails search thread events");
 const S_HR = kset("status entities migration_guide list_automations get_automation get_traces get_history");
@@ -117,6 +117,8 @@ const BY_ACT: Record<string, ActionSpec> = {
   }),
   browser: withArgs("kulo_browser", ({ args, action, redact }) => {
     const host = extractSafeHostname(args.url, redact);
+    if (action === "request_user") return ar("confirm", "browser_interact", host);
+    if (action === "tabs" && args.tab_op === "list") return ar("read", "browser_observe", host);
     if (action && (action === "status" || S_BB.has(action))) return ar("read", "browser_observe", host);
     if (action === "batch") {
       const ok = Array.isArray(args.steps) && args.steps.length > 0 && args.steps.every((x) => isRecord(x) && typeof x.action === "string" && S_BB.has(x.action));
@@ -125,7 +127,8 @@ const BY_ACT: Record<string, ActionSpec> = {
     return ar("write", action && S_BW.has(action) ? "browser_interact" : "kulo_browser", host);
   }),
   desktop: withArgs("kulo_desktop", ({ args, action, safe }) => {
-    const rd = action === "snapshot" || action === "status";
+    if (action === "request_user") return ar("confirm", "kulo_desktop", safe(args.app));
+    const rd = action === "snapshot" || action === "status" || action === "devices";
     return ar(rd ? "read" : "write", rd ? "desktop_observe" : "kulo_desktop", safe(args.app));
   }),
   conn: withArgs("connection_use", ({ args, action, safe, connLabel }) => {
@@ -287,11 +290,12 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   od("kulo_memory_forget", "mf", TI),
   od("kulo_expression"), t("kulo_device_invite", CH, D, undefined, { requires: (s) => s.deviceInviteAvailable }),
   t("kulo_report", PAR, R),
+  t("kulo_artifact", ["computer-worker"], D, { category: "read", labelKey: "kulo_inspect_asset", privateResult: true },
+    { requires: s => s.artifactPreviewEnabled === true && !s.readOnly }),
   t("kulo_report_progress", CH, D, { category: "write", labelKey: "kulo_report", privateResult: true }),
   t("kulo_subagent", PAR, R, undefined, { requires: (s) => Boolean(s.allowSubagents) }),
   t("kulo_browser", CC, D, BY_ACT.browser, { requires: (s) => s.computerUseBrowserEnabled !== false }),
   t("kulo_desktop", CC, D, BY_ACT.desktop, { requires: (s) => trust(s) && s.computerUseDesktopEnabled !== false }),
-  t("kulo_computer_handoff", ["chat", "computer-worker"], D, "c", { requires: (s) => trust(s) && !s.readOnly && (s.computerUseBrowserEnabled !== false || s.computerUseDesktopEnabled !== false) }),
   t("kulo_ui_show", O, R, "w"), od("kulo_ui_update", "w"), t("kulo_ui_diagram", CH, D, "w"),
   t("kulo_publish_asset", OC, E, { category: "write", target: "file" }, { tierFor: (s) => (s.audience === "chat" || isComp(s.audience) ? D : E) }),
   t("kulo_inspect_asset", O, R, "r", kw("查看附件 检查图片 预览产物 审查素材")),

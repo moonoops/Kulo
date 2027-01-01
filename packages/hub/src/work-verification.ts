@@ -11,7 +11,7 @@ export { sanitizeBenignZeroFailureTokens };
 
 export type VerificationContentSourceKind = "user_entry" | "hub_grant" | "worker_report" | "worker_output" | "web_content" | "external_message";
 
-type EvidenceRefKind = "grant" | "run" | "report" | "asset" | "overflow" | "staged" | "criterion";
+type EvidenceRefKind = "grant" | "run" | "report" | "asset" | "overflow" | "staged" | "criterion" | "preview";
 
 const AUTHORIZATION_CAPABLE_SOURCES = new Set<VerificationContentSourceKind>(["user_entry", "hub_grant"]);
 const SYSTEM_GRANT_CRITERIA = new Set(["authorization_grant", "execution_integrity"]);
@@ -173,7 +173,14 @@ function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): bool
   const okRuntime = !reqRuntime || statements.some(isRuntimeStmtOk) || clauses.some((c) => hasExplicitRuntimeSubject(c) && isRuntimeStmtOk(c));
   const okUnit = !reqUnit || statements.some(isUnitStmtOk) || clauses.some((c) => SPEC_REQUIRES_UNIT_TEST_RE.test(c) && isUnitStmtOk(c));
   const okTypecheck = !reqTypecheck || clauses.some((c) => POSITIVE_TYPECHECK_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
-  const okLint = !reqLint || clauses.some((c) => POSITIVE_LINT_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
+  // A syntax check can evidence a code check explicitly scoped to syntax.
+  // Never substitute it for a requested linter, type checker or test suite.
+  const syntaxScope = /代码检查[（(：:][^\n。；;）)]{0,80}语法/u.test(spec)
+    && !SPEC_REQUIRES_LINT_RE.test(spec.replaceAll("代码检查", ""));
+  const okLint = !reqLint || clauses.some(c => POSITIVE_LINT_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c))
+    || (syntaxScope && !NON_EXECUTION_TEST_APPROVAL_RE.test(c)
+      && !/(?:未|不|失败|跳过|要求|计划|预计|待|需|建议|应当|未能)/u.test(c)
+      && /(?:语法(?:检查|校验|验证)\s*(?:通过|成功)|通过\s*(?:[a-z0-9+.#-]+\s*)?语法(?:检查|校验|验证))/iu.test(c)));
   return okRuntime && okUnit && okTypecheck && okLint;
 }
 
@@ -513,7 +520,13 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
       const testAssetRefs = hasAnyTestFail ? [] : attEvidenceTexts.filter((a) => hasVerifiedTestEvidence(a.scrubbed, ticket.acceptance)).map((a) => ref("asset", a.id));
       const refs = [...(testTextOk ? [ref("report")] : []), ...testAssetRefs];
       const result: P.VerificationCriterionStatus = hasAnyTestFail ? "failed" : refs.length > 0 ? "passed" : "unverifiable";
-      const gap = result === "passed" ? undefined : hasAnyTestFail ? "测试或验证证据包含失败计数，未通过验收。" : "冻结验收条件要求提供测试或类型检查通过证据，但回报中未包含明确的测试通过结果。";
+      const spec = ticket.acceptance ?? "";
+      const required = [
+        SPEC_REQUIRES_UNIT_TEST_RE.test(spec) ? "单元测试" : SPEC_REQUIRES_RUNTIME_TEST_RE.test(spec) && "运行测试",
+        SPEC_REQUIRES_TYPECHECK_RE.test(spec) && "类型检查", SPEC_REQUIRES_LINT_RE.test(spec) && "静态代码检查",
+      ].filter(Boolean).join("、") || "测试";
+      const gap = result === "passed" ? undefined : hasAnyTestFail ? "测试或验证证据包含失败计数，未通过验收。"
+        : `本任务要求${required}。缺少完整的通过证据，请核对实际执行的检查、结果与局限。`;
       criteria.push(compact({ id: frozen.id, result, evidenceRefs: result === "passed" ? [ref("criterion", "test_evidence"), ...refs] : [], trustLevel: "untrusted" as const, gap }));
     } else if (frozen.kind === "build") {
       const buildTextOk = !hasAnyBuildFail && hasVerifiedBuildEvidence(scrubbedCombined, ticket.acceptance);

@@ -6,7 +6,7 @@ import { readConversationFact } from "../packages/hub/src/conversation-facts.js"
 import { EvolverDoc } from "../packages/hub/src/evolver.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
-  collectContextTools, createHubFixture, extractSystemText, reportTurn, toolTurn, type HubFixtureOptions,
+  allToolResults, collectContextTools, createHubFixture, extractSystemText, reportTurn, toolResultText, toolTurn, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
 
@@ -130,17 +130,31 @@ it("does not turn consensus or a fabricated group tool call into permission to e
 });
 
 it("keeps an express assignment with Kulo and its invited worker, without asking Evolver for an opinion", async () => {
+  let memberId = "", taskId = "", step = 0;
   const { hub, scripted } = await createHubFixture({
     enableLocalEnv: true, config: { roles: {}, externalClients: {} },
     orchestrator: [toolTurn("kulo_dispatch", {
       command_id: "verify", title: "核对样本", goal: "核对两份记录", scope: "只读", inline_wait_ms: 0,
-    }), "已交给 Coder 核对。", "两份记录核对完毕。"],
-    worker: [reportTurn("核对完毕", { deliverable: "已比对两份记录" })],
+    }), "我来跟进。", "两份记录核对完毕。"],
+    worker: transcript => {
+      if (!collectContextTools(transcript).has("kulo_work")) {
+        return reportTurn("核对完毕", { deliverable: "已比对两份记录" });
+      }
+      const result = () => JSON.parse(toolResultText(allToolResults(transcript, "kulo_work").at(-1)));
+      switch (step++) {
+        case 0: return toolTurn("kulo_work", { action: "delegate", member_id: memberId, goal: "核对两份记录" });
+        case 1: taskId = result().task_id; return toolTurn("kulo_work", { action: "wait" });
+        case 2: return toolTurn("kulo_work", { action: "inspect", task_id: taskId });
+        case 3: return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: result().report.deliverable });
+        default: return reportTurn("两份记录核对完毕。");
+      }
+    },
   });
   await hub.ambientModel.configure({ mode: "off" });
   const evolver = (await hub.collaboration.listAgents()).find(a => a.id === "evolver")!;
   await hub.collaboration.saveAgent({ ...evolver, enabled: true });
   const worker = await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "" });
+  memberId = worker.id;
   const topic = await hub.collaboration.saveTopic({ title: "共同话题", members: ["kulo", "evolver", worker.id] });
   const text = "@Kulo 让 Coder 核对两份记录，你跟进。";
   const opts = { topicId: topic.id, requestId: "delegate", expectedWorkspaceRevision: topic.collaboration!.revision,
@@ -152,8 +166,24 @@ it("keeps an express assignment with Kulo and its invited worker, without asking
     agentDispatchIntent: { targets: [{ agentId: worker.id }] },
   });
   const tickets = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets);
-  await waitFor(async () => (await tickets()).some(t => t.finalRelay && !t.finalRelayPending), 5000);
-  expect(await tickets()).toMatchObject([{ memberExecution: { memberId: worker.id, authorId: "kulo", sourceEntryId: +status.entry! } }]);
+  await waitFor(async () => (await tickets()).some(t => t.finalRelay?.state === "submitted" && !t.finalRelayPending), 5000);
+  const jobs = await tickets();
+  expect(jobs).toHaveLength(2);
+  const parent = jobs.find(t => t.executionRoute?.kind === "own")!;
+  const child = jobs.find(t => t.id === taskId)!;
+  expect(parent).toMatchObject({
+    memberExecution: { memberId: "kulo", authorId: "kulo", sourceEntryId: +status.entry! },
+    executionRoute: { requiredMemberIds: [worker.id] }, latestReport: { state: "ready" },
+  });
+  expect(child).toMatchObject({
+    memberExecution: { memberId: worker.id, authorId: "kulo", sourceEntryId: +status.entry! },
+    executionRoute: { kind: "assignment", parentId: parent.id, accepted: { feedback: "已比对两份记录" } },
+  });
+  expect(child.finalRelay).toBeUndefined();
+  await waitFor(async () => (await hub.getTopicView(topic.id)).messages
+    .some(m => m.author?.id === "kulo" && m.text === "两份记录核对完毕。"), 5000);
   expect(scripted!.calls.some(c => extractSystemText(c.ctx).includes("Your fixed role is Evolver"))).toBe(false);
-  expect((await hub.getTopicView(topic.id)).messages.some(m => m.author?.id === "evolver")).toBe(false);
+  const messages = (await hub.getTopicView(topic.id)).messages;
+  expect(messages.some(m => m.author?.id === "evolver" || m.author?.id === worker.id)).toBe(false);
+  expect(messages.some(m => m.text.includes("已比对两份记录"))).toBe(false);
 });

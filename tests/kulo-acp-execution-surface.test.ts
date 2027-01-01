@@ -41,30 +41,33 @@ async function setup(mode: "sandboxed" | "trusted" = "sandboxed") {
   const mainSkill = (args: Record<string, unknown>) => dispatch({
     scopeKind: "main", conversationId: 1, envId: peer, turnToken: "fixture", name: "kulo_skill", args,
   } as never);
-  return { hub, device, cap, worker, use, ticket, turn, mainSkill };
+  return { hub, device, other, cap, worker, use, ticket, turn, mainSkill };
 }
 
 describe("ACP device and skill grants", () => {
-  it("advertises only the selected device and keeps existing browser leases pinned to that device", async () => {
-    const { hub, cap, device, use, turn } = await setup();
+  it("advertises computer tools whenever any online computer has the capability and keeps same-name surfaces pinned", async () => {
+    const { hub, cap, device, other, use, turn } = await setup();
     const tools = () => cap.resolveMainBrainMcpTools({ envId: peer, kind: "cursor", posture: "isolated_brain" });
-    const pick = vi.spyOn(hub.envManager, "pickDefaultWorkerEnvId").mockReturnValue(peer);
     device.capabilities = ["agent-browser"];
+    other.capabilities = ["agent-browser"];
     expect(tools()).toContain("kulo_browser");
     expect(tools()).not.toContain("kulo_desktop");
-    await cap.mainBrainCapabilities.browser!(turn, { action: "open", url: "https://example.test/" });
-    pick.mockReturnValue("local");
+    other.capabilities = ["agent-browser", "agent-desktop"];
+    expect(tools()).toContain("kulo_desktop");
+    await cap.mainBrainCapabilities.browser!(turn, { action: "open", url: "https://example.test/", device: peer });
     await cap.mainBrainCapabilities.browser!(turn, { action: "snapshot" });
     device.online = false;
+    other.online = false;
     expect(tools()).not.toContain("kulo_browser");
+    device.online = true;
     await hub.close();
     expect(use.mock.calls.map(([id, req]) => [id, req.action])).toEqual([[peer, "open"], [peer, "snapshot"], [peer, "close"]]);
   });
 
-  it("cleans up a member's desktop session on the bound device even without handoff", async () => {
+  it("cleans up a member's desktop session on the bound device when the ticket ends", async () => {
     const { hub, worker, use } = await setup();
     await worker.desktop!(scope, { action: "snapshot", app: "Sample" });
-    await Promise.all(hub._rt.computer.buildTicketSessionCleanupTasks(scope.taskId));
+    await Promise.all(hub._rt.computer.onTicketEnded(scope.taskId));
     expect(use.mock.calls).toHaveLength(2);
     const req = use.mock.calls[0]![1];
     expect(use.mock.calls[1]?.slice(0, 2)).toEqual([peer, { tool: "desktop", action: "close", sessionId: "sessionId" in req && req.sessionId }]);
@@ -90,20 +93,19 @@ describe("ACP device and skill grants", () => {
     expect(cap.getCapabilityFlags({ ...ticket, envId: "missing" }).browserPoolEnabled).toBe(false);
   });
 
-  it("keeps an inherited browser on the ticket device and enforces the frozen sandbox on calls", async () => {
+  it("enforces the frozen sandbox on worker computer and web calls", async () => {
     const { hub, worker, use } = await setup();
     const fetch = vi.spyOn(hub.search, "fetch").mockResolvedValue({ url: "https://example.test/" } as never);
-    await hub.harness.commit(async tx => {
-      (await tx.doc(KuloStateDoc)).tickets[scope.taskId]!.inheritedBrowserSession = { envId: "local", sessionId: "foreign" };
-    }, BG);
     await worker.desktop!(scope, { action: "snapshot", app: "Sample" });
     expect(use.mock.calls[0]![0]).toBe(peer);
     expect(use.mock.calls[0]![1]).toMatchObject({ tool: "desktop", executionMode: "sandboxed" });
-    await expect(worker.browser!(scope, { action: "snapshot" })).rejects.toThrow();
+    await worker.browser!(scope, { action: "snapshot" });
+    expect(use.mock.calls[1]![0]).toBe(peer);
+    expect(use.mock.calls[1]![1]).toMatchObject({ tool: "browser", executionMode: "sandboxed" });
     await expect(worker.web!(scope, { action: "fetch", url: "http://127.0.0.1/" })).rejects.toThrow();
     await expect(worker.desktop!({ ...scope, runEpoch: 1 }, { action: "status" })).rejects.toThrow();
     expect(fetch).not.toHaveBeenCalled();
-    expect(use).toHaveBeenCalledOnce();
+    expect(use).toHaveBeenCalledTimes(2);
   });
 
   it("isolates and closes a member's task browser even on a trusted host", async () => {
@@ -113,13 +115,13 @@ describe("ACP device and skill grants", () => {
     const first = use.mock.calls[0]![1];
     if (first.action !== "open") throw new Error("Expected a browser open request");
     const sessionId = first.sessionId;
-    expect(sessionId).toMatch(/^kulo-[0-9a-f]{32}$/);
+    expect(sessionId).toMatch(/^kulo-[0-9a-f]{28}$/);
     for (const [envId, req] of use.mock.calls) {
       expect(envId).toBe(peer);
       expect(req).toMatchObject({ tool: "browser", sessionId, executionMode: "sandboxed" });
     }
-    await expect(worker.browser!(scope, { action: "acquire" })).rejects.toMatchObject({ code: "capability_forbidden" });
-    await Promise.all(hub._rt.computer.buildTicketSessionCleanupTasks(scope.taskId));
+    await expect(worker.browser!(scope, { action: "eval", code: "1+1" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    await Promise.all(hub._rt.computer.onTicketEnded(scope.taskId));
     expect(use.mock.calls.map(([id, req]) => [id, req.action, "sessionId" in req && req.sessionId])).toEqual([
       [peer, "open", sessionId], [peer, "snapshot", sessionId], [peer, "close", sessionId],
     ]);

@@ -180,10 +180,11 @@ describe("verified recovery boundaries", () => {
   });
 
   it.each([
-    ["newer", '{"version":4,"preparedAt":1}', "incompatible"],
+    ["newer", '{"version":5,"preparedAt":1}', "incompatible"],
+    ["older", '{"version":3,"preparedAt":1,"backupFile":"backups/kulo-before-state-v3.sqlite"}', "incompatible"],
     ["unreadable", '{"private-value":', "invalid"],
-    ["incomplete", '{"version":3}', "invalid"],
-    ["invalid backup reference", '{"version":3,"preparedAt":1,"backupFile":"private-value"}', "invalid"],
+    ["incomplete", '{"version":4}', "invalid"],
+    ["invalid backup reference", '{"version":4,"preparedAt":1,"backupFile":"private-value"}', "invalid"],
     ["missing with only a secondary store", undefined, "missing"],
   ] as const)("stops before touching releases when the data marker is %s", async (_, marker, status) => {
     const { dataDir, mgr, candidate, base, finish } = await versions();
@@ -200,7 +201,7 @@ describe("verified recovery boundaries", () => {
     const original = fileDigests(hub);
     await expect(mgr.prepareLaunch()).rejects.toMatchObject({ code: "incompatible_release" });
     await expect(mgr.schedule(base.id)).rejects.toMatchObject({ code: "incompatible_release" });
-    const format = { status, hostVersion: 3, ...(status === "incompatible" ? { diskVersion: 4 } : {}) };
+    const format = { status, hostVersion: 4, ...(status === "incompatible" ? { diskVersion: JSON.parse(marker!).version } : {}) };
     for (const cmd of ["rollback", "safe-mode"]) {
       const res = await cli(cmd);
       expect(res.exitCode).toBe(1);
@@ -218,7 +219,7 @@ describe("verified recovery boundaries", () => {
 
     // Model an independently verified forward repair. No reinstallation,
     // unquarantining or catalog repairs should be necessary.
-    fs.writeFileSync(file, '{"version":3,"preparedAt":1}');
+    fs.writeFileSync(file, '{"version":4,"preparedAt":1}');
     expect((await mgr.rollback(base.id)).id).toBe(base.id);
   });
 
@@ -319,7 +320,7 @@ describe("verified recovery boundaries", () => {
     await finish(await mgr.prepareLaunch());
     const hub = join(dataDir, "hub");
     fs.mkdirSync(join(hub, "attachments"), { recursive: true });
-    fs.writeFileSync(join(hub, "state-version.json"), JSON.stringify({ version: 3, preparedAt: 0 }));
+    fs.writeFileSync(join(hub, "state-version.json"), JSON.stringify({ version: 4, preparedAt: 0 }));
     const dbPath = join(hub, "kulo.sqlite");
     const db = new DatabaseSync(dbPath);
     try {
@@ -353,7 +354,7 @@ describe("verified recovery boundaries", () => {
       expect(values).toEqual({ message: "new", memory: "corrected", grant: "revoked", attachment: "new-file" });
       expect(fs.readFileSync(join(hub, "attachments", String(values.attachment)), "utf8")).toBe("added");
     } finally { read.close(); }
-    fs.writeFileSync(join(hub, "state-version.json"), JSON.stringify({ version: 4 }));
+    fs.writeFileSync(join(hub, "state-version.json"), JSON.stringify({ version: 5, preparedAt: 0 }));
     await expect(mgr.rollback(base.id)).rejects.toMatchObject({ code: "incompatible_release" });
     expect(fs.readFileSync(dbPath)).toEqual(before);
   });

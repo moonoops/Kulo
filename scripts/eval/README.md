@@ -14,7 +14,7 @@ pnpm eval:local --out "$result/silent" --candidate scripts/eval/silent.json
 pnpm eval:local --out "$result/code" --candidate scripts/eval/materials.json
 pnpm eval:local --out "$result/empty" --candidate scripts/eval/empty.json
 pnpm exec tsc -p scripts/eval/tsconfig.json
-pnpm test tests/kulo-evaluation.test.ts
+pnpm test tests/kulo-evaluation.test.ts tests/kulo-execution-measurement.test.ts
 ```
 
 合成题故意保留漏报、误报和不完整的交付。两种候选都按同一题、同一路径依次运行原版、候选和恢复版，每次重建 Hub。预期 `text` 和 `code` 为 `improved`，`silent` 和 `empty` 为 `reject`。材料选择只在委派时生效，自己执行的对照应保持 `unchanged`。若启动身份与实际模型、策略版本与提示内容、恢复前后的稳定证据不符，整批标记为 `invalid` 并以状态码 2 退出。正常的候选退步仍会完整输出评测结果。
@@ -36,3 +36,7 @@ pnpm test tests/kulo-evaluation.test.ts
 - AppWorld 仅接收本机训练或开发题。使用 `source: "appworld"`、官方任务 ID、生成器 ID 作为 `group`、完整公开指令作为 `input.prompt` 和 `kind: "actions"`。另传 `--appworld-python /path/to/venv/bin/python --appworld-data /path/to/data`，只使用可信的本地安装和官方数据。Hub 通过模拟连接依次提交录制的公开 API 调用，`args` 为 JSON 对象字符串，`@1.field` 可引用之前的模拟结果。关闭 Hub 后在新副本执行队列。关闭模拟应用后才复制该题检查器并运行官方判分。模拟结果和凭据不回传。此方式只验证预录调用序列。
 
 输出目录中的 `report.json` 记录构建、输入与结果指纹、模型、各类调用数、预算和每题结论。每个 `run-N` 子目录保留 `evidence.json`、`result.json` 和实际收件附件。判分时会重新读取附件验证内容和摘要。模型按录制响应计零费用，裁判使用确定性规则。输出可能含任务内容，只交由评测方保管。
+
+交付题先从原会话进入本人执行。成员题在本人执行中用 `kulo_work` 分工、等待、查验实际附件并接受本版成果，最后由原会话发布。评分分别核对两层身份、原始输入、父子版本、验收和收件记录，子任务直接回到主会话算失败。
+
+交付题的 `measurement` 字段仅含本次运行内的编号、分类、时差与计数。时差以 Hub 收到输入为起点，外部运行和客户端各自独立计时。客户端首次可见、真实用量等缺少观测的指标保留 `null`。工具耗时总和包含并行操作，不能视作用户等待时间。回放用时仅适合检查测量链是否接通。

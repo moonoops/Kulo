@@ -389,9 +389,9 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     });
     const api = createHubApiClient(server.url, HUB_TEST_ADMIN_TOKEN);
 
-    // Verify storage upgraded to v3 with pre-upgrade backup.
-    expect(fs.existsSync(j(stateDir, "backups/kulo-before-state-v3.sqlite"))).toBe(true);
-    expect(JSON.parse(fs.readFileSync(j(stateDir, "state-version.json"), "utf8")).version).toBe(3);
+    // Verify storage upgraded to v4 with pre-upgrade backup.
+    expect(fs.existsSync(j(stateDir, "backups/kulo-before-state-v4.sqlite"))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(j(stateDir, "state-version.json"), "utf8")).version).toBe(4);
 
     // Wait for RestartGate to park the legacy built-in ticket cleanly into waiting and free its slot.
     const gated = await waitForTicketStatus(hub, "T-0001", "waiting", { requireClean: true });

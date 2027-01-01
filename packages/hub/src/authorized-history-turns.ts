@@ -5,8 +5,11 @@ import type { HistoryCandidate } from "./authorized-history-index.js";
 import { startsTranscriptTurn, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import { KuloUserEntry, WorkspaceReceived } from "./chat-submissions.js";
 import { asRecord } from "./core/validation.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
 import { RecoveryInput, RunFailureEntry } from "./run-failure-entry.js";
 import { submissionLink } from "./conversation-links.js";
+import { WorkerRelayEntry } from "./state.js";
+import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
 import { isParallelWorkspaceEntry, withoutParallelWorkspaceEntries } from "./workspace-memory-replay.js";
 
@@ -62,12 +65,48 @@ async function parallelText(tx: Tx, ctx: HistoryAccess, source: HistorySourceAcc
     .map(t => ({ ...t, start: +entry.id, sourceEntryId: +input.id }));
 }
 
+// A worker's report is a private input. A public answer can cover multiple
+// messages or a legacy batch, so every source must still authorize it.
+async function relayRows(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
+  const marker = turn[0];
+  if (!marker || !WorkerRelayEntry.is(marker) || marker.data.state !== "ready" || asRecord(marker.data)?.voiceReply) return [];
+  const members = marker.data.combinedMembers ?? [marker.data];
+  if (!Array.isArray(members) || members[0]?.ticketId !== marker.data.ticketId ||
+      members[0]?.sourceEntryId !== marker.data.sourceEntryId) return [];
+  const ids = new Set<number>();
+  for (const member of members) {
+    const t = member && ctx.state.tickets[member.ticketId];
+    if (!t || t.id !== member.ticketId || isInternalAssignment(t) || t.originConversationId !== source.cid ||
+        t.originTopicId !== source.topic.id || t.projectId !== source.topic.projectId || !matchesWorkerProjectGrant(ctx.projects, t) ||
+        !member.sourceEntryId || member.sourceEntryId !== (t.memberExecution?.sourceEntryId ?? t.agentAssignment?.sourceEntryId)) return [];
+    ids.add(member.sourceEntryId);
+    if (t.executionRoute?.kind === "own") for (const id of t.executionRoute.sourceEntryIds) ids.add(id);
+  }
+  let rows: AuthorizedText[] | undefined;
+  for (const id of ids) {
+    if (!uint(id, 1, +marker.id - 1)) return [];
+    const input = await tx.entry(id as EntryId);
+    if (!input || input.conversationId !== source.cid || !KuloUserEntry.is(input) || !await validReceipt(tx, ctx, source, input)) return [];
+    const original = await referencedTurn(tx, input, (+marker.id - 1) as EntryId);
+    if (!original) return [];
+    const allowed = authorizedTurn(ctx, source, [...original, ...turn]);
+    if (!allowed.length) return [];
+    if (!rows) rows = allowed;
+    else {
+      const visible = new Set(allowed.map(item => item.id));
+      rows = rows.filter(item => item.role === "user" || visible.has(item.id));
+    }
+  }
+  return rows ?? [];
+}
+
 // A group follow-up is a signed reply marker, never a second user message.
 // Recheck the original request and intervening privacy flags on every read.
 async function authorizedRows(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
   const marker = turn[0];
   if (marker && isParallelWorkspaceEntry(marker)) return turn.length === 1 ? parallelText(tx, ctx, source, marker) : [];
   if (marker && !await validReceipt(tx, ctx, source, marker)) return [];
+  if (marker && WorkerRelayEntry.is(marker)) return relayRows(tx, ctx, source, turn);
   if (marker && RecoveryInput.is(marker)) {
     // Reauthorize the exact input and any later corrections. A control entry
     // must neither confer access nor become a second searchable user message.
@@ -101,14 +140,16 @@ async function authorizedRows(tx: Tx, ctx: HistoryAccess, source: HistorySourceA
     .map(t => ({ ...t, start: +marker.id, author: author.name }));
 }
 
-// A retry can have an authorized input and a recorded publication but no
-// quotable answer. Keep the original input out of the retry's searchable text.
+// A retry or relay can have a recorded publication but no quotable answer.
+// Keep the authorization proof separate from the text indexed for this turn.
 export async function historyTurnView(tx: Tx, ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]) {
   const rows = await authorizedRows(tx, ctx, source, turn);
   const marker = turn[0];
-  const visible = marker && RecoveryInput.is(marker)
+  const sourceEntryId = marker && (RecoveryInput.is(marker) ? marker.data.sourceMessageId :
+    WorkerRelayEntry.is(marker) ? marker.data.sourceEntryId : undefined);
+  const visible = marker && sourceEntryId !== undefined
     ? rows.filter(t => t.id > +marker.id && t.role === "assistant")
-      .map(t => ({ ...t, start: +marker.id, sourceEntryId: marker.data.sourceMessageId }))
+      .map(t => ({ ...t, start: +marker.id, sourceEntryId }))
     : rows;
   return { authorized: rows.length > 0, visible };
 }

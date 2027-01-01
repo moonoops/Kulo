@@ -36,11 +36,12 @@ export function resolveWindowIconPath(assetsDir: string, p: NodeJS.Platform = pr
 }
 
 export function resolveDesktopTrayIconChoice(assetsDir: string, p: NodeJS.Platform, badge: boolean, dark: boolean) {
-  const tone = dark ? "dark" : "light", tpl = join(assetsDir, "kulo-trayTemplate.png");
-  if (badge) return { iconPath: join(assetsDir, `kulo-tray-badge-${tone}.png`), template: false };
-  if (p === "darwin") return { iconPath: tpl, template: true };
-  const themed = join(assetsDir, `kulo-tray-${tone}.png`);
-  return { iconPath: fs.existsSync(themed) ? themed : tpl, template: false };
+  const tpl = join(assetsDir, "kulo-trayTemplate.png");
+  if (p === "darwin" && !badge) return { iconPath: tpl, template: true };
+  const tone = dark ? "dark" : p === "darwin" ? "black" : "light";
+  const ext = p === "win32" ? "ico" : "png";
+  const file = join(assetsDir, `kulo-tray-${badge ? "badge-" : ""}${tone}.${ext}`);
+  return { iconPath: !badge && !fs.existsSync(file) ? tpl : file, template: false };
 }
 
 export const desktopWindowChrome = (p: NodeJS.Platform): Pick<BrowserWindowConstructorOptions, "titleBarStyle" | "trafficLightPosition"> =>

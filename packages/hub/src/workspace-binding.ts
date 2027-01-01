@@ -1,5 +1,6 @@
 import * as P from "@kulo/protocol";
 import { canonicalFingerprint as digest } from "./capability-helpers.js";
+import { executionBindingValid, executionRouteCurrent } from "./execution-wait-guard.js";
 import type { KuloDurableState } from "./state.js";
 import { executorGrantKey } from "./worker-model.js";
 import { workspaceTopic } from "./workspace-topic.js";
@@ -32,9 +33,10 @@ export function memberGrantKey(assistant: P.TopicAssistant, clients: Clients, mo
 }
 
 export function memberBindingBlock(t: Ticket, clients: Clients, model?: ModelSource) {
+  if (!executionBindingValid(t)) return "无法识别成员绑定。";
   const m = t.memberExecution;
   if (!m) return t.executionVersion !== undefined ? "成员绑定丢失，请核对后重新安排。" : undefined;
-  if (!m.assistant || (t.executionVersion !== undefined && t.executionVersion !== "member-v1")) return "无法识别成员绑定。";
+  if (!m.assistant) return "无法识别成员绑定。";
   const mb = m.assistant.mainBrain, ext = t.externalExecution, d = t.delegation;
   if (m.memberId === "kulo" && mb && !P.isKuloMainBrainProvider(mb.provider)) return "请为 Kulo 重新选择模型后再安排任务。";
   if (m.version !== 1 || !m.memberId || m.memberId !== t.role || m.memberId !== t.agentAssignment?.agentId ||
@@ -67,6 +69,16 @@ export function memberInScope(st: State, cid: number, authorId: string, id: stri
 }
 
 export function memberTicketInScope(st: State, t: Ticket) {
+  return executionRouteCurrent(st, t) && memberScope(st, t);
+}
+
+/** Recheck historical inputs for revocation only. This does not authorize
+ * another execution, delivery or read from an obsolete assignment. */
+export function memberTicketGrantInScope(st: State, t: Ticket) {
+  return executionBindingValid(t) && memberScope(st, t);
+}
+
+function memberScope(st: State, t: Ticket) {
   const m = t.memberExecution;
   if (!m) return t.executionVersion === undefined;
   const cid = t.originConversationId;

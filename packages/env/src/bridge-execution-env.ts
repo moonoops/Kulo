@@ -36,7 +36,7 @@ export interface BridgeExecutionContext {
 }
 
 const shellFor = (p: string) => (p === "win32" ? "powershell.exe" : "/bin/bash");
-const isApproved = (ctx: BridgeExecutionContext, envId: string) =>
+export const isApprovedWorkerEnv = (ctx: BridgeExecutionContext, envId: string) =>
   Boolean(ctx.workerEnvIds?.includes(envId) || ctx.deviceTokens.has(envId));
 const makeRelayConn = (ctx: BridgeExecutionContext, envId: string, scope: Record<string, unknown>) =>
   new Connection({
@@ -160,7 +160,7 @@ export function createBridgeWorkerExecutionEnv(
     cwd = canonicalExecutionPath(cwd);
     if (options.scratchDir) options = { ...options, scratchDir: canonicalExecutionPath(options.scratchDir) };
   }
-  if (!isLocal && !isApproved(ctx, envId)) throw new Error(`Env '${envId}' has not been approved for Worker execution`);
+  if (!isLocal && !isApprovedWorkerEnv(ctx, envId)) throw new Error(`Env '${envId}' has not been approved for Worker execution`);
   const desc = ctx.getEnvDescriptor(envId);
   if (!desc?.online) throw new Error(`Worker Env '${envId}' is offline`);
   if (!isLocal && !ctx.hasWsPeer(envId)) {
@@ -250,7 +250,7 @@ export function createBridgeExecutionEnv(
       return new RemoteExecutionEnv({ connection, id, cwd });
     }
     const ready = P.isWorkerEnvReady(desc!, "sandboxed", { isLocal, requireStrictNetwork: Boolean(options?.offline), requireOsIsolation: true });
-    if (isLocal ? !ready || !ctx.localProjects : !ready || !isApproved(ctx, envId)) {
+    if (isLocal ? !ready || !ctx.localProjects : !ready || !isApprovedWorkerEnv(ctx, envId)) {
       throw new Error(isLocal
         ? "Sandboxed execution requires native worker isolation on local Env; refusing unsandboxed fallback."
         : `Sandboxed execution requires native worker isolation on Env '${envId}'; refusing unsandboxed fallback.`);

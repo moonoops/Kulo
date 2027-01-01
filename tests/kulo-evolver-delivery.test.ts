@@ -62,7 +62,7 @@ describe("Evolver offline delivery through isolated Hubs", () => {
     } finally { await fx.close(); }
   });
 
-  it("H1–H6 exercise both isolated arms with identical inputs, without selecting a winner", async () => {
+  it("H1–H6 replay the historical member-v1 review in two isolated arms, without selecting a winner", async () => {
     const observations: TrialObservation[] = [];
     const inputs = await trialInputs();
     const model = sha256("test-model"), conditions = canonicalFingerprint([inputs, review.sourceDigest, "member-api", "root", "private", "delegated"]);
@@ -74,7 +74,8 @@ describe("Evolver offline delivery through isolated Hubs", () => {
         const first = r.rounds[0]!, last = r.rounds.at(-1)!;
         expect(first.modelBody).toBe(internal ? item.internal : item.html);
         expect(first.summary).toBe(item.summary);
-        expect(r.ticket).toMatchObject({ runEpoch: r.rounds.length, originTopicId: "root",
+        expect(r.ticket.executionRoute).toBeUndefined();
+        expect(r.ticket).toMatchObject({ executionVersion: "member-v1", runEpoch: r.rounds.length, originTopicId: "root",
           memberExecution: { memberId: r.target.memberId, scope: "private" }, finalRelay: { state: "submitted" } });
         expect(r.calls.filter(c => c.role === "worker")).toHaveLength(internal ? 1 : r.rounds.length * 3);
         expect(r.calls.filter(c => c.role === "worker").every(c => c.hasSource && c.model === "member-api")).toBe(true);
@@ -149,6 +150,7 @@ describe("Evolver offline delivery through isolated Hubs", () => {
           const ticket = r.ticket;
           const prompt = first.originalPrompt;
           expect(scriptPrompt(prompt, "B")).toBe(prompt);
+          expect(scriptPrompt(prompt, "B", { ...ticket, executionVersion: "member-v2" })).toBe(prompt);
           expect(scriptPrompt(prompt, "B", { ...ticket, originTopicId: "group" })).toBe(prompt);
           expect(scriptPrompt(prompt, "B", { ...ticket, externalExecution: { binding: { kind: "codex", envId: "local" } } })).toBe(prompt);
           expect(scriptPrompt(prompt, "B", { ...ticket, finalRelay: { ...ticket.finalRelay!, combined: [{ ticketId: "peer", key: "peer" }] } })).toBe(prompt);

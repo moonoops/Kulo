@@ -28,6 +28,7 @@ import { classifyQuotaPauseFromExternalFailure } from "./ticket-quota-pause.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import type { KuloUploadStore } from "./uploads.js";
 import { adaptExternalCandidateReport } from "./work-verification.js";
+import { currentAssignments } from "./execution-wait-guard.js";
 
 export interface ExternalTicketTelemetry {
   ticketId: string; envId: string; runEpoch: number; sessionId?: string;
@@ -359,6 +360,11 @@ function settleTerminalRun(
         !preserved.deliverable && !preserved.overflowAsset && backfilledReady
           ? compact({ ...preserved, deliverable: backfilledReady.deliverable, overflowAsset: backfilledReady.overflowAsset }) : preserved,
       );
+    } else if (live.executionRoute?.kind === "own" && live.executionRoute.waitForMembers &&
+        !run.text.trim() && !run.error && !run.uncertainReason && !roVio) {
+      // A normal end_turn after kulo_work(wait) yields to the scheduler. An
+      // empty response here is expected and needs no user confirmation.
+      live.latestReport = { state: "progress", summary: "等待成员完成分工。", at: now };
     } else {
       const cand = adaptedCandidate ?? adaptExternalCandidateReport(run, redact, now);
       live.latestReport = withVio(cand.report);
@@ -423,6 +429,13 @@ export async function startExternalWorkerRun(
   const isResuming = Boolean(input.runEpoch > 1 && deps.connectionScopeCurrent?.(t) !== false && ext.memoryScope === memoryScope && ext.sessionScope === scope && ext.sessionId
     && (ext.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && ext.binding.capabilities?.resume !== false && P.isSupportedExternalAgentKind(ext.binding.kind) && followUp?.trim());
+  if (!isResuming && input.runEpoch > 1 && t.executionRoute) {
+    const st = await rt.snapshot(KuloStateDoc, ctx);
+    const revising = t.executionRoute.kind === "assignment" && t.executionRoute.history?.at(-1)?.outcome === "revise";
+    if (revising || st && currentAssignments(st, t).length) {
+      return commitLive(rt, ctx, t, async cur => blockedWorker(cur, rt.now(), "无法恢复原执行会话，请核对已有工作和连接后继续。"));
+    }
+  }
   const attIds = [...new Set([...(input.attachmentIds ?? []), ...(!isResuming ? (t.inputAttachmentIds ?? []) : []), ...consumedAtts])];
   let materialized;
   try {

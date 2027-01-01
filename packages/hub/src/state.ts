@@ -76,7 +76,8 @@ export type CoordinatorEventEntryData = {
   privateContext?: boolean; suppressReplyNotification?: boolean; triggerChatId?: string; triggerSourceApp?: string; createdAt?: number;
 };
 
-export const KULO_STATE_VERSION = 3;
+// v4 makes task-private child results unreadable to older, unfiltered boards.
+export const KULO_STATE_VERSION = 4;
 export const WorkerRelayEntry = D.defineEntry<WorkerRelayEntryData>("kulo.worker_relay");
 export const WorkerWatchdogEntry = D.defineEntry<WorkerWatchdogEntryData>("kulo.worker_watchdog");
 export const WorkerRecoveryEntry = D.defineEntry<WorkerRecoveryEntryData>("kulo.worker_recovery");
@@ -106,6 +107,8 @@ export const KuloStateDoc = D.defineDoc<S & D.JsonObject>({
     subagents: {}, conversationToSubagent: {}, topics: {}, conversationToTopic: {}, slots: { holders: [] },
   }) as never,
   migrate: (val, v) => {
+    // v3 data already has its ownership bindings. Do not rewrite old work.
+    if (v === 3) return structuredClone(val) as S & D.JsonObject;
     if (v !== 1 && v !== 2) throw new Error(`Unsupported Kulo state migration from version ${v}`);
     const s = structuredClone(val) as S & D.JsonObject;
     if (v === 1) {
@@ -204,6 +207,7 @@ function setSt(t: T, st: P.TicketStatus, at: number) {
     }
     t.startedRunningAt = undefined;
   } else if (st === "running" && (!was || t.startedRunningAt == null)) {
+    if (prev === "queued" && t.runEpoch === 1 && !t.accumulatedRunningMs && t.startedRunningAt == null) t.firstStartedAt ??= at;
     t.accumulatedRunningMs ??= 0;
     t.startedRunningAt = at;
   }
@@ -217,9 +221,10 @@ function setSt(t: T, st: P.TicketStatus, at: number) {
 }
 const hasSub = (s: RS, id: string) => vals(s.subagents).some((x) => x.ticketId === id && (x.state === "running" || (x.state == null && x.lastSummary == null)));
 export { setSt as transitionTicketStatus, hasSub as hasActiveSubagents };
+const phones = (t: RT) => t.androidDeviceIds ?? (t.executionDomain === "android" ? [t.envId] : []);
+const sharePhone = (a: RT, b: RT) => phones(a).some(id => phones(b).includes(id));
 function shW(a: RT, b: RT) {
-  const ph = (t: RT) => t.androidDeviceIds ?? (t.executionDomain === "android" ? [t.envId] : []);
-  if (ph(a).some((id) => ph(b).includes(id))) return true;
+  if (sharePhone(a, b)) return true;
   if (a.executionDomain === "android" || b.executionDomain === "android" || a.envId !== b.envId) return false;
   if (a.directoryId && a.directoryId === b.directoryId) return true;
   const isW = (v: string) => /^[a-z]:[\\/]|^\\\\/i.test(v);
@@ -236,6 +241,36 @@ export { shW as ticketsShareWriteScope };
 const wEx = (t: RT) => !!(t.readOnly || (t.externalExecution && t.projectId && t.externalExecution.workspaceMode === "read_only"));
 const nLk = (t: RT) => !!(t.cleanupPending || hasApply(t) || (t.status === "waiting" && t.waiting?.reason === "quota"));
 export const isTicketHoldingWriteLock = (t: RT) => !wEx(t) && (t.status === "running" || t.status === "pausing" || nLk(t));
+
+/** Cleanup includes superseded and stopped epochs. Authorization for new work
+ * and result delivery uses the stricter executionRouteCurrent check. */
+export function isExecutionChildOf(parent: RT, child: RT) {
+  const r = child.executionRoute;
+  return parent.executionRoute?.kind === "own" && r?.kind === "assignment" && r.version === 1
+    && r.parentId === parent.id && child.id !== parent.id && child.originConversationId === parent.originConversationId
+    && child.originTopicId === parent.originTopicId;
+}
+
+/** A parked owner still owns any unmerged draft. Never queue another writer
+ * that would need that same lock to finish and wake its owner. */
+export function executionWriteConflict(s: RS, parent: RT, child: RT) {
+  const conflicts = (other: RT) => sharePhone(other, child) || (!wEx(other) && !wEx(child) && shW(other, child));
+  return conflicts(parent) || vals(s.tickets).some(other =>
+    other.id !== child.id && other.executionRoute?.kind === "assignment" && other.executionRoute.parentId === parent.id
+      && (isUnf(other) || nLk(other)) && conflicts(other));
+}
+
+/** Change the scheduling epoch only for this intent. A cancellation or an
+ * edit must never adopt work left behind by a different execution. */
+export function rebindExecutionAssignments(s: S, parent: T, nextEpoch: number) {
+  const owner = parent.executionRoute;
+  if (owner?.kind !== "own" || owner.version !== 1) return;
+  for (const child of vals(s.tickets)) {
+    const r = child.executionRoute;
+    if (r?.kind === "assignment" && isExecutionChildOf(parent, child) && r.parentEpoch === parent.runEpoch
+        && r.revision === owner.revision) r.parentEpoch = nextEpoch;
+  }
+}
 
 const ws = new Set<() => void>();
 let wP = false;

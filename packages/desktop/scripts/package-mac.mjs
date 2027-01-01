@@ -4,9 +4,10 @@ import fs from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { patchMacAppBundleUuids } from "./macho-uuid.mjs";
+import { MAC_TRAY_ICONS } from "./icon-assets.mjs";
 import {
   APP_ID, check, copyTree, desktopRoot, readMacBundleId, resolveTarget, rmForce, run, slug,
-  stageElectronApp, TRAY_BADGES, TRAY_TEMPLATES, verifyCodesign, verifyPackagedBundle,
+  stageElectronApp, verifyCodesign, verifyPackagedBundle,
   verifyRecoveryCleanupRuntime, withTempDir, writeSha256File,
 } from "./payload.mjs";
 
@@ -369,7 +370,7 @@ export async function verifyMacApp(bundle, opts = {}) {
   check(await readMacBundleId(bundle) === t.appId, "安装包应用标识不匹配。");
   return verifyPackagedBundle(bundle, {
     platform: "darwin", resourcesRel: "Contents/Resources", executableRel: `Contents/MacOS/${t.appName}`,
-    extraFiles: [...TRAY_TEMPLATES, ...TRAY_BADGES],
+    extraFiles: MAC_TRAY_ICONS,
     extraVerify: async ({ runtimeDir }) => {
       for (const entry of Array.isArray(opts.patchedUuids) ? opts.patchedUuids : []) {
         const { stdout: dump } = await run("/usr/bin/dwarfdump", ["--uuid", entry.executablePath]);
@@ -413,6 +414,7 @@ export async function packageMacApp(opts = {}) {
         NSDownloadsFolderUsageDescription: "Kulo 按你的授权处理下载目录中的任务文件。",
         NSCameraUsageDescription: "在你开启通话摄像头时，Kulo 将实时画面分享给所选模型。",
         NSLocalNetworkUsageDescription: "Kulo 按任务访问和诊断同一局域网内的设备与本地服务。",
+        NSBluetoothAlwaysUsageDescription: "Kulo 通过蓝牙与手机 Muse App 完成一次性设备配对，用于向 Meta Muse 发送消息。",
         NSAppleEventsUsageDescription: "Kulo 按你的授权通过系统事件操作应用，或通过信息和邮件读取、发送内容。"
       },
     }),

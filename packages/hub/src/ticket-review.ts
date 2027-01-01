@@ -2,6 +2,7 @@ import type { Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { AssistantDoc } from "./assistant-state.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
+import { executionBindingValid, executionRouteCurrent, isInternalAssignment } from "./execution-wait-guard.js";
 import { KuloProjectsDoc, ProjectError, type KuloProjectsState } from "./projects.js";
 import { computeWorkTargetAuthEpoch } from "./schedule-authority.js";
 import { matchesWorkerRelayRun, workerRelayKey } from "./scheduler-relay.js";
@@ -9,6 +10,7 @@ import { isActiveSettingsConversation, parseSettingsTopicConversationId, Setting
 import { isActiveRootConversation, KuloStateDoc, ownRecordValue, type KuloDurableState } from "./state.js";
 import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
 import { directMemberOfTopic, resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
+import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { workspaceTopic } from "./workspace-topic.js";
 
@@ -186,24 +188,73 @@ export async function assertTicketOperationInTx(
 }
 
 export function canReadTicketFiles(scope: TicketReviewScope, t: Ticket, personal: boolean): boolean {
+  // Raw assignment workspaces are never the selected deliverable.
+  if (isInternalAssignment(t)) return false;
   const review = ticketResultReview(scope, t);
   return !pendingTicketResult(t) && (!review || (personal && review.state === "read"));
 }
 
+// A child's chat and ticket scopes only record where the file was created.
+// Authority to show it comes from the accepted version and the root's relay.
+function selectedAssignmentAsset(scope: TicketReviewScope, t: Ticket, id: string): boolean {
+  const r = t.executionRoute;
+  if (r?.kind !== "assignment" || !executionRouteCurrent(scope.state, t) ||
+      scope.state.conversationToTicket[t.workerConversationId] !== t.id ||
+      r.receipt?.runEpoch !== t.runEpoch || r.receipt.key !== workerRelayKey(t) ||
+      r.accepted?.runEpoch !== t.runEpoch || r.accepted.key !== r.receipt.key ||
+      !isVerificationAcceptedForCurrentTicket(t)) return false;
+  const parent = ownRecordValue(scope.state.tickets, r.parentId);
+  if (!parent || scope.state.conversationToTicket[parent.workerConversationId] !== parent.id ||
+      parent.status !== "ready" || parent.latestReport?.state !== "ready" ||
+      !["inline", "submitted"].includes(parent.finalRelay?.state ?? "") || ticketResultReview(scope, parent)) return false;
+  const selected = parent.latestReport.attachments?.find(a => a.id === id);
+  return !!selected && !!t.latestReport?.attachments?.some(a => a.id === id && a.size === selected.size &&
+    a.mimeType === selected.mimeType && a.kind === selected.kind);
+}
+
 /** Returns undefined for ordinary uploads. A conversation scope on a worker result cannot
  * independently override a revoked ticket, including on old /api/uploads/... links. */
+export type UploadMaterialization = string | {
+  ticketId: string; androidDeviceId: string; runEpoch: number; conversationId: number;
+};
 export function canReadTicketUpload(
   scope: TicketReviewScope, record: { id: string; referenceScopes?: readonly string[]; ownerId?: string; internalOnly?: boolean },
-  personal = true, materializingTicketId?: string,
+  personal = true, materializing?: UploadMaterialization,
 ): boolean | undefined {
+  const phone = typeof materializing === "object" ? materializing : undefined;
+  const materializingTicketId = typeof materializing === "string" ? materializing : phone?.ticketId;
   let allowed: boolean | undefined;
   for (const ref of record.referenceScopes ?? []) {
+    // A media job first saves to the producing conversation. Until staging
+    // adds its ticket grant, only that producer may finish the handoff.
+    if (ref.startsWith("conversation:")) {
+      const workerId = ownRecordValue(scope.state.conversationToTicket, ref.slice(13));
+      const producer = ownRecordValue(scope.state.tickets, workerId);
+      if (producer?.executionVersion === "member-v2" && !record.referenceScopes?.includes(`ticket:${producer.id}`)) {
+        if (producer.id !== materializingTicketId || personal || record.internalOnly || record.referenceScopes?.length !== 1
+          || record.ownerId !== `agent:${producer.workerConversationId}` || ref !== `conversation:${producer.workerConversationId}`
+          || (producer.status !== "running" && producer.status !== "waiting") || producer.finalRelay
+          || !executionRouteCurrent(scope.state, producer) || originStatus(scope, producer) !== "active" || ticketResultReview(scope, producer)) return false;
+      }
+      continue;
+    }
     if (!ref.startsWith("ticket:")) continue;
     const t = ownRecordValue(scope.state.tickets, ref.slice(7));
     if (t?.inputAttachmentIds?.includes(record.id)) continue;
+    if (t && !executionBindingValid(t)) return false;
     const result = t?.latestReport;
     const attached = result?.overflowAsset?.id === record.id || result?.attachments?.some((a) => a.id === record.id);
-    if (!attached && !record.ownerId?.startsWith("agent:")) continue;
+    if (!attached && !t?.executionRoute && !record.ownerId?.startsWith("agent:")) continue;
+    // Only the live Android result callback can finish binding a phone-owned
+    // screenshot. This grant never applies to a normal attachment read.
+    if (!attached && t && phone && t.id === phone.ticketId && !personal && !record.internalOnly
+      && t.status === "running" && !t.finalRelay && t.runEpoch === phone.runEpoch
+      && t.workerConversationId === phone.conversationId && record.ownerId === phone.androidDeviceId
+      && (t.androidDeviceIds ?? (t.executionDomain === "android" ? [t.envId] : [])).includes(phone.androidDeviceId)
+      && record.referenceScopes?.includes(`conversation:${t.workerConversationId}`)
+      && record.referenceScopes.every(s => s === `conversation:${t.workerConversationId}` || s === `ticket:${t.id}`)
+      && executionRouteCurrent(scope.state, t) && originStatus(scope, t) === "active"
+      && !ticketResultReview(scope, t) && !pendingTicketResult(t)) continue;
     // Media jobs stage their result for the requesting worker before it can report it.
     // This narrow exception is only for restoring that worker's live input queue.
     if (!attached && t && t.id === materializingTicketId && !record.internalOnly && !personal
@@ -211,6 +262,10 @@ export function canReadTicketUpload(
       && ownRecordValue(scope.state.workerArtifacts, t.id)?.some((a) => a.id === record.id)
       && originStatus(scope, t) === "active" && !ticketResultReview(scope, t) && !pendingTicketResult(t)) continue;
     if (!t || !attached || pendingTicketResult(t)) return false;
+    if (t.executionRoute?.kind === "assignment" &&
+      (record.internalOnly || !selectedAssignmentAsset(scope, t, record.id))) return false;
+    if (t.executionRoute?.kind === "own" && (!executionRouteCurrent(scope.state, t) ||
+      !t.finalRelay || (t.finalRelay.state === "withheld" && !personal))) return false;
     const review = ticketResultReview(scope, t);
     // Ordinary worker drafts still require publication to an authorized conversation.
     // A reviewed, withheld result has no conversation to publish into.

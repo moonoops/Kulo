@@ -565,7 +565,7 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
 
 const ctx = BACKGROUND_CONTEXT;
 const j = path.join;
-const [DB, BACKUP, MARKER] = ["kulo.sqlite", "backups/kulo-before-state-v3.sqlite", "state-version.json"];
+const [DB, BACKUP, MARKER] = ["kulo.sqlite", "backups/kulo-before-state-v4.sqlite", "state-version.json"];
 const readTxt = (p: string) => fs.readFileSync(p, "utf8");
 const exists = (p: string) => fs.existsSync(p);
 const peerCfg = (d: string, deviceId: string) => mkPeer({ deviceId, hubUrl: "http://127.0.0.1:9", rootDir: j(d, "ws") });
@@ -659,7 +659,7 @@ function spawnTracked(args: string[], opts: Parameters<typeof spawn>[2], sig: No
   return { child, exited };
 }
 
-describe("Kulo state v3 migration", () => {
+describe("Kulo state v4 migration", () => {
   it("migrates blocked trees & retains active child slots", () => {
     const old = mkState(mkTicket("T1"), mkTicket("T2", { cleanupPending: true }));
     old.subagents![mkChild("T1").id] = mkChild("T1", { state: "ready", lastSummary: "done" });
@@ -684,9 +684,13 @@ describe("Kulo state v3 migration", () => {
   it.each([
     [1, mkTicket("T1"), 17],
     [2, mkTicket("T1", { status: "waiting", waiting: { reason: "user", since: 20, detail: "wait" } }), 18],
-  ] as const)("persists v%d -> v3 & blocks older readers", async (ver, rec, nextNum) => {
+    [3, mkTicket("T1", { status: "waiting", waiting: { reason: "user", since: 20, detail: "wait" } }), 19],
+  ] as const)("persists v%d -> v4 & blocks older readers", async (ver, rec, nextNum) => {
     const root = tmpDir();
     const legacy = await seedState(root, mkState(rec), ver);
+    if (ver === 3) {
+      writeFile(j(root, MARKER), JSON.stringify({version: 3, preparedAt: 1, backupFile: "backups/kulo-before-state-v3.sqlite"}));
+    }
     await prep(root);
     const cur = await openHarness(root);
     await cur.commit(async (tx) => {
@@ -695,9 +699,9 @@ describe("Kulo state v3 migration", () => {
       s.nextTicketNumber = nextNum;
     }, ctx);
     await cur.close(ctx);
-    eq([storedVer(j(root, DB)), storedVer(j(root, BACKUP))], [3, ver]);
+    eq([storedVer(j(root, DB)), storedVer(j(root, BACKUP))], [4, ver]);
     const oldProg = await openHarness(root);
-    const re = new RegExp(`newer version 3 than ${ver}`);
+    const re = new RegExp(`newer version 4 than ${ver}`);
     const failP = (p: Promise<unknown>, r: RegExp | string) => expect(p).rejects.toThrow(r);
     await failP(oldProg.snapshot(legacy, ctx), re);
     await failP(oldProg.commit(async (tx) => void ((await tx.doc(legacy)).nextTicketNumber = 0), ctx), re);
@@ -712,7 +716,7 @@ describe("Kulo state v3 migration", () => {
     writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE wal_probe(v TEXT); INSERT INTO wal_probe VALUES('before');");
     expect(fs.statSync(j(root, `${DB}-wal`)).size).toBeGreaterThan(32);
     await prep(root);
-    match(readJson(root, MARKER), { version: 3, backupFile: BACKUP });
+    match(readJson(root, MARKER), { version: 4, backupFile: BACKUP });
     const firstMarker = readTxt(j(root, MARKER));
     const bPath = j(root, BACKUP);
     const initHash = sha256(bPath);
@@ -736,7 +740,7 @@ describe("Kulo state v3 migration", () => {
     eq([sha256(j(reuse, BACKUP)), readJson<{ backupFile: string }>(reuse, MARKER).backupFile], [reuseHash, BACKUP]);
     const fresh = j(tmpDir(), "new-state");
     await prep(fresh);
-    match(readJson(fresh, MARKER), { version: 3 });
+    match(readJson(fresh, MARKER), { version: 4 });
     await prep(fresh);
     eq(fs.readdirSync(fresh), [MARKER]);
     const d = (id: string) => j(tmpDir(), id);
@@ -748,24 +752,24 @@ describe("Kulo state v3 migration", () => {
       check(dir);
     };
     await runSeq([
-      [(dir: string) => writeFile(j(dir, MARKER), '{"version":4}'), /newer version 4 than 3/, (dir: string) => eq(fs.readdirSync(dir), [MARKER])],
+      [(dir: string) => writeFile(j(dir, MARKER), '{"version":5}'), /newer version 5 than 4/, (dir: string) => eq(fs.readdirSync(dir), [MARKER])],
       [async (dir: string) => {
         await seedState(dir);
-        withDb(j(dir, DB), (db) => db.exec("UPDATE document_revisions SET version = 4;"));
-        writeFile(j(dir, MARKER), '{"version":3,"preparedAt":0}');
-      }, /newer version 4 than 3/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 4])],
+        withDb(j(dir, DB), (db) => db.exec("UPDATE document_revisions SET version = 5;"));
+        writeFile(j(dir, MARKER), '{"version":4,"preparedAt":0}');
+      }, /newer version 5 than 4/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 5])],
       [async (dir: string) => {
         await seedState(dir);
-        withDb(j(dir, DB), (db) => db.exec(`UPDATE documents SET kind = '"kulo.state"' WHERE kind = 'kulo.state'; UPDATE document_revisions SET version = 4;`));
-        writeFile(j(dir, MARKER), '{"version":3,"preparedAt":0}');
-      }, /newer version 4 than 3/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 4])],
+        withDb(j(dir, DB), (db) => db.exec(`UPDATE documents SET kind = '"kulo.state"' WHERE kind = 'kulo.state'; UPDATE document_revisions SET version = 5;`));
+        writeFile(j(dir, MARKER), '{"version":4,"preparedAt":0}');
+      }, /newer version 5 than 4/, (dir: string) => eq([exists(j(dir, "backups")), storedVer(j(dir, DB))], [false, 5])],
       [async (dir: string) => {
         await seedState(dir);
         writeFile(j(dir, BACKUP), "incomplete");
       }, undefined, (dir: string) => is(exists(j(dir, MARKER)), false)],
       [async (dir: string) => {
         await seedState(dir);
-        writeFile(j(dir, MARKER), '{"version":3,"preparedAt":0,"backupFile":true}');
+        writeFile(j(dir, MARKER), '{"version":4,"preparedAt":0,"backupFile":true}');
       }, /Invalid Kulo state storage version marker/, (dir: string) => is(exists(j(dir, "backups")), false)],
     ] as const, ([s, r, c]) => badCase(s, r, c));
   });

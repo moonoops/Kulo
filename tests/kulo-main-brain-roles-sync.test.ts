@@ -75,23 +75,23 @@ describe("Workspace member selection and native session isolation", () => {
     expect(noSearch).toMatch(/History search is off|历史检索关闭/);
     expect(noSearch).not.toMatch(/kulo_memory|kulo_dispatch|kulo_tasks/);
     const groupKulo = buildMainBrainStaticPrompt({ ...member, workspaceMemberId: "kulo" });
-    expect(groupKulo).toContain('kulo_tasks(action="members")');
+    expect(groupKulo).not.toMatch(/action="members"|member_id|assignment_versions|kulo_work/);
     expect(groupKulo).toContain('kulo_tasks(action="status")');
-    expect(groupKulo).toMatch(/kulo_dispatch\(goal[^)]*project_id[^)]*target_device/);
+    expect(groupKulo).toMatch(/kulo_dispatch\([^)]*project_id[^)]*target_device/);
     expect(groupKulo).toContain("attachments");
     expect(groupKulo).not.toContain("member_work");
     expect(own).not.toContain("member_work");
     expect(groupKulo).not.toContain('action="environment"');
-    expect(groupKulo).toMatch(/summarize once|汇总一次/);
+    expect(groupKulo).toMatch(/Deliver once|交付一次/);
   });
 
-  it.each(["isolated_brain", "federated_os"] as const)("leaves self-execution and delegation to Kulo under %s", posture => {
+  it.each(["isolated_brain", "federated_os"] as const)("leaves coordination to Kulo's own execution under %s", posture => {
     for (const language of ["zh", "en"]) {
       const p = buildMainBrainStaticPrompt({ language, posture });
-      expect(p).toContain('kulo_tasks(action="members")');
+      expect(p).not.toMatch(/action="members"|member_id|assignment_versions|kulo_work/);
       expect(p).toContain('kulo_tasks(action="status").member_work');
-      expect(p).toContain("member_id");
-      expect(p).toContain("assignment_versions");
+      expect(p).toMatch(/your own execution|本人执行会话/);
+      expect(p).toMatch(/original request|用户原话/);
       expect(p).toMatch(/No substitutions|勿替换/);
       expect(p).not.toMatch(/scout|checker|architect|coder|model_id|task_kind/);
     }
@@ -182,7 +182,8 @@ describe("Workspace member selection and native session isolation", () => {
     const initial = await runTurn("hello");
     expect(initial.sessionId).toBeUndefined();
     expect(initial.mainBrain?.reanchorInstructions).toBe(true);
-    expect(initial.mainBrain?.staticPrompt).toContain('kulo_tasks(action="members")');
+    expect(initial.mainBrain?.staticPrompt).toMatch(/your own execution|本人执行会话/);
+    expect(initial.mainBrain?.staticPrompt).not.toContain('kulo_tasks(action="members")');
     expect(initial.mainBrain?.sessionSeed).not.toMatch(/Coder|Scout|gpt-5.4|opencode:local/);
     for (const change of [
       () => { roles = { ...roles, scout: { ...roles.scout!, enabled: true } }; },

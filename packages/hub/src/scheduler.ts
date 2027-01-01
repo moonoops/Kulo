@@ -2,9 +2,12 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { defineTask, type AgentChange, type Extension, type TaskRuntime } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { bindArtifactPreviews } from "./artifact-evidence.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
+import { hasCurrentReceipt, isInternalAssignment } from "./execution-wait-guard.js";
+import { executionStartBlock, incompleteAssignment, parkForMembers, receiveMemberReport, shouldParkForMembers } from "./execution-wait.js";
 import { runMemberExecution } from "./member-execution.js";
 import { pendingMemberGuidance } from "./member-execution-tools.js";
 import type { MaterializedExternalAttachment } from "./prompts/external-agent.js";
@@ -41,6 +44,7 @@ export interface WorkerTicketTaskDependencies {
   recoveryTask?: ReturnType<typeof createFailureRecoveryTask>;
   envManager: EnvManager; uploads: KuloUploadStore; getMaxConcurrentWorkers: () => number;
   onTicketsChanged?: () => void; onInlineCandidateSettled?: (ticketId: string) => void;
+  canReceiveInline?: import("./hub-kernel-ports.js").InlineDispatchWaiters["canReceive"];
   onTicketRunning?: (ticketId: string, workerConversationId: number, runEpoch: number) => void;
   onTicketSettled?: (ticketId: string) => void | Promise<void>;
   onTicketRelayCommitted?: (ticketId: string, key: string, context: Context) => Promise<void>;
@@ -222,7 +226,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               notified = true;
               return COMPLETED;
             }
-            const agentBlock = deps.ticketAgentBlock?.(t!);
+            const agentBlock = executionStartBlock(st, t!) ?? deps.ticketAgentBlock?.(t!);
             if (agentBlock) return applyAgentBlock(t!, agentBlock, now);
             if (!online(t!)) {
               t!.waiting = { reason: "env", since: now, detail: `执行设备 ${t!.envId} 离线` };
@@ -271,7 +275,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         const snap = await rt.snapshot(S.KuloStateDoc, ctx);
         const t = snap?.tickets[ticketId];
         if (isStale(t, runEpoch)) return releaseAndAbort(rt, ctx, ticketId, runEpoch);
-        const agentBlock = deps.ticketAgentBlock?.(t!);
+        const agentBlock = executionStartBlock(snap!, t!) ?? deps.ticketAgentBlock?.(t!);
         if (agentBlock) {
           await commitT(rt, ctx, t!.id, async (cur) => (!cur || cur.runEpoch !== runEpoch ? ABORTED : applyAgentBlock(cur, agentBlock, rt.now())));
           return;
@@ -307,7 +311,12 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           await commitT(rt, ctx, ticketId, async (t) => { releasePendingRelay(t, runEpoch, taskId); return ABORTED; });
           return;
         }
-        const prior = pending.finalRelay?.runEpoch === runEpoch ? pending.finalRelay : undefined;
+        if (hasCurrentReceipt(pending) || pending.waiting?.reason === "members" && !pending.activeTaskId) {
+          await commitVal(rt, ctx, COMPLETED);
+          return;
+        }
+        const internal = isInternalAssignment(pending);
+        const prior = !internal && pending.finalRelay?.runEpoch === runEpoch ? pending.finalRelay : undefined;
         const deliveredByPeer = prior?.state === "submitted" && !!prior.combinedPrimary;
         if (prior && (prior.taskId !== taskId || (!pending.finalRelayPending && !deliveredByPeer))) {
           await commitVal(rt, ctx, COMPLETED);
@@ -323,7 +332,9 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           });
           return;
         }
-        const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } } : pending;
+        const waitingForMembers = shouldParkForMembers(snap!, pending);
+        const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } }
+          : waitingForMembers ? { ...pending, waiting: { reason: "members" as const, since: rt.now() } } : pending;
         const cleanup = prior ? undefined : await deps.prepareTicketRelease?.(relTarget, ctx);
         let builtInDiff: P.StagedWorkspaceDiffSummary | undefined;
         let diffError: string | undefined;
@@ -335,7 +346,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         let settledRun = false, finishingRelay = false;
         let waitingReason: P.TicketWait["reason"] | undefined;
         let relay: WorkerReportDelivery | undefined;
-        const willReady = !pending.waiting && !cp.unansweredReason && pending.latestReport?.state === "ready";
+        const willReady = !waitingForMembers && !pending.waiting && !cp.unansweredReason && pending.latestReport?.state === "ready";
         const stg = stagedInfoOf(pending);
         if (
           !prior && stg.kind === "builtin" && stg.active && !isTicketClosed(pending) && deps.inspectBuiltInStagedDiff
@@ -363,11 +374,16 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           extZeroDiscarded = true;
         }
         const searchEvidence = ES.collectSearchEvidence(
-          pending.workerConversationId && !prior?.batchUntil ? (await rt.context(pending.workerConversationId as never, ctx)).entries : [],
+          !internal && pending.workerConversationId && !prior?.batchUntil ? (await rt.context(pending.workerConversationId as never, ctx)).entries : [],
         );
 
         await commitT(rt, ctx, ticketId, async (t, st, tx) => {
           if (!t || !matchesWorkerRelayRun(t, pending) || (t.activeTaskId !== undefined && t.activeTaskId !== taskId)) return COMPLETED;
+          if (hasCurrentReceipt(t) || t.waiting?.reason === "members" && !t.activeTaskId) return COMPLETED;
+          if (isInternalAssignment(t) || internal) {
+            delete t.finalRelay;
+            delete t.finalRelayPending;
+          }
           if (t.finalRelay?.runEpoch === runEpoch && !t.finalRelayPending && t.finalRelay.state === "pending") return COMPLETED;
           if (t.finalRelay?.runEpoch === runEpoch && (t.finalRelay.taskId !== taskId || t.finalRelay.state !== "pending")) {
             finishingRelay = t.finalRelay.taskId === taskId && Boolean(t.finalRelayPending || t.finalRelay.combinedPrimary);
@@ -413,7 +429,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             parked = true;
             waitingReason = reason;
           };
-          if (t.waiting && !isBlockedWait(t.waiting, t.latestReport)) {
+          if (t.waiting && t.waiting.reason !== "members" && !isBlockedWait(t.waiting, t.latestReport)) {
             if (t.waiting.reason === "quota") attachBuiltInDiff(t, builtInDiff);
             parkWait(t.waiting.reason, t.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t));
             if (t.waiting.reason === "time") {
@@ -438,6 +454,12 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             parkWait("quota", false);
             return COMPLETED;
           }
+          if (shouldParkForMembers(st, t)) {
+            attachBuiltInDiff(t, builtInDiff);
+            await parkForMembers(tx, st, t, { workerTask, online }, now);
+            parked = true;
+            return COMPLETED;
+          }
 
           let unverifiedWaitingDetail: string | undefined;
           let finalReport: P.WorkerReportRecord;
@@ -452,7 +474,11 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             finalReport = unverified.report;
             unverifiedWaitingDetail = unverified.waitingDetail;
           }
-          const pendArts = [...new Map([...(st.workerArtifacts?.[t.id] ?? []), ...(finalReport.attachments ?? [])].map((a) => [a.id, a])).values()];
+          const missing = incompleteAssignment(st, t);
+          if (missing && finalReport.state === "ready") {
+            finalReport = { state: "blocked", summary: missing, question: missing, at: now };
+          }
+          const pendArts = missing ? [] : [...new Map([...(st.workerArtifacts?.[t.id] ?? []), ...(finalReport.attachments ?? [])].map((a) => [a.id, a])).values()];
           if (pendArts.length) finalReport = { ...finalReport, attachments: pendArts };
           const delivFail = st.fileDeliveryFailures?.[t.id];
           const hasFileDeliveryFail = Boolean(delivFail?.runEpoch === t.runEpoch && Object.keys(delivFail.errors).length);
@@ -516,6 +542,13 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             const mapped = st.conversationToTopic?.[String(t.originConversationId)];
             if (!t.originTopicId && mapped) t.originTopicId = mapped;
             if (!prior || !t.relayOwnerKey) t.relayOwnerKey = ownerKey;
+            bindArtifactPreviews(t, deps.uploads);
+          }
+          if (internal || isInternalAssignment(t)) {
+            await receiveMemberReport(tx, st, t, { workerTask, online }, now);
+            waitingReason = undefined;
+            parked = true;
+            return COMPLETED;
           }
           let key = workerRelayKey(t);
           if (!ownerKey || !t.originConversationId || (prior && prior.key !== key)) {
@@ -574,7 +607,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           if (!relay) deps.onTicketsChanged?.();
         }
         if (parked) {
-          deps.onInlineCandidateSettled?.(ticketId);
+          if (!internal) deps.onInlineCandidateSettled?.(ticketId);
           if (interruptedContinue) await deps.resumeWaitingTicket?.(ticketId, ctx);
           return;
         }

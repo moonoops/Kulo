@@ -3,12 +3,12 @@
 .kulo-chat-artifact {
   container-type: inline-size;
   width: 100%; min-width: 0; gap: 0; padding: 0; overflow: hidden;
-  border: 1px solid var(--kulo-card-edge);
+  border: 1px solid var(--kulo-file-edge);
   border-radius: var(--kulo-card-radius);
   box-shadow: none;
 }
 .kulo-chat-artifact[data-compact="true"] { width: min(100%, 390px); }
-.kulo-artifact-inline-stage { min-width: 0; border-top: 1px solid var(--separator); }
+.kulo-artifact-inline-stage { min-width: 0; border-top: 1px solid var(--kulo-file-divider); }
 .kulo-artifact-live-preview, .kulo-image-paper {
   color-scheme: only light;
   --surface: color-mix(in srgb, CanvasText 1%, Canvas);
@@ -66,3 +66,5 @@
 }
 
 .kulo-file-dialog .modal__heading { min-width: 0; max-width: 100%; }
+
+.kulo-file-dialog .kulo-artifact-actions { flex-wrap: wrap; }

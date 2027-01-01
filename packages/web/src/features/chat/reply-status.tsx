@@ -7,6 +7,9 @@ import { useClipboardCopy } from "./message-motion";
 export type RetryOf = NonNullable<Extract<ClientToHubMessage, { type: "chat.retry" }>["retryOf"]>;
 export function recoveryTarget(item: ChatDisplayItem, visible: ReadonlyMap<number, ChatDisplayItem>): RetryOf | undefined {
   if (item.meta?.retryable !== true || !isReplyFailureNotice(item)) return;
+  // Only a built-in failure can own a historical retryOf. The ACP live
+  // turn has its own recovery rules, even if stale cache fields coexist.
+  if (item.meta.path === "acp" || (typeof item.meta.failureReason === "string" && item.meta.failureReason.startsWith("main_brain_"))) return;
   const { sourceMessageId, failureTaskId } = item.meta;
   if (!visible.has(sourceMessageId) ||
     typeof failureTaskId !== "number" || !Number.isSafeInteger(failureTaskId) || failureTaskId <= 0) return;

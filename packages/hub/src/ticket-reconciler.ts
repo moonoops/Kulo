@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { ExternalArtifactPreviews } from "./artifact-preview-acp.js";
 import fs from "node:fs";
-import path from "node:path";
+import { readPendingFile, reportDraft } from "./external-report-files.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
@@ -16,15 +17,18 @@ import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import { privateMetadata } from "./orchestrator-tool-overflow.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { publishExecutionAsset } from "./content-assets.js";
+import { stageArtifactPreview } from "./artifact-evidence.js";
 import { compact } from "./core/validation.js";
 import { connectionPermitted, currentConnectionRequest, liveTicketConnections, privateConnectionChat, privateConnectionExecutor } from "./connection-access.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
+import { settleRecoveredWait, submitParkedQuestion } from "./execution-wait-question.js";
 import {
   assertExternalAgentScope, createExternalAgentToolHandler, ExternalAgentToolError, McpOutputTurn,
   type ExternalAgentReportFile, type ExternalAgentToolHost,
   type ExternalAgentToolScope,
 } from "./external-agent-tools.js";
-import type { HubComputerController } from "./hub-computer-controller.js";
+import type { HubComputerControl } from "./computer/computer-wiring.js";
 import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
 import type { HubHostActions } from "./hub-host-actions.js";
 import type { HubWatchdog } from "./restart-gate.js";
@@ -39,7 +43,7 @@ import { memberRequestId } from "./member-execution-tools.js";
 import { canAnswerWorkerPermission, isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
 import { reportDelegatedProgressInTx } from "./work-progress.js";
-import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
+import { formatConnectionRequestMessage } from "./prompts/events-and-jobs.js";
 import { formatWorkerInitialPrompt } from "./prompts/external-agent.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
@@ -64,7 +68,7 @@ type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projec
   ports: {
     discardOutput?: (runId: string) => void;
     watchdog: Pick<HubWatchdog, "untrack">;
-    computer: Pick<HubComputerController, "buildTicketSessionCleanupTasks">;
+    computer: Pick<HubComputerControl, "onTicketEnded">;
     hostActions: Pick<HubHostActions, "relayRequest">;
     connectionsBridge: Pick<HubConnectionsBridge, "resumeConnectionDecision">;
     stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
@@ -74,7 +78,7 @@ type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projec
     notifyInlineWaiters: (ticketId: string) => void;
     ensureTopicWatchedByConversation: (conversationId: number, ctx: Context) => Promise<void>;
     broadcastProjects: () => Promise<void>;
-    steerTicket: (params: SteerTicketParams, ctx: Context) => Promise<P.TicketCardView>;
+    steerTicket: (params: SteerTicketParams & { expectedRunEpoch?: number }, ctx: Context) => Promise<P.TicketCardView>;
     onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
   };
 };
@@ -243,10 +247,12 @@ export class TicketReconciler {
           || (t.delegation?.admission !== undefined && (closed.value.run.kind !== ext!.binding.kind
             || t.delegation.admission.runId !== runId || t.delegation.admission.runEpoch !== closed.value.run.runEpoch));
       }
-      if (ext) {
+      if (ext || t.executionRoute?.kind === "own") {
         const st = await harness.snapshot(S.KuloStateDoc, BG);
         const retiring = isTicketClosed(t) || t.status === "pausing";
-        extPending ||= Object.values(st?.tickets ?? {}).some((c) => c.id !== t.id && c.parentTicketId === t.id && (c.cleanupPending || (retiring && S.isTicketUnfinished(c))));
+        extPending ||= Object.values(st?.tickets ?? {}).some(c => c.id !== t.id &&
+          (c.parentTicketId === t.id && (c.cleanupPending || (retiring && S.isTicketUnfinished(c)))
+            || isTicketClosed(t) && S.isExecutionChildOf(t, c) && (c.cleanupPending || S.isTicketUnfinished(c))));
       }
       const discardBuiltIn = staged.kind === "builtin" && staged.active && (isTicketClosed(t) || (t.status === "ready" && !S.hasPendingWorkspaceApply(t)));
       const [conn, worker, ...computer] = await Promise.allSettled([
@@ -271,10 +277,10 @@ export class TicketReconciler {
             throw new Error("手机任务尚未确认静止。");
           }
         }),
-        ...ports.computer.buildTicketSessionCleanupTasks(t.id, compact({ ...opts, inheritedBrowserSession: t.inheritedBrowserSession })),
+        ...ports.computer.onTicketEnded(t.id, opts),
       ]);
       if (worker!.status === "rejected") throw worker!.reason;
-      return { cleanupPending: conn!.status === "rejected" || worker!.value.cleanupPending || computer.some((r) => r.status === "rejected") };
+      return { cleanupPending: extPending || conn!.status === "rejected" || worker!.value.cleanupPending || computer.some((r) => r.status === "rejected") };
     } catch (e) {
       console.error(`[KuloCleanup:${t.id}]`, e);
       return { cleanupPending: true };
@@ -318,6 +324,7 @@ export class TicketReconciler {
         if (isDeliveringTicketReport(task, ports.workerTicketTask.definition.name, live)) return false;
       }
       if (disabled) delete live.wakePending;
+      S.rebindExecutionAssignments(st, live, epoch);
       live.runEpoch = epoch;
       bumpModelEscalationEpoch(live, t.runEpoch, epoch);
       if (st.ticketExecutionModes?.[ticketId]) {
@@ -349,15 +356,7 @@ export class TicketReconciler {
       if (live.waiting?.reason === "time") {
         live.activeTaskId = await TD.spawnWorkerTaskInTx(tx, ports.workerTicketTask, live, { runEpoch: live.runEpoch, promptOverride: null });
       }
-      // A recovered worker can park before normal report delivery. Commit a
-      // plain member question with that transition, leaving approval flows alone.
-      const w = live.waiting;
-      if (live.memberExecution?.mode === "delegated" && live.memberExecution.scope !== "private"
-        && live.latestReport?.state === "blocked" && live.latestReport.question?.trim()
-        && (w?.reason === "coordinator" || w?.reason === "user") && !w.waitToken && !w.cardId && !w.requestId) {
-        if (!live.wakePending && await isWorkerRelayOriginCurrent(tx, live)) await publishMemberUpdate(tx, live);
-        return true;
-      }
+      return settleRecoveredWait(tx, st, live, { workerTask: ports.workerTicketTask, online: this.#online }, now);
     }, BG);
     this.#parking.delete(ticketId);
     ports.watchdog.untrack(ticketId, t.runEpoch);
@@ -371,20 +370,10 @@ export class TicketReconciler {
       const latest = await harness.snapshot(S.KuloStateDoc, BG);
       const cur = latest?.tickets[ticketId];
       if (cur?.runEpoch === epoch && !cur.wakePending && latest && TD.isTicketOriginTopicAlive(latest, await harness.snapshot(SettingsAssistantDoc, BG), t.originTopicId)) {
-        const report = cur.latestReport?.state === "blocked" ? cur.latestReport : undefined;
-        const question = report?.question ?? preserved.detail ?? "请确认下一步";
         const origin = await harness.conversation(TD.originConvIdOf(t), BG);
         if (origin) {
           await ports.ensureTopicWatchedByConversation(Number(origin.id), BG);
-          const submitted = await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
-            content: ({ isAcp }) => (isBlockedCoord
-              ? formatWorkerRelayMessage({ ticketId, title: cur.title, role: cur.role, report: report ?? { state: "blocked", summary: question, question, at: Date.now() }, acpMainBrain: isAcp })
-              : `[KULO_WORKER_RELAY]\nTicket ${P.escapeUntrustedText(t.title)} is waiting on user confirmation: ${P.escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`),
-            requestId: isBlockedCoord ? `kulo:relay:${ticketId}:${epoch}` : `kulo:wait-user:${ticketId}:${epoch}`,
-            entryKind: S.WorkerRelayEntry.kind,
-            entryData: { ticketId, title: cur.title, role: cur.role, state: "blocked", summary: report?.summary ?? question, question, deliverable: report?.deliverable ?? null },
-            eventTools: isBlockedCoord ? ["kulo_inspect", "kulo_ticket_ask_user"] : undefined,
-          }), BG);
+          const submitted = await harness.commit(tx => submitParkedQuestion(tx, origin, cur, isBlockedCoord), BG);
           if (submitted?.acpRelay && ports.onAcpMainBrainRelay) {
             await Promise.resolve(ports.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});
           }
@@ -394,7 +383,7 @@ export class TicketReconciler {
     }
     if (preserved.reason === "connection") await this.relayConnectionRequest(ticketId);
     if (preserved.reason === "coordinator" && isHostReq) await ports.hostActions.relayRequest(ticketId);
-    ports.notifyInlineWaiters(ticketId);
+    if (!isInternalAssignment(t)) ports.notifyInlineWaiters(ticketId);
     await runtimeGates.broadcastTickets(BG);
   }
 
@@ -405,7 +394,7 @@ export class TicketReconciler {
     if (runtimeGates.isRecovering()) return;
     const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     const wr = t?.waiting?.reason;
-    if (!t || t.status !== "waiting" || hasMediaWait(t) || wr === "quota" || t.cleanupPending || t.schedule?.plan?.pauseReason || t.schedule?.plan?.cancelledAt) return;
+    if (!t || t.status !== "waiting" || hasMediaWait(t) || wr === "quota" || wr === "members" || t.cleanupPending || t.schedule?.plan?.pauseReason || t.schedule?.plan?.cancelledAt) return;
     if ((wr === "user" || wr === "connection" || wr === "coordinator") && !t.wakePending) return;
     if (!t.wakePending && t.schedule?.nextRunAt != null && S.hasPendingWorkspaceApply(t)) return;
     const now = Date.now();
@@ -448,7 +437,7 @@ export class TicketReconciler {
         : t.executionDomain === "android"
           ? "Wait condition satisfied. Re-observe the target Android phone first and verify prior action receipts and current screen state before continuing; never replay completed or uncertain side effects."
           : "Wait condition satisfied. Incorporate any follow-up instructions, inspect workspace file changes and unconfirmed tool results first, and continue without repeating completed side effects.";
-      await ports.steerTicket({ ticketId, commandId: `wake:${ticketId}:${t.runEpoch}`, text }, ctx);
+      await ports.steerTicket({ ticketId, commandId: `wake:${ticketId}:${t.runEpoch}`, text, systemFollowUp: true, expectedRunEpoch: t.runEpoch }, ctx);
     } catch (e) {
       await this.#editTicket(ticketId, ctx, (cur) => {
         if (cur.runEpoch === t.runEpoch && cur.status === "waiting" && cur.waiting) {
@@ -473,6 +462,7 @@ export interface ExternalCapabilityRuntime {
 type ExternalRuntimeDeps = Omit<TD.TicketCoreDeps, "projects"> & {
   service?: (ticket: Readonly<P.TicketRecord>, args: unknown) => Promise<unknown>;
   stateDir: string; defaultIdentityDir: string;
+  execution?: import("./execution-actions.js").ExecutionTool;
   getBuiltinMemory?: () => Pick<BuiltinMemoryService, "isSharedEffectiveActive" | "recallForWorkerTicket" | "retainExternalMcpMemory"> | undefined;
   capabilities?: ExternalCapabilityRuntime;
   isCapabilityToolAllowed?: (ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName) => boolean | Promise<boolean>;
@@ -517,6 +507,7 @@ function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRec
 }
 
 export class TicketExternalRuntime {
+  readonly #drafts = new ExternalArtifactPreviews();
   readonly #outputs = new Map<string, McpOutputTurn>();
   readonly #androidCalls = new Map<string, AndroidCalls>();
   constructor(private readonly d: ExternalRuntimeDeps) {}
@@ -524,6 +515,7 @@ export class TicketExternalRuntime {
   revalidateOutputs() { for (const output of this.#outputs.values()) output.revalidate(); }
 
   discardOutput(id: string) {
+    this.#drafts.stop(id);
     this.#androidCalls.delete(id);
     this.#outputs.get(id)?.discard();
     this.#outputs.delete(id);
@@ -602,6 +594,7 @@ export class TicketExternalRuntime {
       if (d.isCapabilityToolAllowed && !(await d.isCapabilityToolAllowed(t, toolName))) {
         throw new ExternalAgentToolError("capability_disabled", `当前任务未授权使用 ${toolName}。`);
       }
+      return t;
     };
     const forwardCapability = (toolName: P.ExternalAgentMcpToolName, key: keyof ExternalCapabilityRuntime) =>
       async (scope: ExternalAgentToolScope, args: Record<string, unknown>) => {
@@ -620,10 +613,19 @@ export class TicketExternalRuntime {
       return turn?.ownsTicket(scope) ? turn : undefined;
     };
     const host: ExternalAgentToolHost & ExternalCapabilityRuntime = {
+      artifact: (s, args) => this.#drafts.preview(d, s.runId, args, async () => {
+        if (!d.resolveEnabledMcpTools) throw new ExternalAgentToolError("capability_disabled", "未确认预览能力。");
+        return assertCapabilityAllowed(s, "kulo_artifact");
+      }),
+      execution: async (scope, name, args) => {
+        await assertCapabilityAllowed(scope, name);
+        if (!d.execution) throw new ExternalAgentToolError("capability_disabled", "该执行会话未获授权。");
+        return d.execution(await snapT(scope), name, args, scope.callId ?? "", BACKGROUND_CONTEXT, scope.inlineTextBytes);
+      },
       output,
       readOutput: async (scope, args) => {
         await assertCapabilityAllowed(scope, "kulo_tool_output_read");
-        return output(scope)?.read(args) ?? { status: "unavailable" };
+        return output(scope)?.read(args, scope.inlineTextBytes) ?? { status: "unavailable" };
       },
       service: async (scope, args) => {
         await assertCapabilityAllowed(scope, "kulo_service");
@@ -650,7 +652,7 @@ export class TicketExternalRuntime {
             throw new ExternalAgentToolError("external_task_scope_expired", "本次任务已经提交结果。");
           }
           applyExternalReportInTx(live, finalized, nextVer);
-          if (finalized.state === "progress" && !await publishMemberUpdate(tx, live)) {
+          if (finalized.state === "progress" && !isInternalAssignment(live) && !await publishMemberUpdate(tx, live)) {
             await reportDelegatedProgressInTx(tx, live, { kind: "external", proof });
           }
         }, BG);
@@ -658,7 +660,7 @@ export class TicketExternalRuntime {
         const terminal = finalized.state === "ready" || finalized.state === "blocked" || finalized.state === "failed";
         return compact({
           recorded: true, pendingNativeCompletion: true,
-          instruction: terminal ? "Report recorded. End your turn immediately with one brief sentence; do not repeat the full report or make further edits." : undefined,
+          instruction: terminal ? "Report recorded. End your turn immediately. No further text needed. Do not make further edits." : undefined,
           stagedAssets: stagedAtts?.length ? stagedAtts.map((a) => ({ id: a.id, name: a.name })) : undefined,
           overflowAssetId: finalized.overflowAsset?.id,
         });
@@ -817,21 +819,21 @@ export class TicketExternalRuntime {
         continue;
       }
       const stagedAtts: P.ChatAttachment[] = [];
+      if ((pending.files ?? []).reduce((total, file) => total + file.size, 0) > 50 * 1024 * 1024) {
+        throw new Error("离线交卷文件总大小超限。");
+      }
       for (const [index, file] of (pending.files ?? []).entries()) {
         if (index > 0) await this.#requireGrant(t, ctx);
         const ownerId = `agent:${cur.workerConversationId}`;
-        const readRes = await envManager.createExecutionEnv(cur.envId, path.dirname(file.snapshotPath)).readBinaryFile(file.snapshotPath, ctx);
-        await this.#requireGrant(t, ctx);
-        if (!readRes.ok) throw new Error(`无法读取离线交卷文件快照：${file.originalPath}`);
-        const bytes = Buffer.from(readRes.value);
-        if (bytes.byteLength !== file.size || sha256Hex(bytes) !== file.sha256) {
-          throw new Error(`离线交卷文件快照校验失败：${file.originalPath}`);
-        }
+        const bytes = await readPendingFile(envManager, cur, pending, index, () => this.#requireGrant(t, ctx), ctx.abortSignal);
+        const platform = envManager.getEnvDescriptor(cur.envId)?.platform;
+        const draft = cur.executionRoute && reportDraft(cur, file.originalPath, platform);
         const saved = uploads.saveUpload({
-          name: file.name ?? path.basename(file.originalPath), mimeType: file.mimeType, bytes, ownerId,
+          name: file.name ?? TD.pathApiForPlatform(platform).basename(file.originalPath), mimeType: file.mimeType, bytes, ownerId,
           idempotencyKey: `ext-outbox:${cur.id}:${cur.runEpoch}:${pending.reportId}:${index}`,
         });
         TD.bindTicketUpload(uploads, saved, cur, ownerId);
+        if (draft) stageArtifactPreview(cur, draft.resolvedPath, saved, uploads);
         stagedAtts.push(saved);
       }
       const { finalized, nextVer } = this.#finalizeReport(cur, compact({
@@ -867,18 +869,11 @@ export class TicketExternalRuntime {
     const envDesc = d.envManager.getEnvDescriptor(t.envId);
     if (!envDesc?.online) throw new Error("执行设备离线，无法读取待审产物文件。");
     const api = TD.pathApiForPlatform(envDesc.platform);
-    const stagedInfo = stagedInfoOf(t);
-    const stagedCwd = stagedInfo.kind === "external" && stagedInfo.active ? stagedInfo.stagedCwd : undefined;
     const protectedPaths = [d.stateDir, resolveEffectiveIdentityDir(d.liveSettings.get(), d.defaultIdentityDir)];
     const staged: P.ChatAttachment[] = [];
     for (const [index, item] of files.entries()) {
       await this.#requireGrant(t);
-      const scratch = t.scratchDir && api.isAbsolute(item.path) && TD.isInsideDir(api, t.scratchDir, item.path);
-      // A staged task never falls back to a same-named live project file,
-      // even when its initial execution acknowledgment is still in flight.
-      const allowedRoot = scratch ? t.scratchDir : stagedInfo.kind === "external" ? stagedCwd : t.workspaceDir;
-      if (!allowedRoot) throw new ExternalAgentToolError("artifact_workspace_unavailable", "未确认本次任务的暂存目录，无法提交文件。");
-      const resolvedPath = api.isAbsolute(item.path) ? item.path : api.resolve(allowedRoot, item.path);
+      const { allowedRoot, resolvedPath } = reportDraft(t, item.path, envDesc.platform);
       const callId = `external-report-file:${scope.runId}:${index}:${sha256Hex(resolvedPath).slice(0, 16)}`;
       const asset = await publishExecutionAsset(
         compact({ path: resolvedPath, name: item.name, mimeType: item.mimeType, caption: item.caption }),
@@ -889,6 +884,7 @@ export class TicketExternalRuntime {
       await d.ports.stageWorkerArtifact(
         asset, { conversationId: t.workerConversationId, topicId: t.originTopicId ?? "root", ticketId: t.id, runEpoch: t.runEpoch, envId: t.envId }, callId,
       );
+      stageArtifactPreview(t, resolvedPath, asset, d.uploads);
       staged.push(asset);
     }
     return staged;

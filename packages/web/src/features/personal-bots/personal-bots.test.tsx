@@ -302,7 +302,7 @@ describe("Third-party Personal Agents UI", () => {
     expect(buildPersonalBotWakeupPrompt("muse", "我的 Muse")).toBeUndefined();
     const grokPrompt = buildPersonalBotWakeupPrompt("grok-bot", "我的 Grok");
     expect(grokPrompt).toContain("Webhook");
-    expect(grokPrompt).toContain("whsec_");
+    expect(grokPrompt).toContain("POST URL");
     expect(grokPrompt).not.toContain("每 5 分钟");
 
     const geminiEmptyHtml = renderToStaticMarkup(

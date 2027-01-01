@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG, withAbortSignal } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import {
-  BROWSER_V2_CAPABILITY, COMPUTER_PREVIEW_MAX_DATA, browserRequestWantsAutoSnapshot,
+  BROWSER_LIVE_CAPABILITY, BROWSER_V2_CAPABILITY, COMPUTER_PREVIEW_MAX_DATA, browserRequestWantsAutoSnapshot,
   computerUseEnvDeadlineMs, computerUseRpcTimeoutMs, hasBrowserV2Capability, isBrowserBatchReadOnly,
   isComputerPreviewTarget, isComputerPreviewUpdate, isComputerUseRequest, isComputerUseResult,
   isDesktopSystemPermissions as isPerms, type ComputerPreviewSessionView as SessView,
@@ -21,7 +21,8 @@ import {
   configureDesktopSystemPermissionHandlers as cfgIpc, createDesktopSystemPermissions as mkPerms,
   type DesktopPermissionState,
 } from "../packages/desktop/src/system-permissions.js";
-import * as browserDriver from "../packages/env/src/computer-browser-batch.js";
+import { stepToAgentBrowserCmd } from "../packages/env/src/browser-driver.js";
+import { BrowserOriginGuard } from "../packages/env/src/browser-security.js";
 import { macPermissions as nativeMacPermissions } from "../packages/env/src/computer-permissions.js";
 import { AgentCliError, runAgentCli, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
 import {
@@ -31,9 +32,11 @@ import {
   ComputerUseService, computerUseConfiguration, macosDesktopPermissionSettingsUrl as permUrl,
   type ComputerUseServiceOptions,
 } from "../packages/env/src/computer-use.js";
+import { ComputerService } from "../packages/hub/src/computer/computer-service.js";
+import { ComputerSurfaceRegistry } from "../packages/hub/src/computer/computer-surfaces.js";
 import { attachComputerPreviewSocket, type ComputerPreviewSource } from "../packages/hub/src/computer-preview-socket.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { computerUseSessionId, createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
+import { createComputerUseTools } from "../packages/hub/src/tools-computer-use.js";
 import { makeEnvDescriptor as mkEnv } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import {
@@ -54,7 +57,7 @@ type CmdCall = Parameters<AgentCliRunner>[0];
 const [U, TE, RNA, SP, CH, UNSUP] = [
   "https://example.com", "TextEdit", "REF_NOT_AUTHORIZED", "system_permissions_", "kulo:system-permissions-", "unsupported",
 ] as const;
-const [KB, KD, KH] = ["kulo_browser", "kulo_desktop", "kulo_computer_handoff"];
+const [KB, KD] = ["kulo_browser", "kulo_desktop"];
 const [NS, WS, SMC, MC] = [{ returnSnapshot: false }, { returnSnapshot: true }, { snapshotMode: "compact" }, { mode: "compact" }];
 const OBS = { observationRequired: true };
 const [P, PG, A, S, M, RM] = ["permissions", "permission-guide", "accessibility", "screen", "microphone", "remote-mac"] as const;
@@ -121,6 +124,26 @@ const onCmd = (
   map: Record<string, (c: CmdCall) => unknown>,
   fallback: (c: CmdCall) => unknown = () => S_OK(),
 ): AgentCliRunner => async (c) => {
+  if (c.tool === "agent-browser" && c.args.includes("batch") && c.input) {
+    const cmds = JSON.parse(c.input) as string[][];
+    if (cmds.length === 1) {
+      const cmd = cmds[0]!;
+      const key = cmd[0] === "get" && cmd[1] === "url" ? "url" : cmd[0] === "get" && cmd[1] === "text" ? "get-text" : cmd[0]!;
+      if (map[key]) {
+        const res = await map[key]!({ ...c, args: [...c.args, ...cmd] });
+        if (Array.isArray(res)) return res;
+        const r = res as Rec;
+        if (r && typeof r.success === "boolean") {
+          return [{ index: 0, success: r.success, ...(r.success ? { result: r.data } : { error: r.error }) }];
+        }
+        return [{ index: 0, success: true, result: res }];
+      }
+      if (map.batch) return map.batch(c);
+    } else if (map.batch) {
+      return map.batch(c);
+    }
+  }
+  if (c.tool === "agent-browser" && c.args.slice(-2).join(" ") === "get url" && map.url) return map.url(c);
   const hit = Object.entries(map).find(([k]) => c.args.includes(k));
   return hit ? hit[1](c) : fallback(c);
 };
@@ -139,31 +162,37 @@ function svcFx(
 ) {
   const { btm = "allowed", prefix = "kcu-", ...rest } = opts;
   const rootDir = useTempDir(prefix, { realpath: false });
-  const defRunner: AgentCliRunner = async (r) =>
-    r.tool !== "agent-browser"
-      ? (r.args.includes("snapshot") ? structuredClone(D_SNAP) : { ok: true, data: { accessibility: { state: "granted" } } })
-      : r.args.includes("doctor")
-        ? { success: true, checks: [{ id: "chrome.binary", status: "pass" }], summary: { pass: 1, warn: 0 } }
-        : r.args.includes("fill") ? S_OK({ value: "input should be omitted" })
-        : r.args.includes("snapshot")
-          ? structuredClone(B_SNAP)
-          : r.args.includes("batch")
-            ? [{ index: 0, success: true, result: { value: "input should be omitted" } }]
-            : S_OK();
-  // This fixture tests scheduling, ref lifetimes and sanitisation above the
-  // isolated driver. The Wave 6 tests exercise the real driver in Chromium.
-  vi.spyOn(browserDriver, "runBrowserDriver").mockImplementation(async ({ batch, steps, run }) => {
-    const step = steps[0]!;
-    if (batch) return run(["batch"], JSON.stringify(steps));
-    if (step.action === "snapshot") return run(["snapshot", step.mode ?? "interactive"]);
-    return run([step.action === "get-url" ? "url" : step.action], JSON.stringify(step));
-  });
+  const defRunner: AgentCliRunner = async (r) => {
+    if (r.tool !== "agent-browser") {
+      return r.args.includes("snapshot") ? structuredClone(D_SNAP) : { ok: true, data: { accessibility: { state: "granted" } } };
+    }
+    if (r.args.includes("doctor")) {
+      return { success: true, checks: [{ id: "chrome.binary", status: "pass" }], summary: { pass: 1, warn: 0 } };
+    }
+    if (r.args.includes("batch") && r.input) {
+      const cmds = JSON.parse(r.input) as string[][];
+      return cmds.map((cmd, index) => ({
+        index,
+        success: true,
+        result: cmd[0] === "snapshot" ? structuredClone(B_SNAP.data)
+          : cmd[0] === "fill" || cmd[0] === "type" ? { value: "input should be omitted" }
+          : cmd[0] === "get" && cmd[1] === "url" ? { url: U }
+          : cmd[0] === "open" && cmd[1] ? { url: cmd[1] }
+          : {},
+      }));
+    }
+    if (r.args.slice(-2).join(" ") === "get url") return S_OK({ url: U });
+    if (r.args.includes("open")) return S_OK({ url: r.args.at(-1) ?? U });
+    return S_OK();
+  };
   const runner = vi.fn<AgentCliRunner>(rest.runner ?? defRunner);
   const open = vi.fn(opts.openSystemSettings ?? (async () => {}));
   const svc = new ComputerUseService({
     rootDir, platform: "darwin", browserEnabled: true, desktopEnabled: true,
     macPermissions: { request: async () => "unknown", automationStatus: async () => ({ automation: "unknown", "automation-mail": "unknown", "automation-messages": "unknown" }) },
     resolveBrowserExecutable: () => ({}), checkMacosChromeBackgroundTasks: async () => btm,
+    lookupHost: async () => [{ address: "93.184.216.34", family: 4 }],
+    probeLiveBrowser: async () => ({ state: "remote_debugging_disabled", checkedAt: Date.now() }),
     ...rest, runner, openSystemSettings: open,
   });
   const unreg = registerCleanup(() => svc.close());
@@ -192,23 +221,34 @@ function svcFx(
 }
 
 function toolFx(readOnly = false) {
-  const scope: ComputerUseScope = {
-    ticketId: "ticket-a", conversationId: 8, runEpoch: 1, envId: "win-env", readOnly, assertActive: vi.fn(async () => {}),
-  };
+  const envDesc = mkEnv({ id: "win-env", name: "Win PC", platform: "win32", capabilities: ["agent-browser", "agent-browser-v2", "agent-browser-live", "agent-desktop"] });
+  const assertActive = vi.fn(async () => {});
   const execute = vi.fn(async (_e: string, r: CuReq): Promise<ComputerUseResult> => ({
     tool: r.tool, action: r.action, ...("sessionId" in r ? { sessionId: r.sessionId } : {}),
     platform: "win32", ok: true, data: { snapshot: "button" },
   }));
-  const [opened, observed, closed] = [vi.fn(), vi.fn(), vi.fn()];
-  const [B, D] = createComputerUseTools({
-    scope: async () => scope, execute, sessionOpened: opened, sessionObserved: observed, sessionClosed: closed,
+  const registry = new ComputerSurfaceRegistry({
+    getEnvDescriptor: (id) => (id === envDesc.id ? envDesc : undefined),
+    closeEnvSession: async (envId, tool, sessionId) => { await execute(envId, { tool, action: "close", sessionId } as CuReq); },
   });
-  const sid = computerUseSessionId(scope);
+  registerCleanup(() => registry.closeAll(false));
+  const service = new ComputerService({
+    registry, isEnabled: () => true, listEnvs: () => [envDesc], getEnvDescriptor: (id) => (id === envDesc.id ? envDesc : undefined),
+    localEnvId: envDesc.id, getHubTrustMode: () => "trusted", getTopicTargetDeviceId: async () => undefined,
+    requestComputerUse: (e, r, sig) => execute(e, r, sig as never),
+    markTicketDeviceStateTouched: async () => {}, redact: (s) => s,
+  });
+  const [B, D] = createComputerUseTools({
+    execute: (tool, args, _api, ctx) => service.execute(tool, args, {
+      scope: "worker", topicId: "root", ticketId: "ticket-a", conversationId: 8, runEpoch: 1,
+      workerDefaultEnvId: "win-env", readOnly, actorId: "ticket:ticket-a", signal: ctx.abortSignal, assertActive,
+    }),
+  });
   return {
-    scope, execute, opened, observed, closed, B: B!, D: D!, sid,
+    registry, service, assertActive, execute, B: B!, D: D!,
     rb: (args: Rec, ctx = BG) => B!.execute(args as never, {} as never, ctx),
     rd: (args: Rec, ctx = BG) => D!.execute(args as never, {} as never, ctx),
-    lastReq: (want: Rec) => expect(execute).toHaveBeenLastCalledWith("win-env", want, undefined),
+    lastReq: (want: Rec) => expect(execute).toHaveBeenLastCalledWith("win-env", expect.objectContaining(want), undefined),
   };
 }
 
@@ -244,7 +284,7 @@ async function openCuHub(
         const tk = s?.tickets[id];
         eq([tk?.status, Boolean(tk?.cleanupPending), s?.slots.holders.includes(id)], ["ready", false, false]);
       }, { timeout: 10_000, interval: 20 });
-      return (await fx.hub.inspectTicketDetail(id)).ticket;
+      return (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[id]!;
     },
     convRes: async (cid: number, tool = KB) =>
       allToolResults(await (await fx.hub.harness.conversation(cid as ConversationId, BG))!.context(BG), tool),
@@ -348,9 +388,28 @@ describe("computer-use protocol boundary", () => {
       bat([fl(e1, "中".repeat(7_000))]), bat([fl(e1, "bad\0null")]),
     ].forEach((v) => is(isComputerUseRequest(v), false));
     eq(
-      [BROWSER_V2_CAPABILITY, hasBrowserV2Capability(["agent-browser"]), hasBrowserV2Capability(["agent-browser", "agent-browser-v2"])],
-      ["agent-browser-v2", false, true],
+      [BROWSER_V2_CAPABILITY, BROWSER_LIVE_CAPABILITY, hasBrowserV2Capability(["agent-browser"]), hasBrowserV2Capability(["agent-browser", "agent-browser-v2"])],
+      ["agent-browser-v2", "agent-browser-live", false, true],
     );
+    [
+      br("press", { key: "Enter" }),
+      br("select", { ref: e1, values: ["opt1", "opt2"] }),
+      br("hover", { ref: e1 }),
+      br("upload", { ref: e1, files: ["doc.pdf"] }),
+      br("tabs", { op: "list" }),
+      br("tabs", { op: "new", url: U }),
+      br("tabs", { op: "select", index: 0 }),
+      br("tabs", { op: "close", index: 1 }),
+      br("screenshot", { fullPage: true }),
+      br("click_xy", { x: 120, y: 240, button: "right" }),
+      br("open", { mode: "live" }),
+      br("open", { mode: "live", cdpPort: 9222, url: U }),
+    ].forEach((v) => is(isComputerUseRequest(v), true));
+    [
+      br("eval", { code: "document.cookie" }),
+      br("evaluate", { expression: "1+1" }),
+      br("open", { mode: "managed" }),
+    ].forEach((v) => is(isComputerUseRequest(v), false));
     ([
       [br("open", { url: U }), true], [br("open", { url: U, ...NS }), false],
       [br("fill", { ref: e1, text: "x" }), false], [br("fill", { ref: e1, text: "x", ...WS }), true],
@@ -376,59 +435,54 @@ describe("computer-use protocol boundary", () => {
 });
 
 describe("Kulo computer-use tools", () => {
-  it("permissions, scoped sessions, guards, v2 mapping & tombstones", async () => {
+  it("permissions, scoped surfaces, read-only guards, v2 mapping & request_user", async () => {
     const f = toolFx();
     await runSeq([P, PG], async (action) => {
-      await rThr(f.rb({ action }), "系统权限须由用户");
       await rThr(f.rd({ action }), "系统权限须由用户");
     });
+    await rThr(f.rb({ action: "eval", code: "1" }), "eval");
     called(f.execute, 0);
     await f.rd({ action: "snapshot", app: "App A" });
-    cWith(f.observed, f.scope, "desktop", f.sid, "App A");
-    f.execute.mockResolvedValueOnce({
-      tool: "desktop", action: "snapshot", sessionId: f.sid, platform: "win32", ok: false, error: { code: "APP_NOT_FOUND", message: "x" },
-    });
-    await f.rd({ action: "snapshot", app: "App B" });
-    eq([f.observed.mock.calls.length, f.opened.mock.calls.length], [1, 2]);
-    const f2 = toolFx();
-    await f2.rb({ action: "snapshot" });
-    called(f2.opened, 0);
-    await f2.rb({ action: "open", url: U });
-    f2.lastReq({ tool: "browser", action: "open", url: U, sessionId: f2.sid });
-    eq([f2.scope.assertActive.mock.calls.length, f2.opened.mock.calls.length, f2.B.replay], [4, 1, "unsafe"]);
-    expect(f2.sid).not.toBe(computerUseSessionId({ ...f2.scope, runEpoch: 2 }));
-    expect(f2.sid).not.toBe(computerUseSessionId({ ...f2.scope, conversationId: 9 }));
-    await f2.rb({ action: "close" });
-    cWith(f2.closed, f2.scope, "browser", f2.sid);
+    is(f.registry.list("root").some((s) => s.tool === "desktop" && s.app === "App A"), true);
+    await f.rb({ action: "open", url: U });
+    f.lastReq({ tool: "browser", action: "open", url: U });
+    eq([f.B.replay, f.registry.list("root").some((s) => s.tool === "browser" && s.name === "task-ticket-a")], ["unsafe", true]);
+    await f.rb({ action: "close" });
+    is(f.registry.list("root").some((s) => s.tool === "browser"), false);
+
     const ro = toolFx(true);
     await rThr(ro.rd({ action: "click", app: "Notepad", ref: "@sabc:e2" }), "只读");
     await runSeq([
       [{ action: "scroll", ...scD(400) }, "只读"], [{ action: "open", url: "file:///etc/passwd" }, "参数无效"],
       [{ action: "batch", steps: [st("snapshot"), ck(e1)] }, "只读"], [{ action: "batch", steps: [fl(e1, "s")] }, "只读"],
+      [{ action: "tabs", tab_op: "new", url: U }, "只读"],
     ] as Array<[Rec, string]>, ([args, msg]) => rThr(ro.rb(args), msg));
     called(ro.execute, 0);
     await ro.rd({ action: "status" });
     ro.lastReq({ tool: "desktop", action: "status" });
+    await ro.rb({ action: "tabs", tab_op: "list" });
+    ro.lastReq({ tool: "browser", action: "tabs", op: "list" });
     const roBatch = [gu, st("snapshot", MC)];
     await ro.rb({ action: "batch", steps: roBatch });
-    ro.lastReq({ tool: "browser", action: "batch", sessionId: ro.sid, steps: roBatch });
+    ro.lastReq({ tool: "browser", action: "batch", steps: roBatch });
+
     const f3 = toolFx();
-    vi.mocked(f3.scope.assertActive).mockRejectedValueOnce(new Error("inactive"));
+    vi.mocked(f3.assertActive).mockRejectedValueOnce(new Error("inactive"));
     await rThr(f3.rb({ action: "snapshot" }), "inactive");
     const ac = new AbortController();
     ac.abort();
     await rThr(f3.rb({ action: "snapshot" }, withAbortSignal(ac.signal, BG)));
     await runSeq([[], [st("open", { url: U })], [st("click", { ref: e1, ...MC })]], (steps) => rThr(f3.rb({ action: "batch", steps }), "参数无效"));
-    vi.mocked(f3.scope.assertActive).mockRejectedValueOnce(new Error("浏览器会话已移交后台任务，请勿继续操作旧页面。"));
-    await rThr(f3.rb({ action: "get-url" }), "浏览器会话已移交后台任务");
     called(f3.execute, 0);
     await f3.rb({ action: "open", url: U, snapshot: false, snapshot_mode: "compact" });
-    f3.lastReq({ tool: "browser", action: "open", sessionId: f3.sid, url: U, ...NS, ...SMC });
+    f3.lastReq({ tool: "browser", action: "open", url: U, ...NS, ...SMC });
     await f3.rb({ action: "snapshot", snapshot_mode: "compact" });
-    f3.lastReq({ tool: "browser", action: "snapshot", sessionId: f3.sid, ...MC });
+    f3.lastReq({ tool: "browser", action: "snapshot", ...MC });
     const bSteps = [fl(e1, "a"), ck(e2)];
     await f3.rb({ action: "batch", snapshot: true, snapshot_mode: "compact", steps: [...bSteps, wt({ text: "W", timeout_ms: 2500 })] });
-    f3.lastReq({ tool: "browser", action: "batch", sessionId: f3.sid, ...WS, ...SMC, steps: [...bSteps, wt({ text: "W", timeoutMs: 2500 })] });
+    f3.lastReq({ tool: "browser", action: "batch", ...WS, ...SMC, steps: [...bSteps, wt({ text: "W", timeoutMs: 2500 })] });
+    const reqUser = await f3.rb({ action: "request_user", reason: "Complete CAPTCHA" });
+    has(js(reqUser), "Complete CAPTCHA");
   });
 });
 
@@ -438,8 +492,8 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     ["wait", "io.kulo.owner-auth", TE, "DESKTOP_ACCESS_DENIED"],
     ["snapshot", "frontmost", "io.kulo.desktop", "DESKTOP_ACCESS_DENIED"],
     ["wait", "frontmost", "kulo-owner-auth", "DESKTOP_ACCESS_DENIED"],
-    ["snapshot", "frontmost", "/System/Applications/Messages.app", "APPLICATION_CONNECTION_REQUIRED"],
-    ["wait", "frontmost", "com.apple.mail", "APPLICATION_CONNECTION_REQUIRED"],
+    ["snapshot", "frontmost", "/System/Applications/Messages.app", "REQUIRES_TRUSTED_MODE"],
+    ["wait", "frontmost", "com.apple.mail", "REQUIRES_TRUSTED_MODE"],
     ["snapshot", "frontmost", undefined, "DESKTOP_ACCESS_DENIED"],
     ["wait", "frontmost", "   ", "DESKTOP_ACCESS_DENIED"],
     ["snapshot", "frontmost", "frontmost", "DESKTOP_ACCESS_DENIED"],
@@ -499,7 +553,7 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
         "Mail", "Mail.app", "/System/Applications/Mail.app", "/System/Applications/Mail.app/",
         "/System/Applications/Messages.app/Contents/MacOS/Messages", "邮件", "邮件.app", "com.apple.mail",
       ],
-      (app) => priv.failD("snapshot", "APPLICATION_CONNECTION_REQUIRED", { app }, "p"),
+      (app) => priv.failD("snapshot", "REQUIRES_TRUSTED_MODE", { app }, "p"),
     );
     await priv.failD("snapshot", "INVALID_INPUT", { app: "Me\u200Essages" }, "b");
     called(priv.runner, 0);
@@ -532,25 +586,28 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const f = svcFx();
     await f.failB("snapshot", "SESSION_NOT_FOUND");
     await f.openUrl("one", NS);
-    await f.failB("click", RNA, { ref: "e1" });
-    await f.b("snapshot");
+    const staleFirst = await f.b("click", { ref: "e99" });
+    fail(staleFirst, "REF_STALE");
+    mo(staleFirst.data, { refStale: true, snapshot: expect.stringContaining("[ref=e1]") });
     await f.okB("click", { ref: e1, ...NS });
-    await f.failB("click", RNA, { ref: "e1" });
     is(f.runner.mock.calls.every(([c]) => ["--auto-connect", "--cdp", "eval"].every((b) => !c.args.includes(b))), true);
     await f.b("snapshot");
     const txt = "--json $(do-not-execute)\nprivate text";
     const filled = await f.b("fill", { ref: "e1", text: txt });
-    const fCall = f.last();
-    has(fCall.args, "fill");
+    const fCall = f.runner.mock.calls.find(([c]) => c.input?.includes('"fill"'))![0];
+    has(fCall.args, "batch");
     no(fCall.args.join(" "), txt);
-    mo(JSON.parse(fCall.input!), fl("e1", txt));
+    eq(JSON.parse(fCall.input!), [["fill", "@e1", "--", txt]]);
     ok(filled, { actionAccepted: true, ...OBS });
-    noLeak(filled, ["input should be omitted"]);
+    noLeak(filled, ["input should be omitted", txt]);
     await f.b("wait", { text: "Mac mini", timeoutMs: 8000 });
-    mo(JSON.parse(f.last().input!), wt({ text:"Mac mini", timeoutMs:8000 }));
+    const wCall1 = f.runner.mock.calls.find(([c]) => c.input?.includes('"Mac mini"'))![0];
+    eq(JSON.parse(wCall1.input!), [["wait", "--text", "Mac mini"]]);
+    is(wCall1.env?.AGENT_BROWSER_DEFAULT_TIMEOUT, "8000");
     await f.b("snapshot");
     await f.b("wait", { ref: "e1", timeoutMs: 5000 });
-    mo(JSON.parse(f.last().input!), wt({ ref:"e1", timeoutMs:5000 }));
+    const wCall2 = f.runner.mock.calls.find(([c]) => c.input?.includes('"@e1"') && c.input?.includes('"wait"'))![0];
+    eq(JSON.parse(wCall2.input!), [["wait", "@e1"]]);
     await runSeq(["two", "three", "four"], (id) => f.openUrl(id));
     fail(await f.openUrl("five"), "SESSION_LIMIT");
     await f.b("close", {}, "one");
@@ -568,7 +625,7 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const env = iso.runner.mock.calls[0]![0].env!;
     noProp(env, ...stripped);
     mo(readJson(j(iso.rootDir, "browser.json")), {
-      autoConnect: false, headed: false, noWebmcp: true, allowFileAccess: false, idleTimeout: "12m", maxOutput: 48_000,
+      autoConnect: false, headed: false, noWebmcp: true, allowFileAccess: false, idleTimeout: "20m", maxOutput: 48_000,
     });
     if (process.platform !== "win32") {
       is(env.AGENT_BROWSER_NAMESPACE, undefined);
@@ -614,7 +671,7 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     eq([op.ok, (op.data as Rec).sessionReset, sn.ok, (sn.data as Rec).sessionReset], [true, undefined, true, undefined]);
     const rstInfo = (restartCount: number) => ({ unexpectedRestart: true, restartCount, cause: "macos_chrome_background_tasks_disallowed" });
     await rs.okB("get-url", {}, undefined, { url: "about:blank", sessionReset: rstInfo(1) });
-    await rs.failB("click", RNA, { ref: "e1" });
+    await rs.failB("click", "REF_STALE", { ref: "e1" });
     await rs.okB("snapshot", {}, undefined, { sessionReset: rstInfo(2) });
     const fb = svcFx({
       runner: async (r) => ({
@@ -645,36 +702,46 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const orig = svcFx();
     await orig.openUrl("old-run");
     const jPath = j(orig.rootDir, "browser-sessions.json");
-    eq(readJson(jPath), { version: 1, sessions: ["old-run"] });
+    mo(readJson(jPath), { version: 2, sessions: ["old-run"] });
     orig.unreg();
     const closing = createGate();
     const r2 = vi.fn<AgentCliRunner>(onCmd({
       close: async () => (await closing.promise, S_OK()),
-      open: () => (has(readJson<{ sessions: string[] }>(jPath).sessions, "new-run"), S_OK()),
+      open: () => (has(readJson<{ sessions: string[] }>(jPath).sessions, "new-run"), S_OK({ url: U })),
+      url: () => S_OK({ url: U }),
     }));
-    const restarted = new ComputerUseService({ rootDir: orig.rootDir, browserEnabled: true, runner: r2 });
+    const restarted = new ComputerUseService({
+      rootDir: orig.rootDir, browserEnabled: true, runner: r2,
+      lookupHost: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
     registerCleanup(() => restarted.close());
-    const opening = restarted.request({ tool: "browser", action: "open", sessionId: "new-run", url: U });
-    await new Promise((r) => setTimeout(r, 0));
-    called(r2);
-    eq(r2.mock.calls[0]![0].args, expect.arrayContaining(["--session", "old-run", "close"]));
-    closing.resolve();
+    const opening = restarted.request({ tool: "browser", action: "open", sessionId: "new-run", url: U, executionMode: "trusted", ...NS });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      // Per-session cleanup isolation (§3.3): reaping old-run runs in background without blocking new-run
+      eq(r2.mock.calls.some(([c]) => c.args.includes("old-run") && c.args.includes("close")), true);
+    } finally {
+      closing.resolve();
+    }
     ok(await opening);
-    eq(readJson(jPath), { version: 1, sessions: ["new-run"] });
+    await wait(() => eq(readJson(jPath).sessions, ["new-run"]));
+    mo(readJson(jPath), { version: 2, sessions: ["new-run"] });
     no(r2.mock.calls.flatMap(([c]) => c.args) as unknown as string, "--all");
     let nClose = 0;
     const tr = svcFx({
       runner: onCmd({
         close: () => (++nClose === 1 ? boom(new AgentCliError("CLI_TIMEOUT", "close timed out")) : S_OK()),
         doctor: () => ({ success: true, checks: [], summary: {} }),
+        open: () => S_OK({ url: U }),
+        url: () => S_OK({ url: U }),
       }),
     });
-    await tr.openUrl("one");
+    await tr.openUrl("one", { executionMode: "trusted", ...NS });
     await rThr(tr.svc.suspend(), "could not be closed");
     await tr.okB("status", {}, undefined, { cleanupPending: true });
     await tr.okB("close");
-    eq(readJson(j(tr.rootDir, "browser-sessions.json")), { version: 1, sessions: [] });
-    ok(await tr.openUrl("two"));
+    mo(readJson(j(tr.rootDir, "browser-sessions.json")), { version: 2, sessions: [] });
+    ok(await tr.openUrl("two", { executionMode: "trusted", ...NS }));
     const badDir = svcFx().rootDir;
     const badJ = j(badDir, "browser-sessions.json");
     ([
@@ -690,8 +757,8 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
       thr(() => new ComputerUseService({ rootDir: badDir }), msg);
     });
     const [gate, started] = [createGate(), createDeferred()];
-    const q = svcFx({ runner: onCmd({ open: async () => (started.resolve(), await gate.promise, S_OK()) }) });
-    const first = q.openUrl("one", NS);
+    const q = svcFx({ runner: onCmd({ open: async () => (started.resolve(), await gate.promise, S_OK({ url: U })), url: () => S_OK({ url: U }) }) });
+    const first = q.openUrl("one", { executionMode: "trusted", ...NS });
     await started.promise;
     let active = true;
     const queued = q.svc.request({ tool: "browser", action: "back", sessionId: "one" }, () => active);
@@ -708,12 +775,12 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
           await new Promise<void>((_, rej) => r.signal!.addEventListener(
             "abort", () => rej(new AgentCliError("CLI_ABORTED", "cancelled")), { once: true },
           ));
-          return S_OK();
+          return S_OK({ url: U });
         },
       }),
     });
     const ac = new AbortController();
-    const pend = ab.svc.request({ tool: "browser", action: "open", sessionId: "one", url: U }, () => true, ac.signal);
+    const pend = ab.svc.request({ tool: "browser", action: "open", sessionId: "one", url: U, executionMode: "trusted" }, () => true, ac.signal);
     await abStart.promise;
     const abQ = ab.b("back");
     ac.abort();
@@ -738,14 +805,16 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
 
   it("browser v2 modes, auto-snapshot, budget, barriers & scrubbing", async () => {
     const f = svcFx();
-    eq(f.svc.capabilities(), ["agent-browser", "agent-browser-v2", "agent-browser-l0", "agent-desktop"]);
-    await f.openUrl("s1", NS);
+    eq(f.svc.capabilities(), ["agent-browser", "agent-browser-v2", "agent-browser-live", "agent-desktop"]);
+    await f.openUrl("s1", { executionMode: "trusted", ...NS });
     const inter = await f.b("snapshot", {}, "s1");
-    eq([inter.ok, f.last().args.slice(-2)], [true, ["snapshot", "interactive"]]);
+    const interCall = f.runner.mock.calls.find(([c]) => c.input?.includes('"snapshot"'))![0];
+    eq([inter.ok, JSON.parse(interCall.input!)], [true, [["snapshot", "-i"]]]);
     mo(inter.data, { snapshot: '- textbox "Name" [ref=e1]' });
     noProp(inter.data, "refs");
     const comp = await f.b("snapshot", MC, "s1");
-    eq([comp.ok, f.last().args.slice(-2)], [true, ["snapshot", "compact"]]);
+    const compCall = f.runner.mock.calls.filter(([c]) => c.input?.includes('"snapshot"')).at(-1)![0];
+    eq(JSON.parse(compCall.input!), [["snapshot", "-c"]]);
     noProp(comp.data, "refs");
     await f.okB("click", { ref: e1, ...NS }, "s1");
     const bigSnap = `${'- button "Item" [ref=e2]\n'.repeat(800)}tail-line`;
@@ -754,22 +823,21 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const auto = svcFx({
       runner: onCmd({
         open: () => S_OK({ url: U, title: "H", lifecycle: { launched: true, reused: false } }),
-        snapshot: (c) => (c.args.includes("interactive")
+        url: () => S_OK({ url: U }),
+        snapshot: (c) => (c.args.includes("-i")
           ? snap(bigSnap, { e2: { role: "button" } }, { origin: U })
           : snap(`- textbox "S" [ref=e2]: ${secret} (${esc})`, { e2: { role: "textbox" } }, { origin: U })),
         type: () => S_OK({ typed: secret }),
       }),
     });
-    const op = await auto.openUrl("s1");
+    const op = await auto.openUrl("s1", { executionMode: "trusted" });
     const od = op.data as Rec;
     eq([op.ok, od.url, od.truncated, (od.snapshot as string).length <= 14_000], [true, U, true, true]);
     noProp(od, "refs");
-    await auto.okB("click", { ref: e2 }, "s1", { truncated: true });
-    const nBefore = auto.n();
-    await auto.okB("fill", { ref: e2, text: secret }, "s1", { actionAccepted: true, ...OBS });
-    is(auto.n(), nBefore + 1);
-    await auto.b("snapshot", {}, "s1");
-    const optT = await auto.b("type", { ref: e2, text: secret, ...WS, ...SMC }, "s1");
+    await auto.okB("click", { ref: e2, executionMode: "trusted" }, "s1", { truncated: true });
+    await auto.okB("fill", { ref: e2, text: secret, executionMode: "trusted" }, "s1", { actionAccepted: true, ...OBS });
+    await auto.b("snapshot", { executionMode: "trusted" }, "s1");
+    const optT = await auto.b("type", { ref: e2, text: secret, executionMode: "trusted", ...WS, ...SMC }, "s1");
     const td = optT.data as Rec;
     eq([optT.ok, td.actionAccepted, td.observationRequired, (td.snapshot as string).includes("[input omitted]")], [true, true, undefined, true]);
     noLeak(optT, [secret, esc]);
@@ -777,6 +845,7 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const iso = svcFx({
       runner: onCmd({
         open: () => S_OK({ url: `${U}/in` }),
+        url: () => S_OK({ url: `${U}/in` }),
         snapshot: () => (mode === "timeout"
           ? boom(new AgentCliError("CLI_TIMEOUT", "snapshot timed out"))
           : mode === "native_error"
@@ -784,19 +853,21 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
             : snap('- button "Continue" [ref=e5]', { e5: { role: "button" } })),
       }),
     });
-    ok(await iso.openUrl("ls", { url: `${U}/in` }), { url: `${U}/in`, ...OBS, snapshotError: expect.stringContaining("timed out") });
+    ok(await iso.openUrl("ls", { url: `${U}/in`, executionMode: "trusted" }), { url: `${U}/in`, ...OBS, snapshotError: expect.stringContaining("timed out") });
     mode = "native_error";
-    await iso.okB("scroll", scD(300), "ls", { ...OBS, snapshotError: "Execution context was destroyed" });
+    const navFail = await iso.b("scroll", { ...scD(300), executionMode: "trusted" }, "ls");
+    ok(navFail, { ...OBS, snapshotError: "Execution context was destroyed" });
+    noLeak(navFail, ["handoffRequired"]);
     mode = "ok";
-    await iso.okB("snapshot", {}, "ls");
-    await iso.okB("click", { ref: "@e5", ...NS }, "ls");
+    await iso.okB("snapshot", { executionMode: "trusted" }, "ls");
+    await iso.okB("click", { ref: "@e5", executionMode: "trusted", ...NS }, "ls");
     is(iso.closes(), 0);
     let fakeNow = 100_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
     const slow = svcFx({
-      runner: onCmd({ open: () => ((fakeNow += 33_000), S_OK({ url: `${U}/slow` })) }, () => structuredClone(B_SNAP)),
+      runner: onCmd({ open: () => ((fakeNow += 33_000), S_OK({ url: `${U}/slow` })), url: () => S_OK({ url: `${U}/slow` }) }, () => structuredClone(B_SNAP)),
     });
-    ok(await slow.openUrl("slow", { url: `${U}/slow` }), { url: `${U}/slow`, ...OBS, snapshotError: expect.stringContaining("timeout budget") });
+    ok(await slow.openUrl("slow", { url: `${U}/slow`, executionMode: "trusted" }), { url: `${U}/slow`, ...OBS, snapshotError: expect.stringContaining("timeout budget") });
     called(slow.runner);
     nowSpy.mockRestore();
     let openCalls = 0;
@@ -804,81 +875,331 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
       btm: "disallowed",
       runner: onCmd({
         open: () => S_OK({ url: `${U}/page`, lifecycle: lc(Boolean(++openCalls)) }),
+        url: () => S_OK({ url: `${U}/page` }),
         snapshot: () => snap('- link "Next" [ref=e1]', { e1: { role: "link" } }, { lifecycle: lc(false) }),
       }),
     });
-    const fOpen = await rst.openUrl("s1", { url: `${U}/page` });
+    const fOpen = await rst.openUrl("s1", { url: `${U}/page`, executionMode: "trusted" });
     const fd = fOpen.data as Rec;
     eq([fOpen.ok, fd.sessionReset, String(fd.snapshot).includes("[ref=e1]")], [true, undefined, true]);
-    ok(await rst.openUrl("s1", { url: `${U}/page` }), {
+    ok(await rst.openUrl("s1", { url: `${U}/page`, executionMode: "trusted" }), {
       url: `${U}/page`, snapshot: '- link "Next" [ref=e1]',
       sessionReset: { unexpectedRestart: true, restartCount: 1, cause: "macos_chrome_background_tasks_disallowed" },
     });
     is(openCalls, 2);
     const bar = svcFx({
       runner: onCmd({
-        snapshot: () => snap("- [ref=e1]\n- [ref=e2]\n- [ref=e3]", { e1: {}, e2: {}, e3: {} }),
-        batch: (c) => (JSON.parse(c.input!) as Rec[]).map((cmd, index) => ({
+        open: () => S_OK({ url: U }),
+        url: () => S_OK({ url: U }),
+        snapshot: () => snap("- [ref=e1]\n- [ref=e2]\n- [ref=e3]\n- [ref=e4]", { e1: {}, e2: {}, e3: {}, e4: {} }),
+        batch: (c) => (JSON.parse(c.input!) as string[][]).map((cmd, index) => ({
           index, success: true,
-          result: cmd.action === "snapshot" ? { snapshot: '- button "After" [ref=e9]', refs: { e9: {} } } : { ok: true },
+          result: cmd[0] === "snapshot" ? { snapshot: '- button "After" [ref=e9]', refs: { e9: {} } } : { ok: true },
         })),
       }),
     });
-    await bar.openUrl("b1");
+    await bar.openUrl("b1", { executionMode: "trusted" });
     const beforeBad = bar.n();
+    const read = st("get-text"), pause = wt({ text: "暂停" });
+    for (const [steps, index] of [
+      [[ck("e3"), ck("e2"), ck("e4"), pause, read], 1],
+      [[read, ck(e3), pause, ck(e2), read], 3],
+    ] as const) {
+      const refused = await bar.b("batch", { steps, executionMode: "trusted" }, "b1");
+      mo(refused, { ok: false, error: { code: RNA }, data: { steps: [], failedStepIndex: index, failedAction: "click" } });
+      expect(refused.data).not.toHaveProperty("handoffRequired");
+      expect(refused.error?.message).toMatch(/No steps ran.*fresh snapshot/);
+    }
     await runSeq([
-      [fl("@e99", "x")], [ck(e3), ck(e1)], [st("scroll", scD(500)), ck(e3)],
+      [ck(e3), ck(e1)], [st("scroll", scD(500)), ck(e3)],
       [st("back"), wt({ ref: e1 })], [st("forward"), fl(e1, "x")],
       [tp(e1, "submit\n"), ck(e3)], [tp(e1, "submit\r"), fl(e2, "a")],
       [ck(e3), st("snapshot"), ck(e1)],
-    ], (steps) => bar.failB("batch", RNA, { steps }, "b1"));
+    ], (steps) => bar.failB("batch", RNA, { steps, executionMode: "trusted" }, "b1"));
     is(bar.n(), beforeBad);
+    const staleBatch = await bar.b("batch", { steps: [ck("e99")], executionMode: "trusted" }, "b1");
+    fail(staleBatch, "REF_STALE");
+    mo(staleBatch.data, { steps: [], failedStepIndex: 0, failedAction: "click", snapshot: expect.stringContaining("[ref=e1]") });
+
     const okB = await bar.b("batch", {
-      ...SMC, steps: [tp(e1, "alice"), fl(e2, "bob"), ck(e3), wt({ text: "Done", timeoutMs: 10_000 })],
+      ...SMC, executionMode: "trusted", steps: [tp(e1, "alice"), fl(e2, "bob"), ck(e3), wt({ text: "Done", timeoutMs: 10_000 })],
     }, "b1");
-    const bCall = bar.last();
-    eq([okB.ok, bCall.timeoutMs! > 30_000], [true, true]);
-    has(bCall.args, "batch");
-    eq(JSON.parse(bCall.input!), [
-      tp(e1, "alice"), fl(e2, "bob"), ck(e3), wt({ text:"Done", timeoutMs:10_000 }), st("snapshot", MC),
-    ]);
-    await bar.okB("click", { ref: "@e9", ...NS }, "b1");
-    await bar.failB("click", RNA, { ref: e1, ...NS }, "b1");
+    is(okB.ok, true);
     const [pSec, tSec] = ['Top"Secret\\Pass', "Line1\nSecret2"];
     const [ePass, eType] = [js(pSec).slice(1, -1), js(tSec).slice(1, -1)];
     const allSecs = [pSec, ePass, tSec, eType];
     let bMode: "echo" | "bail" | "snap_fail" = "echo";
-    const s0 = { index: 0, success: true, result: { value: pSec } };
     const sc = svcFx({
       runner: onCmd({
-        snapshot: () => snap("- [ref=e1]\n- [ref=e2]", { e1: {}, e2: {} }),
-        batch: () => (bMode === "echo"
-          ? [s0, { index: 1, success: true, result: { typed: tSec, raw: eType } }, { index: 2, success: true, result: { snapshot: `- [ref=e5]: ${allSecs.join(" / ")}`, refs: { e5: {} } } }]
-          : bMode === "bail"
-            ? [s0, { index: 1, success: false, error: { code: "TYPE_FAILED", message: `Failed ${tSec} (${eType}) ${ePass}` } }]
-            : [s0, { index: 1, success: false, error: `Snap saw ${pSec}` }]),
+        open: () => S_OK({ url: U }),
+        url: () => S_OK({ url: U }),
+        snapshot: () => bMode === "snap_fail"
+          ? { success: false, error: { code: "SNAP_ERR", message: `Snap saw ${pSec}` } }
+          : snap(`- [ref=e1]\n- [ref=e2]: ${allSecs.join(" / ")}`, { e1: {}, e2: {} }),
+        fill: () => S_OK({ value: pSec }),
+        type: () => bMode === "bail"
+          ? { success: false, error: { code: "TYPE_FAILED", message: `Failed ${tSec} (${eType}) ${ePass}` } }
+          : S_OK({ typed: tSec, raw: eType }),
       }),
     });
-    await sc.openUrl("sec");
+    await sc.openUrl("sec", { executionMode: "trusted" });
     const pair = [fl(e1, pSec), tp(e2, tSec)];
     const okF = { index: 0, action: "fill", ok: true };
-    const r1 = await sc.b("batch", { steps: pair }, "sec");
+    const r1 = await sc.b("batch", { steps: pair, executionMode: "trusted" }, "sec");
     const d1 = r1.data as { steps: unknown[]; snapshot: string };
     eq([r1.ok, d1.steps, d1.snapshot.includes("[input omitted]")], [true, [okF, { index: 1, action: "type", ok: true }], true]);
     noProp(d1, "refs");
     noLeak(r1, allSecs);
-    await sc.b("snapshot", {}, "sec");
+    await sc.b("snapshot", { executionMode: "trusted" }, "sec");
     bMode = "bail";
-    const r2 = await sc.b("batch", { steps: pair }, "sec");
+    const r2 = await sc.b("batch", { steps: pair, executionMode: "trusted" }, "sec");
     fail(r2, "TYPE_FAILED");
     mo(r2.data, { steps: [okF], failedStepIndex: 1, failedAction: "type" });
     noLeak(r2, allSecs);
-    await sc.b("snapshot", {}, "sec");
+    await sc.b("snapshot", { executionMode: "trusted" }, "sec");
     bMode = "snap_fail";
-    const r3 = await sc.b("batch", { steps: [pair[0]!] }, "sec");
+    const r3 = await sc.b("batch", { steps: [pair[0]!], executionMode: "trusted" }, "sec");
     ok(r3, { steps: [okF], ...OBS, snapshotError: expect.stringContaining("[input omitted]") });
     noLeak(r3, [pSec]);
     is(sc.closes(), 0);
+  });
+
+  it("maps native agent-browser steps, supports React-friendly fill/select/press/hover/tabs/screenshot/click_xy/upload & nav-race retry", async () => {
+    eq(stepToAgentBrowserCmd({ action: "fill", ref: "e1", text: "React Value" }), ["fill", "@e1", "--", "React Value"]);
+    eq(stepToAgentBrowserCmd({ action: "select", ref: "@e2", values: ["us", "cn"] }), ["select", "@e2", "--", "us", "cn"]);
+    eq(stepToAgentBrowserCmd({ action: "press", key: "Control+Enter" }), ["press", "--", "Control+Enter"]);
+    eq(stepToAgentBrowserCmd({ action: "hover", ref: "e3" }), ["hover", "@e3"]);
+    eq(stepToAgentBrowserCmd({ action: "click", ref: "e4" }), ["click", "@e4"]);
+    eq(stepToAgentBrowserCmd({ action: "snapshot", mode: "compact" }), ["snapshot", "-c"]);
+
+    const seenCmds: string[][] = [];
+    let navAttempts = 0;
+    const f = svcFx({
+      runner: async (c) => {
+        if (c.args.includes("batch") && c.input) {
+          const cmds = JSON.parse(c.input) as string[][];
+          seenCmds.push(...cmds);
+          return cmds.map((cmd, index) => {
+            if (cmd[0] === "snapshot") {
+              navAttempts += 1;
+              if (navAttempts === 2) return { index, success: false, error: { code: "NAVIGATING", message: "Execution context was destroyed" } };
+              return { index, success: true, result: { snapshot: '- textbox "Email" [ref=e1]\n- combobox "Role" [ref=e2]\n- button "Submit" [ref=e3]', refs: { e1: {}, e2: {}, e3: {} }, origin: U } };
+            }
+            if (cmd[0] === "get" && cmd[1] === "url") return { index, success: true, result: { url: U } };
+            if (cmd[0] === "get" && cmd[1] === "title") return { index, success: true, result: { title: "Demo" } };
+            return { index, success: true, result: { ok: true } };
+          });
+        }
+        if (c.args.includes("screenshot")) {
+          const outPath = c.args.at(-1)!;
+          fs.writeFileSync(outPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]));
+          return S_OK({ path: outPath });
+        }
+        if (c.args.includes("upload")) { seenCmds.push(["upload", ...c.args.slice(c.args.indexOf("upload") + 1)]); return S_OK({ uploaded: 1 }); }
+        if (c.args.slice(-2).join(" ") === "get url") return S_OK({ url: U });
+        return S_OK({ url: U });
+      },
+    });
+    await f.openUrl("n1", { executionMode: "trusted" });
+    const clicked = await f.b("click", { ref: "e3", executionMode: "trusted" }, "n1");
+    ok(clicked, { snapshot: expect.stringContaining("Submit") });
+    noLeak(clicked, ["handoffRequired"]);
+    is(navAttempts, 3);
+
+    await f.okB("fill", { ref: "e1", text: "user@example.com", executionMode: "trusted" }, "n1");
+    await f.b("snapshot", { executionMode: "trusted" }, "n1");
+    await f.okB("select", { ref: "e2", values: ["admin"], executionMode: "trusted" }, "n1");
+    await f.okB("press", { key: "Enter", executionMode: "trusted", ...NS }, "n1");
+    await f.okB("click_xy", { x: 42, y: 84, button: "left", executionMode: "trusted", ...NS }, "n1");
+    expect(seenCmds).toContainEqual(["fill", "@e1", "--", "user@example.com"]);
+    expect(seenCmds).toContainEqual(["select", "@e2", "--", "admin"]);
+    expect(seenCmds).toContainEqual(["press", "--", "Enter"]);
+    expect(seenCmds).toContainEqual(["mouse", "move", "42", "84"]);
+
+    const shot = await f.b("screenshot", { executionMode: "trusted" }, "n1");
+    is(shot.ok, true);
+    mo(shot.image, { mimeType: "image/jpeg", data: expect.any(String) });
+
+    await f.b("snapshot", { executionMode: "trusted" }, "n1");
+    const dlFile = j(f.rootDir, "downloads", "ok.txt");
+    writeFile(dlFile, "hello");
+    await f.okB("upload", { ref: "e1", files: [dlFile], executionMode: "trusted", ...NS }, "n1");
+    await f.b("snapshot", { executionMode: "trusted" }, "n1");
+    await f.failB("upload", "UPLOAD_PATH_DENIED", { ref: "e1", files: ["/etc/hosts"], executionMode: "trusted" }, "n1");
+  });
+
+  it("supports mode: 'live' args (--auto-connect / --cdp / --no-pin-tab / --pin-tab / detach-only close) & probe states", async () => {
+    const calls: string[][] = [];
+    let probeState: ComputerUseResult["liveStatus"] = { state: "ready", browser: "Chrome", port: 9222, checkedAt: Date.now() };
+    const f = svcFx({
+      probeLiveBrowser: async () => probeState!,
+      runner: async (c) => {
+        calls.push(c.args);
+        if (c.args.includes("doctor")) return { success: true, checks: [], summary: { pass: 1, warn: 0 } };
+        if (c.args.includes("batch") && c.input) {
+          const cmds = JSON.parse(c.input) as string[][];
+          return cmds.map((cmd, index) => ({
+            index, success: true,
+            result: cmd[0] === "get" && cmd[1] === "url" ? { url: U }
+              : cmd[0] === "get" && cmd[1] === "title" ? { title: "User Tab" }
+              : cmd[0] === "snapshot" ? structuredClone(B_SNAP.data) : {},
+          }));
+        }
+        if (c.args.slice(-2).join(" ") === "get url") return S_OK({ url: U });
+        return S_OK({ url: U });
+      },
+    });
+    for (const state of ["ready", "chrome_not_running", "remote_debugging_disabled", "permission_pending", "permission_denied", "files_access_denied"] as const) {
+      probeState = { state, checkedAt: Date.now() };
+      const stRes = await f.b("status", { executionMode: "trusted" });
+      mo(stRes, { ok: true, liveStatus: { state } });
+    }
+    probeState = { state: "ready", browser: "Chrome", port: 9222, checkedAt: Date.now() };
+
+    const denied = await f.b("open", { mode: "live", executionMode: "sandboxed" }, "live-sb");
+    mo(denied, { ok: false, error: { code: "REQUIRES_TRUSTED_MODE" }, liveStatus: { state: "requires_trusted_mode" } });
+
+    const attached = await f.b("open", { mode: "live", executionMode: "trusted", ...NS }, "live-1");
+    ok(attached, { attached: true, mode: "live", profile: "user" });
+    const attachArgs = calls.find((a) => a.includes("--session") && a.includes("live-1"))!;
+    eq(attachArgs, expect.arrayContaining(["--auto-connect", "--no-pin-tab", "--idle-timeout", "30m"]));
+
+    const openedLive = await f.b("open", { mode: "live", url: U, cdpPort: 9333, executionMode: "trusted", ...NS }, "live-2");
+    ok(openedLive, { mode: "live", profile: "user" });
+    const cdpArgs = calls.find((a) => a.includes("--session") && a.includes("live-2"))!;
+    eq(cdpArgs, expect.arrayContaining(["--cdp", "9333", "--pin-tab"]));
+
+    const closesBefore = f.closes();
+    const closedLive = await f.b("close", {}, "live-1");
+    ok(closedLive, { closed: true, detached: true });
+    is(f.closes(), closesBefore);
+  });
+
+  it("tracks userActivity, soft-yields to recent user input & interrupts batches mid-flight on user input", async () => {
+    const ws = await mkRawWss((sock) => {
+      sock.send(FRAME(1));
+    });
+    const gate = createGate();
+    const step1Started = createDeferred();
+    const f = svcFx({
+      runner: async (c) => {
+        if (c.args.includes("stream")) return S_OK({ enabled: true, port: ws.port, connected: true, screencasting: true });
+        if (c.args.includes("batch") && c.input) {
+          const cmds = JSON.parse(c.input) as string[][];
+          if (cmds[0]?.[0] === "fill") {
+            step1Started.resolve();
+            await gate.promise;
+          }
+          return cmds.map((cmd, index) => ({
+            index, success: true,
+            result: cmd[0] === "snapshot" ? { snapshot: '- textbox "A" [ref=e1]\n- button "Go" [ref=e2]', refs: { e1: {}, e2: {} }, origin: U }
+              : cmd[0] === "get" && cmd[1] === "url" ? { url: U } : {},
+          }));
+        }
+        if (c.args.slice(-2).join(" ") === "get url") return S_OK({ url: U });
+        return S_OK({ url: U });
+      },
+    });
+    const sub = f.sub("browser", "u1");
+    await f.openUrl("u1", { executionMode: "trusted" });
+    await wEq(() => sub.last()?.state, "live");
+
+    is(f.svc.sendPreviewInput({ tool: "browser", sessionId: "u1" }, { type: "input_text", text: "hi" }), true);
+    const afterUser = await f.b("snapshot", { executionMode: "trusted" }, "u1");
+    is(afterUser.ok, true);
+    mo(afterUser.userActivity, { inputs: 1 });
+    expect(afterUser.yieldedToUserMs).toBeGreaterThanOrEqual(1_000);
+
+    const batchP = f.b("batch", {
+      executionMode: "trusted",
+      steps: [fl(e1, "alpha"), ck(e2)],
+    }, "u1");
+    await step1Started.promise;
+    is(f.svc.sendPreviewInput({ tool: "browser", sessionId: "u1" }, { type: "input_mouse", eventType: "mousePressed", x: 10, y: 10, button: "left", clickCount: 1 }), true);
+    gate.resolve();
+    const res = await batchP;
+    mo(res, { ok: true, interruptedByUser: true, completedSteps: 1, data: { interruptedByUser: true, completedSteps: 1, snapshot: expect.any(String) } });
+  }, 15_000);
+
+  it("enforces I2 protected origins (pre+post nav, loopback/host-IP/DNS alias, tabs redaction; user localhost allowed) & I6 sandboxed writable public web", async () => {
+    const guard = new BrowserOriginGuard({
+      lookupHost: async (host) => {
+        if (host === "lvh.me") return [{ address: "127.0.0.1", family: 4 }];
+        if (host === "rebind.test") return [{ address: "10.0.0.5", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      getNetworkInterfaces: () => ({
+        en0: [{ address: "192.168.1.50", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.1.50/24" }],
+      }),
+    });
+    guard.setConfig({ origins: ["http://127.0.0.1:7789", "https://hub.tail.ts.net:7789"], localPorts: [7789, 18990], hubHosts: ["hub.tail.ts.net"], hubPorts: [7789] });
+    for (const blocked of [
+      "http://localhost:7789/settings", "http://127.0.0.1:7789/", "http://127.0.0.42:18990/api",
+      "http://[::1]:7789/", "http://0.0.0.0:7789/", "http://192.168.1.50:7789/",
+      "http://lvh.me:7789/chat", "https://hub.tail.ts.net:7789/", "view-source:http://127.0.0.1:7789/",
+    ]) {
+      mo(await guard.checkNavigationUrl(blocked, "trusted"), { ok: false, code: "PROTECTED_ORIGIN_BLOCKED" });
+    }
+    eq(await guard.checkNavigationUrl("http://localhost:3000/app", "trusted"), { ok: true });
+    eq(await guard.checkNavigationUrl("http://127.0.0.1:5173/", "trusted"), { ok: true });
+
+    eq(await guard.checkNavigationUrl("https://example.com/docs", "sandboxed"), { ok: true });
+    for (const priv of [
+      "http://localhost:3000/", "http://127.0.0.1:8080/", "http://10.0.0.1/", "http://192.168.1.1/",
+      "http://169.254.169.254/latest/meta-data", "http://rebind.test/secret",
+    ]) {
+      mo(await guard.checkNavigationUrl(priv, "sandboxed"), { ok: false, code: "PRIVATE_NETWORK_BLOCKED" });
+    }
+
+    let curUrl = "https://example.com/public";
+    const recordedArgs: string[][] = [];
+    const recordedBatch: string[][][] = [];
+    const f = svcFx({
+      lookupHost: async (h) => h === "lvh.me" ? [{ address: "127.0.0.1", family: 4 }] : [{ address: "93.184.216.34", family: 4 }],
+      runner: async (c) => {
+        recordedArgs.push(c.args);
+        if (c.args.includes("tab") && c.args.includes("list")) {
+          return S_OK({
+            tabs: [
+              { tabId: "t1", active: true, url: "http://127.0.0.1:7789/chat?token=secret", title: "Kulo Secret Chat" },
+              { tabId: "t2", active: false, url: "https://example.com/ok", title: "Public" },
+            ],
+          });
+        }
+        if (c.args.includes("batch") && c.input) {
+          const cmds = JSON.parse(c.input) as string[][];
+          recordedBatch.push(cmds);
+          return cmds.map((cmd, index) => ({
+            index, success: true,
+            result: cmd[0] === "snapshot" ? { snapshot: '- button "Go" [ref=e1]', refs: { e1: {} }, origin: curUrl }
+              : cmd[0] === "get" && cmd[1] === "url" ? { url: curUrl } : { url: curUrl },
+          }));
+        }
+        if (c.args.slice(-2).join(" ") === "get url") return S_OK({ url: curUrl });
+        return S_OK({ url: curUrl });
+      },
+    });
+    f.svc.setProtectedOrigins({ origins: ["http://127.0.0.1:7789"], localPorts: [7789], hubPorts: [7789] });
+
+    await f.failB("open", "PROTECTED_ORIGIN_BLOCKED", { url: "http://lvh.me:7789/", executionMode: "trusted" }, "i2");
+    curUrl = "http://localhost:3000/dev";
+    await f.okB("open", { url: "http://localhost:3000/dev", executionMode: "trusted", ...NS }, "i2");
+    const tabsRes = await f.b("tabs", { op: "list", executionMode: "trusted" }, "i2");
+    ok(tabsRes, { tabs: [{ index: 0, kuloOwned: true, url: "http://127.0.0.1:7789/chat", title: "" }, { index: 1, url: "https://example.com/ok", title: "Public" }] });
+    noLeak(tabsRes, ["token=secret", "Kulo Secret Chat"]);
+    await f.failB("tabs", "PROTECTED_ORIGIN_BLOCKED", { op: "select", index: 0, executionMode: "trusted" }, "i2");
+    await f.b("snapshot", { executionMode: "trusted" }, "i2");
+    curUrl = "http://127.0.0.1:7789/admin";
+    await f.failB("click", "PROTECTED_ORIGIN_BLOCKED", { ref: "e1", executionMode: "trusted", ...NS }, "i2");
+
+    curUrl = "https://example.com/form";
+    const sbOpen = await f.openUrl("i6", { url: curUrl, executionMode: "sandboxed" });
+    is(sbOpen.ok, true);
+    expect(recordedArgs.some((a) => a.includes("--webrtc-ip-handling-policy=disable_non_proxied_udp"))).toBe(true);
+    expect(recordedBatch.some((cmds) => cmds.some((c) => c[0] === "network" && c[1] === "route" && c.includes("--abort")))).toBe(true);
+    await f.okB("click", { ref: "e1", executionMode: "sandboxed", ...NS }, "i6");
+    await f.failB("open", "PRIVATE_NETWORK_BLOCKED", { url: "http://192.168.1.1/", executionMode: "sandboxed" }, "i6-priv");
+    await f.failB("open", "REQUIRES_TRUSTED_MODE", { url: curUrl, profile: "persistent", executionMode: "sandboxed" }, "i6-prof");
   });
 });
 
@@ -890,16 +1211,15 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     const unsub = vi.fn();
     const natPrev = vi.spyOn(f.hub.envManager, "subscribeComputerPreview").mockImplementation((_e, _t, fn) => ((emit = fn), unsub));
     const openSnap = async (cmd: string, title: string, extra?: Rec & { topicId?: string }) => {
-      await f.openMainBrowser(extra?.topicId ?? "root");
       f.native.mockClear();
       f.setOps([{ action: "open", url: U }, { action: "snapshot" }]);
-      const tk = await f.disp(cmd, { title, inheritBrowserSession: true, ...extra });
+      const tk = await f.disp(cmd, { title, ...extra });
       await wait(() => is(f.native.mock.calls.some(([, r]) => r.action === "snapshot"), true));
       return tk;
     };
     const t = await openSnap("bp-1", "View page");
     const views = await f.previews("root");
-    mo(views, [{ ticketId: t.id, tool: "browser", envId: "local", title: "View page" }]);
+    mo(views, [{ ownerTicketId: t.id, tool: "browser", envId: "local", interactive: true }]);
     eq([await f.previews("*"), await f.previews("another-topic")], [views, []]);
     await rThr(f.hub.subscribeComputerPreview(views[0]!.id, "another-topic", () => {}), "已失效");
     called(natPrev, 0);
@@ -908,13 +1228,11 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     const frame: Up = { state: "live", frame: { mimeType: "image/png", data: "iVBORw==", capturedAt: Date.now() } };
     emit(frame);
     await wEq(() => ups, [frame]);
+    disp();
     const stopping = f.hub.stopTicket(t.id, "stop");
     hold.resolve();
     await stopping;
     eq([await f.previews("root"), await f.previews("*")], [[], []]);
-    emit(frame);
-    await wEq(() => ups.at(-1), { state: "closed" });
-    disp();
     called(unsub);
     noLeak(await f.convRes((await f.hub.inspectTicketDetail(t.id)).ticket.workerConversationId!), ["iVBORw=="]);
     hold = createGate();
@@ -922,16 +1240,16 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     const t2 = await openSnap("bp-2", "Topic audit", { topicId: topic.id, originConversationId: topic.conversationId });
     const [tViews, gViews] = [await f.previews(topic.id), await f.previews("*")];
     eq([await f.previews("root"), tViews.length, gViews], [[], 1, tViews]);
-    mo(gViews[0], { ticketId: t2.id, title: "Topic audit" });
+    mo(gViews[0], { ownerTicketId: t2.id, tool: "browser", interactive: true });
     const del = f.hub.deleteTopic(topic.id, BG, { stopTasks: true });
     hold.resolve();
     await del;
     eq(await f.previews("*"), []);
   });
 
-  it("explicit close, auto-close & read-only Worker rejection", async () => {
+  it("explicit close, auto-close, topic main reuse with deviceStateTouched & read-only Worker rejection", async () => {
     const f = await workerHub();
-    const runT = async (cmd: string, ops: Array<{ action: string; url?: string; ref?: string }>, extra?: Rec) => {
+    const runT = async (cmd: string, ops: Array<{ action: string; url?: string; ref?: string; session?: string }>, extra?: Rec) => {
       f.native.mockClear();
       f.setOps(ops);
       return f.completed((await f.disp(cmd, extra)).id);
@@ -943,16 +1261,24 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     eq([reqs.map(({ r }) => r.action), reqs.every(({ envId }) => envId === t1.envId)], [["open", "close"], true]);
     expect(sid).toBeTruthy();
     mo(reqs[1]!.r, { tool: "browser", sessionId: sid });
+    is((await f.hub.harness.snapshot(KuloStateDoc, BG))?.tickets[t1.id]?.deviceStateTouched, undefined);
     const res1 = await f.convRes(t1.workerConversationId!);
     eq([f.openSessions.size, res1.length, res1.every((m) => !m.isError)], [0, 2, true]);
+
     await f.openMainBrowser("root");
-    const t2 = await runT("bc-2", [{ action: "open", url: U }], { inheritBrowserSession: true });
+    const mainPreview = (await f.previews("root")).find((p) => p.name === "main");
+    is(Boolean(mainPreview), true);
+    const t2 = await runT("bc-2", [{ action: "click", ref: e1, session: "main" }]);
+    is((await f.hub.harness.snapshot(KuloStateDoc, BG))?.tickets[t2.id]?.deviceStateTouched, true);
+    is((await f.previews("root")).some((p) => p.id === mainPreview!.id), true);
+
+    const t2b = await runT("bc-2b", [{ action: "open", url: U }]);
     const [op, cl] = f.native.mock.calls;
     const opSid = (op![1] as Extract<CuReq, { action: "open" }>).sessionId;
-    expect(opSid).toMatch(/^kulo-[a-f0-9]{32}$/);
-    eq([f.native.mock.calls.length, op![0], cl![0], f.openSessions.size], [2, t2.envId, t2.envId, 0]);
+    expect(opSid).toMatch(/^kulo-[a-f0-9]{28}$/);
+    eq([f.native.mock.calls.length, op![0], cl![0]], [2, t2b.envId, t2b.envId]);
     mo(cl![1], { tool: "browser", action: "close", sessionId: opSid });
-    is((await f.convRes(t2.workerConversationId!)).length, 1);
+
     const checker = await saveFixtureMember(f.hub, "Checker");
     const t3 = await runT("bc-3", [{ action: "click", ref: e1 }], { memberId: checker.id, workspaceMode: "read_only" });
     const res3 = await f.convRes(t3.workerConversationId!);
@@ -960,45 +1286,50 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     has(js(res3[0]), "只读");
   });
 
-  it("sandboxed read-only Main Chat & trusted interactive/handoff", async () => {
+  it("sandboxed writable public web Main Chat & trusted browser/desktop with request_user", async () => {
     const obs1: string[][] = [];
     const h1 = await openCuHub((ctx) => {
       const tools = [...collectContextTools(ctx)];
       obs1.push(tools);
       return !tools.includes(KB)
         ? toolTurn("tool_search", { query: "browser desktop", limit: 3 })
-        : ([toolTurn(KB, { action: "open", url: `${U}/docs` }), toolTurn(KB, { action: "snapshot" }), toolTurn(KB, { action: "click", ref: e1 })][toolResults(ctx, KB).length] ?? textTurn("done"));
+        : ([
+            toolTurn(KB, { action: "open", url: `${U}/docs` }),
+            toolTurn(KB, { action: "click", ref: e1 }),
+            toolTurn(KB, { action: "open", mode: "live", url: `${U}/live` }),
+            toolTurn(KB, { action: "open", mode: "live", device: "local", url: `${U}/live` }),
+          ][toolResults(ctx, KB).length] ?? textTurn("done"));
     }, { idleMs: 140 });
     await setExecutionTrustMode(h1.hub, "sandboxed");
     is(await h1.send("open docs"), "done");
     eq([obs1[0]!.includes(KB), obs1.some((t) => t.includes(KB)), obs1.every((t) => !t.includes(KD))], [false, true, true]);
-    eq(h1.native.mock.calls.map(([e, r]) => `${e}:${r.action}`), ["local:open", "local:snapshot"]);
+    eq(h1.native.mock.calls.map(([e, r]) => `${e}:${r.action}`), ["local:open", "local:click"]);
     const br1 = await h1.rootRes(KB);
-    eq([br1.length, br1[0]?.isError, br1[1]?.isError, br1[2]?.isError, h1.openSessions.size], [3, false, false, true, 1]);
-    has(js(br1[2]), "只读");
+    eq([br1.length, br1[0]?.isError, br1[1]?.isError, br1[2]?.isError, br1[3]?.isError, h1.openSessions.size], [4, false, false, true, true, 1]);
+    has(js(br1[2]), "LIVE_TARGET_REQUIRED");
+    has(js(br1[3]), "REQUIRES_TRUSTED_MODE");
     await wait(() => is(h1.openSessions.size, 0), 2_000);
     mo(h1.native.mock.calls.at(-1)?.[1], { tool: "browser", action: "close" });
+
     const obs2: string[][] = [];
     const h2 = await openCuHub((ctx) => {
       const tools = [...collectContextTools(ctx)];
       obs2.push(tools);
-      const need = [KB, KD, KH];
+      const need = [KB, KD];
       if (need.some((k) => !tools.includes(k))) {
         return toolTurn("tool_search", { query: need.join(" "), limit: 3 });
       }
-      const [bc, dc, hc] = [toolResults(ctx, KB).length, toolResults(ctx, KD).length, toolResults(ctx, KH).length];
+      const [bc, dc] = [toolResults(ctx, KB).length, toolResults(ctx, KD).length];
       return bc === 0
         ? toolTurn(KB, { action: "open", url: `${U}/app` })
         : bc === 1
           ? toolTurn(KB, { action: "click", ref: e1 })
-          : dc === 0
-            ? toolTurn(KD, { action: "snapshot", app: "Safari" })
-            : hc === 0
-              ? toolTurn(KH, { target: "desktop", reason: "desk" })
-              : hc === 1
-                ? toolTurn(KH, { target: "browser", reason: "login", url: `${U}/app` })
-                : textTurn("done");
-    }, { idleMs: 5_000, desktopData: { app: "Safari", snapshot: "Docs window" } });
+          : bc === 2
+            ? toolTurn(KB, { action: "request_user", reason: "login" })
+            : dc === 0
+              ? toolTurn(KD, { action: "snapshot", app: "Safari" })
+              : textTurn("done");
+    }, { idleMs: 5_000, desktopData: { app: "Safari", snapshot: "Docs window" }, computerUse: "browser,desktop" });
     const origDesc = h2.hub.envManager.getEnvDescriptor.bind(h2.hub.envManager);
     vi.spyOn(h2.hub.envManager, "getEnvDescriptor").mockImplementation((id) => {
       const d = origDesc(id);
@@ -1007,10 +1338,11 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     is(await h2.send("use browser and desktop"), "done");
     eq([obs2.some((t) => t.includes(KB)), obs2.some((t) => t.includes(KD))], [true, true]);
     eq(h2.native.mock.calls.map(([e, r]) => `${e}:${r.tool}:${r.action}`), ["local:browser:open", "local:browser:click", "local:desktop:snapshot"]);
-    const hr = await h2.rootRes(KH);
-    eq([hr.length, hr[0]?.isError, hr[1]?.isError], [2, true, false]);
     const prevs = await h2.previews("root");
-    eq([prevs.some((p) => p.tool === "browser" && p.handoff?.interactive === true), prevs.some((p) => p.tool === "desktop" && p.handoff === undefined)], [true, true]);
+    eq([
+      prevs.some((p) => p.tool === "browser" && p.interactive === true && p.userRequest?.reason === "login"),
+      prevs.some((p) => p.tool === "desktop" && p.interactive === false),
+    ], [true, true]);
   });
 });
 
@@ -1021,14 +1353,19 @@ const wait = <T>(fn: () => T, timeout?: number) => vi.waitFor(fn, timeout ? { ti
 const wEq = <T>(fn: () => T, val: unknown, timeout?: number) => wait(() => eq(fn(), val), timeout);
 const nCalls = (fn: unknown) => vi.mocked(fn as (...a: never[]) => unknown).mock.calls.length;
 const shots = (r: ReturnType<typeof vi.fn>) => r.mock.calls.filter(([c]) => c.args.includes("screenshot"));
-const sess = (id = "p1"): SessView => ({ id, ticketId: "t1", tool: "browser", envId: "d1", deviceName: "Mac", title: "B" });
+const sess = (id = "p1"): SessView => ({ id, topicId: "tp1", tool: "browser", name: "main", envId: "d1", deviceName: "Mac", state: "ready", interactive: true, title: "B" });
 const live = (data = "AQID"): Up => ({ state: "live", frame: { mimeType: "image/jpeg", data, capturedAt: 1000 } });
 const pSess = (sessions: SessView[] = [sess()]) => ({ type: "preview.sessions", sessions });
 const pUp = (update: unknown, id = "p1") => ({ type: "preview.update", id, update });
 const dErr = (code: string, message?: string) => ({ ok: false, error: message ? { code, message } : { code } });
-const streamRunner = (port: number) => vi.fn<AgentCliRunner>(async (c) => (
-  c.args.includes("stream") ? S_OK({ enabled: true, port, connected: true, screencasting: true }) : S_OK()
-));
+const streamRunner = (port: number) => vi.fn<AgentCliRunner>(async (c) => {
+  if (c.args.includes("stream")) return S_OK({ enabled: true, port, connected: true, screencasting: true });
+  if (c.args.includes("batch") && c.input) {
+    const cmds = JSON.parse(c.input) as string[][];
+    return cmds.map((cmd, index) => ({ index, success: true, result: cmd[0] === "snapshot" ? structuredClone(B_SNAP.data) : { url: "https://e.test" } }));
+  }
+  return S_OK({ url: "https://e.test" });
+});
 const mkSvc = (runner: AgentCliRunner, opts: Partial<ComputerUseServiceOptions> = {}) =>
   svcFx({ prefix: "kp-", runner, ...opts });
 
@@ -1105,30 +1442,35 @@ describe("Env browser & desktop preview", () => {
     const s = mkSvc(r);
     const p = s.sub("browser");
     called(r, 0);
-    await s.openUrl("one", { url: "https://e.test" });
+    await s.openUrl("one", { url: "https://e.test", executionMode: "trusted" });
     await wEq(() => p.last()?.frame?.mimeType, "image/jpeg");
     const stReq = r.mock.calls.find(([c]) => c.args.includes("stream"))![0];
     eq(stReq.args, expect.arrayContaining(["--json", "--session", "one", "stream", "status"]));
-    mo(stReq.env, { AGENT_BROWSER_STREAM_QUALITY: "40", AGENT_BROWSER_STREAM_MAX_WIDTH: "960" });
-    await wEq(() => inputs, [{ type: "ack", seq: 1 }]);
+    mo(stReq.env, { AGENT_BROWSER_STREAM_QUALITY: "50", AGENT_BROWSER_STREAM_MAX_WIDTH: "1280" });
+    await wEq(() => inputs.filter((i) => i.type === "ack"), [{ type: "ack", seq: 1 }]);
     ws.wss.clients.forEach((c) => c.close());
     await wEq(() => conns, 2, 2500);
     await s.b("close");
     eq(p.last(), { state: "closed" });
     const n = r.mock.calls.length;
     await sleep(600);
-    eq([r.mock.calls.length, inputs.every((i) => i.type === "ack")], [n, true]);
-    const sBad = mkSvc(vi.fn<AgentCliRunner>(async (c) =>
-      c.args.includes("stream") ? { enabled: true, port: 9223 } : { success: true, data: { refs: { e1: {} } } },
-    ));
-    await sBad.openUrl("one", { url: "https://e.test" });
+    eq([r.mock.calls.length, inputs.every((i) => i.type === "ack" || i.type === "config")], [n, true]);
+    const sBad = mkSvc(vi.fn<AgentCliRunner>(async (c) => {
+      if (c.args.includes("stream")) return { enabled: true, port: 9223 };
+      if (c.args.includes("batch") && c.input) {
+        const cmds = JSON.parse(c.input) as string[][];
+        return cmds.map((cmd, index) => ({ index, success: true, result: cmd[0] === "snapshot" ? { snapshot: '- button [ref=e1]', refs: { e1: {} } } : { url: "https://e.test" } }));
+      }
+      return S_OK({ url: "https://e.test" });
+    }));
+    await sBad.openUrl("one", { url: "https://e.test", executionMode: "trusted" });
     const pBad = sBad.sub("browser");
     await wEq(() => pBad.last()?.state, "unavailable");
-    mo([await sBad.b("snapshot"), await sBad.b("click", { ref: "e1" })], [{ ok: true }, { ok: true }]);
+    mo([await sBad.b("snapshot", { executionMode: "trusted" }), await sBad.b("click", { ref: "e1", executionMode: "trusted" })], [{ ok: true }, { ok: true }]);
     const ws2 = await mkRawWss((sock) => sock.send(FRAME(1)));
     const sBtm = mkSvc(streamRunner(ws2.port), { checkMacosChromeBackgroundTasks: async () => "disallowed" });
     const pBtm = sBtm.sub("browser");
-    await sBtm.openUrl("one", { url: "https://e.test" });
+    await sBtm.openUrl("one", { url: "https://e.test", executionMode: "trusted" });
     await wEq(() => pBtm.last()?.state, "live");
     ws2.push({ type: "status", connected: false, screencasting: true });
     await wait(() => mo(pBtm.last(), { state: "unavailable", message: expect.stringContaining("允许在后台") }));
@@ -1151,7 +1493,7 @@ describe("Env browser & desktop preview", () => {
     const dir = j(f.rootDir, "desktop/sessions/one");
     writeFile(j(dir, "private-refmap.json"), "{}");
     observed = "Mail";
-    await f.failD("wait", "APPLICATION_CONNECTION_REQUIRED", { app, text: "ready" });
+    await f.failD("wait", "REQUIRES_TRUSTED_MODE", { app, text: "ready" });
     expect(p.last()?.state).toBe("unavailable");
     expect(f.sub("desktop").out[0]?.frame).toBeUndefined();
     await f.failD("click", RNA, { app: "frontmost", ref: "@s123:e1" });
@@ -1289,8 +1631,8 @@ describe("computer preview authenticated routing", () => {
 describe("computer preview transport & WebSocket upgrade", () => {
   it("discovery, visibility, disappear, reconnect, close, backpressure, revocation & commands", async () => {
     const f = await mkTr();
-    cWith(f.source.listComputerPreviews, "tp1");
-    cWith(f.source.subscribeComputerPreview, "p1", "tp1", expect.any(Function));
+    cWith(f.source.listComputerPreviews, "tp1", { isMobile: false });
+    cWith(f.source.subscribeComputerPreview, "p1", "tp1", expect.any(Function), { quality: "mini", isMobile: false });
     f.send(live());
     eq([f.sock.sent[0], f.sock.sent.at(-1)], [pSess(), pUp(live())]);
     f.sock.close();
@@ -1344,7 +1686,7 @@ describe("computer preview transport & WebSocket upgrade", () => {
       tr.send(...us);
       await (midMs ? tick(midMs) : Promise.resolve());
       const beforeFlush = tr.sock.sent.length;
-      await tr.flush();
+      await tr.flush(200);
       return { tr, beforeFlush };
     };
     const b1 = await runBuf([live(), { state: "closed" }, live("BAUG")]);
@@ -1410,7 +1752,7 @@ describe("computer preview transport & WebSocket upgrade", () => {
       [{}, 401], [{ Authorization: "Bearer env-tok" }, 401], [{ ...auth, Origin: "https://x.test" }, 401],
       [{ ...auth, Origin: origin.replace(/^http:/, "https:") }, 401], [{ ...auth, Origin: origin }, 101],
     ] as Array<[Record<string, string>, number]>, async ([hdrs, status]) => is(await wsUpgradeStatus(url, hdrs), status));
-    await wait(() => cWith(list, "tp1"));
+    await wait(() => cWith(list, "tp1", { isMobile: false }));
     const socks = await Promise.all(Array.from({ length: 4 }, () => connectWsClient(url, { token: ADMIN })));
     is(await wsUpgradeStatus(url, auth), 429);
     await Promise.all([...socks.map((c) => waitWsClosed(c.ws)), fx.close()]);

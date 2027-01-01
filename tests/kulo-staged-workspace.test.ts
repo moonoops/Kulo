@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { FileError, type BinaryReader, type ExecutionEnv,
   type FileInfo } from "@earendil-works/pi-durable/env";
 import { DEVICE_UNACKED_MAX_BYTES as DEV_MAX, EXTERNAL_AGENT_MCP_TOOL_NAMES as MCP_TOOLS,
@@ -300,40 +301,17 @@ describe("Worker Staged Writes & Lifecycle", () => {
     writeFile(j(pDir, "index.ts"), "v=1;\n");
     const liveReal = fs.realpathSync(pDir);
     let seenSchema: unknown;
-    let [directErr, liveErr, firstId, secondId, projectId] = ["", "", "", "", ""];
-    let [wMand, nestedDenied, hasStTools, blkPend] = [false, false, false, false];
-    let oTurn = 0;
-    const disp = (command_id: string, title: string, scope: string, x = {}) =>
-      toolTurn("kulo_dispatch", { command_id, title, goal: title, scope, member_id: coder.id, project_id: projectId, ...x });
+    let [directErr, liveErr, projectId] = ["", "", ""];
+    let [wMand, nestedDenied, hasStTools] = [false, false, false];
 
     const fx = await createHubFixture({
       http: true, enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4, roles: {}, externalClients: {} },
       orchestrator: (req: TranscriptContext) => {
-        if (lastUserText(req).includes("[KULO_WORKER_RELAY]")) return "Ready for review.";
-        oTurn += 1;
-        const names = collectContextTools(req);
-        const last = JSON.stringify(allToolResults(req).at(-1)?.content ?? "");
-        if (oTurn === 1) {
+        if (!seenSchema) {
           seenSchema = (allTools(req).find((t) => t.name === "kulo_dispatch")?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.workspace_mode;
-          return disp("c-dir", "Direct", "index.ts", { workspace_mode: "direct" });
+          return toolTurn("kulo_dispatch", { command_id: "c-dir", scope: "index.ts", project_id: projectId, workspace_mode: "direct" });
         }
-        if (oTurn === 2) {
-          directErr = last;
-          return disp("c-t1", "Update", "index.ts");
-        }
-        if (oTurn === 3) {
-          firstId = last.match(/T-\d{4}/)?.[0] ?? "";
-          return "Dispatched first.";
-        }
-        if (oTurn === 4) {
-          hasStTools = names.has("kulo_inspect_staged_diff") && names.has("kulo_apply_staged_changes");
-          return disp("c-t2", "Second write", "second.ts");
-        }
-        if (oTurn === 5) {
-          blkPend = last.includes("blocked_by_pending_merge") && last.includes(firstId);
-          secondId = (last.match(/T-\d{4}/g) ?? []).find((id) => id !== firstId) ?? "";
-          return "Dispatched second.";
-        }
+        directErr = JSON.stringify(allToolResults(req).at(-1)?.content ?? "");
         return "Done.";
       },
     });
@@ -341,6 +319,13 @@ describe("Worker Staged Writes & Lifecycle", () => {
     const coder = await saveFixtureMember(fx.hub);
     installMockExternalWorker(fx.hub, {
       onRun: async (x) => {
+        if (x.req.mainBrain) {
+          hasStTools = !!x.req.mainBrain.enabledMcpTools?.includes("kulo_tasks") &&
+            x.req.prompt.includes('action="diff"') && x.req.prompt.includes('action="apply"');
+          x.emitText("Ready for review.");
+          x.finish("completed");
+          return;
+        }
         const sys = x.req.developerInstructions ?? "";
         if (x.req.prompt.includes("Second write")) {
           const sDir2 = await fixtureStagedDir(fx.hub, x.req.taskId);
@@ -393,9 +378,22 @@ describe("Worker Staged Writes & Lifecycle", () => {
     const project = await fx.hub.projects.create({ commandId: "p-e2e", name: "StagedRepo", deviceId: "local", workspaceDir: pDir }, ctx);
     projectId = project.id;
     await sendAndWait(fx.hub, "update", { topicId: "root" });
+    // The ACP member starts these jobs from its own private chat. Model
+    // requests bind the original message and never specify an assignee.
+    const { conversationId } = await fx.hub.getTopicView(coder.topicId);
+    const start = async (commandId: string, title: string, scope: string) => {
+      const entry = await fx.hub.harness.commit(tx => tx.appendEntry(conversationId as ConversationId, {
+        kind: "kulo.user", data: { kuloContentVersion: 1, text: `${title} in ${projectId}`, attachments: [], createdAt: Date.now() },
+      }), ctx);
+      return fx.hub.dispatchTicketForModel({ commandId, title, goal: title, scope, projectId,
+        originTurn: { conversationId, inputEntryIds: [+entry.id] }, inlineWaitMs: 0 });
+    };
+    const firstId = (await start("c-t1", "Update", "index.ts")).ticket.id;
     await waitReady(fx.hub, firstId);
-    await waitForTopicSettled(fx.hub, "root");
-    await sendAndWait(fx.hub, "second", { topicId: "root" });
+    await waitForTopicSettled(fx.hub, coder.topicId);
+    const second = await start("c-t2", "Second write", "second.ts");
+    const secondId = second.ticket.id;
+    const blkPend = second.blockedByPendingMerge?.ticketId === firstId;
 
     const sStr = JSON.stringify(seenSchema);
     ["direct", "staged", "read_only"].forEach((k) => expect(sStr).toContain(k));
@@ -406,7 +404,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
     });
     const tasks = Object.values((await snapState(fx.hub)).tickets);
     expect(tasks).toHaveLength(2);
-    expect(tasks.every(t => t.memberExecution?.memberId === coder.id && !t.parentTicketId)).toBe(true);
+    expect(tasks.every(t => t.executionRoute?.kind === "own" && t.memberExecution?.memberId === coder.id && !t.parentTicketId)).toBe(true);
     eq(rd(pDir, "index.ts"), "v=1;\n");
     no(has(pDir, "helper.ts"), has(pDir, "escape.txt"));
 
@@ -909,7 +907,9 @@ describe("Stream Resume & Offline External Report Outbox", () => {
             deliverable: "Verified offline outbox deliverable.",
             files: [{ path: "outbox-deliverable.txt", name: "outbox-deliverable.txt" }] } },
         });
-        expect(((body.result as any)?.content?.[0]?.text as string) ?? "").toContain("queuedOffline");
+        const receipt = ((body.result as any)?.content?.[0]?.text as string) ?? "";
+        expect(receipt).toContain("queuedOffline");
+        expect.soft(receipt).toMatch(/end your turn immediately.*no further text/i);
         fs.rmSync(art, { force: true });
         acp.completeCodexTurn("completed");
         pipe.crash(0);

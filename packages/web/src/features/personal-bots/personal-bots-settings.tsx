@@ -480,21 +480,28 @@ export function PersonalBotsModule({
               >
                 {editingBot.lastPushError && <StatusAlert status="danger">{editingBot.lastPushError}</StatusAlert>}
                 <FormField
-                  label={t("Webhook 地址", "Webhook URL")}
+                  label={editingBot.agentKind === "grok-bot" ? t("Webhook 地址（POST URL）", "Webhook POST URL") : t("Webhook 地址", "Webhook URL")}
                   value={editWebhookUrl}
                   onChange={(v) => { setEditWebhookUrl(v); setEditClearWebhook(false); }}
                   type="url"
                   code
-                  placeholder={editingBot.agentKind === "grok-bot" ? "https://grok.com/..." : "https://example.com/webhook"}
+                  placeholder={editingBot.agentKind === "grok-bot" ? "https://..." : "https://example.com/webhook"}
                   isDisabled={editBusy}
                 />
                 <FormField
-                  label={editingBot.agentKind === "grok-bot" ? t("签名密钥（whsec_...）", "Signing secret (whsec_...)") : t("签名密钥（可选）", "Signing secret (optional)")}
+                  label={editingBot.agentKind === "grok-bot" ? t("Webhook 密钥", "Webhook key") : t("签名密钥（可选）", "Signing secret (optional)")}
                   value={editWebhookSecret}
                   onChange={(v) => { setEditWebhookSecret(v); setEditClearWebhook(false); }}
                   type="password"
                   code
-                  placeholder={editingBot.hasWebhook ? t("留空保留现有密钥", "Leave blank to keep existing") : "whsec_..."}
+                  placeholder={editingBot.hasWebhook
+                    ? t("留空保留现有密钥", "Leave blank to keep existing")
+                    : editingBot.agentKind === "grok-bot"
+                      ? t("粘贴密钥或 Authorization 标头", "Paste key or Authorization header")
+                      : "whsec_..."}
+                  description={editingBot.agentKind === "grok-bot"
+                    ? t("填 GrokBot 的「密钥」或「标头」任选其一即可，Kulo 会自动附加 Authorization: Bearer。", "Paste GrokBot's Key or Authorization header; Kulo attaches Authorization: Bearer automatically.")
+                    : undefined}
                   isDisabled={editBusy}
                 />
                 {editingBot.hasWebhook && !editClearWebhook && (

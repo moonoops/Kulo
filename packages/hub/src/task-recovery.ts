@@ -2,13 +2,14 @@ import type { Context } from "@earendil-works/chord/context";
 import { defineTask } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { compact } from "./core/validation.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
 import * as S from "./state.js";
 
 export const RECOVERY_WINDOW_MS = 10 * 60_000;
 export const RECOVERY_REVIEW_INTERVAL_MS = 60_000;
 export const MAX_RECOVERY_ATTEMPTS = 2;
 const WAIT_LABELS = {
-  user: "等待用户确认", coordinator: "主脑研判中", env: "等待设备", time: "等待约定时间",
+  user: "等待用户确认", coordinator: "主脑研判中", members: "等待成员回复", env: "等待设备", time: "等待约定时间",
   external: "等待外部结果", project: "等待目录可用", connection: "等待连接授权", quota: "额度暂停",
 } as const;
 const DONE = new Set(["closed", "stopped", "ready"]);
@@ -41,7 +42,7 @@ export const sameRecoveryScope = (a: Pick<P.TicketRecord, "originTopicId" | "pro
   (a.originTopicId ?? "root") === (b.originTopicId ?? "root") && a.projectId === b.projectId;
 
 export function planLegacyFailureRecovery(st: S.KuloDurableState, isTopicDeleted: (tid: string | undefined) => boolean, now: number) {
-  const all = Object.values(st.tickets);
+  const all = Object.values(st.tickets).filter(t => !isInternalAssignment(t));
   for (const t of all) if (t.status === "ready") resolveSupersededTickets(st, t, now);
   const out: Array<{ ticketId: string; startedAt: number; originConversationId?: number }> = [];
   for (const t of all.filter((x) => x.status === "failed" && !x.recovery).sort((a, b) => a.createdAt - b.createdAt)) {
@@ -65,14 +66,14 @@ export function planLegacyFailureRecovery(st: S.KuloDurableState, isTopicDeleted
 }
 
 export function resolveSupersededTickets(st: S.KuloDurableState, done: P.TicketRecord, now: number) {
-  if (done.status !== "ready") return;
+  if (done.status !== "ready" || isInternalAssignment(done)) return;
   const seen = new Set([done.id]), pending = [...(done.supersedes ?? [])];
   while (pending.length) {
     const id = pending.pop()!;
     if (seen.has(id)) continue;
     seen.add(id);
     const old = st.tickets[id];
-    if (!old || !sameRecoveryScope(old, done)) continue;
+    if (!old || isInternalAssignment(old) || !sameRecoveryScope(old, done)) continue;
     pending.push(...(old.supersedes ?? []));
     if (old.status !== "failed" && old.status !== "ready") continue;
     S.transitionTicketStatus(old, "closed", now);
@@ -102,7 +103,7 @@ export function recoveryLeaf(st: Readonly<S.KuloDurableState>, root: P.TicketRec
   for (;;) {
     const cands = lookup ? lookup(cur.id) : Object.values(st.tickets).filter((t) => t.supersedes?.includes(cur.id));
     const next = cands
-      .filter((t) => sameRecoveryScope(root, t) && t.status !== "closed" && t.status !== "stopped" && !seen.has(t.id))
+      .filter((t) => !isInternalAssignment(t) && sameRecoveryScope(root, t) && t.status !== "closed" && t.status !== "stopped" && !seen.has(t.id))
       .sort((a, b) => Number(b.status !== "failed") - Number(a.status !== "failed") || b.createdAt - a.createdAt)[0];
     if (!next) return cur;
     cur = next;
@@ -144,7 +145,7 @@ export function createFailureRecoveryTask(deps: {
       review: async (task, rt, ctx) => {
         const { ticketId, startedAt } = task.input;
         const t = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
-        if (!t?.recovery || t.recovery.startedAt !== startedAt || DONE.has(t.status)) {
+        if (!t?.recovery || isInternalAssignment(t) || t.recovery.startedAt !== startedAt || DONE.has(t.status)) {
           await rt.commit(async () => TERM_DONE, ctx);
           return;
         }

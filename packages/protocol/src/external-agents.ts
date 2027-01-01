@@ -118,6 +118,7 @@ export interface AcpRegistryTemplate {
 }
 
 export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
+  "kulo_work", "kulo_context", "kulo_context_recall", "kulo_artifact",
   "kulo_task_context", "kulo_task_report", "kulo_tool_output_read", "kulo_service", "kulo_agents", "kulo_request_collaboration", "kulo_child_task",
   "kulo_memory_recall", "kulo_memory_ingest",
   "kulo_connections", "kulo_connection_use",
@@ -143,7 +144,7 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
 // Native sessions cache MCP schemas and descriptions, including action-specific input rules.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 20;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 23;
 export const MCP_MAX_IMAGE_BLOCKS = 4;
 export const MCP_MAX_IMAGE_RAW_BYTES = 4 * 1024 * 1024;
 export const MCP_MAX_IMAGE_BASE64_BYTES = Math.ceil((MCP_MAX_IMAGE_RAW_BYTES * 4) / 3) + 64;
@@ -172,6 +173,15 @@ export function isKuloMcpMultimodalResult(v: unknown): v is KuloMcpMultimodalRes
     if (total > MCP_MAX_IMAGE_BASE64_BYTES) return false;
   }
   return true;
+}
+/** A receiver may switch to text only after the host sized the first page. */
+export function mcpWithoutImages(data: unknown, validImages: boolean): Record<string, unknown> {
+  const record = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
+  const { imageWidths: _draft, image_widths: _review, note, ...facts } = record;
+  const reason = validImages ? "当前客户端仅支持文字" : "图像无效或超出内联大小限制";
+  const contentProvided = facts.inspection === "text" && facts.contentProvided === true;
+  const missing = facts.inspection === "image" ? "，未提供原图。" : "，未提供截图。";
+  return { ...facts, contentProvided, note: reason + missing + (typeof note === "string" ? note : "") };
 }
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 /** A regular member's chat runs on the main MCP transport with narrower authority. */
@@ -477,6 +487,9 @@ export function deriveConnectedExternalClients(
 }
 
 export const EXTERNAL_AGENT_QUOTA_CAPABILITY = "external-agent-quota" as const;
+export const EXTERNAL_AGENT_REPORT_FILE_CAPABILITY = "external-report-file-v1" as const;
+export const EXTERNAL_AGENT_REPORT_FILE_CHUNK_BYTES = 256 * 1024;
+export const EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES = 25 * 1024 * 1024;
 export const EXTERNAL_AGENT_COMPLETION_CAPABILITY = "external-model-completion-v1" as const;
 export const PI_COMPLETION_BUDGET_CAPABILITY = "pi-completion-budget-v1" as const;
 export const PI_COMPLETION_USAGE_CAPABILITY = "pi-completion-usage-v1" as const;
@@ -578,7 +591,14 @@ export interface ExternalAgentPendingReport {
   reportId: string; state: "progress" | "blocked" | "ready" | "failed"; summary: string;
   deliverable?: string; question?: string; files?: ExternalAgentPendingReportFile[]; at: number;
 }
+/** Host observations, independent of model text and the bounded event history.
+ * A native prompt receipt is not a receipt for a background task. */
+export interface MainBrainRunFailure {
+  receipt: "not_submitted" | "dispatch_rejected" | "unconfirmed" | "submitted";
+  cause?: "timeout" | "disconnect";
+}
 export interface ExternalAgentRun {
+  mainBrainFailure?: MainBrainRunFailure;
   workspaceEpoch?: number;
   clarifications?: ExternalAgentClarification[];
   confirmedModelId?: string;
@@ -613,6 +633,7 @@ export type ExternalAgentRequest =
   | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
   | { operation: "run"; workspaceEpoch?: number; checkpointParentRequestId?: string; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
+  | { operation: "read_report_file"; runId: string; taskId: string; runEpoch: number; reportId: string; fileIndex: number; offset: number }
   | { operation: "diff"; taskId: string; filePath?: string }
   | { operation: "apply"; expectedDigest?: string; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }
   | { operation: "cancel"; runId: string }
@@ -629,6 +650,7 @@ export type ExternalAgentResponse =
       effectiveMaxTokens?: number; failure?: typeof PI_COMPLETION_FAILURES[number]; completionUsage?: CompletionUsage }
   | { type: "quota"; quota: ExternalAgentQuotaProbeResult }
   | { type: "run"; run: ExternalAgentRun }
+  | { type: "report_file"; offset: number; data: string }
   | { type: "diff"; diff: StagedWorkspaceDiffDetail }
   | { type: "apply"; applied: StagedWorkspaceApplyResult };
 

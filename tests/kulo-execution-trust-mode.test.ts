@@ -442,16 +442,16 @@ describe("C6: ComputerUse profile lock & recovery", () => {
       const r = await br(svc, "open", { sessionId, url: URL1, returnSnapshot: false });
       return r.ok ? (r as Extract<CuRes, { ok: true }>).data : undefined;
     };
-    mo(await open("s1"), { profileMode: "persistent" });
+    mo(await open("s1"), { mode: "managed", profile: "persistent" });
     has(calls.at(-1)!, "--profile");
-    mo(await open("s2"), { profileMode: "ephemeral" });
+    mo(await open("s2"), { mode: "managed", profile: "ephemeral" });
     noHas(calls.at(-1)!, "--profile");
     const logPath = j(rootDir, "browser-sessions.json");
-    type Log = { sessions: string[]; meta?: Record<string, { profileDir?: string; autoConnect?: boolean }> };
+    type Log = { version?: number; sessions: string[]; meta?: Record<string, { profileDir?: string; autoConnect?: boolean; mode?: string; profile?: string }> };
     const persisted = readJson<Log>(logPath);
-    eq([persisted.sessions.includes("s1"), Boolean(persisted.meta?.s1?.profileDir)], [true, true]);
+    eq([persisted.version, persisted.sessions.includes("s1"), Boolean(persisted.meta?.s1?.profileDir)], [2, true, true]);
     await br(svc, "close", { sessionId: "s1" });
-    mo(await open("s3"), { profileMode: "persistent" });
+    mo(await open("s3"), { mode: "managed", profile: "persistent" });
     const crashLog = readJson<Log>(logPath);
     crashLog.sessions.push("s-auto");
     crashLog.meta = { ...(crashLog.meta ?? {}), "s-auto": { autoConnect: true } };
@@ -570,20 +570,21 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
     eq(cited.map((s) => s.url), [lanUrl]);
   });
 
-  it("P1-5: browser handoff resolution wakes Main Chat", async () => {
-    const [BR, HO, LOGIN] = ["kulo_browser", "kulo_computer_handoff", "https://example.com/login"];
+  it("P1-5: browser request_user completion wakes Main Chat", async () => {
+    const [BR, LOGIN] = ["kulo_browser", "https://example.com/login"];
     let woke = false;
     const { hub } = await openTrustHub({
       hubInit: { orchestratorBrowserIdleMs: 10_000 },
       orchestrator: (tctx) => {
-        if (allUserText(tctx).includes("用户已完成人工接管操作")) {
+        if (allUserText(tctx).includes("已完成：login")) {
           woke = true;
           return textTurn("resumed");
         }
         const tools = collectContextTools(tctx);
-        if (!tools.has(BR) || !tools.has(HO)) return toolTurn("tool_search", { query: `${BR} ${HO}`, limit: 3 });
-        if (toolResults(tctx, BR).length === 0) return toolTurn(BR, { action: "open", url: LOGIN });
-        if (toolResults(tctx, HO).length === 0) return toolTurn(HO, { target: "browser", reason: "login", url: LOGIN });
+        if (!tools.has(BR)) return toolTurn("tool_search", { query: BR, limit: 3 });
+        const count = toolResults(tctx, BR).length;
+        if (count === 0) return toolTurn(BR, { action: "open", url: LOGIN });
+        if (count === 1) return toolTurn(BR, { action: "request_user", reason: "login" });
         return textTurn("waiting");
       },
     });
@@ -597,9 +598,9 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
       platform: process.platform, ok: true, data: { title: "Login" },
     }) as CuRes);
     await sendAndWait(hub, "open login");
-    const preview = (await hub.listComputerPreviews("root")).find((p) => p.tool === "browser" && p.handoff?.interactive);
+    const preview = (await hub.listComputerPreviews("root")).find((p) => p.tool === "browser" && p.interactive && p.userRequest?.reason === "login");
     is(Boolean(preview), true);
-    eq(await hub.resolveComputerHandoff(preview!.ticketId, "done", "ok", ctx), { ok: true, status: "done" });
+    eq(await hub.completeComputerUserRequest(preview!.id, "root"), { ok: true });
     await waitFor(() => woke, 15_000);
   });
 });

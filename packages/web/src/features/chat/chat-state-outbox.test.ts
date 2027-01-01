@@ -46,6 +46,9 @@ describe("live wait status and tool action labels", () => {
     ["kulo_soul_propose", undefined, true, EN, "Proposing SOUL.md changes"],
     ["kulo_projects_read", undefined, true, ZH, "正在查看目录信息"],
     ["kulo_projects_write", undefined, false, EN, "Updated folder details"],
+    ["kulo_browser", { labelKey: "browser_devices", status: "running" as const }, true, ZH, "正在查看可用设备"],
+    ["kulo_browser", { labelKey: "computer_request_user", status: "running" as const }, true, EN, "Waiting for you in preview"],
+    ["kulo_desktop", { labelKey: "request_user", status: "ok" as const }, false, ZH, "等待你在预览中完成操作"],
   ] as const)("tool label %#", (name, actionMeta, running, language, want) => {
     is(resolveToolActionLabel({ name, actionMeta, running, language }), want);
   });

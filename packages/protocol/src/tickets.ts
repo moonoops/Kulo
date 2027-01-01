@@ -98,7 +98,7 @@ export interface ProjectDirectoryGrant { projectId: string; workspaceDir: string
 export type TicketWaitOptionAction = "reply" | "stop";
 export interface TicketWaitOption { id: string; label: string; tone?: "primary" | "secondary" | "danger"; value?: string; action?: TicketWaitOptionAction }
 export interface TicketWait {
-  reason: "user" | "env" | "time" | "external" | "project" | "connection" | "coordinator" | "quota";
+  reason: "user" | "env" | "time" | "external" | "project" | "connection" | "coordinator" | "quota" | "members";
   since: number; until?: number; detail?: string; externalJobIds?: string[]; waitToken?: string;
   options?: TicketWaitOption[]; cardId?: string; requestId?: string; connectionRequestEpoch?: number;
 }
@@ -185,7 +185,6 @@ export interface TicketWorkspaceStaging {
   appliedAt?: number; appliedDigest?: string; discardedAt?: number; warnings?: string[];
 }
 export interface TicketOutwardAction { runEpoch: number; kind: "connection" | "media" | "voice" | "shell" | "host_action" | "external_bash"; label: string; at: number }
-export interface InheritedBrowserSession { envId: string; sessionId: string }
 export interface TicketQuotaPause {
   kind: TicketQuotaPauseKind; provider?: string; modelId?: string; externalClientId?: string;
   errorMessage: string; pausedAt: number; resetsAt?: number;
@@ -237,10 +236,36 @@ export interface TicketDelegation {
   review?: { runEpoch: number; at: number };
 }
 
+/** Private to the Hub. The source chat owns authorization, not child delivery. */
+export type ExecutionRoute = {
+  version: 1; kind: "own"; sourceEntryIds: number[]; revision: number;
+  /** Last same-owner correction, independent of the run's mixed system/resume text. Hub only. */
+  amendment?: { revision: number; conversationId: number; text: string };
+  requiredMemberIds: string[]; excludedMemberIds?: string[]; selfOnly?: boolean;
+  sequential?: boolean; waitForMembers?: boolean;
+  /** A named member handles the device or project. The coordinator is read-only. */
+  assignmentScope?: { readOnly: boolean; androidDeviceIds?: string[] };
+} | {
+  version: 1; kind: "assignment"; parentId: string; parentEpoch: number; revision: number;
+  receipt?: { runEpoch: number; key: string; receivedAt: number; deliveredAt?: number };
+  inspected?: { runEpoch: number; key: string };
+  accepted?: { runEpoch: number; key: string; at: number; feedback: string };
+  history?: { runEpoch: number; key: string; at: number; feedback: string; evidence?: string; outcome: "revise" | "accept" }[];
+};
+
+/** Hub-only references. No history text, search terms or origin credentials. */
+export interface ExecutionContextGrant {
+  records: string[]; shared: string[];
+  history?: { cid: number; entryId: number; revision: number; scope: string | null; policy: string }[];
+}
+
 export interface TicketRecord {
+  executionRoute?: ExecutionRoute;
+  /** Dynamic reads cannot mutate the immutable executor binding. */
+  executionContextGrant?: ExecutionContextGrant;
   workspaceEpoch?: number; checkpointParentRequestId?: string; trustedWorkspaceWrite?: true;
   /** Independent of the payload so a damaged member ticket can never be interpreted as a legacy role. */
-  executionVersion?: "member-v1";
+  executionVersion?: "member-v1" | "member-v2";
   memberUpdates?: string[];
   /** Hub-only. Member identity and authorized context frozen at admission, never a role lookup. */
   memberExecution?: {
@@ -254,7 +279,7 @@ export interface TicketRecord {
     previewOnly?: true;
     sourceEntryId?: number; ruleVersions?: number[]; grantKey: string;
     steps?: string[]; prerequisites?: { ticketId: string; runEpoch: number; key: string }[];
-    memoryGrant?: { records: string[]; shared: string[] };
+    memoryGrant?: ExecutionContextGrant;
   };
   handoff?: TicketHandoffView; verification?: VerificationReceipt; delegation?: TicketDelegation; relayAssistant?: import("./domain.js").TopicAssistant;
   id: string; commandId: string; title: string; userSummary?: string; goal: string; scope: string;
@@ -262,7 +287,7 @@ export interface TicketRecord {
   role: string; providerOverride?: string; modelOverride?: string; thinkingOverride?: RoleThinkingEffort;
   modelEscalation?: TicketModelEscalation; quotaPause?: TicketQuotaPause; runHealthStuck?: TicketRunHealthStuck;
   status: TicketStatus; envId: string; envBinding?: TicketEnvBinding; deviceStateTouched?: boolean;
-  inheritedBrowserSession?: InheritedBrowserSession; senderSource?: { deviceId: string; name: string };
+  senderSource?: { deviceId: string; name: string };
   executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir: string; scratchDir?: string;
   readOnly?: boolean; workerConversationId: number; workspaceStaging?: TicketWorkspaceStaging;
   /** Hub only. A declined application leaves the isolated copy intact. */
@@ -270,6 +295,8 @@ export interface TicketRecord {
   externalExecution?: import("./external-agents.js").ExternalTicketExecution;
   agentAssignment?: import("./external-agents.js").AgentAssignment;
   parentTicketId?: string; activeTaskId?: number; runEpoch: number;
+  /** First observed execution start. Unlike startedRunningAt, retained across waits and completion. */
+  firstStartedAt?: number;
   createdAt: number; updatedAt: number; startedRunningAt?: number; accumulatedRunningMs?: number; completedAt?: number; stoppedAt?: number;
   latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; autoRecoverySuppressed?: boolean; outwardActions?: TicketOutwardAction[];

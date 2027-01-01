@@ -9,6 +9,9 @@
   display: flex; flex-direction: column; width: min(280px, 100%); min-width: 0; min-height: 0;
   background: var(--surface-secondary); border: 1px solid var(--border); border-radius: var(--kulo-list-radius);
 }
+.kulo-preview-window[data-user-request="true"] {
+  border-color: color-mix(in oklab, var(--warning) 60%, var(--border));
+}
 .kulo-preview-viewport { aspect-ratio: 16 / 10; max-height: min(156px, 22dvh); }
 .kulo-preview-viewport[data-zoomable="true"] { cursor: zoom-in; }
 .kulo-preview-viewport[data-zoomable="true"]:hover {
@@ -16,7 +19,12 @@
 }
 .kulo-computer-preview-modal-stage[data-interactive="true"] { cursor: pointer; border-color: var(--accent); }
 .kulo-computer-preview-modal-stage[data-interactive="true"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.kulo-preview-control-status { transition: opacity 180ms ease; }
 @media (pointer: coarse) {
   .kulo-computer-preview-modal-actions .button { min-height: 44px; min-width: 44px; }
 }
-:root[data-reduce-motion="true"] .kulo-preview-viewport { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .kulo-preview-viewport, .kulo-preview-control-status { transition: none; }
+}
+:root[data-reduce-motion="true"] .kulo-preview-viewport,
+:root[data-reduce-motion="true"] .kulo-preview-control-status { transition: none; }

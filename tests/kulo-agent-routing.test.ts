@@ -5,7 +5,7 @@ import { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
-import { Harness, MemoryStorage, UserEntry, createRegistry, type EntryRecord, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { Harness, MemoryStorage, UserEntry, createRegistry, type ConversationId, type EntryRecord, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import {
   computerUseRpcTimeoutMs, defaultRolePresets, isComputerPreviewInputEvent, isComputerPreviewUpdate,
@@ -18,6 +18,7 @@ import {
 import { namedDispatchDevices as namedDevs } from "../packages/hub/src/agent-routing.js";
 import { canSwitchEnvDuringRecovery as canSw, detectSenderLocalSignals as hasLocalSig, hasExplicitSenderReference as hasSenderRef, hasWorkerIsolation, resolveComputerEnvBinding, resolveNamedOrContextualEnv as resolveNamed } from "../packages/hub/src/env-routing-policy.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { EnvManager } from "../packages/env/src/bridge.js";
 import { ComputerPreviewService } from "../packages/env/src/computer-preview.js";
 import type { ComputerUseService } from "../packages/env/src/computer-use.js";
@@ -30,7 +31,7 @@ import {
   extractAgentDispatchIntent as ext, inferAgentTaskKind, normalizeAgentDispatchPolicy as normPol,
   resolveAgentDispatch as res, resolveRequestedAgentId, resolveRoleOrDirectClient,
 } from "../packages/hub/src/agent-routing.js";
-import { ActiveComputerHandoffTracker, buildComputerHandoffCard, formatComputerHandoffResumePrompt as fmtHo } from "../packages/hub/src/action-confirmations.js";
+import { matchComputerDevice, resolveComputerTarget } from "../packages/hub/src/computer/computer-target.js";
 import {
   planChatDevice, reconcileTopicRoutingTarget as recTarget,
   resolvePriorContextualComputerId as priorComp, verifyChatReadTargetEnv as verifyRead,
@@ -41,10 +42,11 @@ import { formatWorkerRecoveryMessage as fmtRec } from "../packages/hub/src/promp
 import { formatCrossDeviceGuard } from "../packages/hub/src/prompts/external-agent.js";
 import { checkDispatchAdmission } from "../packages/hub/src/ticket-dispatch.js";
 import { createAgentConfigurationToolsExtension, type AgentConfigurationToolsOptions } from "../packages/hub/src/tools-agent-configuration.js";
-import { computerUseSessionId, createComputerUseTools, type ComputerUseScope } from "../packages/hub/src/tools-computer-use.js";
+import { createComputerUseTools } from "../packages/hub/src/tools-computer-use.js";
 import { ComputerPreviewClient, type PreviewSocket } from "../packages/web/src/features/computer-preview/preview-client.js";
 import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import { allToolResults, createHubFixture, createScriptedModels, lastUserText, reportTurn, toolTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient, listenServer, startEnvAgent, type WsTestClient } from "./helpers/net-ws-harness.js";
@@ -112,7 +114,9 @@ const dCall = (command_id: string, x: Record<string, unknown> = {}): ToolAct => 
   name: "kulo_dispatch", args: { command_id, title: "t", goal: "g", scope: "s", task_kind: "coding", ...x },
 });
 
-async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: string; maxConcurrentWorkers?: number } = {}) {
+async function createPairedHub(opts: {
+  enableLocalEnv?: boolean; localEnvName?: string; maxConcurrentWorkers?: number; worker?: ReturnType<typeof assignmentWorker>;
+} = {}) {
   const exists = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
   stubEnv({
@@ -129,6 +133,11 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
       maxConcurrentWorkers: opts.maxConcurrentWorkers ?? 3,
       roles: {}, externalClients: {},
     },
+    worker: opts.worker && ((req, meta) => {
+      const last = req.messages.at(-1);
+      if (last?.role === "toolResult" && last.toolName === "kulo_work" && last.isError) errs.push(JSON.stringify(last.content));
+      return opts.worker!(req, meta);
+    }),
     orchestrator: async (req: TranscriptContext) => {
       const last = req.messages.at(-1);
       if (last?.role === "toolResult" && last.toolName === "kulo_dispatch" && last.isError) {
@@ -148,7 +157,8 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
   });
   installMockExternalWorker(fx.hub, {
     onRun: async (run) => {
-      await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
+      if (run.req.mainBrain) run.emitText("已完成检查");
+      else await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
       run.finish("completed");
     },
   });
@@ -197,7 +207,13 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
     const t = await waitFor(async () => {
       const cur = await byCmd(cmd);
       return cur?.status === "ready" ? cur : undefined;
-    }, { timeoutMs: 6_000, diagnose: async () => ({ cmd, errs: errs.slice(-3), cur: await byCmd(cmd) }) });
+    }, { timeoutMs: 6_000, diagnose: async () => ({
+      cmd, errs: errs.slice(-3),
+      work: Object.values((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.tickets ?? {}).map(t => ({
+        id: t.id, status: t.status, cmd: t.commandId, summary: t.latestReport?.summary,
+        receipt: t.executionRoute?.kind === "assignment" && t.executionRoute.receipt, verdict: t.verification?.verdict,
+      })),
+    }) });
     if (envId) eq(t.envId, envId);
     return t;
   };
@@ -232,10 +248,13 @@ const det = (m: EnvManager, id: string) => m.requestExternalAgent(id, { operatio
 const makeCompSvc = (
   rootDir: string,
   handler: (req: ComputerUseRequest, active: () => boolean, signal?: AbortSignal) => Promise<ComputerUseResult> = async (r) => okRes(r),
-  capabilities = ["agent-browser", "agent-browser-v2", "agent-browser-l0", "agent-desktop"],
+  capabilities = ["agent-browser", "agent-browser-v2", "agent-browser-live", "agent-desktop"],
 ) => {
   fs.mkdirSync(rootDir, { recursive: true });
-  const v = { rootDir, capabilities: () => capabilities, request: vi.fn(handler), suspend: vi.fn(async () => {}), close: vi.fn(async () => {}) };
+  const v = {
+    rootDir, capabilities: () => capabilities, request: vi.fn(handler), suspend: vi.fn(async () => {}), close: vi.fn(async () => {}),
+    addLocalProtectedPort: vi.fn(), removeLocalProtectedPort: vi.fn(), setProtectedOrigins: vi.fn(),
+  };
   return { ...v, instance: v as unknown as ComputerUseService };
 };
 
@@ -872,7 +891,6 @@ describe("Multi-Device Env Routing Policy", () => {
     for (const [over, list, exp] of [
       [{}, pEnvs, { ok: true, envId: "local" }],
       [{ priorUserTurns: pTurns }, pEnvs, { ok: true, envId: "device-mbp" }],
-      [{ activeTopicBrowserEnvId: "device-mbp" }, pEnvs, { ok: true, envId: "device-mbp" }],
       [{ priorUserTurns: pTurns }, [local, { ...macBook, online: false }, phone], { ok: false, code: "target_device_unavailable" }],
     ] as const) mo(route(over, [...list]), exp);
     const second = mkEnv("second");
@@ -912,13 +930,30 @@ describe("Multi-Device Env Routing Policy", () => {
     no(canSw(task));
   });
 
+  it("keeps an explicit sender target for a split request even when optional notes mention a different computer", async () => {
+    const f = await createPairedHub({ enableLocalEnv: true, localEnvName: "Studio.local" });
+    const laptop = await f.pair("Dev-Laptop.local");
+    await f.connectEnv(laptop, ["fs", "worker-isolation"]);
+    const chat = await f.connectChat(laptop);
+    const advice = "Inspect Studio.local if needed";
+    for (const [tag, id, extra] of [
+      ["[legacy]", "legacy-hint", { env_id: laptop.deviceId, goal: advice }],
+      ["[note]", "context-hint", { target_scope: "sender_device", context_summary: advice, goal: undefined }],
+    ] as const) {
+      f.actions.set(tag, dCall(id, extra));
+      await chat.send("r-" + id, tag + " 在 Studio 和随身电脑上都核实一下");
+      await waitFor(() => f.inputs.has(tag));
+      await f.idle();
+      mo(await f.byCmd(id), { envId: laptop.deviceId, envBinding: "sender_local", contextSummary: advice });
+    }
+  });
+
   it("enforces live Batch 1b routing, attachments, isolation, carry-over", async () => {
     const f = await createPairedHub({ enableLocalEnv: true, localEnvName: "Macmini.local", maxConcurrentWorkers: 4 });
     const [laptop, noSandbox] = [await f.pair("Dev-Laptop.local"), await f.pair("NoSandbox")];
     const laptopEnv = await f.connectEnv(laptop, ["fs", "worker-isolation"]);
     await f.connectEnv(noSandbox, ["fs", "bash"]);
     const chat = await f.connectChat(laptop);
-    const member = await f.hub.collaboration.saveAgent({ name: "Analyst", instructions: "", memory: "" });
     const sc = (id: string, x: Record<string, unknown> = {}) => dCall(id, x);
     const run = async (tag: string, call: ToolAct | ToolAct[], reqId: string, text: string, extra?: Record<string, unknown>) => {
       f.actions.set(tag, call);
@@ -943,11 +978,11 @@ describe("Multi-Device Env Routing Policy", () => {
     f.hub.uploads.bindAttachments([up], "conversation:1");
     const phone = mkAnd("phone-1", "Android");
     f.mockEnvs(phone);
-    f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id], member_id: member.id }));
+    f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id] }));
     await f.hub.sendUserMessage("[pa] 总结报告", {
       principalId: phone.id, requestId: "r-pa", source: { deviceId: phone.id, name: phone.name, kind: "android" },
     });
-    mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "hub_local", memberExecution: { memberId: member.id } });
+    mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "hub_local", memberExecution: { memberId: "kulo", mode: "self" }, inputAttachmentIds: [up.id] });
 
     await rej(
       f.hub.dispatchTicket({ commandId: "no-sb", title: "t", goal: "g", scope: "s", role: "coder", envId: noSandbox.deviceId }),
@@ -975,8 +1010,8 @@ describe("Multi-Device Env Routing Policy", () => {
     );
 
     for (const [tag, call, reqId, text, errText, extra] of [
-      ["[piv]", sc("c-piv", { env_id: "local", member_id: member.id }), "r-piv", "现在检查这台电脑上的日志", "该消息默认在"],
-      ["[gmm]", sc("c-gmm", { goal: "Inspect Macmini.local ~/Library" }), "r-gmm", "查是否还有残留", "未传入目标 env_id"],
+      ["[piv]", sc("c-piv", { env_id: "local" }), "r-piv", "现在检查这台电脑上的日志", "该消息默认在"],
+      ["[gmm]", sc("c-gmm", { scope: "Inspect Macmini.local ~/Library" }), "r-gmm", "查是否还有残留", "未传入目标 env_id"],
       ["[lck]", sc("c-lck", { env_id: laptop.deviceId }), "r-lck", "跑浏览器检查", "当前会话已锁定执行设备", { targetDeviceId: "local" }],
     ] as Array<[string, ToolAct, string, string, string, Record<string, unknown>?]>) {
       await run(tag, call, reqId, text, extra);
@@ -986,6 +1021,66 @@ describe("Multi-Device Env Routing Policy", () => {
       eq(await f.byCmd(String(call.args.command_id)), undefined);
       has(f.errs, errText);
     }
+  });
+
+  it("uses an external member's own Android grant, keeps the built-in worker isolated and lets the owner coordinate", async () => {
+    let target = "";
+    const f = await createPairedHub({ enableLocalEnv: true, worker: assignmentWorker(() => target, "检查手机状态", "已检查") });
+    const phone = mkAnd("phone-actor", "Phone");
+    f.mockEnvs(phone);
+    const read = vi.spyOn(f.hub.envManager, "requestAndroid").mockImplementation(async (_id, r) => ({
+      version: 1, operationId: r.operationId, ticketId: r.ticketId, runEpoch: r.runEpoch, action: r.action,
+      status: "completed", data: { battery: 85 },
+    }));
+    installMockExternalWorker(f.hub, {
+      kind: "opencode", confirmSelectedModel: true,
+      onRun: async run => {
+        if (run.req.mainBrain) run.emitText("已完成检查");
+        else {
+          const result = await run.callHubTool(f.hub, "kulo_android", { action: "capabilities" });
+          await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "手机状态检查", deliverable: JSON.stringify(result) });
+        }
+        run.finish("completed");
+      },
+    });
+    vi.spyOn(f.hub.envManager, "cancelAndroid").mockImplementation(async (_id, r) => ({
+      version: 1, controlId: r.controlId, ticketId: r.ticketId, runEpoch: r.runEpoch, quiescent: true,
+    }));
+    const source = { deviceId: phone.id, name: phone.name, kind: "android" as const };
+    const member = await saveFixtureMember(f.hub, "Analyst", "opencode");
+    const conversationId = (await f.hub.getTopicView(member.topicId)).conversationId;
+    const conv = (await f.hub.harness.conversation(conversationId as ConversationId, ctx))!;
+    const text = "检查手机状态";
+    await (await conv.submit({ type: "write", requestId: "direct-phone", entry: {
+      kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [], requestId: "direct-phone", source, createdAt: Date.now() },
+      model: [{ role: "user", content: text, timestamp: Date.now() }],
+    } as never }, ctx)).wait(ctx);
+    const entryId = Number((await conv.entries({ order: "descending" }, 1, undefined, ctx)).items[0]!.id);
+    await f.hub._rt.ticketDispatch.dispatchTicketForModel({
+      commandId: "direct-android", title: "phone", goal: "", scope: "", originTurn: { conversationId, inputEntryIds: [entryId] },
+    }, ctx);
+    mo(await f.waitReady("direct-android", "local"), { executionDomain: "android", workspaceDir: "", androidDeviceIds: [phone.id],
+      memberExecution: { memberId: member.id, mode: "self" }, senderSource: { deviceId: phone.id } });
+
+    f.actions.set("[builtin]", dCall("builtin-phone"));
+    await f.hub.sendUserMessage("[builtin] 仅自己检查手机状态", { principalId: phone.id, requestId: "builtin", source });
+    await waitFor(() => f.errs.length > 0);
+    has(f.errs, "不支持操控手机");
+    eq(await f.byCmd("builtin-phone"), undefined);
+    await f.idle();
+
+    target = member.id;
+    f.actions.set("[coordinate]", dCall("coordinate-phone"));
+    await f.hub.sendUserMessage("[coordinate] 请让 Analyst 检查手机状态", { principalId: phone.id, requestId: "coordinate", source });
+    const parent = await f.readyIdle("coordinate-phone");
+    mo(parent, { executionRoute: { kind: "own", requiredMemberIds: [member.id] }, memberExecution: { memberId: "kulo" } });
+    const child = Object.values((await f.hub.harness.snapshot(KuloStateDoc, ctx))!.tickets)
+      .find(t => t.executionRoute?.kind === "assignment" && t.executionRoute.parentId === parent.id);
+    mo(child, { executionDomain: "android", androidDeviceIds: [phone.id], memberExecution: { memberId: member.id },
+      executionRoute: { receipt: { runEpoch: 1 }, inspected: { runEpoch: 1 }, accepted: { runEpoch: 1 } } });
+    expect(parent.androidDeviceIds).toBeUndefined();
+    eq(read.mock.calls.map(([id, req]) => [id, req.ticketId, req.action]),
+      [[phone.id, (await f.byCmd("direct-android"))!.id, "capabilities"], [phone.id, child!.id, "capabilities"]]);
   });
 
   it("enforces shared-topic routing, mobile domains, follow-ups, PATCH", async () => {
@@ -1047,11 +1142,10 @@ describe("Multi-Device Env Routing Policy", () => {
     }));
     const member = await saveFixtureMember(f.hub, "Analyst", "opencode", a.deviceId);
     for (const [dev, kind, tag, cmd, msg, match, envId] of [
-      [andPh, "android", "[ph]", "c-ph", "检查手机状态", { executionDomain: "android", workspaceDir: "", androidDeviceIds: [andPh.id] }, a.deviceId],
       [iphone, "ios", "[ios]", "c-ios", "整理周报", { executionDomain: "computer" }],
       [emptyAnd, "android", "[emp]", "c-emp", "查日志", { executionDomain: "computer" }],
     ] as Array<[EnvNodeDescriptor, "android" | "ios", string, string, string, Record<string, unknown>, string?]>) {
-      f.actions.set(tag, dCall(cmd, { member_id: member.id, env_id: a.deviceId }));
+      f.actions.set(tag, dCall(cmd, { env_id: a.deviceId }));
       await f.hub.sendUserMessage(`${tag} ${msg}`, {
         principalId: dev.id, requestId: `r-${cmd}`, source: { deviceId: dev.id, name: dev.name, kind },
       });
@@ -1223,7 +1317,7 @@ describe("Computer Use & External Agent Env Routing", () => {
     },
   );
 
-  it("refuses legacy browsers without L0, enforces RPC timeouts, secures ext routing", async () => {
+  it("returns PEER_UPGRADE_RECOMMENDED for legacy remote peers on v2/live actions, enforces RPC timeouts, secures ext routing", async () => {
     const legH = await mkEnvHost({ legacy: "l-t", v2: "v2-t" });
     const legM = legH.mgr;
     const legacy = await connectCuEnv(legH.url, "legacy", "l-t", "linux", { capabilities: ["agent-browser", "agent-desktop"] });
@@ -1235,18 +1329,21 @@ describe("Computer Use & External Agent Env Routing", () => {
       sendCu(legacy, m.requestId, okRes(m.request, "linux", {}));
     });
     const lCu = (action: string, x: Record<string, unknown> = {}) => cu(legM, "legacy", br(action, { sessionId: "s1", ...x }));
+    // V2-only & live actions on legacy peers return PEER_UPGRADE_RECOMMENDED without invoking handoff
     for (const r of [
-      lCu("open", { url: "https://l.test", returnSnapshot: true, snapshotMode: "compact" }),
-      lCu("snapshot", { mode: "compact" }), lCu("click", { ref: "@e1" }),
-      lCu("fill", { ref: "@e1", text: "sec-v", returnSnapshot: true }),
+      lCu("open", { mode: "live", url: "https://l.test" }),
+      lCu("press", { key: "Enter" }),
+      lCu("tabs", { op: "list" }),
       lCu("batch", { steps: [{ action: "click", ref: "@e1" }] }),
     ]) {
       const result = await r;
-      mo(result, { ok: false, data: { handoffRequired: true }, error: { code:"HANDOFF_REQUIRED" } });
-      noHas(result, "sec-v");
+      mo(result, { ok: false, error: { code: "PEER_UPGRADE_RECOMMENDED" } });
+      noHas(result, "handoffRequired");
     }
+    // Compatible v1 actions (open/snapshot/click/fill/close) still work cleanly on legacy peers
+    ok((await lCu("open", { url: "https://l.test", returnSnapshot: false })).ok);
     ok((await lCu("close")).ok);
-    eq(rec, [br("close", { sessionId: "s1" })]);
+    eq(rec.map((r) => r.action), ["open", "close"]);
 
     const v2 = await connectCuEnv(legH.url, "v2", "v2-t");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -1314,10 +1411,10 @@ describe("Computer Use & External Agent Env Routing", () => {
     const toolResP = nextOf(devS, "hub.external_agent_tool_result");
     devS.send({
       type: "env.external_agent_tool_request", requestId: "f".repeat(32), runId: "kulo:T-1:1",
-      taskId: "T-1", runEpoch: 1, cwd: "/tmp/env/task", allowSubagents: false, name: "kulo_task_context", args: {},
+      taskId: "T-1", runEpoch: 1, cwd: "/tmp/env/task", allowSubagents: false, name: "kulo_task_context", args: {}, inlineTextBytes: 4197,
     });
     mo(await toolResP, { runId: "kulo:T-1:1", taskId: "T-1", result: { goal: "Current task only" } });
-    mo(toolHandler.mock.calls[0]?.[0], { envId: "device", allowSubagents: false, name: "kulo_task_context" });
+    mo(toolHandler.mock.calls[0]?.[0], { envId: "device", allowSubagents: false, name: "kulo_task_context", args: {}, inlineTextBytes: 4197 });
 
     const ambM = nextOf(devS, "hub.external_agent_request");
     const ambRej = rej(remM.requestExternalAgent("device", { operation: "inspect", runId: "kulo:run:1" }), "inspect the existing run");
@@ -1347,8 +1444,135 @@ describe("Computer Use & External Agent Env Routing", () => {
   });
 });
 
-describe("Computer Handoff, Stream Input & Atomic Stop", () => {
-  it("validates preview frames/inputs, tracks handoff, gates sendInput", async () => {
+describe("resolveComputerTarget() table-driven routing & preview input", () => {
+  const mkPc = (id: string, name: string, opts: { online?: boolean; caps?: string[]; kind?: EnvNodeDescriptor["kind"] } = {}) =>
+    makeEnvDescriptor({
+      id, name, kind: opts.kind ?? (id === "local" ? "local" : "reverse-ws"),
+      online: opts.online ?? true, capabilities: opts.caps ?? ["agent-browser", "agent-browser-v2", "agent-browser-live", "agent-desktop"],
+    });
+  const hub = mkPc("local", "MacMini");
+  const mbp = mkPc("dev-mbp", "MacBook Pro");
+  const win = mkPc("dev-win", "Workstation Win");
+  const iphone = makeEnvDescriptor({ id: "ios-1", name: "iPhone", kind: "reverse-ws", platform: "ios", executionKind: "native-device", capabilities: [] });
+  const watch = makeEnvDescriptor({ id: "watch-1", name: "Watch Ultra", kind: "reverse-ws", platform: "watchos", executionKind: "native-device", capabilities: [] });
+  const allEnvs = [hub, mbp, win, iphone, watch];
+
+  it.each([
+    {
+      name: "sender computer -> sender (Option A core)",
+      input: { tool: "browser" as const, source: { deviceId: mbp.id, name: mbp.name, kind: "computer" as const }, envs: allEnvs, localEnvId: "local" },
+      want: { ok: true, envId: mbp.id, via: "sender" },
+    },
+    {
+      name: "mobile sender (iOS) -> Hub",
+      input: { tool: "browser" as const, source: { deviceId: iphone.id, name: iphone.name, kind: "ios" as const }, envs: allEnvs, localEnvId: "local" },
+      want: { ok: true, envId: "local", via: "hub" },
+    },
+    {
+      name: "watch sender -> Hub",
+      input: { tool: "desktop" as const, source: { deviceId: watch.id, name: watch.name, kind: "watchos" as const }, envs: allEnvs, localEnvId: "local" },
+      want: { ok: true, envId: "local", via: "hub" },
+    },
+    {
+      name: "unknown sender (remote web admin) -> Hub",
+      input: { tool: "browser" as const, envs: allEnvs, localEnvId: "local" },
+      want: { ok: true, envId: "local", via: "hub" },
+    },
+    {
+      name: "mobile + mode:live -> LIVE_TARGET_REQUIRED",
+      input: { tool: "browser" as const, mode: "live" as const, explicitMode: "live" as const, source: { deviceId: iphone.id, kind: "ios" as const }, envs: allEnvs, localEnvId: "local" },
+      want: { ok: false, code: "LIVE_TARGET_REQUIRED" },
+    },
+    {
+      name: "sender computer + mode:live -> sender computer",
+      input: { tool: "browser" as const, mode: "live" as const, explicitMode: "live" as const, source: { deviceId: mbp.id, kind: "computer" as const }, envs: allEnvs, localEnvId: "local" },
+      want: { ok: true, envId: mbp.id, via: "sender" },
+    },
+    {
+      name: "cross-PC live switch (existing live on Hub, sender is MacBook -> switches to MacBook)",
+      input: {
+        tool: "browser" as const, mode: "live" as const, explicitMode: "live" as const,
+        existingSurface: { id: "s-live", name: "live", tool: "browser" as const, envId: "local", mode: "live" as const },
+        source: { deviceId: mbp.id, name: mbp.name, kind: "computer" as const }, envs: allEnvs, localEnvId: "local",
+      },
+      want: { ok: true, envId: mbp.id, via: "sender", switchFromSurface: { id: "s-live", envId: "local" } },
+    },
+    {
+      name: "explicit device overrides topicTargetDeviceId",
+      input: {
+        tool: "browser" as const, requestedDevice: "Workstation Win", topicTargetDeviceId: mbp.id,
+        source: { deviceId: mbp.id, kind: "computer" as const }, envs: allEnvs, localEnvId: "local",
+      },
+      want: { ok: true, envId: win.id, via: "explicit", overrodeTopicTarget: true },
+    },
+    {
+      name: "sender computer offline -> degrades to Hub with targetNotice",
+      input: {
+        tool: "browser" as const, source: { deviceId: mbp.id, name: mbp.name, kind: "computer" as const },
+        envs: [hub, { ...mbp, online: false }, win], localEnvId: "local",
+      },
+      want: { ok: true, envId: "local", via: "hub", targetNotice: sc("MacMini") },
+    },
+    {
+      name: "same-name managed surface continuity preserves existing device",
+      input: {
+        tool: "browser" as const,
+        existingSurface: { id: "s-main", name: "main", tool: "browser" as const, envId: win.id, mode: "managed" as const },
+        source: { deviceId: mbp.id, kind: "computer" as const }, envs: allEnvs, localEnvId: "local",
+      },
+      want: { ok: true, envId: win.id, via: "surface" },
+    },
+    {
+      name: "fuzzy device matching (prefix/normalized substring)",
+      input: { tool: "browser" as const, requestedDevice: "macbook", envs: allEnvs, localEnvId: "local" },
+      want: { ok: true, envId: mbp.id, via: "explicit" },
+    },
+    {
+      name: "ambiguous fuzzy device match returns DEVICE_AMBIGUOUS + candidates",
+      input: { tool: "browser" as const, requestedDevice: "mac", envs: allEnvs, localEnvId: "local" },
+      want: { ok: false, code: "DEVICE_AMBIGUOUS" },
+    },
+    {
+      name: "unknown device returns DEVICE_NOT_FOUND",
+      input: { tool: "browser" as const, requestedDevice: "nonexistent-pc", envs: allEnvs, localEnvId: "local" },
+      want: { ok: false, code: "DEVICE_NOT_FOUND" },
+    },
+    {
+      name: "explicit offline device returns DEVICE_OFFLINE",
+      input: { tool: "browser" as const, requestedDevice: mbp.id, envs: [hub, { ...mbp, online: false }], localEnvId: "local" },
+      want: { ok: false, code: "DEVICE_OFFLINE" },
+    },
+    {
+      name: "explicit mobile phone returns CAPABILITY_UNAVAILABLE",
+      input: { tool: "browser" as const, requestedDevice: iphone.id, envs: allEnvs, localEnvId: "local" },
+      want: { ok: false, code: "CAPABILITY_UNAVAILABLE" },
+    },
+    {
+      name: "Hub offline falls back to recently used capable PC with targetNotice",
+      input: {
+        tool: "browser" as const, source: { deviceId: iphone.id, kind: "ios" as const },
+        envs: [{ ...hub, online: false }, mbp, win], localEnvId: "local", recentlyUsedEnvIds: [win.id],
+      },
+      want: { ok: true, envId: win.id, via: "fallback", targetNotice: sc("Workstation Win") },
+    },
+    {
+      name: "no capable computers online -> NO_AVAILABLE_DEVICE",
+      input: { tool: "browser" as const, envs: [{ ...hub, online: false }, iphone], localEnvId: "local" },
+      want: { ok: false, code: "NO_AVAILABLE_DEVICE" },
+    },
+  ])("resolveComputerTarget: $name", ({ input, want }) => {
+    mo(resolveComputerTarget(input), want);
+  });
+
+  it("matches devices by exact ID, case-insensitive name, normalized substring & online tie-break", () => {
+    mo(matchComputerDevice("dev-mbp", allEnvs), { kind: "matched", env: { id: "dev-mbp" } });
+    mo(matchComputerDevice("MACBOOK PRO", allEnvs), { kind: "matched", env: { id: "dev-mbp" } });
+    mo(matchComputerDevice("workstation", allEnvs), { kind: "matched", env: { id: "dev-win" } });
+    mo(matchComputerDevice("mac", [hub, { ...mbp, online: false }]), { kind: "matched", env: { id: "local" } });
+    mo(matchComputerDevice("mac", [hub, mbp]), { kind: "ambiguous" });
+  });
+
+  it("validates preview frames/inputs, ComputerPreviewService stream & interactive preview client gating", async () => {
     const ti = (text: string) => ({ type: "input_text" as const, text });
     const frame = { mimeType: "image/jpeg" as const, data: "aW1n", capturedAt: Date.now(), deviceWidth: 1280, deviceHeight: 800 };
     ok(isComputerPreviewUpdate({ state: "live", frame }));
@@ -1386,44 +1610,19 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
     await waitFor(() => ups.some((u) => u.state === "live"));
     mo(ups.find((u) => u.state === "live")?.frame, { deviceWidth: 1440, deviceHeight: 900 });
     ok(prevSvc.sendInput(subKey, { type: "input_mouse", eventType: "mousePressed", x: 320, y: 240, button: "left", clickCount: 1 }), prevSvc.sendInput(subKey, ti("42")));
-    await waitFor(() => rec.filter((f) => f.type !== "ack").length === 3);
-    const ins = rec.filter((f) => f.type !== "ack");
+    await waitFor(() => rec.filter((f) => f.type !== "ack" && f.type !== "config").length === 3);
+    const ins = rec.filter((f) => f.type !== "ack" && f.type !== "config");
     mo(ins[0], { type: "input_mouse", x: 320, y: 240 });
     eq(ins.slice(1), [{ type: "input_keyboard", eventType: "char", text: "4" }, { type: "input_keyboard", eventType: "char", text: "2" }]);
 
-    const tr = new ActiveComputerHandoffTracker();
-    registerCleanup(() => tr.closeAll());
-    const exp: string[] = [];
-    tr.register({
-      requestId: "cfm_1", ticketId: "t-1", runEpoch: 1, envId: "local", tool: "browser",
-      sessionId: "s1", conversationId: 2, originConversationId: 1, reason: "QR", expiresAt: Date.now() + 60_000,
-    }, (i) => exp.push(i.ticketId));
-    ok(tr.hasActiveHandoff("t-1", "s1"));
-    no(tr.hasActiveHandoff("t-1", "other"));
-    tr.clear("t-1");
-    no(tr.hasActiveHandoff("t-1", "s1"));
-    eq(exp, []);
-    eq(buildComputerHandoffCard({ target: "browser", deviceName: "Mac", reason: "2FA", url: "https://e.test" }).logicalIds, ["confirm", "cancel"]);
-    const doneP = fmtHo({ action: "done", target: "browser", reason: "2FA" });
-    has(doneP, "kulo_browser(action='get-url')");
-    has(doneP, "kulo_browser(action='snapshot')");
-    has(fmtHo({ action: "cancel", target: "browser", reason: "2FA" }), "跳过");
+    // Pi tool wrapper delegates directly to unified executor
+    const piExec = vi.fn(async () => ({ ok: true, tool: "browser", action: "get-url", data: { url: "https://e.test" } }));
+    const piTools = createComputerUseTools({ execute: piExec });
+    eq(piTools.map((t) => t.name), ["kulo_browser", "kulo_desktop"]);
+    await piTools[0]!.execute({ action: "get-url" } as never, { callId: "c1" } as never, {} as never);
+    eq(piExec.mock.calls[0]?.slice(0, 2), ["browser", { action: "get-url" }]);
 
-    const exec = vi.fn(async () => ({ tool: "browser" as const, action: "get-url" as const, sessionId: "pres-1", ok: true, data: {} }));
-    const reqH = vi.fn(async () => ({ requestId: "cfm_h", cardId: "c1", expiresAt: Date.now() + 60_000 }));
-    let scope: ComputerUseScope = {
-      ticketId: "t-9", conversationId: 42, runEpoch: 2, envId: "local", readOnly: false, preservedSessionId: "pres-1", assertActive: async () => {},
-    };
-    const tools = createComputerUseTools({ scope: async () => scope, execute: exec, requestHandoff: reqH });
-    ok(computerUseSessionId(scope) !== "pres-1");
-    await tools.find((t) => t.name === "kulo_browser")!.execute({ action: "get-url" }, { callId: "c1" } as never, {} as never);
-    eq(exec.mock.calls[0], ["local", { tool: "browser", action: "get-url", sessionId: "pres-1" }, undefined]);
-    const hoTool = tools.find((t) => t.name === "kulo_computer_handoff")!;
-    const runHo = (args: any, callId: string) => hoTool.execute(args, { callId } as never, {} as never);
-    eq((await runHo({ target: "browser", reason: "2FA", url: "https://e.test/2fa" }, "c2")).control, { terminate: true });
-    scope = { ...scope, ticketId: "chat:root:local", readOnly: true };
-    ok((await runHo({ target: "browser", reason: "test" }, "c3")).isError);
-
+    // Preview client allows direct input whenever session.interactive is true (no handoff lock required)
     const sent: any[] = [];
     const sock: PreviewSocket = {
       readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null,
@@ -1433,85 +1632,13 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
     client.start();
     sock.onopen?.();
     sent.length = 0;
-    const baseS = { id: "s1", ticketId: "t1", tool: "browser" as const, envId: "local", deviceName: "Mac", title: "Login" };
-    client.receive({ type: "preview.sessions", sessions: [baseS] });
+    const roSess = { id: "s1", topicId: "root", tool: "browser" as const, name: "main", envId: "local", deviceName: "Mac", state: "ready" as const, interactive: false };
+    client.receive({ type: "preview.sessions", sessions: [roSess] });
     no(client.sendInput("s1", ti("1234")));
-    const hoSess = { ...baseS, handoff: { requestId: "r1", reason: "OTP", target: "browser" as const, expiresAt: Date.now() + 60_000, interactive: true } };
-    client.receive({ type: "preview.sessions", sessions: [hoSess] });
+    const rwSess = { ...roSess, interactive: true };
+    client.receive({ type: "preview.sessions", sessions: [rwSess] });
     ok(client.sendInput("s1", ti("1234")));
-    eq(sent, [{ type: "preview.input", id: "s1", event: ti("1234") }]);
-    client.receive({ type: "preview.sessions", sessions: [baseS] });
-    no(client.sendInput("s1", ti("5678")));
+    eq(sent.filter((m) => m.type === "preview.input"), [{ type: "preview.input", id: "s1", event: ti("1234") }]);
     client.close();
   });
-
-  it("stops computer_handoff atomically across card, resolve, steer", async () => {
-    let workerRuns = 0;
-    const fx = await createHubFixture({ enableLocalEnv: true, orchestrator: "ok", config: { roles: {}, externalClients: {} } });
-    const member = await saveFixtureMember(fx.hub);
-    installMockExternalWorker(fx.hub, {
-      onRun: async (run) => {
-        workerRuns += 1;
-        const snap = await fx.hub.harness.snapshot(KuloStateDoc, ctx);
-        const tk = snap?.tickets[run.run.taskId];
-        const rootAgent = await fx.hub.rootConversation.agent(ctx);
-        const handoffTool = rootAgent.extensions.flatMap((e) => e.tools ?? []).find((t) => t.name === "kulo_computer_handoff")!;
-        await handoffTool.execute(
-          { target: "browser", reason: "QR", url: "https://e.test/login" } as never,
-          {
-            conversationId: tk?.workerConversationId, callId: `ho-${run.run.taskId}`,
-            snapshot: async () => snap,
-          } as never,
-          ctx,
-        );
-        run.finish("completed");
-      },
-    });
-    const localEnv = fx.hub.envManager.getEnvDescriptor("local");
-    if (localEnv && !localEnv.capabilities.includes("agent-browser")) localEnv.capabilities.push("agent-browser");
-    const closed: string[] = [];
-    vi.spyOn(fx.hub.envManager, "requestComputerUse").mockImplementation(async (_e, req) => {
-      if (req.action === "close" && req.sessionId) closed.push(req.sessionId);
-      return { tool: req.tool, action: req.action, sessionId: req.sessionId ?? "s", ok: true, data: {} };
-    });
-    const tkt = async (id: string) => (await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[id];
-    const waitHo = async (cmd: string, n: number) => {
-      const card = await fx.hub.dispatchTicket({ commandId: cmd, title: `L${n}`, goal: "L", scope: "browser", memberId: member.id });
-      const cardId = await waitFor(async () => {
-        const live = await tkt(card.id);
-        const stopOpt = live?.waiting?.options?.find((o) => o.id === "cancel")?.action === "stop";
-        return live?.status === "waiting" && live.waiting?.reason === "user" && stopOpt ? live.waiting.cardId : undefined;
-      }, 15_000);
-      eq(workerRuns, n);
-      return { ticketId: card.id, cardId };
-    };
-
-    for (const [idx, kind] of (["card", "resolve", "steer"] as const).entries()) {
-      const before = closed.length;
-      const e = await waitHo(`ho-${idx + 1}`, idx + 1);
-      if (kind === "card") {
-        const uiCard = (await fx.hub.uiCards.get(e.cardId))!;
-        const cancelBtn = uiCard.actions.find((a) => a.label === "跳过并停止")!;
-        mo(
-          await fx.hub.submitUiAction({
-            cardId: uiCard.cardId, revision: uiCard.revision, actionId: cancelBtn.id, values: {}, commandId: "ho-c1",
-          }),
-          { status: "cancelled", card: { resultSummary: "已停止任务" } },
-        );
-        mo(await tkt(e.ticketId), { status: "stopped", stoppedReason: "用户跳过人工接管并停止任务", cleanupPending: false });
-      } else if (kind === "resolve") {
-        eq(await fx.hub.resolveComputerHandoff(e.ticketId, "cancel"), { ok: true, status: "cancel" });
-        mo(await tkt(e.ticketId), { status: "stopped", cleanupPending: false });
-        eq((await fx.hub.uiCards.get(e.cardId))?.status, "cancelled");
-      } else {
-        mo(
-          await fx.hub.steerTicket({ ticketId: e.ticketId, commandId: "ho-c3", text: "stop", decisionOptionId: "cancel" }),
-          { status: "stopped", stoppedReason: "用户跳过人工接管并停止任务" },
-        );
-        eq((await fx.hub.uiCards.get(e.cardId))?.status, "cancelled");
-      }
-      eq(workerRuns, idx + 1);
-      ok(closed.length > before);
-    }
-  }, 30_000);
 });

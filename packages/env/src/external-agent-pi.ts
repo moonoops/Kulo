@@ -769,6 +769,7 @@ export async function connectPi(
     if (patchedMedia.length > 0) ctx.observe?.({ sentImages: true });
 
     st.promptModel = !requestedModel || confirmedModelId === ctx.modelId ? parsePiModelRef(confirmedModelId) : undefined;
+    ctx.sendingPrompt?.();
     await sendCommand(
       {
         type: "prompt",

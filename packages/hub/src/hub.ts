@@ -66,9 +66,21 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     if (!this._rt.closed && !this._rt.recovering) void this._reconfigureOrchestratorConversations(BG).catch(() => {});
   }
 
-  listComputerPreviews(tid: string) { return this._rt.computer.listComputerPreviews(tid); }
-  subscribeComputerPreview(id: string, tid: string, l: (u: P.ComputerPreviewUpdate) => void) { return this._rt.computer.subscribeComputerPreview(id, tid, l); }
-  sendComputerPreviewInput(id: string, tid: string, ev: P.ComputerPreviewInputEvent) { return this._rt.computer.sendComputerPreviewInput(id, tid, ev); }
+  listComputerPreviews(tid: string, opts?: { isMobile?: boolean }) { return this._rt.computer.listComputerPreviews(tid, opts); }
+  subscribeComputerPreview(
+    id: string, tid: string, l: (u: P.ComputerPreviewUpdate) => void,
+    opts?: { quality?: P.ComputerPreviewQuality; isMobile?: boolean },
+  ) { return this._rt.computer.subscribeComputerPreview(id, tid, l, opts); }
+  setComputerPreviewQuality(id: string, tid: string, q: P.ComputerPreviewQuality) { return this._rt.computer.setComputerPreviewQuality(id, tid, q); }
+  sendComputerPreviewInput(
+    id: string, tid: string, ev: P.ComputerPreviewInputEvent,
+    opts?: { isMobile?: boolean; principalId?: string },
+  ) { return this._rt.computer.sendComputerPreviewInput(id, tid, ev, opts); }
+  completeComputerUserRequest(id: string, tid: string) { return this._rt.computer.completeUserRequest(id, tid); }
+  closeComputerSurface(id: string, tid: string) { return this._rt.computer.closeSurface(id, tid); }
+  syncComputerProtectedOrigins(sources: import("./computer/computer-wiring.js").ProtectedOriginsSources) {
+    this._rt.computer.syncProtectedOrigins(sources);
+  }
   configureComputerUse(inp: P.ComputerUseConfigurationInput) { return this._rt.computer.configureComputerUse(inp); }
   removeConnection(id: string, expectedRevision?: number) { return this._rt.connectionsBridge.removeConnection(id, expectedRevision); }
   setMediaRelayTimingForTest(o: { batchCoalesceMaxMs?: number; busyRecheckMs?: number }) { this._rt.mediaDelivery.setRelayTimingForTest(o); }

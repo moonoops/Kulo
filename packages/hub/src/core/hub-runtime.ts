@@ -139,9 +139,6 @@ export class HubRuntime {
   }
   async inspectStagedDiff(tid: string, fp?: string, c = BG) { return this._rt.stagedApply.inspectStagedDiff(tid, fp, c); }
   async applyStagedChanges(p: ApplyStagedChangesParams, c = BG) { return this._rt.stagedApply.applyStagedChanges(p, c); }
-  async resolveComputerHandoff(tid: string, act: "done" | "cancel" | "expired", man?: string, c = BG) {
-    return this._rt.computer.resolveComputerHandoff(tid, act, man, c);
-  }
   async getBoardSnapshot(c = BG, origin?: number) {
     c.abortSignal?.throwIfAborted();
     if (this._rt.closed) throw new Error("Hub is closed");
@@ -421,7 +418,7 @@ export class HubRuntime {
     if (upd.changed && upd.current) this.#emit((l) => l.onTicketTelemetry?.(upd.current!));
   }
   _onEnvsChanged(envs: P.EnvNodeDescriptor[]) {
-    envs.filter((env) => !env.online).forEach((env) => void this._rt.computer.closeOrchestratorBrowserSessionsForEnv(env.id, false));
+    envs.filter((env) => !env.online).forEach((env) => this._rt.computer.onEnvOffline(env.id));
     this.#emit((l) => l.onEnvs?.(envs));
     S.notifySlotWaiters();
     void this._rt.ticketReconciler.queueEnvReconcile();

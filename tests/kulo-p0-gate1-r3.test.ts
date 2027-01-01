@@ -36,6 +36,7 @@ import { settleConversationTicketDeliveries } from "../packages/hub/src/workspac
 import { saveClientMember } from "./helpers/fixture-member.js";
 import { makeAssistantEvent } from "./helpers/domain-fixtures.js";
 import { createHubFixture, textTurn as txt } from "./helpers/hub-harness.js";
+import { restoreLegacyTicket } from "./helpers/legacy-ticket.js";
 import { installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
@@ -345,11 +346,12 @@ describe("Astra Gate 1 R3 (#81) — All 8 Residual Counterexamples", () => {
       return { src1Id: Number(s1.id), src2Id: Number(s2.id) };
     }, BG);
 
-    const chain1Stage1 = await fx.hub.dispatchTicket({
+    // Both sequences were already authorized before the switch to private assignments.
+    const chain1Stage1 = await restoreLegacyTicket(fx, {
       commandId: "cmd-r8-c1-s1", title: "Chain1Stage1", goal: "链1阶段1", scope: "src/",
       projectId: proj.id, memberId: memA1.id, originConversationId: cid, originTurn: { conversationId: cid, inputEntryIds: [src1Id] },
     });
-    const chain2Stage1 = await fx.hub.dispatchTicket({
+    const chain2Stage1 = await restoreLegacyTicket(fx, {
       commandId: "cmd-r8-c2-s1", title: "Chain2Stage1", goal: "链2阶段1", scope: "src/",
       projectId: proj.id, memberId: memA2.id, originConversationId: cid, originTurn: { conversationId: cid, inputEntryIds: [src2Id] },
     });
@@ -365,6 +367,9 @@ describe("Astra Gate 1 R3 (#81) — All 8 Residual Counterexamples", () => {
       delete st.pausedChats;
       const baseNum = st.nextTicketNumber;
       for (const s1 of [st.tickets[chain1Stage1.id]!, st.tickets[chain2Stage1.id]!]) {
+        expect(s1.executionVersion).toBe("member-v1");
+        expect(s1.executionRoute).toBeUndefined();
+        expect(s1.memberExecution?.sourceEntryId).toBe(s1.id === chain1Stage1.id ? src1Id : src2Id);
         s1.finalRelay = { runEpoch: 1, taskId: s1.finalRelay?.taskId ?? 1, key: workerRelayKey(s1), state: "submitted" };
         await tx.appendEntry(fx.hub.rootConversation.id, {
           kind: WorkerRelayEntry.kind, data: { ticketId: s1.id, runEpoch: 1, requestId: `kulo:relay:${s1.id}:1`, relayKey: s1.finalRelay.key, at: now + 40 },

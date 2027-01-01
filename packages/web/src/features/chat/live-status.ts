@@ -24,7 +24,8 @@ browser_observe|查看网页|Inspecting webpage
 browser_interact|操作浏览器|Interacting with browser
 kulo_desktop|操作桌面|Using desktop
 desktop_observe|查看桌面|Inspecting desktop
-kulo_computer_handoff|请求人工接管|Requesting handoff
+computer_devices|查看可用设备|Checking available devices
+computer_request_user|正在等待你在预览中完成操作|Waiting for you in preview|等待你在预览中完成操作|Requested your help in preview
 memory_access|访问记忆|Accessing memory
 memory_recall|检索记忆|Searching memory
 memory_retain|保存记忆|Saving memory
@@ -85,7 +86,7 @@ generic_action|执行操作|Running action
 `.trim().split("\n");
 
 const parsePairs = (s: string): Record<string, string> => Object.fromEntries(s.split(" ").map((p) => p.split(":")));
-const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_report_progress:kulo_report kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access kulo_memory_recall:memory_recall kulo_memory_retain:memory_retain");
+const ALIASES = parsePairs("kulo_tasks:kulo_status kulo_report_progress:kulo_report kulo_messages:kulo_assistant_digests kulo_schedule:assistant_watch_write search_web:web_search kulo_memory:memory_access kulo_memory_recall:memory_recall kulo_memory_retain:memory_retain browser_devices:computer_devices desktop_devices:computer_devices browser_request_user:computer_request_user desktop_request_user:computer_request_user request_user:computer_request_user");
 const IRREG = parsePairs("Reading:Read Running:Ran Showing:Shown Using:Used Updating:Updated Saving:Saved Removing:Removed Preparing:Prepared Generating:Generated Synthesizing:Synthesized Configuring:Configured Proposing:Proposed Deciding:Decided Creating:Created Handling:Handled Applying:Applied Controlling:Controlled");
 const toPast = (en: string) => en.replace(/^(\w+)/, (w) => (Object.hasOwn(IRREG, w) ? IRREG[w]! : w.endsWith("ing") ? `${w.slice(0, -3)}ed` : w));
 

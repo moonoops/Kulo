@@ -15,6 +15,7 @@ import { useAbortableResource } from "../../lib/async-hooks";
 import { useImageRefresh } from "../../lib/use-image-refresh";
 import { CodeBlock } from "./code-block";
 import { filePreviewKind, isOversizedOfficeFile, movePreview, readFileAsset, readTextPreview, type FilePreviewKind } from "./file-actions";
+import type { PreviewFile } from "./markdown-document";
 import { FileActions, FileHeader, FileName, formatAssetSize } from "./file-header";
 import { PreviewTable, delimitedSheet } from "./table-preview";
 import { HtmlPreview, SvgPreview, useFileReading } from "./file-reading";
@@ -284,32 +285,41 @@ const LAZY_PREVIEWS: Partial<Record<FilePreviewKind, ComponentType<{ asset: Chat
   docx: lazy(() => import("./docx-preview")),
 };
 
-function TextPreview({ asset, kind }: { asset: ChatAttachment; kind: FilePreviewKind }) {
-  const { data, error, reload } = useAbortableResource(
+type MarkdownOptions = Omit<React.ComponentProps<typeof KuloMarkdown>, "text" | "documentBlocks">;
+
+function useTextPreview(asset: PreviewFile, kind: FilePreviewKind | undefined, near: boolean) {
+  return useAbortableResource(
     async (sig) => {
-      const result = await readTextPreview(await readFileAsset(asset.id, sig), sig);
+      const result = asset.id === undefined
+        ? { text: asset.text, truncated: false }
+        : await readTextPreview(await readFileAsset(asset.id, sig), sig);
       const separator = /\.tsv$/i.test(asset.name) || asset.mimeType.startsWith("text/tab-separated-values") ? "\t" : ",";
       return { ...result, sheet: kind === "csv" ? delimitedSheet(result.text, separator, asset.name) : undefined };
     },
-    [asset.id, kind],
-    { keepPreviousOnReload: false, fallbackError: tr("预览加载失败", "Failed to load preview") },
+    [asset.id, kind, asset.id === undefined ? asset.text : undefined],
+    { enabled: near && (kind === "markdown" || kind === "text" || kind === "csv"),
+      keepPreviousOnReload: false, fallbackError: tr("预览加载失败", "Failed to load preview") },
   );
+}
+
+function TextPreview({ resource, markdown }: { resource: ReturnType<typeof useTextPreview>; markdown?: MarkdownOptions }) {
+  const { data, error, reload } = resource;
   if (error) return <PreviewFeedback error={error} onRetry={() => void reload()} />;
   if (!data) return <PreviewFeedback />;
   if (data.sheet) return <PreviewTable sheet={data.sheet} truncated={data.truncated} />;
   return (
     <div className="kulo-artifact-text bg-surface p-4">
-      {kind === "markdown" ? <KuloMarkdown text={data.text} /> : <pre className="m-0 whitespace-pre-wrap wrap-anywhere text-sm">{data.text || tr("空文件", "Empty file")}</pre>}
+      {markdown && data.text ? <KuloMarkdown {...markdown} text={data.text} /> : <pre className="m-0 whitespace-pre-wrap wrap-anywhere text-sm">{data.text || tr("空文件", "Empty file")}</pre>}
       {data.truncated && <p className="kulo-item-description">{tr("仅预览前 256 KB，可打开原文件查看全文。", "Showing the first 256 KB. Open the original to read more.")}</p>}
     </div>
   );
 }
 
 export function FileMessage({
-  asset, defaultExpanded = true, compact = false, onPreviewImage,
+  asset, markdownOptions, defaultExpanded = true, compact = false, onPreviewImage,
   topicId, conversationId, connected, getUnavailableReason, onSendToTopic,
 }: {
-  asset: ChatAttachment; defaultExpanded?: boolean; compact?: boolean;
+  asset: PreviewFile; markdownOptions?: MarkdownOptions; defaultExpanded?: boolean; compact?: boolean;
   onPreviewImage?: (image: PreviewableImage) => void;
   topicId?: string; conversationId?: number; connected?: boolean;
   getUnavailableReason?: (target: ModalFooterComposerTarget) => string | undefined;
@@ -324,21 +334,26 @@ export function FileMessage({
   const effOnSend = onSendToTopic ?? ctx?.onSendToTopic;
   const kind = filePreviewKind(asset);
   const previewable = kind !== undefined && !isOversizedOfficeFile(asset);
-  const html = kind === "html";
+  const html = kind === "html" && asset.id !== undefined;
   const [ui, setUi] = useState(() => ({ expanded: defaultExpanded, large: false, composing: false, source: false, near: false, target: null as ModalFooterComposerTarget | null }));
   const [inlineStage, setInlineStage] = useState<HTMLDivElement | null>(null);
   const [largeStage, setLargeStage] = useState<HTMLDivElement | null>(null);
   const [mount] = useState(() => (typeof document === "undefined" ? null : document.createElement("div")));
   const { dark, toggle: togglePaper } = usePaperTheme();
   const [zoom, setZoom] = useState(1);
-  const controls = { dark, onPaperChange: togglePaper, zoom, onZoom: kind === "pdf" ? undefined : setZoom };
+  const textPreview = useTextPreview(asset, kind, ui.near);
+  const [raw, setRaw] = useState(asset.id === undefined && asset.sourceFirst);
+  const markdown = kind === "markdown" ? {
+    source: raw, toggle: () => setRaw(v => !v), text: textPreview.data?.text, truncated: textPreview.data?.truncated,
+  } : undefined;
+  const controls = { dark, onPaperChange: togglePaper, zoom, onZoom: kind === "pdf" ? undefined : setZoom, markdown };
   const reading = useFileReading(mount, kind, !ui.large && ui.expanded && ui.near);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const sourceTrigger = useRef<HTMLButtonElement>(null);
   const isCompact = !previewable || (compact && !ui.expanded);
   const sourceRes = useAbortableResource(
-    async (sig) => (await readFileAsset(asset.id, sig)).text(),
+    async (sig) => asset.id === undefined ? asset.text : (await readFileAsset(asset.id, sig)).text(),
     [asset.id],
     { enabled: ui.source, fallbackError: tr("源码读取失败", "Unable to read source") },
   );
@@ -360,7 +375,7 @@ export function FileMessage({
   useLayoutEffect(() => {
     const reveal = (e: Event) => {
       const target = (e as CustomEvent<{ assetId?: string; messageId?: number }>).detail;
-      if (target?.assetId !== asset.id) return;
+      if (asset.id === undefined || target?.assetId !== asset.id) return;
       const row = root.current?.closest<HTMLElement>("[data-message-id]");
       if (target.messageId !== undefined && row?.dataset.messageId !== String(target.messageId)) return;
       setUi((u) => ({ ...u, expanded: true, near: true }));
@@ -384,7 +399,7 @@ export function FileMessage({
     if (inlineStage && ui.expanded) inlineStage.style.minHeight = inlineStage.offsetHeight + "px";
     setUi((u) => ({
       ...u, near: true, large: true, composing: false,
-      target: effTopicId && effOnSend ? { targetKind: "file", topicId: effTopicId, ...(effConvId !== undefined ? { conversationId: effConvId } : {}), fileLabel: asset.name } : null,
+      target: asset.id !== undefined && effTopicId && effOnSend ? { targetKind: "file", topicId: effTopicId, ...(effConvId !== undefined ? { conversationId: effConvId } : {}), fileLabel: asset.name } : null,
     }));
   };
   const closeLarge = () => {
@@ -412,10 +427,10 @@ export function FileMessage({
         )}
       </Card>
       {mount && previewable && ui.near && createPortal(
-        LazyPreview ? <Suspense fallback={<PreviewFeedback />}><LazyPreview key={asset.id} asset={asset} onPreviewImage={onPreviewImage} /></Suspense>
+        LazyPreview && asset.id !== undefined ? <Suspense fallback={<PreviewFeedback />}><LazyPreview key={asset.id} asset={asset} onPreviewImage={onPreviewImage} /></Suspense>
           : html ? <HtmlPreview key={asset.id} asset={asset} dark={dark} zoom={zoom} onHeight={reading.setHtmlHeight} />
-          : kind === "svg" ? <SvgPreview key={asset.id} asset={asset} />
-          : <TextPreview key={asset.id} asset={asset} kind={kind} />,
+          : kind === "svg" && asset.id !== undefined ? <SvgPreview key={asset.id} asset={asset} />
+          : <TextPreview resource={textPreview} markdown={markdown && !raw ? { onPreviewImage, ...markdownOptions } : undefined} />,
         mount,
       )}
       {(ui.large || largeStage) && <AppModal

@@ -1,6 +1,6 @@
 # Standalone Offline HTML Report Layout (Editorial Standard)
 
-Use this layout when a Worker delivers a full standalone `.html` report via `interactive-html` + `kulo_publish_asset`.
+Use this layout for a standalone `.html` report following `interactive-html`.
 
 ## Core Design Discipline
 
@@ -95,4 +95,4 @@ Use this layout when a Worker delivers a full standalone `.html` report via `int
 
 ## Pre-Delivery Report Check
 
-Run `node <skill-dir>/scripts/check-diagram.mjs --strict <report.html>` to verify every embedded `<svg>` passes security, offline safety, viewBox bounds, and geometry checks before calling `kulo_report` / `kulo_publish_asset`.
+Use the available `node <skill-dir>/scripts/check-diagram.mjs --strict <report.html>` checker for SVG safety, offline dependencies, viewBox bounds and geometry. Follow the execution and delivery instructions in `interactive-html`.

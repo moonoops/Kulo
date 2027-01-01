@@ -7,21 +7,25 @@ const MAX_LEN = 320;
 const CTRL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 const BASELINE = "For written reports compare the actual file against the summary, including figures, units and exclusions.";
 const REMAINDER = " If they disagree, withhold the file. Check the source and correct the deliverable before publishing it. Never just repeat one of the conflicting numbers.";
-const FN_ANCHOR = "export function formatWorkerRelayMessage(params: {";
+const FN_ANCHOR = "export function formatWorkerRelayMessage(params: {\n  previewOnly?: boolean; ownExecution?: boolean;";
 const PARAMS_ANCHOR = "  uncertainReason?: ExternalAgentUncertainReason; hasNativeSession?: boolean; acpMainBrain?: boolean; cannotResume?: boolean;\n}): string {";
 const PARAMS_NEXT = PARAMS_ANCHOR.replace("\n}", "\n  " + FLAG + "?: boolean;\n}");
 const STAGED_PREFIX = '      "Staged artifacts (pending review — NOT yet published to the user):",\n      JSON.stringify(attachmentItems),\n';
 const STAGED_ANCHOR = STAGED_PREFIX + "      " + JSON.stringify(BASELINE + REMAINDER) + ",";
-const PROMPT_GUARD = "params." + FLAG + ' && report.state === "ready" && !ov && !rv && !params.previewOnly && !acpMainBrain';
+const PROMPT_GUARD = "params." + FLAG + ' && !params.ownExecution && report.state === "ready" && !ov && !rv && !params.previewOnly && !acpMainBrain';
 const PRIMARY_CALL = "const relayText = formatWorkerRelayMessage(";
 const SCHEDULER_ANCHOR = [
   "    const relayText = formatWorkerRelayMessage(compact({",
   "      ticketId, title, role: cur.memberExecution?.name ?? role, previewOnly: cur.memberExecution?.previewOnly, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,",
-  "      acpMainBrain: isAcpOrigin, cannotResume, acceptance, noStagedFiles,",
+  '      acpMainBrain: isAcpOrigin, cannotResume, acceptance, noStagedFiles, ownExecution: cur.executionRoute?.kind === "own",',
+  "      assetToolsAvailable, brief: inlineBrief ?? await readOwnExecutionBrief(tx, cur, deps.uploads, deps.redact),",
+  "      artifactPreviews: await reportArtifactPreviews(tx, cur, deps.uploads),",
   "    }));",
 ].join("\n");
 const SCHEDULER_NEXT = [
   "    const " + FLAG + ' = cur.originTopicId === "root" && !isAcpOrigin && cur.status === "ready" && report.state === "ready"',
+  // Only the historical delegated relay is part of this experiment.
+  '      && cur.executionVersion === "member-v1" && cur.executionRoute === undefined',
   '      && cur.memberExecution?.scope === "private" && cur.memberExecution.mode === "delegated" && !cur.memberExecution.previewOnly',
   "      && !cur.memberExecution.assistant.mainBrain && !cur.externalExecution && !hasNativeSession && !cur.relayAssistant?.mainBrain",
   "      && !others.length && !receipt.combined?.length && !receipt.combinedPrimary",

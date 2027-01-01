@@ -15,7 +15,7 @@ const GLOBAL = new Set<string>(["hub.topics", "hub.notification", "hub.voice", "
 
 type EventName =
   | "hub.topics" | "hub.notification" | "hub.voice" | "hub.push_config_updated" | "hub.cloud_p2p_updated"
-  | "hub.messages" | "hub.live" | "hub.tickets" | "hub.ticket_delta" | "hub.read_cursors";
+  | "hub.messages" | "hub.live" | "hub.tickets" | "hub.ticket_delta" | "hub.read_cursors" | "computer_surfaces";
 interface Payload { name: EventName; data: string; bytes: number }
 interface Channel {
   principalId: string; topicId: string; deltas: boolean; conversationId?: number;
@@ -152,6 +152,9 @@ export class ClientEventStream {
   }
   publishReadCursors(principalId: string, topicReadAt: Record<string, number>): void {
     this.#publishMatching("hub.read_cursors", () => JSON.stringify({ type: "hub.read_cursors", topicReadAt }), (c) => c.principalId === principalId);
+  }
+  publishComputerSurfaces(topicId: string, surfaces: readonly unknown[]): void {
+    this.#publishMatching("computer_surfaces", () => JSON.stringify({ topicId, surfaces }), (c) => c.ready && c.topicId === topicId);
   }
 
   async open(req: IncomingMessage, res: ServerResponse, url: URL, principalId: string, registerPresence?: () => () => void): Promise<void> {

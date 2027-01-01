@@ -900,7 +900,7 @@ describe("cross-platform host, Linux keystore, Windows sandbox, and desktop help
       undefined, j(assetsDir, "kulo.ico"), j(assetsDir, "kulo-icon.png"),
     ]);
     for (const [plat, dark, f, template] of [
-      ["darwin", true, "kulo-trayTemplate.png", true], ["win32", true, "kulo-tray-dark.png", false], ["linux", false, "kulo-tray-light.png", false],
+      ["darwin", true, "kulo-trayTemplate.png", true], ["win32", true, "kulo-tray-dark.ico", false], ["linux", false, "kulo-tray-light.png", false],
     ] as const) eq(resolveDesktopTrayIconChoice(assetsDir, plat, false, dark), { iconPath: j(assetsDir, f), template });
     const [attDir, att] = [td(), tryAttachExternalHostRuntime];
     eq([
@@ -1067,7 +1067,7 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     await rej(ipc.inv(set, ipc.ev, bg(true)), "无法从此页面");
   });
 
-  it("manages tray lifecycle, cross-platform theme refresh, template icons, and shipped assets", () => {
+  it("manages tray lifecycle, cross-platform theme refresh and template icons", () => {
     const mkTray = () => {
       let destroyed = false;
       const clicks: Array<() => void> = [];
@@ -1136,6 +1136,12 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     is(lastArg(wTray.setImage), "plain-dark");
     wTray.emitClick();
     is(calls(wFocus), 1);
+    wCtrl.setBadge(5);
+    wDark = false;
+    wCtrl.refreshTheme();
+    eq([lastArg(wTray.setImage), lastArg(wTray.setToolTip)], ["badge-light", "Kulo · 5 条未读"]);
+    wCtrl.setBadge(0);
+    is(lastArg(wTray.setImage), "plain-light");
     wCtrl.dispose();
 
     for (const [plat, opts, expected] of [
@@ -1145,15 +1151,6 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
       eq([loadDesktopTrayIcon("/t.png", () => img, plat, opts), img.setTemplateImage.mock.calls], [img, expected]);
     }
     thr(() => loadDesktopTrayIcon("/x.png", () => ({ isEmpty: () => true, setTemplateImage: vi.fn() }), "darwin"), "无法加载任务栏常驻图标");
-    const ico = fs.readFileSync(j(assetsDir, "kulo.ico"));
-    eq([ico.readUInt16LE(0), ico.readUInt16LE(2), ico.readUInt16LE(4)], [0, 1, 7]);
-    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    for (const base of ["kulo-trayTemplate", "kulo-tray-badge-light", "kulo-tray-badge-dark", "kulo-tray-light", "kulo-tray-dark"]) {
-      for (const [suf, sz] of [["", 22], ["@2x", 44]] as const) {
-        const b = fs.readFileSync(j(assetsDir, `${base}${suf}.png`));
-        eq([b.subarray(0, 8).equals(sig), b.readUInt32BE(16), b.readUInt32BE(20)], [true, sz, sz]);
-      }
-    }
   });
 
   it("builds app/context menus, manages close lifecycle, and wires shell.ts theme/intent sync", () => {
@@ -1242,6 +1239,8 @@ describe("desktop preferences, tray, menus, close controller, notifications, and
     eq([onLink.mock.calls, ctx({ isEditable: false, selectionText: "   " })], [[["https://example.com/docs"]], []]);
     const shellSrc = rf(urlPath("../packages/desktop/src/shell.ts"));
     has(shellSrc, "backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors)");
+    has(shellSrc, 'plat === "win32" ? nativeTheme.shouldUseDarkColorsForSystemIntegratedUI');
+    expect(shellSrc).toMatch(/screen\.on\("display-metrics-changed"[^}]*includes\("scaleFactor"\)\) trayController\.refreshTheme\(\)/);
     // Only the renderer knows which conversation was actually visible.
     expect(shellSrc).not.toMatch(/notifications\.badge\s*&&\s*!isFocused\(|(?:w\.on\("focus"|app\.focus\()[^\n]*applyBadge\(0\)/);
     expect(shellSrc).toMatch(/nativeTheme\.on\("updated",\s*\(\)\s*=>\s*\{[\s\S]*?trayController\.refreshTheme\(\)[\s\S]*?window\.setBackgroundColor\(resolveWindowBackgroundColor\(nativeTheme\.shouldUseDarkColors\)\)[\s\S]*?\}\)/);
@@ -2445,10 +2444,10 @@ describe("desktop runtime with real Node backend", () => {
     }
   }, 40_000);
 
-  it.concurrent("upgrades v2 state-version.json via --prepare-state-storage and refuses v4 downgrade", async () => {
+  it.concurrent("upgrades v2 and v3 via --prepare-state-storage and refuses a downgrade from v5", async () => {
     const runPrep = (dir: string, version: number) => {
       const f = j(dir, "hub/state-version.json");
-      writeJson(f, { version, preparedAt: version * 500 });
+      writeJson(f, { version, preparedAt: version * 500, backupFile: `backups/kulo-before-state-v${version}.sqlite` });
       return {
         f,
         run: () => execFileAsync(process.execPath, [runtimeDist, "--prepare-state-storage"], {
@@ -2456,16 +2455,15 @@ describe("desktop runtime with real Node backend", () => {
         }),
       };
     };
-    const [d1, d2] = [mkDir("kulo-rt-v2-"), mkDir("kulo-rt-v4-")];
-    try {
-      const p1 = runPrep(d1, 2);
-      await p1.run();
-      eq([readJson<{ version: number }>(p1.f).version, ex(j(d1, "hub/runtime-token")), ex(j(d1, "workspace"))], [3, false, false]);
-      const p2 = runPrep(d2, 4);
-      await rej(p2.run(), /newer version 4/i);
-      is(readJson<{ version: number }>(p2.f).version, 4);
-    } finally {
-      for (const d of [d1, d2]) rmTree(d);
+    for (const version of [2, 3, 5]) {
+      const dir = mkDir(`kulo-rt-v${version}-`);
+      try {
+        const p = runPrep(dir, version);
+        if (version === 5) await rej(p.run(), /newer version 5/i);
+        else await p.run();
+        eq([readJson<{ version: number }>(p.f).version, ex(j(dir, "hub/runtime-token")), ex(j(dir, "workspace"))],
+          [version === 5 ? 5 : 4, false, false]);
+      } finally { rmTree(dir); }
     }
   }, 30_000);
 });

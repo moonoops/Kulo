@@ -8,7 +8,7 @@ const reject = { id: "reject", kind: "reject_once", label: "Deny" };
 const always = { id: "remember", kind: "allow_always", label: "Always allow" };
 const rawInput = {
   ServerName: "kulo-brain", ToolName: "kulo_dispatch",
-  Arguments: { goal: "Review the sample", read_only: true, member_id: "member-check" },
+  Arguments: { goal: "Review the sample", read_only: true, context_entry_ids: [12] },
 };
 const request: MainBrainPermissionRequest = {
   kind: "antigravity", posture: "isolated_brain", cwd: ".", choices: [always, reject, once],
@@ -66,6 +66,8 @@ describe("Antigravity 1.6 structured MCP permission", () => {
       ["kulo_tool_output_read", { tool_call_id: "a", archive_id: "b", max_bytes: 65537 }],
       ["kulo_life", { action: "status", params_json: "{}" }],
       ["kulo_dispatch", { task: "work", member_id: "other" }],
+      ["kulo_dispatch", { goal: "work", member_id: "other" }],
+      ["kulo_dispatch", { assignment_versions: [1] }],
       ["kulo_dispatch", { task: "work", goal: "other" }],
       ["kulo_dispatch", { task: "work", workspace_dir: "/tmp" }],
     ] as const) {

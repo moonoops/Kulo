@@ -7,7 +7,8 @@ import { memberGrantKey } from "../packages/hub/src/workspace-binding.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { workspaceCandidates } from "../packages/hub/src/workspace-executor.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
-import { allToolResultsText, createHubFixture, extractSystemText, reportTurn, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
+import { allToolResultsText, collectContextTools, createHubFixture, extractSystemText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { waitFor, writeTree } from "./helpers/temp-env.js";
 import { mainMember, picked } from "./selected-mentions.js";
 
@@ -24,16 +25,17 @@ const sent = async (fx: HubFixture, tid: string) => waitFor(async () => {
   jobs: (await jobs(fx)).map(t => [t.status, t.latestReport, t.finalRelay?.state]), tools: results(fx) }) });
 
 async function setup(withLegacy = false) {
-  let target: string | undefined;
+  let target: string | undefined, selected = "";
   const fx = await createHubFixture({
     config: { roles: withLegacy ? { writer: {
       ...defaultRolePresets().writer!, label: "Coder", modelId: "designer-api", prompt: "LEGACY-PROMPT",
     } } : {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
     scripted: { models }, enableLocalEnv: true,
-    worker: [reportTurn("实际完成 5 → 3"), "完成"],
+    worker: assignmentWorker(() => selected, params.goal, "实际完成 5 → 3"),
     orchestrator: [() => toolTurn("kulo_dispatch", target ? { ...params, member_id: target } : params), "已开始", "核对完毕"],
   });
   const coder = await fx.hub.collaboration.saveAgent({ name: "Coder", assistant, instructions: "只核对指定的版本", memory: "PRIVATE-CODER" });
+  selected = coder.id;
   const designer = await fx.hub.collaboration.saveAgent({ name: "Designer", assistant: { ...assistant, defaultModel: "designer-api" }, instructions: "视觉", memory: "PRIVATE-DESIGN" });
   const topic = await fx.hub.collaboration.saveTopic({ title: "测试群", members: ["kulo", coder.id] });
   return { fx, coder, designer, topic, choose: (id: string) => { target = id; } };
@@ -63,34 +65,43 @@ describe("member dispatch from an actual chat turn", () => {
   });
 
   it.each(["direct", "root", "group", "delegate", "autonomous"])("runs the same member and returns once via %s", async route => {
-    const { fx, coder, topic, choose } = await setup();
+    const { fx, coder, topic } = await setup();
     const delegated = ["root", "delegate", "autonomous"].includes(route);
     const tid = route === "direct" ? coder.topicId : ["group", "delegate"].includes(route) ? topic.id : "root";
     const text = (route === "group" ? "@Coder " : route === "root" ? "让 Coder " : route === "delegate" ? "@Kulo 让 Coder " : "") + "比较两版设置流程，写一份报告";
     const selection = route === "group" ? picked(text, coder) : route === "delegate" ? picked(text, mainMember) : {};
     const opts = { topicId: tid, requestId: "send1", ...selection };
-    if (route === "autonomous") choose(coder.id);
     await fx.hub.sendUserMessage(text, opts, BG);
-    const t = await sent(fx, tid);
+    const own = await sent(fx, tid);
+    expect(own.executionRoute?.kind).toBe("own");
+    const t = delegated ? (await jobs(fx)).find(j => j.executionRoute?.kind === "assignment")! : own;
+    if (delegated) {
+      expect(own.memberExecution).toMatchObject({ memberId: "kulo", mode: "self" });
+      expect(own.executionRoute).toMatchObject({ requiredMemberIds: route === "autonomous" ? [] : [coder.id] });
+      expect(t.executionRoute).toMatchObject({ parentId: own.id, accepted: { runEpoch: t.runEpoch } });
+      expect(t.finalRelay).toBeUndefined();
+    }
     expect(t.memberExecution).toMatchObject({ memberId: coder.id, authorId: delegated ? "kulo" : coder.id, mode: delegated ? "delegated" : "self" });
     expect(t.originTopicId).toBe(tid);
     const cfg = (await fx.hub.harness.snapshot(KuloSettingsDoc, BG))!;
     expect(cfg.roles).toEqual({});
-    expect(t.executionVersion).toBe("member-v1");
+    expect(t.executionVersion).toBe("member-v2");
     const incomplete = { ...t, memberExecution: undefined };
     const old = new Proxy({}, { get: () => { throw new Error("legacy lookup"); } });
     expect(evaluateTicketAgentBlock(incomplete, old)).toContain("绑定");
     expect(() => assertExactWorkerAccess(incomplete, cfg, undefined)).toThrow(/绑定/);
     const calls = fx.scripted!.calls.filter(c => c.role === "worker");
-    expect(calls[0]?.modelId).toBe("coder-api");
-    expect(extractSystemText(calls[0]!.ctx)).toContain("只核对指定的版本");
+    const workers = calls.filter(c => c.modelId === "coder-api");
+    expect(workers).toHaveLength(1);
+    expect(extractSystemText(workers[0]!.ctx)).toContain("只核对指定的版本");
+    expect(collectContextTools(workers[0]!.ctx).has("kulo_work")).toBe(false);
     expect(JSON.stringify(calls)).not.toContain("PRIVATE-");
     const answers = (await messages(fx, tid)).filter(m => m.role === "assistant" && m.text.includes("核对完毕"));
     expect(answers).toHaveLength(1);
     expect(answers[0]?.author?.id).toBe(delegated ? "kulo" : coder.id);
     expect(fx.scripted!.calls.filter(c => c.role === "orchestrator").at(-1)?.modelId).toBe(delegated ? "test-model" : "coder-api");
     await fx.hub.sendUserMessage(text, opts, BG);
-    expect(await jobs(fx)).toHaveLength(1);
+    expect(await jobs(fx)).toHaveLength(delegated ? 2 : 1);
   });
 
   it("ignores a namesake Worker in an upgraded store, and rejects a direct legacy request", async () => {
@@ -103,12 +114,15 @@ describe("member dispatch from an actual chat turn", () => {
     await expect(fx.hub.dispatchTicket({ ...base, parentTicketId: "T-0001", memberId: coder.id })).rejects.toMatchObject({ code: "member_delegation_denied" });
     expect(await jobs(fx)).toHaveLength(0);
     await fx.hub.sendUserMessage("请让 Coder 比较两版设置流程，写一份报告", { topicId: "root", requestId: "current" }, BG);
-    const ticket = await sent(fx, "root");
+    const own = await sent(fx, "root");
+    const ticket = (await jobs(fx)).find(t => t.executionRoute?.kind === "assignment")!;
+    expect(ticket.executionRoute).toMatchObject({ parentId: own.id, accepted: { runEpoch: ticket.runEpoch } });
     expect(ticket.memberExecution?.memberId).toBe(coder.id);
     expect(ticket.role).not.toBe(old.id);
-    expect(fx.scripted!.calls.filter(c => c.role === "worker").map(c=>c.modelId)).toEqual(["coder-api"]);
+    expect(fx.scripted!.calls.filter(c => c.role === "worker" && c.modelId === "coder-api")).toHaveLength(1);
+    expect(fx.scripted!.calls.some(c => c.modelId === "designer-api")).toBe(false);
     expect(JSON.stringify(fx.scripted!.calls)).not.toContain("LEGACY-PROMPT");
-    expect(await jobs(fx)).toHaveLength(1);
+    expect(await jobs(fx)).toHaveLength(2);
   });
 
   it("binds the explicitly authorized directory during a direct chat even when dispatch omits project_id", async () => {
@@ -137,7 +151,7 @@ describe("member dispatch from an actual chat turn", () => {
     choose(designer.id);
     await (await fx.hub.sendUserMessage("做一份报告", { topicId: coder.topicId, requestId: "send1" }, BG)).wait(BG);
     expect(await jobs(fx)).toHaveLength(0);
-    expect(results(fx)).toContain("只能");
+    expect(fx.scripted!.calls.map(c => allToolResultsText(c.ctx, "kulo_dispatch")).join("")).toContain("Remove undeclared fields");
     const st = await fx.hub.harness.snapshot(KuloStateDoc, BG);
     const cfg = await fx.hub.harness.snapshot(KuloSettingsDoc, BG);
     expect(() => workspaceCandidates(st!, st!.topics![coder.topicId]!.conversationId, cfg!)).toThrow();

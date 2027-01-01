@@ -125,16 +125,20 @@ export function readKeys(raw: unknown, cases: Case[]): Key[] {
 
 export const models = { self: "recorded-kulo", builtin: "recorded-member", external: "recorded-acp", sorter: "recorded-sorter", recall: "recorded-kulo", actions: "recorded-kulo" };
 export const expectedModel = (route: Route) => (route === "external" ? "acp:opencode/" : "openai/") + models[route];
+export type ObservedTicket = {
+  id: string; status: string; actorId: string; ownerId: string; mode: string; external: boolean; origin?: string;
+  sourceEntryId?: number; round: number; revision?: number; planVersion?: number; relay?: string; summary?: string; inputHashes: string[];
+};
 export type Evidence = {
+  measurement?: ReturnType<typeof import("./execution-measurement.js").measureExecution>;
   startup?: { actorId: string; model: string };
-  calls: { purpose: "chat" | "worker" | "sorter" | "background"; model: string; at: number; inputBytes: number; promptHash?: string }[];
-  tools: { name: string; ok: boolean; resultHash: string }[];
+  calls: { purpose: "chat" | "coordination" | "worker" | "sorter" | "background"; model: string; at: number; inputBytes: number; promptHash?: string }[];
+  tools: { name: string; ok: boolean; resultHash: string; code?: string; elapsedMs?: number }[];
   selection?: { version: string; ids: string[]; reachedExecutor: boolean };
   authorization?: { requested: number; granted: boolean; injectedOtherTopic?: boolean };
-  ticket?: {
-    id: string; status: string; actorId: string; ownerId: string; mode: string; external: boolean; origin?: string;
-    sourceEntryId?: number; round: number; planVersion?: number; relay?: string; summary?: string; inputHashes: string[];
-  };
+  ticket?: ObservedTicket;
+  assignment?: ObservedTicket & { parentId: string; parentEpoch: number; accepted: boolean };
+  reviewedAssetId?: string;
   origin?: { topic: string; entry?: number };
   deliveries: { topic: string; message: number; assetId: string; name: string; sha256: string; bytes: number; path: string }[];
   answer?: string;

@@ -40,6 +40,7 @@ export interface ReadResult {
   source_line?: number;
   segment?: number;
   truncated?: boolean;
+  next_line?: number;
 }
 interface Input {
   toolName: string; toolCallId: string; text: string; inputEntryId?: number; resultEntryId?: number;
@@ -135,7 +136,10 @@ function layout(data: Buffer) {
   return { line_count: line, line_index: index, chunks };
 }
 
-function render(row: Meta, first: number, last: number, limit: number, load: (start: number) => Iterable<Chunk>): ReadResult {
+function render(
+  row: Meta, first: number, last: number, limit: number, load: (start: number) => Iterable<Chunk>,
+  inlineBytes?: number,
+): ReadResult {
   if (first > row.line_count) return missing;
   const idx = row.line_index;
   let left = 0, right = idx.length / 16;
@@ -155,8 +159,9 @@ function render(row: Meta, first: number, last: number, limit: number, load: (st
         if (lines.length) limit--;
         if (end - start > limit) {
           truncated = true;
-          // Keep later lines complete so another page can resume at end_line + 1.
-          if (lines.length) return false;
+          // A client paging by line cannot resume inside a partial first line.
+          // Keep the historical byte-limited preview only for local callers.
+          if (lines.length || inlineBytes !== undefined) return false;
           end = start + limit;
           while (end > start && (buf[end]! & 0xc0) === 0x80) end--;
         }
@@ -168,11 +173,27 @@ function render(row: Meta, first: number, last: number, limit: number, load: (st
     });
     if (truncated || line > last) break;
   }
-  if (!lines.length) return missing;
-  return {
-    status: "ok", archive_id: row.archive_id, text: lines.join("\n"),
-    start_line: first, end_line: first + lines.length - 1, line_count: row.line_count,
-    source_line: original, segment, truncated,
+  if (!lines.length && !truncated) return missing;
+  const page = (n: number): ReadResult => {
+    const more = inlineBytes !== undefined && first + n <= row.line_count;
+    return {
+      status: "ok", archive_id: row.archive_id, text: lines.slice(0, n).join("\n"),
+      start_line: first, end_line: first + n - 1, line_count: row.line_count,
+      source_line: original, segment, truncated: truncated || more,
+      ...(more && { next_line: first + n }),
+    };
+  };
+  const full = page(lines.length);
+  if (inlineBytes === undefined || (lines.length && Buffer.byteLength(JSON.stringify(full)) <= inlineBytes)) return full;
+  // Bound the actual escaped page including the receipt, not just its text.
+  let low = 0, high = lines.length;
+  while (low + 1 < high) {
+    const mid = (low + high) >>> 1;
+    if (Buffer.byteLength(JSON.stringify(page(mid))) <= inlineBytes) low = mid;
+    else high = mid;
+  }
+  return low ? page(low) : {
+    status: "unavailable", truncated: true, hint: "First line exceeds the read limit. No lines returned.",
   };
 }
 
@@ -405,7 +426,7 @@ class ToolOutputArchive {
     return refs;
   }
 
-  read(scope: ToolArchiveScope, args: ToolOutputReadArgs, turnKey?: string): ReadResult {
+  read(scope: ToolArchiveScope, args: ToolOutputReadArgs, turnKey?: string, inlineBytes?: number): ReadResult {
     const tag = scopeId(scope);
     if (!tag) return revoked;
     const { archive_id: id, tool_call_id: call, start_line: start = 1, end_line: end = start + 199, max_bytes: max = 16384 } = args;
@@ -429,7 +450,8 @@ class ToolOutputArchive {
         if (row.scope_id !== tag) return revoked;
         if (row.cache_epoch !== epoch || row.node_id !== node) return moved;
         if (row.expires_at <= now) return expired;
-        return render(row, start, end, limit, line => row.chunks.filter((_, i, all) => (all[i + 1]?.first_line ?? Infinity) > line));
+        return render(row, start, end, limit, line =>
+          row.chunks.filter((_, i, all) => (all[i + 1]?.first_line ?? Infinity) > line), inlineBytes);
       }
       if (!existsSync(this.#file)) return missing;
       return this.#withDb(true, db => {
@@ -444,7 +466,7 @@ class ToolOutputArchive {
         const page = render(item, start, end, limit, line =>
           db.prepare(`SELECT byte_offset, first_line, payload FROM tool_output_chunks
             WHERE archive_id=? AND last_line>=? AND first_line<=? ORDER BY chunk_no`)
-            .iterate(item.archive_id, line, end) as unknown as Iterable<Chunk>);
+            .iterate(item.archive_id, line, end) as unknown as Iterable<Chunk>, inlineBytes);
         if (page.status === "ok") db.prepare("UPDATE tool_outputs SET last_accessed_at=? WHERE archive_id=?").run(nextAccess(db, now), item.archive_id);
         return page;
       });

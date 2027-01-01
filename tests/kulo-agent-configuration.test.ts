@@ -52,6 +52,7 @@ import {
   createScriptedModels, reportTurn, sendAndWait, textTurn, toolResults, toolTurn,
   waitForTicketStatus, waitForTopicSettled,
 } from "./helpers/hub-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { createGate, registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor } from "./helpers/temp-env.js";
@@ -154,6 +155,8 @@ async function hubFixture(opts: {
   beforeAction?: (action: Action) => Promise<void>;
 }) {
   const routerContexts: TranscriptContext[] = [];
+  const workerContexts: TranscriptContext[] = [];
+  let assigned: ReturnType<typeof assignmentWorker> | undefined;
   let relayUsed = false;
   let taskHandler: ExternalAgentToolHandler | undefined;
   vi.spyOn(EnvManager.prototype, "setExternalAgentToolHandler").mockImplementation(function (this: EnvManager, h) {
@@ -187,7 +190,11 @@ async function hubFixture(opts: {
       }
       return a ? toolTurn(a.name, a.args) : "ok";
     },
-    worker: (c) => (allToolResults(c, "kulo_report").length ? "done" : reportTurn("Builtin", { deliverable: "ok" })),
+    worker: (c, meta) => {
+      workerContexts.push({ ...c, messages: [...c.messages] });
+      if (assigned) return assigned(c, meta);
+      return allToolResults(c, "kulo_report").length ? "done" : reportTurn("Builtin", { deliverable: "ok" });
+    },
     config: {
       workerEnvIds: opts.workerEnvIds ?? [CA], maxConcurrentWorkers: opts.maxConcurrentWorkers ?? 3,
       roles: {
@@ -242,13 +249,43 @@ async function hubFixture(opts: {
     return all.length === n && all.every((t) => t.status === "ready" && !t.cleanupPending) ? all : false;
   }, { timeoutMs: 6_000, diagnose: async () => ({
     work: (await tickets()).map(t => [t.status, t.latestReport?.summary, t.waiting?.reason]),
-    errors: toolRes(routerContexts).filter(r => "isError" in r && r.isError),
+    errors: [...toolRes(routerContexts), ...toolRes(workerContexts, "kulo_work")].filter(r => "isError" in r && r.isError),
   }) });
   const idle = (topicId = "root") => waitForTopicSettled(base.hub, topicId, () => true, 8_000);
   const runCalls = () => native.mock.calls.filter((c): c is [string, NativeRun] => c[1].operation === "run");
   const send = base.hub.sendUserMessage.bind(base.hub);
   return {
     ...base, devices, native, execution, routerContexts, tickets, ready, idle, runCalls, send,
+    assign: (id?: string) => { assigned = id ? assignmentWorker(() => id, "按指定分工完成修改", "完成") : undefined; },
+    reviewAfterConflict: (id: string) => {
+      const review = assignmentWorker(() => id, "只读审查", "已审查");
+      assigned = async (c, meta) => {
+        const results = allToolResults(c, "kulo_work");
+        if (!results.length) return toolTurn("kulo_work", { action: "delegate", member_id: id, goal: "协助修改" });
+        const step = await review(c, meta);
+        if (results.length === 1) {
+          expect(js(results[0])).toContain("只读检查");
+          return toolTurn("kulo_work", { action: "delegate", member_id: id, goal: "只读审查", read_only: true });
+        }
+        return step;
+      };
+    },
+    attempt: (id: string) => {
+      assigned = c => allToolResults(c, "kulo_work").length
+        ? toolTurn("kulo_report", { state: "blocked", summary: "指定成员暂不可用", question: "请恢复原授权。" })
+        : toolTurn("kulo_work", { action: "delegate", member_id: id, goal: "按指定分工完成修改" });
+    },
+    expectAssignmentRejected: async (reason: RegExp) => {
+      const result = await waitFor(() => workerContexts.flatMap(c => allToolResults(c, "kulo_work")).at(-1), 4000);
+      mo(result, { isError: true });
+      expect(js(result)).toMatch(reason);
+      const jobs = await tickets();
+      expect(jobs).toMatchObject([{ memberExecution: { mode: "self", memberId: "kulo" } }]);
+      expect(runCalls()).toHaveLength(0);
+    },
+    manual: (commandId: string, memberId: string, extra: Rec = {}) => base.hub.dispatchTicket({
+      commandId, memberId, title: "Member check", goal: "Review files", scope: "read", workspaceMode: "read_only", ...extra,
+    }, BG),
     saveMember: (kind: typeof CX | typeof CC, envId: string = CA) =>
       saveFixtureMember(base.hub, kind === CX ? "Codex" : "Claude Code", kind, envId),
     revokeClient: async (kind: typeof CX | typeof CC, clearVerification = false) => {
@@ -490,9 +527,12 @@ describe("Hub Agent assignment", () => {
       plans: [{ needle: "named", steps: [act("named-codex", "coding", { goal: "Use builtin coder." })] }],
     });
     const codex = await f.saveMember(CX);
-    const [t] = await f.sendReady("[named] 让 Codex 改。", "named", 1);
+    f.assign(codex.id);
+    const [parent, t] = await f.sendReady("[named] 让 Codex 改。", "named", 2);
+    mo(parent, { commandId: "named-codex", memberExecution: { mode: "self" }, executionRoute: { kind: "own", requiredMemberIds: [codex.id] } });
     mo(t, {
-      role: codex.id, agentAssignment: { agentId: codex.id, source: "explicit", taskKind: "coding" },
+      role: codex.id, agentAssignment: { agentId: codex.id, source: "explicit" },
+      executionRoute: { kind: "assignment", parentId: parent!.id, accepted: { runEpoch: 1 } },
       memberExecution: { memberId: codex.id, authorId: "kulo", mode: "delegated" }, externalExecution: { binding: { kind: CX } },
     });
     const src = await f.hub.harness.commit((tx) => tx.entry(t!.agentAssignment!.sourceEntryId as never), BG);
@@ -513,15 +553,26 @@ describe("Hub Agent assignment", () => {
 
     const scoped = act("p-scoped");
     const fp = await hubFixture({ plans: [{ needle: "sc1", steps: [scoped] }, { needle: "sc2", steps: [act("p-global", "review", { workspace_mode: "read_only" })] }] });
+    vi.spyOn(fp.hub.envManager, "prepareStagedWorkspace").mockImplementation(async (_id, { taskId }) => {
+      const stagedCwd = j(fp.dir, "scratch", "staged", taskId);
+      fs.mkdirSync(stagedCwd, { recursive: true });
+      return { stagedCwd, reused: false };
+    });
+    vi.spyOn(fp.hub.envManager, "inspectStagedWorkspaceDiff").mockResolvedValue({
+      hasChanges: false, added: [], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "", truncated: false, diff: "",
+    });
+    vi.spyOn(fp.hub.envManager, "discardStagedWorkspace").mockResolvedValue({ discarded: true });
     const mkProj = (id: string, name: string) => fp.hub.projects.create({ commandId: id, name, deviceId: CA, workspaceDir: j(fp.dir, id) });
     const [p1, p2] = [await mkProj("p1", "S"), await mkProj("p2", "G")];
     const selected = await fp.saveMember(CC);
-    scoped.args.member_id = selected.id;
+    fp.reviewAfterConflict(selected.id);
     const [top1, top2] = [await fp.hub.createTopic("S", BG, p1.id), await fp.hub.createTopic("G", BG, p2.id)];
-    await fp.sendReady("[sc1] 改项目。", "sc1", 1, top1.id);
-    const ts = await fp.sendReady("[sc2] 审查另一项目。", "sc2", 2, top2.id);
+    const [projectParent] = await fp.sendReady("[sc1] 改项目。", "sc1", 2, top1.id);
+    fp.assign();
+    const ts = await fp.sendReady("[sc2] 审查另一项目。", "sc2", 3, top2.id);
     hasAll(ts, [
-      expect.objectContaining({ commandId: "p-scoped", projectId: p1.id, role: selected.id }),
+      expect.objectContaining({ commandId: "p-scoped", projectId: p1.id, role: "kulo" }),
+      expect.objectContaining({ projectId: p1.id, role: selected.id, readOnly: true, executionRoute: expect.objectContaining({ parentId: projectParent!.id }) }),
       expect.objectContaining({ commandId: "p-global", projectId: p2.id, role: "kulo" }),
     ]);
 
@@ -539,15 +590,20 @@ describe("Hub Agent assignment", () => {
     ["offline", /离线/], ["revoked", /连接不可用/],
     ["unverified", /验证|连接不可用/], ["missing", /未找到指定的成员/],
   ] as const)("refuses unavailable Codex (%s) without using a same-name legacy role", async (avail, reasonRx) => {
+    const revoked = avail === "revoked" || avail === "unverified";
     const f = await hubFixture({
       roles: { [CX]: cx(pol(["coding"])), [CC]: cc() },
-      plans: [{ needle: "unav", steps: [act("u1"), act("u2", "coding", { goal: "use builtin coder" })] }],
+      plans: [{ needle: "unav", steps: revoked ? [act("u1")] : [act("u1"), act("u2", "coding", { goal: "use builtin coder" })] }],
     });
-    if (avail !== "missing") await f.saveMember(CX);
+    const member = avail === "missing" ? undefined : await f.saveMember(CX);
     if (avail === "offline") f.devices[0]!.online = false;
-    if (avail === "revoked" || avail === "unverified") await f.revokeClient(CX, avail === "unverified");
+    if (revoked) {
+      f.attempt(member!.id);
+      await f.revokeClient(CX, avail === "unverified");
+    }
     await f.send("[unav] 让 Codex 改。", { requestId: `u-${avail}` });
-    await f.expectRejected(2, reasonRx);
+    if (revoked) await f.expectAssignmentRejected(reasonRx);
+    else await f.expectRejected(2, reasonRx);
   });
 
   it("prevents duplicate member names and ignores ambiguity among old role defaults", async () => {
@@ -566,22 +622,25 @@ describe("Hub Agent assignment", () => {
   it("resumes bound members, rejects relay duplicates and blocks revoked queued work", async () => {
     const fr = await hubFixture({ plans: [{ needle: "rel", steps: [act("r1")] }], relayAction: act("r2", "review") });
     const bound = await fr.saveMember(CX);
+    fr.assign(bound.id);
     await fr.send("[rel] 让 Codex 改并核实。", { requestId: "rel" });
     // A relay can steer the original delegation, but cannot create a second task for rework.
     const reviews = await waitFor(() => toolRes(fr.routerContexts).length === 2 && toolRes(fr.routerContexts));
     expect(reviews[1]).toMatchObject({ isError: true });
     expect(js(reviews[1])).toMatch(/rework_same_ticket|原委托内追加要求/);
-    expect(await fr.ready(1)).toMatchObject([{ role: bound.id, commandId: "r1" }]);
+    expect(await fr.ready(2)).toMatchObject([{ role: "kulo", commandId: "r1" }, { role: bound.id, executionRoute: { kind: "assignment" } }]);
     expect(fr.runCalls()).toHaveLength(1);
 
     let tid = "";
     const steer = (command_id: string): Action => ({ name: "kulo_steer", args: { command_id, ticket_id: tid, text: "继续" } });
     const fb = await hubFixture({
-      plans: [{ needle: "b1", steps: [act("b1")] }, { needle: "b2", steps: [() => steer("s1")] }, { needle: "b3", steps: [() => steer("s2")] }],
+      plans: [{ needle: "b2", steps: [() => steer("s1")] }, { needle: "b3", steps: [() => steer("s2")] }],
     });
-    await fb.saveMember(CX);
+    const original = await fb.saveMember(CX);
     await fb.saveMember(CC);
-    tid = (await fb.sendReady("[b1] 让 Codex 改。", "b1", 1))[0]!.id;
+    tid = (await fb.manual("b1", original.id)).id;
+    await fb.ready(1);
+    await fb.idle();
     await fb.send("[b2] 继续原任务。", { requestId: "b2" });
     await waitFor(() => fb.runCalls().length === 2, 10_000);
     await fb.ready(1);
@@ -597,14 +656,14 @@ describe("Hub Agent assignment", () => {
     const held = new Set<ExternalAgentKind>([CX]);
     const fq = await hubFixture({
       maxConcurrentWorkers: 1, holdNative: held,
-      plans: [{ needle: "q1", steps: [act("slot-1")] }, { needle: "q2", steps: [act("slot-2")] }],
+      plans: [],
     });
-    await fq.saveMember(CX);
-    await fq.saveMember(CC);
-    await fq.send("[q1] 让 Codex 改。", { requestId: "q1" });
+    const busy = await fq.saveMember(CX);
+    const queued = await fq.saveMember(CC);
+    await fq.manual("slot-1", busy.id);
     await waitFor(() => fq.runCalls().length === 1);
     await fq.idle();
-    await fq.send("[q2] 让 Claude Code 改。", { requestId: "q2" });
+    await fq.manual("slot-2", queued.id);
     await waitFor(async () => (await fq.tickets()).find((t) => t.commandId === "slot-2")?.status === "queued");
     await fq.idle();
     await fq.revokeClient(CC);
@@ -629,21 +688,23 @@ describe("Hub Agent assignment", () => {
       },
     });
     const first = await fi.saveMember(CX);
+    fi.assign(first.id);
     await fi.saveMember(CC);
     await fi.send("[inf1] 让 Codex 改。", { requestId: "inf1" });
     await ent1.promise;
     await fi.send("[inf2] 让 Claude Code 改。", { requestId: "inf2", whenBusy: "followUp" });
     mo((await fi.hub.getTopicView("root")).messages.find((m) => m.requestId === "inf2"), { delivery: "queued" });
     rel1.resolve();
-    const [ft] = await fi.ready(1);
+    const [owner, ft] = await fi.ready(2);
+    mo(owner, { executionRoute: { kind: "own", requiredMemberIds: [first.id] } });
     const src = await fi.hub.harness.commit((tx) => tx.entry(ft!.agentAssignment!.sourceEntryId as never), BG);
     is(ft?.memberExecution?.memberId, first.id);
     ok(src?.data.text.includes("inf1"));
     no(src?.data.text.includes("inf2"));
 
     const [ent2, rel2] = gates();
-    const fr = await hubFixture({ roles: { [CX]: cx(pol(["coding"])), [CC]: cc() }, plans: [{ needle: "race", steps: [act("race")] }] });
-    await fr.saveMember(CX);
+    const fr = await hubFixture({ roles: { [CX]: cx(pol(["coding"])), [CC]: cc() }, plans: [] });
+    const race = await fr.saveMember(CX);
     const proj = await fr.hub.projects.create({ commandId: "pr", name: "Race", deviceId: CA, workspaceDir: j(fr.dir, "pr") });
     const top = await fr.hub.createTopic("Race", BG, proj.id);
     const authSpy = vi.mocked(fr.hub.envManager.authorizeProjectDirectory);
@@ -655,12 +716,12 @@ describe("Hub Agent assignment", () => {
       }
       return origAuth(e, i);
     });
-    await fr.send("[race] 让 Codex 实现项目。", { topicId: top.id, requestId: "race" });
+    const pending = fr.manual("race", race.id, { projectId: proj.id, originConversationId: top.conversationId });
+    const rejected = expect(pending).rejects.toThrow(/派单期间|连接不可用|配置.*改变|重新指派|授权已变化/);
     await ent2.promise;
     await fr.revokeClient(CX);
     rel2.resolve();
-    await waitFor(() => toolRes(fr.routerContexts).length === 1);
-    expect(js(toolRes(fr.routerContexts))).toMatch(/派单期间|连接不可用|配置.*改变|重新指派|授权已变化/);
+    await rejected;
     eq(await fr.tickets(), []);
 
     const held = new Set<ExternalAgentKind>([CX]);
@@ -668,7 +729,7 @@ describe("Hub Agent assignment", () => {
       maxConcurrentWorkers: 1, holdNative: held, roles: { [CX]: cx({ allowSubagents: true }), [CC]: cc() },
       plans: [{ needle: "collab", steps: [act("cp")] }],
     });
-    await fc.saveMember(CX);
+    fc.assign((await fc.saveMember(CX)).id);
     const claude = await fc.saveMember(CC);
     await fc.send("[collab] 让 Codex 改。", { requestId: "collab" });
     await waitFor(() => fc.runCalls().length === 1);
@@ -676,20 +737,19 @@ describe("Hub Agent assignment", () => {
     await rej(fc.taskTool(pRun, "kulo_request_collaboration", { request_id: "ch1", agent_id: claude.id, goal: "Review" }),
       { code: "external_collaboration_disabled" });
     held.clear();
-    const ct = await fc.ready(1);
-    eq(ct[0]!.id, pRun.taskId);
+    const ct = await fc.ready(2);
+    eq(ct[1]!.id, pRun.taskId);
     eq(fc.runCalls().map(([, r]) => r.binding.kind), [CX]);
 
     const fdev = await hubFixture({
       workerEnvIds: [CA, CB], roles: { [CX]: cx(pol(["coding"])) },
-      plans: [{ needle: "mdev", steps: [act("d-bad", "coding", { env_id: CB })] }, { needle: "udev", steps: [act("d-ok", "coding", { env_id: CB })] }],
+      plans: [{ needle: "udev", steps: [act("d-ok", "coding", { env_id: CB })] }],
     });
-    await fdev.saveMember(CX);
-    await fdev.send("[mdev] 让 Codex 改代码。", { requestId: "mdev" });
-    await fdev.expectRejected(1, /codex|computer-a|绑定.*设备|agent.*device/i);
-    await fdev.idle();
+    const pinned = await fdev.saveMember(CX);
+    await expect(fdev.manual("d-bad", pinned.id, { envId: CB })).rejects.toThrow(/codex|computer-a|绑定.*设备|agent.*device/i);
+    fdev.attempt(pinned.id);
     await fdev.send("[udev] 让 Codex 在选定设备改代码。", { requestId: "udev", targetDeviceId: CB });
-    await fdev.expectRejected(2, /绑定.*设备|目标设备/);
+    await fdev.expectAssignmentRejected(/绑定.*设备|目标设备/);
     eq(fdev.runCalls().length, 0);
 
     const cbExtRole = extRole("c2", CX, { external: { kind: CX, envId: CB, verifiedAt: 1_700_000_000_000 }, ...pol(["coding"]) });
@@ -698,8 +758,9 @@ describe("Hub Agent assignment", () => {
       plans: [{ needle: "udev-cb", steps: [act("d-cb", "coding", { env_id: CB })] }],
     });
     const second = await fdevCb.saveMember(CX, CB);
+    fdevCb.assign(second.id);
     await fdevCb.send("[udev-cb] 让 Codex 在选定设备改代码。", { requestId: "udev-cb", targetDeviceId: CB });
-    const [dt] = await fdevCb.ready(1);
+    const [,dt] = await fdevCb.ready(2);
     eq([dt?.memberExecution?.memberId, dt?.envId], [second.id, CB]);
   });
 });
@@ -1222,15 +1283,24 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
       for (const [name, args] of Object.entries(samples)) {
         const tool = reqs[0].tools.find((t: any) => t.name === name);
         expect(tool, baseUrl).toMatchObject({ type: "function", strict: false });
-        eq(tool.parameters.required ?? [], name === "kulo_dispatch" || name === "kulo_history_search" ? Object.keys(args) : []);
+        eq(tool.parameters.required ?? [], name === "kulo_history_search" ? Object.keys(args) : []);
+        if (name === "kulo_dispatch") {
+          expect(compile(tool.parameters).check({})).toBe(true);
+          expect(tool.parameters.properties).not.toHaveProperty("member_id");
+          expect(tool.parameters.properties).not.toHaveProperty("assignment_versions");
+        }
         expect(compile(tool.parameters).check(args), name).toBe(true);
       }
     };
     await runSeq(["standalone", "configured-provider"] as const, async (mode) => {
       await runSeq(["https://api.openai.com/v1", "https://gateway.example/v1"], u => checkSchema(u, mode));
     });
-    const callArgs = { command_id: "once", title: "t", goal: "g", scope: "s", member_id: "member-1", task_kind: "coding", env_id: "local" };
-    await dTool.execute(callArgs as never, { callId: "c1", conversationId: 1, taskId: 1 } as unknown as ToolExecutionApi, BG);
-    eq([dispatchTicket.mock.calls.length, dispatchTicket.mock.calls[0]![0]], [1, expect.objectContaining({ executeAt: undefined, repeatEverySeconds: undefined, memberId: "member-1" })]);
+    const callArgs = { command_id: "once", title: "t", goal: "g", scope: "s", task_kind: "coding", env_id: "local" };
+    const api = { callId: "c1", conversationId: 1, taskId: 1 } as unknown as ToolExecutionApi;
+    await dTool.execute({ ...callArgs, member_id: "member-1" } as never, api, BG);
+    expect(dispatchTicket).not.toHaveBeenCalled();
+    await dTool.execute(callArgs as never, api, BG);
+    eq([dispatchTicket.mock.calls.length, dispatchTicket.mock.calls[0]![0]], [1, expect.objectContaining({ executeAt: undefined, repeatEverySeconds: undefined })]);
+    expect(dispatchTicket.mock.calls[0]![0]).not.toHaveProperty("memberId");
   });
 });

@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import type { ComputerLiveStatus, ExecutionTrustMode } from "@kulo/protocol";
 import { hasForbiddenPosixPermissions, isOwnerMismatch } from "./platform-fs.js";
 
 export type MacosChromeBackgroundTaskState = "allowed" | "disallowed" | "unknown";
@@ -159,4 +162,180 @@ export async function checkMacosChromeBackgroundTasks(
     execFile("/usr/bin/sfltool", ["dumpbtm"], { encoding: "utf8", timeout: 10_000, maxBuffer: 4 * 1024 * 1024, signal },
       (err, out) => resolve(err || typeof out !== "string" ? "unknown" : parseMacosChromeBackgroundTasksStatus(out)));
   });
+}
+
+export interface LiveBrowserProbeOptions {
+  platform?: NodeJS.Platform;
+  executionMode: ExecutionTrustMode;
+  cdpPort?: number;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  probeCdp?: (port: number, signal?: AbortSignal) => Promise<{ reachable: boolean; browser?: string; pending?: boolean; denied?: boolean; unsupported?: boolean }>;
+  isChromeRunning?: (platform: NodeJS.Platform, signal?: AbortSignal) => Promise<boolean | undefined>;
+}
+
+function chromeUserDataDirs(platform: NodeJS.Platform, home: string, env: NodeJS.ProcessEnv): Array<{ browser: string; dir: string }> {
+  if (platform === "darwin") {
+    const base = path.join(home, "Library/Application Support");
+    return [
+      { browser: "Google Chrome", dir: path.join(base, "Google/Chrome") },
+      { browser: "Google Chrome Canary", dir: path.join(base, "Google/Chrome Canary") },
+      { browser: "Google Chrome Beta", dir: path.join(base, "Google/Chrome Beta") },
+      { browser: "Brave", dir: path.join(base, "BraveSoftware/Brave-Browser") },
+      { browser: "Microsoft Edge", dir: path.join(base, "Microsoft Edge") },
+      { browser: "Chromium", dir: path.join(base, "Chromium") },
+    ];
+  }
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA || path.join(home, "AppData/Local");
+    return [
+      { browser: "Google Chrome", dir: path.join(local, "Google/Chrome/User Data") },
+      { browser: "Google Chrome Canary", dir: path.join(local, "Google/Chrome SxS/User Data") },
+      { browser: "Brave", dir: path.join(local, "BraveSoftware/Brave-Browser/User Data") },
+      { browser: "Microsoft Edge", dir: path.join(local, "Microsoft/Edge/User Data") },
+      { browser: "Chromium", dir: path.join(local, "Chromium/User Data") },
+    ];
+  }
+  const cfg = env.XDG_CONFIG_HOME || path.join(home, ".config");
+  return [
+    { browser: "Google Chrome", dir: path.join(cfg, "google-chrome") },
+    { browser: "Google Chrome Beta", dir: path.join(cfg, "google-chrome-beta") },
+    { browser: "Google Chrome Unstable", dir: path.join(cfg, "google-chrome-unstable") },
+    { browser: "Chromium", dir: path.join(cfg, "chromium") },
+    { browser: "Brave", dir: path.join(cfg, "BraveSoftware/Brave-Browser") },
+  ];
+}
+
+function defaultProbeCdp(port: number, signal?: AbortSignal): Promise<{ reachable: boolean; browser?: string; pending?: boolean; denied?: boolean; unsupported?: boolean }> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve({ reachable: false });
+    let done = false;
+    const finish = (v: { reachable: boolean; browser?: string; pending?: boolean; denied?: boolean; unsupported?: boolean }) => {
+      if (done) return;
+      done = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); req.destroy(); resolve(v);
+    };
+    const onAbort = () => finish({ reachable: false });
+    const req = http.request({ host: "127.0.0.1", port, path: "/json/version", method: "GET" }, (res) => {
+      let body = "";
+      res.setEncoding("utf8").on("data", (c) => { if (body.length < 8192) body += c; }).on("end", () => {
+        if (res.statusCode === 403) return finish({ reachable: false, denied: true });
+        if (res.statusCode === 200) {
+          try {
+            const parsed = asRecord(JSON.parse(body));
+            const browser = typeof parsed?.Browser === "string" ? parsed.Browser.slice(0, 128) : undefined;
+            if (browser && /safari/i.test(browser)) return finish({ reachable: false, browser, unsupported: true });
+            return finish({ reachable: true, ...defined({ browser }) });
+          } catch { return finish({ reachable: true }); }
+        }
+        // Chrome M144+ remote debugging listens on the DevToolsActivePort WS path and may reply 404/426 on /json/version.
+        if (res.statusCode && res.statusCode < 500) return finish({ reachable: true });
+        finish({ reachable: false });
+      });
+    });
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ECONNREFUSED") return finish({ reachable: false });
+      // Fall back to a raw TCP reachability check if HTTP layer errored after connect.
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      sock.once("connect", () => { sock.destroy(); finish({ reachable: true }); });
+      sock.once("error", () => { sock.destroy(); finish({ reachable: false }); });
+    });
+    const timer = setTimeout(() => finish({ reachable: false, pending: true }), 1_200).unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.end();
+  });
+}
+
+function defaultIsChromeRunning(platform: NodeJS.Platform, signal?: AbortSignal): Promise<boolean | undefined> {
+  if (signal?.aborted) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    if (platform === "win32") {
+      execFile("tasklist", ["/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 2_000, signal }, (err, out) => {
+        if (err || typeof out !== "string") return resolve(undefined);
+        resolve(/"(?:chrome|msedge|brave)\.exe"/i.test(out));
+      });
+      return;
+    }
+    execFile("pgrep", ["-fl", platform === "darwin" ? "Google Chrome|Brave Browser|Microsoft Edge|Chromium" : "chrome|chromium|brave|msedge"],
+      { encoding: "utf8", timeout: 2_000, signal }, (err, out) => {
+        if (err && (err as { code?: unknown }).code === 1) return resolve(false);
+        if (err || typeof out !== "string") return resolve(undefined);
+        const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const userChrome = lines.some((l) => !/chrome for testing|chrome-for-testing|puppeteer|ms-playwright|agent-browser/i.test(l));
+        resolve(userChrome);
+      });
+  });
+}
+
+export function classifyLiveBrowserError(message: string, fallback?: ComputerLiveStatus): ComputerLiveStatus {
+  const checkedAt = Date.now();
+  if (/requires_trusted_mode|trusted mode/i.test(message)) return { state: "requires_trusted_mode", detail: message.slice(0, 500), checkedAt };
+  if (/waiting for.*approval|remote-debugging approval|approval.*pending/i.test(message)) return { state: "permission_pending", detail: message.slice(0, 500), checkedAt };
+  if (/permission.*denied|rejected|declined|user denied|refused.*approval/i.test(message)) return { state: "permission_denied", detail: message.slice(0, 500), checkedAt };
+  if (/eacces|eperm|operation not permitted|files.*folders/i.test(message)) return { state: "files_access_denied", detail: message.slice(0, 500), checkedAt };
+  if (/unsupported.*browser|safari|firefox.*auto-connect/i.test(message)) return { state: "unsupported_browser", detail: message.slice(0, 500), checkedAt };
+  if (/no running chrome|remote-debugging-port|devtoolsactiveport|connection refused|econnrefused/i.test(message)) {
+    return fallback && fallback.state !== "ready"
+      ? { ...fallback, detail: message.slice(0, 500), checkedAt }
+      : { state: "remote_debugging_disabled", detail: message.slice(0, 500), checkedAt };
+  }
+  return fallback ?? { state: "remote_debugging_disabled", detail: message.slice(0, 500), checkedAt };
+}
+
+export async function probeLiveBrowserStatus(opts: LiveBrowserProbeOptions): Promise<ComputerLiveStatus> {
+  const checkedAt = Date.now();
+  const platform = opts.platform ?? process.platform;
+  if (opts.executionMode !== "trusted") {
+    return { state: "requires_trusted_mode", detail: "Live browser mode requires trusted execution mode.", checkedAt };
+  }
+  if (!SUPPORTED_PLATFORMS.has(platform)) {
+    return { state: "unsupported_browser", detail: "Live browser attach is not supported on this platform.", checkedAt };
+  }
+  const probeCdp = opts.probeCdp ?? defaultProbeCdp;
+  if (opts.cdpPort !== undefined) {
+    if (!isSafePort(opts.cdpPort)) return { state: "remote_debugging_disabled", detail: "Invalid CDP port.", checkedAt };
+    const r = await probeCdp(opts.cdpPort, opts.signal);
+    if (r.unsupported) return { state: "unsupported_browser", ...defined({ browser: r.browser }), port: opts.cdpPort, checkedAt };
+    if (r.denied) return { state: "permission_denied", port: opts.cdpPort, detail: "Browser denied remote debugging access.", checkedAt };
+    if (r.pending) return { state: "permission_pending", port: opts.cdpPort, detail: "Waiting for browser remote-debugging approval.", checkedAt };
+    if (r.reachable) return { state: "ready", ...defined({ browser: r.browser }), port: opts.cdpPort, checkedAt };
+    return { state: "remote_debugging_disabled", port: opts.cdpPort, detail: `No DevTools endpoint reachable on port ${opts.cdpPort}.`, checkedAt };
+  }
+
+  let sawAccessDenied = false;
+  const dirs = chromeUserDataDirs(platform, opts.homeDir ?? os.homedir(), opts.env ?? process.env);
+  for (const { browser, dir } of dirs) {
+    const portFile = path.join(dir, "DevToolsActivePort");
+    let raw: string;
+    try { raw = fs.readFileSync(portFile, "utf8"); }
+    catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EACCES" || code === "EPERM") sawAccessDenied = true;
+      continue;
+    }
+    const port = Number.parseInt(raw.split(/\r?\n/, 1)[0]?.trim() ?? "", 10);
+    if (!isSafePort(port)) continue;
+    const r = await probeCdp(port, opts.signal);
+    if (r.unsupported) return { state: "unsupported_browser", browser: r.browser ?? browser, port, checkedAt };
+    if (r.denied) return { state: "permission_denied", browser: r.browser ?? browser, port, detail: "Chrome denied remote debugging permission.", checkedAt };
+    if (r.pending) return { state: "permission_pending", browser: r.browser ?? browser, port, detail: "Chrome is waiting for remote-debugging approval.", checkedAt };
+    if (r.reachable) return { state: "ready", browser: r.browser ?? browser, port, checkedAt };
+  }
+
+  if (sawAccessDenied) {
+    return {
+      state: "files_access_denied",
+      detail: "macOS denied reading Chrome's DevToolsActivePort (TCC Files & Folders). Grant access or pass cdp_port.",
+      checkedAt,
+    };
+  }
+  const running = await (opts.isChromeRunning ?? defaultIsChromeRunning)(platform, opts.signal);
+  if (running === true) {
+    return {
+      state: "remote_debugging_disabled",
+      detail: "Chrome is running without remote debugging. Open chrome://inspect/#remote-debugging to enable it.",
+      checkedAt,
+    };
+  }
+  return { state: "chrome_not_running", detail: "No running Chromium-based browser with remote debugging was found.", checkedAt };
 }

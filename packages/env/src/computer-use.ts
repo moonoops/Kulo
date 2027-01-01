@@ -1,19 +1,30 @@
-import fs from "node:fs";
 import path from "node:path";
 import {
-  BROWSER_L0_CAPABILITY, BROWSER_V2_CAPABILITY, COMPUTER_USE_MAX_RESULT, browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs,
-  isComputerPreviewInputEvent, isComputerUseRequest, isComputerUseResult, type BrowserBatchStep,
-  type ComputerPreviewInputEvent, type ComputerPreviewTarget, type ComputerPreviewUpdate, type ComputerUseRequest,
-  type ComputerUseResult, type DesktopSystemPermissions, type ExecutionTrustMode,
+  BROWSER_LIVE_CAPABILITY, BROWSER_V2_CAPABILITY, COMPUTER_USE_MAX_RESULT,
+  browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs, isComputerPreviewInputEvent,
+  isComputerProtectedOriginsConfig, isComputerUseRequest, isComputerUseResult,
+  type BrowserBatchStep, type BrowserProfileMode, type BrowserSnapshotMode, type BrowserSurfaceMode,
+  type ComputerLiveStatus, type ComputerPreviewInputEvent, type ComputerPreviewQuality,
+  type ComputerPreviewTarget, type ComputerPreviewUpdate, type ComputerProtectedOriginsConfig,
+  type ComputerUseRequest, type ComputerUseResult, type ComputerUserActivity,
+  type DesktopSystemPermissions, type ExecutionTrustMode,
 } from "@kulo/protocol";
 import { AgentCliError, runAgentCli, type AgentCliRunner } from "./agent-cli.js";
 import {
-  browserHandoff, runBrowserDriver, collectInputSecrets, compactBrowserSnapshotData,
-  executeBrowserBatch, extractBrowserRefs, normalizeBrowserRef, runSecondaryAutoSnapshot, scrubSecretsInString,
-} from "./computer-browser-batch.js";
+  cleanMeta, executeBrowserOpen, executeBrowserScreenshot, executeBrowserTabs,
+  extractUrlFromData, loadBrowserSessionJournal, makeBrowserSession, persistBrowserSessionJournal,
+  type BrowserSessionRecord,
+} from "./browser-actions.js";
 import {
-  allSettledOk, asRecord, buildAgentCliEnv, check, checkMacosChromeBackgroundTasks, defined, enqueueKeyed, hex,
-  extractNativeError, readNoFollowText, resolveManagedBrowserExecutable, rmTree, sha256Hex, singleFlight,
+  atRef, cleanSnapshot, collectInputSecrets, compactBrowserSnapshotData, executeBrowserBatch,
+  extractBrowserRefMeta, isStaleRefError, normalizeBrowserRef, runNativeBrowserStep,
+  runSecondaryAutoSnapshot, scrubSecretsDeep, scrubSecretsInString,
+} from "./browser-driver.js";
+import { BrowserOriginGuard, validateUploadFiles, type HostLookupFn } from "./browser-security.js";
+import {
+  allSettledOk, asRecord, buildAgentCliEnv, check, checkMacosChromeBackgroundTasks,
+  defined, enqueueKeyed, extractNativeError, probeLiveBrowserStatus,
+  resolveManagedBrowserExecutable, rmTree, sha256Hex, singleFlight,
   SUPPORTED_PLATFORMS, tmpRoot, type MacosChromeBackgroundTaskState, type ManagedBrowserExecutable,
 } from "./computer-browser-host.js";
 import { ComputerPreviewService } from "./computer-preview.js";
@@ -27,40 +38,36 @@ export interface ComputerUseServiceOptions {
   checkMacosChromeBackgroundTasks?: (signal?: AbortSignal) => Promise<MacosChromeBackgroundTaskState>;
   openSystemSettings?: (url: string, signal?: AbortSignal) => Promise<void>;
   macPermissions?: MacPermissions;
+  allowedUploadDirs?: readonly string[];
+  lookupHost?: HostLookupFn;
+  probeLiveBrowser?: (opts: { executionMode: ExecutionTrustMode; cdpPort?: number; signal?: AbortSignal }) => Promise<ComputerLiveStatus>;
 }
 
-type BrowserSession = {
-  world: string; refs: Set<string>; cleanupRequired: boolean; previewReady?: boolean; launchedOnce?: boolean; unexpectedRestarts: number;
-  usingSysChrome?: boolean; profileDir?: string; autoConnect?: boolean; profileMode?: "persistent" | "ephemeral" | "auto_connect";
-};
 type DesktopSession = { app: string; windowId?: string; refs: Set<string>; readOnlyReason?: string };
 
-// Only the owner may operate Kulo's own control surfaces. Bind this to
-// the observed application, never to a window title or a button's text.
 const OWNER_APPS = new Set(["kulo", "io.kulo.desktop", "kulo-owner-auth", "io.kulo.owner-auth"]);
+const BLOCKED_APPS = new Set(["messages", "信息", "消息", "com.apple.mobilesms", "com.apple.ichat", "mail", "邮件", "com.apple.mail"]);
 const bidiApp = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+const OUTPUT_CHARS = 48_000, DIR_ERR = "Computer-use storage must be a private directory";
+const USER_QUIESCE_MS = 1_500, USER_YIELD_MAX_MS = 5_000;
+const ensureDir = (d: string) => ensurePrivateDir(d, { errorMessage: DIR_ERR });
+
 function desktopReadOnlyReason(app: unknown) {
   if (typeof app !== "string" || !app.trim() || /[\x00-\x1f]/.test(app) || bidiApp.test(app)) {
     return "桌面快照没有标明实际应用，只能查看。";
   }
   const parts = app.trim().toLowerCase().split(/[\\/]/).filter(Boolean);
-  const owner = parts.some((name, i) => (i === parts.length - 1 || name.endsWith(".app"))
-    && OWNER_APPS.has(name.replace(/\.(app|exe)$/, "")));
+  const owner = parts.some((name, i) => (i === parts.length - 1 || name.endsWith(".app")) && OWNER_APPS.has(name.replace(/\.(app|exe)$/, "")));
   return owner ? "Kulo 和本人确认窗口只能查看。可提交变更建议，由本人核对并决定。" : undefined;
 }
 
-const BLOCKED_APPS = new Set(["messages", "信息", "消息", "com.apple.mobilesms", "com.apple.ichat", "mail", "邮件", "com.apple.mail"]);
 function isBlockedMacosDesktopApp(rawApp: string): boolean {
   const trimmed = rawApp.trim().replace(/[\\/]+$/, "");
   if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  const base = lower.split(/[\\/]/).pop() ?? "";
+  const lower = trimmed.toLowerCase(), base = lower.split(/[\\/]/).pop() ?? "";
   if (BLOCKED_APPS.has(lower) || BLOCKED_APPS.has(base) || BLOCKED_APPS.has(base.replace(/\.app$/, ""))) return true;
   return lower.split(/[\\/]/).some((seg) => seg.endsWith(".app") && BLOCKED_APPS.has(seg.slice(0, -4)));
 }
-const OUTPUT_CHARS = 48_000, DIR_ERR = "Computer-use storage must be a private directory";
-const ensureDir = (d: string) => ensurePrivateDir(d, { errorMessage: DIR_ERR });
-const onlyKeys = (r: Record<string, unknown>, allowed: readonly string[]) => Object.keys(r).every((k) => allowed.includes(k));
 
 export function computerUseConfiguration(value = process.env.KULO_COMPUTER_USE): { browserEnabled: boolean; desktopEnabled: boolean } {
   const tools = (value ?? "browser,desktop").split(",").map((s) => s.trim()).filter(Boolean);
@@ -83,16 +90,17 @@ export class ComputerUseService {
   readonly #opts: ComputerUseServiceOptions;
   readonly #plat: NodeJS.Platform;
   readonly #run: AgentCliRunner;
-  readonly #b = new Map<string, BrowserSession>();
+  readonly #guard: BrowserOriginGuard;
+  readonly #b = new Map<string, BrowserSessionRecord>();
   readonly #d = new Map<string, DesktopSession>();
   readonly #q = new Map<string, Promise<unknown>>();
   readonly #f = new Map<string, number>();
+  readonly #streamPorts = new Map<string, number>();
   readonly #ns: string;
   readonly #pv: ComputerPreviewService;
   #lc = new AbortController();
   #gen = 0;
   #closed = false;
-  #dirty = false;
   #susp?: Promise<void>;
   #rec?: Promise<void>;
   #owner?: string;
@@ -103,10 +111,11 @@ export class ComputerUseService {
     this.rootDir = ensureDir(path.resolve(opts.rootDir));
     this.#plat = opts.platform ?? process.platform;
     this.#run = opts.runner ?? runAgentCli;
+    this.#guard = new BrowserOriginGuard({ lookupHost: opts.lookupHost });
     this.#ns = sha256Hex(this.rootDir).slice(0, 20);
     writePrivateJsonAtomic(this.#p("browser.json"), {
       headed: false, autoConnect: false, noWebmcp: true, noAutoDialog: true, allowFileAccess: false,
-      idleTimeout: "12m", maxOutput: OUTPUT_CHARS, downloadPath: ensureDir(this.#p("downloads")),
+      idleTimeout: "20m", maxOutput: OUTPUT_CHARS, downloadPath: ensureDir(this.#p("downloads")),
     }, { pretty: false, fsync: false, dirErrorMessage: DIR_ERR });
     this.#pv = new ComputerPreviewService({
       rootDir: this.rootDir, runner: this.#run,
@@ -119,10 +128,15 @@ export class ComputerUseService {
         void this.#refreshBtm(false).catch(() => {});
         return this.#btm.state === "disallowed" ? "浏览器被 macOS 后台权限终止，请在「允许在后台」开启 Chrome" : undefined;
       },
+      onStreamPort: (id, port) => {
+        const prev = this.#streamPorts.get(id);
+        if (prev !== undefined && prev !== port) { this.#streamPorts.delete(id); this.#guard.removeLocalProtectedPort(prev); }
+        if (port !== undefined) { this.#streamPorts.set(id, port); this.#guard.addLocalProtectedPort(port); }
+      },
       desktopTarget: (id) => this.#d.get(id), desktopEnvironment: () => this.#env("desktop"),
       queueDesktop: (work) => { void enqueueKeyed(this.#q, "desktop", () => work().catch(() => undefined)); },
     });
-    this.#loadJournal();
+    this.#owner = loadBrowserSessionJournal(this.#p("browser-sessions.json"), this.#b);
     if (this.#b.size) void this.#recover().catch(() => {});
   }
 
@@ -130,31 +144,54 @@ export class ComputerUseService {
   #bin(): ManagedBrowserExecutable { return this.#opts.resolveBrowserExecutable?.() ?? resolveManagedBrowserExecutable({ platform: this.#plat }); }
   #enabled(tool: "browser" | "desktop"): boolean { return Boolean(tool === "browser" ? this.#opts.browserEnabled : this.#opts.desktopEnabled); }
   #mode(req: ComputerUseRequest): ExecutionTrustMode { return req.executionMode ?? this.#opts.getExecutionTrustMode?.() ?? "sandboxed"; }
-  #hasCleanup(): boolean { return [...this.#b.values()].some((s) => s.cleanupRequired); }
+  #anyDirty(): boolean { return [...this.#b.values()].some((s) => s.cleanupRequired); }
   #sysChrome(sel: ManagedBrowserExecutable): boolean {
     return this.#plat === "darwin" && (!sel.executablePath || sel.executablePath.includes("/Google Chrome.app/"));
   }
   #dropDesktop(id: string): void { this.#d.delete(id); rmTree(this.#p("desktop", "sessions", id)); }
 
+  setProtectedOrigins(config: ComputerProtectedOriginsConfig): void {
+    if (isComputerProtectedOriginsConfig(config)) this.#guard.setConfig(config);
+  }
+  addLocalProtectedPort(port: number): void { this.#guard.addLocalProtectedPort(port); }
+  removeLocalProtectedPort(port: number): void { this.#guard.removeLocalProtectedPort(port); }
+
   capabilities(): string[] {
     if (!SUPPORTED_PLATFORMS.has(this.#plat)) return [];
     const caps: string[] = [];
-    if (this.#enabled("browser")) caps.push("agent-browser", BROWSER_V2_CAPABILITY, BROWSER_L0_CAPABILITY);
+    if (this.#enabled("browser")) caps.push("agent-browser", BROWSER_V2_CAPABILITY, BROWSER_LIVE_CAPABILITY);
     if (this.#enabled("desktop")) caps.push("agent-desktop");
     return caps;
   }
 
-  subscribePreview(t: ComputerPreviewTarget, l: (u: ComputerPreviewUpdate) => void): () => void {
+  subscribePreview(t: ComputerPreviewTarget, l: (u: ComputerPreviewUpdate) => void, options?: { quality?: ComputerPreviewQuality }): () => void {
     if (this.#closed || this.#susp || !SUPPORTED_PLATFORMS.has(this.#plat) || !this.#enabled(t.tool)) {
       l({ state: "unavailable", message: "当前设备无法预览" });
       return () => {};
     }
-    return this.#pv.subscribe(t, l);
+    return this.#pv.subscribe(t, l, options);
+  }
+
+  setPreviewQuality(t: ComputerPreviewTarget, quality: ComputerPreviewQuality): void {
+    if (!this.#closed && !this.#susp) this.#pv.setQuality(t, quality);
   }
 
   sendPreviewInput(t: ComputerPreviewTarget, ev: ComputerPreviewInputEvent): boolean {
-    return !this.#closed && !this.#susp && SUPPORTED_PLATFORMS.has(this.#plat) && t.tool === "browser"
+    const sent = !this.#closed && !this.#susp && SUPPORTED_PLATFORMS.has(this.#plat) && t.tool === "browser"
       && this.#enabled("browser") && isComputerPreviewInputEvent(ev) && this.#pv.sendInput(t, ev);
+    if (sent) {
+      const s = this.#b.get(t.sessionId);
+      if (s) {
+        const now = Date.now();
+        s.userInputSeq += 1;
+        if (s.userInputsSinceReport === 0) s.userActivitySince = now;
+        s.userInputsSinceReport += 1;
+        s.lastUserInputAt = now;
+        s.refs.clear();
+        for (const w of s.userInputWaiters) w();
+      }
+    }
+    return sent;
   }
 
   async request(req: ComputerUseRequest, isActive: () => boolean = () => true, signal?: AbortSignal): Promise<ComputerUseResult> {
@@ -170,11 +207,8 @@ export class ComputerUseService {
       if (req.action !== "close" && !this.#enabled(req.tool)) return err("CAPABILITY_DISABLED", `Enable ${req.tool} in KULO_COMPUTER_USE`);
       const sig = signal ? AbortSignal.any([this.#lc.signal, signal]) : this.#lc.signal;
       try {
-        if (isB && req.action !== "status") {
-          if (this.#rec) await this.#rec.catch(() => {});
-          if (req.action !== "close" && this.#hasCleanup()) {
-            try { await this.#recover(); } catch { return err("CLEANUP_PENDING", "Close browser session first"); }
-          }
+        if (isB && req.action !== "status" && this.#rec) {
+          if ((sid && this.#b.get(sid)?.cleanupRequired) || (req.action === "open" && this.#b.size >= 4)) await this.#rec.catch(() => {});
         }
         const active = () => !this.#closed && gen === this.#gen && isActive() && !sig.aborted;
         const val = !isB && (req.action === "permissions" || req.action === "permission-guide") ? await this.#execPerms(req, active, sig)
@@ -187,48 +221,14 @@ export class ComputerUseService {
           const s = isB ? this.#b.get(sid) : this.#d.get(sid);
           s?.refs.clear();
           this.#f.set(fKey!, (this.#f.get(fKey!) ?? 0) + 1);
-          if (isB && s) { (s as BrowserSession).cleanupRequired = true; this.#dirty = true; }
+          if (isB && s) (s as BrowserSessionRecord).cleanupRequired = true;
         }
-        if (e instanceof AgentCliError) return err(e.code, e.message + (isB && sid && this.#b.has(sid) ? "; browser cleanup required" : ""));
-        return err("OPERATION_FAILED", "Operation unconfirmed");
+        return e instanceof AgentCliError ? err(e.code, e.message) : err("OPERATION_FAILED", e instanceof Error ? e.message : "Operation unconfirmed");
       }
     });
   }
 
-  #loadJournal(): void {
-    const file = this.#p("browser-sessions.json");
-    let st: fs.Stats;
-    try { st = fs.lstatSync(file); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return; throw e; }
-    check(st.isFile() && !st.isSymbolicLink(), "Managed browser journal must be a regular private file");
-    const priv = "Managed browser journal must be private", bad = "Invalid managed browser journal";
-    const val = asRecord(JSON.parse(readNoFollowText(file, 16_384, priv, priv))), list = val?.sessions;
-    check(val && onlyKeys(val, ["version", "sessions", "meta"]) && val.version === 1
-      && Array.isArray(list) && list.length <= 4 && new Set(list).size === list.length
-      && list.every((s) => typeof s === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(s)), bad);
-    const meta = val.meta !== undefined ? asRecord(val.meta) : undefined;
-    check(val.meta === undefined || meta, bad);
-    const known = new Set(list as string[]);
-    if (meta) for (const k of Object.keys(meta)) check(known.has(k), bad);
-    for (const id of list as string[]) {
-      const raw = meta?.[id], e = raw !== undefined ? asRecord(raw) : undefined;
-      check(raw === undefined || (e && onlyKeys(e, ["profileDir", "autoConnect"])
-        && (e.profileDir === undefined || (typeof e.profileDir === "string" && e.profileDir && e.profileDir.length <= 2048 && !e.profileDir.includes("\0")))
-        && (e.autoConnect === undefined || typeof e.autoConnect === "boolean")), bad);
-      const profileDir = typeof e?.profileDir === "string" ? e.profileDir : undefined;
-      const autoConnect = e?.autoConnect === true ? true : undefined;
-      const profileMode = autoConnect ? "auto_connect" : profileDir ? "persistent" : undefined;
-      this.#b.set(id, { world: "kulo-" + hex(16), refs: new Set(), cleanupRequired: true, unexpectedRestarts: 0, ...defined({ profileDir, autoConnect, profileMode }) });
-      if (profileDir && !this.#owner) this.#owner = id;
-    }
-  }
-
-  #persistJournal(): void {
-    const meta: Record<string, { profileDir?: string; autoConnect?: boolean }> = {};
-    for (const [id, s] of this.#b) if (s.profileDir || s.autoConnect) meta[id] = defined({ profileDir: s.profileDir, autoConnect: s.autoConnect || undefined });
-    const body = { version: 1, sessions: [...this.#b.keys()], ...(Object.keys(meta).length ? { meta } : {}) };
-    writePrivateJsonAtomic(this.#p("browser-sessions.json"), body, { pretty: false, dirErrorMessage: DIR_ERR });
-  }
-
+  #persistJournal(): void { persistBrowserSessionJournal(this.#p("browser-sessions.json"), this.#b); }
   #forgetBrowser(id: string): void {
     const s = this.#b.get(id);
     if (!s) return;
@@ -236,19 +236,28 @@ export class ComputerUseService {
     try { this.#persistJournal(); } catch (e) { s.cleanupRequired = true; this.#b.set(id, s); throw e; }
     if (this.#owner === id) this.#owner = undefined;
     this.#pv.close({ tool: "browser", sessionId: id });
-    this.#dirty = this.#hasCleanup();
+  }
+
+  async #resetDirtySession(id: string): Promise<void> {
+    const s = this.#b.get(id);
+    if (!s || !s.cleanupRequired) return;
+    if (s.mode === "live") { s.cleanupRequired = false; s.refs.clear(); return; }
+    try {
+      await this.#run({ tool: "agent-browser", args: [...this.#bArgs(id), "close"], cwd: this.rootDir, env: this.#env("browser"), timeoutMs: 5_000 });
+    } catch { /* best-effort teardown of errored managed daemon */ }
+    s.cleanupRequired = false; s.refs.clear(); s.launchedOnce = false; s.routesInstalled = false;
   }
 
   #recover(): Promise<void> {
     return singleFlight(() => this.#rec, (p) => { this.#rec = p; }, async () => {
       const ids = [...this.#b].filter(([, s]) => s.cleanupRequired).map(([id]) => id);
       const ok = await allSettledOk(ids.map(async (id) => {
-        if (this.#b.get(id)?.autoConnect) return this.#forgetBrowser(id);
+        if (this.#b.get(id)?.mode === "live") return this.#forgetBrowser(id);
         const raw = await this.#run({ tool: "agent-browser", args: [...this.#bArgs(id), "close"], cwd: this.rootDir, env: this.#env("browser"), timeoutMs: 5000 });
         check(!this.#native({ tool: "browser", action: "close", sessionId: id }, raw).failure, "Cleanup unconfirmed");
         this.#forgetBrowser(id);
       }));
-      if ((this.#dirty = !ok)) throw new Error("Managed browser sessions could not be closed");
+      if (!ok) throw new Error("Managed browser sessions could not be closed");
     });
   }
 
@@ -260,22 +269,22 @@ export class ComputerUseService {
       () => probe(sig).then((s) => ((this.#btm.state = s), (this.#btm.at = Date.now()), s), () => this.#btm.state));
   }
 
-  #env(tool: ComputerUseRequest["tool"]): NodeJS.ProcessEnv {
+  #env(tool: ComputerUseRequest["tool"], extra?: Record<string, string>): NodeJS.ProcessEnv {
     if (tool !== "browser") return buildAgentCliEnv({ AGENT_DESKTOP_HOME: ensureDir(this.#p("desktop")) });
     return buildAgentCliEnv({
       AGENT_BROWSER_SOCKET_DIR: ensureDir(path.join(tmpRoot(), `mab-${this.#ns.slice(0, 12)}`)),
       AGENT_BROWSER_NAMESPACE: process.platform === "win32" ? this.#ns : undefined,
-      AGENT_BROWSER_NO_VERSION_CHECK: "1", AGENT_BROWSER_DEFAULT_TIMEOUT: "20000", AGENT_BROWSER_STREAM_QUALITY: "40",
-      AGENT_BROWSER_STREAM_MAX_WIDTH: "960", AGENT_BROWSER_STREAM_MAX_HEIGHT: "640",
-      AGENT_BROWSER_EXECUTABLE_PATH: this.#bin().executablePath,
+      AGENT_BROWSER_NO_VERSION_CHECK: "1", AGENT_BROWSER_DEFAULT_TIMEOUT: "20000", AGENT_BROWSER_STREAM_QUALITY: "50",
+      AGENT_BROWSER_STREAM_MAX_WIDTH: "1280", AGENT_BROWSER_STREAM_MAX_HEIGHT: "800",
+      AGENT_BROWSER_EXECUTABLE_PATH: this.#bin().executablePath, ...extra,
     });
   }
 
-  async #call(req: ComputerUseRequest, args: string[], active: () => boolean, signal: AbortSignal, input?: string, timeoutMs = 30_000): Promise<unknown> {
+  async #call(req: ComputerUseRequest, args: string[], active: () => boolean, signal: AbortSignal, input?: string, timeoutMs = 30_000, envOverride?: Record<string, string>): Promise<unknown> {
     if (!active()) throw new AgentCliError("CLI_ABORTED", "Operation cancelled");
     const val = await this.#run({
       tool: req.tool === "browser" ? "agent-browser" : "agent-desktop",
-      args, cwd: this.rootDir, env: this.#env(req.tool), signal, timeoutMs, ...defined({ input }),
+      args, cwd: this.rootDir, env: this.#env(req.tool, envOverride), signal, timeoutMs, ...defined({ input }),
     });
     if (!active()) throw new AgentCliError("CLI_ABORTED", "Operation cancelled");
     let enc: string | undefined;
@@ -295,11 +304,15 @@ export class ComputerUseService {
     if (!n || typeof ok !== "boolean") throw new AgentCliError("CLI_INVALID_OUTPUT", "Invalid native response");
     if (!ok) {
       const e = extractNativeError(n);
-      if (req.tool === "browser" && e.code === browserHandoff.error.code) return { failure: { ...this.#err(req, e.code, e.message), ...browserHandoff } };
       const msg = "text" in req && req.text ? scrubSecretsInString(e.message, collectInputSecrets([req.text])) : e.message;
       return { failure: this.#err(req, e.code, msg) };
     }
     return { data: n.data };
+  }
+
+  #probeLive(executionMode: ExecutionTrustMode, cdpPort: number | undefined, sig?: AbortSignal): Promise<ComputerLiveStatus> {
+    if (this.#opts.probeLiveBrowser) return this.#opts.probeLiveBrowser({ executionMode, cdpPort, signal: sig });
+    return probeLiveBrowserStatus({ platform: this.#plat, executionMode, cdpPort, signal: sig });
   }
 
   async #execPerms(
@@ -338,31 +351,42 @@ export class ComputerUseService {
       checks.push({ category: "Chrome", id: "chrome.managed_executable", status: "info", message: `Isolated: ${sel.executablePath}` });
     }
     const usesSys = checks.some((i) => typeof asRecord(i)?.message === "string" && (asRecord(i)!.message as string).includes("/Google Chrome.app/"));
-    const btmBad = this.#sysChrome(sel) && (usesSys || sel.executablePath?.includes("/Google Chrome.app/"))
-      && (await this.#refreshBtm(true, sig)) === "disallowed";
+    const btmBad = this.#sysChrome(sel) && (usesSys || sel.executablePath?.includes("/Google Chrome.app/")) && (await this.#refreshBtm(true, sig)) === "disallowed";
     if (btmBad) {
       checks.push({ category: "macOS", id: "macos.chrome_background_tasks", status: "warn", message: "Google Chrome background tasks disallowed", fix: "Enable Chrome in Allow in the Background" });
       const s = asRecord(summary);
       if (s && typeof s.warn === "number") s.warn += 1;
     }
-    return this.#ok(req, {
-      configured: true, installed: true, diagnosticsPassed: rep.success, executionVerified: false,
-      cleanupPending: this.#dirty || Boolean(this.#rec),
-      ...defined({ managedExecutable: sel.executablePath, backgroundTasksDisallowed: btmBad || undefined }),
-      checks, summary,
-    });
+    const liveStatus = await this.#probeLive(this.#mode(req), undefined, sig);
+    return {
+      ...this.#ok(req, {
+        configured: true, installed: true, diagnosticsPassed: rep.success, executionVerified: false,
+        cleanupPending: this.#anyDirty() || Boolean(this.#rec), live: liveStatus,
+        ...defined({ managedExecutable: sel.executablePath, backgroundTasksDisallowed: btmBad || undefined }),
+        checks, summary,
+      }),
+      liveStatus,
+    };
   }
 
   #bArgs(id: string): string[] {
     const s = this.#b.get(id);
+    if (s?.mode === "live") {
+      return [
+        "--config", this.#p("browser.json"), "--session", id, "--json", "--idle-timeout", "30m", "--max-output", String(OUTPUT_CHARS),
+        ...(s.cdpPort ? ["--cdp", String(s.cdpPort)] : ["--auto-connect"]),
+        s.pinnedTab ? "--pin-tab" : "--no-pin-tab",
+      ];
+    }
     return [
-      "--config", this.#p("browser.json"), "--session", id, "--json", "--idle-timeout", "5m", "--max-output", String(OUTPUT_CHARS),
-      ...(s?.profileDir ? ["--profile", s.profileDir] : []), ...(s?.autoConnect ? ["--auto-connect"] : []),
+      "--config", this.#p("browser.json"), "--session", id, "--json", "--idle-timeout", "20m", "--max-output", String(OUTPUT_CHARS),
+      ...(s?.profileDir ? ["--profile", s.profileDir] : []),
+      ...(s?.sandboxed ? ["--args", "--webrtc-ip-handling-policy=disable_non_proxied_udp"] : []),
     ];
   }
 
-  async #checkRestart(s: BrowserSession, action: string, lc: Record<string, unknown> | undefined, sig: AbortSignal) {
-    if (action === "close" || !s.launchedOnce || lc?.launched !== true || lc?.reused !== false || lc?.relaunchedBrowser === true) return undefined;
+  async #checkRestart(s: BrowserSessionRecord, action: string, lc: Record<string, unknown> | undefined, sig: AbortSignal) {
+    if (action === "close" || s.mode === "live" || !s.launchedOnce || lc?.launched !== true || lc?.reused !== false || lc?.relaunchedBrowser === true) return undefined;
     s.unexpectedRestarts += 1;
     if (action !== "open") s.refs.clear();
     const btm = s.usingSysChrome ? (this.#btm.state !== "unknown" ? this.#btm.state : await this.#refreshBtm(false, sig)) : "unknown";
@@ -375,116 +399,311 @@ export class ComputerUseService {
     };
   }
 
-  #initBrowser(req: Extract<ComputerUseRequest, { tool: "browser"; action: "open" }>): BrowserSession {
-    const usingSysChrome = this.#sysChrome(this.#bin());
-    let profileDir: string | undefined, autoConnect: true | undefined, profileMode: BrowserSession["profileMode"], claimed = false;
-    if (this.#mode(req) === "trusted") {
-      if (process.env.KULO_BROWSER_AUTO_CONNECT === "1") { autoConnect = true; profileMode = "auto_connect"; }
-      else if (!this.#owner) {
-        const custom = process.env.KULO_BROWSER_PROFILE?.trim();
-        profileDir = ensureDir(custom ? path.resolve(custom) : this.#p("browser-profile"));
-        profileMode = "persistent"; this.#owner = req.sessionId; claimed = true;
-      } else profileMode = "ephemeral";
-    }
-    const s: BrowserSession = { world: "kulo-" + hex(16), refs: new Set(), cleanupRequired: false, unexpectedRestarts: 0, usingSysChrome, ...defined({ profileDir, autoConnect, profileMode }) };
+  #initBrowser(req: Extract<ComputerUseRequest, { tool: "browser"; action: "open" }>, trustMode: ExecutionTrustMode): BrowserSessionRecord {
+    const mode: BrowserSurfaceMode = req.mode ?? "managed";
+    const usingSysChrome = mode === "managed" && this.#sysChrome(this.#bin());
+    let profile: BrowserProfileMode, profileDir: string | undefined, claimed = false;
+    if (mode === "live") profile = "user";
+    else if (trustMode === "sandboxed" || req.profile === "ephemeral") profile = "ephemeral";
+    else if (!this.#owner) { profileDir = ensureDir(this.#p("browser-profile")); profile = "persistent"; this.#owner = req.sessionId; claimed = true; }
+    else profile = "ephemeral";
+    const s = makeBrowserSession({
+      mode, profile, usingSysChrome, sandboxed: mode === "managed" && trustMode === "sandboxed",
+      pinnedTab: mode === "live" && Boolean(req.url), ...defined({ profileDir, cdpPort: mode === "live" ? req.cdpPort : undefined }),
+    });
     this.#b.set(req.sessionId, s);
     try { this.#persistJournal(); } catch (e) {
       this.#b.delete(req.sessionId);
       if (claimed && this.#owner === req.sessionId) this.#owner = undefined;
       throw e;
     }
-    if (usingSysChrome && !autoConnect) void this.#refreshBtm(false).catch(() => {});
+    if (usingSysChrome) void this.#refreshBtm(false).catch(() => {});
     return s;
   }
 
+  async #softYieldForUser(s: BrowserSessionRecord, sig: AbortSignal): Promise<number> {
+    if (!s.lastUserInputAt || Date.now() - s.lastUserInputAt >= USER_QUIESCE_MS) return 0;
+    const started = Date.now(), hardEnd = started + USER_YIELD_MAX_MS;
+    while (!sig.aborted) {
+      const now = Date.now(), sinceInput = now - s.lastUserInputAt;
+      if (sinceInput >= USER_QUIESCE_MS || now >= hardEnd) break;
+      const waitMs = Math.min(USER_QUIESCE_MS - sinceInput, hardEnd - now);
+      await new Promise<void>((resolve) => {
+        const done = () => { clearTimeout(t); sig.removeEventListener("abort", done); resolve(); };
+        const t = setTimeout(done, waitMs).unref();
+        sig.addEventListener("abort", done, { once: true });
+      });
+    }
+    return Math.max(0, Date.now() - started);
+  }
+
+  #takeUserActivity(s: BrowserSessionRecord): ComputerUserActivity | undefined {
+    if (s.userInputsSinceReport <= 0) return undefined;
+    const out: ComputerUserActivity = { since: s.userActivitySince, inputs: s.userInputsSinceReport, lastAt: s.lastUserInputAt };
+    s.userInputsSinceReport = 0; s.userActivitySince = 0;
+    return out;
+  }
+
+  async #verifyActiveUrl(
+    req: Extract<ComputerUseRequest, { tool: "browser"; sessionId: string }>, s: BrowserSessionRecord,
+    trustMode: ExecutionTrustMode, candidateUrl: string | undefined, active: () => boolean, sig: AbortSignal, allowBlank = false,
+  ): Promise<{ blocked?: ComputerUseResult; url?: string; title?: string }> {
+    let url = candidateUrl, title: string | undefined;
+    if (!url) {
+      try {
+        const raw = this.#native(req, await this.#call(req, [...this.#bArgs(req.sessionId), "get", "url"], active, sig, undefined, 5_000));
+        if (!raw.failure) {
+          const d = asRecord(raw.data);
+          if (typeof d?.url === "string") url = d.url;
+          if (typeof d?.title === "string") title = d.title;
+        }
+      } catch { /* fall back to last known URL */ }
+    }
+    const effectiveUrl = url ?? s.lastUrl;
+    if (effectiveUrl) {
+      const chk = await this.#guard.checkNavigationUrl(effectiveUrl, trustMode, sig, { allowBlank });
+      if (!chk.ok) { s.refs.clear(); return { blocked: this.#err(req, chk.code, chk.message) }; }
+      if (url) s.lastUrl = url;
+    }
+    return defined({ url: cleanMeta(url, 4096), title: cleanMeta(title, 512) });
+  }
+
   async #execBrowser(req: Extract<ComputerUseRequest, { tool: "browser"; sessionId: string }>, active: () => boolean, sig: AbortSignal): Promise<ComputerUseResult> {
-    const { action, sessionId } = req;
-    let s = this.#b.get(sessionId);
+    const { action, sessionId } = req, trustMode = this.#mode(req);
+    let s = this.#b.get(sessionId), wasReset = false;
     if (action === "close") {
       if (!s) return this.#ok(req, { closed: true });
-      if (s.autoConnect) { this.#forgetBrowser(sessionId); return this.#ok(req, { closed: true, detached: true }); }
+      if (s.mode === "live") { this.#forgetBrowser(sessionId); return this.#ok(req, { closed: true, detached: true }); }
+      const raw = this.#native(req, await this.#call(req, [...this.#bArgs(sessionId), "close"], active, sig));
+      if (raw.failure) return raw.failure;
+      this.#forgetBrowser(sessionId);
+      return this.#ok(req, raw.data ?? { closed: true });
     }
-    if (action === "open" && !s) {
-      if (this.#b.size >= 4) return this.#err(req, "SESSION_LIMIT", "Close a browser session first");
-      s = this.#initBrowser(req);
+    if (s?.cleanupRequired) { await this.#resetDirtySession(sessionId); wasReset = true; }
+    if (action === "open") {
+      const targetMode: BrowserSurfaceMode = req.mode ?? s?.mode ?? "managed";
+      if (targetMode === "live" && trustMode !== "trusted") {
+        return { ...this.#err(req, "REQUIRES_TRUSTED_MODE", "Live browser mode requires trusted execution mode."), liveStatus: { state: "requires_trusted_mode", checkedAt: Date.now() } };
+      }
+      if (req.profile === "persistent" && trustMode !== "trusted") {
+        return this.#err(req, "REQUIRES_TRUSTED_MODE", "Persistent browser profile requires trusted execution mode.");
+      }
+      if (req.url) {
+        const chk = await this.#guard.checkNavigationUrl(req.url, trustMode, sig);
+        if (!chk.ok) return this.#err(req, chk.code, chk.message);
+      }
+      if (s && req.mode && req.mode !== s.mode) {
+        if (s.mode === "managed") { try { await this.#call(req, [...this.#bArgs(sessionId), "close"], active, sig, undefined, 5_000); } catch { /* ignore */ } }
+        this.#forgetBrowser(sessionId); s = undefined;
+      }
+      if (!s) {
+        if (this.#b.size >= 4) return this.#err(req, "SESSION_LIMIT", "Close a browser session first");
+        s = this.#initBrowser(req, trustMode);
+      } else if (s.mode === "live") {
+        s.pinnedTab = Boolean(req.url);
+        if (req.cdpPort !== undefined) s.cdpPort = req.cdpPort;
+      }
     }
     if (!s) return this.#err(req, "SESSION_NOT_FOUND", "Open a browser session first");
+
+    const yieldedToUserMs = await this.#softYieldForUser(s, sig);
+    const finalize = (res: ComputerUseResult, extra?: { url?: string; title?: string; liveStatus?: ComputerLiveStatus }): ComputerUseResult => ({
+      ...res,
+      ...defined({
+        userActivity: this.#takeUserActivity(s!), yieldedToUserMs: yieldedToUserMs > 0 ? yieldedToUserMs : undefined,
+        sessionReset: wasReset || res.sessionReset ? true : undefined,
+        url: extra?.url ?? res.url, title: extra?.title ?? res.title, liveStatus: extra?.liveStatus ?? res.liveStatus,
+      }),
+    });
+
     const bArgs = this.#bArgs(sessionId);
-    const drive = (steps: BrowserBatchStep[], timeoutMs: number, batch = false) => {
-      const deadline = Date.now() + timeoutMs;
-      return runBrowserDriver({
-        steps, world: s!.world, signal: sig, timeoutMs, batch, active,
-        run: (cmd, input) => this.#call(req, [...bArgs, ...cmd], active, sig, input, Math.max(1, deadline - Date.now())),
-      });
+    const runCli = (cmd: string[], opts?: { input?: string; timeoutMs?: number; signal?: AbortSignal; envOverride?: Record<string, string> }) =>
+      this.#call(req, [...bArgs, ...cmd], active, opts?.signal ?? sig, opts?.input, opts?.timeoutMs ?? 30_000, opts?.envOverride);
+    const actionCtx = {
+      rootDir: this.rootDir, guard: this.#guard, trustMode, signal: sig, runCli,
+      parseNative: (v: unknown) => this.#native(req, v), ok: (d: unknown) => this.#ok(req, d), err: (c: string, m: string) => this.#err(req, c, m),
+      probeLive: (cdpPort?: number) => this.#probeLive(trustMode, cdpPort, sig),
     };
+    const waitForNavSettle = async (ms: number) => { await runCli(["wait", "--load", "domcontentloaded"], { timeoutMs: ms, envOverride: { AGENT_BROWSER_DEFAULT_TIMEOUT: String(ms) } }); };
+    let blockedBySnap: ComputerUseResult | undefined;
+    const takeSnap = async (mode: BrowserSnapshotMode | undefined, ms: number) => {
+      const r = await runNativeBrowserStep({ action: "snapshot", ...defined({ mode }) }, { world: s!.world, signal: sig, active, refs: s!.refs, runCli }, ms);
+      if (!r.success) return { failure: this.#err(req, r.error!.code, r.error!.message) };
+      const chk = await this.#verifyActiveUrl(req, s!, trustMode, extractUrlFromData(r.data), active, sig, true);
+      if (chk.blocked) { blockedBySnap = chk.blocked; return { failure: chk.blocked }; }
+      return { data: r.data };
+    };
+    const staleRefReply = async (secrets: readonly string[], msg: string): Promise<ComputerUseResult> => {
+      s!.refs.clear();
+      const snap = await takeSnap("snapshotMode" in req ? req.snapshotMode : undefined, 10_000).catch(() => ({}));
+      if (blockedBySnap) return finalize(blockedBySnap);
+      const fresh = !("failure" in snap && snap.failure) && "data" in snap ? snap.data : undefined;
+      if (fresh) {
+        s!.refs = extractBrowserRefMeta(fresh);
+        return finalize({ ...this.#err(req, "REF_STALE", msg), data: { ...(asRecord(cleanSnapshot(fresh, secrets)) ?? {}), refStale: true } }, defined({ url: cleanMeta(extractUrlFromData(fresh), 4096) }));
+      }
+      return finalize({ ...this.#err(req, "REF_STALE", msg), observationRequired: true });
+    };
+
+    if (action === "screenshot") return finalize(await executeBrowserScreenshot(req, s, actionCtx));
     if (action === "batch") {
+      const seqAtStart = s.userInputSeq;
+      let navDirty = false;
       const res = await executeBrowserBatch({
-        request: req, sessionRefs: s.refs, platform: this.#plat,
-        runBatch: (steps, ms) => drive(steps, ms, true),
-        onLifecycle: (lc) => this.#checkRestart(s!, "batch", lc, sig),
+        request: req, sessionRefs: s.refs, platform: this.#plat, signal: sig, active, waitForNavSettle,
+        hasUserInterrupted: () => s!.userInputSeq !== seqAtStart,
+        onWaitAbortSignal: () => { const ac = new AbortController(), wake = () => ac.abort(); s!.userInputWaiters.add(wake); return { signal: ac.signal, cleanup: () => { s!.userInputWaiters.delete(wake); } }; },
+        runStep: async (step, ms, budget, stepSig) => {
+          if (navDirty && (step.action === "snapshot" || step.action === "get-text" || step.action === "read_all" || step.action === "get-url")) {
+            const chk = await this.#verifyActiveUrl(req, s!, trustMode, undefined, active, sig, true);
+            if (chk.blocked) return { success: false, error: chk.blocked.error! };
+            navDirty = false;
+          }
+          const out = await runNativeBrowserStep(step, { world: s!.world, signal: sig, active, refs: s!.refs, runCli }, ms, budget, stepSig);
+          if (out.success && (step.action === "click" || step.action === "press" || step.action === "back" || step.action === "forward")) navDirty = true;
+          if (out.success && (step.action === "snapshot" || step.action === "get-url")) {
+            const u = extractUrlFromData(out.data);
+            if (u) {
+              const chk = await this.#verifyActiveUrl(req, s!, trustMode, u, active, sig, true);
+              if (chk.blocked) return { success: false, error: chk.blocked.error! };
+              navDirty = false;
+            }
+          }
+          return out;
+        },
+        takeFreshSnapshot: takeSnap, onLifecycle: (lc) => this.#checkRestart(s!, "batch", lc, sig),
       });
-      if (res.ok || asRecord(res.data)?.steps || asRecord(res.data)?.handoffRequired) this.#pv.changed({ tool: "browser", sessionId });
-      return res;
+      this.#pv.changed({ tool: "browser", sessionId });
+      if (blockedBySnap) return finalize(blockedBySnap);
+      if (res.ok) {
+        const chk = await this.#verifyActiveUrl(req, s, trustMode, extractUrlFromData(res.data), active, sig, true);
+        return finalize(chk.blocked ?? res, chk.blocked ? undefined : chk);
+      }
+      return finalize(res);
     }
+
+    const inputSecrets = action === "fill" || action === "type" || action === "set-value" ? collectInputSecrets([req.text]) : [];
     const ref = "ref" in req ? req.ref : "rootRef" in req ? req.rootRef : undefined;
     if (ref !== undefined && !s.refs.has(normalizeBrowserRef(ref))) {
-      return { ...this.#err(req, "REF_NOT_AUTHORIZED", "Take a fresh snapshot first"), data: browserHandoff.data };
+      return staleRefReply(inputSecrets, "Target ref is stale or not in the current snapshot. Review the fresh snapshot and retry.");
     }
+    let uploadPaths: string[] | undefined;
+    if (action === "upload") {
+      const checked = validateUploadFiles(req.files, this.#p("downloads"), this.#opts.allowedUploadDirs);
+      if (!checked.ok) return finalize(this.#err(req, checked.code, checked.message));
+      uploadPaths = checked.paths;
+    }
+
     const deadlineAt = Date.now() + computerUseEnvDeadlineMs(req);
     const singleText = action === "fill" || action === "type" || action === "set-value";
-    if (action !== "get-url" && action !== "get-text" && action !== "read_all") s.refs.clear();
-    const { tool: _tool, executionMode: _mode, sessionId: _id, ...step } = req;
-    const raw = action === "open" || action === "close"
-      ? await this.#call(req, [...bArgs, action, ...(action === "open" ? [req.url] : [])], active, sig)
-      : await drive([step as BrowserBatchStep], 30_000);
-    const native = this.#native(req, raw);
-    if (native.failure) {
-      if (native.failure.error?.code === browserHandoff.error.code) {
-        s.refs.clear();
-        this.#pv.changed({ tool: "browser", sessionId });
+    if (action !== "get-url" && action !== "get-text" && action !== "read_all" && !(action === "tabs" && req.op === "list")) s.refs.clear();
+
+    let mainData: unknown, mainUrl: string | undefined, mainTitle: string | undefined;
+    if (action === "open") {
+      const opened = await executeBrowserOpen(req, s, actionCtx);
+      if (opened.failure) { if (!s.launchedOnce) this.#forgetBrowser(sessionId); return finalize(opened.failure); }
+      s.previewReady = true;
+      mainData = opened.data; mainUrl = opened.url; mainTitle = opened.title;
+    } else if (action === "tabs") {
+      const tRes = await executeBrowserTabs(req, s, actionCtx);
+      if (tRes.failure) return finalize(tRes.failure);
+      mainData = tRes.data; mainUrl = tRes.url; mainTitle = tRes.title;
+    } else if (action === "click_xy") {
+      const btn = req.button ?? "left";
+      const raw = await runCli(["batch", "--omit-command", "--bail"], { input: JSON.stringify([["mouse", "move", String(req.x), String(req.y)], ["mouse", "down", btn], ["mouse", "up", btn]]) });
+      if (Array.isArray(raw)) {
+        const bad = raw.map(asRecord).find((r) => r?.success !== true);
+        if (bad) { const e = extractNativeError(bad); return finalize(this.#err(req, e.code, e.message)); }
+        mainData = { actionAccepted: true, x: req.x, y: req.y, button: btn };
+      } else {
+        const r = this.#native(req, raw);
+        if (r.failure) return finalize(r.failure);
+        mainData = r.data ?? { actionAccepted: true };
       }
-      return native.failure;
+    } else if (action === "upload") {
+      const r = this.#native(req, await runCli(["upload", atRef(req.ref), "--", ...uploadPaths!]));
+      if (r.failure) {
+        if (isStaleRefError(r.failure.error?.code ?? "", r.failure.error?.message ?? "")) return staleRefReply([], r.failure.error?.message ?? "Upload target ref is stale.");
+        return finalize(r.failure);
+      }
+      mainData = r.data ?? { actionAccepted: true, uploaded: uploadPaths!.length };
+    } else {
+      const { tool: _t, executionMode: _m, sessionId: _s, returnSnapshot: _rs, snapshotMode: _sm, ...step } = req as Record<string, unknown>;
+      const stepRes = await runNativeBrowserStep(step as BrowserBatchStep, { world: s.world, signal: sig, active, refs: s.refs, runCli }, 30_000);
+      if (!stepRes.success) {
+        const err = stepRes.error ?? { code: "NATIVE_OPERATION_FAILED", message: "Operation failed" };
+        if (ref !== undefined && isStaleRefError(err.code, err.message)) return staleRefReply(inputSecrets, scrubSecretsInString(err.message, inputSecrets));
+        return finalize(this.#err(req, err.code, scrubSecretsInString(err.message, inputSecrets)));
+      }
+      mainData = stepRes.data; mainUrl = extractUrlFromData(mainData);
     }
-    const reset = await this.#checkRestart(s, action, asRecord(asRecord(native.data)?.lifecycle), sig);
-    if (action === "open") { s.previewReady = true; s.launchedOnce = true; }
-    if (action === "close") this.#forgetBrowser(sessionId);
-    if (action === "snapshot") s.refs = extractBrowserRefs(native.data);
-    if (action !== "close") this.#pv.changed({ tool: "browser", sessionId });
+
+    const reset = await this.#checkRestart(s, action, asRecord(asRecord(mainData)?.lifecycle), sig);
+    if (action === "open" || asRecord(asRecord(mainData)?.lifecycle)?.launched === true) s.launchedOnce = true;
+    if (action === "snapshot") s.refs = extractBrowserRefMeta(mainData);
+    this.#pv.changed({ tool: "browser", sessionId });
+
+    if (!(action === "tabs" && req.op === "list")) {
+      const preSnapChk = await this.#verifyActiveUrl(req, s, trustMode, mainUrl, active, sig, true);
+      if (preSnapChk.blocked) {
+        if (action === "open" && s.mode === "live" && !req.url && preSnapChk.blocked.error?.code === "PROTECTED_ORIGIN_BLOCKED") {
+          s.refs.clear();
+          if (mainUrl) s.lastUrl = mainUrl;
+          return finalize({
+            ...this.#ok(req, {
+              attached: true, mode: s.mode, profile: s.profile, activeTabProtected: true, observationRequired: true,
+              message: "Attached to live browser, but the currently active tab is a protected Kulo origin and cannot be read. Use tabs(op='list') to inspect other tabs or open(url=...) to navigate.",
+            }),
+            observationRequired: true,
+          });
+        }
+        return finalize(preSnapChk.blocked);
+      }
+      mainUrl = preSnapChk.url ?? mainUrl; mainTitle = mainTitle ?? preSnapChk.title;
+    }
+
     const wantsAuto = browserRequestWantsAutoSnapshot(req);
     const rawMain = action === "snapshot" || action === "read_all"
-      ? compactBrowserSnapshotData(native.data, { stripLifecycle: action === "read_all" }) : native.data;
-    const base = singleText
-      ? { actionAccepted: true, ...defined({ observationRequired: wantsAuto ? undefined : true, sessionReset: reset }) }
+      ? compactBrowserSnapshotData(mainData, { stripLifecycle: action === "read_all" }) : scrubSecretsDeep(mainData, inputSecrets);
+    const base = singleText ? { actionAccepted: true, ...defined({ observationRequired: wantsAuto ? undefined : true, sessionReset: reset }) }
       : reset && asRecord(rawMain) ? { ...asRecord(rawMain)!, sessionReset: reset } : rawMain;
-    let payload: unknown = action === "open" && s.profileMode && asRecord(base) ? { ...asRecord(base)!, profileMode: s.profileMode } : base;
+    let payload: unknown = action === "open" && asRecord(base) ? { ...asRecord(base)!, mode: s.mode, profile: s.profile } : base;
+
     if (wantsAuto && !(reset && action !== "open")) {
-      payload = await runSecondaryAutoSnapshot({
-        request: req, mainData: payload, deadlineAt, active, signal: sig,
-        runSnapshot: async (mode, ms) => this.#native(req, await drive([{ action:"snapshot", mode }], ms)),
-        onRefs: (refs) => { s!.refs = refs; },
+      const snapPayload = await runSecondaryAutoSnapshot({
+        request: req, mainData: payload, deadlineAt, active, signal: sig, waitForNavSettle, runSnapshot: takeSnap, onRefs: (refs) => { s!.refs = refs; },
       });
+      if (blockedBySnap) return finalize(blockedBySnap);
+      const postUrl = extractUrlFromData(snapPayload);
+      if (postUrl) {
+        const postChk = await this.#verifyActiveUrl(req, s, trustMode, postUrl, active, sig, true);
+        if (postChk.blocked) return finalize(postChk.blocked);
+        mainUrl = postChk.url ?? mainUrl;
+      }
+      payload = snapPayload;
     }
-    if (asRecord(payload)?.handoffRequired) {
-      s.refs.clear();
-      return { ...this.#err(req, browserHandoff.error.code, browserHandoff.error.message), ...browserHandoff };
-    }
-    return this.#ok(req, payload);
+
+    const pRec = asRecord(payload);
+    return finalize({
+      ...this.#ok(req, payload),
+      ...defined({
+        observationRequired: pRec?.observationRequired === true ? true : undefined,
+        snapshotError: typeof pRec?.snapshotError === "string" ? pRec.snapshotError : undefined,
+        sessionReset: reset ? true : undefined,
+      }),
+    }, defined({ url: cleanMeta(mainUrl, 4096), title: mainTitle }));
   }
 
   async #execDesktop(req: Extract<ComputerUseRequest, { tool: "desktop"; sessionId: string }>, active: () => boolean, sig: AbortSignal): Promise<ComputerUseResult> {
     const { action, sessionId } = req;
     if (action === "close") { this.#pv.close({ tool: "desktop", sessionId }); this.#dropDesktop(sessionId); return this.#ok(req, { closed: true }); }
-    const deny = (code: string, message: string) => {
-      this.#pv.clearDesktop(sessionId, "unavailable");
-      this.#dropDesktop(sessionId);
-      return this.#err(req, code, message);
-    };
+    const deny = (code: string, message: string) => { this.#pv.clearDesktop(sessionId, "unavailable"); this.#dropDesktop(sessionId); return this.#err(req, code, message); };
     const sandboxed = this.#mode(req) !== "trusted";
     const checkApp = (app: unknown) => {
       if (!sandboxed) return;
       if (desktopReadOnlyReason(app)) return deny("DESKTOP_ACCESS_DENIED", "未能确认可访问的目标应用。");
       if (this.#plat === "darwin" && typeof app === "string" && isBlockedMacosDesktopApp(app)) {
-        return deny("APPLICATION_CONNECTION_REQUIRED", "Use kulo_connection_use for Messages/Mail");
+        return deny("REQUIRES_TRUSTED_MODE", "Messages and Mail desktop automation requires trusted execution mode (or use kulo_connection_use).");
       }
     };
     if (bidiApp.test(req.app)) return deny("INVALID_INPUT", "Invalid bidi characters");
@@ -516,8 +735,6 @@ export class ComputerUseService {
       return native.failure;
     }
     if (isSnap) {
-      // The frontmost app can change while the driver waits. Validate the
-      // observed target before publishing any tree, refs or preview binding.
       const snapshot = asRecord(native.data);
       const observed = typeof snapshot?.app === "string" && snapshot.app.trim().toLowerCase() !== "frontmost" ? snapshot.app : undefined;
       const denied = checkApp(observed);
@@ -525,8 +742,7 @@ export class ComputerUseService {
       const readOnlyReason = sandboxed ? undefined : desktopReadOnlyReason(observed) ?? desktopReadOnlyReason(req.app);
       const id = asRecord(snapshot?.window)?.id;
       const windowId = typeof id === "string" && id.length > 0 && id.length <= 256 && !/[\x00-\x1f]/.test(id) ? id : undefined;
-      this.#d.set(sessionId, { app: req.app, ...defined({ windowId, readOnlyReason }),
-        refs: readOnlyReason ? new Set<string>() : desktopRefs(snapshot) });
+      this.#d.set(sessionId, { app: req.app, ...defined({ windowId, readOnlyReason }), refs: readOnlyReason ? new Set<string>() : desktopRefs(snapshot) });
       if (readOnlyReason) native.data = { ...snapshot, readOnly: true, reason: readOnlyReason };
     }
     this.#pv.changed({ tool: "desktop", sessionId });
@@ -540,7 +756,7 @@ export class ComputerUseService {
       for (const s of this.#b.values()) { s.cleanupRequired = true; s.refs.clear(); }
       for (const s of this.#d.values()) s.refs.clear();
       const ok = await allSettledOk([this.#recover(), ...desktopIds.map(async (id) => this.#dropDesktop(id))]);
-      if ((this.#dirty = !ok)) throw new Error("Managed browser sessions could not be closed");
+      if (!ok) throw new Error("Managed browser sessions could not be closed");
     });
   }
   async close(): Promise<void> { this.#closed = true; await this.suspend(); }

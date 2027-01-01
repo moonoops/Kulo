@@ -7,6 +7,7 @@ import { isRealUserEntry, marksPrivateHealthTurn } from "./builtin-memory-entrie
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { asRecord, compact } from "./core/validation.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
 import { publicationMemoryScopeInTx } from "./native-memory-scope.js";
 import { privateCall, privateMetadata } from "./orchestrator-tool-overflow.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
@@ -154,7 +155,7 @@ export async function reportDelegatedProgressInTx(tx: Tx, t: TicketRecord, input
   { kind: "builtin"; sourceEntryId: number; redact: Redact; reads?: readonly string[] } | { kind: "external"; proof?: ProgressEvidence },
   now = Date.now()): Promise<ProgressOutcome> {
   const m = t.memberExecution, cid = t.originConversationId, inputId = m?.sourceEntryId;
-  if (!m || !cid || !inputId || m.scope !== "private" || m.authorId !== "kulo" || !t.delegation
+  if (isInternalAssignment(t) || !m || !cid || !inputId || m.scope !== "private" || m.authorId !== "kulo" || !t.delegation
     || t.originTopicId !== "root" || t.parentTicketId || t.schedule || t.reviewTicketId || m.previewOnly
     || t.status !== "running" || t.waiting || t.cleanupPending || t.externalExecution?.interruptPending
     || t.latestReport?.state !== "progress" || !t.workerConversationId || t.latestReport.question

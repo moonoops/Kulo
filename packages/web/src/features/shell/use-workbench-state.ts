@@ -443,10 +443,22 @@ export function useWorkbenchOverlays(p: { connected: boolean; deliveryScope?: st
   useEffect(() => setSearchOpen(false), [p.deliveryScope, setSearchOpen]);
   const preview = useComputerPreview(p.previewTopicId ?? "", p.connected && !!p.previewTopicId, !!p.previewTopicId, p.deliveryScope);
   const stopPreview = useCallback((ticketId: string) => p.sendWsWithAck({ type: "ticket.stop", ticketId, reason: "手动停止" }).then(() => undefined), [p.sendWsWithAck]);
-  const previewBinding = useMemo(() => ({ state: preview.state, client: preview.client, onStop: stopPreview }), [preview.state, preview.client, stopPreview]);
+  const completeUserRequest = useCallback(
+    (surfaceId: string, topicId: string) => kuloRest.completeComputerUserRequest(surfaceId, topicId).then(() => undefined),
+    [],
+  );
+  const closeSurface = useCallback(
+    (surfaceId: string, topicId: string) => kuloRest.closeComputerSurface(surfaceId, topicId).then(() => undefined),
+    [],
+  );
+  const previewBinding = useMemo(() => ({
+    state: preview.state, client: preview.client, onStop: stopPreview,
+    onCompleteUserRequest: completeUserRequest, onCloseSurface: closeSurface,
+  }), [preview.state, preview.client, stopPreview, completeUserRequest, closeSurface]);
   return {
     searchOpen, setSearchOpen,
-    lightbox, setLightbox, closeLightbox: () => setLightbox(null), preview, stopPreview, previewBinding,
+    lightbox, setLightbox, closeLightbox: () => setLightbox(null),
+    preview, stopPreview, completeUserRequest, closeSurface, previewBinding,
   };
 }
 

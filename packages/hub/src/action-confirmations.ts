@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type {
   ActionConfirmationKind, ActionEffectState, ComputerUseTool, ExecutionTrustMode, ExternalAgentPermission,
-  InheritedBrowserSession, TicketWaitOption, UiCardInput, UiCardSnapshot, UiValues,
+  TicketWaitOption, UiCardInput, UiCardSnapshot, UiValues,
 } from "@kulo/protocol";
 import { canonicalFingerprint, cloneDoc as clone, sha256 } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -13,96 +13,11 @@ import type { TicketControlCasSnapshot } from "./ticket-review.js";
 import { UiCardsDoc, type KuloUiCards } from "./ui-cards.js";
 
 export type { ActionConfirmationKind };
-export const COMPUTER_HANDOFF_TTL_MS = 10 * 60_000;
-export const BROWSER_SESSION_TOMBSTONE_TTL_MS = 5 * 60_000;
-export const BROWSER_SESSION_TRANSFERRED_ERROR = "浏览器会话已移交后台任务，请勿继续操作旧页面。";
 export const hashConfirmationValue = (value: unknown): string => sha256(JSON.stringify(value));
 
 const clip = (text: string, max: number) => { const s = text.trim(); return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`; };
 const textEl = (text: string) => ({ type: "Text" as const, props: { text } });
 const codeEl = (fileName: string, code: string) => ({ type: "Code" as const, props: { fileName, code } });
-
-export type BrowserProfileMode = "persistent" | "ephemeral" | "auto_connect";
-export type BrowserSessionInheritRejectReason =
-  | "not_orchestrator" | "unsupported_domain" | "external_agent" | "scheduled_ticket"
-  | "not_trusted_mode" | "read_only_worker" | "no_active_session" | "env_mismatch"
-  | "auto_connect_session" | "active_handoff" | "concurrent_browser_call" | "worker_queued"
-  | "transfer_commit_race";
-export interface OrchestratorBrowserTransferCandidate {
-  topicId: string; envId: string; sessionId: string;
-  profileMode?: BrowserProfileMode; hasActiveHandoff: boolean; hasInFlightCall: boolean;
-}
-export interface ComputerBrowserTransferPort {
-  activeOrchestratorBrowserEnvId(topicId: string): string | undefined;
-  inspectOrchestratorBrowserForTransfer(topicId: string, targetEnvId?: string): OrchestratorBrowserTransferCandidate | undefined;
-  commitOrchestratorBrowserTransferToTicket(input: {
-    topicId: string; expectedSessionId: string; envId: string;
-    ticketId: string; workerConversationId?: number; runEpoch: number;
-  }): boolean;
-}
-export interface BrowserSessionTransferEligibilityInput {
-  requested: boolean; isOrchestratorCaller: boolean; executionDomain: "computer" | "android";
-  isExternalAgent: boolean; isScheduled: boolean; workerEffectiveMode: ExecutionTrustMode;
-  isReadOnly: boolean; targetEnvId: string; candidate?: OrchestratorBrowserTransferCandidate;
-  hasSameTurnBrowserCall: boolean; hasImmediateWorkerSlot: boolean;
-}
-export type BrowserSessionTransferDecision =
-  | { eligible: true; candidate: InheritedBrowserSession }
-  | { eligible: false; reason: BrowserSessionInheritRejectReason };
-
-/** Evaluates all security & liveness gates for Orchestrator -> Worker browser session transfer. */
-export function evaluateBrowserSessionTransferEligibility(i: BrowserSessionTransferEligibilityInput): BrowserSessionTransferDecision {
-  const c = i.candidate;
-  const rules: Array<[boolean, BrowserSessionInheritRejectReason]> = [
-    [!i.isOrchestratorCaller, "not_orchestrator"], [i.executionDomain !== "computer", "unsupported_domain"],
-    [i.isScheduled, "scheduled_ticket"],
-    [i.isReadOnly, "read_only_worker"], [i.workerEffectiveMode !== "trusted", "not_trusted_mode"],
-    [!c, "no_active_session"], [Boolean(c && c.envId !== i.targetEnvId), "env_mismatch"],
-    [c?.profileMode === "auto_connect", "auto_connect_session"], [Boolean(c?.hasActiveHandoff), "active_handoff"],
-    [Boolean(c?.hasInFlightCall || i.hasSameTurnBrowserCall), "concurrent_browser_call"], [!i.hasImmediateWorkerSlot, "worker_queued"],
-  ];
-  const fail = rules.find(([cond]) => cond);
-  return fail ? { eligible: false, reason: fail[1] } : { eligible: true, candidate: { envId: c!.envId, sessionId: c!.sessionId } };
-}
-export const hasImmediateWorkerSlotForNewTicket = (i: {
-  paused: boolean; maxConcurrentWorkers: number; activeHolders: readonly string[];
-  queuedRunnableAheadCount: number; writeConflictExists: boolean; targetDevicesOnline: boolean;
-}): boolean => !i.paused && i.targetDevicesOnline && !i.writeConflictExists && i.activeHolders.length + i.queuedRunnableAheadCount < i.maxConcurrentWorkers;
-
-export class TransferredBrowserSessionTombstones {
-  readonly #ttlMs: number;
-  readonly #entries = new Map<string, number>();
-  constructor(ttlMs = BROWSER_SESSION_TOMBSTONE_TTL_MS) { this.#ttlMs = ttlMs; }
-  mark(sessionId: string, now = Date.now()): void {
-    for (const [k, exp] of this.#entries) if (exp <= now) this.#entries.delete(k);
-    this.#entries.set(sessionId, now + this.#ttlMs);
-  }
-  has(sessionId: string, now = Date.now()): boolean {
-    const exp = this.#entries.get(sessionId);
-    if (exp === undefined) return false;
-    if (exp > now) return true;
-    this.#entries.delete(sessionId);
-    return false;
-  }
-  clear(): void { this.#entries.clear(); }
-}
-export const extractBrowserProfileModeFromResult = (data: unknown): BrowserProfileMode | undefined => {
-  const m = isRecord(data) ? data.profileMode : undefined;
-  return m === "persistent" || m === "ephemeral" || m === "auto_connect" ? m : undefined;
-};
-export const assistantEntryHasBrowserCall = (entry: { model?: ReadonlyArray<{ role?: string; content?: unknown }> } | undefined): boolean => {
-  const msg = entry?.model?.[0];
-  return Boolean(msg?.role === "assistant" && Array.isArray(msg.content) && msg.content.some((b) => isRecord(b) && b.type === "toolCall" && b.name === "kulo_browser"));
-};
-export const formatInheritedBrowserSessionNote = (inh: Readonly<InheritedBrowserSession> | undefined): string | undefined =>
-  inh
-    ? [
-        "<inherited_browser_session>",
-        `已从主对话继承设备 ${inh.envId} 上已打开的浏览器会话（保留当前页面与登录状态）。`,
-        "请先调用 `kulo_browser(action='get-url')` 或 `kulo_browser(action='snapshot')` 确认当前页面状态后再继续操作，无需重新登录或重新打开已登录的页面。",
-        "</inherited_browser_session>",
-      ].join("\n")
-    : undefined;
 
 export interface ConfirmButtonSpec {
   id: string; elementId?: string; logicalId?: string; label: string;
@@ -180,9 +95,6 @@ export const ticketDecisionFingerprint = (i: {
 }): string => hashConfirmationValue([
   "ticket_decision", i.ticketId, i.runEpoch, i.question, i.options.map((o) => [o.id, o.label, o.value ?? null, o.action ?? "reply"]),
 ]);
-export const computerHandoffFingerprint = (i: {
-  ticketId: string; runEpoch: number; target: ComputerUseTool; sessionId: string; reason: string;
-}): string => hashConfirmationValue(["computer_handoff", i.ticketId, i.runEpoch, i.target, i.sessionId, i.reason.trim()]);
 
 export function buildHostActionConfirmCard(i: { envName: string; summary: string; commands: readonly string[]; cwd?: string; reason?: string }) {
   const title = clip(`在 ${i.envName} 执行本机操作`, 120), description = clip(i.reason?.trim() ? `${i.summary}（${i.reason.trim()}）` : i.summary, 240);
@@ -216,71 +128,6 @@ export function buildStagedApplyConfirmCard(i: { ticketId: string; title?: strin
   if (i.sensitivePaths.length) { chips.push("chip_sensitive"); body.chip_sensitive = { type: "Chip", props: { text: `敏感路径 (${i.sensitivePaths.length})`, tone: "warning" } }; }
   if (i.conflictFiles.length || i.allowConflicts) { chips.push("chip_conflict"); body.chip_conflict = { type: "Chip", props: { text: `并发冲突 (${i.conflictFiles.length})`, tone: "danger" } }; }
   return buildConfirmCard({ title: "确认合并高风险改动", fallbackText: `确认合并 ${i.ticketId} 的敏感路径或冲突变更`, body, bodyOrder: ["tags", "files"], buttons: BINARY_BUTTONS() });
-}
-export interface ActiveComputerHandoff {
-  requestId: string; cardId?: string; ticketId: string; runEpoch: number; envId: string;
-  tool: ComputerUseTool; sessionId: string; conversationId: number; originConversationId: number;
-  reason: string; url?: string; app?: string; expiresAt: number;
-}
-export function buildComputerHandoffCard(i: {
-  target: ComputerUseTool; deviceName: string; reason: string; url?: string; app?: string;
-}): { input: UiCardInput; logicalIds: string[] } {
-  const browser = i.target === "browser";
-  const title = browser ? "需要你接管浏览器操作" : "需要你协助操作桌面应用";
-  const lines = [
-    `设备：${i.deviceName}`, ...(i.url ? [`页面：${i.url}`] : []), ...(i.app ? [`应用：${i.app}`] : []), `原因：${i.reason}`,
-    browser
-      ? "请点击任务卡中的「接管操作」或放大预览窗口直接完成登录/验证，再点击「已完成，请继续」。"
-      : `请在「${i.deviceName}」桌面完成操作后，点击「已完成，请继续」。`,
-  ];
-  return buildConfirmCard({
-    title, fallbackText: `${title}：${i.reason}`, manual: false,
-    body: { summary: textEl(lines.join("\n")) }, buttons: BINARY_BUTTONS("已完成，请继续", "跳过并停止"),
-  });
-}
-export function formatComputerHandoffResumePrompt(p: {
-  action: "done" | "cancel" | "expired"; target: ComputerUseTool; reason: string; manualInstruction?: string;
-}): string {
-  if (p.action === "done") {
-    const verify = p.target === "browser"
-      ? "你必须先调用 `kulo_browser(action='get-url')` 与 `kulo_browser(action='snapshot')` 重新读取当前真实页面和登录状态，再基于最新快照元素引用继续执行；严禁沿用接管前的旧 `@eN` 引用或未经核实直接宣称成功。"
-      : "你必须先调用 `kulo_desktop(action='snapshot')` 重新读取当前真实窗口状态，再基于最新快照继续执行；严禁沿用接管前的旧元素引用或未经核实直接宣称成功。";
-    const note = p.manualInstruction?.trim() ? `\n用户补充说明：${p.manualInstruction.trim()}` : "";
-    return `用户已完成人工接管操作（「${p.reason}」）。${note}\n${verify}`;
-  }
-  return p.action === "expired"
-    ? `人工接管等待已超过 10 分钟并自动结束（原原因：「${p.reason}」），浏览器/设备会话已释放。请不要继续等待，直接向主智能体汇报当前受阻情况。`
-    : `用户选择了跳过人工接管操作（「${p.reason}」），相关浏览器会话已关闭。请勿重复请求接管，直接按现状向主智能体汇报。`;
-}
-
-export class ActiveComputerHandoffTracker {
-  readonly #byTicket = new Map<string, ActiveComputerHandoff & { timer: ReturnType<typeof setTimeout> }>();
-  register(entry: ActiveComputerHandoff, onExpire: (expired: ActiveComputerHandoff) => void | Promise<void>): void {
-    this.clear(entry.ticketId);
-    const timer = setTimeout(() => {
-      if (this.#byTicket.get(entry.ticketId)?.requestId !== entry.requestId) return;
-      this.#byTicket.delete(entry.ticketId);
-      void Promise.resolve(onExpire(entry)).catch(() => {});
-    }, Math.max(1_000, entry.expiresAt - Date.now()));
-    timer.unref();
-    this.#byTicket.set(entry.ticketId, { ...entry, timer });
-  }
-  get(ticketId: string, target?: Pick<ActiveComputerHandoff, "tool" | "sessionId">): ActiveComputerHandoff | undefined {
-    const e = this.#byTicket.get(ticketId);
-    // A single Worker run can use the same session ID for both tools.
-    if (e && target && (target.tool !== e.tool || target.sessionId !== e.sessionId)) return;
-    return e && Date.now() < e.expiresAt ? e : undefined;
-  }
-  hasActiveHandoff(ticketId: string, sessionId?: string): boolean {
-    const e = this.get(ticketId);
-    return Boolean(e && (sessionId === undefined || e.sessionId === sessionId));
-  }
-  clear(ticketId: string): ActiveComputerHandoff | undefined {
-    const e = this.#byTicket.get(ticketId);
-    if (!e) return undefined;
-    clearTimeout(e.timer); this.#byTicket.delete(ticketId); return e;
-  }
-  closeAll(): void { for (const e of this.#byTicket.values()) clearTimeout(e.timer); this.#byTicket.clear(); }
 }
 
 export type ActionConfirmationPayload =
@@ -429,7 +276,7 @@ export class KuloActionConfirmations {
       const sk = scopeKey(params.conversationId, params.kind, params.fingerprint);
       const ex = doc.byScopeFingerprint[sk] ? findRecord(doc, doc.byScopeFingerprint[sk]!) : undefined;
       const tId = "ticketId" in params.payload ? params.payload.ticketId : undefined;
-      const isWait = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "computer_handoff" || params.kind === "host_action"));
+      const isWait = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "host_action"));
       if (ex && isPending(ex.status) && (!isWait || !params.callId || !ex.callId || ex.callId === params.callId)) return clone(ex);
       const record: PendingActionConfirmation = compact({
         id: makeId(params.conversationId, params.kind, params.fingerprint, params.callId, ex),
@@ -452,7 +299,7 @@ export class KuloActionConfirmations {
   ): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
     const existing = await this.getById(idOrCardId, ctx);
     if (!existing) throw new Error("未找到对应的待处理请求。");
-    const isWaitKind = (k: ActionConfirmationKind, tid?: string) => Boolean(tid && !tid.startsWith("chat:") && (k === "ticket_decision" || k === "computer_handoff" || k === "host_action"));
+    const isWaitKind = (k: ActionConfirmationKind, tid?: string) => Boolean(tid && !tid.startsWith("chat:") && (k === "ticket_decision" || k === "host_action"));
     const tId0 = params.ticketId ?? ("ticketId" in existing.payload ? existing.payload.ticketId : undefined);
     const tk0 = isWaitKind(existing.kind, tId0) ? (await this.#harness.snapshot(KuloStateDoc, ctx))?.tickets?.[tId0!] : undefined;
     if (existing.status === "pending" && existing.cardId) {
@@ -480,7 +327,7 @@ export class KuloActionConfirmations {
       const tId = params.ticketId ?? ("ticketId" in cur.payload ? cur.payload.ticketId : undefined);
       const isTicketWait = isWaitKind(cur.kind, tId), tk = isTicketWait ? stateDoc.tickets?.[tId!] : undefined;
       const expEpoch = params.expectedRunEpoch ?? ("runEpoch" in cur.payload && typeof cur.payload.runEpoch === "number" ? cur.payload.runEpoch : undefined);
-      const parkedOk = (cur.kind === "computer_handoff" || cur.kind === "host_action") && expEpoch !== undefined && tk?.runEpoch === expEpoch + 1 && tk.waiting?.requestId === existing.id;
+      const parkedOk = cur.kind === "host_action" && expEpoch !== undefined && tk?.runEpoch === expEpoch + 1 && tk.waiting?.requestId === existing.id;
       const epochOk = !isTicketWait || expEpoch === undefined || tk?.runEpoch === expEpoch || parkedOk;
       const callOk = !isTicketWait || !params.callId || !live?.callId || live.callId === params.callId;
       const waitOk = !isTicketWait || Boolean(tk && tk.status === "waiting" && (params.requireActiveTicketWait
@@ -581,7 +428,7 @@ export class KuloActionConfirmations {
     bindInTx?: (tx: Tx, request: PendingActionConfirmation) => Promise<void>;
   }, ctx: Context = BACKGROUND_CONTEXT): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
     const tId = params.ticketId ?? ("ticketId" in params.payload ? params.payload.ticketId : undefined);
-    const isTicketWaitKind = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "computer_handoff" || params.kind === "host_action"));
+    const isTicketWaitKind = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "host_action"));
     if (params.supersedeTicketWait && isTicketWaitKind && tId) {
       const expEpoch = params.expectedRunEpoch ?? ("runEpoch" in params.payload && typeof params.payload.runEpoch === "number" ? params.payload.runEpoch : undefined);
       let supersededCards: UiCardSnapshot[] = [];
@@ -668,7 +515,7 @@ export class KuloActionConfirmations {
       writeRecord(doc, record); doc.byScopeFingerprint[sk] = record.id;
       if (isTicketWaitKind && tId) {
         (doc.ticketCardRevisionHighWater ??= {})[tId] = Math.max(doc.ticketCardRevisionHighWater[tId] ?? 0, snapshot.revision);
-        if ((record.kind === "ticket_decision" || record.kind === "computer_handoff") && tk?.status === "waiting" && tk.waiting && !tk.waiting.requestId && !tk.waiting.cardId) {
+        if (record.kind === "ticket_decision" && tk?.status === "waiting" && tk.waiting && !tk.waiting.requestId && !tk.waiting.cardId) {
           tk.waiting.requestId = record.id; tk.waiting.cardId = snapshot.cardId;
         }
       }
@@ -793,7 +640,7 @@ export class KuloActionConfirmations {
         if (!cur || cur.status !== "ready" || cur.revision !== cas.expectedCardRevision) return undefined;
       }
       const tId = "ticketId" in r.payload ? r.payload.ticketId : undefined;
-      if (tId && !tId.startsWith("chat:") && (r.kind === "ticket_decision" || r.kind === "computer_handoff" || r.kind === "host_action")) {
+      if (tId && !tId.startsWith("chat:") && (r.kind === "ticket_decision" || r.kind === "host_action")) {
         if (!cas?.expectedWaitingRequestId || cas.expectedWaitingRequestId !== r.id) return undefined;
         const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
         if (cas.rejectedWhileNotActiveWait) {
@@ -857,6 +704,36 @@ export class KuloActionConfirmations {
       }
       return recovered;
     }, ctx);
+  }
+
+  /** Startup migration: settles any legacy pending `computer_handoff` confirmations after upgrade. */
+  async migrateLegacyComputerHandoffsOnStartup(
+    resultSummary = "已升级：浏览器可直接在预览中操作",
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<PendingActionConfirmation[]> {
+    const settledCards: UiCardSnapshot[] = [];
+    const migrated = await this.#commit(async (doc, tx) => {
+      const out: PendingActionConfirmation[] = [];
+      const openCards = new Set<string>();
+      const now = Date.now();
+      for (const r of iterRecords(doc)) {
+        if (r.payload.kind !== "computer_handoff" || !isPending(r.status) || r.executed) continue;
+        Object.assign(r, {
+          status: "approved" as const, resolvedAt: now, selectedChoiceId: "confirm",
+          executed: true, effect: "confirmed" as const,
+        });
+        if (r.cardId) openCards.add(r.cardId);
+        writeRecord(doc, r);
+        out.push(clone(r));
+      }
+      for (const cardId of openCards) {
+        const sc = await this.#uiCards.settleInTx(tx, cardId, { status: "submitted", resultSummary });
+        if (sc) settledCards.push(sc);
+      }
+      return out;
+    }, ctx);
+    for (const sc of settledCards) await this.#uiCards.notifyCardChanged(sc);
+    return migrated;
   }
 
   async settlePendingForTicket(

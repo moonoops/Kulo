@@ -18,6 +18,8 @@ import {
   type SyntheticBridgeRequest,
   type SyntheticBridgeResponse,
 } from "./ingress-client.js";
+import { MuseBlePairingManager } from "./muse-ble-manager.js";
+import { vaultRecordToMuseSdkCredentials } from "./muse-link-client.js";
 import { PersonalBridgeManager } from "./personal-bridge.js";
 import {
   connectPersonalBotFlow,
@@ -71,6 +73,7 @@ export interface ParkedRemoteSettlementInput {
 
 export interface RemoteAgentServiceOptions {
   harness: Harness;
+  stateDir?: string;
   vault?: LocalConnectionVault;
   uploads: KuloUploadStore;
   secrets: RemoteAgentSecretResolver;
@@ -104,6 +107,7 @@ export class RemoteAgentService {
   readonly oauth: PersonalBridgeOAuthManager;
   readonly chat: PersonalBotChatStore;
   readonly ingress: RemoteBridgeIngressClient;
+  readonly museBle: MuseBlePairingManager;
 
   constructor(options: RemoteAgentServiceOptions) {
     this.#o = options;
@@ -175,6 +179,23 @@ export class RemoteAgentService {
       onTaskResult: (ev) => this.#onBridgeResult(ev),
       onProviderWebhook: (ev) => this.#onProviderWebhook(ev),
     });
+    this.museBle = new MuseBlePairingManager({
+      stateDir: options.stateDir,
+      baseFetch: options.baseFetch,
+      allowPrivateNetwork: options.allowPrivateNetwork,
+      redact: (t) => options.secrets.redact(t),
+      now: options.now,
+      getAccount: (id) => this.bridge.getStoredAccount(id, BG),
+      getExistingCredentials: async (id) => {
+        const acc = await this.bridge.getStoredAccount(id, BG);
+        if (!acc?.museSdkVaultRef || !options.vault) return undefined;
+        return vaultRecordToMuseSdkCredentials(await options.vault.get(acc.museSdkVaultRef).catch(() => undefined));
+      },
+      commitPairing: async (accountId, { pairingJson, sdkToken }) => {
+        await this.bridge.upsertAccount({ accountId, agentKind: "muse", musePairingJson: pairingJson, museSdkToken: sdkToken }, BG);
+      },
+      onStatusChanged: (accountId) => options.onPersonalBotsChanged?.(accountId),
+    });
     const builtIn: RemoteAgentDriver[] = [
       geminiDeepResearchDriver,
       googleJulesDriver,
@@ -213,6 +234,7 @@ export class RemoteAgentService {
 
   async close(): Promise<void> {
     this.#deltaListeners.clear();
+    this.museBle.close();
     this.bridge.inboxWaiter.close();
     await this.ingress.close();
   }
@@ -252,9 +274,22 @@ export class RemoteAgentService {
   }
 
   async deleteBridgeAccount(accountId: string, ctx: Context = BG) {
+    this.museBle.stopPairing(accountId);
     await this.bridge.deleteAccount(accountId, ctx);
     await this.oauth.revokeAccountTokens(accountId, ctx);
     await this.chat.deleteAccount(accountId, ctx);
+  }
+
+  getMuseBlePairingStatus(accountId: string): P.MuseBlePairingStatus {
+    return this.museBle.getStatus(accountId);
+  }
+
+  startMuseBlePairing(accountId: string, opts?: { sdkToken?: string; advertisementMode?: P.MuseBleAdvertisementMode }) {
+    return this.museBle.startPairing(accountId, opts);
+  }
+
+  stopMuseBlePairing(accountId: string): P.MuseBlePairingStatus {
+    return this.museBle.stopPairing(accountId);
   }
 
   #botPorts(): PersonalBotsBridgePorts {

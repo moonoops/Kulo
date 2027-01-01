@@ -25,6 +25,7 @@ const shaStr = Re(/^[a-f0-9]{64}$/);
 const noNull = (max: number, min = 1): R.Pred => (v) => S(max, min)(v) && !(v as string).includes("\0");
 const okPosture = E("isolated_brain federated_os");
 const ALL_MCP_TOOL_NAMES = [...new Set([...P.MAIN_BRAIN_MCP_TOOL_NAMES, ...P.EXTERNAL_AGENT_MCP_TOOL_NAMES])];
+const okMainMcpTools = O(L(32, E(P.MAIN_BRAIN_MCP_TOOL_NAMES)));
 const okCapabilityHints = H({
   httpMcp: OB, nativeWebSearch: OB, imageInput: OB, audioInput: OB, nativeBrowser: OB, posture: O(okPosture),
 }, true);
@@ -41,7 +42,7 @@ const okDiff = H({
 });
 const okReportFile = H({
   originalPath: S(4096), snapshotPath: S(4096), name: OS(240), mimeType: OS(120),
-  caption: OS(500), size: I(0, 25 * 1024 * 1024), sha256: shaStr,
+  caption: OS(500), size: I(0, P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES), sha256: shaStr,
 });
 const okProposedFact = H({
   title: O(noNull(240)), content: noNull(8000), category: O(noNull(64)),
@@ -59,7 +60,7 @@ const okMainBrain = H({
   systemPromptAppend: O(noNull(64_000, 0)), agentName: Re(/^[a-zA-Z0-9_-]{1,64}$/, true),
   memberId: OId, posture: O(okPosture), warmSession: OB,
   skillBundlePaths: O(L(64, safeBundlePath)),
-  enabledMcpTools: O(L(32, E(P.MAIN_BRAIN_MCP_TOOL_NAMES))),
+  enabledMcpTools: okMainMcpTools,
   livingSummary: O(noNull(64_000, 0)),
   staticPrompt: O(noNull(64_000, 0)),
   sessionSeed: O(noNull(32_000, 0)),
@@ -77,7 +78,7 @@ export function isValidExternalContextUsage(v: unknown): v is P.ExternalAgentCon
 }
 export function isValidExternalToolRequestMessage(msg: unknown, rawBytes?: number): boolean {
   if (!isObj(msg) || (rawBytes !== undefined && rawBytes > 130_000) || !okToolBase(msg)) return false;
-  if (!O(C(256))(msg.callId)) return false;
+  if (!O(C(256))(msg.callId) || !O(P.isMcpTextBudget)(msg.inlineTextBytes)) return false;
   if (msg.scopeKind === "main") return E(P.MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) && Re(TOKEN_RE)(msg.turnToken);
   return (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
     msg.conversationId === undefined && msg.turnToken === undefined && E(P.EXTERNAL_AGENT_MCP_TOOL_NAMES)(msg.name);
@@ -112,6 +113,10 @@ const REQ_SPECS: Record<string, R.Pred> = {
   diff: req({ taskId: isSafeId, filePath: OS(4096) }),
   apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: OId, grantRevision: O(I(1)), allowConflicts: OB, expectedDigest: O(shaStr), paths: O(L(2000, noNull(4096))) }),
   inspect: runReq({ afterSequence: O(I(0)), compact: OB, ackReportIds: O(L(32, isSafeId)) }),
+  read_report_file: runReq({
+    taskId: isSafeId, runEpoch: I(1), reportId: Re(/^outbox-[a-f0-9]{20}$/),
+    fileIndex: I(0, 15), offset: I(0, P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES - 1),
+  }),
   cancel: runReq(),
   close: runReq({ discardStaged: OB }),
   steer: runReq({ prompt: noNull(256_000), attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)) }),
@@ -134,6 +139,7 @@ const REQ_SPECS: Record<string, R.Pred> = {
 };
 export const isExternalAgentRequest = (v: unknown): v is P.ExternalAgentRequest =>
   isObj(v) && typeof v.operation === "string" && Boolean(REQ_SPECS[v.operation]?.(v)) &&
+  (v.operation !== "run" || !v.mainBrain || okMainMcpTools(v.enabledMcpTools)) &&
   (v.operation !== "run" || !isObj(v.mainBrain) || v.mainBrain.memberId === undefined ||
     (v.mainBrain.posture === "isolated_brain" && v.readOnly === true && !!R.trim(v.mainBrain.staticPrompt))) &&
   (v.operation !== "answer" || Array.isArray(v.answers) && (v.cancel === true ? !v.answers.length : v.answers.length > 0)) &&
@@ -158,6 +164,9 @@ const okDetection = H({
   capabilityHints: O(okCapabilityHints),
 });
 const okRun = H({
+  mainBrainFailure: O(H({
+    receipt: E("not_submitted dispatch_rejected unconfirmed submitted"), cause: O(E("timeout disconnect")),
+  }, true)),
   workspaceEpoch: O(I(0)),
   clarifications: O(L(8, H({
     id: isSafeId, requestId: (v) => C(256)(v) || I()(v),
@@ -193,6 +202,10 @@ export function isValidExternalStreamDelta(v: unknown): v is P.ExternalAgentStre
   return okStreamDelta(v);
 }
 const okQuotaResp = H({ type: S(16), quota: isValidQuotaProbeResult }, true);
+const okReportChunk = H({
+  type: S(16), offset: I(0, P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES - 1),
+  data: S(4 * Math.ceil(P.EXTERNAL_AGENT_REPORT_FILE_CHUNK_BYTES / 3)),
+}, true);
 const okApplyResp = H({ cleanedUp: B, appliedAdded: PL, appliedModified: PL, appliedDeleted: PL });
 
 export function isExternalAgentResponse(v: unknown): v is P.ExternalAgentResponse {
@@ -207,10 +220,20 @@ export function isExternalAgentResponse(v: unknown): v is P.ExternalAgentRespons
   if (v.type === "detection") return okDetection(v.detection) &&
     (R.asObj(v.detection).accountRef === undefined || R.asObj(v.detection).kind === "codex");
   if (v.type === "quota") return okQuotaResp(v);
+  if (v.type === "report_file") {
+    if (!okReportChunk(v) || typeof v.data !== "string" || typeof v.offset !== "number") return false;
+    const bytes = Buffer.from(v.data, "base64");
+    return bytes.length > 0 && bytes.length <= P.EXTERNAL_AGENT_REPORT_FILE_CHUNK_BYTES &&
+      v.offset + bytes.length <= P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES && bytes.toString("base64") === v.data;
+  }
   if (v.type === "diff") return isObj(v.diff) && S(256_000, 0)(v.diff.diff) && OS(4096)(v.diff.filteredPath) && okDiff(v.diff);
   if (v.type === "apply") return okApplyResp(v.applied);
   if (v.type !== "run" || !okRun(v.run)) return false;
   const r = v.run as R.RpcValue;
+  if (r.mainBrainFailure !== undefined && (
+    (r.state !== "failed" && r.state !== "uncertain") ||
+    (R.asObj(r.mainBrainFailure).receipt === "dispatch_rejected" && r.kind !== "antigravity")
+  )) return false;
   if (r.clarifications !== undefined) {
     if (r.kind !== "codex" || r.state !== "waiting") return false;
     const groups = r.clarifications as P.ExternalAgentClarification[];

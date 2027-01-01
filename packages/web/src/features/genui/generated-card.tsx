@@ -273,10 +273,10 @@ function CardSession({ card, onAction, historyOnly, isConnected: online = true, 
           </div>
         )}
       </Card.Content>
-      {!readOnly && ((!done && fActs.length > 0) || (done && onAdjust)) && (
+      {!readOnly && ((!done && fActs.length > 0) || (done && onAdjust && fields.length > 0)) && (
         <Card.Footer className="flex flex-wrap items-center gap-2">
           {!done && fActs.map((a) => <Button key={a.id} variant={a.id === submitId ? "primary" : "secondary"} isDisabled={rt.actionDisabled} isPending={busy && d.pending?.actionId === a.id} onPress={() => act(a.id)}>{a.label}</Button>)}
-          {done && onAdjust && <Button variant="secondary" size="sm" onPress={() => onAdjust(cur, values)}>{t("以此调整", "Adjust from this")}</Button>}
+          {done && onAdjust && fields.length > 0 && <Button variant="secondary" size="sm" onPress={() => onAdjust(cur, values)}>{t("以此调整", "Adjust from this")}</Button>}
         </Card.Footer>
       )}
     </>

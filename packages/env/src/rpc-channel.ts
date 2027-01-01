@@ -187,6 +187,35 @@ export class PendingRpcChannel<R, M = undefined> {
   }
 }
 
+export function runDeviceRpc<Q, R>(
+  owner: { readonly closed: boolean },
+  ch: PendingRpcChannel<R, Q>, envId: string, ws: WebSocket | undefined, request: Q,
+  c: {
+    timeoutMs: number; signal?: AbortSignal; limit: number; limitError: string; abortMsg: string; timeoutMsg: string;
+    reqType: "hub.computer_request" | "hub.host_action_request" | "hub.artifact_preview_request";
+    cancelType: "hub.computer_cancel" | "hub.host_action_cancel" | "hub.artifact_preview_cancel";
+    invalidMsg: string; localRun: (active: () => boolean, sig: AbortSignal) => Promise<R>; validate: (r: unknown, q: Q) => r is R; mapLocalErr: (e: unknown) => Error;
+  },
+) {
+  return ch.open({
+    envId, ws, meta: request, timeoutMs: c.timeoutMs, signal: c.signal, limit: c.limit, limitError: c.limitError,
+    abortError: () => abortErr(c.abortMsg), timeoutError: c.timeoutMsg,
+    onError: (e) => { if (e.ws) tryCall(() => sendWsJson(e.ws, { type: c.cancelType, requestId: e.id })); },
+    dispatch: (e, isActive) => {
+      if (e.ws) return void sendWsJson(e.ws, { type: c.reqType, requestId: e.id, request });
+      const active = () => !owner.closed && isActive();
+      void Promise.resolve().then(() => (active() ? c.localRun(active, e.controller.signal) : Promise.reject(new Error(c.abortMsg)))).then(
+        (res) => {
+          if (!active()) return;
+          const ok = c.validate(res, request);
+          ch.finish(e.id, ok ? res : undefined, ok ? undefined : new Error(c.invalidMsg));
+        },
+        (err) => ch.finish(e.id, undefined, c.mapLocalErr(err)),
+      );
+    },
+  });
+}
+
 export function failRpcMap<T extends Record<string, PendingRpcChannel<any, any>>>(ch: T, msgs: Partial<Record<keyof T, ErrSpec>>, envId?: string) {
   for (const [k, m] of Object.entries(msgs)) if (m !== undefined) ch[k]?.fail(m, envId);
 }

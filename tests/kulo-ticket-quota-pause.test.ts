@@ -446,7 +446,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
       runtimeGates: { isClosed: noF, isRecovering: noF, isHandoverBarrierActive: noF,
         resumeIfNotRecovering: noop, broadcastTickets: anoop,
           recordTicketOutwardAction: anoop }, ports: {
-        watchdog: { untrack: noop }, computer: { buildTicketSessionCleanupTasks: () => [] },
+        watchdog: { untrack: noop }, computer: { onTicketEnded: () => [] },
           hostActions: { relayRequest: anoop },
             connectionsBridge: { resumeConnectionDecision: anoop },
           stagedApply: { discardTicketStagedWorkspace: async () => false },
@@ -1301,7 +1301,7 @@ async function openSchedHub(
   let fx = await mkHub({
     http, enableLocalEnv: true,
     config: { maxConcurrentWorkers: 2, roles: extCfg.roles, externalClients: extCfg.externalClients },
-    orchestrator,
+    orchestrator, worker,
   });
   const coder = await saveFixtureMember(fx.hub);
   const attach = () => installMockExternalWorker(fx.hub, {
@@ -1677,7 +1677,8 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
   it("creates from chat, defers follow-ups, repeats serially & fences delete/offline/HTTP",
     async () => {
     let [stage, execAt] = [0, 0];
-    const fChat = await openSchedHub(() => rt("完成"), (req) => {
+    const selfPrompts: string[] = [];
+    const fChat = await openSchedHub(c => { selfPrompts.push(allUserText(c)); return rt("完成"); }, (req) => {
       if (stage++ === 0)
       return tt("kulo_status", {});
       if (stage > 2)
@@ -1685,7 +1686,7 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
       const snap = JSON.parse(toolResultText(toolResults(req, "kulo_status")[0]) || "{}");
       eq(snap.time_zone, Intl.DateTimeFormat().resolvedOptions().timeZone);
       execAt = Date.parse(snap.current_time) + 900;
-      return tt("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录", member_id: fChat.coder.id,
+      return tt("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录",
         execute_at: new Date(execAt).toISOString() });});
     await sendW(fChat.hub, "整理资料", { requestId: "c-ch" });
     const created = (await fChat.tasks())[0]!;
@@ -1693,14 +1694,15 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
       waiting: { reason: "time", until: execAt } });
     await fChat.hub.steerTicket({ commandId: "add-r", ticketId: created.id,
       text: "ALSO_CHECK_REFERENCES" });
-    eq(fChat.requests, []);
+    eq([selfPrompts, fChat.requests], [[], []]);
     const before = (await fChat.snap()).tickets[created.id]!;
+    mo(before, { memberExecution: { mode: "self", memberId: "kulo" }, executionRoute: { kind: "own" } });
     await waitFor(async () => (await fChat.hub.harness.commit(
       (tx) => tx.task(before.activeTaskId as never), ctx))?.state.status === "sleeping");
     await fChat.restart();
     await fChat.waitTask((l) => l[0]?.status === "ready");
-    eq(fChat.requests.length, 1);
-    has(fChat.requests[0]?.prompt, "ALSO_CHECK_REFERENCES");
+    eq([selfPrompts.length, fChat.requests.length], [1, 0]);
+    has(selfPrompts[0], "ALSO_CHECK_REFERENCES");
 
     const gt = gate();
     let runs = 0;
@@ -1790,19 +1792,19 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     async (mode) => {const q = "是否授权？";
     const f = await openSchedHub(
       () => tt("kulo_report", { state: "blocked", summary: "授权", question: q }),
-      [() => tt("kulo_status", {}), () => tt("kulo_dispatch", { command_id: `q-${mode}`, member_id: f.coder.id,
-        title: "定时检查", goal: "检查状态", scope: "指定文件", execute_at: new Date(Date.now() + 600).toISOString(), repeat_every_seconds: 1 }),
-      "收到"],
+      "收到",
       false,
       mode === "report" ? undefined : async (run, hub) => {
         if (mode === "failed") { run.finish("failed", q); return; }
         await scriptedToExtRun(() => hub, () => tt("kulo_report", { state: "blocked", summary: "授权", question: q }))(run);
       },
     );
-    await sendW(f.hub, "让 Coder 每秒执行一次定时巡检", { requestId: "scheduled-check" });
+    const scheduled = await f.dispatch(`q-${mode}`, Date.now() + 600, 1);
     const [card] = await f.tasks();
-    expect(card).toBeDefined();
-    expect((await f.snap()).tickets[card!.id]?.agentAssignment?.source).toBe("explicit");
+    expect(card?.id).toBe(scheduled.id);
+    expect((await f.snap()).tickets[card!.id]).toMatchObject({
+      agentAssignment: { source: "manual" }, memberExecution: { memberId: f.coder.id },
+    });
     const expR = mode === "report" ? "coordinator" : "user";
     await f.waitTask((l) => l[0]?.waiting?.reason === expR);
     await waitFor(async () => (await f.hub.rootConversation.context(ctx)).entries.filter(RelE.is).length === 1);

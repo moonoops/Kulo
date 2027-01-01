@@ -405,8 +405,10 @@ export const kuloRest = {
     syncSet(rest.post<SetRes>(`${API.set}/rollback`, { toRevision, expectedGlobalRevision })),
   listIdentityFiles: g<P.IdentityList>(`${API.id}/files`),
   getPersonality: g<P.PersonalitySnapshot>(API.per),
-  resolveComputerHandoff: (id: string, action: "done" | "cancel", note?: string) =>
-    rest.post<{ ok: boolean; status: string }>(`${API.tkt}/${enc(id)}/computer-handoff`, { action, ...(note ? { note } : {}) }),
+  completeComputerUserRequest: (surfaceId: string, topicId: string) =>
+    rest.post<{ ok: boolean }>(`/api/computer-surfaces/${enc(surfaceId)}/complete-user-request`, { topicId }),
+  closeComputerSurface: (surfaceId: string, topicId: string) =>
+    rest.post<{ ok: boolean }>(`/api/computer-surfaces/${enc(surfaceId)}/close`, { topicId }),
   savePersonalitySettings: pB<P.PersonalitySettingsRequest, P.PersonalitySnapshot>(`${API.per}/settings`),
   readSoul: () => rest.get<P.IdentityRead>(`${API.soul}?lang=${lang()}`),
   readSoulPreset: (l?: KuloLanguage) => rest.get<{ content: string }>(`${API.soul}/preset?lang=${lang(l)}`),
@@ -465,6 +467,12 @@ export const kuloRest = {
   markPersonalBotRead: (accountId: string, throughMessageId: string) =>
     rest.post<{ ok: boolean; accountId: string; unreadCount?: number; lastMessageAt?: number }>(
       `/api/remote-agents/bots/${enc(accountId)}/read`, { throughMessageId }),
+  getMuseBlePairing: (accountId: string) =>
+    rest.get<P.MuseBlePairingStatus>(`/api/remote-agents/bots/${enc(accountId)}/muse-ble-pair`),
+  startMuseBlePairing: (accountId: string, body: { sdkToken?: string; advertisementMode?: P.MuseBleAdvertisementMode }) =>
+    rest.post<P.MuseBlePairingStatus>(`/api/remote-agents/bots/${enc(accountId)}/muse-ble-pair`, body),
+  stopMuseBlePairing: (accountId: string) =>
+    rest.del<P.MuseBlePairingStatus>(`/api/remote-agents/bots/${enc(accountId)}/muse-ble-pair`),
 };
 
 export const providerCatalog = new ProviderCatalogCache(() => kuloRest.listProviders());

@@ -7,7 +7,13 @@ export interface SensitiveTextInspection {
   customCredential?: CustomCredentialInspection;
   metadata: { name?: string; host?: string; port?: number; username?: string; url?: string; kind?: "ssh" | "account" | "api-key" };
 }
-export interface SensitiveTextOptions { definiteOnly?: boolean; toolArchive?: boolean }
+export interface SensitiveTextOptions {
+  definiteOnly?: boolean;
+  toolArchive?: boolean;
+  /** Mask source spans in place for paged text. A blocked scan still
+   * returns the normal refusal, never a partial inspection. */
+  preserveOffsets?: boolean;
+}
 
 interface SecretSpan { start: number; end: number; quotedRedaction?: true }
 interface JsonLiteralSpan extends SecretSpan { kind: "number" | "boolean" | "null" }
@@ -424,7 +430,7 @@ function withKnownSpans(text: string, spans: SecretSpan[], secrets: readonly str
   return true;
 }
 
-function replaceSpans(text: string, spans: SecretSpan[]): string {
+function replaceSpans(text: string, spans: SecretSpan[], preserveOffsets = false): string {
   if (!spans.length) return text;
   const sorted = spans.sort((a, b) => a.start - b.start || b.end - a.end);
   const json = /^\s*(?:\{|\[)/u.test(text) ? jsonStringBoundaries(text) : undefined;
@@ -445,7 +451,9 @@ function replaceSpans(text: string, spans: SecretSpan[]): string {
   }
   let safe = "", from = 0;
   for (const s of merged) {
-    safe += text.slice(from, s.start) + (s.quotedRedaction ? JSON.stringify(SENSITIVE_TEXT_REDACTION) : SENSITIVE_TEXT_REDACTION);
+    const mask = preserveOffsets ? "•".repeat(s.end - s.start)
+      : s.quotedRedaction ? JSON.stringify(SENSITIVE_TEXT_REDACTION) : SENSITIVE_TEXT_REDACTION;
+    safe += text.slice(from, s.start) + mask;
     from = s.end;
   }
   return safe + text.slice(from);
@@ -583,7 +591,7 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
   if (definiteOnly) {
     if (!spans.length) return { text, secrets, saveRequested: false, metadata };
     if (!withKnownSpans(text, spans, [...secrets.map((s) => s.value), ...spans.map((s) => text.slice(s.start, s.end))])) return { text: "[敏感内容已隐藏]", secrets, saveRequested: false, metadata: {} };
-    return { text: replaceSpans(text, spans), secrets, saveRequested: false, metadata };
+    return { text: replaceSpans(text, spans, options.preserveOffsets), secrets, saveRequested: false, metadata };
   }
 
   const quotedEnds = getQuotedEnds();
@@ -644,7 +652,9 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
     if (metaSpans.length) delete metadata[key];
   }
   const customCredential = genericCredential ? sanitizedCustomCredential(genericCredential, values) : undefined;
-  const safeText = customCredential ? `[凭据已隐藏]\n${customCredential.fields.map((f) => `${f.label}：${SENSITIVE_TEXT_REDACTION}`).join("\n")}` : replaceSpans(text, spans);
+  const safeText = customCredential && !options.preserveOffsets
+    ? `[凭据已隐藏]\n${customCredential.fields.map((f) => `${f.label}：${SENSITIVE_TEXT_REDACTION}`).join("\n")}`
+    : replaceSpans(text, spans, options.preserveOffsets);
   return { text: safeText, secrets, saveRequested, metadata, ...(saveRequested && customCredential ? { customCredential } : {}) };
 }
 
@@ -653,5 +663,5 @@ export function redactSensitiveText(text: string, knownSecrets: readonly string[
   const inspected = inspectSensitiveText(text, options);
   if (!knownSecrets.length || (inspected.text !== text && inspected.text.startsWith("[消息过长"))) return inspected.text;
   const spans: SecretSpan[] = [];
-  return withKnownSpans(inspected.text, spans, knownSecrets) ? replaceSpans(inspected.text, spans) : "[敏感内容已隐藏]";
+  return withKnownSpans(inspected.text, spans, knownSecrets) ? replaceSpans(inspected.text, spans, options?.preserveOffsets) : "[敏感内容已隐藏]";
 }

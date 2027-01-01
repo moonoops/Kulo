@@ -1,12 +1,14 @@
 import {
   ANDROID_MCP_SHORTCUTS, ANDROID_TOOL_CATALOG, APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS_V2,
-  APPLE_HEALTH_TIMESERIES_METRICS, BROWSER_BATCH_MAX_STEPS, BROWSER_BATCH_MAX_TEXT_BYTES,
-  BROWSER_BATCH_MAX_WAIT_MS, isAndroidAction, isAndroidArgs, isComputerUseRequest, mergeAndroidToolArgs,
-  type AndroidAction, type AndroidJsonSchema,
+  APPLE_HEALTH_TIMESERIES_METRICS, browserBatchRefError, buildComputerUseRequest, isAndroidAction, isAndroidArgs,
+  isComputerUseRequest, isHubOnlyComputerAction, KULO_BROWSER_ACTION_SPECS, KULO_DESKTOP_ACTION_SPECS,
+  mergeAndroidToolArgs, normalizeBrowserBatchStep, normalizeComputerToolArgs,
+  type AndroidAction, type AndroidJsonSchema, type KuloBrowserAction,
 } from "@kulo/protocol";
 import { CTRL_RE, FORBIDDEN, isObj } from "./external-agent-rpc.js";
 import { ordinaryArguments, type ToolContracts } from "./mcp-action-contract.js";
 import { tryJson } from "./platform-fs.js";
+import { S } from "./mcp-input-schema.js";
 
 type Args = Record<string, unknown>;
 const nonblank = (v: unknown): v is string => typeof v === "string" && !!v.trim();
@@ -19,69 +21,45 @@ function objectArgument(value: unknown): Args | undefined {
   return ordinaryArguments(parsed) ? parsed : undefined;
 }
 
-const profile = ["profile_ref"];
-const snap = [...profile, "snapshot", "snapshot_mode"];
-const browserInput = { required: ["ref", "text"], only: snap, usage: "Supply a snapshot ref like @e1 and text." };
 const browserActions = {
-  status: { only: profile, usage: "Check browser status." },
-  open: { required: ["url"], only: snap, usage: "Use a complete HTTP(S) URL without embedded credentials." },
-  snapshot: { only: [...profile, "snapshot_mode"], usage: "Optional snapshot_mode=interactive|compact. In a batch use mode." },
-  "get-url": { only: profile, usage: "Read the current URL." },
-  "get-text": { only: profile, usage: "Read page text." },
-  click: { required: ["ref"], only: snap, usage: "Use a ref like @e1 from the current snapshot." },
-  fill: browserInput, type: browserInput, "set-value": browserInput,
-  read_all: {
-    required: ["rowRole", "fields"], only: [...profile, "rootRef", "limit", "cursor"],
-    usage: 'Use rowRole=row|listitem|article and fields=[{"key":"title","value":"text"}] with unique keys. Optional rootRef, limit and returned cursor.',
-  },
-  scroll: { required: ["direction"], only: [...snap, "amount"], usage: "direction=up|down|left|right, optional amount." },
-  wait: { signature: "ref|text", only: [...profile, "ref", "text", "timeout_ms"], usage: "Use exactly one ref (@e1) or text (1–500 chars), optional timeout_ms." },
-  back: { only: snap, usage: "History back. Optional snapshot and snapshot_mode." },
-  forward: { only: snap, usage: "History forward. Optional snapshot and snapshot_mode." },
-  batch: {
-    required: ["steps"], only: snap,
-    usage: `Use 1–${BROWSER_BATCH_MAX_STEPS} steps. Total waits ≤${BROWSER_BATCH_MAX_WAIT_MS} ms, text ≤${BROWSER_BATCH_MAX_TEXT_BYTES} UTF-8 bytes.`,
-  },
-  close: { only: profile, usage: "Close the browser session." },
-  handoff: { required: ["reason"], only: ["url", "profile_ref"], usage: "Give a reason for user takeover." },
+  ...KULO_BROWSER_ACTION_SPECS,
+  wait: { ...KULO_BROWSER_ACTION_SPECS.wait, fields: { text: S(500) } },
 };
-const desktopInput = { required: ["app", "ref", "text"], only: [], usage: "Use a current desktop ref (@s1:e1) and text up to 10,000 UTF-8 bytes." };
 const desktopActions = {
-  status: { only: [], usage: "No extra fields." }, close: { only: [], usage: "Close the session without app or ref." },
-  snapshot: { required: ["app"], only: [], usage: "Supply the application name." },
-  click: { required: ["app", "ref"], only: [], usage: "Use a ref like @s1:e1 from the latest desktop snapshot." },
-  type: desktopInput, "set-value": desktopInput,
-  scroll: { required: ["app", "ref", "direction"], only: ["amount"], usage: "Use a current ref (@s1:e1) and direction=up|down|left|right." },
-  wait: { required: ["app", "text"], only: ["timeout_ms"], usage: "Use text (1–500 chars), optional timeout_ms." },
-  handoff: { required: ["reason"], only: ["app"], usage: "Give a reason for user takeover." },
+  ...KULO_DESKTOP_ACTION_SPECS,
+  wait: { ...KULO_DESKTOP_ACTION_SPECS.wait, fields: { text: S(500) } },
 };
 
 // Request shapes are defined by protocol/computer. Project the MCP field names
 // before checking them. Never create a real session or send the preview.
-function checkComputer(tool: "browser" | "desktop", args: Args) {
-  if (args.action === "handoff") return;
-  const { profile_ref, timeout_ms, snapshot, snapshot_mode, steps, ...rest } = args;
-  if (profile_ref !== undefined && !nonblank(profile_ref)) return "Supply an exact profile_ref or omit it.";
+function checkComputer(tool: "browser" | "desktop", rawArgs: Args) {
+  const args = normalizeComputerToolArgs(tool, rawArgs);
+  if (args.device !== undefined && !nonblank(args.device)) return "Supply a nonblank device id/name or omit it.";
+  if (tool === "browser" && args.session !== undefined && !nonblank(args.session)) return "Supply a nonblank session name or omit it.";
+  if (isHubOnlyComputerAction(args.action)) {
+    if (args.action === "request_user" && !nonblank(args.reason)) return "Supply a clear reason for request_user.";
+    return;
+  }
   if (typeof args.url === "string" && CTRL_RE.test(args.url)) return browserActions.open.usage;
   if (args.action === "wait" && args.text !== undefined && !nonblank(args.text)) return "Use nonblank text for wait.";
-  const req: Args = { tool, ...rest };
-  if (args.action !== "status") req.sessionId = "preview";
-  if (timeout_ms !== undefined) req.timeoutMs = timeout_ms;
-  if (snapshot !== undefined) req.returnSnapshot = snapshot;
-  if (snapshot_mode !== undefined) req[args.action === "snapshot" ? "mode" : "snapshotMode"] = snapshot_mode;
-  if (Array.isArray(steps)) {
-    if (steps.some(step => step.action === "wait" && step.text !== undefined && !nonblank(step.text))) return "Use nonblank text for wait.";
-    req.steps = steps.map(({ timeout_ms, ...step }) => timeout_ms === undefined ? step : { ...step, timeoutMs: timeout_ms });
+  if (Array.isArray(args.steps) && args.steps.some((step) => isObj(step) && step.action === "wait" && step.text !== undefined && !nonblank(step.text))) {
+    return "Use nonblank text for wait.";
   }
   if (tool === "desktop" && typeof args.text === "string" && Buffer.byteLength(args.text) > 10_000) {
     return "Desktop text exceeds 10,000 UTF-8 bytes.";
   }
-  if (isComputerUseRequest(req)) return;
-  if (args.action === "batch" && Array.isArray(req.steps)) {
-    for (const [i, step] of req.steps.entries()) {
-      if (isComputerUseRequest({ ...req, steps: [step] })) continue;
-      const action = step.action as keyof typeof browserActions;
-      if (Object.hasOwn(browserActions, action)) return `Invalid steps[${i}]. ${browserActions[action].usage}`;
+  const req = buildComputerUseRequest(tool, args, { sessionId: "preview" });
+  if (req) return req.tool === "browser" && req.action === "batch" ? browserBatchRefError(req.steps) : undefined;
+  if (tool === "browser" && args.action === "open" && args.mode !== "live" && args.url === undefined) {
+    return browserActions.open.usage;
+  }
+  if (tool === "browser" && args.action === "tabs") return browserActions.tabs.usage;
+  if (tool === "browser" && args.action === "batch" && Array.isArray(args.steps)) {
+    for (const [i, rawStep] of args.steps.entries()) {
+      const step = isObj(rawStep) ? normalizeBrowserBatchStep(rawStep) : rawStep;
+      if (isComputerUseRequest({ tool: "browser", sessionId: "preview", action: "batch", steps: [step] })) continue;
+      const action = isObj(step) && typeof step.action === "string" ? (step.action as KuloBrowserAction) : undefined;
+      if (action && Object.hasOwn(browserActions, action)) return `Invalid steps[${i}]. ${browserActions[action].usage}`;
     }
     return browserActions.batch.usage;
   }

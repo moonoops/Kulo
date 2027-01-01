@@ -141,12 +141,14 @@ type Options = {
 
 // Compare stable effects and applied policy, ignoring IDs and elapsed time allocated by each new Hub.
 function resultHash(ev: Evidence) {
-  const t = ev.ticket;
+  const t = ev.ticket, child = ev.assignment;
   return digest(JSON.stringify({
     model: ev.startup?.model, failure: ev.failure, selection: ev.selection, answer: ev.answer,
     events: ev.events?.toSorted((a, b) => a.eventIds.join().localeCompare(b.eventIds.join())),
     policy: ev.calls.filter(c => c.purpose === "sorter").map(c => c.promptHash),
     task: t && [t.mode, t.ownerId, t.origin, t.status, t.relay, t.summary, t.inputHashes, t.external, t.round, t.planVersion],
+    assignment: child && [child.mode, child.ownerId, child.origin, child.status, child.accepted, child.summary,
+      child.inputHashes, child.external, child.revision],
     files: ev.deliveries.map(f => [f.topic, f.name, f.sha256, f.bytes]), target: ev.target, history: ev.history,
   }));
 }
@@ -195,11 +197,12 @@ function execute(opts: Options, scripts: string, build: string) {
   const grades = judge(scripts, keys, runs.map(({ replay, directory }) => ({ replay, directory })));
   const rows = runs.map(({ replay, directory, ev, variant }, i) => {
     const grade = grades[i]!, { task, route } = replay;
-    const foreground = ev.calls.filter(c => c.purpose === "chat" || c.purpose === "worker").length;
+    const foreground = ev.calls.filter(c => ["chat", "worker", "coordination"].includes(c.purpose)).length;
     const row = {
       id: task.id, source: task.source, group: task.group, variant, route, model: expectedModel(route),
       inputHash: digest(JSON.stringify(task)), resultHash: resultHash(ev), directory: path.basename(directory),
       time: task.time, timezone: task.timezone, elapsedMs: ev.elapsedMs,
+      measurement: ev.measurement,
       calls: { foreground, background: ev.calls.length - foreground, judge: 0 },
       inputBytes: ev.calls.reduce((sum, c) => sum + c.inputBytes, 0), paidCost: 0,
       grade,

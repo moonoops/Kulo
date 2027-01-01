@@ -26,7 +26,7 @@ export interface HubConnectionsBridgeDeps {
   projects: Pick<KuloProjects, "get">;
   settingsAssistant: Pick<SettingsAssistant, "describeConnection">;
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "recordTicketOutwardAction">;
-  steerTicket: (params: { ticketId: string; commandId: string; text: string }, context: Context) => Promise<unknown>;
+  steerTicket: (params: { ticketId: string; commandId: string; text: string; systemFollowUp: true }, context: Context) => Promise<unknown>;
 }
 
 function bad(msg: string): never { throw new Error(msg); }
@@ -225,7 +225,7 @@ export class HubConnectionsBridge {
     }, context);
     if (decision === undefined) return;
     return this.#deps.steerTicket({
-      ticketId: ticket.id, commandId: `connection-decision:${req.id}:${decision ? "approved" : "rejected"}`,
+      ticketId: ticket.id, commandId: `connection-decision:${req.id}:${decision ? "approved" : "rejected"}`, systemFollowUp: true,
       text: decision
         ? `Connection access approved for ${req.connectionId}. Continue via kulo_connection_use; credentials remain handled by the execution layer.`
         : `Connection access denied. Continue within existing permissions or report what cannot be completed.`,

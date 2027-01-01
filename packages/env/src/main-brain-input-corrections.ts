@@ -113,10 +113,14 @@ export function localInputCorrection(
     return { code: "ambiguous_status", text: "No data was read. kulo_life needs a specific action. Use health_status for Apple Health only if requested. Home Assistant is unavailable on this tool. Otherwise skip this lookup." };
   }
   if (name === "kulo_dispatch") {
+    const { acceptance, assignment, ...rest } = args;
+    if ((acceptance !== undefined || assignment !== undefined) && validate(name, rest)) {
+      return { code: "own_handoff", text: "No task was dispatched. Omit separate acceptance and assignment. Use {} to preserve the original request and its requirements. Add context_summary only for missing background." };
+    }
     const { task, ...options } = args;
     if (!keys.every(k => k === "task" || k === "scope" || k === "target_device")
       || !validate(name, { ...options, goal: task })) return;
-    return { code: "task_instead_of_goal", text: "No task was dispatched. The required field is goal, not task. Only if authorized, retry with goal and the original scope and target_device." };
+    return { code: "task_instead_of_goal", text: "No task was dispatched. Use {} for the current request, context_summary for necessary background, goal only for non-chat triggers. Preserve scope and target_device." };
   }
   if (name === "kulo_tool_output_read") return outputReadHint(args, schema);
   if (name !== "kulo_tasks") return;
@@ -143,7 +147,7 @@ export function endpointInputCorrection(name: string, args: unknown): InputCorre
   if (isObj(args) && name === "kulo_dispatch" && Object.hasOwn(args, "workspace_dir")) {
     return { code: "dispatch_workspace_dir", text: "No action taken. Use project_id for an authorized directory. Never pass a raw path." };
   }
-  if (isObj(args) && name === "kulo_dispatch" && ["agent", "role", "model_id", "model_override", "provider_override"].some(k => Object.hasOwn(args, k))) {
-    return { code: "dispatch_model_override", text: "No action taken. Use your own configured model. Only Kulo may select a member_id from kulo_tasks(action='members'). If unavailable, explain why and stop." };
+  if (isObj(args) && name === "kulo_dispatch" && ["agent", "role", "model_id", "model_override", "provider_override", "member_id", "assignment_versions"].some(k => Object.hasOwn(args, k))) {
+    return { code: "dispatch_model_override", text: "No action taken. Only your own execution is available here. Keep any explicit user requirements. If they cannot be met, explain and stop." };
   }
 }

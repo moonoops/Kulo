@@ -14,6 +14,7 @@ import { ServiceFeedbackDoc } from "../packages/hub/src/specialist-execution.js"
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { isExternalAgentRequest } from "../packages/env/src/external-agents.js";
 import { createCodexHubFixture } from "./helpers/acp-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { allToolResultsText, collectContextTools, createHubFixture, disableQuietHours, extractSystemText, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { useTempDir, waitFor } from "./helpers/temp-env.js";
@@ -116,7 +117,8 @@ describe("specialist request scope and decisions", () => {
   }, 24_000);
 
   it("reviews an added member with the original Kulo, then waits in the originating chat for the owner's decision", async () => {
-    let coder = "", designer = "", requested = false, delegated = false;
+    let coder = "", designer = "", requested = false, launched = false;
+    const owner = assignmentWorker(() => coder, "给出报告计划申请", "已申请");
     const reviews: string[] = [];
     const { hub, scripted } = await createHubFixture({
       enableLocalEnv: true, config: { roles: {}, model: { subscriptionModels: { openai: models } } }, scripted: { models },
@@ -127,11 +129,12 @@ describe("specialist request scope and decisions", () => {
           reviews.push(lastUserText(ctx));
           return "ask";
         }
-        if (call.role === "orchestrator" && !delegated) {
-          delegated = true;
-          return toolTurn("kulo_dispatch", { command_id: "assign", member_id: coder, title: "报告计划",
+        if (call.role === "orchestrator" && !launched) {
+          launched = true;
+          return toolTurn("kulo_dispatch", { command_id: "assign", title: "报告计划",
             goal: "给出报告计划申请", scope: "申请计划", inline_wait_ms: 0 });
         }
+        if (call.role === "worker" && collectContextTools(ctx).has("kulo_work")) return owner(ctx, call);
         if (call.model.id === "member-api" && !requested) {
           requested = true;
           expect(collectContextTools(ctx)).toContain("kulo_service");

@@ -1,4 +1,16 @@
+/* Attachment chrome follows the conversation, independently of the paper. */
+:root[data-theme="light"] {
+  --kulo-file-bar: #f6ebdd; --kulo-file-edge: #d9c9b5; --kulo-file-divider: #dfcfbd;
+  --kulo-file-secondary: #605c55; --kulo-file-ink: #211e1b;
+}
+:root[data-theme="dark"] {
+  --kulo-file-bar: #383837; --kulo-file-edge: #585856; --kulo-file-divider: #535351;
+  --kulo-file-secondary: #ceccc7; --kulo-file-ink: #f5f4f1;
+}
+.kulo-chat-media:has(> .kulo-artifact-header) { border-color: var(--kulo-file-edge); }
 .kulo-artifact-header {
+  background: var(--kulo-file-bar); color: var(--kulo-file-ink);
+  --foreground: var(--kulo-file-ink); --muted: var(--kulo-file-secondary);
   display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
   column-gap: var(--kulo-space-2); padding: 5px var(--kulo-space-2) 5px var(--kulo-space-3);
   width: 100%; min-width: 0;
@@ -15,6 +27,9 @@
   .kulo-artifact-header { padding-inline: var(--kulo-space-2) var(--kulo-space-1); column-gap: var(--kulo-space-1); }
   .kulo-file-identity, .kulo-file-inspect { gap: var(--kulo-space-1); }
   .kulo-artifact-actions { gap: 0; }
+}
+@container (max-width: 290px) {
+  .kulo-file-size { display: none; }
 }
 @media (pointer: coarse) {
   .kulo-artifact-actions .button, .kulo-file-inspect { min-height: 44px; min-width: 44px; }

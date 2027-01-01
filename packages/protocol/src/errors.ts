@@ -17,6 +17,36 @@ export interface FriendlyErrorDescriptor {
   retryable: boolean; suggestModelSettings: boolean; isUserAbort: boolean;
 }
 
+// These cases describe what can be repeated safely. Rendering must never
+// promote a lost acknowledgement to a retryable gateway error.
+const recoveryCopy = {
+  main_brain_launch_timeout: ["启动超时", "请求尚未发给模型，可以重试。", "Startup timed out", "The request was not sent to the model. You can retry.", true],
+  main_brain_timeout: ["主对话超时", "执行结果还未确认，请先核对原操作，避免重复执行。", "Main chat timed out", "The result is unconfirmed. Check the original operation before repeating it.", false],
+  main_brain_launch_disconnect: ["启动时连接中断", "请求尚未发给模型。连接恢复后可以重试。", "Disconnected during startup", "The request was not sent to the model. Retry when the connection returns.", true],
+  main_brain_disconnect: ["主对话连接中断", "执行结果还未确认，请先核对原操作，避免重复执行。", "Main chat disconnected", "The result is unconfirmed. Check the original operation before repeating it.", false],
+  main_brain_dispatch_rejected: ["任务未提交", "任务参数未通过检查，后台任务没有开始。可以重试。", "Task not submitted", "The task failed input validation and did not start. You can retry.", true],
+  main_brain_dispatched: ["后台已接收任务", "请查看原任务的进度，无需再次提交。", "Task accepted", "Check the existing task for updates. No need to submit it again.", false],
+  main_brain_partial: ["已有内容送达", "请先查看已收到的内容，只补充缺少的部分，避免重复发送。", "Content already delivered", "Check what arrived and request only the missing items to avoid duplicate delivery.", false],
+  main_brain_unconfirmed: ["执行结果待确认", "还不能确认哪些操作已完成，请先核对原记录，避免重复执行。", "Result unconfirmed", "Check which operations completed before repeating the request.", false],
+} as const;
+export type MainBrainRecoveryReason = keyof typeof recoveryCopy;
+export function isMainBrainRecoveryReason(reason?: string): reason is MainBrainRecoveryReason {
+  return !!reason && Object.hasOwn(recoveryCopy, reason);
+}
+/** A newer Hub may send a receipt this client cannot interpret. A status
+ * word in its detail is not evidence that the original request never ran. */
+export function unknownMainBrainReason(reason?: string): boolean {
+  return !!reason?.startsWith("main_brain_") && !isMainBrainRecoveryReason(reason) && !resolveMainBrainErrorCopy(reason);
+}
+export function mainBrainRecoveryDescriptor(reason: MainBrainRecoveryReason, language?: string, brand?: string): FriendlyErrorDescriptor {
+  const [zh, hintZh, en, hintEn, retryable] = recoveryCopy[reason];
+  const english = language?.toLowerCase().startsWith("en");
+  return {
+    kind: "interrupted", title: [brand, english ? en : zh].filter(Boolean).join(" "), hint: english ? hintEn : hintZh,
+    retryable, suggestModelSettings: false, isUserAbort: false,
+  };
+}
+
 /** Mask API keys, bearer tokens, and key parameters from error diagnostics. */
 export const redactSecrets = (text: string): string => text
   .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-••••")
@@ -208,6 +238,13 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
   }
   if (reason === "interrupted" || reason === "restart_limit" || (reason === "aborted" && Boolean(detail))) {
     return make("interrupted", "回复生成意外中断", "运行中断或服务重启导致本轮未完成，点击「重试」即可继续生成。", true, false);
+  }
+  if (isMainBrainRecoveryReason(reason)) {
+    const desc = mainBrainRecoveryDescriptor(reason, "zh", resolveMainBrainBrandLabel(input));
+    return detail ? { ...desc, hint: redactSecrets(detail) } : desc;
+  }
+  if (unknownMainBrainReason(reason)) {
+    return mainBrainRecoveryDescriptor("main_brain_unconfirmed", "zh", resolveMainBrainBrandLabel(input));
   }
   const mainBrain = reason ? resolveMainBrainErrorCopy(reason, resolveMainBrainBrandLabel(input)) : undefined;
   if (mainBrain) {

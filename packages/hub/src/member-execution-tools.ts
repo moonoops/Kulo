@@ -3,7 +3,11 @@ import {
   defineDoc, defineExtension, defineTool, GenerationTask, hook, LiveDoc, type ConversationId, type Harness, type JsonObject,
   type ToolExecutionApi, type ToolRegistration, type Tx,
 } from "@earendil-works/pi-durable";
-import { arr, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { ARTIFACT_PREVIEW_DESCRIPTION, ARTIFACT_PREVIEW_ROOTS, isKuloMcpMultimodalResult } from "@kulo/protocol";
+import { previewTaskArtifact } from "./artifact-preview.js";
+import { canCoordinate } from "./execution-handoff.js";
+import type { ExecutionTool } from "./execution-actions.js";
 import type { EnvManager } from "@kulo/env";
 import { withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
 import type { TicketRecord, WorkerReportRecord } from "@kulo/protocol";
@@ -30,6 +34,8 @@ import { splitShellArgs } from "./worker-permission-policy.js";
 
 type Ticket = Readonly<TicketRecord>;
 type MemberExecutionOptions = {
+  protectedPaths(): readonly string[];
+  execution?: ExecutionTool;
   requests?: MemberRequests;
   harness(): Harness;
   projects(): KuloProjects;
@@ -110,7 +116,8 @@ function requiredFile(t: Ticket, raw: unknown, platform?: string) {
   const base = t.projectId ? cwd : t.scratchDir!;
   const relative = isInsideDir(path, base, file) ? path.relative(base, file) : undefined;
   const references = [file, relative, relative && t.projectId && path.join(t.workspaceDir, relative)];
-  const text = [t.title, t.goal, t.scope, t.assignment, t.acceptance, t.contextSummary].join("\n");
+  const sourced = t.executionRoute?.kind === "own" && t.executionRoute.sourceEntryIds.length;
+  const text = [t.goal, t.scope, t.assignment, t.acceptance, ...(sourced ? [] : [t.title, t.contextSummary])].join("\n");
   if (!references.some(ref => ref && (text.includes(ref) || text.includes(canonical(ref))))) return;
   return sha256Hex(file);
 }
@@ -138,6 +145,8 @@ function joinedOriginals(t: Ticket, command: string, platform?: string) {
 export function memberToolNames(t: Ticket, sandboxed: boolean, surface?: MemberExecutionOptions["computerSurface"]) {
   const m = t.memberExecution;
   const allowed = new Set(["kulo_report"]);
+  if (t.executionRoute?.version === 1 && m && !m.previewOnly && !t.schedule) allowed.add(t.executionRoute.kind === "own" ? "kulo_context" : "kulo_context_recall");
+  if (canCoordinate(t)) allowed.add("kulo_work");
   if (m?.previewOnly) {
     if (t.projectId) allowed.add("read");
     return allowed;
@@ -151,6 +160,7 @@ export function memberToolNames(t: Ticket, sandboxed: boolean, surface?: MemberE
   // Built-in runs must have a matching frozen sandbox grant for this epoch.
   if (surface && sandboxed && !t.externalExecution && hasExecutionGrant(t)) {
     const runtime = { ...surface(t), hasScratch: !!t.scratchDir };
+    if (t.executionRoute?.version === 1 && !t.readOnly && isToolSurfaceAllowed("kulo_artifact", runtime)) allowed.add("kulo_artifact");
     for (const name of executionToolNames) {
       if (isToolSurfaceAllowed(name, runtime)) allowed.add(name);
     }
@@ -198,10 +208,10 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
       if (name === "kulo_publish_asset" && pending.runEpoch === t.runEpoch && pending.missing?.length) throw new Error(missingMaterials);
       const mode = state.ticketExecutionModes?.[t.id];
       const allowed = memberToolNames(t, mode?.runEpoch === t.runEpoch && mode.mode === "sandboxed",
-        executionToolNames.has(name) ? opts.computerSurface : undefined);
+        executionToolNames.has(name) || name === "kulo_artifact" ? opts.computerSurface : undefined);
       if (t.latestReport && t.latestReport.state !== "progress") throw new MemberExpired();
       if (!allowed.has(name)) {
-        if (executionToolNames.has(name)) throw new Error("当前任务或目标设备已不再提供此工具。");
+        if (executionToolNames.has(name) || name === "kulo_artifact") throw new Error("当前任务或目标设备已不再提供此工具。");
         throw new MemberExpired();
       }
       return cloneDurable(t);
@@ -360,12 +370,87 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
     }),
   });
 
+  async function acceptsImages(api: ToolExecutionApi, ctx: Context) {
+    const agent = await api.agent(ctx);
+    const model = agent.model && api.models.getModel(agent.model.provider, agent.model.modelId);
+    return !!model?.input.includes("image");
+  }
+  const artifact = defineTool({
+    name: "kulo_artifact", deferred: true, replay: "unsafe",
+    description: ARTIFACT_PREVIEW_DESCRIPTION + " No clicks or publication.",
+    parameters: toolObj({
+      action: strEnum(["preview"]), path: str({ minLength: 1, maxLength: 4096 }), root: opt(strEnum(ARTIFACT_PREVIEW_ROOTS)),
+      widths: opt(arr(int({ minimum: 240, maximum: 1920 }), { minItems: 1, maxItems: 3 })), motion: opt(bool()),
+    }),
+    execute: async (a, api, ctx) => {
+      try {
+        if (!api.env) return toolErrorResult("当前执行环境不支持文件预览。");
+        const current = async () => {
+          const t = await check(api, ctx, "kulo_artifact");
+          await assertTicketProjectAuthorized(opts.projects(), opts.envManager, t, ctx, { checkRevision: true });
+          return t;
+        };
+        const result = await previewTaskArtifact({
+          current, ticket: await current(), env: api.env, manager: opts.envManager, ctx,
+          protectedPaths: opts.protectedPaths(), uploads: opts.uploads, images: await acceptsImages(api, ctx),
+        }, a);
+        return isKuloMcpMultimodalResult(result)
+          ? { output: [{ type: "text" as const, text: JSON.stringify(result.data) }, ...result.images] }
+          : textToolResult(JSON.stringify(result));
+      } catch (err) { ctx.abortSignal?.throwIfAborted(); return rejected(err); }
+    },
+  });
+  async function runExecution(name: string, args: Record<string, unknown>, api: ToolExecutionApi, ctx: Context) {
+    try {
+      const ticket = await check(api, ctx, name);
+      if (!opts.execution) throw new MemberExpired();
+      const result = await opts.execution(ticket, name, args, api.callId, ctx);
+      if (isKuloMcpMultimodalResult(result)) {
+        if (!await acceptsImages(api, ctx)) return textToolResult(JSON.stringify({
+          ...asRecord(result.data), contentProvided: false, imageWidths: undefined, note: "本次模型无法审阅图像，尚未视觉核验。",
+        }));
+        return { output: [{ type: "text" as const, text: JSON.stringify(result.data) }, ...result.images] };
+      }
+      const wait = name === "kulo_work" && args.action === "wait" && asRecord(result)?.waiting === true;
+      return textToolResult(JSON.stringify(result), wait ? { control: { terminate: true } } : {});
+    } catch (err) { return rejected(err); }
+  }
+  const work = defineTool({
+    name: "kulo_work", replay: "safe",
+    description: "Coordinate this task. members; delegate(member_id,goal); wait to suspend; status; inspect(task_id); accept or revise(task_id,feedback) after inspection.",
+    parameters: toolObj({
+      action: strEnum(["members","delegate","status","inspect","accept","revise","wait"]),
+      task_id: optStr(), member_id: optStr(), goal: opt(str({minLength:1,maxLength:16000})),
+      scope: opt(str({maxLength:4000})), acceptance: opt(str({maxLength:4000})), context_summary: opt(str({maxLength:16000})),
+      read_only: opt(bool()), attachments: opt(arr(str(), { maxItems: 16 })),
+      assignment_versions: opt(arr(int({minimum:1}), {maxItems:64})), feedback: opt(str({maxLength:4000})),
+      asset_id: optStr(), offset: opt(int({minimum:0})), limit: opt(int({minimum:1,maximum:24000})),
+    }),
+    execute: (a,api,ctx) => runExecution("kulo_work", a, api, ctx),
+  });
+  const recall = defineTool({
+    name: "kulo_context_recall", replay: "safe",
+    description: "Look up authorized work preferences within this assignment.",
+    parameters: toolObj({ query: str({ minLength: 1, maxLength: 1024 }) }),
+    execute: (a,api,ctx) => runExecution("kulo_context_recall", a, api, ctx),
+  });
+  const context = defineTool({
+    name: "kulo_context", replay: "safe",
+    description: "Read authorized work memory with recall(query). Own tasks may also use history_search(query), history_read(ref,offset?,limit?).",
+    parameters: toolObj({
+      action: strEnum(["recall","history_search","history_read"]),
+      query: opt(str({maxLength:1024})), ref: opt(str({maxLength:128})), offset: opt(int({minimum:0})), limit: opt(int({minimum:1,maximum:6000})),
+    }),
+    execute: (a,api,ctx) => runExecution("kulo_context", a, api, ctx),
+  });
   const report = defineTool({
     name: "kulo_report", replay: "safe",
-    description: "Report this task's evidence. Use progress for a material milestone, blocked with one question when input is needed, failed for unresolved errors, ready after checking results. Only ready may include files for the original recipient to review. A final report ends this turn.",
+    description: "Report a milestone with progress and continue. Use blocked with one question for missing input, failed for unresolved errors, ready after checking results. Only ready may submit files. Submission does not publish to chat. A final report ends this turn.",
     parameters: toolObj({
-      state: strEnum(["progress", "blocked", "failed", "ready"]), summary: reqStr("Concise factual result in the user's language."),
-      question: optStr("Required for blocked."), deliverable: optStr("Evidence, checks, limits. For progress, quote a complete sentence from a verified read in both summary and deliverable."),
+      state: strEnum(["progress", "blocked", "failed", "ready"]),
+      summary: reqStr("In the user's language, include key results and figures, checks run, untested scope, blockers and open decisions."),
+      question: optStr("Required for blocked."),
+      deliverable: optStr("Optional when files and summary suffice. Preserve separate requested text, usage, sources and evidence. For progress, quote a complete sentence from a verified read in both summary and deliverable."),
       files: opt(arr(obj({ path: str({ minLength: 1, maxLength: 4096 }), name: optStr() }), { maxItems: 16 })),
     }),
     execute: async (a, api, ctx) => {
@@ -396,7 +481,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           if (a.state === "progress") {
             cur.latestReport = result;
             cur.updatedAt = api.now();
-            if (!await publishMemberUpdate(tx, cur) && input.entry && !pending.missing?.length) {
+            if (cur.executionRoute?.kind !== "assignment" && !await publishMemberUpdate(tx, cur) && input.entry && !pending.missing?.length) {
               await reportDelegatedProgressInTx(tx, cur, {
                 kind: "builtin", sourceEntryId: Number(input.entry), redact: opts.redact,
                 reads: pending.runEpoch === cur.runEpoch ? pending.progressReads : undefined,
@@ -408,8 +493,11 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           }
         }, ctx);
         if (a.state === "progress") opts.notifyTickets();
-        return a.state === "progress" ? textToolResult("已记录进展，请继续执行。")
-          : textToolResult(t.memberExecution?.previewOnly ? "已记录预览结果。" : "已记录任务结果。暂存文件需另行确认应用。", { control: { terminate: true } });
+        if (a.state === "progress") return textToolResult("已记录进展，请继续执行。");
+        const receipt = t.memberExecution?.previewOnly ? "已记录预览结果。" : "已记录任务结果。"
+          + (a.files?.length ? "提交附件不代表已送达聊天。" : "")
+          + (S.getActiveStagedCwd(t) ? "项目副本中的变更需另行确认应用。" : "");
+        return textToolResult(receipt, { control: { terminate: true } });
       } catch (err) {
         ctx.abortSignal?.throwIfAborted();
         return rejected(err);
@@ -419,7 +507,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
 
   const connections = opts.connections ? createConnectionTools(opts.connections, "worker").filter(tool => tool.name !== "kulo_connection_request") : [];
   return defineExtension({
-    name: "kulo-member-execution", tools: [report, ...connections, ...opts.sharedTools],
+    name: "kulo-member-execution", tools: [report, work, context, recall, artifact, ...connections, ...opts.sharedTools],
     hooks: [hook(GenerationTask, {
       beforeRequest: async ({ messages }, api, ctx) => {
         try {

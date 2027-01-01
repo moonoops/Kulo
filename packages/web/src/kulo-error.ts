@@ -1,5 +1,5 @@
 import {
-  describeKuloError, parseTurnLimitStepCount, redactSecrets, resolveMainBrainBrandLabel,
+  describeKuloError, isMainBrainRecoveryReason, mainBrainRecoveryDescriptor, parseTurnLimitStepCount, redactSecrets, resolveMainBrainBrandLabel, unknownMainBrainReason,
   type FriendlyErrorDescriptor, type FriendlyErrorInput, type FriendlyErrorKind,
 } from "@kulo/protocol";
 import { getLanguage, translate as t } from "./kulo-i18n";
@@ -77,6 +77,16 @@ const EN_STATIC: Partial<Record<FriendlyErrorKind, readonly [string, string]>> =
 export function describeLocalizedKuloError(input: FriendlyErrorInput): FriendlyErrorDescriptor {
   const error = describeKuloError(input);
   const reason = input.reason?.trim();
+  if (unknownMainBrainReason(reason)) {
+    return mainBrainRecoveryDescriptor("main_brain_unconfirmed", getLanguage(), resolveMainBrainBrandLabel(input));
+  }
+  if (isMainBrainRecoveryReason(reason)) {
+    const desc = mainBrainRecoveryDescriptor(reason, getLanguage(), resolveMainBrainBrandLabel(input));
+    // The same Hub message also stands alone as a historical notice.
+    // Keep any distinct cause or ticket reference when the card has a title.
+    const standalone = desc.title + t("。", ". ") + desc.hint;
+    return !input.detail?.trim() || error.hint === standalone ? desc : { ...desc, hint: error.hint };
+  }
   if (reason && MAIN_BRAIN_REASONS.has(reason)) {
     const [kind, retryable, zhTitle, zhHint, enTitle, enHint] = resolveLocalizedMainBrainMessage(
       reason as MainBrainReason,

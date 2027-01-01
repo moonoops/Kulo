@@ -6,7 +6,7 @@ import { asObj, sha256, type RpcValue } from "./external-agent-rpc.js";
 type Req = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 type Feature = P.ExternalAgentFeature;
 export type DriverEvidence = {
-  version?: unknown; modelId?: unknown; accountRef?: string; sentImages?: boolean;
+  version?: unknown; modelId?: unknown; accountRef?: string; sentImages?: boolean; imageInput?: boolean;
 };
 export interface RunEvidence extends P.ExternalCapabilityObservation {
   source: "codex_app_server" | "claude_sdk" | "acp" | "observed";

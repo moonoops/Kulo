@@ -21,7 +21,7 @@ import { canAnswerWorkerPermission } from "../scheduler-relay.js";
 import { submitStagedDecisionInTx } from "../staged-review.js";
 import { KuloProjectsDoc, ProjectError } from "../projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "../settings-assistant.js";
-import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "../state.js";
+import { CoordinatorEventEntry, KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "../state.js";
 import { workerBoardContext, readTaskBoard, searchTaskBoards, writeTaskBoardInTx } from "../task-boards.js";
 import { collectReviewPackAssets, writeReviewPackToScratchEnv } from "../ticket-inspection.js";
 import { currentReviewSource } from "../ticket-review-source.js";
@@ -331,7 +331,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput, app
   const request = await rt.actionConfirmations.getByCardId(input.cardId);
   const isTicketWaitReq = Boolean(
     request && "ticketId" in request.payload && request.payload.ticketId && !request.payload.ticketId.startsWith("chat:")
-    && (request.kind === "ticket_decision" || request.kind === "computer_handoff" || request.kind === "host_action"),
+    && (request.kind === "ticket_decision" || request.kind === "host_action"),
   );
   const cardCas: AC.ActionConfirmationCardCas | undefined = request ? compact({
     requestId: request.id, cardId: input.cardId, expectedCardRevision: input.revision,
@@ -370,14 +370,14 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput, app
               if (ticketId) {
                 const tk = (await tx.doc(KuloStateDoc)).tickets[ticketId];
                 if ("runEpoch" in p && typeof p.runEpoch === "number") {
-                  const parkedSameWait = (p.kind === "computer_handoff" || p.kind === "host_action")
+                  const parkedSameWait = p.kind === "host_action"
                     && tk?.status === "waiting" && tk.waiting?.requestId === request.id && tk.runEpoch === p.runEpoch + 1;
                   if (!tk || (tk.runEpoch !== p.runEpoch && !parkedSameWait)) {
                     throw new ProjectError(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
                   }
                 }
                 await assertTicketOperationInTx(tx, ticketId, undefined, p.kind === "ticket_decision" ? p.expectedControl : undefined);
-                if ((p.kind === "ticket_decision" || p.kind === "host_action" || p.kind === "computer_handoff")
+                if ((p.kind === "ticket_decision" || p.kind === "host_action")
                     && (tk?.status !== "waiting" || !tk.waiting?.requestId || tk.waiting.requestId !== request.id
                       || request.cardId !== input.cardId || tk.waiting.cardId !== input.cardId)) {
                   rejectedWhileNotActiveWait = tk?.waiting?.requestId !== request.id;
@@ -553,15 +553,12 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput, app
             requestId: pend.id, cardId: input.cardId, expectedCardRevision: input.revision,
             expectedCardInstanceId: pend.cardInstanceId,
           };
-          if (pend.payload.kind === "computer_handoff" && Date.now() >= pend.payload.expiresAt) {
-            throw new ProjectError(409, "ticket_authority_changed", "人工接管确认卡片已过期。");
-          }
           const t = stDoc.tickets[ticketId];
           if (!t) {
             throw new ProjectError(404, "ticket_not_found", "任务不存在。");
           }
           if ("runEpoch" in pend.payload && typeof pend.payload.runEpoch === "number") {
-            const parkedSameWait = (pend.payload.kind === "computer_handoff" || pend.payload.kind === "host_action")
+            const parkedSameWait = pend.payload.kind === "host_action"
               && t.status === "waiting" && t.waiting?.requestId === pend.id && t.runEpoch === pend.payload.runEpoch + 1;
             if (t.runEpoch !== pend.payload.runEpoch && !parkedSameWait) {
               throw new ProjectError(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
@@ -650,7 +647,6 @@ async function applyResolvedConfirmation(
   if (!res) return;
   if (receipt.deduplicated && (res.executed || AC.effectiveConfirmationEffect(res) !== "none")) return;
   const p = res.payload;
-  if (p.kind === "computer_handoff") return rt.resolveComputerHandoff(p.ticketId, res.status === "approved" ? "done" : "cancel", res.manualInstruction);
   if (p.kind === "host_action") {
     await waitBriefly(rt._rt.hostActions.executeResolvedHostAction(res, cid).catch((e) => warnSkip("Host action execution failed", e)), 4_000);
     return;
@@ -670,6 +666,37 @@ async function applyResolvedConfirmation(
 
 export async function reconcileDispatchedConfirmations(rt: HubRuntime, ctx: Context = BG): Promise<void> {
   const redact = (t: string) => rt.connectionManager.redact(t);
+  const migratedHandoffs = await rt.actionConfirmations.migrateLegacyComputerHandoffsOnStartup("已升级：浏览器可直接在预览中操作", ctx);
+  for (const rec of migratedHandoffs) {
+    if (rec.payload.kind !== "computer_handoff") continue;
+    const tid = rec.payload.ticketId;
+    try {
+      if (tid.startsWith("chat:")) {
+        const origin = await rt.harness.conversation(rec.conversationId as ConversationId, ctx);
+        if (origin) {
+          const submitted = await rt.harness.commit((tx) => submitAutomaticChatInputWithMeta(tx, origin, {
+            type: "input", requestId: `legacy-handoff-migrated:${rec.id}`,
+            content: "已升级：浏览器可直接在预览中操作。",
+            entry: { kind: CoordinatorEventEntry.kind, data: { eventKind: "user_task_instruction", createdAt: Date.now() } as unknown as JsonObject },
+          }), ctx);
+          if (submitted.acpRelay) {
+            await rt._rt.topics?.ensureTopicWatchedByConversation(submitted.acpRelay.conversationId, ctx).catch(() => {});
+            await rt._rt.mainBrain?.runner.enqueueRelay(submitted.acpRelay, ctx).catch(() => {});
+          }
+        }
+      } else {
+        const tk = (await rt.harness.snapshot(KuloStateDoc, ctx))?.tickets?.[tid];
+        if (tk?.status === "waiting") {
+          await rt.steerTicket({
+            ticketId: tid, commandId: `legacy-handoff-migrated:${rec.id}`, internalResume: true,
+            text: "已升级：浏览器可直接在预览中操作。请先通过 snapshot 或 get-url 核实当前状态后再继续。",
+          }, ctx);
+        }
+      }
+    } catch (e) {
+      warnSkip("Legacy computer_handoff migration wake skipped", e);
+    }
+  }
   for (const rec of await rt.actionConfirmations.reconcileDispatchedOnStartup(ctx)) {
     const p = rec.payload, cmdId = `action-recovery:${rec.id}:unknown`;
     try {

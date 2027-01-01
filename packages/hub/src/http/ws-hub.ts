@@ -3,7 +3,7 @@ import type { Duplex } from "node:stream";
 import { URL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { observeDirectEnvSocket } from "@kulo/env";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import type { createPushWiring, LiveTaskDelivery } from "../push-wiring.js";
 import { issueApprovalRef } from "../push-ticket-authorization.js";
 import { attachComputerPreviewSocket } from "../computer-preview-socket.js";
@@ -27,7 +27,8 @@ type MsgOf<T extends P.HubToClientMessage["type"]> = Extract<P.HubToClientMessag
 interface ClientMeta {
   personal: boolean;
   liveAuthorized?: () => boolean;
-  principal: string; manage?: boolean; deltas?: boolean; topic?: string; saId?: string; ticketId?: string; dispose?: () => void;
+  principal: string; manage?: boolean; deltas?: boolean; topic?: string; saId?: string; dispose?: () => void;
+  telemetry?: { id: string; epoch: number; sessionId?: string; envId: string };
 }
 const DELIVER_ACTIONS = new Set(["ticket.retry", "ticket.stop", "schedule.stop", "schedule.delete", "assistant.item_action"]);
 const VOICE_WS_RE = /^\/api\/voice\/calls\/([A-Za-z0-9_-]{1,240})\/socket$/;
@@ -57,7 +58,7 @@ export async function createHubWsHub(
   // 256 KiB of approved JPEG as base64 + JSON. Other messages retain the
   // lower limit in KuloVoiceCalls, including all legacy audio transports.
   const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 352 * 1024 });
-  const previewWss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  const previewWss = new WebSocketServer({ noServer: true, maxPayload: P.COMPUTER_PREVIEW_INPUT_MAX_BYTES });
   const nonPreviewWss = [clientWss, envWss, voiceWss, probeWss] as const;
 
   const publishClientSnapshot = createClientSnapshotPublisher(
@@ -126,7 +127,12 @@ export async function createHubWsHub(
       const encode = (d: boolean) => d
         ? (inc ??= JSON.stringify({ type: "hub.ticket_delta", ...delta }))
         : (full ??= JSON.stringify({ type: "hub.tickets", ...snapshot() }));
-      for (const [ws, m] of clients) if (ws.readyState === ws.OPEN && m.topic) ws.send(encode(Boolean(m.deltas)));
+      for (const [ws, m] of clients) {
+        const id = m.telemetry?.id;
+        if (id && (delta.removed.includes(id) || delta.upsert.some(t => t.id === id &&
+          (t.resultReview || t.resultDelivery === "pending" || !t.externalAgentKind)))) delete m.telemetry;
+        if (ws.readyState === ws.OPEN && m.topic) ws.send(encode(Boolean(m.deltas)));
+      }
       clientEvents.broadcastTickets(encode);
     },
     onUiCard: (card) => {
@@ -171,10 +177,14 @@ export async function createHubWsHub(
       bc({ type: "hub.assistant_items", assistantRevision, items });
       sendSse("assistant_items", { assistantRevision, items });
     },
+    onComputerSurfaces: (topicId, surfaces) => {
+      clientEvents.publishComputerSurfaces(topicId, surfaces);
+    },
     onTicketTelemetry: (t) => sendMatching(JSON.stringify(compact({
       type: "hub.ticket_telemetry", ticketId: t.ticketId, runEpoch: t.runEpoch,
       sessionId: t.sessionId || undefined, contextUsage: t.contextUsage, activeSessionMode: t.activeSessionMode,
-    })), (m) => m.ticketId === t.ticketId),
+    })), ({ telemetry: grant }) => grant?.id === t.ticketId && grant.epoch === t.runEpoch &&
+      grant.envId === t.envId && (!grant.sessionId || grant.sessionId === t.sessionId)),
   });
 
   probeWss.on("connection", (ws) => {
@@ -284,6 +294,7 @@ export async function createHubWsHub(
     };
     const deviceId = meta.principal || devices.localNodeId;
     const isLocalDisplay = wsAuth.isHubLocalDisplay;
+    let inspection = 0;
 
     ws.on("message", async (raw) => {
       if (ws.readyState !== ws.OPEN || state.closing) return;
@@ -344,14 +355,22 @@ export async function createHubWsHub(
           noteTopicClient(targetTopic);
           receipt = await hub.deliverClientMessage({ ...msg, topicId: targetTopic }, deviceId);
         } else if (msg.type === "ticket.inspect") {
+          const request = ++inspection;
+          delete meta.telemetry;
           if (msg.reviewKey !== undefined) {
             const auth = requestAuthority(req, parsedUrl);
             if (auth.principalId !== principal || !hasPersonalAccess(auth)) {
               throw new ProjectError(403, "ticket_review_denied", "请在有权限的设备上查看结果。");
             }
           }
-          meta.ticketId = msg.ticketId;
-          send({ type: "hub.ticket_detail", ...(await hub.inspectTicketDetail(msg.ticketId, undefined, msg.reviewKey)) });
+          const detail = await hub.inspectTicketDetail(msg.ticketId, undefined, msg.reviewKey);
+          const t = detail.ticket;
+          // A status-only projection has no worker conversation grant. The
+          // requested ID alone must never subscribe the socket to a session.
+          if (request === inspection && t.externalExecution && t.workerConversationId && !detail.resultReview) {
+            meta.telemetry = { id: t.id, epoch: t.runEpoch, envId: t.envId, sessionId: t.externalExecution.sessionId };
+          }
+          send({ type: "hub.ticket_detail", ...detail });
           receipt = { ticketId: msg.ticketId };
         } else if (DELIVER_ACTIONS.has(msg.type)) receipt = await hub.deliverClientMessage(msg as never, deviceId);
         else if (msg.type !== "client.ping") throw Object.assign(new Error("当前中枢不支持此操作，请更新并重新启动中枢。"), { code: "unsupported_action" });
@@ -420,7 +439,8 @@ export async function createHubWsHub(
       const voiceRoute = VOICE_WS_RE.exec(pathname);
       if (!voiceRoute && pathname !== "/ws/client" && pathname !== "/ws/computer-preview") return rejectUpgrade(socket, "404 Not Found");
       if (hasProxyForwardingHeaders(req, isMobileConnector(req))) return rejectUpgrade(socket, "403 Forbidden");
-      const principal = requestAuthority(req, parsedUrl).principalId;
+      const wsAuth = requestAuthority(req, parsedUrl);
+      const principal = wsAuth.principalId;
       if (!principal || !isSameOriginHttpRequest(req, requestOrigin)) return rejectUpgrade(socket, "401 Unauthorized");
       if (pathname === "/ws/client") return upgradeTo(clientWss, req, socket, head);
       if (voiceRoute) {
@@ -451,6 +471,9 @@ export async function createHubWsHub(
       previewWss.handleUpgrade(req, socket, head, (ws) => {
         const port = state.port;
         const dispose = attachComputerPreviewSocket(ws, hub, topicId, {
+          canSendInput: !wsAuth.isMobilePrincipal,
+          isMobile: wsAuth.isMobilePrincipal,
+          principalId: principal,
           isPrincipalActive: () => devices.isLocalPrincipal(principal) || (devices.enabled && devices.view(port, `http://localhost:${port}`).devices.some((d) => d.id === principal)),
         });
         clients.set(ws, { principal, dispose, personal: false });

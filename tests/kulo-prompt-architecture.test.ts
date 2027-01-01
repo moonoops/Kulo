@@ -17,6 +17,7 @@ import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/conf
 import { KULO_IDENTITY_TEMPLATES as TPL_EN, KULO_IDENTITY_TEMPLATES_ZH as TPL_ZH } from "../packages/hub/src/identity-files.js";
 import { probeOpenAICompatibleGateway } from "../packages/hub/src/models.js";
 import { buildPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
+import { buildMainBrainStaticPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { DEVICES_INTERCONNECTION_GUIDE, VOICE_FALLBACK_INSTRUCTIONS, buildSettingsAssistantPrompt, buildVoiceCallInstructions } from "../packages/hub/src/prompts/surfaces.js";
 import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
@@ -116,6 +117,21 @@ const orchSecs = (dir: string, extra: Partial<Parameters<typeof createOrchestrat
   });
 
 describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
+  it.each(["en", "zh-CN"] as const)("separates inline Markdown documents, examples and real file delivery (%s)", language => {
+    for (const prompt of [
+      buildPhilosophyPrompt("Kulo", language),
+      buildMainBrainStaticPrompt({ language }),
+      buildMainBrainStaticPrompt({ language, scoped: true, workspaceMemberId: "writer", enabledMcpTools: [] }),
+    ]) {
+      expect(prompt.match(/markdown-document/g)).toHaveLength(1);
+      expect(prompt).toMatch(/md\/markdown/);
+      expect(prompt).toMatch(/longer than|长于/);
+      expect(prompt).toMatch(/summarize.*\.md|\.md.*只简述/i);
+    }
+    expect(buildPhilosophyPrompt("Kulo", language)).toContain("kulo_publish_asset");
+    expect(buildMainBrainStaticPrompt({ language, enabledMcpTools: ["kulo_present"] })).toContain("kulo_present(publish_asset");
+  });
+
   it("enforces order, tools, budgets, bilingual Hub, toggles, compaction", async () => {
     const isComp = (r: TranscriptContext) =>
       r.messages[0]?.role === "system" && typeof r.messages[0].content === "string"
@@ -201,8 +217,8 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       has(s.kulo_orchestrator, ["internal thinking/reasoning"]);
       eq(s.kulo_roles, undefined);
       lacks(s.kulo_orchestrator, [roleTxt, "Worker Roles"]);
-      has(s.kulo_orchestrator, ['kulo_status(action="members")', "member_id"]);
-      has(s.kulo_orchestrator, ["kulo_publish_asset", "published", "assignment_versions"]);
+      lacks(s.kulo_orchestrator, ['kulo_status(action="members")', "member_id", "assignment_versions", "kulo_work"]);
+      has(s.kulo_orchestrator, ["kulo_publish_asset", "published", "kulo_dispatch", "background_running"]);
       has(s.kulo_memory, ["kulo_history_search", "kulo_history_read", "kulo_memory_recall"]);
     }
     await setTail(2_048);

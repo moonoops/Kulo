@@ -9,11 +9,13 @@ import { extractPublicationPlainText, isPublicationAttributedToWake, verifyAttri
 import { createTopicNotificationBaseline, detectMainSessionNotification } from "../packages/hub/src/session-notifications.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { ContentPublicationEntry, KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { reportMainProgressInTx } from "../packages/hub/src/work-progress.js";
 import { ProgressEvidence, progressArguments } from "../packages/hub/src/work-progress-evidence.js";
 import { callMcpJsonRpc } from "./helpers/acp-harness.js";
-import { allToolResults, createHubFixture, reportTurn, sendAndWait, toolResultText, toolTurn } from "./helpers/hub-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
+import { allToolResults, collectContextTools, createHubFixture, reportTurn, sendAndWait, toolResultText, toolTurn } from "./helpers/hub-harness.js";
 import { installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createGate, registerCleanup, useTempDir, waitFor, writeTree } from "./helpers/temp-env.js";
 
@@ -222,14 +224,18 @@ it("never allows an intermediate item to settle a task, even when tagged with a 
 });
 
 
-it.each(["builtin", "external"] as const)("reports a %s member's explicit findings in the root chat and keeps the ticket open", async engine => {
-  const gate = createGate();
+it.each([
+  { engine: "builtin", route: "legacy" }, { engine: "external", route: "legacy" },
+  { engine: "builtin", route: "assignment" }, { engine: "external", route: "assignment" },
+])("keeps $engine progress open and scoped to its recipient ($route)", async ({ engine, route }) => {
+  const gate = createGate(), prepared = createGate(), internal = route === "assignment";
   const client = mockChatClient("opencode");
   client.capabilityHints = { imageInput: true, nativeWebSearch: false, nativeBrowser: false };
   const external = engine === "external";
   const { hub, scripted } = await createHubFixture({
     enableLocalEnv: true, config: { roles: {}, externalClients: { [client.id]: client } },
   });
+  registerCleanup(() => { gate.resolve(); prepared.resolve(); });
   if (external) {
     await hub.harness.commit(async tx => { (await tx.doc(KuloSettingsDoc)).externalClients = { [client.id]: client }; }, BG);
     await hub.refreshLiveSettings(BG);
@@ -246,41 +252,72 @@ it.each(["builtin", "external"] as const)("reports a %s member's explicit findin
     vi.spyOn(hub.search, "search").mockResolvedValue(result);
     installMockExternalWorker(hub, { onRun: h => { runtime = h; } });
   }
+  const goal = project ? "核对 train.txt 的时间" : "核对往返车次的时间", scope = "核实车次";
+  const owner = assignmentWorker(() => member.id, goal, "已核实。");
+  let step = 0;
   scripted!.setHandlers({
-    worker: [
-      reportTurn("无依据的发现不能公开。", { state: "progress" }),
-      toolTurn("read", { path: "train.txt" }),
-      reportTurn(fact, { state: "progress", deliverable: fact }),
-      async () => { await gate.promise; return reportTurn("已经逐项核对往返车次。"); },
-    ],
+    worker: async (ctx, call) => {
+      if (collectContextTools(ctx).has("kulo_work")) return owner(ctx, call);
+      await prepared.promise;
+      switch (step++) {
+        case 0: return reportTurn("无依据的发现不能公开。", { state: "progress" });
+        case 1: return toolTurn("read", { path: "train.txt" });
+        case 2: return reportTurn(fact, { state: "progress", deliverable: fact });
+        default: await gate.promise; return reportTurn("已经逐项核对往返车次。");
+      }
+    },
     orchestrator: [
-    toolTurn("kulo_dispatch", { command_id: "train", title: "核实", goal: "核对 train.txt 的时间", scope: "核实车次", member_id: member.id,
-      ...(project ? { project_id: project.id, workspace_mode: "read_only" } : {}), inline_wait_ms: 0 }),
-    "正在核对车次。", "那句无关的问题我答过了。", "已确认去程与回程。",
+      ...(internal ? [toolTurn("kulo_dispatch", { command_id: "train", title: "核实", goal, scope,
+        ...(project ? { project_id: project.id, workspace_mode: "read_only" } : {}), inline_wait_ms: 0 })] : []),
+      "正在核对车次。", "那句无关的问题我答过了。", "已确认去程与回程。",
   ] });
   const jobs = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
   const rows = async () => (await hub.getTopicView("root", BG)).messages;
   const timeout = { timeoutMs: 5000, diagnose: async () => ({
     calls: scripted!.calls.map(c => [c.role, allToolResults(c.ctx).map(r => [r.toolName, toolResultText(r).slice(0, 145)])]),
-    jobs: (await jobs()).map(t => [t.status, t.latestReport?.state, t.memberExecution?.sourceEntryId, t.readOnly, t.memberUpdates]),
+    jobs: (await jobs()).map(t => [t.status, t.latestReport?.state, t.latestReport?.summary, t.memberExecution?.sourceEntryId, t.readOnly, t.memberUpdates]),
     messages: (await rows()).map(m => [m.role, m.text, m.speech?.kind]),
   }) };
   const text = project ? "让 Coder 核实目录（" + workspaceDir + "）里 train.txt 的往返车次，给我一份报告。" : "让 Coder 上网核实往返车次，给我一份报告。";
   await sendAndWait(hub, text);
+  if (!internal) {
+    // Recreate a stored pre-cutover delegation bound to the original user entry.
+    // A new front conversation cannot create a member assignment directly.
+    const source = (await hub.rootConversation.entries({}, 40, undefined, BG)).items.find(KuloUserEntry.is)!;
+    const legacy = await hub.dispatchTicket({ commandId: "legacy", title: "核实", goal, scope, memberId: member.id,
+      ...(project ? { projectId: project.id, workspaceMode: "read_only" as const } : {}), inlineWaitMs: 0 });
+    await hub.harness.commit(async tx => {
+      const t = (await tx.doc(KuloStateDoc)).tickets[legacy.id]!;
+      t.memberExecution!.sourceEntryId = Number(source.id);
+      t.agentAssignment!.sourceEntryId = Number(source.id);
+      await captureDelegation(tx, t, t.delegation!.fingerprint);
+    }, BG);
+  }
+  prepared.resolve();
   if (external) {
     const run = await waitFor(() => runtime, timeout);
     await run.callHubTool(hub, "kulo_task_report", { state: "progress", summary: "无依据的发现不能公开。" });
     await run.callHubTool(hub, "kulo_web", { action: "search", query: "车次" });
     await run.callHubTool(hub, "kulo_task_report", { state: "progress", summary: fact, deliverable: fact });
   }
-  const row = await waitFor(async () => (await rows()).find(m => m.speech?.kind === "progress"), timeout);
-  expect(row.text).toBe(fact);
-  const ticket = (await jobs())[0]!;
+  const memberJob = async () => (await jobs()).find(t => t.role === member.id);
+  const ticket = await waitFor(async () => {
+    const current = await memberJob();
+    return current?.latestReport?.summary === fact && current;
+  }, timeout);
+  if (internal) {
+    expect(ticket.executionRoute?.kind).toBe("assignment");
+    expect((await rows()).some(m => m.speech?.kind === "progress")).toBe(false);
+  } else {
+    expect(ticket.executionRoute).toBeUndefined();
+    const row = await waitFor(async () => (await rows()).find(m => m.speech?.kind === "progress"), timeout);
+    expect(row.text).toBe(fact);
+  }
   expect(ticket.latestReport?.state).toBe("progress");
   expect(ticket.status).toBe("running");
   expect(ticket.finalRelay).toBeUndefined();
   await sendAndWait(hub, "顺便问一下，一加一等于几？");
-  expect((await jobs())[0]?.runEpoch).toBe(ticket.runEpoch);
+  expect((await memberJob())?.runEpoch).toBe(ticket.runEpoch);
   if (runtime) {
     await runtime.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "已经逐项核对往返车次。" });
     await expect(runtime.callHubTool(hub, "kulo_task_report", { state: "progress", summary: fact })).rejects.toBeDefined();
@@ -289,7 +326,12 @@ it.each(["builtin", "external"] as const)("reports a %s member's explicit findin
   }
   gate.resolve();
   await waitFor(async () => (await jobs())[0]?.finalRelay?.state === "submitted", timeout);
-  expect((await rows()).filter(m => m.speech?.kind === "progress")).toHaveLength(1);
+  expect((await rows()).filter(m => m.speech?.kind === "progress")).toHaveLength(internal ? 0 : 1);
+  if (internal) {
+    expect((await memberJob())?.executionRoute).toMatchObject({ kind: "assignment", accepted: { runEpoch: ticket.runEpoch } });
+    expect((await memberJob())?.finalRelay).toBeUndefined();
+    expect(JSON.stringify(scripted!.calls.filter(c => c.role === "orchestrator"))).not.toContain(fact);
+  }
   expect((await jobs())[0]?.latestReport?.state).toBe("ready");
 }, 20_000);
 

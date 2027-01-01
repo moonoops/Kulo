@@ -134,10 +134,6 @@ export { RELAY_META_HEADER, RelayMux, type RelayOpenMeta, type RelayUpstream } f
 export { applyStagedChanges } from "./staged-workspace.js";
 export { isValidExternalStreamDelta } from "./external-agent-validation.js";
 export {
-  SharedBrowserPool, adaptComputerUseService,
-  type SharedBrowserLease, type SharedBrowserHandoffState, type SharedBrowserPoolOptions,
-} from "./shared-browser-pool.js";
-export {
   prepareAgentSkillLaunch, projectKuloSkillsForAgent,
   type AgentSkillLaunchConfig, type ProjectedSkillConfig, type ProjectKuloSkillsOptions, type SkillBundleSource,
 } from "./skill-projector.js";

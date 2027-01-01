@@ -13,7 +13,11 @@ import {
   vaultRecordToMuseSdkCredentials,
   type MuseSdkImageInput,
 } from "./muse-link-client.js";
-import { deliverAccountWebhookWithRetry } from "./personal-bridge-events.js";
+import {
+  deliverAccountWebhookWithRetry,
+  normalizeAccountWebhookSecret,
+  resolveAccountWebhookAuth,
+} from "./personal-bridge-events.js";
 import { REMOTE_BRIDGE_VAULT_PREFIX, remoteUrlPolicy } from "./types.js";
 
 export interface OutboundAccountViewInput {
@@ -123,9 +127,12 @@ export async function applyAccountOutboundPatch(opts: {
     const prev = opts.vault ? await opts.vault.get(webhookVaultRef) : undefined;
     const nextUrl = opts.webhookUrl !== undefined ? (cleanUrl || undefined) : prev?.url;
     const sameOrigin = Boolean(nextUrl && prev?.url && URL.parse(nextUrl)?.origin === URL.parse(prev.url)?.origin);
+    const normalizedSecret = opts.webhookSecret !== undefined
+      ? normalizeAccountWebhookSecret(opts.webhookSecret)
+      : undefined;
     const merged = compact({
       url: nextUrl,
-      signingSecret: opts.webhookSecret?.trim() || (sameOrigin ? prev?.signingSecret : undefined),
+      signingSecret: normalizedSecret?.stored || (sameOrigin ? prev?.signingSecret : undefined),
     });
     lastWebhookError = undefined;
     if (!merged.url) {
@@ -133,7 +140,14 @@ export async function applyAccountOutboundPatch(opts: {
       webhookVaultRef = undefined;
       lastWebhookDeliveredAt = undefined;
     } else {
-      if (merged.signingSecret) opts.rememberSecrets?.([merged.signingSecret]);
+      if (merged.signingSecret) {
+        const authSecrets = [...new Set([
+          merged.signingSecret,
+          ...(normalizedSecret?.secretValues ?? []),
+          ...(resolveAccountWebhookAuth(merged.signingSecret, opts.agentKind)?.secretValues ?? []),
+        ])];
+        opts.rememberSecrets?.(authSecrets);
+      }
       if (opts.vault) await opts.vault.set(webhookVaultRef, merged);
     }
   }

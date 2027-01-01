@@ -17,11 +17,10 @@ import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
 import { forgottenForScope, type ForgottenTermEntry } from "./personality-doc.js";
 import { echoesForgottenPreference } from "./preference-replay.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
-import { KuloStateDoc, WorkerRelayEntry, isOrchestratorConversation } from "./state.js";
+import { KuloStateDoc, isOrchestratorConversation } from "./state.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState, type HistoryGrant } from "./summary-source-doc.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
-import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
 import { privateLegacyItem, readWorkspaceAuthor, workspaceMember, workspaceTopic } from "./workspace-context.js";
 import { workspaceDirectories } from "./workspace-rules.js";
@@ -267,7 +266,7 @@ export function historyEntriesAllowed(ctx: HistoryAccess, source: HistorySourceA
 /** Authorize complete turns. An assistant never gets a broader grant than its input.
  * Raw tool messages, substituted contributions, attachments and internal prompts are never indexed. */
 export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, turn: readonly EntryRecord[]): AuthorizedText[] {
-  const { cid, scope, topic } = source;
+  const { scope, topic } = source;
   const first = turn[0], last = turn.at(-1);
   if (!first || !last || !historyEntriesAllowed(ctx, source, turn)) return [];
   const output: AuthorizedText[] = [];
@@ -275,14 +274,6 @@ export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, 
     const author = role === "assistant" ? (readWorkspaceAuthor(e.data) ?? readWorkspaceAuthor(first.data))?.name : undefined;
     if (safe(text, ctx, source)) output.push(compact({ id: +e.id, start: +first.id, end: +last.id, text, role, createdAt, author }));
   };
-  if (WorkerRelayEntry.is(first)) {
-    const ticket = ctx.state.tickets[first.data.ticketId];
-    if (ticket?.originConversationId === cid && ticket.originTopicId === topic.id && ticket.projectId === topic.projectId
-      && (!ticket.projectId || matchesWorkerProjectGrant(ctx.projects, ticket)) && first.data.state === "ready") {
-      append(first, "assistant", first.data.summary, ticket.updatedAt);
-    }
-    return output;
-  }
   const originalRoot = topic.archivedFromRoot || (topic.id === "root" && topic.master);
   if (VoiceTranscriptEntry.is(first)) {
     // Voice transcript storage and cross-topic use are independent permissions.

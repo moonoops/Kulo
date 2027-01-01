@@ -10,7 +10,7 @@ import {
   normalizeExternalContextUsage, redactSensitiveText, type ExternalAgentContextUsage, type ExternalAgentTokenUsage,
   type ChatAttachment, type ChatReplyReference, type EnvNodeDescriptor,
   type ExternalAgentBinding, type ExternalAgentKind, type ExternalAgentRun,
-  type ExternalClientConnection, type LiveStreamState, type MainBrainInstructionDeliveryState,
+  type ExternalClientConnection, type LiveStreamState, type MainBrainInstructionDeliveryState, type MainBrainRecoveryReason,
 } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import { isRealUserEntry, marksPrivateHealthTurn, privateEntryIds, stripVoiceDelegationScaffolding } from "./builtin-memory-entries.js";
@@ -41,21 +41,24 @@ import { parseUserEntryContent } from "./uploads.js";
 import { finalVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
 import { voicePlaybackNotes } from "./voice-call-projection.js";
 import { VoiceTranscriptEntry, voiceTranscriptEvidence, voiceTranscriptSpeaker } from "./voice-transcripts.js";
+import { recoveryForFailure, recoveryText, type FailureEvidence, type MainBrainErrorCategory, type MainBrainRecovery } from "./main-brain-recovery.js";
 
 // --- Local-Managed Ambient Fallback (never calls paid cloud APIs) ---
 
-export type MainBrainErrorCategory = "quota_exhausted" | "offline" | "auth_expired" | "credential_refresh_failed" | "isolation_failed" | "model_unavailable" | "runtime_error";
-export type MainBrainFailureReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_credential_refresh" | "main_brain_isolation" | "main_brain_model" | "main_brain";
+export type { MainBrainErrorCategory } from "./main-brain-recovery.js";
+export type MainBrainFailureReason = "main_brain_quota" | "main_brain_offline" | "main_brain_auth" | "main_brain_credential_refresh" | "main_brain_isolation" | "main_brain_model" | "main_brain" | MainBrainRecoveryReason;
 export interface MainBrainFallbackAlternatives {
   otherOnlineAntigravityDevices: string[]; otherOnlineSameKindDevices?: string[];
   otherExternalClients: string[]; apiProviderLabel?: string;
 }
 export interface MainBrainFallbackInput {
+  evidence?: FailureEvidence;
   error: unknown; userMessage: string; language?: string; clientKind?: ExternalAgentKind;
   ambientModel?: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   alternatives: MainBrainFallbackAlternatives; redact?: (t: string) => string; signal?: AbortSignal;
 }
 export interface MainBrainFallbackResult {
+  recovery?: MainBrainRecovery;
   category: MainBrainErrorCategory; reason: MainBrainFailureReason; message: string; usedLocalModel: boolean;
 }
 
@@ -81,6 +84,7 @@ const REASON_MAP: Record<MainBrainErrorCategory, MainBrainFailureReason> = {
   quota_exhausted: "main_brain_quota", offline: "main_brain_offline", auth_expired: "main_brain_auth",
   credential_refresh_failed: "main_brain_credential_refresh", isolation_failed: "main_brain_isolation",
   model_unavailable: "main_brain_model", runtime_error: "main_brain",
+  timeout: "main_brain_timeout", disconnect: "main_brain_disconnect",
 };
 const ERROR_RULES: ReadonlyArray<readonly [MainBrainErrorCategory, readonly string[]]> = [
   ["isolation_failed", ["main_brain_isolation_failed", "isolation"]],
@@ -88,7 +92,9 @@ const ERROR_RULES: ReadonlyArray<readonly [MainBrainErrorCategory, readonly stri
   ["auth_expired", ["-32000", "unauthenticated", "not logged in", "not authenticated", "auth_required", "login", "oauth", "401"]],
   ["quota_exhausted", ["quota", "rate limit", "rate_limit", "resource_exhausted", "429", "exhausted", "限流", "配额"]],
   ["model_unavailable", ["not advertised", "model_resolution_failed", "model_not_found", "model not found", "unknown model", "unsupported model", "未声明", "模型不可用"]],
-  ["offline", ["no_online_antigravity", "offline", "not connected", "unavailable", "econnrefused", "离线", "未连接"]],
+  ["timeout", ["deadline expired", "deadline exceeded", "timeout", "timed out", "超时"]],
+  ["disconnect", ["disconnected", "connection lost", "connection reset", "connection closed", "econnreset", "broken pipe", "socket hang up", "连接中断"]],
+  ["offline", ["no_online_antigravity", "offline", "not connected", "econnrefused", "离线", "未连接"]],
 ];
 
 type Copy = readonly [zh: string, en: string, zhLead: string, enLead: string, zhNext: string, enNext: string, noAlt?: boolean];
@@ -151,7 +157,7 @@ function fallbackCopy(category: MainBrainErrorCategory, clientKind?: ExternalAge
     default:
       return [
         `${zhBrand} 主脑执行中断`, `${enBrand} execution interrupted`,
-        `${zhBrand} 主脑连接中断，${ZH_NO_API}`, `${enBrand} connection was interrupted${EN_NO_API}`,
+        `${zhBrand} 未能完成本次回复，${ZH_NO_API}`, `${enBrand} could not complete this reply${EN_NO_API}`,
         `可重试，${ZH_SW}`, ` Retry ${EN_SW}`,
       ];
   }
@@ -191,13 +197,22 @@ function summarizeAlts(alt: MainBrainFallbackAlternatives, en: boolean, clientKi
 export function fixedMainBrainFallbackMessage(
   category: MainBrainErrorCategory, altSummary?: string, language?: string, clientKind?: ExternalAgentKind,
 ): string {
+  const recovery = recoveryForFailure(category);
+  if (recovery) return recoveryText(recovery, language, brandLabel(clientKind, isEnLang(language)));
   const en = isEnLang(language), c = fallbackCopy(category, clientKind);
   const alt = !c[6] && altSummary ? (en ? ` Available alternatives: ${altSummary}.` : ` 可用备选：${altSummary}。`) : "";
   return en ? `${c[3]}${alt}${c[5]}` : `${c[2]}${alt}${c[4]}`;
 }
 
 export async function generateMainBrainFallback(input: MainBrainFallbackInput): Promise<MainBrainFallbackResult> {
-  const category = classifyError(input.error), reason = REASON_MAP[category] ?? "main_brain";
+  const classified = classifyError(input.error);
+  const category = input.evidence?.totalTimeout ? "timeout" : classified === "runtime_error" ? input.evidence?.cause ?? classified : classified;
+  const reason = REASON_MAP[category];
+  const recovery = recoveryForFailure(category, input.evidence);
+  if (recovery) {
+    const message = recoveryText(recovery, input.language, brandLabel(input.clientKind, isEnLang(input.language)));
+    return { category, reason: recovery.reason, message, recovery, usedLocalModel: false };
+  }
   if (input.error instanceof EmptyMainBrainResponse) {
     const en = isEnLang(input.language), brand = brandLabel(input.clientKind, en);
     const message = en
@@ -279,7 +294,8 @@ export const isTerminalExternalRunState = (s: ExternalAgentRun["state"]) =>
 export function wasMainBrainRunSubmitted(s: ExternalAgentRun | undefined): boolean {
   if (!s || s.error === "Cancelled before native submission") return false;
   return s.state === "running" || s.state === "waiting" || s.state === "completed" || s.text.length > 0 || Boolean(s.streamingThinking) ||
-    s.events.some((ev) => ev.type === "message" || ev.type === "thought" || ev.type === "tool" || ev.text === "Task accepted by local agent protocol");
+    s.events.some((ev) => ev.type === "message" || ev.type === "thought" || ev.type === "tool" ||
+      (ev.type === "state" && (ev.text === "Task accepted" || ev.text === "Task accepted by local agent protocol")));
 }
 
 export function buildMainBrainFallbackAlternatives(o: {

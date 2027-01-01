@@ -679,6 +679,74 @@ export class PersonalBridgeInboxWaiter {
   }
 }
 
+export type AccountWebhookAuth =
+  | { kind: "standard_hmac"; signingSecret: string; secretValues: string[] }
+  | { kind: "authorization"; headerValue: string; secretValues: string[] };
+
+export function normalizeAccountWebhookSecret(raw: string): { stored: string; secretValues: string[] } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { stored: "", secretValues: [] };
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new KuloHttpError(400, "invalid_webhook_secret", "Webhook 密钥格式无效，不能包含换行符。");
+  }
+  const authMatch = /^authorization\s*:\s*(.*)$/i.exec(trimmed);
+  if (authMatch) {
+    const val = (authMatch[1] ?? "").trim();
+    if (!val) {
+      throw new KuloHttpError(400, "invalid_webhook_secret", "Webhook Authorization 标头缺少有效密钥。");
+    }
+    const bearerMatch = /^bearer(?:\s+(.*))?$/i.exec(val);
+    if (bearerMatch) {
+      const token = (bearerMatch[1] ?? "").trim();
+      if (!token) {
+        throw new KuloHttpError(400, "invalid_webhook_secret", "Webhook Bearer 标头缺少有效密钥。");
+      }
+      return { stored: `Bearer ${token}`, secretValues: [trimmed, `Bearer ${token}`, token] };
+    }
+    return { stored: `Authorization: ${val}`, secretValues: [trimmed, val] };
+  }
+  const bearerMatch = /^bearer(?:\s+(.*))?$/i.exec(trimmed);
+  if (bearerMatch) {
+    const token = (bearerMatch[1] ?? "").trim();
+    if (!token) {
+      throw new KuloHttpError(400, "invalid_webhook_secret", "Webhook Bearer 密钥不能为空。");
+    }
+    return { stored: `Bearer ${token}`, secretValues: [trimmed, `Bearer ${token}`, token] };
+  }
+  return { stored: trimmed, secretValues: [trimmed] };
+}
+
+export function resolveAccountWebhookAuth(
+  secret: string | undefined,
+  agentKind: P.ExternalAgentKind,
+): AccountWebhookAuth | undefined {
+  const trimmed = secret?.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+  if (trimmed.startsWith("whsec_")) {
+    return { kind: "standard_hmac", signingSecret: trimmed, secretValues: [trimmed] };
+  }
+  const authMatch = /^authorization\s*:\s*(.+)$/i.exec(trimmed);
+  if (authMatch) {
+    const val = (authMatch[1] ?? "").trim();
+    if (!val) return undefined;
+    const bearerMatch = /^bearer\s+(.+)$/i.exec(val);
+    if (bearerMatch) {
+      const token = (bearerMatch[1] ?? "").trim();
+      return token ? { kind: "authorization", headerValue: `Bearer ${token}`, secretValues: [trimmed, token] } : undefined;
+    }
+    return { kind: "authorization", headerValue: val, secretValues: [trimmed, val] };
+  }
+  const bearerMatch = /^bearer\s+(.+)$/i.exec(trimmed);
+  if (bearerMatch) {
+    const token = (bearerMatch[1] ?? "").trim();
+    return token ? { kind: "authorization", headerValue: `Bearer ${token}`, secretValues: [trimmed, token] } : undefined;
+  }
+  if (agentKind === "grok-bot") {
+    return { kind: "authorization", headerValue: `Bearer ${trimmed}`, secretValues: [trimmed] };
+  }
+  return { kind: "standard_hmac", signingSecret: trimmed, secretValues: [trimmed] };
+}
+
 export function buildAccountWebhookRequest(
   input: BridgeEventDeliveryPayloadInput,
   signingSecret?: string,
@@ -703,8 +771,11 @@ export function buildAccountWebhookRequest(
     "webhook-timestamp": String(tsSec),
     "x-kulo-bridge-event": input.eventType,
   };
-  if (signingSecret) {
-    headers["webhook-signature"] = signStandardWebhook(signingSecret, webhookId, tsSec, body);
+  const auth = resolveAccountWebhookAuth(signingSecret, input.agentKind);
+  if (auth?.kind === "authorization") {
+    headers["authorization"] = auth.headerValue;
+  } else if (auth?.kind === "standard_hmac") {
+    headers["webhook-signature"] = signStandardWebhook(auth.signingSecret, webhookId, tsSec, body);
   }
   return { headers, body };
 }

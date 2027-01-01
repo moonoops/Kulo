@@ -407,7 +407,7 @@ function AppShell() {
               }}
             />
           )}
-          {mounted.preview && <ComputerPreviewModal state={ov.preview.state} client={ov.preview.client} connected={connected} onStop={ov.stopPreview}
+          {mounted.preview && <ComputerPreviewModal {...ov.previewBinding} connected={connected}
             activeTopicId={s.activeTopicId} activeConversationId={conv.convId} topics={s.topics} tickets={tickets} onSendToTopic={sub.sendToFrozenTopic} onSteerTicket={sub.steerFrozenTicket} />}
         </Suspense>
         <AttachmentLightbox image={ov.lightbox} onClose={ov.closeLightbox} />

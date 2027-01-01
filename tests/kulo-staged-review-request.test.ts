@@ -9,7 +9,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { collectContextTools, extractSystemText, createHubFixture, lastUserText, reportTurn, sendAndWait, toolResults, toolResultText, toolTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
-const request = "请委托 Coder 在这个项目的隔离副本里修改 badge.js，让未读数超过 99 时显示 99+，其他情况不变。改好后给我看实际差异，并用确认卡片让我决定是否应用到原项目。";
+const request = "请在这个项目的隔离副本里修改 badge.js，让未读数超过 99 时显示 99+，其他情况不变。改好后给我看实际差异，并用确认卡片让我决定是否应用到原项目。";
 const original = "export const badge = n => n;\n";
 const revised = 'export const badge = n => n > 99 ? "99+" : n;\n';
 
@@ -48,11 +48,10 @@ async function complete(text = request, options: { inline?: boolean; projectTopi
       if (dispatched) return "请查看差异";
       dispatched = true;
       return toolTurn("kulo_dispatch", { command_id: "dispatch", title: "调整角标", goal: "调整角标", scope: "badge.js",
-        member_id: coder.id, project_id: project.id, workspace_mode: "staged" });
+        project_id: project.id, workspace_mode: "staged", inline_wait_ms: options.inline ? 12_000 : 0 });
     },
   });
   const { hub } = fx;
-  const coder = await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "" });
   const project = await hub.projects.create({ commandId: "project", name: "Demo", deviceId: "local", workspaceDir: dir });
   const topic = options.projectTopic ? await hub.createTopic("Unread", undefined, project.id) : undefined;
   await sendAndWait(hub, text, { topicId: topic?.id ?? "root", requestId: "edit-request" });
@@ -62,7 +61,8 @@ async function complete(text = request, options: { inline?: boolean; projectTopi
     return t?.finalRelay && !t.finalRelayPending && t;
   });
   await waitForTopicSettled(hub, topic?.id ?? "root");
-  expect(ticket).toMatchObject({ status: "ready", memberExecution: { memberId: coder.id, sourceEntryId: expect.any(Number) },
+  expect(ticket).toMatchObject({ status: "ready", executionRoute: { kind: "own" },
+    memberExecution: { memberId: "kulo", sourceEntryId: expect.any(Number) },
     workspaceStaging: { stagedDiff: { hasChanges: true, digest: expect.stringMatching(/^[a-f0-9]{64}$/) } } });
   const cid = topic?.conversationId ?? Number(hub.rootConversation.id);
   const pending = () => hub.actionConfirmations.listPendingForConversation(cid);
@@ -78,6 +78,9 @@ describe("staged review requested in the original conversation", () => {
     for (const [text, file] of [[request, false], [request + "另请把测试报告作为附件发给我。", true]] as const) {
       const { fx } = await complete(text);
       const worker = fx.scripted!.calls.find(c => c.role === "worker")!.ctx;
+      const relay = fx.scripted!.calls.find(c => c.role === "orchestrator" && lastUserText(c.ctx).includes("KULO_WORKER_RELAY"))!;
+      const names = collectContextTools(relay.ctx);
+      expect(names.has("kulo_inspect_staged_diff") && names.has("kulo_apply_staged_changes")).toBe(true);
       expect(collectContextTools(worker).has("kulo_publish_asset")).toBe(file);
       expect(extractSystemText(worker).includes("用户要求在聊天中收到附件")).toBe(file);
       if (!file) expect(extractSystemText(worker)).toContain("系统会生成实际差异");
@@ -96,7 +99,7 @@ describe("staged review requested in the original conversation", () => {
     expect(read()).toBe(original);
     expect(await pending()).toHaveLength(0);
 
-    await sendAndWait(hub, "请让 Coder 继续调整这个草稿，补充验证。", { requestId: "user-revision" });
+    await sendAndWait(hub, "请继续调整这个草稿，补充验证。", { requestId: "user-revision" });
     await hub.steerTicket({ commandId: "fresh-steer", ticketId: ticket.id, text: "补充验证", originConversationId: cid });
     await waitFor(async () => (await state())!.tickets[ticket.id]!.runEpoch > ticket.runEpoch);
     expect(read()).toBe(original);
@@ -265,7 +268,7 @@ describe("staged review requested in the original conversation", () => {
   });
 
   it("leaves a preview awaiting further directions alone, including model attempts", async () => {
-    const { pending, read, modelRequest } = await complete("请委托 Coder 在隔离副本修改角标，给我看实际差异，等我通知再用确认卡让我决定是否应用。");
+    const { pending, read, modelRequest } = await complete("请在隔离副本修改角标，给我看实际差异，等我通知再用确认卡让我决定是否应用。");
     expect(await pending()).toHaveLength(0);
     expect(await modelRequest()).toMatchObject({ status: "staged_review_closed" });
     expect(read()).toBe(original);

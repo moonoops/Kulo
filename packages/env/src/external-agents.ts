@@ -32,6 +32,7 @@ import * as Evidence from "./external-agent-evidence.js";
 import { answerInput, inputHandlers, type LiveInputs } from "./external-agent-input.js";
 import { prepareAgentSkillLaunch, workerExtraArgsForSkillLaunch } from "./skill-projector.js";
 import { WarmSessionPool } from "./warm-session-pool.js";
+import { MainBrainFailureTracker } from "./main-brain-failure.js";
 
 export { isExternalAgentRequest, isExternalAgentResponse };
 export type { ClaudeAuthStatusProbe } from "./external-agent-claude.js";
@@ -39,15 +40,16 @@ export const EXTERNAL_AGENT_NODE_CAPABILITIES = [
   "external-agents", P.EXTERNAL_AGENT_QUOTA_CAPABILITY, P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, P.EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
   P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY, P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
   P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY, P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, P.BACKSTAGE_REVIEW_COMPLETION_CAPABILITY,
-  P.PI_COMPLETION_BUDGET_CAPABILITY, P.PI_COMPLETION_USAGE_CAPABILITY,
+  P.PI_COMPLETION_BUDGET_CAPABILITY, P.PI_COMPLETION_USAGE_CAPABILITY, P.EXTERNAL_AGENT_REPORT_FILE_CAPABILITY,
 ] as const;
 export type ExternalAgentToolPayload = ExternalAgentMcpInvocation | MainBrainMcpInvocation;
 export type ExternalAgentToolHandler = (inv: ExternalAgentToolPayload & { envId: string }) => Promise<unknown>;
 export type MainBrainToolHandler = (inv: MainBrainMcpInvocation & { envId: string }) => Promise<unknown>;
 type RunReq = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 interface LiveRun extends LiveInputs {
+  mainBrain?: MainBrainFailureTracker;
   checkpoint?: Promise<(() => Promise<void>) | undefined>;
-  sentImages?: boolean; requestedStop?: boolean; resumedSession?: string;
+  sentImages?: boolean; imageInput?: boolean; requestedStop?: boolean; resumedSession?: string;
   stored: S.StoredRun; deadline?: number; lastHb?: number; driver?: D.ExternalDriver;
   mcp?: ExternalAgentMcpServer | MainBrainMcpServer; submitted: boolean; launched?: boolean;
   launchDone?: boolean; launchPromise?: Promise<void>; launchCtl?: AbortController; pendingPipes: number;
@@ -172,6 +174,13 @@ export class ExternalAgentService {
     if (req.operation === "apply") return { type: "apply", applied: applyExternalWorkspace(req, this.#reg, this.rootDir, this.#staged, this.#runs.values()) };
     const st = this.#runs.get(req.runId);
     if (!st) throw new Error("Run not found");
+    if (req.operation === "read_report_file") {
+      if (st.projectId) {
+        const grant = this.#reg.validate(st.projectId, st.cwd, st.grantRevision);
+        if (st.directoryId && grant.directoryId !== st.directoryId) throw new Error("Directory grant changed");
+      }
+      return S.readPendingReportFile(st, this.rootDir, req);
+    }
     const live = this.#live.get(req.runId);
     const { run } = st;
     if (req.operation === "answer") {
@@ -233,7 +242,7 @@ export class ExternalAgentService {
         if (runCwd && runCwd !== tableRoot && within(runCwd, tableRoot) && fs.existsSync(runCwd)) R.ignore(() => rmTree(runCwd));
       }
     } else if (req.operation === "inspect") {
-      if (S.ackPendingReports(st, req.ackReportIds)) await this.#p.flush(st);
+      if (req.ackReportIds?.length) await S.ackPendingReports(st, this.rootDir, req.ackReportIds, this.#p);
       if (live && isTerm(run.state) && run.quiescent !== true && !live.settling && run.kind !== "grok-bot") await this.#settle(live);
       if (run.quiescent === true) await this.#p.whenIdle(run.id);
     }
@@ -318,6 +327,8 @@ export class ExternalAgentService {
     const live = this.#mkLive(stored, timeoutMs, roSnap);
     live.resumedSession = sessionId;
     if (isMb) {
+      live.mainBrain = new MainBrainFailureTracker(binding.kind === "antigravity" &&
+        resolveMainBrainPosture(binding.kind, req.mainBrain?.posture) === "isolated_brain");
       this.#mbRuns.add(requestId);
       while (this.#mbRuns.size > 512) this.#mbRuns.delete(this.#mbRuns.values().next().value!);
     }
@@ -328,7 +339,8 @@ export class ExternalAgentService {
       return S.snapshotRun(stored);
     }
     live.timer = setTimeout(() => {
-      live.driver?.close();
+      // Seal the deadline first. Closing a pipe can synchronously report a
+      // disconnect, which must not overwrite the actual cause.
       this.#finish(live, "uncertain", "Deadline expired", "timeout");
     }, timeoutMs).unref();
     live.launchPromise = this.#launch(live, req, trustMode).catch(async (err: unknown) => {
@@ -397,10 +409,12 @@ export class ExternalAgentService {
             live.pendingPipes = Math.max(0, live.pendingPipes - 1);
           }
         },
+        onCorrection: tool => live.mainBrain?.correction(tool),
         toolHandler: async (inv) => {
-          if (expired() || (kind === "codex" && !live.submitted)) throw new Error("Main-brain turn expired");
+          if (expired() || (!live.submitted && (kind === "codex" || live.resumedSession))) throw new Error("Main-brain turn expired");
           const fn = this.#s.mbHandler ?? this.#s.handler;
           if (!fn) throw new Error("Main-brain handler unavailable");
+          live.mainBrain?.invoking(inv);
           const result = await fn({ ...inv, envId: this.#o.envId });
           if (inv.name === "kulo_dispatch" && R.asObj(result).ticket) Evidence.markObserved(stored, "delegation");
           return result;
@@ -413,14 +427,15 @@ export class ExternalAgentService {
       if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled || req.enabledMcpTools?.length || req.browserPoolEnabled || req.desktopEnabled || req.androidAvailable) && this.#s.handler && req.runEpoch >= 1) {
         const extMcpOpts: ExternalAgentMcpOptions = R.defined({
           runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
-          readOnly: req.readOnly || req.workspaceMode === "read_only",
+          readOnly: req.readOnly || req.workspaceMode === "read_only", taskTools: req.taskTools,
+          acceptsImages: () => live.imageInput !== false,
           allowSubagents: Boolean(req.allowSubagents), hasConnections: Boolean(req.hasConnections),
           memoryEnabled: Boolean(req.memoryEnabled), memoryMode: req.memoryMode, redact: this.#redact,
           enabledTools: req.enabledMcpTools, browserPoolEnabled: req.browserPoolEnabled,
           desktopEnabled: req.desktopEnabled, androidAvailable: req.androidAvailable,
           onCorrection: (tool: string, code: string) => this.#event(live, "state", `MCP input correction tool=${tool} code=${code}`),
           handler: async (inv: ExternalAgentMcpInvocation) => {
-            if (expired() || (req.modelRequirement && !live.submitted)) throw new Error("Collaboration scope expired");
+            if (expired() || (!live.submitted && (req.modelRequirement || live.resumedSession || inv.name === "kulo_artifact"))) throw new Error("Collaboration scope expired");
             this.#workspace(req, stored.cwd);
             try {
               return await this.#s.handler!({ ...inv, envId: this.#o.envId });
@@ -533,7 +548,7 @@ export class ExternalAgentService {
       session: (sid) => {
         if (typeof sid !== "string" || !sid || sid.length > 512) throw new Error("Invalid session ID");
         if (run.sessionId !== sid) {
-          if (req.mainBrain?.memberId && run.sessionId) throw new Error("Native member session changed");
+          if (live.resumedSession || (req.mainBrain?.memberId && run.sessionId)) throw new Error("Native session ID changed during run");
           for (const previous of this.#runs.values()) {
             if (previous.run.sessionId === sid && previous.run.kind === run.kind &&
                 (req.mainBrain?.memberId || previous.evidence?.memberId) &&
@@ -548,7 +563,12 @@ export class ExternalAgentService {
       },
       observe: (ev) => {
         Evidence.recordNativeIdentity(stored, ev);
+        if (ev.imageInput !== undefined) live.imageInput = ev.imageInput;
         if (ev.sentImages) live.sentImages = true;
+      },
+      sendingPrompt: () => {
+        if (isTerm(run.state) || Date.now() >= (live.deadline ?? Infinity)) throw new Error("Run expired");
+        live.mainBrain?.sendingPrompt();
       },
       submitted: (confirmedModelId) => {
         if (isTerm(run.state) || Date.now() >= (live.deadline ?? Infinity)) throw new Error("Run expired");
@@ -585,6 +605,7 @@ export class ExternalAgentService {
   }
   #event(live: LiveRun, type: P.ExternalAgentRun["events"][number]["type"], val: string): void {
     const { stored } = live;
+    if (type === "tool") live.mainBrain?.nativeTool();
     const event = S.appendRunEvent(live, type, val, this.#redact);
     if (!event) return;
     this.#emitDelta(live, S.buildEventDelta(stored.run, event));
@@ -597,6 +618,9 @@ export class ExternalAgentService {
     if (isTerm(run.state)) return;
     live.launchCtl?.abort();
     run.state = state;
+    if (live.mainBrain && (state === "failed" || state === "uncertain")) {
+      run.mainBrainFailure = live.mainBrain.failure(live.submitted, state, error, reason);
+    }
     if (state === "uncertain" && reason) run.uncertainReason = reason;
     run.quiescent = !live.launched;
     R.wakeAll(live.termW, true);

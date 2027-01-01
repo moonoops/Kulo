@@ -1,9 +1,10 @@
-import { parseHistoryCitationRef, parseMemoryDateBound } from "@kulo/protocol";
+import { isArtifactPreviewArgs, parseHistoryCitationRef, parseMemoryDateBound } from "@kulo/protocol";
 import { CTRL_RE, isObj } from "./external-agent-rpc.js";
 import { tryJson } from "./platform-fs.js";
 import { ordinaryArguments, type ToolContracts } from "./mcp-action-contract.js";
 import { opsContracts } from "./mcp-ops-contract.js";
 import { deviceContracts } from "./mcp-device-contract.js";
+import { S } from "./mcp-input-schema.js";
 
 const nonBlank = (v: unknown) => typeof v === "string" && !!v.trim();
 const readSkill = 'Read a known skill directly with {"action":"read","id":"<skill-id>"}. Reuse the supplied skill identifier. Omit resource for SKILL.md.';
@@ -55,14 +56,16 @@ const uiFields = ["actions", "fallback_text"];
 export const mainContracts: ToolContracts = {
   ...opsContracts, ...shared, kulo_life: deviceContracts.kulo_life!, kulo_connections: deviceContracts.kulo_connections!,
   kulo_batch_read: {
+    units: { code: "UTF-8 bytes" },
     usage: 'Use JS with return and await tools.kulo_tool_output_read(args). Pass sources:[] for math only.',
-    check: a => !nonBlank(a.code) || Buffer.byteLength(String(a.code)) > 16_384 ? "Supply 1–16384 bytes of JavaScript." : undefined,
+    check: a => !nonBlank(a.code) ? "Supply nonblank JavaScript." : undefined,
   },
   kulo_memory: {
     actions: {
       history_recent: { only: ["limit"], usage: "This chat only. Omit scope." },
       history_read: { required: ["ref"], only: ["offset", "max_chars"], usage: "Copy the exact citation ref from a history result." },
       history_search: { required: ["query"], only: ["mode", "sort", "role", "after", "before", "limit", "scope", "cursor"],
+        fields: { query: S(1024) }, when: { key: "mode", value: "phrase", fields: { query: S(256) } },
         usage: "Nonblank query. Use cursor from the last result. Scope: conversation, project or personal." },
       recall: { signature: "query|after|before", only: ["query", "budget", "limit", "scope", "after", "before"], usage: "Supply query or after/before (YYYY-MM-DD)." },
       retain: { required: ["content"], only: ["scope"], usage: "No secrets or health data." },
@@ -71,8 +74,7 @@ export const mainContracts: ToolContracts = {
       if (a.action === "history_read" && !parseHistoryCitationRef(a.ref)) return "Invalid citation ref.";
       if (a.action === "history_search") {
         if (a.scope === "global") return "history_search does not support global scope.";
-        const limit = a.mode === "phrase" ? 256 : 1024;
-        if (!nonBlank(a.query) || String(a.query).length > limit) return `Use 1–${limit} characters for query.`;
+        if (!nonBlank(a.query)) return "Use a nonblank query.";
       }
       if (a.action === "retain" || a.action === "recall") {
         if (a.scope === "personal") return "Use global, project or topic scope for notes.";
@@ -91,29 +93,54 @@ export const mainContracts: ToolContracts = {
       ui_update: { required: ["title", "spec_json", "card_id", "revision"], only: uiFields },
       diagram: { required: ["title", "svg", "fallback_text"], only: ["caption", "motion", "allow_geometry_warnings"] },
       publish_asset: { required: ["asset_id"], only: ["name", "mime_type", "caption"], usage: "Provide a managed asset_id, never a file path." },
-      inspect_asset: { required: ["asset_id"], only: ["limit", "offset"], usage: "Provide a managed asset_id, never a file path." },
+      inspect_asset: { required: ["asset_id"], only: ["limit", "offset"], units: { limit: "UTF-16 units", offset: "UTF-16 units" },
+        usage: "Provide a managed asset_id, never a file path." },
       synthesize_speech: { required: ["text"], only: [] },
-      generate_image: { required: ["operation_id", "prompt"], only: [...mediaFields, "aspect_ratio", "count"] },
-      generate_video: { required: ["operation_id", "prompt"], only: [...mediaFields, "duration_seconds"] },
+      generate_image: { required: ["operation_id", "prompt"], only: [...mediaFields, "aspect_ratio", "count"], fields: { name: S(180) } },
+      generate_video: { required: ["operation_id", "prompt"], only: [...mediaFields, "duration_seconds"], fields: { name: S(180) } },
       media_status: { only: ["job_id"], usage: "Omit job_id to list this chat's jobs." },
-      report_progress: { required: ["text", "evidence"], only: [], usage: "Keep text within 240 characters." },
+      report_progress: { required: ["text", "evidence"], only: [], fields: { text: S(240) } },
     },
     check(a) {
-      if (a.action === "report_progress" && String(a.text).length > 240) return "Shorten text to 240 characters.";
       if (a.spec_json !== undefined && !ordinaryArguments(tryJson(String(a.spec_json)))) return "spec_json must be a JSON object encoded as a string.";
       if (Array.isArray(a.actions)) for (const item of a.actions) {
         if (item.fields_json === undefined) continue;
         const fields = tryJson(item.fields_json);
         if (!Array.isArray(fields) || !ordinaryArguments({ fields })) return "fields_json must encode an array of form fields.";
       }
-      if ((a.action === "generate_image" || a.action === "generate_video") && typeof a.name === "string" && a.name.length > 180)
-        return "Output name must be at most 180 characters.";
     },
   },
 };
 
 export const workerContracts: ToolContracts = {
   ...shared,
+  kulo_artifact: {
+    actions: { preview: { required: ["path"], only: ["root", "widths", "motion"] } },
+    check: a => isArtifactPreviewArgs(a) ? undefined : "Use a task-relative .html or .htm path without URLs, drive letters, parent segments or control characters.",
+  },
+  kulo_context_recall: {
+    usage: "Supply a query for this assignment's authorized context.",
+    check: a => !nonBlank(a.query) ? "Provide a nonblank query." : undefined,
+  },
+  kulo_context: {
+    actions: {
+      recall: { required: ["query"], only: [] },
+      history_search: { required: ["query"], only: [] },
+      history_read: { required: ["ref"], only: ["limit", "offset"], units: { limit: "UTF-16 units", offset: "UTF-16 units" } },
+    },
+  },
+  kulo_work: {
+    actions: {
+      members: { only: [] },
+      delegate: { required: ["member_id", "goal"], only: ["read_only", "scope", "acceptance", "context_summary", "attachments", "assignment_versions"],
+        usage: "Use a brief objective and only authorized context or attachment IDs. Create files in execution." },
+      status: { only: ["task_id"] },
+      inspect: { required: ["task_id"], only: ["asset_id", "limit", "offset"], units: { limit: "UTF-16 units", offset: "UTF-16 units" } },
+      accept: { required: ["task_id", "feedback"], only: [] },
+      revise: { required: ["task_id", "feedback"], only: [] },
+      wait: { only: [], usage: "End the turn on waiting=true." },
+    },
+  },
   kulo_connections: { usage: "List authorized connections with {}." },
   kulo_connection_use: deviceContracts.kulo_connection_use!,
   kulo_task_context: { usage: "Read the current task with {}." },

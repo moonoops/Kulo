@@ -9,8 +9,8 @@ metadata:
 # Diagram & Chart Design (Kulo Editorial System)
 
 Create crisp, publication-grade inline SVG charts and diagrams for two contexts:
-1. **Inline chat visuals (`kulo_ui_diagram`, Main Chat only)** — calm, frameless charts and illustrations embedded directly inside Kulo's reply. Never use `kulo_ui_diagram` in Settings Assistant (use `kulo_ui_show` instead).
-2. **Standalone offline HTML reports (`interactive-html` + `kulo_publish_asset`, Workers)** — multi-section editorial reports embedding multiple clean SVG figures.
+1. **Inline chat visuals** use built-in `kulo_ui_diagram` or external `kulo_present(action="diagram")` when available. In Settings Assistant use `kulo_ui_show` for supported cards.
+2. **Standalone offline HTML reports** follow `interactive-html`. Without file tools, use `kulo_dispatch` to start your own execution with the original request. Keep SVG and HTML source out of task descriptions.
 
 ---
 
@@ -29,8 +29,8 @@ Use contextual utility to decide automatically—do **not** wait for the user to
 
 **Do NOT draw here:**
 - Simple factual lookups, single values, short definitions, or brief ≤ 3-column static comparisons → **plain text or Markdown table**.
-- Decisions, parameter forms, sliders, or filterable/selectable tables → **`kulo_ui_show`** (`genui-cards`).
-- Multi-section reports or interactive simulators/calculators → delegate offline `.html` (`interactive-html` + `diagram-design`).
+- Decisions, parameter forms, sliders, or filterable/selectable tables → built-in `kulo_ui_show` or external `kulo_present(action="ui_show")` (`genui-cards`).
+- Multi-section reports or interactive simulators/calculators → offline `.html` (`interactive-html` + `diagram-design`).
 
 ---
 
@@ -56,7 +56,7 @@ Use contextual utility to decide automatically—do **not** wait for the user to
 
 ## 3. Visual Type Routing (Load Reference Only When Needed)
 
-Simple 3–6 node architectures or linear flows can be emitted directly in 1 hop. For richer layouts, load the matching reference via `kulo_skill_read`:
+Simple 3–6 node architectures or linear flows can be emitted directly. For richer layouts, load the matching resource via built-in `kulo_skill_read` or external `kulo_skill(action="read", id="diagram-design", resource=…)`.
 
 | Showing… | Reference |
 | --- | --- |
@@ -90,8 +90,8 @@ Simple 3–6 node architectures or linear flows can be emitted directly in 1 hop
 
 When building a standalone `.html` report containing one or more inline SVGs:
 1. Read `references/report-layout.md` and `references/style-guide.md`.
-2. Materialize this skill into `scratchDir` via `kulo_skill_materialize(id="diagram-design")` and run:
+2. When available, stage the checker via built-in `kulo_skill_materialize(id="diagram-design")` or external `kulo_skill(action="materialize", id="diagram-design")`. Run it in the authorized execution environment using the returned path.
    ```bash
    node <skill-dir>/scripts/check-diagram.mjs --strict <report.html>
    ```
-3. Fix any reported L1/L2 clipping, mask-overlap, or text-overflow issues before delivering via `kulo_report` / `kulo_publish_asset`.
+3. Fix clipping, mask overlap or text overflow. Report any checks you could not run. In execution, stage the report in `files` via external `kulo_task_report` or built-in `kulo_report`. Only chat publishes the requested file.

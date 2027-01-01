@@ -26,6 +26,10 @@ export const MUSE_SDK_MAX_IMAGE_BYTES = P.MUSE_SDK_MAX_IMAGE_BYTES;
 export const MUSE_SDK_IMAGE_MIME_TYPES = new Set<string>(P.MUSE_SDK_IMAGE_MIME_TYPES);
 
 const SDK_TOKEN_RE = /^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+
+export function isValidMuseSdkToken(raw: string): boolean {
+  return SDK_TOKEN_RE.test(raw.trim());
+}
 const MAX_INLINE_REQUEST_BYTES = 64 * 1024;
 const REQUEST_CHUNK_BYTES = 16 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -199,13 +203,13 @@ export function museSdkPublicMetadata(creds: StoredMuseSdkCredentials | undefine
   });
 }
 
-interface MuseVmEntry {
+export interface MuseVmEntry {
   vmId: string;
   vmAuthToken: string;
   isDefault: boolean;
 }
 
-async function fetchMuseVms(
+export async function fetchMuseVms(
   creds: StoredMuseSdkCredentials,
   baseFetch: typeof fetch | undefined,
   allowPrivateNetwork: boolean | undefined,

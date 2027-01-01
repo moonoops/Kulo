@@ -130,10 +130,9 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
         if (user.includes(UI_ACT)) return "merged";
         return toolResults(c).length
           ? "dispatched"
-          : toolTurn("kulo_dispatch", { command_id: `d-${mode}`, title: "wf", goal: "wf", scope: `${WF}/`, member_id: coder.id, project_id: pid, workspace_mode: "staged" });
+          : toolTurn("kulo_dispatch", { command_id: `d-${mode}`, title: "wf", goal: "wf", scope: `${WF}/`, project_id: pid, workspace_mode: "staged" });
       },
     })).hub;
-    const coder = await h.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "" });
     pid = (await h.projects.create({ commandId: "p-cfm", name: "Cfm", deviceId: "local", workspaceDir: pDir })).id;
     await h.sendUserMessage("ci");
     await waitFor(() => lastApply.includes(AWAIT), 12_000);

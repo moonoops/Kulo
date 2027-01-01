@@ -60,7 +60,8 @@ describe("general capability surface, discovery, MCP image inspect, and dispatch
     expect(sys).not.toContain("android-automation");
     expect(sys).not.toContain("desktop-automation");
     expect(sys).toContain("browser-automation");
-    expect(userText).toContain('external-capable member from `kulo_status(action="members")`');
+    expect(userText).toContain("execution_domain=android");
+    expect(userText).not.toContain('kulo_status(action="members")');
     expect(userText).not.toContain("inline_wait_ms up to 30000");
 
     const results = allToolResults(await hub.rootConversation.context(BG), "kulo_skill_read");

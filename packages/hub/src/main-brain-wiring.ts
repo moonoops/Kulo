@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { EntryId, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
-  AGENT_TASK_KINDS, memberChatActionAllowed, isKuloMcpMultimodalResult, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText, androidMcpCallId, androidMcpRequestDigest,
+  mcpReceipt, mcpTextBudget, MCP_TEXT_MAX_BYTES, AGENT_TASK_KINDS, memberChatActionAllowed, isKuloMcpMultimodalResult, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText, androidMcpCallId, androidMcpRequestDigest,
   type AgentTaskKind, type DispatchTargetScope,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type TicketCardView,
@@ -23,7 +23,6 @@ import { transferWorkAuthorityInTx } from "./work-handoff.js";
 import { BACKGROUND_TASK_HINT, enrichInspectResult, sumTicket } from "./ticket-inspection.js";
 import { memberWorkStatus } from "./workspace-work-status.js";
 import { workspaceWatchInTx } from "./workspace-watch.js";
-import { inferAgentTaskKind } from "./agent-routing.js";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
@@ -65,7 +64,7 @@ export type {
   MainBrainAuthorizedTurn, MainBrainCapabilitiesDeps, MainBrainCapabilityHandler,
   MainBrainCapabilitySource, MainBrainMessagesDeps, MainBrainScheduleDeps, MainBrainScheduleTurn,
 };
-export const MAIN_BRAIN_MCP_RESULT_MAX_BYTES = 128 * 1024;
+export const MAIN_BRAIN_MCP_RESULT_MAX_BYTES = MCP_TEXT_MAX_BYTES;
 const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -77,7 +76,7 @@ export interface MainBrainMcpDispatchDeps {
   service?: (cid: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
   privateConnectionChat?(cid: number): Promise<boolean>;
   authorizeToolCall(scope: MainBrainToolScope): MainBrainAuthorizedTurn | undefined | Promise<MainBrainAuthorizedTurn | undefined>;
-  dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context): Promise<DispatchTicketModelOutcome>;
+  dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context, fitsInline?: (result: DispatchTicketModelOutcome) => boolean): Promise<DispatchTicketModelOutcome>;
   stopTicket(id: string, reason: string | undefined, ctx?: Context, origin?: StopTicketOrigin): Promise<TicketCardView>;
   listTickets(convId: number, taskId?: string, assistant?: MainBrainAuthorizedTurn["assistant"]): Promise<unknown>;
   assertTaskAccess?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<void>;
@@ -152,8 +151,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
   const cleanJson = (val: unknown): unknown => {
     const raw = JSON.stringify(val);
     if (raw === undefined) fail("main_brain_result_invalid", "结果无效。");
-    const safe = redact(raw);
-    if (Buffer.byteLength(safe, "utf8") > MAIN_BRAIN_MCP_RESULT_MAX_BYTES) fail("main_brain_result_too_large", "结果过大。");
+    let safe = Buffer.byteLength(raw) <= MAIN_BRAIN_MCP_RESULT_MAX_BYTES ? redact(raw) : undefined;
+    if (safe === undefined || Buffer.byteLength(safe) > MAIN_BRAIN_MCP_RESULT_MAX_BYTES) {
+      const receipt = mcpReceipt(val);
+      if (!receipt) fail("main_brain_result_too_large", "结果过大，请先核对原状态，勿重复操作。");
+      safe = redact(JSON.stringify(receipt));
+    }
     return JSON.parse(safe);
   };
   const clean = (val: unknown): unknown => {
@@ -199,12 +202,29 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       if (inv.name !== "kulo_tasks" || !allowed) fail("review_scope_denied", "本次验收只能处理原委托。");
     }
     if (inv.name === "kulo_connections" || inv.name === "kulo_messages" || inv.name === "kulo_life") turn.markPrivateHealth();
-    if (inv.name === "kulo_batch_read") return clean(await runMainBrainBatch(inv.args, turn, async () => deps.authorizeToolCall(inv), redact));
-    if (inv.name === "kulo_tool_output_read") return turn.output?.read(inv.args) ?? { status: "unavailable" };
+    const inlineTextBytes = mcpTextBudget(inv.inlineTextBytes);
+    if (inv.name === "kulo_batch_read") return clean(await runMainBrainBatch(inv.args, turn, async () => deps.authorizeToolCall(inv), redact, inlineTextBytes));
+    if (inv.name === "kulo_tool_output_read") return turn.output?.read(inv.args, inlineTextBytes) ?? { status: "unavailable" };
     const { output, ...authorized } = turn;
     const progress = inv.name === "kulo_present" && isRecord(inv.args) && inv.args.action === "report_progress";
     const evidence = progress && !turn.relayRequestId && !turn.scopedTools ? await output?.progressEvidence() : undefined;
-    const run = () => dispatch(inv, authorized, review, evidence);
+    const run = async () => {
+      const result = await dispatch(inv, authorized, review, evidence);
+      if (inv.name === "kulo_present" && inv.args.action === "publish_asset" && isRecord(result) && result.status === "published") {
+        turn.markAssetPublished?.();
+      }
+      // Confirmation belongs to the original card. A small channel needs
+      // the pending revision, not two partial copies of its action body.
+      if (isRecord(result) && result.proposed === true && isRecord(result.card) &&
+          isRecord(result.card.pendingAction) && Buffer.byteLength(JSON.stringify(result)) > inlineTextBytes) {
+        const { id, revision, pendingAction } = result.card;
+        const { actionId, actionRevision, kind, executionState } = pendingAction;
+        return { proposed: true, cardId: id, truncated: true, card: { id, revision,
+          pendingAction: { actionId, actionRevision, kind, executionState } },
+          note: "Review the full action on the original confirmation card. Proposal does not confirm execution." };
+      }
+      return result;
+    };
     return clean(await (output ? output.invoke(inv, run) : run()));
   };
 
@@ -222,14 +242,13 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           fail("rework_same_ticket", "验收或回调回合禁止模型自行新建派单；请用 steer 在原任务内返工一次，预授权后续阶段由 Hub 自动推进。");
         }
         const a = argsObj(inv.args, [
-          "goal", "target_device", "target_scope", "project_id", "member_id", "assignment_versions", "task_kind", "read_only",
+          "goal", "target_device", "target_scope", "project_id", "context_entry_ids", "task_kind", "read_only",
           "workspace_mode", "inline_wait_ms",
-          "scope", "acceptance", "attachments", "execute_at", "repeat_every_seconds", "preference_ids",
+          "scope", "context_summary", "acceptance", "attachments", "execute_at", "repeat_every_seconds", "preference_ids",
         ]);
-        const memberId = optText(a.member_id, "member_id", 200);
-        const assignmentVersions = a.assignment_versions;
-        if (assignmentVersions !== undefined && (!Array.isArray(assignmentVersions) || assignmentVersions.length > 64
-          || !assignmentVersions.every(v => Number.isSafeInteger(v) && v >= 1))) badArg("assignment_versions 须是分工规则的版本号列表。");
+        const contextEntryIds = a.context_entry_ids;
+        if (contextEntryIds !== undefined && (!Array.isArray(contextEntryIds) || contextEntryIds.length > 16
+          || !contextEntryIds.every(v => Number.isSafeInteger(v) && v >= 1))) badArg("context_entry_ids 只填本会话可见的用户前文数字编号。勿猜测或填历史 ref，不确定时省略。");
         const readOnly = optBool(a.read_only, "read_only");
         const workspaceModeRaw = optText(a.workspace_mode, "workspace_mode", 20);
         if (workspaceModeRaw !== undefined && workspaceModeRaw !== "staged" && workspaceModeRaw !== "direct" && workspaceModeRaw !== "read_only") {
@@ -244,8 +263,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (taskKindRaw !== undefined && taskKindRaw !== "general" && !(AGENT_TASK_KINDS as readonly string[]).includes(taskKindRaw)) {
           badArg("task_kind 无效。");
         }
-        const rawInlineWaitMs = optInt(a.inline_wait_ms, "inline_wait_ms", 0, 55_000);
-        const inlineWaitMs = rawInlineWaitMs !== undefined ? Math.min(rawInlineWaitMs, 24_000) : undefined;
+        const inlineWaitMs = optInt(a.inline_wait_ms, "inline_wait_ms", 0, 24_000);
         const atts = optStrArr(a.attachments, "附件", 16, 200);
         const targetScopeRaw = optText(a.target_scope, "target_scope", 32);
         if (targetScopeRaw !== undefined && targetScopeRaw !== "hub_local" && targetScopeRaw !== "sender_device") {
@@ -254,31 +272,38 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         const executeAt = optText(a.execute_at, "execute_at", 64);
         const repeatEverySeconds = optInt(a.repeat_every_seconds, "repeat_every_seconds", 1, 31_536_000);
         if (repeatEverySeconds !== undefined && !executeAt) badArg("repeat_every_seconds 须配合 execute_at 使用。");
-        const goal = redact(reqText(a.goal, "目标", 16_000));
+        const goal = redact(optText(a.goal, "目标", 16_000) ?? "");
         const scope = optText(a.scope, "范围", 4000), acc = optText(a.acceptance, "验收", 4000);
-        const taskKind: AgentTaskKind =
-          taskKindRaw && taskKindRaw !== "general"
-            ? (taskKindRaw as AgentTaskKind)
-            : inferAgentTaskKind(`${goal}\n${scope ?? ""}`, workspaceMode === "read_only");
+        const context = optText(a.context_summary, "补充背景", 16_000);
+        const taskKind = taskKindRaw && taskKindRaw !== "general" ? taskKindRaw as AgentTaskKind : undefined;
+        const envelope = (out: DispatchTicketModelOutcome) => compact({
+          task_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
+          blocked_by_pending_merge: out.blockedByPendingMerge,
+        });
+        const fitsInline = (out: DispatchTicketModelOutcome) => {
+          const safe = cleanJson(envelope(out));
+          return isRecord(safe) && !!safe.inline_delivery &&
+            Buffer.byteLength(JSON.stringify(safe)) <= mcpTextBudget(inv.inlineTextBytes);
+        };
         const out = await deps.dispatchTicketForModel(compact({
-          commandId: `main-brain:${turn.conversationId}:${callId()}`,
+          commandId: `main-brain:${turn.conversationId}:${callId()}`, implicitCommand: true,
           checkpointParentRequestId: inv.runId,
           title: goal.split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").trim().slice(0, 60) || "后台任务",
-          goal, scope: scope ? redact(scope) : goal, acceptance: acc ? redact(acc) : undefined,
+          goal, scope: scope ? redact(scope) : "", contextSummary: context ? redact(context) : undefined,
+          acceptance: acc ? redact(acc) : undefined, // Prior Env versions can replay a previously admitted command.
           envId: optText(a.target_device, "设备", 120),
           targetScope: targetScopeRaw as DispatchTargetScope | undefined,
           projectId: optText(a.project_id, "目录编号", 120),
-          memberId, assignmentVersions, taskKind, workspaceMode, inlineWaitMs,
+          contextEntryIds, taskKind, workspaceMode, inlineWaitMs,
           attachmentIds: atts?.length ? atts : undefined, executeAt, repeatEverySeconds,
           preferenceIds: optStrArr(a.preference_ids, "preference_ids", 16, 128),
           originConversationId: turn.conversationId, originTurn, ownerAssistant: turn.assistant,
-        }), BACKGROUND_CONTEXT);
+        }), BACKGROUND_CONTEXT, fitsInline);
         const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
           && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
-        if (backgroundRunning && !out.ticket.schedule) turn.markBackgroundDispatch?.();
+        if (backgroundRunning && !out.ticket.schedule) turn.markBackgroundDispatch?.(out.ticket.id);
         return compact({
-          task_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
-          blocked_by_pending_merge: out.blockedByPendingMerge,
+          ...envelope(out),
           ...(backgroundRunning ? {
             background_running: true,
             next_action: out.ticket.quietWarning ? "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。" : BACKGROUND_TASK_HINT,
@@ -319,6 +344,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           const list = await (turn.assistant ? deps.listTickets(turn.conversationId, id, turn.assistant) : deps.listTickets(turn.conversationId, id));
           const work = turn.topicId === "root" && !turn.detached && !turn.relayRequestId ? await deps.getMemberWork?.(turn, id) : undefined;
           if (!work || !isRecord(list)) return list;
+          if (work.some(row => isRecord(row) && row.review)) turn.markPrivateHealth();
           await turn.assertScope?.();
           return compact({ ...list, message: work.length ? undefined : list.message, member_work: work });
         }
@@ -477,7 +503,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       case "kulo_web":
       case "kulo_present": {
         return await dispatchMainBrainCapability(
-          deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, progressEvidence ? { ...turn, progressEvidence } : turn, ARG_HELPERS,
+          deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, { ...turn, inlineTextBytes: mcpTextBudget(inv.inlineTextBytes), progressEvidence }, ARG_HELPERS,
           (name) => fail("main_brain_tool_unavailable", `能力工具 ${name} 暂不可用。`),
           inv.name === "kulo_android" && inv.callId ? androidMcpCallId(
             canonicalFingerprint([inv.runId, inv.runEpoch, inv.callId]), androidMcpRequestDigest(inv.callId) ?? canonicalFingerprint(inv.callId),
@@ -522,6 +548,7 @@ export function createMainBrainWiring(d: {
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
   capabilities?: MainBrainCapabilitiesDeps;
+  listComputerSurfaces?: (topicId: string) => import("@kulo/protocol").ComputerSurfaceView[];
   getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
   getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
   updateLivingSummary?: (input: LivingSummaryTurnInput) => Promise<void>;
@@ -627,7 +654,7 @@ export function createMainBrainWiring(d: {
     authorizeToolCall: (s) => runner.authorizeToolCall(s),
     watch: (turn, raw) => d.harness.commit(tx => workspaceWatchInTx(tx, turn.conversationId, turn, raw, d.redact), BACKGROUND_CONTEXT),
     privateConnectionChat: async cid => privateConnectionChat(await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), cid),
-    dispatchTicketForModel: (p, ctx) => d.tickets.dispatch.dispatchTicketForModel(p, ctx),
+    dispatchTicketForModel: (p, ctx, fits) => d.tickets.dispatch.dispatchTicketForModel(p, ctx, fits),
     stopTicket: (id, r, ctx, o) => d.tickets.stop.stopTicket(id, r, ctx, o),
     steerTicket: d.tickets.steer,
     inspectWorker: d.tickets.inspect,
@@ -749,6 +776,12 @@ export function createMainBrainWiring(d: {
       const topic = scope.topicMeta;
       const getSummary = d.getLivingSummary ?? settings.getLivingSummary;
       const livingSummary = getSummary ? await getSummary(topic?.projectId ?? undefined).catch(() => undefined) : undefined;
+      const sender = turn?.source
+        ? { deviceId: turn.source.deviceId, name: turn.source.name, kind: turn.source.kind }
+        : turn?.sourceDeviceId
+        ? { deviceId: turn.sourceDeviceId }
+        : undefined;
+      const computerSurfaces = d.listComputerSurfaces?.(topicId);
       const environment = buildMainBrainEnvironmentView({
         language: settings.presentation?.language,
         envs: d.envManager.listEnvs(),
@@ -756,6 +789,8 @@ export function createMainBrainWiring(d: {
         projects: scope.projects,
         topicProjectId: topic?.projectId ?? undefined,
         topicTargetDeviceId: topic?.targetDeviceId,
+        sender,
+        computerSurfaces,
         livingSummary,
         redact: d.redact,
       });

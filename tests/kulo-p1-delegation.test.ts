@@ -483,7 +483,6 @@ it("advances built-in main brain and claimed_inline tickets to stage=delivered o
   const models = [{ id: "test-model" }, { id: "worker-api" }];
   let replyText = "稍后再看";
   let inlineMode = false;
-  let workerMemberId = "";
   const fx = await createHubFixture({
     enableLocalEnv: true,
     inlineDispatchWaitMs: 4_000,
@@ -501,26 +500,19 @@ it("advances built-in main brain and claimed_inline tickets to stage=delivered o
         title: "检查配置",
         goal: "检查配置文件",
         scope: "config/",
-        ...(inlineMode ? { inline_wait_ms: 4_000 } : { member_id: workerMemberId, inline_wait_ms: 0 }),
+        inline_wait_ms: inlineMode ? 4_000 : 0,
       });
     },
     worker: async () => reportTurn("配置检查完成", { deliverable: "配置文件 3 项字段全部合规，测试通过。" }),
   });
-  const member = await fx.hub.collaboration.saveAgent({
-    name: "Inspector",
-    memory: "",
-    instructions: "Inspect configs.",
-    assistant: { defaultProvider: "openai", defaultModel: "worker-api", thinkingLevel: "off" },
-  });
-  workerMemberId = member.id;
-
   // 1. Relay review replies "稍后再看" -> viewed (evidence: "reviewed") ONLY, stage MUST remain "reviewing"
-  await fx.hub.sendUserMessage("让 Inspector 帮我检查配置", { topicId: "root", requestId: "req-defer-1" }, ctx);
+  await fx.hub.sendUserMessage("帮我检查配置", { topicId: "root", requestId: "req-defer-1" }, ctx);
   await waitFor(async () =>
     (await fx.hub.getTopicView("root", ctx)).messages.some((m) => m.text.includes("稍后再看")),
   );
   const st1 = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))!;
   const relayTicket = Object.values(st1.tickets).find((t) => t.commandId === "cmd-relay-deliv")!;
+  expect(relayTicket.executionRoute?.kind).toBe("own");
   expect((await fx.hub.inspectTicketDetail(relayTicket.id)).ticket.handoff).toMatchObject({
     stage: "reviewing",
     evidence: "reviewed",
@@ -528,7 +520,7 @@ it("advances built-in main brain and claimed_inline tickets to stage=delivered o
   });
 
   // 2. Real substantive user-visible reply -> settles durable deliveryReceipt and advances stage to "delivered"
-  replyText = "配置检查结果已核实：3 项字段全部合规。";
+  replyText = "配置检查结果已核实。配置文件 3 项字段全部合规，测试通过。";
   await fx.hub.sendUserMessage("好的，现在把刚才的结果发给我吧", { topicId: "root", requestId: "req-deliver-1" }, ctx);
   await waitFor(async () =>
     (await fx.hub.inspectTicketDetail(relayTicket.id)).ticket.handoff?.stage === "delivered",

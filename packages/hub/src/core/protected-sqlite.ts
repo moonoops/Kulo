@@ -227,7 +227,7 @@ export async function migrateLegacyDatabases(stateDir: string): Promise<void> {
   if (!st) return;
   if (!st.isDirectory()) throw new Error("Invalid migration backup directory.");
   for (const name of fs.readdirSync(dir)) {
-    if (/^kulo-[a-zA-Z0-9_.-]+\.sqlite$/.test(name) || /^kulo-before-state-v[23]\.sqlite\.[a-f0-9-]{36}\.tmp$/.test(name)) {
+    if (/^kulo-[a-zA-Z0-9_.-]+\.sqlite$/.test(name) || /^kulo-before-state-v[234]\.sqlite\.[a-f0-9-]{36}\.tmp$/.test(name)) {
       await migrateOne(path.join(dir, name), key);
     }
   }

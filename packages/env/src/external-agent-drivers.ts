@@ -59,6 +59,8 @@ export interface ExternalDriverContext {
   sessionMode?(mode: string, s: { envId: string; sessionId: string; runEpoch: number }): void;
   observe?(evidence: DriverEvidence): void;
   session(id: string): void; submitted(confirmedModelId?: string): void;
+  /** Drivers with separate prompt write and acknowledgement steps. */
+  sendingPrompt?(): void;
   clarification?(request: ExternalAgentClarification): Promise<ExternalAgentAnswer[] | undefined>;
   complete(state: "completed" | "failed" | "cancelled" | "uncertain", error?: string): void;
   permission(id: string, title: string, choices: Array<{ id: string; label: string; kind?: string }>, toolName?: string, detail?: AcpPermissionDetail): Promise<string>;
@@ -540,7 +542,8 @@ export async function connectAcp(
       });
     const initModels = lease ? lease.initModels : extractModelsFromAcpInitialize(init);
     const caps = lease ? lease.agentCapabilities : asObj(init.agentCapabilities), sessCaps = asObj(caps.sessionCapabilities);
-    supportsImage = Boolean(asObj(caps.promptCapabilities).image); supportsAudio = Boolean(asObj(caps.promptCapabilities).audio);
+    const promptCaps = asObj(caps.promptCapabilities);
+    supportsImage = Boolean(promptCaps.image); supportsAudio = Boolean(promptCaps.audio);
     const capabilityHints = buildAcpCapabilityHints(ctx.binding.kind, caps, posture);
     if (ctx.prewarmOnly) {
       setupSucceeded = true;
@@ -558,10 +561,11 @@ export async function connectAcp(
       throw new Error(`${ctx.binding.kind} ACP client does not advertise HTTP MCP support; cannot mount Kulo main-brain tools`);
     }
     if (noHttpMcp) ctx.event("state", "Client does not advertise HTTP MCP; continuing with native tools");
+    const append = noHttpMcp && ctx.servers.some(s => s.name === "kulo-task") ? undefined : ctx.systemPromptMetaAppend?.trim();
     const baseParams: RpcValue = {
       cwd: ctx.cwd, mcpServers,
       ...(sessCaps.systemPrompt && ctx.developerInstructions?.trim() ? { systemPrompt: { mode: "append", text: ctx.developerInstructions.trim() } } : {}),
-      ...(ctx.systemPromptMetaAppend?.trim() ? { _meta: { antigravity: { systemPrompt: { append: ctx.systemPromptMetaAppend.trim() } } } } : {}),
+      ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}),
     };
 
     let session: RpcValue;
@@ -581,9 +585,16 @@ export async function connectAcp(
             void p.then(fin, (e: unknown) => fin(e instanceof Error ? e : new Error("ACP session/load failed")));
           });
         } else session = await rpc.call(canResume ? "session/resume" : "session/load", { sessionId, ...baseParams });
-      } else session = await rpc.call("session/new", baseParams);
-
-      sessionId = asStr(session.sessionId) || sessionId;
+        // A resume/load reply may omit its ID. Never bind a different one to the
+        // warm lease, send it the prompt, or close either session on mismatch.
+        if (Object.hasOwn(session, "sessionId") && session.sessionId !== sessionId) {
+          sessionId = undefined;
+          throw new Error("Native session ID changed during ACP resume");
+        }
+      } else {
+        session = await rpc.call("session/new", baseParams);
+        sessionId = asStr(session.sessionId);
+      }
       if (!sessionId) throw new Error("Agent returned no native session ID");
       if (lease) lease.bindSession(sessionId);
     } finally {
@@ -663,7 +674,8 @@ export async function connectAcp(
     if (!probe) {
       submitted = true;
       ctx.onAcpSelection?.(session);
-      ctx.observe?.({ modelId: observed, version: asObj(init.agentInfo).version });
+      ctx.observe?.({ modelId: observed, version: asObj(init.agentInfo).version,
+        imageInput: typeof promptCaps.image === "boolean" ? promptCaps.image : undefined });
       ctx.submitted();
       settleFn = (reason: string, err?: string) => {
         if (settled) return;

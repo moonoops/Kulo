@@ -102,10 +102,10 @@ async function stageAndRun(mgr: RecoveryManager, p: Pl, opts?: { expectedBaseId?
   return stored;
 }
 
-function recFx() {
+function recFx(dataVersion?: number) {
   const dir = td();
   const dataDir = j(dir, "data");
-  const mgr = mkMgr(dataDir);
+  const mgr = mkMgr(dataDir, { dataVersion });
   const pl = (v: string, t?: string, o?: PlOpts) => mkPayload(dir, v, t, o);
   const mk = (o?: ConstructorParameters<typeof RecoveryManager>[1]) => mkMgr(dataDir, o);
   const init = (p: Pl, m = mgr) => m.initializeBaseline(p.root, p.manifest);
@@ -120,7 +120,7 @@ function recFx() {
 }
 
 async function initFx(ver = "v1", cycle = true, opts?: PlOpts) {
-  const f = recFx();
+  const f = recFx(opts?.dataVersion);
   const base = await f.pl(ver, ver, opts);
   await f.init(base);
   if (cycle) await runCycle(f.mgr);
@@ -245,7 +245,7 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     const f3 = await initFx("v1");
     const db = j(f3.dataDir, "hub/kulo.sqlite");
     writeFile(db, "keep-db");
-    writeStateVer(f3.dataDir, 3);
+    writeStateVer(f3.dataDir, f3.base.manifest.dataVersion);
     const bad = await f3.pl("v2");
     await f3.sched(bad);
     const badL = await f3.mgr.prepareLaunch();

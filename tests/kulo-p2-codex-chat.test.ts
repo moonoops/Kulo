@@ -590,7 +590,8 @@ it("blocks a native Codex member from delegating to agy through the actual Kulo 
     });
     const result = resp.body.result as { isError?: boolean; content: { text: string }[] };
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toContain("普通成员只能自己执行");
+    expect(result.content[0]!.text).toContain("Only your own execution");
+    expect(result).toMatchObject({ structuredContent: { code: "invalid_arguments", side_effect: false } });
     expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toEqual([]);
     expect(runs.filter(r => !r.mainBrain)).toHaveLength(0);
   } finally {

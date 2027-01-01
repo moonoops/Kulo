@@ -7,10 +7,10 @@ import { checkedNativeAnswer } from "../packages/hub/src/attachment-delivery.js"
 import { requestsChatAttachment } from "../packages/hub/src/attachment-request.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { resolveGeneratedMediaName, resolvePublishedDisplayName } from "../packages/hub/src/uploads.js";
-import { waitFor } from "./helpers/temp-env.js";
+import { createGate, waitFor } from "./helpers/temp-env.js";
 import {
-  allToolResults, allUserText, createHubFixture, sendAndWait, toolResultText, toolTurn, waitForTopicSettled,
-  type HubFixture,
+  allToolResults, allUserText, collectContextTools, createHubFixture, reportTurn, sendAndWait, toolResultText, toolTurn, waitForTopicSettled,
+  type HubFixture, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
 
 const files = async (hub: HubFixture["hub"], topicId = "root") =>
@@ -19,7 +19,74 @@ const request = "请把 result.csv 作为附件发送到这条对话里。";
 const pub = () => toolTurn("kulo_publish_asset", { path: "result.csv" });
 const csv = "item,count\nbook,2\n";
 
+function csvAssignment(member: () => string, receipts?: unknown[]): HubFixtureOptions["worker"] {
+  let step = 0, taskId = "";
+  return ctx => {
+    if (!collectContextTools(ctx).has("kulo_work")) {
+      return allToolResults(ctx, "write").length
+        ? reportTurn("已汇总", { files: [{ path: "result.csv" }] })
+        : toolTurn("write", { path: "result.csv", content: csv });
+    }
+    const result = () => JSON.parse(toolResultText(allToolResults(ctx, "kulo_work").at(-1)));
+    switch (step++) {
+      case 0: return toolTurn("kulo_work", { action: "delegate", member_id: member(), goal: "汇总书籍并提交 CSV 原件" });
+      case 1: taskId = result().task_id; return toolTurn("kulo_work", { action: "wait" });
+      case 2: return toolTurn("kulo_work", { action: "inspect", task_id: taskId });
+      case 3: return toolTurn("kulo_work", { action: "inspect", task_id: taskId, asset_id: result().report.attachments[0].id });
+      case 4:
+        if (result().text !== csv) return toolTurn("kulo_report", { state: "failed", summary: "CSV 内容不匹配" });
+        return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: "已核对原件" });
+      case 5:
+        if (receipts) {
+          receipts.push(result().staged_asset_ids);
+          return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: "已核对原件" });
+        }
+        return reportTurn("汇总原件已核对");
+      default:
+        receipts?.push(result().staged_asset_ids);
+        return reportTurn("汇总原件已核对");
+    }
+  };
+}
+
 describe("requested chat attachments", () => {
+  it("honors an in-flight change to local-only delivery even when the original id is known", async () => {
+    const gate = createGate(), correction = "改为只保存在本地，不要发附件。";
+    let active = false, attempted = false, assetId = "";
+    const { hub, scripted } = await createHubFixture({
+      enableLocalEnv: true, config: { roles: {}, externalClients: {} },
+      orchestrator: [
+        toolTurn("kulo_dispatch", { inline_wait_ms: 0 }), "正在准备。",
+        async () => {
+          const [ticket] = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
+          assetId = ticket!.latestReport!.attachments![0]!.id;
+          return toolTurn("kulo_publish_asset", { asset_id: assetId });
+        },
+        () => { attempted = true; return "按最新要求仅保存在本地。"; },
+      ],
+      worker: async ctx => {
+        if (!allUserText(ctx).includes(correction)) {
+          active = true;
+          await gate.promise;
+          return reportTurn("旧稿");
+        }
+        return allToolResults(ctx, "write").length
+          ? reportTurn("已生成本地文件", { files: [{ path: "result.csv" }] })
+          : toolTurn("write", { path: "result.csv", content: csv });
+      },
+    });
+    try {
+      await sendAndWait(hub, request);
+      await waitFor(() => active);
+      const [ticket] = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
+      await hub.steerTicket({ ticketId: ticket!.id, commandId: "change-delivery", text: correction });
+    } finally { gate.resolve(); }
+    await waitForTopicSettled(hub, "root", () => attempted);
+    expect(assetId).toBeTruthy();
+    const calls = scripted!.calls.filter(c => c.role === "orchestrator");
+    expect(allToolResults(calls.at(-1)!.ctx, "kulo_publish_asset").at(-1)?.isError).toBe(true);
+    expect(await files(hub)).toHaveLength(0);
+  });
   it.each([false, true])("keeps the sanitized troubleshooting note when a requested file is missing (%s)", async missing => {
     const name = "Kulo-reply-check.md";
     const body = formatReplyHandoff({ id: 37, role: "system_note", meta: {
@@ -153,22 +220,20 @@ describe("requested chat attachments", () => {
   it("shares a verified delivery between the original request and its asynchronous member return", async () => {
     const models = [{ id: "test-model" }, { id: "member-api" }];
     let memberId = "", assetId = "", sawRelay = false;
+    const receipts: unknown[] = [];
     const { hub } = await createHubFixture({
       enableLocalEnv: true,
       config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } }, scripted: { models },
-      worker: [
-        toolTurn("write", { path: "result.csv", content: csv }),
-        toolTurn("kulo_report", { state: "ready", summary: "已汇总", files: [{ path: "result.csv" }] }),
-      ],
+      worker: csvAssignment(() => memberId, receipts),
       orchestrator: [
         () => toolTurn("kulo_dispatch", {
-          command_id: "table", member_id: memberId, title: "汇总", goal: "汇总书籍", scope: "生成表格", inline_wait_ms: 0,
+          command_id: "table", title: "汇总", scope: "生成表格", inline_wait_ms: 0,
         }),
         async () => {
           assetId = await waitFor(async () => {
             const state = await hub.harness.snapshot(KuloStateDoc, BG);
-            const ticket = Object.values(state!.tickets)[0];
-            return ticket?.status === "ready" && ticket.latestReport?.attachments?.[0]?.id;
+            const ticket = Object.values(state!.tickets).find(t => t.executionRoute?.kind === "own");
+            return ticket?.finalRelay?.state === "submitted" && ticket.latestReport?.attachments?.[0]?.id;
           });
           return toolTurn("kulo_publish_asset", { asset_id: assetId });
         },
@@ -187,6 +252,7 @@ describe("requested chat attachments", () => {
     const { messages } = await waitForTopicSettled(hub, "root", () => sawRelay);
     expect(messages.map(m => m.text)).toContain("汇总表已发送。");
     expect(messages.map(m => m.text)).toContain("已核对。");
+    expect(receipts).toEqual([[assetId], [assetId]]);
     expect(await files(hub)).toMatchObject([{ id: assetId }]);
   });
 
@@ -262,13 +328,10 @@ describe("requested chat attachments", () => {
     const { hub, api, scripted } = await createHubFixture({
       http: true, enableLocalEnv: true,
       config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } }, scripted: { models },
-      worker: [
-        toolTurn("write", { path: "result.csv", content: csv }),
-        toolTurn("kulo_report", { state: "ready", summary: "已汇总", files: [{ path: "result.csv" }] }),
-      ],
+      worker: csvAssignment(() => memberId),
       orchestrator: [
         () => toolTurn("kulo_dispatch", {
-          command_id: "compile", member_id: memberId, title: "汇总", goal: "统计书籍", scope: "生成 CSV 文件", inline_wait_ms: 0,
+          command_id: "compile", title: "汇总", scope: "生成 CSV 文件", inline_wait_ms: 0,
         }),
         "已交给 Coder。",
         ctx => {
@@ -315,8 +378,12 @@ describe("requested chat attachments", () => {
       expect(messages.at(-1)?.text).toContain("未送达");
     }
     expect(await files(hub, coder.topicId)).toHaveLength(0);
-    expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(1);
-    expect(scripted!.calls.filter(c => c.role === "worker")).toHaveLength(2);
+    const tickets = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
+    expect(tickets).toHaveLength(2);
+    const child = tickets.find(t => t.role === memberId)!;
+    expect(child.executionRoute).toMatchObject({ kind: "assignment", accepted: { runEpoch: child.runEpoch } });
+    expect(child.finalRelay).toBeUndefined();
+    expect(scripted!.calls.filter(c => c.role === "worker" && c.modelId === "member-api")).toHaveLength(2);
   });
 
   it("honors model-chosen display names on asset_id publication and keeps original name when withheld", async () => {

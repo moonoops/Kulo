@@ -4,6 +4,8 @@ import type { RolePreset, TicketCardView, TicketRecord } from "@kulo/protocol";
 import type { KuloActionConfirmations, PendingActionConfirmation } from "./action-confirmations.js";
 import { compact } from "./core/validation.js";
 import { writeDeliveryReceipt, type DeliveryIntent } from "./delivery-receipts.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
+import { receiveMemberReport, type MemberWake } from "./execution-wait.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import * as S from "./state.js";
 import { collectSupersededAncestors, discardStagedMetadataInTx, suppressTicketRecoveryLineage } from "./ticket-dispatch.js";
@@ -25,17 +27,23 @@ export function canParkTicket(t: Readonly<TicketRecord> | undefined, state: Read
 
 // Parking during the delivery checkpoint would lose the worker's question.
 export function isDeliveringTicketReport(task: Awaited<ReturnType<Tx["task"]>>, workerKind: string, t: TicketRecord) {
-  if (task?.kind !== workerKind || (task.state.status !== "running" && task.state.status !== "pending")) return false;
+  if (task?.kind !== workerKind || !["running", "pending", "sleeping"].includes(task.state.status)) return false;
   const input = task.input as WorkerTicketTaskInput;
-  return input.ticketId === t.id && input.runEpoch === t.runEpoch && (task.state.checkpoint as WorkerTicketTaskState).phase === "deliver_report";
+  if (input.ticketId !== t.id || input.runEpoch !== t.runEpoch) return false;
+  const phase = (task.state.checkpoint as WorkerTicketTaskState).phase;
+  // An MCP report is durable before the ACP turn ends. The scheduler must
+  // still settle the native run and route the block to the correct recipient.
+  return phase === "deliver_report" || (!t.waiting && t.latestReport?.state === "blocked"
+    && !!t.externalExecution?.explicitReportVersion && (phase === "external_wait" || phase === "run_worker"));
 }
 
 export interface AdmittedTicketStop {
   epoch: number; previousEpoch: number; activeTaskId?: number; stoppedReason: string; priorWaitingCardId?: string;
 }
 export interface FinalizeTicketStopDeps {
+  memberWake: MemberWake;
   harness: Harness; actionConfirmations: KuloActionConfirmations; uiCards: KuloUiCards;
-  getRoles: () => Record<string, RolePreset>; clearComputerHandoff: (id: string) => void;
+  getRoles: () => Record<string, RolePreset>;
   cancelConnectionRequests: (id: string) => void; stopChildTicket: (id: string, reason: string, ctx: Context) => Promise<TicketCardView>;
   stopMediaJobs: (id: string) => Promise<void>; releaseTicketExecution: (t: Readonly<TicketRecord>) => Promise<{ cleanupPending: boolean }>;
   untrackWorker: (id: string, prevEpoch: number) => void; resumeIfReady: (pending: boolean, ticket: Readonly<TicketRecord>) => void;
@@ -63,12 +71,10 @@ export function resolveDirectStopCardTarget(pending: Readonly<PendingActionConfi
     const ch = pending.payload.options.find((o) => o.id === logical);
     return ch?.action === "stop" ? { ticketId: pending.payload.ticketId, reason: ch.value?.trim() || ch.label || "手动停止" } : undefined;
   }
-  return pending.payload.kind === "computer_handoff" && logical === "cancel"
-    ? { ticketId: pending.payload.ticketId, reason: "用户跳过人工接管并停止任务" } : undefined;
+  return undefined;
 }
 
 export function resolveSteerDirectStopReason(t: Readonly<TicketRecord>, linked: Readonly<PendingActionConfirmation> | undefined, optId: string, text: string) {
-  if (linked?.payload.kind === "computer_handoff" && linked.status === "pending" && optId === "cancel") return "用户跳过人工接管并停止任务";
   const active = linked && (linked.status === "pending" || linked.status === "pending_orchestrator");
   const wOpt = t.waiting?.options?.find((o) => o.id === optId);
   const cOpt = active && linked.payload.kind === "ticket_decision" ? linked.payload.options.find((o) => o.id === optId) : undefined;
@@ -87,7 +93,10 @@ export async function admitTicketStopInTx(
   const t = S.ownRecordValue(st.tickets, p.ticketId);
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (p.authorizeInTx) await p.authorizeInTx(tx, t);
-  const wasOpen = S.isTicketUnfinished(t);
+  // Resolve a group subscription against the original live route. After the
+  // transition a stopped execution has no authority to publish a report.
+  const openSource = S.isTicketUnfinished(t) && !isInternalAssignment(t) && t.memberExecution && t.memberExecution.scope !== "private"
+    ? { ...t } : undefined;
   const previousEpoch = t.runEpoch;
   const prevTaskId = t.activeTaskId;
   const priorWaitingCardId = t.waiting?.cardId;
@@ -100,7 +109,8 @@ export async function admitTicketStopInTx(
   }
   const now = Date.now();
   S.transitionTicketStatus(t, "stopped", now);
-  if (wasOpen) await publishStoppedMemberTask(tx, st, t);
+  if (t.executionRoute?.kind === "own") delete t.executionRoute.waitForMembers;
+  if (openSource) await publishStoppedMemberTask(tx, st, openSource);
   for (const target of [t, ...collectSupersededAncestors(st, t)]) {
     if (!target.recovery) continue;
     const pr = target.recovery;
@@ -142,11 +152,13 @@ export async function finalizeTicketStop(
   ctx: Context,
 ): Promise<TicketCardView> {
   const { ticketId: id, reason, epoch, previousEpoch, activeTaskId, priorWaitingCardId, snapshot, ticket, intent } = p;
-  d.clearComputerHandoff(id);
   d.cancelConnectionRequests(id);
+  // The pre-admission snapshot may miss a child committed just before stop.
+  // Admission sealed the parent's epoch; collect its children only after it.
+  const family = ticket.executionRoute?.kind === "own" ? await d.harness.snapshot(S.KuloStateDoc, ctx) : snapshot;
   const childStops = await Promise.allSettled(
-    Object.values(snapshot?.tickets ?? {})
-      .filter((c) => c.id !== id && c.parentTicketId === id && (S.isTicketUnfinished(c) || c.cleanupPending))
+    Object.values(family?.tickets ?? {})
+      .filter((c) => c.id !== id && (c.parentTicketId === id || S.isExecutionChildOf(ticket, c)) && (S.isTicketUnfinished(c) || c.cleanupPending))
       .map((c) => d.stopChildTicket(c.id, reason ?? "父任务已停止", ctx)),
   );
   const childCleanup = childStops.some((r) => r.status === "rejected" || r.value.cleanupPending);
@@ -166,6 +178,11 @@ export async function finalizeTicketStop(
       S.releaseSlot(st, id);
       const cancellations = (await tx.doc(KuloProjectsDoc)).cancellations;
       if (cancellations && Object.hasOwn(cancellations, id)) delete cancellations[id];
+      if (t.executionRoute?.kind === "assignment") {
+        const now = Date.now();
+        t.latestReport = { state: "blocked", summary: "成员工作已停止。", at: now };
+        await receiveMemberReport(tx, st, t, d.memberWake, now);
+      }
     }
     await writeDeliveryReceipt(tx, intent, { ticketId: id }, "complete", priorWaitingCardId ? { priorWaitingCardId } : {});
     return S.toTicketCardView(t, d.getRoles());

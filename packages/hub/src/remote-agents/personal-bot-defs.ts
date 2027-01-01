@@ -157,7 +157,7 @@ export function buildPersonalBotWakeupPrompt(kind: P.PersonalExternalAgentKind, 
       "如果当前工作区未启用 MCP Events 触发器，请创建一个每 5 分钟运行的定时任务：调用 Kulo 的 poll_messages(mark_delivered=true) 检查新消息，有消息时处理并用 post_message 回复。",
     ].join("\n");
   }
-  return `为 Kulo（${botName}）连接器创建一个 Webhook 触发器 Routine：当收到 Kulo 推送的 message.received Webhook 时，读取载荷中的 text 与 task_id，立即处理并通过 Kulo MCP 的 post_message（带 reply_to_task_id=task_id）回复；首次连接可调用 sync_bot_profile。创建后请将生成的 Webhook URL 与签名密钥（whsec_...）粘贴回 Kulo。`;
+  return `为 Kulo（${botName}）连接器创建一个 Webhook 触发器 Routine：当收到 Kulo 推送的 message.received Webhook 时，读取载荷中的 text 与 task_id，立即处理并通过 Kulo MCP 的 post_message（带 reply_to_task_id=task_id）回复；首次连接可调用 sync_bot_profile。创建后请将生成的 POST URL 与密钥粘贴回 Kulo。`;
 }
 
 export function buildPersonalBotConnectGuide(input: {

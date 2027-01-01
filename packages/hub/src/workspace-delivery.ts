@@ -2,6 +2,7 @@ import { AssistantEntry, type ConversationId, type JsonObject, type Tx } from "@
 import type { TicketRecord } from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { compact } from "./core/validation.js";
+import { isInternalAssignment } from "./execution-wait-guard.js";
 import { buildMainBrainAssistantMessage } from "./main-brain-delta-sync.js";
 import { nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
@@ -14,7 +15,7 @@ import { finishWorkspaceRequestIfIdle, recordWorkspaceChange } from "./workspace
  * there is no other work left to speak for the same request. */
 export async function publishStoppedMemberTask(tx: Tx, st: KuloDurableState, ticket: TicketRecord) {
   const m = ticket.memberExecution;
-  if (!m || m.scope === "private") return;
+  if (isInternalAssignment(ticket) || !m || m.scope === "private") return;
   const source = await workspaceTicketSource(tx, st, ticket);
   if (!source) return;
   await finishWorkspaceRequestIfIdle(tx, st, source.groupCid, source.sourceEntryId, m.authorId, "已停止");
@@ -23,11 +24,11 @@ export async function publishStoppedMemberTask(tx: Tx, st: KuloDurableState, tic
 /** Publish progress once. Only explicit subscribers may be resumed. */
 export async function publishMemberUpdate(tx: Tx, ticket: TicketRecord) {
   const m = ticket.memberExecution, report = ticket.latestReport, cid = ticket.originConversationId;
-  if (!m || m.scope === "private" || m.mode !== "delegated" || !cid || !report ||
+  if (isInternalAssignment(ticket) || !m || m.scope === "private" || m.mode !== "delegated" || !cid || !report ||
       (report.state !== "progress" && report.state !== "blocked")) return false;
   const st = await tx.doc(KuloStateDoc);
   const live = st.tickets[ticket.id];
-  if (!live || live.runEpoch !== ticket.runEpoch || !memberTicketInScope(st, live) ||
+  if (!live || isInternalAssignment(live) || live.runEpoch !== ticket.runEpoch || !memberTicketInScope(st, live) ||
       live.status === "closed" || live.status === "stopped" || live.status === "pausing") return false;
   const member = workspaceMember(st, m.memberId);
   const question = report.question?.trim();

@@ -4,13 +4,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
 import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
-import { EnvManager, ExternalAgentService, SharedBrowserPool, WarmSessionPool } from "@kulo/env";
+import { EnvManager, ExternalAgentService, WarmSessionPool } from "@kulo/env";
 import {
   type ExternalAgentRequest, type ExternalAgentResponse,
   type ExternalAgentRun, type ExternalAgentStreamDelta, type ExternalClientConnection, type TicketRecord,
 } from "@kulo/protocol";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
-import { SharedBrowserPoolError } from "../packages/env/src/shared-browser-pool.js";
+import { ComputerSurfaceRegistry } from "../packages/hub/src/computer/computer-surfaces.js";
 import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { applyExternalRunSnapshotToTicket, pollExternalWorkerRun } from "../packages/hub/src/scheduler-external-settle.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
@@ -194,121 +194,77 @@ describe("1. WarmSessionPool concurrency, faults & leak checks", () => {
   });
 });
 
-describe("2. SharedBrowserPool serialization, handoff races & multi-profile isolation", () => {
-  it("serializes execute, protects in-flight leases from idleTimeout, rejects transfer/release/stale races & cleans AbortSignal", async () => {
-    let activeCount = 0;
-    let maxActive = 0;
-    const order: string[] = [];
-    const expired: string[] = [];
-    const gate = createDeferred<void>();
-    const pool = new SharedBrowserPool({
-      idleTimeoutMs: 30,
-      onIdleExpired: (l) => { expired.push(l.profileRef); },
-      port: {
-        request: async (req) => {
-          activeCount += 1;
-          maxActive = Math.max(maxActive, activeCount);
-          order.push(`${req.sessionId}:${req.action}:${req.url ?? ""}`);
-          if (req.url === "https://slow.test") await gate.promise;
-          else await sleep(15);
-          activeCount -= 1;
-          return { ok: true, tool: "browser", action: req.action, data: { url: req.url } };
-        },
-      },
+describe("2. ComputerSurfaceRegistry lifecycle, LRU eviction, userRequest & ticket deferral", () => {
+  it("evicts oldest unviewed managed surface at 4-process limit, respects viewers/userRequest, detaches live & defers worker close", async () => {
+    const env = makeEnvDescriptor({ id: "local", name: "Local Mac", capabilities: ["agent-browser", "agent-browser-v2", "agent-browser-live", "agent-desktop"] });
+    const closed: Array<{ envId: string; tool: string; sessionId: string }> = [];
+    const resolvedReqs: Array<{ surfaceId: string; reason: string }> = [];
+    let clock = 1_000;
+    const reg = new ComputerSurfaceRegistry({
+      getEnvDescriptor: (id) => (id === env.id ? env : undefined),
+      closeEnvSession: async (envId, tool, sessionId) => { closed.push({ envId, tool, sessionId }); },
+      onResolveUserRequest: async (s, req) => { resolvedReqs.push({ surfaceId: s.id, reason: req.reason }); },
+      idleTtlMs: 40,
+      now: () => (clock += 10),
     });
-    registerCleanup(() => pool.closeAll());
+    registerCleanup(() => reg.closeAll(false));
 
-    const pSlow = pool.execute("owner-1", { tool: "browser", action: "open", url: "https://slow.test", profileRef: "prof-a" });
-    const pFast = pool.execute("owner-1", { tool: "browser", action: "snapshot", profileRef: "prof-a" });
-    const pProfB = pool.execute("owner-2", { tool: "browser", action: "open", url: "https://b.test", profileRef: "prof-b" });
-    await sleep(50); // > idleTimeoutMs; in-flight lease must not expire
-    expect(pool.getLease("prof-a")?.ownerId).toBe("owner-1");
-    expect(expired).not.toContain("prof-a");
-    gate.resolve();
-    await Promise.all([pSlow, pFast, pProfB]);
-    expect(maxActive).toBeLessThanOrEqual(2);
-    expect(order.filter((x) => x.startsWith("kulo-pool-prof-a:"))).toEqual([
-      "kulo-pool-prof-a:open:https://slow.test",
-      "kulo-pool-prof-a:snapshot:",
-    ]);
-    expect(order).toContain("kulo-pool-prof-b:open:https://b.test");
+    // Create 4 managed browser surfaces on the same env
+    const names = ["s1", "s2", "s3", "s4"] as const;
+    const created = [];
+    for (const name of names) {
+      const r = await reg.resolveOrCreate({ topicId: "root", tool: "browser", name, envId: env.id, mode: "managed" });
+      expect(r.ok).toBe(true);
+      if (r.ok) { reg.touch(r.surface.id, { state: "ready", url: `https://${name}.test` }); created.push(r.surface); }
+    }
+    // Opening a 5th managed surface evicts oldest unviewed (s1)
+    const r5 = await reg.resolveOrCreate({ topicId: "root", tool: "browser", name: "s5", envId: env.id, mode: "managed" });
+    expect(r5.ok).toBe(true);
+    if (r5.ok) {
+      expect(r5.evicted).toHaveLength(1);
+      expect(r5.evicted![0]!.name).toBe("s1");
+      reg.touch(r5.surface.id, { state: "ready" });
+    }
+    expect(closed.some((c) => c.sessionId === created[0]!.sessionId)).toBe(true);
 
-    // Queued execute vs transfer, release+reacquire, and close vs transfer races
-    const holdGate = createDeferred<void>();
-    const racePool = new SharedBrowserPool({
-      idleTimeoutMs: 25,
-      port: {
-        request: async (req) => {
-          if (req.url === "https://hold.test") await holdGate.promise;
-          return { ok: true, tool: "browser", action: req.action };
-        },
-      },
+    // When all 4 remaining surfaces are actively viewed or awaiting userRequest, a 5th fails with SESSION_LIMIT
+    for (const s of reg.list("root")) reg.markViewerChange(s.id, 1);
+    const blocked = await reg.resolveOrCreate({ topicId: "root", tool: "browser", name: "s6", envId: env.id, mode: "managed" });
+    expect(blocked).toMatchObject({ ok: false, code: "SESSION_LIMIT" });
+    if (!blocked.ok) expect(blocked.surfaces).toHaveLength(4);
+    for (const s of reg.list("root")) reg.markViewerChange(s.id, -1);
+
+    // Live surface does not count against managed 4-process limit and resolves userRequest cleanly
+    const liveRes = await reg.resolveOrCreate({ topicId: "root", tool: "browser", name: "live", envId: env.id, mode: "live" });
+    expect(liveRes.ok).toBe(true);
+    if (liveRes.ok) {
+      reg.touch(liveRes.surface.id, { state: "ready" });
+      reg.requestUser(liveRes.surface.id, { reason: "Complete 2FA", requestedBy: { scope: "main" } });
+      await sleep(60); // > idleTtlMs; active userRequest suppresses idle auto-close
+      expect(reg.get(liveRes.surface.id)?.state).toBe("ready");
+      const done = await reg.resolveUserRequest(liveRes.surface.id, "root");
+      expect(done.ok).toBe(true);
+      expect(resolvedReqs).toEqual([{ surfaceId: liveRes.surface.id, reason: "Complete 2FA" }]);
+    }
+
+    // Worker-owned surface defers close while viewed or userRequest active, then auto-closes once both clear
+    const wRes = await reg.resolveOrCreate({
+      topicId: "t2", tool: "desktop", name: "task-T-1", envId: env.id, ownerTicketId: "T-1", app: "Finder",
     });
-    registerCleanup(() => racePool.closeAll());
-    const holdP = racePool.execute("a", { tool: "browser", action: "open", url: "https://hold.test" });
-    const staleTransferP = racePool.execute("a", { tool: "browser", action: "snapshot" }).catch((e: SharedBrowserPoolError) => e.code);
-    await sleep(10);
-    racePool.transfer("a", "b");
-    holdGate.resolve();
-    await holdP;
-    expect(await staleTransferP).toBe("LEASE_CONFLICT");
-
-    const relGate = createDeferred<void>();
-    const relPool = new SharedBrowserPool({
-      idleTimeoutMs: 200,
-      port: {
-        request: async (req) => {
-          if (req.url === "https://hold2.test" || req.action === "close") await relGate.promise;
-          return { ok: true, tool: "browser", action: req.action };
-        },
-      },
-    });
-    registerCleanup(() => relPool.closeAll());
-    const h2 = relPool.execute("a", { tool: "browser", action: "open", url: "https://hold2.test" });
-    const staleRelP = relPool.execute("a", { tool: "browser", action: "snapshot" }).catch((e: SharedBrowserPoolError) => e.code);
-    await sleep(10);
-    relPool.release("a");
-    relPool.acquire("a");
-    relGate.resolve();
-    await h2;
-    expect(await staleRelP).toBe("LEASE_CONFLICT");
-
-    const closeGate = createDeferred<void>();
-    const closePool = new SharedBrowserPool({
-      idleTimeoutMs: 200,
-      port: {
-        request: async (req) => { if (req.action === "close") await closeGate.promise; return { ok: true, tool: "browser", action: req.action }; },
-      },
-    });
-    registerCleanup(() => closePool.closeAll());
-    const closingP = closePool.execute("a", { tool: "browser", action: "close" });
-    await sleep(10);
-    closePool.transfer("a", "b");
-    closeGate.resolve();
-    await closingP;
-    expect(closePool.getLease()?.ownerId).toBe("b");
-
-    // Handoff validation + AbortSignal cleanup + stale replay rejection + idle expiry
-    const ho = racePool.beginHandoff("b", "default", { reason: "2FA login" });
-    expect(() => racePool.completeHandoff(ho.resumeToken, "bogus" as never)).toThrow(SharedBrowserPoolError);
-    expect(() => racePool.completeHandoff(ho.resumeToken, { status: "resumed", nextOwnerId: "__proto__" })).toThrow(SharedBrowserPoolError);
-    const ctl = new AbortController();
-    const wAbort = racePool.waitForHandoff(ho.resumeToken, ctl.signal).catch((e: SharedBrowserPoolError) => e.code);
-    const wKeep1 = racePool.waitForHandoff(ho.resumeToken);
-    const wKeep2 = racePool.waitForHandoff(ho.resumeToken);
-    ctl.abort();
-    expect(await wAbort).toBe("INVALID_ARGUMENT");
-    const completed = racePool.completeHandoff(ho.resumeToken, { status: "resumed", nextOwnerId: "c", note: "done" });
-    const [r1, r2] = await Promise.all([wKeep1, wKeep2]);
-    expect([completed.ownerId, r1.ownerId, r2.ownerId]).toEqual(["c", "c", "c"]);
-    r1.handoff!.note = "mutated";
-    expect(r2.handoff!.note).toBe("done");
-    expect(() => racePool.completeHandoff(ho.resumeToken)).toThrow(expect.objectContaining({ code: "HANDOFF_NOT_FOUND" }));
-    await expect(racePool.waitForHandoff(ho.resumeToken)).rejects.toMatchObject({ code: "HANDOFF_NOT_FOUND" });
-
-    const ho2 = racePool.beginHandoff("d", "isolated-2", { reason: "CAPTCHA" });
-    expect(await racePool.waitForHandoff(ho2.resumeToken).catch((e: SharedBrowserPoolError) => e.code)).toBe("HANDOFF_NOT_FOUND");
-    expect(racePool.getLease("isolated-2")).toBeUndefined();
+    expect(wRes.ok).toBe(true);
+    if (wRes.ok) {
+      const ws = wRes.surface;
+      reg.touch(ws.id, { state: "ready" });
+      reg.markViewerChange(ws.id, 1);
+      reg.requestUser(ws.id, { reason: "Confirm dialog", requestedBy: { scope: "worker", ticketId: "T-1" } });
+      await Promise.all(reg.onTicketEnded("T-1"));
+      expect(reg.get(ws.id)?.state).toBe("ready");
+      await reg.resolveUserRequest(ws.id, "t2");
+      expect(reg.get(ws.id)?.state).toBe("ready"); // still viewed
+      reg.markViewerChange(ws.id, -1);
+      await waitFor(() => !reg.get(ws.id), { timeoutMs: 2_000, intervalMs: 10 });
+      expect(closed.some((c) => c.tool === "desktop" && c.sessionId === ws.sessionId)).toBe(true);
+    }
   });
 });
 

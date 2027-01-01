@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { buildWorkerSandboxProfile, createMacSandboxCleanupCommand, defaultProtectedPaths } from "@kulo/env";
-import { RecoveryManager, createReleaseManifest, validateReleaseManifest, verifyRelease,
+import { RecoveryManager, RECOVERY_DATA_VERSION, createReleaseManifest, validateReleaseManifest, verifyRelease,
   writeReleaseManifest } from "@kulo/recovery";
 import { APPEARANCE_COLOR_TOKENS, DEFAULT_APPEARANCE_CUSTOMIZATION, appearanceContrast,
   appearanceCustomizationVariables as appVars, appearanceFontStack,
@@ -769,7 +769,7 @@ describe("self-customization & official update flow", () => {
 
   it("verifies signed updates, merge, flattening, conflict, archive replay", async () => {
     const f = await flowFx();
-    await signedUpd(f, "new-data", { dataVersion: 4 });
+    await signedUpd(f, "new-data", { dataVersion: RECOVERY_DATA_VERSION + 1 });
     await failCode(f.inst("new-data"), "customization_data_migration_unsupported");
     const migrated = await signedUpd(f, "new-storage", { storageFormat: "protected-sqlite-v1" });
     await failCode(f.inst("new-storage"), "customization_data_migration_unsupported");

@@ -376,12 +376,13 @@ export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
 export interface MainBrainAcpHostLaunchOptions extends Pick<
   ExternalDriverContext,
   "executable" | "inputsDir" | "overlapsProtected" | "pipe" | "registerCleanup" |
-  "event" | "activity" | "contextUsage" | "tokenUsage" | "sessionMode" | "session" | "submitted" | "complete" |
+  "event" | "activity" | "contextUsage" | "tokenUsage" | "sessionMode" | "session" | "sendingPrompt" | "submitted" | "complete" |
   "controlRoot" | "trustMode" | "blockedEnvNames" | "warmPipeFactory" | "accountRefDir" | "clarification"
 > {
   stateDir: string; request: Extract<ExternalAgentRequest, { operation: "run" }>;
   projectRegistry?: ProjectDirectoryRegistry;
   toolHandler: (invocation: MainBrainMcpInvocation) => Promise<unknown>;
+  onCorrection?: MainBrainMcpOptions["onCorrection"];
   redact?: (text: string) => string; homeDir?: string; availableCommandsTimeoutMs?: number;
   warmPool?: WarmSessionPool; permission?: ExternalDriverContext["permission"];
   instructionTracker?: InstructionDeltaTracker;
@@ -391,7 +392,7 @@ export interface MainBrainAcpHostLaunchOptions extends Pick<
 export async function launchMainBrainAcpTurn(
   o: MainBrainAcpHostLaunchOptions,
 ): Promise<{ driver: ExternalDriver; mcp: MainBrainMcpServer; dirs: MainBrainIsolationDirs }> {
-  const { stateDir: root, request: req, projectRegistry, toolHandler, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
+  const { stateDir: root, request: req, projectRegistry, toolHandler, onCorrection, redact, homeDir, availableCommandsTimeoutMs, warmPool, instructionTracker, claudeQueryFn, ...driverBase } = o;
   const mb = req.mainBrain;
   if (!mb || mb.mode !== "main_brain") throw new Error("Missing mainBrain options");
   const kind = req.binding.kind;
@@ -439,7 +440,10 @@ export async function launchMainBrainAcpTurn(
     runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
     conversationId: mb.conversationId, turnToken: mb.turnToken, redact, scopedChat: !!mb.memberId,
     handler: (inv) => { assertWorkspace?.(); return toolHandler(inv); },
-    onCorrection: (tool, code) => o.event("state", `MCP input correction tool=${tool} code=${code}`),
+    onCorrection: (tool, code) => {
+      onCorrection?.(tool, code);
+      o.event("state", `MCP input correction tool=${tool} code=${code}`);
+    },
     ...(enabledTools ? { enabledTools } : {}),
   };
   const mcp = await startMainBrainMcp(mcpOpts);

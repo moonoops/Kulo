@@ -28,9 +28,18 @@ function setup() {
   vi.stubGlobal("WebSocket", Socket);
 }
 
-const sessions = { data: JSON.stringify({ type: "preview.sessions", sessions: [
-  { id: "session", ticketId: "ticket", tool: "desktop", envId: "env", deviceName: "Office", title: "Update" },
-] }) };
+const sessions = {
+  data: JSON.stringify({
+    type: "preview.sessions",
+    sessions: [
+      {
+        id: "session", topicId: "one", tool: "desktop", name: "desktop",
+        envId: "env", deviceName: "Office", state: "ready", interactive: false,
+        title: "Update", ownerTicketId: "ticket", ticketId: "ticket",
+      },
+    ],
+  }),
+};
 
 afterEach(() => {
   resetReactHarness();
@@ -73,8 +82,10 @@ describe("conversation preview subscription", () => {
     socket.onmessage!(sessions);
     const active = mount("topic");
     expect(active.state.sessions).toHaveLength(1);
-    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "preview.visibility", visible: true }));
+    expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: "preview.visibility", visible: true }));
+    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "preview.subscribe", id: "session", quality: "mini" }));
     active.client.openModal();
+    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "preview.quality", id: "session", quality: "interactive" }));
     expect(mount("topic", false).state).toBe(EMPTY_PREVIEW_STATE);
     expect(socket.close).toHaveBeenCalledOnce();
   });

@@ -14,7 +14,6 @@ type Definition = {
 type Scope = "member" | "worker" | "readOnly";
 const reads: Record<string, string> = {
   kulo_memory: "history_recent(limit?), history_search(query), history_read(ref).",
-  kulo_present: "inspect_asset/publish_asset(asset_id), generate_image/video(operation_id,prompt).",
   kulo_desktop: "Desktop status, snapshot(app), close.",
   kulo_browser: "Observe the browser. Batch steps: snapshot, read_all, get-url or get-text.",
   kulo_android: "Read-only. open only lists apps via args_json. virtual_screen status only. files grants/list/read only.",
@@ -24,7 +23,7 @@ const reads: Record<string, string> = {
 function allowed(scope: Scope, name: string, action: string) {
   if (scope === "worker") return true;
   if (scope === "member" || name === "kulo_skill") return memberChatActionAllowed(name, action);
-  if (name === "kulo_browser") return action === "batch" || isReadOnlyComputerAction("browser", action);
+  if (name === "kulo_browser") return action === "batch" || action === "tabs" || isReadOnlyComputerAction("browser", action);
   if (name === "kulo_desktop") return isReadOnlyComputerAction("desktop", action);
   if (name === "kulo_living_summary") return action === "read";
   if (name === "kulo_android") {
@@ -55,6 +54,8 @@ export function scopeTool<T extends Definition>(tool: T, scope: Scope, contracts
     for (const key of Object.keys(fields)) if (!keys.has(key)) delete fields[key];
   }
   if (scope === "readOnly" && name === "kulo_browser") {
+    if (fields.tab_op) fields.tab_op = E(["list"]);
+    delete fields.tab_index;
     const steps = fields.steps!, item = steps.items!, properties = item.properties!;
     const action = E(properties.action!.enum!.filter(isBrowserBatchReadAction));
     const keys = new Set(["action", "mode", ...rules?.read_all?.required ?? [], ...rules?.read_all?.only ?? []]);
@@ -69,8 +70,13 @@ export function scopeTool<T extends Definition>(tool: T, scope: Scope, contracts
 /** Keep mixed-operation error hints and tool lists in the same scope. */
 export function readOnlyWorkerContracts(base: ToolContracts): ToolContracts {
   const android = base.kulo_android!, actions = android.actions!;
+  const browser = base.kulo_browser!, bActions = browser.actions!;
   return {
     ...base,
+    kulo_browser: { ...browser, actions: {
+      ...bActions,
+      tabs: { required: ["tab_op"], only: ["device", "session", "mode"], usage: "tab_op=list only in read-only mode." },
+    } },
     kulo_connection_use: { ...base.kulo_connection_use!, usage: "Use HTTP path and GET or HEAD, or an authorized app/mcp action with params_json." },
     kulo_android: { ...android, actions: {
       ...actions,

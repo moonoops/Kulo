@@ -4,6 +4,8 @@ import * as D from "@earendil-works/pi-durable";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { reserveExternalRetry } from "./conversation-links.js";
 import { compact } from "./core/validation.js";
+import { KuloHttpError } from "./core/errors.js";
+import { replayBlocked } from "./main-brain-recovery.js";
 import type { MainBrainEnqueueInput } from "./main-brain-acp-helpers.js";
 import { extractMainBrainEntryPlainText, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
 import { entryProjectScope, relayIsCurrent, unverifiedLegacyRelay } from "./main-brain-relay.js";
@@ -15,8 +17,11 @@ import { isParallelWorkspaceEntry } from "./workspace-memory-replay.js";
 // and voice delegation use their own receipts, never a nearby user's input.
 export async function externalRetry(
   h: D.Harness, conv: D.Conversation, topicId: string, ctx: Context,
-  options: { uploads?: MainBrainUploadReader; redact: (s: string) => string; onAdmit?: (tx: D.Tx) => Promise<void> },
+  options: { uploads?: MainBrainUploadReader; redact: (s: string) => string; onAdmit?: (tx: D.Tx) => Promise<void>; failure?: string },
 ): Promise<MainBrainEnqueueInput | undefined> {
+  if (replayBlocked(options.failure)) {
+    throw new KuloHttpError(409, "retry_effects_uncertain", "请先核对原任务和已送达的内容，避免重复执行。");
+  }
   const conversationId = +conv.id;
   let sawAssistant = false;
   for (const entry of (await conv.entries({ order: "descending" }, 20, undefined, ctx)).items) {

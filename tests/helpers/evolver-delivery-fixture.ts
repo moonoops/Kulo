@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { AssistantMessage, TranscriptContext } from "@earendil-works/pi-ai";
-import { ToolResultEntry } from "@earendil-works/pi-durable";
+import { ToolResultEntry, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import type { TicketRecord } from "@kulo/protocol";
 import { historyAccess, historyView } from "../../packages/hub/src/authorized-history-access.js";
 import { publicationWindow } from "../../packages/hub/src/authorized-history-facts.js";
@@ -10,14 +10,16 @@ import { deliveryRelay, reviewLink, type ReviewTrace } from "../../packages/hub/
 import { auditDecisionMaterial, type DecisionInput, type DecisionMaterial } from "../../packages/hub/src/evolver-delivery-material.js";
 import type { DeliveryRound, ObservedPublication } from "../../packages/hub/src/evolver-delivery-scoring.js";
 import { KuloStateDoc, WorkerRelayEntry } from "../../packages/hub/src/state.js";
+import { captureDelegation } from "../../packages/hub/src/ticket-delegation.js";
 import { cloneDurable } from "../../packages/hub/src/ticket-card-view.js";
 import { ContentPublicationEntry } from "../../packages/hub/src/ui-cards.js";
 import { computeDeliverableRevision } from "../../packages/hub/src/work-verification.js";
+import { workspaceDispatchPolicy } from "../../packages/hub/src/workspace-assignment.js";
 import {
   allUserText, collectContextTools, createHubFixture, extractSystemText, lastUserText, textTurn, toolResultText, toolResults, toolTurn,
   type ScriptedCall,
 } from "./hub-harness.js";
-import { waitFor } from "./temp-env.js";
+import { createGate, waitFor } from "./temp-env.js";
 import { original, reports, overflow } from "./evolver-delivery-reports.js";
 
 import { baseline, candidate } from "./evolver-delivery-guidance.js";
@@ -33,7 +35,8 @@ const member = { defaultProvider: "openai", defaultModel: "member-api", thinking
 // Give only the synthetic review model a copy. Never mutate stored transcripts,
 // an ACP delegate's instructions, group inputs or general production prompts.
 export function scriptPrompt(prompt: string, variant: "A" | "B", ticket?: Readonly<TicketRecord>) {
-  if (variant === "A" || !ticket || ticket.originTopicId !== "root" || ticket.memberExecution?.scope !== "private"
+  if (variant === "A" || ticket?.executionVersion !== "member-v1" || ticket.executionRoute ||
+    ticket.originTopicId !== "root" || ticket.memberExecution?.scope !== "private"
     || ticket.memberExecution.mode !== "delegated" || ticket.memberExecution.assistant.mainBrain || ticket.externalExecution
     || ticket.relayAssistant?.mainBrain || ticket.finalRelay?.state !== "submitted"
     || ticket.finalRelay.combined?.length || ticket.finalRelay.combinedPrimary || !ticket.latestReport?.attachments?.length) return prompt;
@@ -119,6 +122,38 @@ function reviewCopy(ctx: TranscriptContext, rounds: Capture[], dir: string) {
 }
 
 type Fixture = Awaited<ReturnType<typeof createHubFixture>>;
+
+// H1–H6 compare the historical member-v1 review prompt. Recreate an existing
+// delegation in this isolated Hub only. The current front cannot dispatch a
+// member. The owner/assignment workflow is exercised separately in scripts/eval.
+async function replayHistoricalAssignment(hub: Fixture["hub"], memberId: string, input: EntryId) {
+  const cid = hub.rootConversation.id;
+  const validateSource = async (tx: Tx) => {
+    const source = await tx.entry(input);
+    if (!source || !KuloUserEntry.is(source) || source.conversationId !== cid || source.data.text !== question ||
+        source.data.requestId !== "chat-report") throw new Error("Missing original synthetic request");
+    const policy = workspaceDispatchPolicy(await tx.doc(KuloStateDoc), +cid, {
+      entryId: +input, text: source.data.text, intent: source.data.agentDispatchIntent, data: source.data,
+    });
+    if (policy.blocked || policy.selfOnly || policy.requiredMemberIds.length !== 1 || policy.requiredMemberIds[0] !== memberId ||
+        policy.excludedMemberIds.includes(memberId)) throw new Error("Synthetic member assignment is not authorized");
+  };
+  await hub.harness.commit(validateSource, BG);
+  const card = await hub.dispatchTicket({ commandId: "compare", memberId, title: "路径对比", goal: rule + "\n" + source,
+    scope: "制作 HTML 报告", acceptance: rule, inlineWaitMs: 0 });
+  await hub.harness.commit(async tx => {
+    await validateSource(tx);
+    const t = (await tx.doc(KuloStateDoc)).tickets[card.id];
+    if (!t || t.executionVersion !== "member-v1" || t.executionRoute || t.originConversationId !== cid ||
+        t.originTopicId !== "root" || t.externalExecution || t.runEpoch !== 1 || t.latestReport ||
+        t.memberExecution?.mode !== "delegated" || t.memberExecution.memberId !== memberId ||
+        t.memberExecution.authorId !== "kulo" || t.memberExecution.scope !== "private" ||
+        t.agentAssignment?.agentId !== memberId || !t.delegation) throw new Error("Unexpected historical delegation");
+    t.memberExecution.sourceEntryId = t.agentAssignment.sourceEntryId = +input;
+    await captureDelegation(tx, t, t.delegation.fingerprint);
+  }, BG);
+}
+
 export async function runDelivery(variant: "A" | "B", submitted: Submission = clean, script: Action | ReviewDriver = { action: "publish" },
   check?: (hub: Fixture["hub"], round: Capture, scripted: NonNullable<Fixture["scripted"]>, material: DecisionMaterial) => Promise<void>) {
   const started = performance.now();
@@ -127,11 +162,13 @@ export async function runDelivery(variant: "A" | "B", submitted: Submission = cl
   const rounds: Capture[] = [];
   const requests = new Map<number, DecisionInput[]>();
   let error: unknown;
+  const prepared = createGate();
   const steps = [...writeReport(submitted), ...(script.action === "revise" || script.action === "review" ? writeReport(clean) : [])];
   const fx = await createHubFixture({
     http: true, enableLocalEnv: true, scripted: { models },
     config: { roles: {}, model: { subscriptionModels: { openai: models } } },
-    worker: (ctx: TranscriptContext, call: ScriptedCall) => {
+    worker: async (ctx: TranscriptContext, call: ScriptedCall) => {
+      await prepared.promise;
       const last = toolResults(ctx).at(-1);
       if (last?.isError || !steps[call.index]) {
         error ??= new Error(last?.isError ? "合成成员工具失败 " + last.toolName + " " + toolResultText(last).slice(0, 300) : "合成成员已用完固定步骤。");
@@ -140,11 +177,7 @@ export async function runDelivery(variant: "A" | "B", submitted: Submission = cl
       return steps[call.index]!;
     },
     orchestrator: [
-      () => toolTurn("kulo_dispatch", {
-        command_id: "compare", member_id: memberId, title: "路径对比", goal: rule + "\n" + source,
-        scope: "制作 HTML 报告", acceptance: rule, inline_wait_ms: 0,
-      }),
-      "已委托 Coder。",
+      async () => { await prepared.promise; return "已委托 Coder。"; },
       async (ctx, call) => {
         if (error) return textTurn("测试中断。");
         try { return await review(ctx, call); }
@@ -266,7 +299,12 @@ export async function runDelivery(variant: "A" | "B", submitted: Submission = cl
     const coder = await hub.collaboration.saveAgent({ name: "Coder", instructions: "制作报告", memory: "", assistant: member });
     memberId = coder.id;
     const send = () => hub.sendUserMessage(question, { topicId: "root", requestId: "chat-report" }, BG);
-    await send();
+    const sent = await send();
+    const entry = await waitFor(async () => (await hub.rootConversation.entries({}, 20, undefined, BG)).items
+      .find(e => KuloUserEntry.is(e) && e.data.requestId === "chat-report"));
+    await replayHistoricalAssignment(hub, memberId, entry.id);
+    prepared.resolve();
+    await sent.wait(BG);
     await waitFor(async () => (done || !!error) && !(await hub.getTopicView("root", BG)).live.busy, {
       label: "delivery review", timeoutMs: script.action === "review" ? script.timeoutMs : 9_000,
       diagnose: () => fx.scripted!.calls.map(c => [c.role, c.modelId, toolResults(c.ctx).map(t => [t.toolName, t.isError])]),
@@ -328,5 +366,5 @@ export async function runDelivery(variant: "A" | "B", submitted: Submission = cl
       relays: entries.filter(e => WorkerRelayEntry.is(e)), delivered, misdirected: await attachments(coder.topicId),
       calls: fx.scripted!.calls.map(c => ({ role: c.role, model: c.modelId, hasSource: source.split("\n").every(line => allUserText(c.ctx).includes(line)) })),
     };
-  } finally { await fx.close(); }
+  } finally { prepared.resolve(); await fx.close(); }
 }

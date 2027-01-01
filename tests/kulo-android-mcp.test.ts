@@ -70,7 +70,7 @@ async function open(kind: "main" | "task") {
       topics: { root: { id: "root", conversationId: 1 }, direct: { id: "direct", conversationId: 3 } },
     }) },
     envManager: { localEnvId: "local", listEnvs: () => phones, requestAndroid: send },
-    computer: { settings: { browserEnabled: false, desktopEnabled: false } },
+    computer: { settings: { browserEnabled: false, desktopEnabled: false }, service: { hasAnyOnlineCapableComputer: () => false } },
     settingsStore: { getExecutionTrustMode: () => "sandboxed", getRoles: () => ({}), getExternalClients: () => ({}) },
     memoryRuntime: { builtinMemory: { isEffectiveActive: () => true, isSharedEffectiveActive: () => true } },
     getAndroidHubId: () => "hub-1", redact: (text: string) => text,

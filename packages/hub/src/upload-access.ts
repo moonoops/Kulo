@@ -6,7 +6,7 @@ import { KULO_AVATAR_SCOPE } from "./presentation-avatar.js";
 import { assertProjectDataPolicy, KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
-import { canReadTicketUpload, type TicketReviewScope } from "./ticket-review.js";
+import { canReadTicketUpload, type TicketReviewScope, type UploadMaterialization } from "./ticket-review.js";
 import type { KuloUploadStore, StoredUploadRecord } from "./uploads.js";
 
 export function conversationUploadScope(
@@ -58,7 +58,7 @@ export function assertMediaSourcePolicy(
 // A restrictive source always wins over ownership, another conversation, or a ticket preview grant.
 // undefined means the ordinary owner/conversation check still has to run.
 export function canUseUploadSource(
-  scope: TicketReviewScope, record: StoredUploadRecord, personal = false, materializingTicketId?: string,
+  scope: TicketReviewScope, record: StoredUploadRecord, personal = false, materializingTicketId?: UploadMaterialization,
 ): boolean | undefined {
   try {
     if (record.sourceProjectId) assertMediaSourcePolicy(scope, { projectId: record.sourceProjectId });

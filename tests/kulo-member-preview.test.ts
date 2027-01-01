@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { ChatAttachment } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isMemberTextPreview, memberFileBoundary } from "../packages/hub/src/member-preview.js";
@@ -33,17 +34,19 @@ async function setup(worker: HubFixtureOptions["worker"]) {
   const project = await hub.projects.create({ commandId: "fixture", name: "示例项目", deviceId: "local", workspaceDir });
   const uploads = vi.spyOn(hub.uploads, "saveUpload");
   const dispatch = {
-    command_id: "dev-work", member_id: member.id, project_id: project.id,
+    command_id: "dev-work", project_id: project.id,
     title: "调整字号", goal: "请修改 src/size.ts 并保存报告", scope: "修改副本", inline_wait_ms: 0,
   };
   const tickets = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
   const calls = () => scripted!.calls.filter(c => c.role === "worker");
-  const run = async (text: string, changes: Record<string, unknown> = {}, topicId = "root",
+  const run = async (text: string, changes: Record<string, unknown> = {},
     attachments?: ChatAttachment[]) => {
     scripted!.setHandlers({ worker, orchestrator: [
       toolTurn("kulo_dispatch", { ...dispatch, ...changes }), "已安排", "已核对",
     ] });
-    await sendAndWait(hub, text, { topicId, attachments });
+    // In a member's own chat a project must be named explicitly by the user.
+    const request = { ...dispatch, ...changes }.project_id ? `项目 ${project.id}\n${text}` : text;
+    await sendAndWait(hub, request, { topicId: member.topicId, attachments });
     return waitFor(async () => {
       const t = (await tickets()).find(t => t.commandId === dispatch.command_id);
       return t?.finalRelay?.state === "submitted" && t;
@@ -178,7 +181,7 @@ describe("member text previews", () => {
     const fx = await setup(["收到输入材料"]);
     const file = fx.hub.uploads.saveUpload({ name: "source.txt", mimeType: "text/plain", bytes: Buffer.from("本轮输入材料") });
     fx.uploads.mockClear();
-    const t = await fx.run("请让 Dev 只提供文字预览。", { project_id: undefined, attachment_ids: [file.id] }, "root", [file]);
+    const t = await fx.run("请让 Dev 只提供文字预览。", { project_id: undefined, attachment_ids: [file.id] }, [file]);
     expect(t.status).toBe("ready");
     expect(t.scratchDir).toBeUndefined();
     expect(fx.uploads).not.toHaveBeenCalled();
@@ -191,7 +194,7 @@ describe("member text previews", () => {
     const fx = await setup(["不应执行"]);
     const file = fx.hub.uploads.saveUpload({ name: "large.txt", mimeType: "text/plain", bytes: Buffer.alloc(MAX_INLINE_TEXT_BYTES + 1, 65) });
     fx.uploads.mockClear();
-    const t = await fx.run("让 Dev 只预览，不写文件。", { project_id: undefined, attachment_ids: [file.id] }, "root", [file]);
+    const t = await fx.run("让 Dev 只预览，不写文件。", { project_id: undefined, attachment_ids: [file.id] }, [file]);
     expect(t.latestReport).toMatchObject({ state: "blocked", question: expect.stringContaining("只预览") });
     expect(t.scratchDir).toBeUndefined();
     expect(fx.uploads).not.toHaveBeenCalled();
@@ -202,11 +205,17 @@ describe("member text previews", () => {
     const fx = await setup(["不应执行"]);
     const remote = await saveFixtureMember(fx.hub, "Editor");
     const launch = vi.spyOn(fx.hub.envManager, "requestExternalAgent");
-    fx.scripted!.setHandlers({ orchestrator: [toolTurn("kulo_dispatch", { ...fx.dispatch, member_id: remote.id }), "无法只预览"] });
-    await sendAndWait(fx.hub, "让 Editor 检查项目，不要写任何文件。");
+    const { conversationId } = (await fx.hub.getTopicView(remote.topicId));
+    const text = `检查项目 ${fx.project.id}，不要写任何文件。`;
+    const entry = await fx.hub.harness.commit(tx => tx.appendEntry(conversationId as ConversationId, {
+      kind: "kulo.user", data: { kuloContentVersion: 1, text, attachments: [], createdAt: Date.now() },
+    }), BG);
+    await expect(fx.hub.dispatchTicketForModel({
+      commandId: "preview", title: "检查项目", goal: text, scope: "项目", projectId: fx.project.id,
+      originTurn: { conversationId, inputEntryIds: [+entry.id] },
+    })).rejects.toMatchObject({ code: "member_preview_unsupported", message: expect.stringContaining("无法保证只预览") });
     expect(await fx.tickets()).toHaveLength(0);
     expect(launch).not.toHaveBeenCalled();
-    expect(allToolResultsText(fx.scripted!.calls.at(-1)!.ctx, "kulo_dispatch")).toContain("无法保证只预览");
   });
 
   it.skipIf(!sandbox)("does not turn a request for an independent report into a text-only preview", async () => {
@@ -245,11 +254,12 @@ describe("member text previews", () => {
 
   it("reads authorized review material inline without a second workspace or a file", async () => {
     const fx = await setup(["初版检查结果", "已复核"]);
+    const { conversationId } = await fx.hub.getTopicView(fx.member.topicId);
     const first = await fx.hub.dispatchTicket({
-      commandId: "first", memberId: fx.member.id, title: "初版", goal: "检查", scope: "核对",
+      commandId: "first", originConversationId: conversationId, title: "初版", goal: "检查", scope: "核对",
     });
     await waitFor(async () => (await fx.tickets()).find(t => t.id === first.id)?.finalRelay?.state === "submitted");
-    await waitFor(async () => !(await fx.hub.getTopicView("root", BG)).live.busy);
+    await waitFor(async () => !(await fx.hub.getTopicView(fx.member.topicId, BG)).live.busy);
     const t = await fx.run("请让 Dev 复核上次的结果，不要写任何文件。", { project_id: undefined, review_ticket_id: first.id });
     expect(t.status).toBe("ready");
     expect(t.scratchDir).toBeUndefined();
@@ -259,7 +269,7 @@ describe("member text previews", () => {
 
   it("retains the user's limit on a new attempt when a model dispatches only after ‘continue’", async () => {
     const fx = await setup(["预览已准备"]);
-    await sendAndWait(fx.hub, "请让 Dev 调整字号，先只预览，不要写任何文件。");
+    await sendAndWait(fx.hub, "请让 Dev 调整字号，先只预览，不要写任何文件。", { topicId: fx.member.topicId });
     const t = await fx.run("继续", { project_id: undefined, workspace_mode: "direct" });
     expect(t.memberExecution).toMatchObject({ previewOnly: true, memberId: fx.member.id });
     expect(t.scratchDir).toBeUndefined();

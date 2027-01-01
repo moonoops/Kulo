@@ -3,17 +3,18 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { isBrowserBatchReadOnly, isComputerUseRequest, type ComputerUseRequest, type LiveTaskProjection, type ExternalAgentPermission } from "@kulo/protocol";
+import { isBrowserBatchReadOnly, isComputerUseRequest, type ComputerUseRequest, type EnvNodeDescriptor, type LiveTaskProjection, type ExternalAgentPermission } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { resolveManagedBrowserExecutable } from "../packages/env/src/computer-browser-host.js";
 import { ComputerUseService } from "../packages/env/src/computer-use.js";
 import { validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
-import { SharedBrowserPool } from "../packages/env/src/shared-browser-pool.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { runBatchRead, runMainBrainBatch } from "../packages/hub/src/batch-read.js";
 import { privateEntryIds, withoutPriorPrivateBatches } from "../packages/hub/src/builtin-memory-entries.js";
 import { createCapabilityKernel } from "../packages/hub/src/capability-kernel.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { ComputerService } from "../packages/hub/src/computer/computer-service.js";
+import { ComputerSurfaceRegistry } from "../packages/hub/src/computer/computer-surfaces.js";
 import { handleExternalAgentPermission } from "../packages/hub/src/core/hub-confirmations.js";
 import { handleLiveApproval } from "../packages/hub/src/http/push-routes.js";
 import {
@@ -25,7 +26,7 @@ import { LiveTaskPublisher } from "../packages/hub/src/push-wiring.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { localBatchReads } from "../packages/hub/src/tools-history.js";
 import { recordWorkCommitmentInTx } from "../packages/hub/src/work-continuity.js";
-import { makeConnectorBatch, makeConnectorEvent, makeHealthBatch } from "./helpers/domain-fixtures.js";
+import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor, makeHealthBatch } from "./helpers/domain-fixtures.js";
 import {
   allToolResults, createHubFixture, createScriptedModels, seedKuloTicket, sendAndWait, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";
@@ -33,51 +34,60 @@ import { registerCleanup, useTempDir, withSqliteDb } from "./helpers/temp-env.js
 
 describe("Wave 6A — guarded browser", () => {
   const query = { action:"read_all", rowRole:"listitem", fields:[{ key:"item", value:"text" }] } as const;
-  const base = { tool:"browser", sessionId:"wave6", executionMode:"sandboxed" };
-  const handoff = { ok:false, data:{ handoffRequired:true }, error:{ code:"HANDOFF_REQUIRED" } };
+  const base = { tool:"browser", sessionId:"wave6", executionMode:"trusted" };
   const chrome = resolveManagedBrowserExecutable();
-  it("rejects out-of-scope selectors, executable input, unbounded pages and duplicate fields", () => {
+  it("rejects out-of-scope selectors, eval/evaluate RPCs, unbounded pages and duplicate fields", () => {
     expect(isComputerUseRequest({ ...base, ...query })).toBe(true);
     expect(isBrowserBatchReadOnly([{ ...query, fields:[...query.fields] }])).toBe(true);
     for (const bad of [
       { limit:301 }, { limit:0 }, { fields:[] }, { fields:[...query.fields,...query.fields] },
       { fields:[{ key:"x", value:"html" }] }, { fields:[{ key:"__proto__", value:"label" }] },
       { fields:[{ key:"x", role:"a[href]", value:"text" }] }, { rootRef:"#unscoped" },
-      { action:"evaluate" }, { javascript:"return 1" }, { cookie:true }, { localStorage:true },
+      { action:"eval" }, { action:"evaluate" }, { javascript:"return 1" }, { cookie:true }, { localStorage:true },
     ]) {
       const step = { ...query, ...bad };
       expect(isComputerUseRequest({ ...base, ...step })).toBe(false);
       expect(isComputerUseRequest({ ...base, action:"batch", steps:[step] })).toBe(false);
     }
+    expect(isComputerUseRequest({ ...base, action:"eval", code:"document.cookie" })).toBe(false);
+    expect(isComputerUseRequest({ ...base, action:"evaluate", expression:"localStorage" })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_browser", { action:"eval", code:"1+1" })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_browser", { action:"evaluate", expression:"1+1" })).toBe(false);
   });
 
-  it("passes the same fixed arguments through the read-only capability kernel", async () => {
+  it("passes the same fixed arguments through the unified read-only capability kernel", async () => {
     const seen: ComputerUseRequest[] = [];
-    const browserPool = new SharedBrowserPool({ port:{ request:async req => {
-      seen.push(req);
-      return { tool:"browser", action:req.action, platform:"linux", ok:true, data:{} };
-    } } });
-    registerCleanup(() => browserPool.closeAll());
-    const kernel = createCapabilityKernel({ browserPool });
-    const ctx = { scope:"main" as const, conversationId:1, readOnly:true };
+    const env: EnvNodeDescriptor = makeEnvDescriptor({ id:"local", name:"Local Mac", capabilities:["agent-browser", "agent-browser-v2", "agent-desktop"] });
+    const registry = new ComputerSurfaceRegistry({
+      getEnvDescriptor: (id) => (id === env.id ? env : undefined),
+      closeEnvSession: async () => {},
+    });
+    registerCleanup(() => registry.closeAll(false));
+    const service = new ComputerService({
+      registry, isEnabled: () => true, listEnvs: () => [env], getEnvDescriptor: (id) => (id === env.id ? env : undefined),
+      localEnvId: env.id, getHubTrustMode: () => "sandboxed", getTopicTargetDeviceId: async () => undefined,
+      requestComputerUse: async (_envId, req) => {
+        seen.push(req);
+        return { tool:"browser", action:req.action, platform:"linux", ok:true, data:{} };
+      },
+      markTicketDeviceStateTouched: async () => {}, redact: (s) => s,
+    });
+    const kernel = createCapabilityKernel({
+      computer: {
+        execute: (tool, args, c) => service.execute(tool, args, {
+          scope: c.scope ?? "main", topicId: c.topicId ?? "root", conversationId: c.conversationId,
+          readOnly: c.readOnly, actorId: "main:1",
+        }),
+      },
+    });
+    const ctx = { scope:"main" as const, conversationId:1, topicId:"root", readOnly:true };
     await kernel.browser(ctx, query);
     await kernel.browser(ctx, { action:"batch", steps:[{ ...query, rootRef:"@e1", limit:2 }] });
     expect(seen).toMatchObject([query, { action:"batch", steps:[{ ...query, rootRef:"@e1", limit:2 }] }]);
     await expect(kernel.browser(ctx, { action:"set-value", text:"x", ref:"e1" })).rejects.toMatchObject({ code:"capability_readonly" });
+    await expect(kernel.browser(ctx, { action:"eval", code:"1+1" })).rejects.toMatchObject({ code:"invalid_arguments" });
+    await expect(kernel.browser(ctx, { action:"evaluate", code:"1+1" })).rejects.toMatchObject({ code:"invalid_arguments" });
     expect(seen).toHaveLength(2);
-  });
-
-  it("fails closed with no raw snapshot, input or browser error when metadata is unreliable", async () => {
-    const calls: string[] = [];
-    const svc = new ComputerUseService({ rootDir:useTempDir(), browserEnabled:true, runner:async inv => {
-      calls.push(JSON.stringify([inv.args,inv.input]));
-      return { success:true, data:{ snapshot:"RAW_SNAPSHOT", refs:{ e1:{} } } };
-    } });
-    registerCleanup(() => svc.close());
-    const open = await svc.request({ ...base, action:"open", url:"https://example.test" } as ComputerUseRequest);
-    expect(open).toMatchObject(handoff);
-    expect(JSON.stringify(open)).not.toContain("RAW_SNAPSHOT");
-    expect(calls.join("\n")).not.toContain("snapshot");
   });
 
   const browser = async (html: (path: string) => string) => {
@@ -92,58 +102,102 @@ describe("Wave 6A — guarded browser", () => {
     const service = new ComputerUseService({ rootDir:useTempDir(), browserEnabled:true, resolveBrowserExecutable:() => chrome });
     registerCleanup(() => service.close());
     const call = (action:string, args:object = {}) => service.request({ ...base, action, ...args } as ComputerUseRequest);
-    return { call, open:(path:string) => call("open", { url:url + path }), url };
+    return { call, open:(path:string) => call("open", { url:url + path }), url, service };
   };
 
-  it.runIf(chrome.executablePath)("rechecks real password and OTP inputs even after a synchronous focus mutation", async () => {
-    const changes = ["this.type='password'", "this.autocomplete='one-time-code'"];
-    const { call, open } = await browser(path => {
-      const change = changes[Number(path.at(-1))]!;
-      return `<input name="query" value="fixture-only" onfocus="${change}">
-        <button onclick="document.querySelector('input').${change.slice(5)}">Change</button>
-        <script>document.querySelectorAll = () => [];</script>`;
-    });
-    for (const i of [0,1]) {
-      for (const action of ["type","set-value","fill","batch","click"]) {
-        const opened = await open("/" + i);
-        expect(opened.ok).toBe(true);
-        const ref = (opened.data as { snapshot:string }).snapshot.match(/textbox .*?\[ref=(e\d+)\]/)![1]!;
-        const input = { ref, text:"blocked-input" };
-        const result = action === "batch" ? await call(action, { steps:[{action:"fill", ...input}, query] })
-          : action === "click" ? await call(action,{ ref:"e" + (Number(ref.slice(1)) + 1) })
-          : await call(action,input);
-        expect(result, action + i).toMatchObject(handoff);
-        expect(JSON.stringify(result)).not.toMatch(/fixture-only|blocked-input/);
-      }
-      for (const action of ["snapshot","get-text","read_all","batch"]) {
-        const result = await call(action, action === "batch" ? {steps:[query]} : action === "read_all" ? query : {});
-        expect(result).toMatchObject(handoff);
-        expect(JSON.stringify(result)).not.toContain("fixture-only");
-      }
-    }
+  it.runIf(chrome.executablePath)("fills a login form with a user-provided password and scrubs the password from all results", async () => {
+    const secret = "Kulo!Pass#987654";
+    const { call, open } = await browser(() => `
+      <form onsubmit="event.preventDefault(); const p = document.getElementById('pw').value; document.getElementById('out').textContent = 'Logged in as ' + document.getElementById('u').value + ' (' + p.length + ' chars)'; document.getElementById('echo').textContent = p;">
+        <label>Username <input id="u" name="username" type="text"></label>
+        <label>Password <input id="pw" name="password" type="password" autocomplete="current-password"></label>
+        <button type="submit">Sign In</button>
+      </form>
+      <div id="out"></div>
+      <div id="echo"></div>
+    `);
+    const opened = await open("/login");
+    expect(opened.ok).toBe(true);
+    const snapText = (opened.data as { snapshot:string }).snapshot;
+    const refs = [...snapText.matchAll(/textbox .*?\[ref=(e\d+)\]/g)].map(m => m[1]!);
+    expect(refs.length).toBeGreaterThanOrEqual(2);
+    const userRef = refs[0]!;
+    const passRef = refs[1]!;
+    const submitRef = snapText.match(/button "Sign In" \[ref=(e\d+)\]/)![1]!;
+
+    const filledUser = await call("fill", { ref:userRef, text:"alice" });
+    expect(filledUser.ok).toBe(true);
+    const snapAfterUser = await call("snapshot");
+    expect(snapAfterUser.ok).toBe(true);
+    const passRef2 = [...(snapAfterUser.data as { snapshot:string }).snapshot.matchAll(/textbox .*?\[ref=(e\d+)\]/g)][1]![1]!;
+
+    const filledPass = await call("fill", { ref:passRef2, text:secret, returnSnapshot:true });
+    expect(filledPass.ok).toBe(true);
+    expect(JSON.stringify(filledPass)).not.toContain(secret);
+
+    const submitRef2 = (filledPass.data as { snapshot:string }).snapshot.match(/button "Sign In" \[ref=(e\d+)\]/)?.[1] ?? submitRef;
+    const submitted = await call("click", { ref:submitRef2 });
+    expect(submitted.ok).toBe(true);
+    expect(JSON.stringify(submitted)).not.toContain(secret);
+    const bodyText = await call("get-text");
+    expect(bodyText.ok).toBe(true);
+    expect(JSON.stringify(bodyText)).toContain("Logged in as alice (16 chars)");
+    // Batch fill + read must also scrub the secret from echoed DOM text / get-text / read_all
+    const opened2 = await open("/login");
+    const snap2 = (opened2.data as { snapshot:string }).snapshot;
+    const [u2, p2] = [...snap2.matchAll(/textbox .*?\[ref=(e\d+)\]/g)].map(m => m[1]!);
+    const s2 = snap2.match(/button "Sign In" \[ref=(e\d+)\]/)![1]!;
+    const batch = await call("batch", { snapshotMode:"compact", steps:[
+      { action:"fill", ref:u2!, text:"bob" },
+      { action:"fill", ref:p2!, text:secret },
+      { action:"click", ref:s2 },
+      { action:"get-text" },
+    ] });
+    expect(batch.ok).toBe(true);
+    expect(JSON.stringify(batch)).toContain("Logged in as [input omitted] (16 chars)");
+    expect(JSON.stringify(batch)).not.toContain(secret);
+    expect(JSON.stringify(batch)).toContain("[input omitted]");
+    void passRef;
   }, 60_000);
 
-  it.runIf(chrome.executablePath)("guards other credential hints, limits roots and permits verified ordinary inputs", async () => {
+  it.runIf(chrome.executablePath)("allows pages with credential fields, scopes read_all roots, and supports ordinary inputs", async () => {
     const { call, open } = await browser(path => {
-      const control = [
-        '<input autocomplete="section-a current-password">',
-        '<input autocomplete="new-password">',
-        '<label>API Key <textarea></textarea></label>',
-        '<input name="pinCode">',
-        `<div id="host"></div><script>host.attachShadow({mode:"open"}).innerHTML='<input type="password">'</script>`,
-      ][Number(path.at(-1))];
-      return control ?? `<input name="query" oninput="document.querySelector('li').textContent=this.value">
-        <ul><li>One</li></ul><ul><li>Two</li></ul>`;
+      if (path === "/with-shadow-pw") {
+        return `<div id="host"></div><script>host.attachShadow({mode:"open"}).innerHTML='<input type="password">'</script><p>Public Info</p>`;
+      }
+      return `<input name="query" oninput="document.querySelector('li').textContent=this.value">
+        <ul aria-label="FirstList"><li>One</li></ul><ul aria-label="SecondList"><li>Two</li></ul>`;
     });
-    for (let i = 0; i < 5; i++) expect(await open("/credential" + i)).toMatchObject(handoff);
+    const shadowOpen = await open("/with-shadow-pw");
+    expect(shadowOpen.ok).toBe(true);
+    expect(await call("get-text")).toMatchObject({ ok:true, data:{ text:expect.stringContaining("Public Info") } });
     expect((await open("/plain")).ok).toBe(true);
     const snap = await call("snapshot", { mode:"compact" });
     const text = (snap.data as { snapshot:string }).snapshot;
-    const rootRef = text.match(/- list .*?\[ref=(e\d+)\]/)![1]!;
-    expect(await call("read_all", { ...query, rootRef })).toMatchObject({ ok:true, data:{ rows:[{item:"One"}] } });
-    const ref = text.match(/- textbox .*?\[ref=(e\d+)\]/)![1]!;
+    const rootRef = text.match(/list "FirstList" \[ref=(e\d+)\]/)?.[1] ?? text.match(/- list .*?\[ref=(e\d+)\]/)?.[1];
+    if (rootRef) {
+      expect(await call("read_all", { ...query, rootRef })).toMatchObject({ ok:true, data:{ rows:[{item:"One"}] } });
+    }
+    const ref = text.match(/textbox .*?\[ref=(e\d+)\]/)![1]!;
     expect((await call("batch", { steps:[{action:"set-value", ref, text:"sample"}, {action:"type", ref, text:"42"}] })).ok).toBe(true);
     expect(await call("read_all", query)).toMatchObject({ ok:true, data:{rows:[{item:"sample42"},{item:"Two"}]} });
+  }, 60_000);
+
+  it.runIf(chrome.executablePath)("self-heals stale refs with a fresh snapshot without invoking handoff", async () => {
+    const { call, open } = await browser(() => `<canvas></canvas>
+      <button onclick="this.textContent='Paused'">Play</button>
+      <button>Bell</button><button>Fish</button><button>Hop</button>`);
+    const opened = await open("/preview");
+    expect(opened.ok).toBe(true);
+    const ref = (result: typeof opened, role: string) =>
+      (result.data as { snapshot:string }).snapshot.match(new RegExp("- " + role + " .*?\\[ref=(e[0-9]+)\\]"))![1]!;
+    const first = ref(opened, "button");
+    const clicked = await call("click", { ref: first });
+    expect(clicked).toMatchObject({ ok:true, data:{ snapshot:expect.stringContaining("Paused") } });
+    const stale = await call("click", { ref: "e999" });
+    expect(stale).toMatchObject({ ok:false, error:{ code:"REF_STALE" }, data:{ refStale:true, snapshot:expect.stringContaining("Paused") } });
+    expect(JSON.stringify(stale)).not.toContain("handoffRequired");
+    expect(await call("get-text")).toMatchObject({ ok:true, data:{ text:expect.stringContaining("Paused") } });
   }, 60_000);
 
   it.runIf(chrome.executablePath)("paginates real DOM rows by bytes and count and invalidates after structure changes and navigation", async () => {

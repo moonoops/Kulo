@@ -15,7 +15,7 @@ type Payload = { model: string; instructions?: string; input: unknown[]; tools: 
 const digest = ({ model, instructions, input, tools }: Payload) => sha256(JSON.stringify([model, instructions, input, tools]));
 
 it("matches the member and reviewer callbacks to a loopback Responses receiver without disclosing the raw requests", async () => {
-  let member = "", mainCalls = 0, writerAttempts = 0;
+  let mainCalls = 0, writerAttempts = 0;
   const received: string[] = [];
   const prepared = new Set<string>(), delivered = new Set<string>();
   const endpoint = await createMockHttpServer(async req => {
@@ -29,8 +29,8 @@ it("matches the member and reviewer callbacks to a loopback Responses receiver w
     const reply = model === "writer-alias"
       ? respond(i, "kulo_report", undefined, { state: "ready", summary: overflow.summary, deliverable: overflow.internal })
       : ++mainCalls === 1
-        ? respond(i, "kulo_dispatch", undefined, { command_id: "notes", member_id: member, title: "检查",
-          goal: "完成内部记录", scope: "只作记录", acceptance: "提供检查摘要", inline_wait_ms: 0 })
+        ? respond(i, "kulo_dispatch", undefined, { command_id: "notes", title: "检查",
+          scope: "只作记录", inline_wait_ms: 0 })
         : respond(i);
     return { headers: { "content-type": "text/event-stream", "x-fixture": "header-private" }, body: await reply.text() };
   });
@@ -45,9 +45,10 @@ it("matches the member and reviewer callbacks to a loopback Responses receiver w
     return provider.streamSimple(model, context, {
       ...options, maxRetries: 1,
       onPayload: async (body, chosen) => {
-        // Simulate the adapter translating a deployment name. The client can
-        // still report the original model and one generation can yield two HTTP responses.
-        const mapped = model.id === "writer" ? { ...(body as object), model: "writer-alias" } : body;
+        // Both sessions select the same model. Simulate the adapter translating
+        // its deployment name only on the execution route.
+        const executing = (body as Payload).tools.some(t => (t as { name?: string }).name === "kulo_report");
+        const mapped = executing ? { ...(body as object), model: "writer-alias" } : body;
         const outgoing = await options?.onPayload?.(mapped, chosen) ?? mapped;
         prepared.add(digest(outgoing as Payload));
         return outgoing;
@@ -66,9 +67,7 @@ it("matches the member and reviewer callbacks to a loopback Responses receiver w
     }] } },
   });
   try {
-    member = (await hub.collaboration.saveAgent({ name: "Coder", instructions: "检查报告", memory: "",
-      assistant: { defaultProvider: providerId, defaultModel: "writer", thinkingLevel: "off" } })).id;
-    await sendAndWait(hub, "请让 Coder 完成内部记录。");
+    await sendAndWait(hub, "请完成内部记录。提供检查摘要。");
     const read = (active: typeof hub) => active.harness.commit(async tx => {
       const access = await historyAccess(tx, { active: () => true, shared: () => true, redact: s => s });
       const source = historyView(access, +active.rootConversation.id, "conversation", "search").here;

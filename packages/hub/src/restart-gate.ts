@@ -34,7 +34,7 @@ export type RestartGateBlockReason =
   | "failover" | "crash_loop" | "unexpected_restart" | "not_read_only" | "device_state_touched"
   | "outward_actions" | "non_read_only_tools" | "unverified_history" | "active_subagents";
 export interface TicketRestartAutoResumeInput {
-  ticket: Pick<TicketRecord, "id" | "readOnly" | "deviceStateTouched" | "inheritedBrowserSession" | "executionDomain" | "androidDeviceIds" | "outwardActions" | "workspaceStaging">;
+  ticket: Pick<TicketRecord, "id" | "readOnly" | "deviceStateTouched" | "executionDomain" | "androidDeviceIds" | "outwardActions" | "workspaceStaging">;
   oldEpoch: number; wasGracefulRestart: boolean; bootWasFailover: boolean; crashLoopTripped: boolean;
   executedTools: readonly string[] | undefined; historyVerified?: boolean; hasActiveSubagents?: boolean; redact?: (text: string) => string;
 }
@@ -127,7 +127,7 @@ export function evaluateTicketRestartAutoResume(i: TicketRestartAutoResumeInput)
     [i.crashLoopTripped, "crash_loop", `检测到 5 分钟内多次异常重启，已触发安全熔断并暂停自动续跑。请排查原因后${DEC}`],
     [out.length, "outward_actions", `中断前本轮已发起外部动作（${[...new Set(out.map((x) => x.label))].slice(0, 4).join("、")}），系统已阻止重启自动续跑。请先核实外部实际状态，再${DEC}`],
     [!i.wasGracefulRestart, "unexpected_restart", `上次退出非优雅重启或本机重启标记无效${PAUSED}核实任务状态后${DEC}`],
-    [t.deviceStateTouched === true || t.inheritedBrowserSession || t.executionDomain === "android" || t.androidDeviceIds?.length, "device_state_touched", `该任务已触碰浏览器或桌面交互状态，${NO_AUTO}页面与应用状态后${DEC}`],
+    [t.deviceStateTouched === true || t.executionDomain === "android" || t.androidDeviceIds?.length, "device_state_touched", `该任务已触碰浏览器或桌面交互状态，${NO_AUTO}页面与应用状态后${DEC}`],
     [!unv && bad.length, "non_read_only_tools", `本轮已调用非只读工具（${bad.slice(0, 4).join("、")}），${NO_AUTO}执行状态后${DEC}`],
     [t.readOnly !== true || t.workspaceStaging?.stagedDiff?.hasChanges, "not_read_only", `该任务包含写入或执行权限，${NO_AUTO}工作区状态后${DEC}`],
     [i.hasActiveSubagents, "active_subagents", `该任务包含子任务协作执行，${NO_AUTO}进度后${DEC}`],

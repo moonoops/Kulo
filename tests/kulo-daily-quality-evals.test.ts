@@ -349,7 +349,8 @@ describe("daily-quality behavioral evals (W4.2)", () => {
       identityDocuments: [{ file: "SOUL.md", text: "Stay calm. Secret sk-docsecret1234567890 must be masked." }],
       redact: (t) => t.replace(/custom-token/g, "[REDACTED]"),
     });
-    has(enP, ["# Multi-Device Dispatch Ownership (3+1)", "local/always-on", "Default to English", "Kulo(proj-kulo@env-mbp)", 'kulo_tasks(action="members")', 'kulo_tasks(action="environment")']);
+    has(enP, ["# Multi-Device Dispatch Ownership (3+1)", "local/always-on", "Default to English", "Kulo(proj-kulo@env-mbp)", "your own execution", 'kulo_tasks(action="environment")']);
+    expect(enP).not.toMatch(/action="members"|member_id|assignment_versions|kulo_work/);
     expect(enP).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890|sk-docsecret1234567890|Scout|Codex Worker|侦察/);
     const enEnv = JSON.stringify(buildMainBrainEnvironmentView({
       language: "en", localEnvId: "env-studio", envs,
@@ -362,7 +363,7 @@ describe("daily-quality behavioral evals (W4.2)", () => {
     expect(buildMainBrainSessionSeed({ language: "en", localEnvId: "env-studio", envs, projects, roles })).toContain("Kulo(proj-kulo@env-mbp)");
 
     const zhP = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", localEnvId: "env-studio", envs, projects, roles });
-    has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文，若用户使用其他语言则严格跟随", "Kulo(proj-kulo@env-mbp)"]);
+    has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文，跟随用户语言", "Kulo(proj-kulo@env-mbp)", "本人执行会话"]);
     const fx = await openEvalHub({ onAcpTurn: reply("agent-assigned-ok") });
     const coder = await saveFixtureMember(fx.hub, "Coder", "codex");
     await fx.send("@Coder check build", "e-at");

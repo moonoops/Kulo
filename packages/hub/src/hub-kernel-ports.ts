@@ -9,6 +9,7 @@ import { FAILOVER_TRUST_GUARD_FILE } from "./cluster-sync-extras.js";
 import { DEFAULT_COMPACTION_CONFIG, type KuloHubConfig } from "./config.js";
 import { resolveEffectiveIdentityDir, type KuloDurableSettings as DurSet } from "./settings.js";
 import * as S from "./state.js";
+import type { DispatchTicketModelOutcome } from "./tools-router.js";
 
 export interface LiveSettingsReplaceResult {
   applied: boolean; oldIdentityDir: string; newIdentityDir: string;
@@ -74,16 +75,27 @@ const gFile = (d: string) => path.join(d, FAILOVER_TRUST_GUARD_FILE);
 export const hasFailoverTrustGuard = (d: string) => fs.existsSync(gFile(d));
 export function clearFailoverTrustGuard(d: string) { try { fs.rmSync(gFile(d), { force: true }); } catch {} }
 
+type InlineResult = NonNullable<DispatchTicketModelOutcome["inlineDelivery"]>;
+type InlineReceiver = (ticket: Readonly<P.TicketRecord>, result: InlineResult) => boolean;
+
 export class InlineDispatchWaiters {
-  #w = new Map<string, Set<() => void>>();
+  #w = new Map<string, Map<() => void, InlineReceiver | undefined>>();
+  // A single durable claim must work for every live caller of this ticket.
+  // A disconnected or restarted ACP caller has no active receiver.
+  canReceive(ticket: Readonly<P.TicketRecord>, result: InlineResult) {
+    const receivers = this.#w.get(ticket.id);
+    if (!receivers?.size) return false;
+    for (const accept of receivers.values()) if (!accept?.(ticket, result)) return false;
+    return true;
+  }
   notify(id: string) {
     const s = this.#w.get(id);
     if (!s) return;
     this.#w.delete(id);
-    for (const fn of s) try { fn(); } catch {}
+    for (const fn of s.keys()) try { fn(); } catch {}
   }
   notifyAll() { for (const id of [...this.#w.keys()]) this.notify(id); }
-  wait(p: { ticketId: string; timeoutMs: number; abortSignal?: AbortSignal; isClosed: () => boolean; shouldWakeImmediately: () => Promise<boolean> }) {
+  wait(p: { ticketId: string; timeoutMs: number; abortSignal?: AbortSignal; isClosed: () => boolean; shouldWakeImmediately: () => Promise<boolean>; accept?: InlineReceiver }) {
     return new Promise<void>((res) => {
       let done = false;
       const end = () => {
@@ -98,9 +110,9 @@ export class InlineDispatchWaiters {
       };
       const t = setTimeout(end, p.timeoutMs);
       t.unref?.();
-      const s = this.#w.get(p.ticketId) ?? new Set();
+      const s = this.#w.get(p.ticketId) ?? new Map();
       this.#w.set(p.ticketId, s);
-      s.add(end);
+      s.set(end, p.accept);
       if (p.abortSignal?.aborted || p.isClosed()) return end();
       p.abortSignal?.addEventListener("abort", end, { once: true });
       void p.shouldWakeImmediately().then((w) => { if (w) end(); }, end);

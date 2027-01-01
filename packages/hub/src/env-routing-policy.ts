@@ -104,7 +104,7 @@ export function dispatchNeedsSender(i: DispatchSignals, readyHubId: string | und
 export function resolveComputerEnvBinding(i: DispatchSignals & {
   projectDeviceId?: string; explicitWorkspaceDir?: string; messageTargetDeviceId?: string; topicTargetDeviceId?: string;
   namedEnvId?: string; explicitAgentDeviceId?: string; recoveryTicket?: Readonly<P.TicketRecord>;
-  sourceEnvId?: string; inheritedBrowserEnvId?: string;
+  sourceEnvId?: string;
   localEnv?: P.EnvNodeDescriptor; executionTrustMode?: P.ExecutionTrustMode; pickFallbackEnvId: () => string;
 }): { envId: string; envBinding: P.TicketEnvBinding; waitForSource: boolean; conflictWithSource?: boolean } {
   const trust = i.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
@@ -134,10 +134,6 @@ export function resolveComputerEnvBinding(i: DispatchSignals & {
   if (i.externalBindingDeviceId) {
     if (i.sourceEnvId && (i.targetScope === "sender_device" || localSig) && i.externalBindingDeviceId !== i.sourceEnvId) return sender(true);
     return bound(i.externalBindingDeviceId, "agent_bound", Boolean(i.sourceEnvId && i.externalBindingDeviceId === i.sourceEnvId));
-  }
-  if (i.inheritedBrowserEnvId && !i.proposedEnvId && !i.targetScope) {
-    const b: P.TicketEnvBinding = i.inheritedBrowserEnvId === i.sourceEnvId ? "sender_local" : isLocalId(i.inheritedBrowserEnvId, localId) ? "hub_local" : "pool_fallback";
-    return bound(i.inheritedBrowserEnvId, b, Boolean(i.sourceEnvId && i.inheritedBrowserEnvId === i.sourceEnvId));
   }
   if (i.sourceEnvId) {
     if (i.targetScope === "sender_device" || localSig) return sender(Boolean(i.proposedEnvId && i.proposedEnvId !== i.sourceEnvId));
@@ -250,13 +246,13 @@ export interface ChatDeviceContext {
 }
 export type ChatDevicePlan = {
   ok: true; envId: string; descriptor: P.EnvNodeDescriptor; previousReference?: string;
-  via: "project" | "selected" | "model" | "named" | "context" | "browser" | "sender" | "hub" | "default";
+  via: "project" | "selected" | "model" | "named" | "context" | "sender" | "hub" | "default";
 } | Err;
 
 // Model choices are per-call. Never mutate the topic, authorize a directory,
-// or let a browser session or a previous tool's working directory steer a shell.
+// or let a previous tool's working directory steer a shell.
 export function planChatDevice(i: ChatDeviceContext & {
-  requestedEnvId?: string; projectDeviceId?: string; topicTargetDeviceId?: string; activeTopicBrowserEnvId?: string;
+  requestedEnvId?: string; projectDeviceId?: string; topicTargetDeviceId?: string;
   envs: readonly P.EnvNodeDescriptor[]; localEnvId: string; commandTrust?: P.ExecutionTrustMode; activeSettings?: boolean;
 }): ChatDevicePlan {
   const requested = i.requestedEnvId?.trim() || undefined;
@@ -278,8 +274,7 @@ export function planChatDevice(i: ChatDeviceContext & {
   }
   const sender = !mobile && pre.sourceId;
   const context = mobile && prior;
-  const browser = mobile && i.activeTopicBrowserEnvId;
-  const target = fixed || context || browser || sender || byId(i.localEnvId)?.id;
+  const target = fixed || context || sender || byId(i.localEnvId)?.id;
   const candidates = target ? [] : i.envs.filter(isOnlineComputer);
   if (candidates.length > 1) {
     return err("target_device_conflict", "有多台可用电脑，未执行。请根据用户意图逐台指定 env_id，目标不明时再询问。");
@@ -300,7 +295,7 @@ export function planChatDevice(i: ChatDeviceContext & {
   }
   const via = i.projectDeviceId ? "project" : pre.bound ? "selected" : requested ? "model"
     : pre.explicitTarget && !(id === sender && hasExplicitSenderReference(pre.text)) ? "named"
-    : context ? "context" : browser ? "browser" : sender ? "sender" : id === i.localEnvId ? "hub" : "default";
+    : context ? "context" : sender ? "sender" : id === i.localEnvId ? "hub" : "default";
   return { ok: true, envId: d.id, descriptor: d, via, ...(prior && prior !== d.id && { previousReference: prior }) };
 }
 

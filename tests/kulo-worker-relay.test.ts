@@ -89,6 +89,7 @@ async function fixture(queueMemory = false, onRoot = false) {
     onTicketRelayCommitted: vi.fn(async () => {}),
     onAcpMainBrainRelay: vi.fn(async (_relay: AcpMainBrainRelayDispatch) => {}),
     onOriginConversationRelayed: vi.fn(async () => {}),
+    canReceiveInline: vi.fn(() => false),
     onInlineCandidateSettled: vi.fn(), onTicketSettled: vi.fn(),
   };
   const { phases, abort } = createWorkerTicketTask({
@@ -496,7 +497,8 @@ describe("worker report settlement and relay", () => {
     await f.run();
     const text = f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText;
     expect(text).not.toContain("No staged files to review");
-    expect(text).toContain("inspect staged diffs");
+    if (scenario === "changes") expect(text).toContain("inspect staged diffs");
+    else expect(text).not.toContain("inspect staged diffs");
     if (scenario === "violation") expect(text).toContain("READ-ONLY VIOLATION WARNING");
   });
 
@@ -642,6 +644,7 @@ describe("worker report settlement and relay", () => {
 
   it("lets the inline claimant win without an asynchronous submission", async () => {
     const f = await fixture();
+    f.callbacks.canReceiveInline.mockReturnValue(true);
     await f.mutate((ticket) => { ticket.deliveryClaim = "inline_waiting"; });
     await f.run();
     expect(await f.delivered()).toBeUndefined();
@@ -649,6 +652,17 @@ describe("worker report settlement and relay", () => {
     expect(f.callbacks.onAcpMainBrainRelay).not.toHaveBeenCalled();
     expect(f.callbacks.onInlineCandidateSettled).toHaveBeenCalledOnce();
     expect(await f.wake()).toBe(false);
+  });
+
+  it("falls back to the original asynchronous route when an ACP inline receiver has gone away", async () => {
+    const f = await fixture();
+    await f.mutate((ticket) => { ticket.deliveryClaim = "inline_waiting"; });
+    await f.run();
+    expect(f.callbacks.canReceiveInline).toHaveBeenCalledOnce();
+    expect(await f.ticket()).toMatchObject({ deliveryClaim: "escalated", finalRelay: { state: "submitted" } });
+    expect((await f.ticket())?.inlineResult).toBeUndefined();
+    expect(await f.delivered()).toBeDefined();
+    expect(await f.wake()).toBe(true);
   });
 
   it("observes a timeout during settlement and commits just the asynchronous receipt", async () => {

@@ -9,7 +9,7 @@ import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import type { SuperagentToolInput } from "./core/hub-superagent-wiring.js";
-import { compact } from "./core/validation.js";
+import { compact, isRecord } from "./core/validation.js";
 import { BACKUP_RESTORE_PAUSE_REASON, GoalConvergenceDoc } from "./goal-convergence.js";
 import { hasExplicitProactivePreferenceIntent, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import type { MemoryCallerContext } from "./memory-helpers.js";
@@ -65,9 +65,10 @@ export function workspaceDispatchOptions(st: Readonly<KuloDurableState> | undefi
 }
 
 export interface DispatchTicketParams {
+  implicitCommand?: boolean;
   commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; attachmentIds?: string[];
-  memberId?: string; assignmentVersions?: number[];
+  memberId?: string; assignmentVersions?: number[]; contextEntryIds?: number[];
   workspaceMode?: P.ExternalWorkspaceMode; role?: string; modelId?: string; providerOverride?: string; modelOverride?: string;
   taskKind?: P.AgentTaskKind; thinkingLevel?: P.ThinkingEffort; envId?: string; targetScope?: P.DispatchTargetScope;
   executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir?: string; projectId?: string;
@@ -75,7 +76,7 @@ export interface DispatchTicketParams {
   originConversationId?: number; originToolTaskId?: number; sourceRequestId?: string; parentTicketId?: string;
   parentExternalRequest?: { runId: string; runEpoch: number; requestId: string; fingerprint: string };
   executeAt?: string; repeatEverySeconds?: number; inlineWaitMs?: number; preferenceIds?: string[];
-  boardId?: string; boardTitle?: string; reviewTicketId?: string; inheritBrowserSession?: boolean;
+  boardId?: string; boardTitle?: string; reviewTicketId?: string;
 }
 export interface BoardToolParams {
   action: "search" | "read" | "write"; query?: string; includeArchived?: boolean; boardId?: string;
@@ -86,13 +87,15 @@ export interface DispatchTicketModelOutcome {
   ticket: P.TicketCardView;
   inlineDelivery?: {
     state: P.WorkerReportState; summary: string; deliverable?: string | null;
+    brief?: string;
     sources?: P.WebSource[]; stagedDiff?: P.StagedWorkspaceDiffSummary;
     stagedAssets?: Array<{ id: string; name: string; mimeType: string }>;
   };
   blockedByPendingMerge?: { ticketId: string; title: string };
-  browserSessionInherited?: boolean; browserSessionInheritReason?: string;
 }
 export interface SteerTicketParams {
+  /** Internal wake or tool result. Does not grant any authority to resume. */
+  systemFollowUp?: true;
   reviewRequestId?: string;
   commandId: string; ticketId: string; text: string; replyTo?: P.ChatReplyReference; attachments?: P.ChatAttachment[];
   decisionOptionId?: string; principalId?: string; originConversationId?: number; originToolTaskId?: number;
@@ -260,27 +263,28 @@ export function createOrchestratorToolsExtension(
   });
 
   const dispatchParameters = toolObj({
-    command_id: reqStr("Idempotency key."), title: reqStr("3–6 words."),
-    user_summary: optStr("One line."), goal: reqStr(KULO_DISPATCH_GOAL_DESCRIPTION),
-    scope: reqStr("Allowed files and exclusions."), acceptance: optStr(),
-    assignment: optStr(), context_summary: optStr("Redacted context."),
-    attachment_ids: opt(arr(str(), { maxItems: 16 })),
+    command_id: optStr("Idempotency key."), title: optStr("Without a chat request only."),
+    user_summary: optStr("One line."), goal: opt(str({ minLength: 1, maxLength: 16000, description: KULO_DISPATCH_GOAL_DESCRIPTION })),
+    scope: optStr("Authorized limits and exclusions."),
+    context_summary: opt(str({ minLength: 1, maxLength: 16_000, description: "Only new, shareable context. Label suggestions." })),
+    attachment_ids: opt(arr(str(), { maxItems: 16, description: "Select specific inputs by ID." })),
     workspace_mode: optEnum(["direct", "staged", "read_only"] as const),
     target_scope: optEnum(["hub_local", "sender_device"] as const),
     execute_at: opt(str({ minLength: 1, description: KULO_DISPATCH_EXECUTE_AT_DESCRIPTION })),
     repeat_every_seconds: opt(int({ minimum: 1, description: KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION })),
     preference_ids: optStrArr("Required preferences for scheduled tasks only."),
-    member_id: opt(str({ minLength: 1, maxLength: 200, description: "Omit for self." })),
-    assignment_versions: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { maxItems: 64 })),
+    context_entry_ids: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), {
+      maxItems: 16, description: "Known visible earlier user entry IDs here. Never guess or use history refs.",
+    })),
     task_kind: optEnum(P.AGENT_TASK_KINDS), env_id: optStr("Target device ID."),
     execution_domain: optEnum(["computer", "android"] as const),
     source_request_id: optStr("Multi-device only."),
     android_device_ids: opt(arr(str(), { maxItems: 8 })),
     project_id: optStr("Directory grant ID."), connection_ids: optStrArr(),
-    inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Built-in self only. Others run async." })),
+    inline_wait_ms: opt(int({ minimum: 0, maximum: 24_000, description: "Default 0 for background work." })),
     supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }))),
     board_id: optStr(), board_title: optStr("New board."),
-    review_ticket_id: optStr(), inherit_browser_session: optBool(),
+    review_ticket_id: optStr(),
   });
   const dispatchValidator = compile(dispatchParameters);
   const dispatchTool = defineTool({
@@ -290,22 +294,22 @@ export function createOrchestratorToolsExtension(
       // Restored direct calls can bypass model-side validation. Do not silently
       // convert obsolete targets and overrides into valid self-execution.
       const parsed = dispatchValidator.validate(a);
-      if (!parsed.ok) return H.toolErrorResult("未创建任务。请按参数重试，选人用 member_id，目录用 project_id，沿用成员模型。即时任务省略定时字段。",
+      if (!parsed.ok) return H.toolErrorResult("未创建任务。本轮原话及要求可用 kulo_dispatch({}) 交给本人执行，省略独立验收和分工，只用 context_summary 补必要背景。前文只用已知可见的用户消息编号，勿猜测或填历史 ref。目录用 project_id，即时任务省略定时字段。",
         { details: { ...parsed.errors[0] } });
-      if (a.member_id !== undefined && !a.member_id.trim()) return H.toolErrorResult("请选择有效的成员，或省略 member_id 由自己执行。");
+      if ("member_id" in a || "assignment_versions" in a) return H.toolErrorResult("请在自己的执行会话内安排成员。");
       const params: DispatchTicketParams = {
-        commandId: a.command_id, title: a.title, userSummary: a.user_summary, goal: a.goal, scope: a.scope,
-        acceptance: a.acceptance, assignment: a.assignment, contextSummary: a.context_summary,
+        commandId: a.command_id ?? `own:${api.conversationId}:${api.callId}`, implicitCommand: a.command_id === undefined || undefined,
+        title: a.title ?? "后台任务", userSummary: a.user_summary, goal: a.goal ?? "", scope: a.scope ?? "",
+        contextSummary: a.context_summary,
         attachmentIds: a.attachment_ids, workspaceMode: a.workspace_mode as P.ExternalWorkspaceMode | undefined,
         executeAt: a.execute_at, repeatEverySeconds: a.repeat_every_seconds, preferenceIds: a.preference_ids,
-        memberId: a.member_id, assignmentVersions: a.assignment_versions, taskKind: a.task_kind,
+        contextEntryIds: a.context_entry_ids, taskKind: a.task_kind,
         envId: a.env_id, targetScope: a.target_scope,
         executionDomain: a.execution_domain, androidDeviceIds: a.android_device_ids, projectId: a.project_id,
         connectionIds: a.connection_ids, inlineWaitMs: a.inline_wait_ms,
         supersedes: a.supersedes?.map((s) => ({ ticketId: s.ticket_id, reason: s.reason })), ...originIds(api),
         sourceRequestId: a.source_request_id, boardId: a.board_id?.trim() || undefined,
         boardTitle: a.board_title?.trim() || undefined, reviewTicketId: a.review_ticket_id?.trim() || undefined,
-        inheritBrowserSession: a.inherit_browser_session,
       };
       const out = ctl.dispatchTicketForModel
         ? await ctl.dispatchTicketForModel(params, ctx)
@@ -316,9 +320,9 @@ export function createOrchestratorToolsExtension(
       });
       return H.jsonToolResult(compact({
         ticket_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
+        background_running: !out.inlineDelivery && !out.blockedByPendingMerge &&
+          (out.ticket.status === "queued" || out.ticket.status === "running" || !!out.ticket.schedule) || undefined,
         next_action: out.ticket.quietWarning && "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。",
-        browser_session_inherited: out.browserSessionInherited,
-        browser_session_inherit_reason: out.browserSessionInheritReason,
         blocked_by_pending_merge: out.blockedByPendingMerge ? {
           ticket_id: out.blockedByPendingMerge.ticketId, title: out.blockedByPendingMerge.title,
           hint: "An earlier task has unmerged staged changes and holds the write lock on this directory. "
@@ -373,7 +377,7 @@ export function createOrchestratorToolsExtension(
   const statusTool = defineTool({
     name: "kulo_status", replay: "safe",
     description:
-      "conversation 按本聊原消息查各次尝试的制品、模型和发表(1–20)，environment 查当前运行环境、启动后交付、记忆和工具，members 查成员分工，agenda 查日程。默认返回时间、时区、任务、槽位和节点，详情用 kulo_inspect。",
+      "conversation 按本聊原消息查各次尝试的制品、模型和发表(1–20)，environment 查当前运行环境、启动后交付、记忆和工具，members 查成员分工，agenda 查日程。默认返回时间、时区、任务、槽位和节点。追问返工时查 status 的 member_work[].review。",
     parameters: toolObj({
       action: optEnum(["status", "members", "agenda", "conversation", "environment"] as const),
       include_closed: optBool("status/agenda 含已结束项"),
@@ -434,16 +438,14 @@ export function createOrchestratorToolsExtension(
         slots: board.slots, envs: board.envs.map(compactEnv),
         current_time: new Date(api.now()).toISOString(),
         time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      });
+      }, { details: work?.some(row => isRecord(row) && row.review) ? { privateContext: true } : undefined });
     },
   });
 
   const inspectTool = defineTool({
     name: "kulo_inspect", deferred: true, replay: "safe",
     description:
-      "Read-only lightweight inspection of a task's live generation stream, active tool calls, "
-      + "run failures, and latest 10 transcript entries. Use upon [KULO_WORKER_WATCHDOG] or when asked what "
-      + "is running. 关键词：查看工单详情 运行进度 子任务日志 检查工单",
+      "Inspect live task status upon [KULO_WORKER_WATCHDOG] or when asked what is running. For assignment history use kulo_status. 关键词：查看工单详情 运行进度 检查工单",
     parameters: toolObj({ ticket_id: reqStr("Ticket ID.") }),
     execute: async (a, api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx, Number(api.conversationId))),
   });

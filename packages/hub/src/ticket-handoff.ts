@@ -103,6 +103,8 @@ export function projectHandoff(t: TicketRecord) {
   if (view) t.handoff = view;
   if (t.memberExecution && t.externalExecution) t.externalExecution.instructions = "";
   delete t.memberExecution;
+  delete t.executionContextGrant;
+  delete t.executionRoute;
   delete t.memberUpdates;
   delete t.delegation;
   delete t.relayAssistant;

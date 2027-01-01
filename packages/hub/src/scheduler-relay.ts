@@ -9,6 +9,7 @@ import { nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import type { KuloProjectsState } from "./projects.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc } from "./settings-doc.js";
 import { workspaceMemoryGrantCurrent } from "./workspace-memory-grant.js";
+import { executionInputsCurrent } from "./execution-context-grant.js";
 import { workspaceTopic } from "./workspace-topic.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -16,6 +17,7 @@ import { CoordinatorEventEntry, isActiveRootConversation, type KuloDurableState,
 import { currentDelegationOwner } from "./ticket-delegation.js";
 import { isTicketClosed } from "./ticket-card-view.js";
 import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
+import { isWorkerRelayRequest, parseWorkerRelayRequest, relayRequestMatches } from "./worker-relay-request.js";
 import {
   applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, detectReviewRejectionGap,
   isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
@@ -44,7 +46,7 @@ export async function workerRelayOwnerKey(tx: ReadTx, conversationId: number): P
   return owner + "." + canonicalFingerprint({ clientId, envId, sessionId });
 }
 
-function runIdentity(t: Ticket) {
+export function workerRunIdentity(t: Ticket) {
   const e = t.externalExecution;
   return {
     authorityEpoch: t.delegation?.authorityEpoch,
@@ -86,10 +88,11 @@ export function recordOrdinaryRelay(st: KuloDurableState, cid: number, now: numb
 }
 
 export function matchesWorkerRelayRun(live: Ticket, expected: Ticket) {
-  return live === expected || canonicalFingerprint(runIdentity(live)) === canonicalFingerprint(runIdentity(expected));
+  return live === expected || canonicalFingerprint(workerRunIdentity(live)) === canonicalFingerprint(workerRunIdentity(expected));
 }
 
 export async function memberInputsCurrent(tx: ReadTx, t: Ticket) {
+  if (!await executionInputsCurrent(tx, t)) return false;
   if (!t.memberExecution?.prerequisites?.length) return true;
   const st = await tx.doc(KuloStateDoc);
   for (const ref of t.memberExecution?.prerequisites ?? []) {
@@ -182,7 +185,7 @@ export async function canAnswerWorkerPermission(
 // Store only a digest. Bodies, native session ids and credentials stay out of the receipt.
 export function workerRelayKey(t: Ticket): string {
   return canonicalFingerprint({
-    run: runIdentity(t), owner: t.relayOwnerKey, report: t.latestReport, title: t.title, boardId: t.boardId,
+    run: workerRunIdentity(t), owner: t.relayOwnerKey, report: t.latestReport, title: t.title, boardId: t.boardId,
     reviewTicketId: t.reviewTicketId, diff: t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff,
   });
 }
@@ -243,8 +246,8 @@ export async function isWorkerRelayWakeCurrent(
   tx: ReadTx, requestId: string | undefined, conversationId: number, allowResolvedPermission = false,
 ): Promise<boolean> {
   if (requestId && isWorkerDecisionRequest(requestId)) return Boolean(await decisionTicket(tx, conversationId, requestId));
-  if (!requestId?.startsWith("kulo:relay:") && !requestId?.startsWith("kulo:external-permission:")) return true;
-  const match = /^kulo:(relay|external-permission):([^:]+):(\d+)(?::(.+))?$/.exec(requestId);
+  if (!requestId || !isWorkerRelayRequest(requestId)) return true;
+  const match = parseWorkerRelayRequest(requestId);
   if (!match) return false;
   const t = (await tx.doc(KuloStateDoc)).tickets[match[2]!];
   if (!t || t.originConversationId !== conversationId || t.runEpoch !== Number(match[3])) return false;
@@ -255,7 +258,7 @@ export async function isWorkerRelayWakeCurrent(
     if (!allowResolvedPermission && !t.externalExecution.pendingPermissions?.some((p) => p.id === permissionId)) return false;
     return isWorkerRelayOriginCurrent(tx, t);
   }
-  if (match[4]) return false;
+  if (!relayRequestMatches(t, match)) return false;
   if (t.finalRelay?.runEpoch === t.runEpoch) {
     if (t.finalRelay.combinedPrimary || t.finalRelay.state === "inline") return false;
     if (t.finalRelay.state === "pending" && t.finalRelay.key !== workerRelayKey(t)) return false;
@@ -268,13 +271,13 @@ export async function isWorkerRelayWakeCurrent(
 /** Resolve the originating assistant even while the relay is being claimed in this transaction. */
 export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestId?: string) {
   if (!requestId) return;
-  const match = /^kulo:(relay|external-permission):([^:]+):(\d+)(?::(.+))?$/.exec(requestId);
+  const match = parseWorkerRelayRequest(requestId);
   if (!match) return isWorkerDecisionRequest(requestId) ? (await decisionTicket(tx, cid, requestId))?.relayAssistant : undefined;
   const { tickets } = await tx.doc(KuloStateDoc);
   const t = tickets[match[2]!];
   if (!t?.relayAssistant || t.originConversationId !== cid || t.runEpoch !== Number(match[3])) return;
-  if (match?.[1] === "relay") {
-    if (match[4]) return;
+  if (match[1] !== "external-permission") {
+    if (!relayRequestMatches(t, match)) return;
     if (t.finalRelay?.runEpoch === t.runEpoch) {
       if (!["pending", "submitted"].includes(t.finalRelay.state) || t.finalRelay.key !== workerRelayKey(t)) return;
     } else if (t.waiting?.reason !== "coordinator") return;

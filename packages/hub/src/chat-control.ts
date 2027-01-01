@@ -78,7 +78,7 @@ export interface AcpMainBrainRelayDispatch {
   topicId: string; conversationId: number; submissionId: number; promptText: string; requestId: string; receivedAt: number;
 }
 export type AcpMainBrainRelayTurnHandle = { turnId: string; done: Promise<void> };
-async function automaticRoute(tx: D.Tx, cid: number, requestId?: string) {
+export async function automaticRoute(tx: D.Tx, cid: number, requestId?: string) {
   const [st, cfg] = await Promise.all([tx.doc(S.KuloStateDoc), tx.doc(KuloSettingsDoc)]);
   const owner = requestId ? await relayAssistantForRequest(tx, cid, requestId) : undefined;
   const current = workspaceTopic(st, cid)?.assistant ?? cfg.model;

@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { localDaemon } from "@earendil-works/pi-env";
 import * as P from "@kulo/protocol";
+import { artifactPreviewEnabled, ArtifactPreviewService } from "./agent-artifact-preview.js";
 import { ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 import { MacOsNotificationSensor } from "./connectors/macos-notifications.js";
 import { SparkMailConnector } from "./connectors/spark-mail.js";
@@ -25,6 +26,7 @@ import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-superv
 export interface AgentStreamScope { workspaceDir?: string; scratchDir?: string; projectId?: string; executionKey?: string; controlDir?: string; }
 export interface LocalEnvServices {
   projects: ProjectDirectoryRegistry; stagedWorkspaces: StagedWorkspaceService;
+  artifactPreview: ArtifactPreviewService;
   computer: ComputerUseService; hostActions: HostActionService; externalAgents: ExternalAgentService;
   notificationSensor: MacOsNotificationSensor | null; sparkConnector: SparkMailConnector;
 }
@@ -46,6 +48,7 @@ export function buildNodeCapabilities(o: {
     P.TRUSTED_HOST_EXECUTION_CAPABILITY, P.WORKSPACE_CHECKPOINT_CAPABILITY, ...EXTERNAL_AGENT_NODE_CAPABILITIES, "host-actions",
     ...workerIsolationCapabilities(), ...(o.extra ?? []),
     ...o.computerCapabilities,
+    ...(artifactPreviewEnabled(o.computerCapabilities) ? [P.ARTIFACT_PREVIEW_CAPABILITY] : []),
   ])];
 }
 
@@ -95,7 +98,8 @@ export function createLocalEnvServices(o: {
   const priv = projects.privateDirectory;
   const stagedWorkspaces = new StagedWorkspaceService({ projectRegistry: projects });
   const computer = o.computerUseService ?? new ComputerUseService({
-    rootDir: path.join(priv, "computer-use"), getExecutionTrustMode, ...(o.computerConfig ?? computerUseConfiguration()),
+    rootDir: path.join(priv, "computer-use"), getExecutionTrustMode,
+    allowedUploadDirs: [projects.scratchRoot], ...(o.computerConfig ?? computerUseConfiguration()),
   });
   o.onServiceRoots?.(computer.rootDir);
   const hostActions = new HostActionService(omitUndefined({
@@ -116,7 +120,10 @@ export function createLocalEnvServices(o: {
     }));
     notificationSensor = sensor;
   }
-  return { projects, stagedWorkspaces, computer, hostActions, externalAgents, notificationSensor, sparkConnector: new SparkMailConnector() };
+  return {
+    projects, stagedWorkspaces, computer, hostActions, externalAgents, notificationSensor,
+    sparkConnector: new SparkMailConnector(), artifactPreview: new ArtifactPreviewService(() => computer.capabilities()),
+  };
 }
 
 export async function executeLocalProjectAction(

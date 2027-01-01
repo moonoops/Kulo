@@ -535,7 +535,7 @@ export class HubMediaDelivery {
     void task.finally(() => this.#fallbacks.delete(task));
   }
 
-  async stageWorkerArtifact(asset: ChatAttachment, src: MediaJobSource, callId: string): Promise<void> {
+  async stageWorkerArtifact(asset: ChatAttachment, src: MediaJobSource, callId: string, androidDeviceId?: string): Promise<void> {
     if (!src.ticketId) throw new UiCardError("content_scope_denied", "产物缺少任务归属。", 403);
     const settingsCid = parseSettingsTopicConversationId(src.topicId);
     const checkTicket = (t: TicketRecord | undefined, s: Readonly<KuloDurableState> | undefined, sd: Readonly<SettingsAssistantState> | undefined, expect?: TicketRecord) =>
@@ -555,7 +555,10 @@ export class HubMediaDelivery {
         const access = await ticketReviewScope(tx);
         assertMediaSourcePolicy(access, src);
         this.#d.uploads.getUpload(staged.id, (r) => {
-          if (canUseUploadSource(access, r) === false) throw new UiCardError("content_scope_denied", "无权使用这份附件。", 403);
+          const source = androidDeviceId && src.ticketId && src.runEpoch !== undefined
+            ? { ticketId: src.ticketId, conversationId: src.conversationId, runEpoch: src.runEpoch, androidDeviceId }
+            : src.ticketId;
+          if (canUseUploadSource(access, r, false, source) === false) throw new UiCardError("content_scope_denied", "无权使用这份附件。", 403);
         });
         const state = await tx.doc(KuloStateDoc), settingsDoc = access.settings;
         const cur = state.tickets[ticket!.id];

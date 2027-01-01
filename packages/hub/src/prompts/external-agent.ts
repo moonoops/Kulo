@@ -1,11 +1,12 @@
 import {
-  EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, MODEL_TIMEOUTS,
+  ARTIFACT_PREVIEW_CAPABILITY, EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, MODEL_TIMEOUTS,
   isEffectiveExternalReadOnly, isHubRemoteAgentBinding, isPersonalExternalAgentKind,
   type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentRequest,
   type ExternalMemoryMode, type ExternalWorkspaceMode, type KuloLanguage, type TicketRecord,
 } from "@kulo/protocol";
-import { formatInheritedBrowserSessionNote } from "../action-confirmations.js";
 import { compact } from "../core/validation.js";
+import { executionBindingValid } from "../execution-wait-guard.js";
+import { executionRoleGuide } from "./member-policy.js";
 
 export const DEFAULT_EXTERNAL_AGENT_ROLE_PROMPT =
   "Follow repository conventions, verify changes with real checks, report actual outcomes and file paths, and hand back to Kulo if scope expansion or cross-agent collaboration is needed.";
@@ -47,7 +48,8 @@ export function isLightweightStandaloneExternalTask(params: {
   hasConnections: boolean;
 }): boolean {
   const { ticket, effectiveReadOnly, allowSubagents, memoryEnabled, hasConnections } = params;
-  return !ticket.projectId && !ticket.schedule && effectiveReadOnly && !ticket.parentTicketId && !ticket.reviewTicketId &&
+  // A read-only execution can still need its authorized context or assignments.
+  return !ticket.executionRoute && !ticket.projectId && !ticket.schedule && effectiveReadOnly && !ticket.parentTicketId && !ticket.reviewTicketId &&
     !ticket.boardId && !(ticket.inputAttachmentIds?.length) && !allowSubagents && !memoryEnabled && !hasConnections &&
     isEphemeralTableWorkspaceDir(ticket.workspaceDir, ticket.id);
 }
@@ -137,6 +139,28 @@ export function budgetExternalContextSections(input: {
   return compact({ reviewContext, boardContext, contextSummary, recalledMemory });
 }
 
+function taskContext(ticket: Readonly<TicketRecord>, extra: Parameters<typeof budgetExternalContextSections>[0]) {
+  // A v2 handoff includes caller-selected quotes and corrections. Dispatch has
+  // already validated its size. Never trim it as an optional historical brief.
+  if (ticket.executionVersion === "member-v2" && ticket.executionRoute?.version === 1) {
+    return { ...budgetExternalContextSections(extra), contextSummary: ticket.contextSummary };
+  }
+  return budgetExternalContextSections({ ...extra, contextSummary: ticket.contextSummary });
+}
+
+/** Shared by Pi and ACP. Keep stored grants, titles and legacy instructions
+ * intact. Only a sourced self-run can identify a goal as a user request. */
+export function executionInput(ticket: Readonly<TicketRecord>) {
+  const route = ticket.executionRoute;
+  const own = route?.kind === "own" && executionBindingValid(ticket) && route.sourceEntryIds.length > 0;
+  const title = own && (ticket.title === ticket.goal || ticket.title === ticket.goal.slice(0, 60).trim()
+    || ticket.title === ticket.contextSummary) ? undefined : ticket.title;
+  return { own, title, amended: own && route.revision > 1 };
+}
+
+const CORRECTION_PRIORITY = "Latest confirmed user corrections apply.";
+const ADVISORY_CONTEXT = { source: "assistant notes and any earlier user quotes", trust: "advisory" };
+
 export function selectImageAttachmentCandidates(materialized: ReadonlyArray<MaterializedExternalAttachment>): ExternalAgentInputAttachment[] {
   const results: ExternalAgentInputAttachment[] = [];
   const seenIds = new Set<string>();
@@ -183,15 +207,22 @@ function buildWorkspaceSection(ticket: Readonly<TicketRecord>, workspaceMode: Ex
   if (ticket.projectId) {
     const projectLine = `Working directory: ${projectName ?? ticket.projectId} (project_id=${ticket.projectId})`;
     const modeLine = effectiveReadOnly
-      ? `Workspace Mode: read_only — inspect and analyze only, never modify project files. Start at the current project root with relative file paths. Prefer file tools. If execution is permitted, combine calculations in one read-only inline script without temporary files or system changes. Return findings inline in the final answer. Write notes or long reports only to ${notesPath}.`
+      ? `Workspace Mode: read_only — inspect from the project root using relative paths. No project or system changes. Run only permitted read-only checks. Write notes or reports only to ${notesPath}.`
       : workspaceMode === "staged"
         ? "Workspace Mode: staged clone — your current working directory is an isolated staged working copy. Edit and run checks strictly inside the current working directory; review and approval are required before applying the diff."
         : `Workspace Mode: direct — bound directly to the working directory (${ticket.workspaceDir}). Keep edits strictly within authorized scope.`;
     return `${projectLine}\n${modeLine}${androidLine}`;
   }
   return (effectiveReadOnly
-    ? `Workspace Mode: read_only — standalone task directory (${ticket.workspaceDir}). Inspect and analyze only; never modify files. Write any notes or long standalone reports only to ${notesPath}, or return them directly in your final response / kulo_task_report(deliverable).`
-    : `Workspace Mode: standalone task directory (${ticket.workspaceDir}).`) + androidLine;
+    ? `Workspace Mode: read_only — inspect the standalone task directory (${ticket.workspaceDir}) without edits. Return findings directly. Write notes or reports only to ${notesPath}.`
+    : `Workspace Mode: current directory is the standalone task directory (${ticket.workspaceDir}).` +
+      (ticket.scratchDir ? ` Keep scratch notes in ${notesPath}.` : "")) + androidLine;
+}
+
+function artifactHint(ticket: Readonly<TicketRecord>, tools?: readonly string[]) {
+  if (!tools?.includes("kulo_artifact") || ticket.memberExecution?.previewOnly || isEffectiveExternalReadOnly(ticket)) return;
+  return 'Optional kulo_artifact(action="preview",path) renders offline HTML by relative path from the current directory.' +
+    (ticket.projectId && ticket.scratchDir ? ' For scratch drafts set root="scratch". No fallback between directories.' : "");
 }
 
 function capDeveloperInstructions(sections: Array<string | undefined>): string {
@@ -201,13 +232,27 @@ function capDeveloperInstructions(sections: Array<string | undefined>): string {
     : `${combined.slice(0, DEVELOPER_INSTRUCTIONS_MAX - 16).trimEnd()}\n[Truncated]`;
 }
 
-function executionIdentity(ticket: Readonly<TicketRecord>): string {
+function executionIdentity(ticket: Readonly<TicketRecord>, tools?: readonly string[]): string {
   const member = ticket.memberExecution;
   if (!member) return "Stay on this task. Do not delegate or start new work.";
+  const route = ticket.executionRoute;
+  if (ticket.executionVersion === "member-v2" && route?.version === 1) {
+    const own = route.kind === "own" && member.mode === "self" && member.memberId === member.authorId && member.memberId === ticket.role;
+    const coordinate = own && member.memberId === "kulo" && !route.selfOnly && !member.previewOnly && !!tools?.includes("kulo_work");
+    const context = !!tools?.includes(own ? "kulo_context" : "kulo_context_recall");
+    return `Act as ${JSON.stringify(member.name)} within scope. ${executionRoleGuide(coordinate, context, own)}`;
+  }
   const delivery = member.mode === "self" ? "Report your results to the originating conversation."
     : member.scope === "private" ? "Report through Kulo. Kulo handles all user questions and final delivery."
     : "You may ask necessary questions or report milestones in this group. Kulo verifies and summarizes once.";
   return `Act as ${JSON.stringify(member.name)}. Work independently within scope. Never delegate, impersonate another member or disclose private notes. ${delivery}`;
+}
+
+function resultGuide(report: boolean) {
+  const facts = "results, figures, checks, untested scope, blockers, decisions";
+  return report
+    ? `Reply or use kulo_task_report. summary: ${facts}. For files alone, files and summary suffice. deliverable: separate text, instructions, sources or evidence.`
+    : `Reply directly in your final response. Include ${facts}. Preserve requested text, sources and evidence.`;
 }
 
 function buildDeveloperInstructions(params: {
@@ -226,22 +271,19 @@ function buildDeveloperInstructions(params: {
     return capDeveloperInstructions([
       executionIdentity(ticket),
       effectiveReadOnly ? "Read-only mode: reply directly without modifying files." : "Reply with your findings or answer.",
+      resultGuide(false),
       rolePrompt && !isDefaultExternalAgentRolePrompt(rolePrompt) ? rolePrompt : undefined,
       formatCrossDeviceGuard(ticket, localEnvId, "external_plain"),
     ]);
   }
-  const hasMcp = (name: string) => !enabledMcpTools || enabledMcpTools.includes(name);
+  const hasMcp = (name: string) => taskTools && (!enabledMcpTools || enabledMcpTools.includes(name));
+  const report = hasMcp("kulo_task_report");
   const reportingLines = [
-    "Reporting Contract:",
-    "- For routine text-only answers including calculations, skip the report tool. Return actual findings or changes, paths and verification directly in your final response.",
-    "- If blocked, state concrete evidence and what prerequisite or decision is needed.",
-    ...(taskTools ? [
-      "- Use `kulo_task_report` when reporting milestone progress, a blocking question (`state=\"blocked\"` with `question`), staging requested files (`files`, never local links), or delivering a structured final report (`state=\"ready\"` / `\"failed\"`).",
-      "- After calling `kulo_task_report` with `state=\"ready\"`, `\"blocked\"`, or `\"failed\"`, end your turn immediately with one brief sentence; do not repeat the full report or make further edits.",
-      "- For long standalone design proposals or multi-section audit reports, save the full Markdown document in your scratch notes directory and stage it via `kulo_task_report` `files`, keeping your text summary to core conclusions and trade-offs.",
-      "- Use `kulo_task_context` if you need to re-check task scope, workspace mode, or scratch paths.",
-    ] : []),
-  ];
+    resultGuide(report),
+    "Include relevant changes, paths and usage. Explain missing prerequisites.",
+    report && 'Continue after progress. End on ready, failed or blocked with question. Submit files once via state="ready", files=[{path}] with clear names. Local links cannot deliver files. No need to repeat file contents or the report.',
+    hasMcp("kulo_task_context") && "Use kulo_task_context for missing scope or directory details.",
+  ].filter(Boolean);
   const hostCaps = enabledMcpTools
     ? [
         ...(enabledMcpTools.includes("kulo_browser") ? ["`kulo_browser`"] : []),
@@ -254,15 +296,16 @@ function buildDeveloperInstructions(params: {
     : [];
   const optionalTools = taskTools ? [
     ...(memoryEnabled && hasMcp("kulo_memory_recall") ? [
-      "- Shared workspace memory (read-only — `kulo_memory_recall`): query authorized shared history when needed. Submit newly verified non-secret findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`.",
+      "- Read authorized shared history via kulo_memory_recall. Never use kulo_memory_ingest." + (report ? " Submit verified non-secret findings via proposed_facts in kulo_task_report." : ""),
     ] : []),
     ...(hasConnections && hasMcp("kulo_connections") ? ["- Authorized Connections (`kulo_connections`, `kulo_connection_use`): inspect and invoke connections authorized for this task without requesting raw credentials."] : []),
     ...(hostCaps.length ? [`- Host Capabilities (${hostCaps.join(", ")}): invoke these Kulo host tools when needed within authorized task scope.`] : []),
   ] : [];
   return capDeveloperInstructions([
-    executionIdentity(ticket),
+    executionIdentity(ticket, taskTools ? enabledMcpTools : undefined),
     rolePrompt,
     buildWorkspaceSection(ticket, workspaceMode, projectName),
+    artifactHint(ticket, taskTools && !effectiveReadOnly ? enabledMcpTools : undefined),
     formatCrossDeviceGuard(ticket, localEnvId, taskTools ? "external_tools" : "external_plain"),
     reportingLines.join("\n"),
     optionalTools.length ? ["Optional Kulo MCP Tools:", ...optionalTools].join("\n") : undefined,
@@ -309,13 +352,14 @@ export function buildExternalAgentPrompt(params: ExternalAgentPromptInput): Buil
     hasConnections: flags.effectiveHasConnections, taskTools: flags.effectiveTaskTools, lightweight: flags.lightweight,
     enabledMcpTools,
   }));
-  const budgeted = budgetExternalContextSections({ reviewContext, boardContext, contextSummary: ticket.contextSummary, recalledMemory: ticket.memberExecution ? undefined : recalledMemory, memoryEnabled: flags.effectiveMemoryEnabled });
+  const budgeted = taskContext(ticket, { reviewContext, boardContext, recalledMemory: ticket.memberExecution ? undefined : recalledMemory, memoryEnabled: flags.effectiveMemoryEnabled });
   const cleanLivingSummary = ticket.memberExecution ? undefined : livingSummary?.replace(/\0/g, "").trim();
   const cappedLivingSummary = cleanLivingSummary ? fitSectionBudget(cleanLivingSummary, LIVING_SUMMARY_MAX_CHARS, LIVING_SUMMARY_MAX_CHARS, "\n[Truncated]") : undefined;
   // Dispatch defaults an omitted scope to the full goal. Keep the stored grant
   // intact and abbreviate only an exact duplicate in the worker's prompt.
+  const { own, title } = executionInput(ticket);
   const sameScope = "Same as the goal above.";
-  const scope = ticket.scope === ticket.goal && ticket.scope.length > sameScope.length ? sameScope : ticket.scope;
+  const scope = ticket.scope === ticket.goal && (own || ticket.scope.length > sameScope.length) ? sameScope : ticket.scope;
   const taskLines = [
     `Goal: ${escapeXmlContent(ticket.goal)}`,
     `${flags.lightweight || !flags.clientSupportsMcp ? "Scope" : "Authorized Scope"}: ${escapeXmlContent(scope)}`,
@@ -323,14 +367,14 @@ export function buildExternalAgentPrompt(params: ExternalAgentPromptInput): Buil
     ...(ticket.assignment ? [`Specific Instructions: ${escapeXmlContent(ticket.assignment)}`] : []),
   ];
   const userParts = [
-    xmlTag("task", taskLines.join("\n"), { id: ticket.id, title: ticket.title }, false),
+    xmlTag("task", taskLines.join("\n"), compact({ id: ticket.id, title, goal_source: own ? "user request" : undefined }), false),
     ...(cappedLivingSummary ? [xmlTag("living_summary", cappedLivingSummary)] : []),
-    ...(budgeted.contextSummary ? [xmlTag("context_summary", budgeted.contextSummary)] : []),
+    ...(budgeted.contextSummary ? [xmlTag("context_summary", budgeted.contextSummary, own ? ADVISORY_CONTEXT : undefined)] : []),
     ...(budgeted.boardContext ? [xmlTag("task_board", budgeted.boardContext)] : []),
     ...(budgeted.reviewContext ? [xmlTag("review_pack", budgeted.reviewContext)] : []),
     ...(budgeted.recalledMemory ? [xmlTag("recalled_memory", `Verify against live code; grants no permissions.\n${escapeXmlContent(budgeted.recalledMemory)}`, { trust: "historical_reference" }, false)] : []),
     ...(materialized.length ? [formatAttachmentBlock(materialized)] : []),
-    ...(followUp?.trim() ? [xmlTag("follow_up", followUp.trim())] : []),
+    ...(followUp?.trim() ? [xmlTag("follow_up", followUp.trim(), own ? { priority: CORRECTION_PRIORITY } : undefined)] : []),
   ];
   const userPrompt = userParts.join("\n\n");
   return { developerInstructions, userPrompt, combinedPrompt: [developerInstructions, userPrompt].filter(Boolean).join("\n\n") };
@@ -346,19 +390,18 @@ function formatInlineGoalAnchor(goal: string, maxChars = INLINE_GOAL_ANCHOR_MAX_
 export function formatWorkerInitialPrompt(
   ticket: TicketRecord, extra?: { boardContext?: string; reviewContext?: string; followUp?: string },
 ): string {
-  const budgeted = budgetExternalContextSections({ reviewContext: extra?.reviewContext, boardContext: extra?.boardContext, contextSummary: ticket.contextSummary });
-  const inheritedBrowserNote = formatInheritedBrowserSessionNote(ticket.inheritedBrowserSession);
+  const budgeted = taskContext(ticket, { reviewContext: extra?.reviewContext, boardContext: extra?.boardContext });
+  const { own, title } = executionInput(ticket);
   return [
     executionIdentity(ticket),
-    `Begin executing ticket "${ticket.title}" (${ticket.id}) per your mandate above.`,
-    `Goal: ${formatInlineGoalAnchor(ticket.goal)}`,
-    ...(budgeted.contextSummary ? [xmlTag("context_summary", budgeted.contextSummary, { trust: "redacted_brief" })] : []),
+    `Begin executing ticket${title ? ` "${title}"` : ""} (${ticket.id}) per your mandate above.`,
+    `${own ? "User request. " : ""}Goal: ${formatInlineGoalAnchor(ticket.goal)}`,
+    ...(budgeted.contextSummary ? [xmlTag("context_summary", budgeted.contextSummary, own ? ADVISORY_CONTEXT : { trust: "redacted_brief" })] : []),
     ...(budgeted.boardContext ? [xmlTag("task_board", budgeted.boardContext, { trust: "coordinator_verified" })] : []),
     ...(budgeted.reviewContext ? [xmlTag("review_pack", budgeted.reviewContext)] : []),
     ...(extra?.followUp?.trim() ? [xmlTag("follow_up", extra.followUp.trim())] : []),
-    ...(inheritedBrowserNote ? [inheritedBrowserNote] : []),
     ticket.externalExecution
-      ? (ticket.externalExecution.binding.kind === "grok-bot" ? "Report concrete results directly in your final response." : "Report concrete results in your final response or via kulo_task_report.")
+      ? resultGuide(ticket.externalExecution.binding.kind !== "grok-bot")
       : ticket.executionDomain === "android"
         ? "Verify permissions and observe screen state first, then report via kulo_report."
         : "Call kulo_report when ready, blocked, or failed.",
@@ -369,13 +412,17 @@ export const formatExternalAgentHandoffPrompt = (params: ExternalAgentPromptInpu
 
 export function formatExternalAgentFollowUpPrompt(params: {
   ticket: Readonly<TicketRecord>; followUp: string; materialized?: ReadonlyArray<MaterializedExternalAttachment>; taskTools?: boolean;
+  enabledMcpTools?: readonly string[];
 }): string {
   const { ticket, followUp, materialized = [], taskTools = true } = params;
   const ro = isEffectiveExternalReadOnly(ticket) ? " (read-only)" : "";
-  const footer = taskTools
-    ? `Continue in your existing native session within authorized scope${ro}, verify any changes with real checks, and report concrete results via your final response or kulo_task_report.`
-    : `Continue in your existing session${ro} and reply directly.`;
-  return [`[Follow-up on Ticket ${ticket.id}: ${ticket.title}]`, followUp, formatAttachmentBlock(materialized), executionIdentity(ticket), footer].filter(Boolean).join("\n\n");
+  const report = taskTools && (!params.enabledMcpTools || params.enabledMcpTools.includes("kulo_task_report"));
+  const footer = `Stay in scope${ro}. ${resultGuide(report)}` + (report ? " Submit once: ready, files=[{path}]." : "");
+  const { amended, title } = executionInput(ticket);
+  return [`[Follow-up on Ticket ${ticket.id}${title ? ": " + title : ""}]`,
+    amended && CORRECTION_PRIORITY, followUp, formatAttachmentBlock(materialized),
+    executionIdentity(ticket, taskTools ? params.enabledMcpTools : undefined),
+    artifactHint(ticket, taskTools ? params.enabledMcpTools : undefined), footer].filter(Boolean).join("\n\n");
 }
 
 export function reconcileConsumedResumeState(
@@ -423,6 +470,8 @@ export function buildExternalAgentRunRequest(params: {
   const hasHistoricalChildren = !params.ticket.memberExecution && !!Object.keys(external.children ?? {}).length;
   const enabledMcpTools = params.enabledMcpTools?.filter(name =>
     !["kulo_agents", "kulo_collab_call", "kulo_request_collaboration"].includes(name)
+    && (name !== "kulo_artifact" || (flags.effectiveTaskTools && !effectiveReadOnly && !params.ticket.memberExecution?.previewOnly
+      && params.envCapabilities?.includes(ARTIFACT_PREVIEW_CAPABILITY)))
     && (name !== "kulo_child_task" || hasHistoricalChildren)
     && (!params.ticket.memberExecution || !["kulo_memory_recall", "kulo_memory_ingest", "kulo_living_summary"].includes(name)));
   const cleanLivingSummary = !params.ticket.memberExecution && params.ticket.projectId ? params.livingSummary?.replace(/\0/g, "").trim() || undefined : undefined;
@@ -436,7 +485,7 @@ export function buildExternalAgentRunRequest(params: {
     livingSummary: cleanLivingSummary, enabledMcpTools,
   }));
   const prompt = params.isResumingNativeSession
-    ? formatExternalAgentFollowUpPrompt({ ticket: params.ticket, followUp: params.followUpText!.trim(), materialized: params.materialized, taskTools: flags.effectiveTaskTools })
+    ? formatExternalAgentFollowUpPrompt({ ticket: params.ticket, followUp: params.followUpText!.trim(), materialized: params.materialized, taskTools: flags.effectiveTaskTools, enabledMcpTools })
     : supportsStructured ? built.userPrompt : built.combinedPrompt;
   const attachments = isHubRemoteAgentBinding(external.binding)
     ? params.materialized.map((item) => compact({ id: item.id, name: item.name, mimeType: item.mimeType, path: item.path, size: item.size, sha256: item.sha256 }))

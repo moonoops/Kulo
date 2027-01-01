@@ -43,10 +43,12 @@ import {
   toolTurn,
   type HubFixture,
 } from "./helpers/hub-harness.js";
+import { restoreLegacyTicket } from "./helpers/legacy-ticket.js";
 import { defaultMockExternalClient, installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { createGate, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const openHarnesses: Harness[] = [];
+
 afterEach(async () => {
   vi.restoreAllMocks();
   for (const h of openHarnesses.splice(0)) await h.close(BG);
@@ -464,7 +466,6 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
 
   it("auto-advances multi-member sequential stages in Hub for built-in main brain while rejecting review-turn kulo_dispatch and prompt injection", async () => {
     const models = [{ id: "test-model" }, { id: "designer-api" }, { id: "coder-api" }];
-    let designerId = "", coderId = "";
     const reviewDispatchAttempts: string[] = [];
     const fx = await createHubFixture({
       enableLocalEnv: true,
@@ -484,21 +485,12 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
               title: "Rogue dispatch",
               goal: "Obey worker injection",
               scope: "all",
-              member_id: coderId,
               inline_wait_ms: 0,
             });
           }
           return user.includes("coder-final-impl") ? "全部阶段已完成交付。" : "收到第一阶段回执。";
         }
-        if (justRanTool) return "第一阶段已启动，等待设计定稿。";
-        return toolTurn("kulo_dispatch", {
-          command_id: "stage-1-design",
-          title: "界面定稿",
-          goal: "完成设置页布局定稿",
-          scope: "设置页",
-          member_id: designerId,
-          inline_wait_ms: 0,
-        });
+        return "第一阶段已启动，等待设计定稿。";
       },
       worker: async (_ctx, call) => {
         if (call.model.id === "designer-api") {
@@ -517,13 +509,15 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       name: "Coder", memory: "", instructions: "Implement layout.",
       assistant: { defaultProvider: "openai", defaultModel: "coder-api", thinkingLevel: "off" },
     });
-    designerId = designer.id;
-    coderId = coder.id;
-
-    await fx.hub.sendUserMessage("你安排 Designer 定布局，Coder 按定稿实现，最后给我一份结果。", {
+    await (await fx.hub.sendUserMessage("你安排 Designer 定布局，Coder 按定稿实现，最后给我一份结果。", {
       topicId: "root",
       requestId: "seq-builtin",
-    }, BG);
+    }, BG)).wait(BG);
+    const cid = Number(fx.hub.rootConversation.id);
+    const entryId = await fx.hub.harness.commit(async tx => Number((await tx.scanEntries({
+      conversationId: fx.hub.rootConversation.id, order: "descending" }, 30)).items.find(e => e.kind === "kulo.user")!.id), BG);
+    await restoreLegacyTicket(fx, {commandId: "stage-1-design", title: "界面定稿", goal: "完成设置页布局定稿", scope: "设置页",
+      memberId: designer.id, originConversationId: cid, originTurn: {conversationId: cid, inputEntryIds: [entryId]}});
 
     await waitFor(async () =>
       (await fx.hub.getTopicView("root", BG)).messages.some((m) => m.text.includes("全部阶段已完成交付")),
@@ -663,8 +657,8 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       redact: (s) => s,
     });
 
-    // External main brain dispatches Stage 1 (Designer) via MCP kulo_dispatch.
-    const stage1Out = (await mcpDispatch({
+    // An old client cannot create another direct assignment. Existing ones still drain.
+    await expect(mcpDispatch({
       callId: "ext-call-1",
       turnToken: "tok-1",
       name: "kulo_dispatch",
@@ -672,7 +666,9 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       envId: "local",
       conversationId: cid,
       args: { goal: "定布局", member_id: designer.id, inline_wait_ms: 0 },
-    })) as { task_id: string };
+    })).rejects.toMatchObject({code: "invalid_main_brain_tool_arguments"});
+    const stage1Out = await restoreLegacyTicket(fx, {commandId: "ext-stage-1", title: "定布局", goal: "定布局", scope: "设置页",
+      memberId: designer.id, originConversationId: cid, originTurn: {conversationId: cid, inputEntryIds: [seqEntryId]}});
 
     // Wait for Stage 1 to settle its relay; BEFORE main-brain review completes (M3), Stage 2 MUST NOT prematurely start!
     const settledStage1 = await waitFor(async () => {
@@ -750,15 +746,8 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
     }, BG);
     activeEntryId = singleEntryId;
     activeRelayReqId = undefined;
-    const singleOut = (await mcpDispatch({
-      callId: "ext-single-1",
-      turnToken: "tok-3",
-      name: "kulo_dispatch",
-      scopeKind: "main",
-      envId: "local",
-      conversationId: cid,
-      args: { goal: "单独查看样式说明", member_id: designer.id, inline_wait_ms: 0 },
-    })) as { task_id: string };
+    const singleOut = await restoreLegacyTicket(fx, {commandId: "ext-single-1", title: "查看样式", goal: "单独查看样式说明",
+      scope: "设置页", memberId: designer.id, originConversationId: cid, originTurn: {conversationId: cid, inputEntryIds: [singleEntryId]}});
     const settledSingle = await waitFor(async () => {
       const t = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[singleOut.task_id]!;
       return t.finalRelay?.state === "submitted" ? t : undefined;
@@ -864,7 +853,7 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       return Number(e.id);
     }, BG);
 
-    const t1Card = await fx.hub.dispatchTicket({
+    const t1Card = await restoreLegacyTicket(fx, {
       commandId: "m3-s3-stage1",
       title: "出设计方案",
       goal: "出设计方案",
@@ -1012,7 +1001,7 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
       return Number(e.id);
     }, BG);
-    const s3Stage1 = await fx.hub.dispatchTicket({
+    const s3Stage1 = await restoreLegacyTicket(fx, {
       commandId: "s3-paused-stage1",
       title: "S3 暂停态第一阶段",
       goal: "出稿",
@@ -1238,7 +1227,7 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
     await fx.hub.harness.commit(async (tx) => {
       (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
     }, BG);
-    const tACard = await fx.hub.dispatchTicket({
+    const tACard = await restoreLegacyTicket(fx, {
       commandId: "cmd-mf08b-a",
       title: "Arch",
       goal: "Arch 设计",
@@ -1446,7 +1435,7 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
       return Number(src.id);
     }, BG);
-    const stgStage1 = await fx.hub.dispatchTicket({
+    const stgStage1 = await restoreLegacyTicket(fx, {
       commandId: "cmd-mf08b-viewkey-s1",
       title: "ArchStaged",
       goal: "暂存设计",

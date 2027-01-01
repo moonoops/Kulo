@@ -59,7 +59,7 @@ describe.skipIf(process.platform === "win32")("restartHeadlessProcess", () => {
       await fsp.mkdir(path.dirname(filePath), { recursive: true });
       await fsp.writeFile(filePath, body, mode ? { mode } : undefined);
     }
-    writeReleaseManifest(appDir, await createReleaseManifest(appDir, { kind: "custom", version: version.slice(1), platform: "linux", dataVersion: 3 }));
+    writeReleaseManifest(appDir, await createReleaseManifest(appDir, { kind: "custom", version: version.slice(1), platform: "linux" }));
     return releaseDir;
   }
 

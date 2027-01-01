@@ -1,4 +1,5 @@
 import { workspaceMentionSource, type WorkspaceAuthor, type WorkspaceMention } from "@kulo/protocol";
+import { executionHistoryQuestion } from "./execution-history-question.js";
 import { ProjectError } from "./projects.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
 import { preferenceInstruction } from "./memory-preference-language.js";
@@ -116,9 +117,10 @@ function classify(src: string, tokens: Token[]) {
   const meaningful = src.trim();
   const literalQuestion = /(?:吗|么|呢|[?？])\s*[。!]*$/.test(meaningful);
   const memberStatus = tokens.some(t => /^[\s,.:]*(?:现在|目前|当前|的)?状态(?:如何|怎样|怎么样|呢|吗|[。!?]|$)|^[\s,.:]*(?:your\s+)?status\b/iu.test(src.slice(t.end)));
-  const asks = query.test(meaningful) || discussionOnly.test(meaningful) || memberStatus ||
+  const asks = query.test(meaningful) || discussionOnly.test(meaningful) || memberStatus || !!executionHistoryQuestion(meaningful) ||
     (literalQuestion && (future.test(src) || cancel.test(src) || /(?:是否|应该|为什么|谁来做)/u.test(src)));
-  const reported = /(?:我不同意|我没同意|这不是我的意思|我并没有要求|如果|是否应该|要不要|假如|\b(?:what if|should we|suppose)\b)/iu.test(meaningful);
+  const disputed = /(?:我不同意|我没同意|这不是我的意思|我并没有要求|是否应该|要不要|\bshould we\b|^(?:what if|suppose)\b)/iu.test(meaningful);
+  const reported = disputed || /(?:如果|假如|\b(?:what if|suppose)\b)/iu.test(meaningful);
   const opinions = independent.test(meaningful);
   const temporary = once.test(src);
   const rule = temporary && !asks && !reported && !opinions ? beforeDiscussion(src, tokens) : undefined;
@@ -149,7 +151,10 @@ function classify(src: string, tokens: Token[]) {
   const revokeAll = revoking && /(?:分工|安排|约定|规则|rules?|assignments?)/iu.test(src) && !directives.length;
   const sequential = directives.filter(d => d.action === "assign").length > 1 &&
     /按(?:照)?(?:定稿|前一|上一步|设计稿)|(?:拿到|收到|等到|完成|交付|定稿|确认)[^。!?？\n]{0,12}(?:后|再)|先[^。!?？\n]*(?:再|然后)|接着|依次|接力|按顺序|\b(?:then|afterwards|in order|sequentially|once .* (?:ready|done))\b/iu.test(src);
-  return { directives, roles, changing, rule, revoking, revokeAll, opinions, asks, missing, sequential, voidCommand: reported, selfOnly: self.test(src) };
+  // A conditional cannot authorize delegation or a standing rule. On its own
+  // it says nothing about whether the speaker wants work in this conversation.
+  const voidCommand = disputed || (reported && (literalQuestion || tokens.length > 0));
+  return { directives, roles, changing, rule, revoking, revokeAll, opinions, asks, missing, sequential, voidCommand, selfOnly: self.test(src) };
 }
 
 export function readWorkspaceRequest(raw: string, names: Person[], refs: readonly WorkspaceMention[] = []) {

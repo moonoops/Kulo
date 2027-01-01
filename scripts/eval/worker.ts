@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { KuloStateDoc } from "../../packages/hub/src/state.js";
+import { measureExecution } from "./execution-measurement.js";
 import { emptyEvidence, type Replay } from "./contracts.js";
 import { Recorder } from "./recordings.js";
 import { inspectActions, runActions } from "./connections.js";
@@ -25,6 +28,15 @@ try {
   if (replay.task.input.kind === "delivery") {
     await runDelivery(hub, root, replay, rec);
     await collectDelivery(hub, root, rec);
+    if (ev.origin?.entry) {
+      const { conversationId, messages } = await hub.getTopicView(ev.origin.topic, BG);
+      const input = messages.find(m => m.role === "user" && m.id === ev.origin?.entry);
+      ev.measurement = measureExecution({
+        origin: { conversationId, sourceEntryId: ev.origin.entry, receivedAt: input?.createdAt },
+        tickets: Object.values((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets ?? {}),
+        calls: ev.calls, tools: ev.tools, runs: [...rec.runs.values()],
+      });
+    }
   } else if (replay.task.input.kind === "actions") {
     ev.startup = await startup(hub, "kulo");
     await runActions(hub, rec);

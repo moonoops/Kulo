@@ -953,9 +953,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(remotePromptEn).toContain("NEVER run local host shell, file, or ssh commands");
     expect(remotePromptEn).toContain("remote device: linux-box — must execute via kulo_dispatch");
-    expect(remotePromptEn).toContain('action="members"');
-    expect(remotePromptEn).toContain("assignment_versions");
-    expect(remotePromptEn).toMatch(/omit member_id for self/i);
+    expect(remotePromptEn).not.toMatch(/action="members"|member_id|assignment_versions|kulo_work/);
+    expect(remotePromptEn).toContain("your own execution");
+    expect(remotePromptEn).toContain("original request");
     const remotePromptZh = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
       topicProjectId: "proj-rem", topicTargetDeviceId: "linux-box",
@@ -1030,7 +1030,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     }, 2_000);
   });
 
-  it("9. R2-2 & R2-4: keeps specialist model/thinking out of prompt, raises inline_wait_ms to 55s, and preserves trusted->direct vs sandboxed->staged", () => {
+  it("9. R2-2 & R2-4: keeps self-dispatch independent of member models, caps inline_wait_ms at 24s and preserves trusted/direct vs sandboxed/staged", () => {
     const promptEn = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os",
       roles: {
@@ -1042,16 +1042,19 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       },
     });
     expect(promptEn).not.toContain("Antigravity Specialist (id=agy_worker, antigravity@local, model=gemini-4-hydrogen [high])");
-    expect(promptEn).toContain('action="members"');
-    expect(promptEn).toContain("assignment_versions");
-    expect(promptEn).toMatch(/omit member_id for self/i);
+    expect(promptEn).not.toMatch(/action="members"|member_id|assignment_versions|kulo_work/);
+    expect(promptEn).toContain("your own execution");
+    expect(promptEn).toContain("original request");
     const dispatchTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_dispatch");
     expect(dispatchTool?.inputSchema.properties?.inline_wait_ms?.maximum).toBe(24_000);
-    expect(dispatchTool?.inputSchema.properties).toHaveProperty("member_id");
+    expect(dispatchTool?.inputSchema.properties).not.toHaveProperty("member_id");
+    expect(dispatchTool?.inputSchema.properties).not.toHaveProperty("assignment_versions");
     expect(dispatchTool?.inputSchema.properties).not.toHaveProperty("model_id");
     expect(defaultExternalAgentWhenToUse("opencode", "en")).toContain("multi-file analysis");
     expect(defaultExternalAgentWhenToUse("opencode", "zh-CN")).toContain("多文件分析");
 
+    expect(validateMainBrainToolArguments("kulo_dispatch", {})).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { member_id: "agy_worker" })).toBe(false);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 24_000 })).toBe(true);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 24_001 })).toBe(false);
     const memTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_memory");
@@ -1643,7 +1646,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(redactSensitiveText(realJwt)).not.toContain("eyJhbGciOiJIUzI1NiJ9");
   });
 
-  it("16. R3.1-C: cloneDurable detaches ticket card view from settled Chord commit overlay and main-brain kulo_dispatch clamps inline_wait_ms <= 24s", async () => {
+  it("16. R3.1-C: cloneDurable detaches ticket card view from settled Chord commit overlay and main-brain kulo_dispatch rejects inline_wait_ms > 24s", async () => {
     const registry = createRegistry();
     const scripted = createScriptedModels("test-api", "test-model", [() => textTurn("unused")]);
     const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry }, BG);
@@ -1686,7 +1689,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       stopTicket: async () => ({ id: "T-0002", status: "stopped" }),
     });
     const base = { scopeKind: "main" as const, allowSubagents: false as const, envId: "local", runId: "r1", taskId: "t1", runEpoch: 1, cwd: "/tmp", conversationId: 1, turnToken: "tok" };
-    await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run task", inline_wait_ms: 55_000 } });
+    await expect(dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run task", inline_wait_ms: 55_000 } })).rejects.toThrow(/inline_wait_ms/);
+    expect(seenWaitMs).toBeUndefined();
+    await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run task", inline_wait_ms: 24_000 } });
     expect(seenWaitMs).toBe(24_000);
   });
 

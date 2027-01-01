@@ -7,7 +7,7 @@ export {
   isMainBrainProviderId, mainBrainPostureForKind, mainBrainProviderId, parseMainBrainProviderId,
 } from "./external-agents.js";
 export type {
-  DispatchTargetScope, InheritedBrowserSession, OverflowReportAsset, SubagentRecord, TicketCardView,
+  DispatchTargetScope, OverflowReportAsset, SubagentRecord, TicketCardView,
   TicketClosureKind, TicketClosureRecord, TicketEnvBinding, TicketModelEscalation, TicketOutwardAction,
   TicketQuotaPause, TicketQuotaPauseKind, TicketRecord, TicketRecoveryRecord, TicketResumeOverrideRequest,
   TicketResumeOverrideResponse, TicketRunHealthStuck, TicketRunHealthStuckKind, TicketSchedule, TicketStatus,
@@ -71,7 +71,7 @@ export interface TopicSummary {
   master?: boolean; pinned?: boolean; archived?: boolean; archivedFromRoot?: boolean; draft?: boolean;
   origin?: "user" | "proactive"; situationId?: string; proactiveSeq?: number;
   createdAt: number; updatedAt: number; projectId?: string | null; targetDeviceId?: string;
-  browserSessionEpoch?: number; lastMessagePreview?: string; lastMessageAt?: number;
+  computerSurfaces?: import("./computer.js").PersistedComputerSurface[]; lastMessagePreview?: string; lastMessageAt?: number;
   /** Latest visible assistant reply. Zero means none, omitted by older Hubs. */
   lastAssistantMessageAt?: number;
   deletedAt?: number; deletionId?: string;

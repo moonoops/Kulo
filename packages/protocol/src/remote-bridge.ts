@@ -24,6 +24,31 @@ export const MUSE_SDK_IMAGE_MIME_TYPES = [
   "image/webp",
 ] as const;
 
+export type MuseBlePairingState =
+  | "idle"
+  | "starting"
+  | "advertising"
+  | "connected"
+  | "handshaking"
+  | "verifying"
+  | "paired"
+  | "error";
+
+export type MuseBleAdvertisementMode = "name-only" | "name-and-service";
+
+export interface MuseBlePairingStatus {
+  accountId: string;
+  supported: boolean;
+  unsupportedReason?: string;
+  state: MuseBlePairingState;
+  bluetoothState?: string;
+  bleName?: string;
+  nodeId?: string;
+  advertisementMode?: MuseBleAdvertisementMode;
+  expiresAt?: number;
+  error?: string;
+}
+
 export interface RemoteBridgeIngressConfig {
   mode: RemoteBridgeIngressMode;
   publicBaseUrl?: string;

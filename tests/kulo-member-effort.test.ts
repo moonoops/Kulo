@@ -4,7 +4,8 @@ import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { currentDelegationOwner } from "../packages/hub/src/ticket-delegation.js";
 import { resolveWorkspaceExecutor } from "../packages/hub/src/workspace-executor.js";
-import { createHubFixture, reportTurn, toolTurn, waitForTopicSettled, type HubFixture } from "./helpers/hub-harness.js";
+import { collectContextTools, createHubFixture, reportTurn, toolTurn, waitForTopicSettled, type HubFixture } from "./helpers/hub-harness.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import { installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { createGate, waitFor } from "./helpers/temp-env.js";
 import { mainMember, picked } from "./selected-mentions.js";
@@ -20,6 +21,8 @@ const dispatch = () => toolTurn("kulo_dispatch", {
   command_id: request.commandId, title: request.title, goal: request.goal, scope: request.scope, inline_wait_ms: 0,
 });
 const ticket = async (hub: Hub) => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)[0];
+const assignment = async (hub: Hub) => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)
+  .find(t => t.executionRoute?.kind === "assignment");
 async function effort(hub: Hub, topicId: string, agentId: string, thinkingLevel: string | null) {
   const { revision } = await hub.collaboration.getEfforts(topicId);
   await hub.collaboration.saveEffort({ topicId, agentId, thinkingLevel, revision });
@@ -60,17 +63,26 @@ describe("member effort in a delegated request", () => {
   it("keeps the group's separate sender and executor efforts through delivery in an item", async () => {
     const gate = createGate();
     const calls: Array<[string, string | undefined]> = [];
+    const coordinator: (string | undefined)[] = [];
+    let member = "";
+    const worker = assignmentWorker(() => member, request.goal, "已检查");
     const { hub } = await createHubFixture({
       enableLocalEnv: true, config, scripted: { models },
       orchestrator: [dispatch, "正在比较。", (_, { options }) => {
         calls.push(["relay", options?.reasoning]); return "核对完毕";
       }],
-      worker: async (_, { options }) => {
-        calls.push(["executor", options?.reasoning]); await gate.promise; return reportTurn("已检查");
+      worker: async (ctx, call) => {
+        if (collectContextTools(ctx).has("kulo_work")) coordinator.push(call.options?.reasoning);
+        else {
+          calls.push(["executor", call.options?.reasoning]);
+          await gate.promise;
+        }
+        return worker(ctx, call);
       },
     });
     const ws = hub.collaboration;
     const coder = await ws.saveAgent({ name: "Coder", assistant, memory: "", instructions: "" });
+    member = coder.id;
     const group = await ws.saveTopic({ title: "开发", members: ["kulo", coder.id] });
     const item = await ws.saveTopic({ title: "界面", parentId: group.id });
     await effort(hub, group.id, coder.id, "high");
@@ -79,7 +91,8 @@ describe("member effort in a delegated request", () => {
       const text = "@Kulo 让 Coder 比较两版设置页，写一份报告";
       await (await hub.sendUserMessage(text, { topicId: item.id, requestId: "check", ...picked(text, mainMember) }, BG)).wait(BG);
       await waitFor(() => calls.length > 0);
-      const t = (await ticket(hub))!;
+      const t = (await assignment(hub))!;
+      expect(t.executionRoute).toMatchObject({ parentId: (await ticket(hub))!.id });
       expect(calls[0]).toEqual(["executor", "high"]);
       expect(t.memberExecution).toMatchObject({
         memberId: coder.id, mode: "delegated", scope: "item", assistant: { thinkingLevel: "high" },
@@ -100,9 +113,13 @@ describe("member effort in a delegated request", () => {
       expect(() => resolveWorkspaceExecutor(replaced, item.conversationId, cfg, params, {}, false, "", t)).toThrow(/连接已改变/);
     } finally { gate.resolve(); }
     const { messages } = await waitForTopicSettled(hub, item.id, v => v.messages.some(m => m.text === "核对完毕"));
+    expect(coordinator.length).toBeGreaterThan(2);
+    expect(new Set(coordinator)).toEqual(new Set(["low"]));
     expect(calls.at(-1)).toEqual(["relay", "low"]);
     expect(messages.find(m => m.text === "核对完毕")?.author).toMatchObject({ id: "kulo", thinkingLevelOverride: "low" });
-    const t = (await ticket(hub))!;
+    const t = (await assignment(hub))!;
+    expect(t.executionRoute).toMatchObject({ accepted: { runEpoch: t.runEpoch } });
+    expect(t.finalRelay).toBeUndefined();
     await hub.harness.commit(async tx => {
       (await tx.doc(KuloStateDoc)).workspaceAgents!.kulo!.assistant = assistant;
     }, BG);
@@ -161,8 +178,10 @@ describe("member effort in a delegated request", () => {
   });
 
   it("forwards the nested native effort to the selected client, preserving account checks", async () => {
+    let member = "";
     const { hub } = await createHubFixture({
       enableLocalEnv: true, config, scripted: { models }, orchestrator: [dispatch, "处理中", "核对完毕"],
+      worker: assignmentWorker(() => member, request.goal, "已检查"),
     });
     const client = { ...mockChatClient("opencode"), accountRef: "a".repeat(64) };
     await hub.harness.commit(async tx => { (await tx.doc(KuloSettingsDoc)).externalClients = { [client.id]: client }; }, BG);
@@ -174,14 +193,17 @@ describe("member effort in a delegated request", () => {
         provider: "acp:opencode", clientId: client.id, modelId: client.models[0]!.id, thinkingLevel: "medium",
       },
     } });
+    member = coder.id;
     const group = await ws.saveTopic({ title: "开发", members: ["kulo", coder.id] });
     await effort(hub, group.id, coder.id, "low");
     const text = "@Kulo 让 Coder 核对两版设置页";
     await hub.sendUserMessage(text, { topicId: group.id, requestId: "check", ...picked(text, mainMember) }, BG);
     const t = await waitFor(async () => {
       const current = await ticket(hub);
-      return current?.finalRelay?.state === "submitted" && current;
+      return current?.finalRelay?.state === "submitted" && await assignment(hub);
     });
+    expect(t.executionRoute).toMatchObject({ kind: "assignment", parentId: (await ticket(hub))!.id, accepted: { runEpoch: t.runEpoch } });
+    expect(t.finalRelay).toBeUndefined();
     expect(t.memberExecution?.assistant).toMatchObject({ thinkingLevel: "low", mainBrain: { thinkingLevel: "low" } });
     expect(worker.spy.mock.calls.find(([, req]) => req.operation === "run")?.[1]).toMatchObject({ thinkingLevel: "low" });
     expect(await hub.harness.commit(tx => currentDelegationOwner(tx, t), BG)).toBe(t.relayOwnerKey);

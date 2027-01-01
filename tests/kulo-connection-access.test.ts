@@ -116,15 +116,25 @@ describe("controlled connection access", () => {
       toolTurn("kulo_connection_use", { connection_id: conn.id, operation: "app", action: "lark_read", params_json: JSON.stringify({ chatId: "oc_test" }) }),
       ctx => {
         readByKulo = allToolResultsText(ctx, "kulo_connection_use").includes("rawMarkerN82");
-        return toolTurn("kulo_dispatch", { command_id: "deliver-safe", member_id: member.id, title: "评估离线需求", goal: "评估 XQ73 离线查找",
-          scope: "仅分析可行性", context_summary: "需支持离线查找。", inline_wait_ms: 0 });
+        return toolTurn("kulo_dispatch", { command_id: "deliver-safe",
+          context_summary: "XQ73 需支持离线查找。", inline_wait_ms: 0 });
       }, "已交接", "已完成",
+    ], worker: [
+      ctx => {
+        const input = allUserText(ctx);
+        expect(input).toContain("XQ73");
+        expect(input).not.toMatch(/rawMarkerN82|nameMarkerC31|attachmentMarkerB16|test-account-AC72|hidden-org-RS78/);
+        return toolTurn("kulo_work", { action: "delegate", member_id: member.id, goal: "评估 XQ73 离线查找",
+          scope: "仅分析可行性", context_summary: "需支持离线查找。" });
+      },
+      toolTurn("kulo_work", { action: "wait" }), reportTurn("已核对可行性。"),
     ] });
     await sendAndWait(hub, "读取飞书上的需求并交给 DSH 做可行性分析。");
     expect(read).toHaveBeenCalledOnce();
     expect(readByKulo).toBe(true);
     await waitFor(() => !!wire, 10_000);
     expect(wire).toContain("XQ73");
+    expect(wire).toContain("需支持离线查找");
     expect(wire).not.toMatch(/rawMarkerN82|nameMarkerC31|attachmentMarkerB16|test-account-AC72|hidden-org-RS78/);
     expect(wire).not.toContain(conn.id);
     expect(JSON.parse(wire).enabledMcpTools).not.toContain("kulo_connections");

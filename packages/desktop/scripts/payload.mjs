@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { DESKTOP_ICONS } from "./icon-assets.mjs";
 import { bundledPnpm, checkPnpmPin } from "../../hub/src/pnpm-toolchain.ts";
 import { generatedFiles, generatedInputs, generatedRecord, macHelper, peerBundles, standbyTrustBanner } from "../../env/scripts/generated-runtime.mjs";
 import {
@@ -24,9 +25,6 @@ const COMMON_FILES = ["dist/main.js", "dist/shell.js", "dist/runtime.js", "web/d
 const CLEANUP_BIN = "macos-worker-cleanup", CLEANUP_META = "kulo-cleanup-runtime.json", CLN = "救援清理程序", MOD = "手机连接模块";
 const IGNORED_PNPM = ["dev", "production", "dedupePeerDependents", "dedupeInjectedDeps", "enableGlobalVirtualStore", "nodeLinker"];
 const PACKAGED_STORAGE_FORMAT = "protected-sqlite-v1";
-export const TRAY_TEMPLATES = ["", "@2x"].map((s) => `assets/kulo-trayTemplate${s}.png`);
-export const TRAY_BADGES = ["light", "dark"].flatMap((t) => ["", "@2x"].map((s) => `assets/kulo-tray-badge-${t}${s}.png`));
-const TRAY_THEMED = ["light", "dark"].flatMap((t) => ["", "@2x"].map((s) => `assets/kulo-tray-${t}${s}.png`));
 
 const isWin = (p = process.platform) => p === "win32";
 const platOf = (o) => o?.platform ?? process.platform;
@@ -653,15 +651,14 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   await pruneNodeModulesBuildArtifacts(stage);
 
   const reqFiles = [
-    ...["dist/main.js", "dist/runtime.js", "dist/preload.cjs", "web/dist/index.html", "assets/kulo-icon.png", "assets/kulo.ico",
-      ...TRAY_TEMPLATES, ...TRAY_THEMED, ...TRAY_BADGES].map((r) => st(r)),
+    ...["dist/main.js", "dist/runtime.js", "dist/preload.cjs", "web/dist/index.html", ...DESKTOP_ICONS].map((r) => st(r)),
     hb("dist/customization-probe.js"), hb("dist/skills/diagram-design/scripts/check-diagram.mjs"),
     hb("dist/assets/voice-previews/gpt-live/zh/marin.mp3"), hb("dist/assets/voice-previews/gemini-live/zh/kore.mp3"), hb("scripts/voice-asr-worker.cjs"),
     ...peerBundles.flatMap(file => [ev("dist", file), resolve(hub, "../env/dist", file)]),
     ev("bin/stdio-relay.mjs"), join(cli, "dist/bin.js"), join(cli, "dist/headless-host.js"),
     ...(plat === "darwin" ? [
       ev(`dist/${CLEANUP_BIN}`),
-      hb("native/kulo-vault-keychain.c"), hb("dist/kulo-native-applications"),
+      hb("native/kulo-vault-keychain.c"), hb("native/kulo-muse-ble.swift"), hb("dist/kulo-native-applications"),
     ] : []),
   ];
   for (const f of reqFiles) await assertRegularFile(f);
@@ -675,6 +672,27 @@ export async function prepareRuntimePayload(stage, opts = {}) {
     ]);
     await run("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "io.kulo.connection-vault-helper", kc]);
     await safeChmod(kc, 0o500); await assertRegularFile(kc);
+
+    const bleBin = hb("dist/kulo-muse-ble");
+    const blePlist = join(os.tmpdir(), `kulo-muse-ble-info-${randomUUID()}.plist`);
+    try {
+      await fs.writeFile(
+        blePlist,
+        '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.kulo.muse-ble-helper</string><key>CFBundleName</key><string>Kulo Muse BLE</string><key>NSBluetoothAlwaysUsageDescription</key><string>Kulo 通过蓝牙与手机 Muse App 完成一次性设备配对，用于向 Meta Muse 发送消息。</string></dict></plist>',
+        { mode: 0o600 },
+      );
+      await run("/usr/bin/swiftc", [
+        "-O", "-target", `${arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx13.0`,
+        hb("native/kulo-muse-ble.swift"),
+        "-framework", "AppKit", "-framework", "CoreBluetooth", "-framework", "Foundation",
+        "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", blePlist,
+        "-o", bleBin,
+      ]);
+      await run("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "io.kulo.muse-ble-helper", bleBin]);
+      await safeChmod(bleBin, 0o500); await assertRegularFile(bleBin);
+    } finally {
+      await rmForce(blePlist);
+    }
   }
   if (!isWin(plat)) await assertClosedLinks(stage);
 }

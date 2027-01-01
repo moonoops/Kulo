@@ -167,7 +167,16 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
       body: longBody,
     });
     expect(proposed1.isError, proposed1.text).toBe(false);
-    const card1 = proposed1.json.card as AssistantItemView;
+    // The card remains the approval authority. A small text channel only gets
+    // a reference to the pending decision and must not be used as the payload.
+    expect(proposed1.json).toMatchObject({ proposed: true, truncated: true,
+      card: {id: expect.any(String), revision: expect.any(Number), pendingAction: { actionId: expect.any(String) }},
+    });
+    expect(proposed1.text).not.toContain("Section 48");
+    const card1 = (await hub.getAssistantItemsSnapshot()).items.find(i => i.id === proposed1.json.card.id)!;
+    expect(card1.revision).toBe(proposed1.json.card.revision);
+    expect(card1.pendingAction!.actionId).toBe(proposed1.json.card.pendingAction.actionId);
+    expect(cliDraftCalls).toHaveLength(0);
     const pa1 = card1.pendingAction!;
     expect(pa1.previewText.length).toBe(400);
     expect(pa1.fullBody).toBe(longBody);
@@ -222,15 +231,27 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
     await hub.assistantCoordinator.performItemAction({
       itemId: card1.id, expectedRevision: card1.revision, action: "acknowledge",
     });
-    const proposed2 = await cli.call("kulo_messages", {
+    const headers = { "content-type": "application/json", authorization: mcp.server.headers[0]!.value };
+    const start = await fetch(mcp.server.url, { method: "POST", headers, body: JSON.stringify({
+      jsonrpc: "2.0", id: 101, method: "initialize", params: {
+        capabilities: { experimental: { "io.kulo/inlineText": { maxBytes: 65536 } } },
+      },
+    }) });
+    const session = start.headers.get("mcp-session-id")!;
+    expect(session).toBeTruthy();
+    await start.json();
+    const proposed2 = await fetch(mcp.server.url, { method: "POST", headers: { ...headers, "mcp-session-id": session },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 102, method: "tools/call", params: { name: "kulo_messages", arguments: {
       action: "spark_propose_draft",
       env_id: "desktop-a",
       thread_id: "thr_enterprise_q4",
       to: "board@client.example",
       subject: "Q4 Enterprise Architecture Proposal",
       body: longBody,
-    });
-    const card2 = proposed2.json.card as AssistantItemView;
+    } } }) });
+    const card2 = JSON.parse((await proposed2.json()).result.content[0].text).card as AssistantItemView;
+    expect(card2.pendingAction!.fullBody).toBe(longBody);
+    expect(card2.pendingAction!.params.body).toBe(longBody);
     expect(card2.pendingAction!.actionId).not.toBe(pa1.actionId);
     expect(card2.pendingAction!.actionRevision!).toBeGreaterThan(pa1.actionRevision!);
 
@@ -558,7 +579,7 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
 
 describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
   it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 13-tool MCP budget", async () => {
-    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(20);
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(23);
     const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
     const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
     const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));

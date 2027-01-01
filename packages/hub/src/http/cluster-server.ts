@@ -46,6 +46,7 @@ export function createClusterServerRuntime(
   hub: KuloHub, devices: DeviceInterconnectionManager, authToken: string, clusterPaths: ClusterPaths,
   roleTransitions: E.DeviceRoleTransitions, publicIngress: E.PublicIngressManager,
   serverOptions: KuloHubServerOptions, state: HubServerState,
+  onProtectedOriginsChanged?: () => void,
 ) {
   let clusterKeys: E.ClusterNodeKeyMaterial | null = null;
   let restoreTimer: ReturnType<typeof setTimeout> | undefined;
@@ -98,7 +99,10 @@ export function createClusterServerRuntime(
     ...compact({ debounceMs: serverOptions.clusterSyncDebounceMs, maxDelayMs: serverOptions.clusterSyncMaxDelayMs }),
   });
   hub.setOnClusterDirty((kind, opts) => clusterSync.markDirty(kind, opts), () => devices.hasRemoteStandbys());
-  devices.setOnWrite(() => clusterSync.markDirty("files"));
+  devices.setOnWrite(() => {
+    clusterSync.markDirty("files");
+    onProtectedOriginsChanged?.();
+  });
   hub.setClusterCloseHook(() => clusterSync.close());
 
   const cancelMobileConnectorRestore = () => {
@@ -142,6 +146,7 @@ export function createClusterServerRuntime(
     onEndpointsChanged: (status) => {
       if (state.closing || !devices.enabled) return;
       devices.recordLocalMobileSpkiSHA256(status.spkiSHA256, status.candidates);
+      onProtectedOriginsChanged?.();
       peerRouteUpdates.notify();
       if (isClusterActive()) broadcastClusterTopology();
       void Promise.all([publicEndpoints.syncLocalPublicIngress(status), publicEndpoints.syncAllRelays(status)]).catch(reportPublicError);

@@ -16,6 +16,8 @@
     "assets/kulo.ico",
     "assets/kulo-trayTemplate.png",
     "assets/kulo-trayTemplate@2x.png",
+    "assets/kulo-tray-badge-black.png",
+    "assets/kulo-tray-badge-black@2x.png",
     "assets/kulo-tray-light.png",
     "assets/kulo-tray-light@2x.png",
     "assets/kulo-tray-dark.png",
@@ -23,10 +25,14 @@
     "assets/kulo-tray-badge-light.png",
     "assets/kulo-tray-badge-light@2x.png",
     "assets/kulo-tray-badge-dark.png",
-    "assets/kulo-tray-badge-dark@2x.png"
+    "assets/kulo-tray-badge-dark@2x.png",
+    "assets/kulo-tray-light.ico",
+    "assets/kulo-tray-dark.ico",
+    "assets/kulo-tray-badge-light.ico",
+    "assets/kulo-tray-badge-dark.ico"
   ],
   "scripts": {
-    "icons": "swift scripts/generate-icons.swift && node scripts/generate-icons.mjs",
+    "icons": "node scripts/generate-icons.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

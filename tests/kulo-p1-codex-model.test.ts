@@ -267,6 +267,20 @@ it("does not silently downgrade unsupported adapters, main-brain paths or malfor
   expect(isExternalAgentRequest({ ...req, modelId: "x".repeat(512), modelRequirement: undefined })).toBe(true);
 });
 
+it("keeps a resumed worker bound to its thread even without exact model verification", async () => {
+  const f = fixture(), req = await f.validRequest();
+  delete req.modelRequirement;
+  const { sessionId } = await f.run(req);
+  expect(sessionId).toBe(f.native.threadId);
+  f.fake.sent.length = 0;
+  f.native.threadId = "different-thread";
+  const failed = await f.run({ ...req, sessionId, requestId: "resume", runEpoch: 2 });
+  expect(f.fake.sent.find(m => m.method === "thread/resume")?.params?.threadId).toBe(sessionId);
+  expectNoExecution(f, failed);
+  expect(failed.sessionId).toBe(sessionId);
+  expect(failed.error).toMatch(/native session ID/i);
+});
+
 it("keeps unpinned legacy runs usable with old Codex handshakes and no guessed receipt after restart", async () => {
   const f = fixture(), req = await f.validRequest();
   delete req.modelRequirement;

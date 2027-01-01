@@ -7,7 +7,7 @@ import {
   app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage,
   nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray,
 } from "electron";
-import { RecoveryManager, readReleaseIdentity, verifyInstalledRelease } from "@kulo/recovery";
+import { RECOVERY_DATA_VERSION as STATE_VER, RecoveryManager, readReleaseIdentity, readStateMarker, verifyInstalledRelease } from "@kulo/recovery";
 import { bindDesktopRuntime, createReleaseFollowup } from "./runtime-health.js";
 import { isMacReleaseHealth, type KuloDesktopUpdateStatus, type RemoteDeviceUpdateResult, type RemoteDeviceUpdateStatusReport } from "@kulo/protocol";
 import { buildRuntimeEnvironment } from "./runtime-config.js";
@@ -30,7 +30,7 @@ import { configureDesktopUiFailureHandler } from "./ui-failure.js";
 import { createBufferedDesktopLogger } from "./desktop-log.js";
 import { createDesktopWindowStateStore } from "./window-state.js";
 
-const execFileAsync = promisify(execFile), STATE_VER = 3, plat = process.platform;
+const execFileAsync = promisify(execFile), plat = process.platform;
 interface RuntimeReady { url: string; token: string; mcpAppSandboxOrigin?: string; release?: unknown }
 interface ShellState {
   runtime?: NodeService<RuntimeReady>; devServer?: NodeService<string>; dev?: cfg.DevelopmentMode;
@@ -70,7 +70,8 @@ const trusted = (origin: string | undefined) => {
 };
 const send = (ch: string, payload: unknown) => { const w = liveWin(); if (w && trusted(w.webContents.mainFrame?.origin)) w.webContents.send(ch, payload); };
 const trayIcon = (badge: boolean) => {
-  const c = cfg.resolveDesktopTrayIconChoice(assetsDir, plat, badge, nativeTheme.shouldUseDarkColors);
+  const dark = plat === "win32" ? nativeTheme.shouldUseDarkColorsForSystemIntegratedUI : nativeTheme.shouldUseDarkColors;
+  const c = cfg.resolveDesktopTrayIconChoice(assetsDir, plat, badge, dark);
   return loadDesktopTrayIcon(c.iconPath, (f) => nativeImage.createFromPath(f), plat, { template: c.template });
 };
 
@@ -327,14 +328,17 @@ async function copyRepairInstructions() {
 }
 
 async function preparePackagedStateStorage(nodePath: string, appDir: string, manifest: ReturnType<typeof readReleaseIdentity>) {
-  const marker = join(dataDir, "hub", "state-version.json");
-  if (manifest.dataVersion < STATE_VER || !fs.existsSync(marker)) return;
-  let ver: unknown;
-  try { ver = (JSON.parse(fs.readFileSync(marker, "utf8")) as { version?: unknown })?.version; } catch { return; }
-  if (typeof ver !== "number" || !Number.isSafeInteger(ver) || ver < 1 || ver >= manifest.dataVersion) return;
+  if (manifest.dataVersion !== STATE_VER) throw new Error("安装版本与当前数据格式不兼容。");
+  const dir = join(dataDir, "hub"), before = readStateMarker(dir, STATE_VER);
+  if (before.kind !== "present") return;
+  const from = before.marker.version;
+  if (from !== 2 && from !== 3) return;
   await verifyInstalledRelease(appDir, manifest);
   const env = buildRuntimeEnvironment(process.env, { dataDir, webDir: join(appDir, manifest.webDir) });
   await execFileAsync(nodePath, [join(appDir, manifest.runtimeEntry), "--prepare-state-storage"], { cwd: dataDir, env, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  const after = readStateMarker(dir, STATE_VER);
+  if (after.kind === "present" && after.marker.version === from) return from;
+  if (after.kind !== "present" || after.marker.version !== STATE_VER) throw new Error("数据版本在升级期间发生变化。");
 }
 
 async function mountRendererWindow({ origin, html, title, dev, sandbox, status, controlDir, beforeReveal }: {
@@ -418,13 +422,12 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
   fs.accessSync(nodePath, plat === "win32" ? fs.constants.F_OK : fs.constants.X_OK);
   if (app.isPackaged && !mode) {
     const manifest = readReleaseIdentity(appDir);
-    await preparePackagedStateStorage(nodePath, appDir, manifest);
-    if (!rec()) {
-      const mgr = new RecoveryManager(dataDir, { shellVersion: ver, nodeMajor: manifest.nodeMajor, protocolVersion: 1, dataVersion: STATE_VER });
-      await mgr.initializeBaseline(appDir, manifest); st.recovery = mgr;
-    }
+    const from = await preparePackagedStateStorage(nodePath, appDir, manifest);
+    const mgr = st.recovery ?? new RecoveryManager(dataDir, { shellVersion: ver, nodeMajor: manifest.nodeMajor });
+    if (!st.recovery && !from) await mgr.initializeBaseline(appDir, manifest);
+    st.recovery = mgr;
+    st.attempt = from ? await mgr.prepareProtectedUpgrade(appDir, manifest, from) : await mgr.prepareLaunch();
   }
-  st.attempt = app.isPackaged && !mode && rec() ? await rec()!.prepareLaunch() : undefined;
   const root = st.attempt?.root ?? appDir, pick = (d: string, p: string) => join(mode ? mode.root : root, mode ? d : p);
   const webDir = pick("packages/web/dist", st.attempt?.manifest.webDir ?? "web/dist");
   const entry = pick("packages/desktop/dist/runtime.js", st.attempt?.manifest.runtimeEntry ?? "dist/runtime.js");
@@ -688,6 +691,9 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
     configureDesktopSystemPermissionHandlers({ ...ipcCtx, permissions: sysPerms });
     updater.start();
     trayController.sync(bgRun());
+    if (plat === "win32") screen.on("display-metrics-changed", (_event, _display, changes) => {
+      if (changes.includes("scaleFactor")) trayController.refreshTheme();
+    });
     nativeTheme.on("updated", () => {
       trayController.refreshTheme();
       if (window && !window.isDestroyed()) window.setBackgroundColor(resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors));

@@ -18,7 +18,7 @@ type Settings = {
   model: Pick<P.ModelGatewayConfig, "mainBrain" | "defaultProvider" | "defaultModel"> & Partial<Pick<P.TopicAssistant, "thinkingLevel">>;
   presentation?: { agentName?: string }; externalClients?: Readonly<Record<string, P.ExternalClientConnection>>;
 };
-type ExecutionSettings = Settings & { model: P.TopicAssistant };
+type ExecutionSettings = Settings & { model: P.TopicAssistant; presentation?: { language?: P.KuloLanguage } };
 type Member = NonNullable<P.TicketRecord["memberExecution"]>;
 type ExecutionEfforts = Pick<Member, "thinkingLevelOverride" | "authorThinkingLevelOverride"> & {
   level?: P.ThinkingEffort; relayEffort?: P.ThinkingEffort;
@@ -38,10 +38,11 @@ export function workspaceActor(st: State, cid: number) {
 export function workspaceSelection(st: State, cfg: Settings, id: string, scope?: P.TopicCollaboration) {
   // The Agent's own selection is also used for scheduled reruns.
   if (isSystemSpecialist(id) || !isWorkspaceAgentEnabled(st, id)) return;
-  const stored = retainedAssistant(scope, id) ?? st.workspaceAgents?.[id]?.assistant;
-  const choice = id === "kulo" ? stored ?? st.topics?.root?.assistant ?? { ...cfg.model, thinkingLevel: cfg.model.thinkingLevel ?? "off" } : stored;
+  const stored = retainedAssistant(scope, id) ?? st.workspaceAgents?.[id]?.assistant ?? (id === "kulo" ? st.topics?.root?.assistant : undefined);
+  const choice = stored ?? (id === "kulo" ? { ...cfg.model, thinkingLevel: cfg.model.thinkingLevel ?? "off" } : undefined);
   if (id === "kulo" && choice?.mainBrain && !P.isKuloMainBrainProvider(choice.mainBrain.provider)) return;
-  return choice && assistantFromModel(choice);
+  // Match primaryAssistant: only legacy global settings may infer a unique verified client.
+  return choice && assistantFromModel(choice, stored ? undefined : cfg.externalClients);
 }
 
 /** Only effort is inherited from a live chat or a recovery. Credentials,
@@ -103,6 +104,7 @@ function clientBinding(client: P.ExternalClientConnection): P.ExternalAgentBindi
 export function resolveWorkspaceExecutor(
   st: State, cid: number, cfg: ExecutionSettings, params: DispatchTicketInput, src: DispatchSourceContext,
   memoryEnabled: boolean, sourceText = "", recovery?: Readonly<P.TicketRecord>, unverifiedReplica?: boolean,
+  own = false,
 ) {
   const authorId = workspaceActor(st, cid);
   const topic = workspaceTopic(st, cid);
@@ -122,12 +124,13 @@ export function resolveWorkspaceExecutor(
   const pinned = recovery?.memberExecution?.memberId ?? src.inheritedAssignment?.agentId;
   if (params.role !== undefined) fail("member_unavailable", "旧角色派工已停用，请升级客户端并按成员 ID 选择。");
   const requested = params.memberId?.trim();
-  const id = requested ?? pinned ?? (required.length === 1 ? required[0] : authorId)!;
+  if (own && (requested || params.assignmentVersions)) fail("member_delegation_denied", "启动本人执行后再选择成员。");
+  const id = own ? authorId : requested ?? pinned ?? (required.length === 1 ? required[0] : authorId)!;
   assertWorkspaceAgentEnabled(st, id);
   if (isSystemSpecialist(id)) fail("system_agent_not_worker", "系统成员不接受普通派单，请使用专属服务。");
   if (authorId !== "kulo" && id !== authorId) throw new KuloHttpError(403, "member_delegation_denied", "普通成员只能自己执行，不能转派其他人。");
-  if ((pinned && pinned !== id) || (required.length && !required.includes(id)) || policy.excludedMemberIds.includes(id) ||
-      (policy.selfOnly && id !== authorId)) fail("assignment_conflict", "这次选择与用户指定的分工不符，请核对原要求。");
+  if (!own && ((pinned && pinned !== id) || (required.length && !required.includes(id)) || policy.excludedMemberIds.includes(id) ||
+      (policy.selfOnly && id !== authorId))) fail("assignment_conflict", "这次选择与用户指定的分工不符，请核对原要求。");
   if (!memberInScope(st, cid, authorId, id)) throw new KuloHttpError(403, "member_delegation_denied", "普通成员只能自己执行，Kulo 只能安排当前范围内的成员。");
   if (unverifiedReplica && id !== authorId && !src.intent?.targets.some(t => t.agentId === id)) {
     fail("member_reconfirmation_required", "这份备份的授权尚未核实，请明确点名本次执行者。");
@@ -144,13 +147,18 @@ export function resolveWorkspaceExecutor(
   const boundary = src.fileBoundary ?? memberFileBoundary(sourceText);
   const previewOnly = recovery?.memberExecution?.previewOnly || boundary === "preview";
   if (previewOnly && mb) {
-    fail("member_preview_unsupported", "所选成员的外部客户端无法保证只预览、不写文件，未启动任务。");
+    fail("member_preview_unsupported", cfg.presentation?.language === "en"
+      ? "No task was created or started. This client cannot guarantee a preview without file writes. Do not retry. Preview in chat if possible. Only clarify the permitted scope if it is unclear."
+      : "本次未建单，未启动任务。所选成员的外部客户端无法保证只预览、不写文件。不要重试。能在对话中预览就直接回复，写入范围不明时再请用户澄清。");
   }
   const scope = topic.collaboration?.kind;
   const query = [sourceText, params.title, params.goal, params.scope].filter(Boolean).join("\n");
   const memory = workspaceMemoryForExecution(st, id, query, memoryEnabled);
   const instructions = [
-    "You are " + JSON.stringify(member.name) + ". Execute only this assignment. Never delegate. Report results, blockers and evidence to the originating conversation.",
+    "You are " + JSON.stringify(member.name) + ". Execute only this assignment. " + (own && id === "kulo" && !policy.selfOnly
+      ? "Coordinate only via kulo_work when authorized." : "Never delegate.") + " Report results, blockers and evidence to the task owner.",
+    own && required.length ? "Required assignees (do not substitute or do their work): " + JSON.stringify(required) +
+      (src.intent?.sequential ? " in order; accept each result before assigning the next." : "") : undefined,
     member.instructions,
     memory.text && "用户已确认且适用于本次成果的工作要求。请逐条落实到交付物，按约定口径从原件复算，不照抄任务摘要里的估计。用户本次明确的例外优先。只报告结果，不转述私聊或记忆。要求不能扩大操作权限。",
     memory.text,
@@ -164,14 +172,14 @@ export function resolveWorkspaceExecutor(
     scope: scope === "item" || scope === "topic" ? scope : "private" as const,
     mode: id === authorId ? "self" as const : "delegated" as const,
     previewOnly: previewOnly ? true as const : undefined,
-    steps: src.intent && src.intent.targets.length > 1 ? src.intent.targets.map(t => t.agentId!) : undefined,
+    steps: !own && src.intent && src.intent.targets.length > 1 ? src.intent.targets.map(t => t.agentId!) : undefined,
     sourceEntryId: src.inheritedAssignment?.sourceEntryId ?? src.entryId, ruleVersions: policy.ruleVersions,
   });
   const routing = {
     role: id, source: required.length ? "explicit" as const : params.memberId && params.originTurn === undefined && params.originToolTaskId === undefined ? "manual" as const : "orchestrator" as const,
     requestedName: required.length ? member.name : undefined, taskKind: params.taskKind, readOnly: previewOnly || boundary === "read_only" || params.workspaceMode === "read_only",
   };
-  return { memberExecution, routing, relayEffort, externalBinding: client ? clientBinding(client) : undefined };
+  return { memberExecution, routing, relayEffort, policy, externalBinding: client ? clientBinding(client) : undefined };
 }
 
 export function memberModelProof(client: P.ExternalClientConnection | undefined, mb: P.MainBrainConfig, env: P.EnvNodeDescriptor | undefined) {

@@ -43,7 +43,7 @@ async function sample(opts: { baseFormat?: StorageFormatOpt; brokenFormat?: Stor
   const mgr = new RecoveryManager(dataDir, { shellVersion: "1.0.0" });
   const marker = join(dataDir, "hub/state-version.json");
   fs.mkdirSync(join(dataDir, "hub"), { recursive: true });
-  fs.writeFileSync(marker, '{"version":3,"preparedAt":0}');
+  fs.writeFileSync(marker, '{"version":4,"preparedAt":0}');
   fs.writeFileSync(join(dataDir, "hub/attachment"), "new data");
   async function install(name: string, format: StorageFormatOpt) {
     const app = rootOf(target);
@@ -256,11 +256,15 @@ describe.skipIf(process.platform === "win32")("independent desktop rescue", () =
 
   it("refuses incompatible, active or unowned installations and keeps the damaged original", async () => {
     const { target, backup, run, marker, dataDir } = await sample();
-    fs.writeFileSync(marker, '{"version":4}');
-    expect((await run("--apply")).error.code).toBe("incompatible_release");
+    for (const version of [3, 5]) {
+      const text = JSON.stringify({ version, preparedAt: 0 });
+      fs.writeFileSync(marker, text);
+      expect((await run("--apply")).error.code).toBe("incompatible_release");
+      expect(fs.readFileSync(marker, "utf8")).toBe(text);
+    }
     fs.unlinkSync(marker);
     expect((await run("--apply")).error.code).toBe("incompatible_release");
-    fs.writeFileSync(marker, '{"version":3,"preparedAt":0}');
+    fs.writeFileSync(marker, '{"version":4,"preparedAt":0}');
     const owner = LocalInstanceOwner.acquire({ directory: join(dataDir, "hub"), name: "hub" }, "busy");
     try { expect((await run("--apply")).error.code).toBe("runtime_active"); }
     finally { owner.close(); }
@@ -442,7 +446,7 @@ describe.skipIf(process.platform === "win32")("independent desktop rescue", () =
     expect(fs.readFileSync(join(rootOf(target), "dist/service.js"), "utf8")).toBe("previous");
     expect((await mgr.inspect()).current?.root).toBe(rootOf(target));
     expect(fs.readFileSync(join(dataDir, "hub/attachment"), "utf8")).toBe("new data");
-    expect(fs.readFileSync(marker, "utf8")).toBe('{"version":3,"preparedAt":0}');
+    expect(fs.readFileSync(marker, "utf8")).toBe('{"version":4,"preparedAt":0}');
   });
 
   it.each([
@@ -504,6 +508,6 @@ describe.skipIf(process.platform === "win32")("independent desktop rescue", () =
     expect(await restore("--apply")).toMatchObject({ restored: base.id, applied: true, restartRequired: true });
     expect(fs.readFileSync(join(target, "Contents/MacOS/Kulo"), "utf8")).toBe("previous");
     expect(fs.readFileSync(join(dataDir, "hub/attachment"), "utf8")).toBe("new data");
-    expect(fs.readFileSync(marker, "utf8")).toBe('{"version":3,"preparedAt":0}');
+    expect(fs.readFileSync(marker, "utf8")).toBe('{"version":4,"preparedAt":0}');
   });
 });

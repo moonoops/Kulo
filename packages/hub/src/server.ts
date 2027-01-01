@@ -84,8 +84,10 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   let mcpAppSandboxProxy: McpAppSandboxProxyServer | undefined;
   let listenerTransition: Promise<void> = Promise.resolve();
   let mobileHttpServer: http.Server | undefined;
+  let mobileHttpPort: number | undefined;
   let mobileHttpStarting: Promise<string> | undefined;
   const publicIngress = options.publicIngress ?? new PublicIngressManager({ stateDir: hub.config.stateDir });
+  let syncProtectedOrigins = () => {};
 
   const dispatchHttp = (req: http.IncomingMessage, res: http.ServerResponse) => {
     void handleHttp(req, res).catch((err) => {
@@ -110,6 +112,8 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         mobileHttpServer.listen(0, "127.0.0.1", () => {
           const address = mobileHttpServer!.address();
           if (!address || typeof address === "string") return reject(new Error("Mobile upstream unavailable"));
+          mobileHttpPort = address.port;
+          syncProtectedOrigins();
           resolve(`http://127.0.0.1:${address.port}`);
         });
       }));
@@ -125,6 +129,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         try {
           await listenOn(desiredHost, state.port);
           state.host = desiredHost;
+          syncProtectedOrigins();
         } catch (error) {
           devices.setEnabled(false);
           await cluster.stopInterconnectionTransport();
@@ -147,7 +152,40 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     },
   };
 
-  const cluster = createClusterServerRuntime(hub, devices, authToken, clusterPaths, roleTransitions, publicIngress, options, state);
+  const cluster = createClusterServerRuntime(hub, devices, authToken, clusterPaths, roleTransitions, publicIngress, options, state, () => syncProtectedOrigins());
+  syncProtectedOrigins = () => {
+    if (state.closing || !state.port) return;
+    const view = cluster.rawDeviceView();
+    const mobileOrigins = (cluster.mobileConnector.activeStatus?.candidates ?? []).map((c) => c.origin);
+    const localAccess = devices.getNodePublicAccess(devices.localNodeId);
+    const configuredOrigins: string[] = [];
+    const configuredHosts: string[] = [];
+    if (localAccess?.enabled && localAccess.customHost?.trim()) {
+      const host = localAccess.customHost.trim();
+      configuredHosts.push(host);
+      const portSuffix = localAccess.externalPort ? `:${localAccess.externalPort}` : "";
+      configuredOrigins.push(`https://${host}${portSuffix}`, `http://${host}${portSuffix}`);
+    }
+    hub.syncComputerProtectedOrigins({
+      hubPorts: [state.port],
+      hubHosts: configuredHosts,
+      localPorts: [
+        state.port,
+        mobileHttpPort,
+        mcpAppSandboxProxy?.port,
+        publicIngress.listenPort,
+        localAccess?.enabled ? localAccess.port : undefined,
+        localAccess?.enabled ? localAccess.externalPort : undefined,
+        cluster.mobileConnector.activeListenPort,
+      ],
+      origins: [
+        localListenerOrigin({ address: state.host, port: state.port }),
+        ...view.hubUrls,
+        ...mobileOrigins,
+        ...configuredOrigins,
+      ],
+    });
+  };
   const authenticatedDevice = (req: http.IncomingMessage, url: URL) => cluster.requestAuthority(req, url).principalId;
   const mediaHttp = createMediaHttpHandler({
     uploads: hub.uploads, thumbnailsDir: path.join(hub.config.stateDir, "cache", "thumbnails"),
@@ -315,6 +353,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   });
   state.port = addr.port;
   const advertised = new URL(localListenerOrigin({ address: state.host, port: state.port }));
+  syncProtectedOrigins();
 
   if (options.enableMcpAppSandboxProxy !== false) {
     try {
@@ -323,6 +362,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         allowedHostOrigins: [advertised.origin, `http://127.0.0.1:${state.port}`, `http://localhost:${state.port}`, ...(options.mcpAppSandboxAllowedHostOrigins ?? [])],
       });
       hub.mcpApps.setSandboxProxy(mcpAppSandboxProxy);
+      syncProtectedOrigins();
     } catch (error) {
       await closeStreams();
       await closeHttpServer(httpServer);

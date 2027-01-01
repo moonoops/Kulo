@@ -6,6 +6,7 @@ import type { TaskId } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import {
   allToolResults, allToolResultsText, allUserText, collectContextTools, createHubFixture,
   extractSystemText, reportTurn, sendAndWait, textTurn, toolResultText, toolTurn, type HubFixture, type HubFixtureOptions,
@@ -178,12 +179,15 @@ describe("independent API member execution", () => {
     let assetId = "", receipt = "", inspection = "", beforeReview = -1;
     const attachments = async (topicId: string) => (await fx.hub.getTopicView(topicId, BG)).messages
       .flatMap(m => m.parts ?? []).filter(part => "assetId" in part);
-    const fx = await setup([
-      toolTurn("write", { path: "result.html", content: html }),
-      toolTurn("kulo_report", { state: "ready", summary: "流程对比完毕", files: [{ path: "result.html" }] }),
-    ], [
-      () => toolTurn("kulo_dispatch", {
-        command_id: "compare", member_id: fx.memberId, title: "设置对比", goal: "比较两版会员设置",
+    const owner = assignmentWorker(() => fx.memberId, "比较两版会员设置，生成 HTML 报告", "已核对");
+    let writes = 0;
+    const fx = await setup((ctx, call) => {
+      if (collectContextTools(ctx).has("kulo_work")) return owner(ctx, call);
+      if (!writes++) return toolTurn("write", { path: "result.html", content: html });
+      return reportTurn("流程对比完毕", { files: [{ path: "result.html" }] });
+    }, [
+      toolTurn("kulo_dispatch", {
+        command_id: "compare", title: "设置对比", goal: "比较两版会员设置",
         scope: "生成 HTML 报告", inline_wait_ms: 0,
       }),
       "已交给 Coder。",
@@ -216,10 +220,17 @@ describe("independent API member execution", () => {
     expect(await attachments("root")).toMatchObject([{ assetId }]);
     expect(await attachments(fx.coder.topicId)).toHaveLength(0);
     const st = (await hub.harness.snapshot(KuloStateDoc, BG))!;
-    expect(Object.keys(st.tickets)).toHaveLength(1);
-    const [ticket] = Object.values(st.tickets);
-    expect(ticket).toMatchObject({ status: "ready", originTopicId: "root", finalRelay: { state: "submitted" } });
-    expect(st.workerArtifacts?.[ticket!.id]).toEqual([]);
+    expect(Object.keys(st.tickets)).toHaveLength(2);
+    const ticket = Object.values(st.tickets).find(t => t.executionRoute?.kind === "own")!;
+    const child = Object.values(st.tickets).find(t => t.executionRoute?.kind === "assignment")!;
+    expect(ticket).toMatchObject({ status: "ready", originTopicId: "root", finalRelay: { state: "submitted" },
+      memberExecution: { memberId: "kulo", mode: "self" }, latestReport: { attachments: [{ id: assetId }] } });
+    expect(child).toMatchObject({ status: "ready", memberExecution: { memberId: fx.memberId, mode: "delegated" },
+      executionRoute: { parentId: ticket.id, parentEpoch: ticket.runEpoch, accepted: { runEpoch: child.runEpoch } },
+      latestReport: { attachments: [{ id: assetId }] } });
+    expect(child.finalRelay).toBeUndefined();
+    expect(st.workerArtifacts?.[ticket.id]).toEqual([]);
+    expect(st.workerArtifacts?.[child.id]).toEqual([]);
     expect(attempts(fx)).toHaveLength(2);
   });
 

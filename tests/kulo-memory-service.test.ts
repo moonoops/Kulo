@@ -766,7 +766,9 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
       materialized: [{ id: "att-2", name: "s.png", mimeType: "image/png", path: "/tmp/s.png", size: 64 }],
     });
     mo(req2, { developerInstructions: req1.developerInstructions, taskTools: false });
-    has(req2.prompt, "and reply directly.");
+    has(req2.prompt, "Reply directly in your final response.");
+    has(req2.prompt, "untested scope");
+    noSec(req2.prompt, "kulo_task_report");
     is(req2.attachments?.length, 1);
 
     const mkP = (t: TicketRecord, instructions: string) =>

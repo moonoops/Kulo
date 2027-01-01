@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveManagedBrowserExecutable } from "../packages/env/src/computer-browser-host.js";
 import { ComputerUseService } from "../packages/env/src/computer-use.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { assignmentWorker } from "./helpers/assignment-worker.js";
 import {
   allToolResults, allToolResultsText, collectContextTools, createHubFixture, extractSkillCatalog,
   reportTurn, sendAndWait, toolResultText, toolTurn, waitForTicketStatus, type HubFixtureOptions,
@@ -14,8 +15,8 @@ import { waitFor } from "./helpers/temp-env.js";
 afterEach(() => vi.restoreAllMocks());
 
 const device = "test-laptop";
-const browser = "kulo_browser", desktop = "kulo_desktop", handoff = "kulo_computer_handoff";
-const discover = () => toolTurn("tool_search", { query: [browser, desktop, handoff].join(" "), limit: 3 });
+const browser = "kulo_browser", desktop = "kulo_desktop";
+const discover = () => toolTurn("tool_search", { query: [browser, desktop].join(" "), limit: 3 });
 const open = () => toolTurn(browser, { action: "open", url: "https://example.test/" });
 const snapshot = () => toolTurn(desktop, { action: "snapshot", app: "Test App" });
 
@@ -50,26 +51,47 @@ async function fixture(worker: HubFixtureOptions["worker"], options: { browser?:
     reconnect: false, computerUseService: computer,
   });
   await waitFor(() => hub.envManager.getEnvDescriptor(device)?.online);
-  const calls = () => scripted!.calls.filter(c => c.role === "worker").map(c => c.ctx);
-  const ticket = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)[0];
+  let memberId: string | undefined;
+  const calls = () => scripted!.calls.filter(c => c.role === "worker" && (!memberId || !collectContextTools(c.ctx).has("kulo_work"))).map(c => c.ctx);
+  const tickets = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
   const addMember = () => hub.collaboration.saveAgent({
     name: "Analyst", instructions: "资料整理", memory: "",
     assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
   });
-  const run = async (changes: Record<string, unknown> = {}, text = "请测试这台电脑的桌面与浏览器交互", topicId = "root", targetDeviceId?: string) => {
-    scripted!.setHandlers({ worker, orchestrator: [
+  const run = async ({ delegateTo, tryTransfer, ...changes }: Record<string, unknown> & { delegateTo?: string; tryTransfer?: boolean } = {},
+    text = "请测试这台电脑的桌面与浏览器交互", topicId = "root", targetDeviceId?: string) => {
+    memberId = delegateTo;
+    const goal = "核实两种工具的操作结果";
+    const coordinate = assignmentWorker(() => delegateTo!, goal, "已核对");
+    let childStep = 0, transferAttempted = false;
+    scripted!.setHandlers({ worker: !delegateTo ? worker : (ctx, call) => {
+      if (collectContextTools(ctx).has("kulo_work")) {
+        if (tryTransfer && !transferAttempted) {
+          transferAttempted = true;
+          return toolTurn("kulo_work", { action: "delegate", member_id: delegateTo, goal, inherit_browser_session: true });
+        }
+        return coordinate(ctx, call);
+      }
+      const step = Array.isArray(worker) ? worker[childStep++] : worker;
+      if (!step) throw new Error("Unscripted member call");
+      return typeof step === "function" ? step(ctx, call) : step;
+    }, orchestrator: [
       toolTurn("kulo_dispatch", {
-        command_id: "computer", title: "桌面与浏览器交互实测", goal: "核实两种工具的操作结果",
+        command_id: "computer", title: "桌面与浏览器交互实测", goal,
         scope: "仅在测试页面和测试窗口操作", task_kind: "debugging", env_id: device, inline_wait_ms: 0, ...changes,
       }), "已安排", "收到结果",
     ] });
     await sendAndWait(hub, text, { topicId, targetDeviceId });
     return waitFor(async () => {
-      const t = await ticket();
+      const all = await tickets();
+      if (delegateTo && !all.some(t => t.executionRoute?.kind === "own" && t.finalRelay?.state === "submitted" && !t.cleanupPending))
+        return false;
+      const t = all.find(t => !delegateTo || t.memberExecution?.memberId === delegateTo);
       return t && !["queued", "running", "pausing"].includes(t.status) && !t.cleanupPending && t;
     }, { timeoutMs: options.realBrowser ? 24_000 : 8_000, diagnose: async () => ({
-      status: (await ticket())?.status, report: (await ticket())?.latestReport,
+      status: (await tickets()).map(t => [t.status, t.waiting?.reason, t.envId, t.latestReport?.summary]),
       dispatch: scripted!.calls.map(c => allToolResultsText(c.ctx, "kulo_dispatch")).join("").slice(-400),
+      assignment: scripted!.calls.map(c => allToolResultsText(c.ctx, "kulo_work")).join("").slice(-400),
     }) });
   };
   const chats = () => scripted!.calls.filter(c => c.role === "orchestrator").map(c => c.ctx);
@@ -111,15 +133,16 @@ describe("built-in computer tasks", () => {
     ]);
     const member = route === "kulo" ? undefined : await f.addMember();
     const t = route === "direct" ? await f.run({}, undefined, member!.topicId) :
-      route === "delegated" ? await f.run({ member_id: member!.id }, "请让 Analyst 检查桌面和浏览器交互。") : await f.run();
+      route === "delegated" ? await f.run({ delegateTo: member!.id }, "请让 Analyst 检查桌面和浏览器交互。") : await f.run();
     expect(t).toMatchObject({ envId: device, agentAssignment: { taskKind: "debugging" },
       memberExecution: { mode: route === "delegated" ? "delegated" : "self", memberId: member?.id ?? "kulo",
         authorId: route === "direct" ? member!.id : "kulo", scope: "private", sourceEntryId: expect.any(Number) } });
     expect(t.externalExecution).toBeUndefined();
+    expect(t.executionRoute?.kind).toBe(route === "delegated" ? "assignment" : "own");
     expect(t.projectId).toBeUndefined();
     const [first, second] = f.calls();
     expect([...collectContextTools(first!)]).toEqual(expect.arrayContaining(["tool_search", "kulo_skill_read", "web_fetch"]));
-    for (const name of [browser, desktop, handoff, "kulo_skill_materialize", "kulo_dispatch", "bash", "kulo_memory_recall", "kulo_host_action"]) {
+    for (const name of [browser, desktop, "kulo_skill_materialize", "kulo_dispatch", "bash", "kulo_memory_recall", "kulo_host_action"]) {
       expect(collectContextTools(first!).has(name)).toBe(false);
     }
     if (route === "direct") {
@@ -131,7 +154,7 @@ describe("built-in computer tasks", () => {
     expect(extractSkillCatalog(first!)).toContain("browser-automation");
     expect(collectContextTools(second!).has("kulo_skill_materialize")).toBe(true);
     const last = f.calls().at(-1)!;
-    expect([...collectContextTools(last)]).toEqual(expect.arrayContaining([browser, desktop, handoff]));
+    expect([...collectContextTools(last)]).toEqual(expect.arrayContaining([browser, desktop]));
     expect(allToolResults(last).filter(r => r.isError)).toEqual([]);
     expect(allToolResultsText(last, browser)).toContain(device);
     expect(allToolResultsText(last, desktop)).toContain(device);
@@ -167,45 +190,39 @@ describe("built-in computer tasks", () => {
     expect(t.memberExecution).toMatchObject({ scope: "topic", mode: "self", memberId: member.id });
     const ctx = f.calls().at(-1)!;
     expect(collectContextTools(ctx).has("web_fetch")).toBe(true);
-    for (const name of [browser, desktop, handoff]) expect(collectContextTools(ctx).has(name)).toBe(bound);
+    for (const name of [browser, desktop]) expect(collectContextTools(ctx).has(name)).toBe(bound);
     expect(extractSkillCatalog(ctx).includes("desktop-automation")).toBe(bound);
     expect(f.request).not.toHaveBeenCalled();
   });
 
-  it("keeps a delegated member out of the caller's browser session", async () => {
+  it("keeps a delegated member isolated on its own task browser surface", async () => {
     const f = await fixture([discover(), open(), reportTurn()]);
     const member = await f.addMember();
-    const inspect = vi.spyOn(f.hub._rt.computer, "inspectOrchestratorBrowserForTransfer");
-    const t = await f.run({ member_id: member.id, inherit_browser_session: true }, "请让 Analyst 在浏览器中检查页面。");
-    expect(inspect).not.toHaveBeenCalled();
-    expect(t.inheritedBrowserSession).toBeUndefined();
+    const t = await f.run({ delegateTo: member.id, tryTransfer: true }, "请让 Analyst 在浏览器中检查页面。");
+    const transfer = f.scripted.calls.flatMap(c => allToolResults(c.ctx, "kulo_work"))[0];
+    expect(transfer?.isError).toBe(true);
     expect(f.request.mock.calls[0]?.[0]).toMatchObject({ tool: "browser", action: "open", executionMode: "sandboxed" });
+    expect(t.status).toBe("ready");
   });
 
-  it.runIf(resolveManagedBrowserExecutable().executablePath)("lets a direct member click a real isolated browser button and verify the change", async () => {
+  it.runIf(resolveManagedBrowserExecutable().executablePath)("blocks sandboxed direct member browser from opening loopback 127.0.0.1 (I6)", async () => {
     const page = await createMockHttpServer({
       "/": { headers: { "content-type": "text/html" }, body: `<button onclick="this.textContent='Confirmed'">Start</button>` },
     });
     const f = await fixture([
       discover(), toolTurn(browser, { action: "open", url: page.url }),
-      ctx => {
-        const ref = /\[ref=(e\d+)\]/.exec(toolResultText(allToolResults(ctx, browser)[0]))?.[1];
-        return ref ? toolTurn(browser, { action: "click", ref }) : reportTurn("缺少按钮", { state: "failed" });
-      },
-      toolTurn(browser, { action: "snapshot" }), reportTurn("已核对"),
+      reportTurn("已确认沙箱拦截本地回环地址"),
     ], { realBrowser: true, desktop: false });
     const t = await f.run({ task_kind: "research" }, undefined, (await f.addMember()).topicId);
     const last = f.calls().at(-1)!;
     expect(collectContextTools(last).has(desktop)).toBe(false);
     expect(extractSkillCatalog(last)).not.toContain("desktop-automation");
     const results = allToolResults(last, browser).map(toolResultText);
-    expect(results[0]).toContain("Start");
-    expect(results[2]).toContain("Confirmed");
+    expect(results[0]).toContain("PRIVATE_NETWORK_BLOCKED");
     expect(t.status).toBe("ready");
-    expect(f.request.mock.calls.at(-1)?.[0].action).toBe("close");
   });
 
-  it("keeps read-only work observable without input, batch writes or handoffs", async () => {
+  it("keeps read-only work observable without input or batch writes", async () => {
     const f = await fixture([
       discover(), open(), snapshot(),
       toolTurn(browser, { action: "batch", steps: [{ action: "click", ref: "@e1" }] }),
@@ -213,7 +230,6 @@ describe("built-in computer tasks", () => {
     ]);
     expect((await f.run({ workspace_mode: "read_only" }, undefined, (await f.addMember()).topicId)).readOnly).toBe(true);
     const ctx = f.calls().at(-1)!;
-    expect(collectContextTools(ctx).has(handoff)).toBe(false);
     expect(allToolResultsText(ctx, browser)).toContain("只读");
     expect(allToolResultsText(ctx, desktop)).toContain("只读");
     expect(f.request.mock.calls.map(([r]) => r.action).sort()).toEqual(["close", "close", "open", "snapshot"]);
@@ -227,7 +243,7 @@ describe("built-in computer tasks", () => {
         return open();
       }, snapshot(), reportTurn(),
     ]);
-    await f.run({ member_id: (await f.addMember()).id }, "请让 Analyst 核实能用的操作。");
+    await f.run({ delegateTo: (await f.addMember()).id }, "请让 Analyst 核实能用的操作。");
     const ctx = f.calls().at(-1)!;
     expect(collectContextTools(f.calls()[1]!).has(browser)).toBe(true);
     expect(allToolResults(ctx, browser)[0]?.isError).toBe(true);
@@ -242,7 +258,7 @@ describe("built-in computer tasks", () => {
     await f.run({ task_kind: "writing" });
     const ctx = f.calls().at(-1)!;
     expect(extractSkillCatalog(ctx)).not.toMatch(/browser-automation|desktop-automation/);
-    for (const name of [browser, desktop, handoff, "web_search", "kulo_settings_update", "kulo_host_action", "kulo_dispatch"]) {
+    for (const name of [browser, desktop, "web_search", "kulo_settings_update", "kulo_host_action", "kulo_dispatch"]) {
       expect(collectContextTools(ctx).has(name)).toBe(false);
     }
     expect(f.request).not.toHaveBeenCalled();
@@ -292,19 +308,20 @@ describe("built-in computer tasks", () => {
     expect(extractSkillCatalog(ctx)).toBe("");
   });
 
-  it("parks only the requested session and rechecks the desktop on resume", async () => {
+  it("preserves a desktop surface during request_user and resumes the worker on completion", async () => {
     const f = await fixture([
-      discover(), open(), snapshot(), toolTurn(handoff, { target: "desktop", app: "Test App", reason: "人工确认测试内容" }),
+      discover(), open(), snapshot(),
+      toolTurn(desktop, { action: "request_user", app: "Test App", reason: "人工确认测试内容" }),
+      reportTurn("等待人工确认", { state: "blocked", question: "请确认桌面内容后点击完成" }),
       discover(), snapshot(), reportTurn("已核对新状态"),
     ]);
     const t = await f.run();
-    expect(t).toMatchObject({ status: "waiting", waiting: { reason: "user" } });
-    expect(t.latestReport).toBeUndefined();
-    expect(await f.hub.listComputerPreviews("root")).toMatchObject([{ tool: "desktop", handoff: { interactive: false } }]);
-    expect(f.request.mock.calls.map(([r]) => [r.tool, r.action])).toEqual([
-      ["browser", "open"], ["desktop", "snapshot"], ["browser", "close"],
-    ]);
-    await f.hub.resolveComputerHandoff(t.id, "done");
+    expect(t).toMatchObject({ status: "waiting" });
+    const previews = await f.hub.listComputerPreviews("root");
+    const deskPrev = previews.find(p => p.tool === "desktop" && p.userRequest?.reason === "人工确认测试内容");
+    expect(deskPrev).toBeDefined();
+    expect(deskPrev?.interactive).toBe(false);
+    await f.hub.completeComputerUserRequest(deskPrev!.id, "root");
     await waitForTicketStatus(f.hub, t.id, "ready", { requireClean: true, timeoutMs: 6_000 });
     const desktopCalls = f.request.mock.calls.map(([r]) => r).filter(r => r.tool === "desktop");
     expect(desktopCalls.map(r => r.action)).toEqual(["snapshot", "snapshot", "close"]);

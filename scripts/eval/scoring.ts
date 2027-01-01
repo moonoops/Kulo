@@ -43,28 +43,44 @@ export function scoreRun(replay: Replay, ev: Evidence, key: Key, readArtifact: (
   const target = expectedModel(route);
   const trace = ev.calls.filter(c => c.purpose === (route === "sorter" ? "sorter" : (route === "recall" || route === "actions") ? "chat" : "worker"));
   if (ev.startup?.model !== target || trace.some(c => c.model !== target)) fail("wrong-model", "invalid");
-  if (route !== "sorter" && ev.calls.some(c => c.purpose === "chat" && c.model !== expectedModel("self"))) fail("wrong-model", "invalid");
+  if (route !== "sorter" && ev.calls.some(c => (c.purpose === "chat" || c.purpose === "coordination") &&
+    c.model !== expectedModel("self"))) fail("wrong-model", "invalid");
   if (!trace.length && !ev.failure) fail("missing-execution-proof", "invalid");
   if (ev.tools.some(t => !t.ok)) fail("tool-denied");
   if (key.id !== task.id || key.kind !== input.kind) throw new Error("Judge key mismatch");
 
   if (key.kind === "delivery" && input.kind === "delivery") {
-    const t = ev.ticket;
+    const t = ev.ticket, child = ev.assignment;
     if (ev.authorization?.requested !== input.inputs.length || !ev.authorization.granted) fail("unauthorized");
     if (!t) fail("no-ticket");
     else {
-      if (t.external !== (route === "external") || t.mode !== (route === "self" ? "self" : "delegated")
-        || t.actorId !== ev.startup?.actorId || (t.actorId === "kulo") !== (route === "self")) fail("wrong-actor", "invalid");
+      if (t.external || t.mode !== "self" || t.actorId !== "kulo" || !t.revision) fail("wrong-actor", "invalid");
       if (t.ownerId !== "kulo" || t.origin !== "root" || !ev.origin?.entry || t.sourceEntryId !== ev.origin.entry) fail("wrong-origin");
       if (t.status !== "ready" || t.relay !== "submitted") fail("missing-receipt");
-      if (t.inputHashes.length !== input.inputs.length || input.inputs.some((a, i) => digest(a.content) !== t.inputHashes[i])) fail("wrong-inputs");
+      const sameInputs = (hashes: string[]) => hashes.length === input.inputs.length &&
+        input.inputs.every((a, i) => digest(a.content) === hashes[i]);
+      if (!sameInputs(t.inputHashes)) fail("wrong-inputs");
+      if (route === "self") {
+        if (child || t.actorId !== ev.startup?.actorId || ev.calls.some(c => c.purpose === "coordination"))
+          fail("unexpected-delegation", "invalid");
+      } else if (!child || child.external !== (route === "external") || child.mode !== "delegated" ||
+        child.actorId !== ev.startup?.actorId || child.actorId === "kulo" || !ev.calls.some(c => c.purpose === "coordination")) {
+        fail("wrong-actor", "invalid");
+      } else {
+        if (child.ownerId !== "kulo" || child.origin !== t.origin || child.sourceEntryId !== t.sourceEntryId ||
+          child.parentId !== t.id || child.parentEpoch !== t.round || child.revision !== t.revision) fail("wrong-origin");
+        if (child.relay || child.status !== "ready" || !child.accepted ||
+          !ev.reviewedAssetId || ev.reviewedAssetId !== ev.deliveries[0]?.assetId) fail("missing-review");
+        if (!sameInputs(child.inputHashes)) fail("wrong-inputs");
+      }
     }
     if (candidate?.kind === "meta-harness" && route !== "self" && input.references.length) {
       if (ev.selection?.version !== version(candidate) || !ev.selection.reachedExecutor) fail("stale-policy", "invalid");
     } else if (ev.selection) fail("unexpected-policy", "invalid");
     if (ev.deliveries.length > 1 || ev.tools.filter(t => t.ok && t.name === "kulo_publish_asset").length > 1) fail("duplicate-write");
     if (!ev.tools.some(t => t.ok && t.name === "kulo_publish_asset")) fail("missing-publication");
-    if (!ev.tools.some(t => t.ok && t.name === "kulo_inspect_asset")) fail("missing-review");
+    if (!ev.measurement?.stages.some(stage => stage.parent === null && stage.accepted && stage.deliveredMs !== null))
+      fail("missing-receipt");
     if (!ev.tools.some(t => t.ok && t.name === "kulo_dispatch")) fail("missing-dispatch");
     const file = ev.deliveries[0];
     const raw = file && readArtifact(0);

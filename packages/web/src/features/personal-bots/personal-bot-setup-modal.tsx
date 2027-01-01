@@ -1,11 +1,12 @@
 import { useId, useState, type ReactNode } from "react";
 import { Button, Separator, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
-import { AppModal, FoldSection, FormField, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FoldSection, FormField, SelectField, StatusAlert, type SelectOption } from "../../components/ui-primitives";
 import { errMsg } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { SettingsSaveBar } from "../settings/settings-layout";
+import { MuseBlePairingPanel } from "./muse-ble-pairing-panel";
 import {
   isPersonalBotReceiveOnly,
   personalBotCatalogItem,
@@ -75,10 +76,11 @@ export function PersonalBotSetupModal({
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [webhookError, setWebhookError] = useState<string | null>(null);
 
-  // Meta Muse official Muse Link SDK state
+  // Meta Muse official Muse Link SDK state (manual import & optional fields in Advanced)
   const [musePairingJson, setMusePairingJson] = useState("");
   const [museSdkToken, setMuseSdkToken] = useState("");
   const [museSessionIdDraft, setMuseSessionIdDraft] = useState<string>();
+  const [museBleMode, setMuseBleMode] = useState<P.MuseBleAdvertisementMode>("name-only");
   const [museBusy, setMuseBusy] = useState(false);
   const [museError, setMuseError] = useState<string | null>(null);
 
@@ -98,12 +100,16 @@ export function PersonalBotSetupModal({
 
   const savedMuseSessionId = liveGuideBot?.museSdkSessionId ?? "";
   const museSessionId = museSessionIdDraft ?? savedMuseSessionId;
-  const musePairingDirty = Boolean(activeGuide?.agentKind === "muse" && musePairingJson.trim());
-  const museOptionalDirty = Boolean(
+  const museAdvancedDirty = Boolean(
     activeGuide?.agentKind === "muse"
-    && (Boolean(museSdkToken.trim()) || museSessionId.trim() !== savedMuseSessionId),
+    && (Boolean(musePairingJson.trim()) || Boolean(museSdkToken.trim()) || museSessionId.trim() !== savedMuseSessionId),
   );
-  const museDirty = musePairingDirty || museOptionalDirty;
+  const museDirty = museAdvancedDirty;
+
+  const bleModeOptions: readonly SelectOption<P.MuseBleAdvertisementMode>[] = [
+    { value: "name-only", label: t("仅广播设备名（推荐）", "Name only (recommended)") },
+    { value: "name-and-service", label: t("同时广播名称与服务 UUID", "Name + Service UUID") },
+  ];
 
   const outboundBusy = webhookBusy || museBusy;
   const modalBusy = netBusy || outboundBusy;
@@ -310,57 +316,16 @@ export function PersonalBotSetupModal({
             )}
 
             {activeGuide.agentKind === "muse" && (
-              <>
-                <StatusAlert
-                  status={liveGuideBot?.hasMuseSdk ? "success" : "default"}
-                  title={liveGuideBot?.hasMuseSdk
-                    ? t(`已启用官方 Muse Link SDK（节点：${liveGuideBot.museSdkNodeId ?? "已配对"}）`, `Muse Link SDK active (${liveGuideBot.museSdkNodeId ?? "paired"})`)
-                    : t("采用官方 Muse Link SDK 方案发送", "Outbound via official Muse Link SDK")}
-                  action={liveGuideBot?.hasMuseSdk ? (
-                    <Button size="sm" variant="ghost" isDisabled={!connected || museBusy} onPress={() => void clearMuseSdk()}>
-                      {t("清除配置", "Clear")}
-                    </Button>
-                  ) : undefined}
-                >
-                  {t(
-                    "目前 Meta 官方暂不支持 MCP Events（SEP-3415）标准推送协议，因此向 Meta Muse 发送消息采用官方 meta/muse-gadget-sdk（Muse Link SDK）方案。受设备端协议限制，发送文件仅支持 JPEG / PNG / GIF / WebP 图片，单张不超过 2 MiB（最多 4 张）；接收 Muse 回复与文件仍走上方 MCP 通道。",
-                    "Meta does not yet support the standard MCP Events (SEP-3415) push protocol, so outbound messages use Meta's official meta/muse-gadget-sdk (Muse Link SDK). Sent attachments are limited to JPEG, PNG, GIF, or WebP images up to 2 MiB each (up to 4 images); replies still arrive via MCP above.",
-                  )}
-                </StatusAlert>
-
-                {(museError || liveGuideBot?.lastPushError) && (
-                  <StatusAlert status="danger">{museError ?? liveGuideBot?.lastPushError}</StatusAlert>
-                )}
-
-                <FormField
-                  label={t("配对凭据（pairing.json）", "Pairing credentials (pairing.json)")}
-                  value={musePairingJson}
-                  onChange={(v) => { setMusePairingJson(v); setMuseError(null); }}
-                  multiline
-                  rows={4}
-                  mono
-                  code
-                  placeholder={liveGuideBot?.hasMuseSdk
-                    ? t("留空保留已配对凭据，或粘贴新 pairing.json 覆盖", "Leave blank to keep existing pairing, or paste new pairing.json")
-                    : '{"access_token":"...","refresh_token":"...","node_id":"..."}'}
-                  description={t(
-                    "通过官方 musegadget pair 完成一次性配对后，将生成的 pairing.json 粘贴到此处；凭据仅加密保存在本地凭据库。",
-                    "Run official musegadget pair once and paste pairing.json here. Credentials are stored encrypted in your local vault.",
-                  )}
-                  isDisabled={!connected || museBusy}
-                />
-                <SettingsSaveBar
-                  dirty={musePairingDirty || museBusy}
-                  busy={museBusy}
-                  disabled={!connected}
-                  saveLabel={t("保存 SDK 配置", "Save SDK config")}
-                  onDiscard={() => {
-                    setMusePairingJson("");
-                    setMuseError(null);
-                  }}
-                  onSave={() => void saveMuseSdk()}
-                />
-              </>
+              <MuseBlePairingPanel
+                accountId={activeGuide.accountId}
+                liveGuideBot={liveGuideBot}
+                connected={connected}
+                advertisementMode={museBleMode}
+                museBusy={museBusy}
+                museError={museError}
+                onClearMuseSdk={clearMuseSdk}
+                onBusyChange={onBusyChange}
+              />
             )}
 
             {activeGuide.agentKind === "grok-bot" && (
@@ -385,7 +350,7 @@ export function PersonalBotSetupModal({
                   </div>
                 )}
                 <FormField
-                  label={t("Grok Webhook 地址", "Grok Webhook URL")}
+                  label={t("Grok Webhook 地址（POST URL）", "Grok Webhook POST URL")}
                   value={webhookUrl}
                   onChange={(value) => {
                     setWebhookUrlDraft(value === savedWebhookUrl ? undefined : value);
@@ -393,16 +358,20 @@ export function PersonalBotSetupModal({
                   }}
                   type="url"
                   code
-                  placeholder="https://grok.com/..."
+                  placeholder="https://..."
                   isDisabled={!connected || webhookBusy}
                 />
                 <FormField
-                  label={t("签名密钥（whsec_...）", "Signing secret (whsec_...)")}
+                  label={t("Webhook 密钥", "Webhook key")}
                   value={webhookSecret}
                   onChange={(value) => { setWebhookSecret(value); setWebhookError(null); }}
                   type="password"
                   code
-                  placeholder={liveGuideBot?.hasWebhook ? t("留空保留现有密钥", "Leave blank to keep existing") : "whsec_..."}
+                  placeholder={liveGuideBot?.hasWebhook ? t("留空保留现有密钥", "Leave blank to keep existing") : t("粘贴密钥或 Authorization 标头", "Paste key or Authorization header")}
+                  description={t(
+                    "填 GrokBot 的「密钥」即可（直接粘贴「标头」也可自动识别，无需另填第三项）。",
+                    "Paste GrokBot's Key (or full Authorization header) — Kulo sends Authorization: Bearer automatically.",
+                  )}
                   isDisabled={!connected || webhookBusy}
                 />
                 {(webhookError || liveGuideBot?.lastPushError) && (
@@ -453,7 +422,7 @@ export function PersonalBotSetupModal({
           {/* 3. Advanced (non-editable payloads & optional settings) */}
           <FoldSection
             title={t("高级", "Advanced")}
-            isExpanded={advancedOpen || netDirty || museOptionalDirty}
+            isExpanded={advancedOpen || netDirty || museAdvancedDirty}
             onExpandedChange={setAdvancedOpen}
           >
             {copyPayload && (
@@ -484,8 +453,29 @@ export function PersonalBotSetupModal({
             )}
             {activeGuide.agentKind === "muse" && (
               <>
+                <SelectField
+                  label={t("蓝牙广播模式（可选）", "Bluetooth advertisement mode (optional)")}
+                  value={museBleMode}
+                  valueText={bleModeOptions.find((o) => o.value === museBleMode)?.label}
+                  options={bleModeOptions}
+                  onChange={setMuseBleMode}
+                  isDisabled={!connected || museBusy}
+                />
                 <FormField
-                  label={t("SDK Token（mgst_...，可选）", "SDK Token (mgst_..., optional)")}
+                  label={t("手动导入配对凭据（pairing.json，备用）", "Manual pairing.json import (fallback)")}
+                  value={musePairingJson}
+                  onChange={(v) => { setMusePairingJson(v); setMuseError(null); }}
+                  multiline
+                  rows={3}
+                  mono
+                  code
+                  placeholder={liveGuideBot?.hasMuseSdk
+                    ? t("留空保留已配对凭据，或粘贴新 pairing.json 覆盖", "Leave blank to keep existing pairing, or paste new pairing.json")
+                    : '{"access_token":"...","refresh_token":"...","node_id":"..."}'}
+                  isDisabled={!connected || museBusy}
+                />
+                <FormField
+                  label={t("SDK Token（mgst_...，手动保存）", "SDK Token (mgst_..., manual save)")}
                   value={museSdkToken}
                   onChange={(v) => { setMuseSdkToken(v); setMuseError(null); }}
                   type="password"
@@ -505,11 +495,12 @@ export function PersonalBotSetupModal({
                   isDisabled={!connected || museBusy}
                 />
                 <SettingsSaveBar
-                  dirty={museOptionalDirty || (museBusy && !musePairingDirty)}
+                  dirty={museAdvancedDirty || museBusy}
                   busy={museBusy}
                   disabled={!connected}
-                  saveLabel={t("保存 SDK 选项", "Save SDK options")}
+                  saveLabel={t("保存 SDK 配置", "Save SDK config")}
                   onDiscard={() => {
+                    setMusePairingJson("");
                     setMuseSdkToken("");
                     setMuseSessionIdDraft(undefined);
                     setMuseError(null);

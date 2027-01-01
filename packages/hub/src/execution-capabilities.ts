@@ -1,4 +1,9 @@
 import type * as P from "@kulo/protocol";
+import {
+  ARTIFACT_PREVIEW_CAPABILITY, externalClientConnectionId, hasWorkerBasicOrFullIsolationCaps,
+  hasWorkerStrictNetworkIsolationCaps, isEffectiveExternalReadOnly,
+} from "@kulo/protocol";
+import { executionBindingValid } from "./execution-wait-guard.js";
 import { isSystemSpecialist } from "./workspace-system-agents.js";
 
 export interface MainBrainToolSelection {
@@ -29,7 +34,6 @@ export const executionCapabilities: readonly ExecutionCapability[] = [
     builtin: ["kulo_desktop"], mcp: "kulo_desktop", chat: "task",
     suppress: i => !i.host.desktopEnabled ? "host_disabled" : undefined,
   },
-  { builtin: ["kulo_computer_handoff"], chat: "task" },
   {
     builtin: ["kulo_skill_read"], mcp: "kulo_skill", chat: "direct",
     suppress: i => !i.host.hasSkills ? "no_skills" : undefined,
@@ -63,6 +67,44 @@ export function hasExecutionGrant(t: Ticket) {
   return (Number.isSafeInteger(m.sourceEntryId) && m.sourceEntryId! > 0) || t.agentAssignment?.source === "manual";
 }
 
+function previewFileAccess(t: Ticket, caps: readonly string[]) {
+  // ACP opens an offline, read-only file channel. Pi already has its sandboxed worker Env.
+  return !!(t.executionRoute?.version === 1 && executionBindingValid(t) && hasExecutionGrant(t)
+    && !isEffectiveExternalReadOnly(t) && (t.projectId || t.externalExecution ? t.workspaceDir : t.scratchDir)
+    && (t.externalExecution ? hasWorkerStrictNetworkIsolationCaps(caps) : hasWorkerBasicOrFullIsolationCaps(caps)));
+}
+
+/** Unlike a shared browser, a preview can see only this grant's offline draft. */
+export function canPreviewArtifact(device: Readonly<P.EnvNodeDescriptor> | undefined,
+  settings: Readonly<P.ComputerUseSettings>, t: Ticket): boolean {
+  return !!(device?.online && device.executionKind === "pi-env" && device.id === t.envId && settings.browserEnabled
+    && device.capabilities.includes(ARTIFACT_PREVIEW_CAPABILITY) && previewFileAccess(t, device.capabilities));
+}
+
+export const DEFAULT_HINTS_BY_KIND: Partial<Record<P.ExternalAgentKind, P.AgentCapabilityHints>> = {
+  "claude-code": { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  codex: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  antigravity: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  opencode: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  grok: { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  "gemini-cli": { nativeWebSearch: true, imageInput: true, nativeBrowser: false },
+  cursor: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
+  kiro: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
+  copilot: { nativeWebSearch: false, imageInput: true, nativeBrowser: false },
+  hermes: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
+  openclaw: { nativeWebSearch: true, imageInput: true, nativeBrowser: true, posture: "federated_os" },
+  pi: { httpMcp: true, nativeWebSearch: false, imageInput: true, nativeBrowser: false },
+  dsh: { nativeWebSearch: false, imageInput: false, nativeBrowser: false },
+};
+
+export function externalWorkerHints(binding: P.ExternalAgentBinding | undefined,
+  clients: Readonly<Record<string, P.ExternalClientConnection>>) {
+  if (!binding) return;
+  const client = clients[externalClientConnectionId(binding)]
+    ?? Object.values(clients).find(c => c.kind === binding.kind && c.envId === binding.envId);
+  return client?.capabilityHints ?? DEFAULT_HINTS_BY_KIND[binding.kind];
+}
+
 function hasComputerGrant(t: Ticket) {
   if (t.executionDomain === "android") return false;
   if (!t.memberExecution) return !t.executionVersion;
@@ -75,6 +117,7 @@ function hasComputerGrant(t: Ticket) {
 export function filterComputerCapabilities(caps: readonly string[], settings: Readonly<P.ComputerUseSettings>, ticket?: Ticket) {
   const allowed = !ticket || hasComputerGrant(ticket);
   return caps.filter(c =>
+    (c !== ARTIFACT_PREVIEW_CAPABILITY || (settings.browserEnabled && !!ticket && previewFileAccess(ticket, caps))) &&
     (c !== "agent-browser" || (allowed && settings.browserEnabled)) &&
     (c !== "agent-desktop" || (allowed && settings.desktopEnabled)));
 }

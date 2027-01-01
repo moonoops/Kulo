@@ -15,12 +15,13 @@ import {
 } from "./manifest.js";
 import { withRuntimeStopped } from "./offline.js";
 import { recoveryDiagnostics } from "./diagnostics.js";
-import { allowsLaunch, compatibleDesktopStorage, inspectDataFormat, repairAdvice } from "./data-format.js";
+import { allowsLaunch, canUnlockForUpgrade, compatibleDesktopStorage, inspectDataFormat, repairAdvice } from "./data-format.js";
 
 type Stored = Omit<RelRec, "manifest"> & { identityHash: string; undoBaseId?: string; readyAt?: number; normalLaunches?: number; usedMs?: number };
+type LaunchSession = Session & { protectedUpgradeFrom?: 2 | 3 };
 interface Catalog extends Pick<RecoveryInspection, "lastDesktopReplacement"> {
   formatVersion: 1; revision: number; current?: string; pending?: string; baseline?: string; stable?: string;
-  history: string[]; releases: Record<string, Stored>; session?: Session; transaction?: Tx;
+  history: string[]; releases: Record<string, Stored>; session?: LaunchSession; transaction?: Tx;
 }
 interface Intent { id: string; kind: "install" | "delete"; releaseId: string; stage?: string; managed: boolean; createdAt: number }
 interface Verified { file: string; real: string; dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; mode: number }
@@ -40,6 +41,7 @@ async function statEntry(file: string): Promise<Verified | null> {
 }
 
 type DesktopBaseline = { id: string; currentRoot: string; next: Pick<Identity, "id" | "inventoryHash"> };
+type ProtectedUpgrade = { id: string; root: string; from: 2 | 3 };
 
 // The updater must agree with the version the launcher will select after a bundle swap.
 function baselineConflict(cat: Catalog, nextId: string): string | undefined {
@@ -119,6 +121,7 @@ export class RecoveryManager {
       cat.session = {
         attemptId: s.attemptId, releaseId: ref(s.releaseId)!, pid: safeInt(s.pid, 1),
         childPids: s.childPids.map((p) => safeInt(p, 1)), startedAt: safeInt(s.startedAt),
+        ...((s.protectedUpgradeFrom === 2 || s.protectedUpgradeFrom === 3) && { protectedUpgradeFrom: s.protectedUpgradeFrom }),
         ...(s.readyAt !== undefined && { readyAt: safeInt(s.readyAt) }),
       };
     }
@@ -235,9 +238,11 @@ export class RecoveryManager {
     if (manifest.id !== id) fail("release_digest_mismatch", "版本身份不一致。");
     return { ...structuredClone(rec), manifest };
   }
-  #assertKnownDataVersion(): void {
+  #assertKnownDataVersion(upgrade?: ProtectedUpgrade): void {
     const format = inspectDataFormat(this.dataDir, this.#host.dataVersion);
-    if (!allowsLaunch(format)) fail("incompatible_release", repairAdvice(format));
+    if (upgrade ? !canUnlockForUpgrade(this.dataDir, format, upgrade.from) : !allowsLaunch(format)) {
+      fail("incompatible_release", repairAdvice(format));
+    }
   }
   #compatible(m: Manifest | Identity, cat?: Catalog): boolean {
     if (cat?.current && cat.current !== m.id &&
@@ -281,7 +286,7 @@ export class RecoveryManager {
   #endTx(cat: Catalog, phase: "committed" | "reverted", err?: string): void {
     if (cat.transaction) Object.assign(cat.transaction, { phase, finishedAt: this.#now(), ...(err !== undefined && { error: redact(err) }) });
   }
-  #ownSession(cat: Catalog, attemptId: string): Session {
+  #ownSession(cat: Catalog, attemptId: string): LaunchSession {
     if (!cat.session || cat.session.attemptId !== attemptId || cat.session.pid !== process.pid) fail("stale_attempt", "启动状态已接管。");
     return cat.session;
   }
@@ -314,13 +319,34 @@ export class RecoveryManager {
   }
 
   async initializeBaseline(root: string, input: Manifest | Identity): Promise<RelRec> {
+    return this.#initializeBaseline(root, input);
+  }
+
+  /** Only the packaged launcher enters here, after its read-only preflight
+   * deferred a protected store. Neither the catalog nor a subsequent ordinary
+   * launch inherits permission to open the older format. */
+  async prepareProtectedUpgrade(root: string, input: Identity, from: 2 | 3): Promise<RecoveryLaunch> {
+    const m = validateReleaseIdentity(input);
+    if (m.dataVersion !== 4 || m.storageFormat !== "protected-sqlite-v1" || m.baseReleaseId || !this.#compatible(m)) {
+      fail("incompatible_release", "请使用与受保护数据兼容的完整安装版本升级。");
+    }
+    const upgrade = { id: m.id, root: fs.realpathSync(root), from };
+    await this.#initializeBaseline(upgrade.root, m, upgrade);
+    return this.#prepareLaunch(upgrade);
+  }
+
+  async #initializeBaseline(root: string, input: Manifest | Identity, upgrade?: ProtectedUpgrade): Promise<RelRec> {
     const m = "files" in input ? releaseIdentity(input) : validateReleaseIdentity(input), canon = fs.realpathSync(root);
     await verifyReleaseIdentity(canon, m);
     const entries = (await Promise.all(m.entryFiles.map((e) => statEntry(join(canon, e.path))))).filter((e): e is Verified => e !== null);
     if (entries.length === m.entryFiles.length) this.#verified = { root: canon, hash: m.inventoryHash, entries };
     return this.#mutate(async (cat) => {
-      this.#assertKnownDataVersion();
+      this.#assertKnownDataVersion(upgrade);
       if (!this.#compatible(m)) fail("incompatible_release", "基础版本不兼容。");
+      if (upgrade && ((cat.pending && cat.pending !== m.id) || (cat.current && cat.releases[cat.current]?.managed)
+          || cat.releases[m.id]?.managed || cat.releases[m.id]?.status === "failed" || !this.#compatible(m, cat))) {
+        fail("incompatible_release", "当前选择的版本无法安全地升级受保护数据。");
+      }
       const old = cat.baseline;
       if (old === m.id && cat.releases[m.id]?.root === canon) return this.#record(cat, m.id);
       if (Object.keys(cat.releases).length >= 200) await this.#gcLocked(cat, false);
@@ -424,21 +450,33 @@ export class RecoveryManager {
   }
 
   async prepareLaunch(): Promise<RecoveryLaunch> {
+    return this.#prepareLaunch();
+  }
+
+  async #prepareLaunch(upgrade?: ProtectedUpgrade): Promise<RecoveryLaunch> {
     return this.#mutate(async (cat) => {
       if (!cat.current) fail("not_initialized", "尚未登记基础版本。");
       if (cat.session) this.#assertInactive([cat.session.pid, ...cat.session.childPids]);
       // A shared storage failure cannot be attributed to any particular build.
       // Stop before counting startup attempts, replacing a session or quarantining a release.
-      this.#assertKnownDataVersion();
+      this.#assertKnownDataVersion(upgrade);
+      if (upgrade && (cat.baseline !== upgrade.id || (cat.pending ?? cat.current) !== upgrade.id ||
+          cat.releases[upgrade.id]?.managed || cat.releases[upgrade.id]?.root !== upgrade.root)) {
+        fail("incompatible_release", "待升级的安装版本已经变化。");
+      }
       let recovered = false;
       const tryFallback = async (badId: string, clearPending: boolean): Promise<RelRec | null> => {
-        const fb = await this.#fallback(cat, badId);
+        const fb = upgrade ? null : await this.#fallback(cat, badId);
         if (clearPending) delete cat.pending;
         if (fb) { cat.current = fb.id; recovered = true; }
         return fb;
       };
       if (cat.session && !cat.session.readyAt) {
-        const inter = cat.session.releaseId, st = cat.releases[inter]!, unchanged = inter === cat.current;
+        const inter = cat.session.releaseId, st = cat.releases[inter]!;
+        // The previous desktop cannot take over after the Hub upgrades the
+        // marker. Give that exact first launch the regular interruption budget.
+        const unchanged = inter === cat.current || (cat.session.protectedUpgradeFrom !== undefined &&
+          inter === cat.baseline && inter === cat.pending && !st.managed && this.#host.dataVersion === 4);
         st.startupInterruptions = (st.startupInterruptions ?? 0) + 1;
         delete cat.session;
         this.#endTx(cat, "reverted", "启动中断。");
@@ -455,7 +493,7 @@ export class RecoveryManager {
       try {
         rec = this.#record(cat, target);
         if (!this.#compatible(rec.manifest, cat) || rec.status === "failed") fail("incompatible_release", "目标版本不兼容。");
-        if (rec.managed || target !== cat.current) {
+        if (upgrade || rec.managed || target !== cat.current) {
           await this.#verifyCopy(rec);
         }
         else if (!await this.#cacheValid(rec, cached)) await verifyReleaseIdentity(rec.root, rec.manifest);
@@ -484,9 +522,10 @@ export class RecoveryManager {
           fail("no_compatible_release", "无法验证原版本的完整可用副本，已停止切换。请先修复或重新安装兼容版本。");
         }
       }
-      this.#assertKnownDataVersion();
+      this.#assertKnownDataVersion(upgrade);
       const attemptId = "attempt_" + randomUUID(), previous = cat.current;
       cat.session = { attemptId, releaseId: rec.id, pid: process.pid, childPids: [], startedAt: this.#now() };
+      if (upgrade) cat.session.protectedUpgradeFrom = upgrade.from;
       this.#newTx(cat, previous, rec.id, "activating");
       this.#write(cat, "launch-started", rec.id);
       return { attemptId, releaseId: rec.id, root: rec.root, manifest: rec.manifest, previousReleaseId: previous, recovered };
@@ -506,6 +545,10 @@ export class RecoveryManager {
     return this.#mutate((cat) => {
       const s = this.#ownSession(cat, attemptId);
       if (s.readyAt) return;
+      if (s.protectedUpgradeFrom !== undefined && inspectDataFormat(this.dataDir, this.#host.dataVersion).status !== "matched") {
+        fail("incompatible_release", "受保护数据尚未完成升级。");
+      }
+      delete s.protectedUpgradeFrom;
       const before = cat.current, rec = cat.releases[s.releaseId]!;
       s.readyAt = rec.readyAt = this.#now();
       rec.normalLaunches = (rec.normalLaunches ?? 0) + 1; rec.startupInterruptions = 0;
@@ -520,7 +563,21 @@ export class RecoveryManager {
   }
   markFailed(attemptId: string, error: unknown): Promise<RelRec | null> {
     return this.#mutate(async (cat) => {
-      const failed = this.#ownSession(cat, attemptId).releaseId, detail = error instanceof Error ? error.message : String(error);
+      const session = this.#ownSession(cat, attemptId), failed = session.releaseId;
+      const detail = error instanceof Error ? error.message : String(error);
+      // A failed unlock leaves the original marker intact. Do not quarantine
+      // the only compatible desktop or dispatch a fallback to the old writer.
+      if (!session.readyAt && session.protectedUpgradeFrom !== undefined && cat.baseline === failed && this.#host.dataVersion === 4) {
+        const format = inspectDataFormat(this.dataDir, this.#host.dataVersion), rec = cat.releases[failed]!;
+        const migrated = format.status === "matched" && !rec.startupInterruptions;
+        if (!rec.managed && (migrated || canUnlockForUpgrade(this.dataDir, format, session.protectedUpgradeFrom))) {
+          if (migrated) rec.startupInterruptions = 1;
+          delete cat.session;
+          this.#endTx(cat, "reverted", detail);
+          this.#write(cat, "launch-interrupted", failed);
+          return null;
+        }
+      }
       cat.releases[failed]!.status = "failed";
       const fb = await this.#fallback(cat, failed);
       delete cat.session; delete cat.pending;

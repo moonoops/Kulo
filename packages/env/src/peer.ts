@@ -688,6 +688,7 @@ async function listenDevicePeer(
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("无法启动本机访问入口。");
   st.port = address.port;
+  agent.addLocalProtectedPort(st.port);
   let unpubRt: (() => void) | undefined;
   try {
     owner.publish(address);

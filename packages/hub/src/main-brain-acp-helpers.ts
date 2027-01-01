@@ -15,6 +15,7 @@ import { MainBrainScopeError } from "./main-brain-scope.js";
 import { syncNativeInputs } from "./native-input-cards.js";
 import type { KuloUiCards } from "./ui-cards.js";
 import { endExternal, type ExternalHandoff, type ExternalRecall } from "./conversation-links.js";
+import { replayBlocked, type RecoveryTurn } from "./main-brain-recovery.js";
 
 export interface MainBrainEnqueueInput {
   hasReply?: boolean;
@@ -68,9 +69,10 @@ export interface MainBrainAuthorizedTurn {
   output?: McpOutputTurn;
   batchForeground?: boolean; enabledTools?: readonly string[]; supportsImages?: boolean;
   scopedTools?: string[];
-  markBackgroundDispatch?: () => void;
+  markBackgroundDispatch?: (ticketId?: string) => void;
+  markAssetPublished?: () => void;
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
-  conversationId: number; topicId: string; inputEntryIds: number[]; envId: string; sourceDeviceId?: string;
+  conversationId: number; topicId: string; inputEntryIds: number[]; envId: string; source?: ChatMessageSource; sourceDeviceId?: string;
   markPrivateHealth: () => void; assertScope?: () => Promise<void>;
   observationSignal?: () => AbortSignal;
   bindObservation?: (check: (tx: D.Tx) => Promise<void>) => Promise<void>;
@@ -94,7 +96,7 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
   carriedScope?: { authorityEpoch?: string; memory?: string; project?: string; relayIds: string[] }; forceNewSession?: boolean;
 }
 
-export interface ActiveTurn {
+export interface ActiveTurn extends RecoveryTurn {
   relayReceipt?: ReturnType<typeof import("./delivery-observation.js").externalReviewReceipt>;
   resumedSessionId?: string;
   checkObservation?: (tx: D.Tx) => Promise<void>;
@@ -107,9 +109,8 @@ export interface ActiveTurn {
   workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[];
   output?: McpOutputTurn;
   workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;
-  dispatchedInput?: number;
-  turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string; runEpoch?: number;
-  inputEntryIds: number[]; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;
+  turnId: string; turnToken: string; topicId: string; envId: string;
+  source?: ChatMessageSource; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;
   assertScope?: (finishing?: boolean) => Promise<void>; projectScope?: string; memoryScope?: string; relayIds: Set<string>;
   isWake: boolean; relayRequestId?: string;
   assistant?: P.TopicAssistant; fingerprint?: string; detached?: boolean; assistantRevision?: number; verifying?: boolean;
@@ -147,6 +148,18 @@ export function deferred() {
   return { promise: new Promise<void>((r) => void (resolve = r)), resolve };
 }
 
+export function waitForNextPoll(a: ActiveTurn, ms: number) {
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      if (a.wakePoll === finish) a.wakePoll = undefined;
+      resolve();
+    };
+    const timer = after(ms, finish);
+    a.wakePoll = finish;
+  });
+}
+
 export function after(ms: number, fn: () => void) {
   const t = setTimeout(fn, ms);
   t.unref?.();
@@ -169,14 +182,31 @@ export function turnInputs(items: QueuedTurn[]) {
   return [...new Set(items.flatMap(s => [...(s.carriedInputEntryIds ?? []), s.inputEntryId])
     .filter((id): id is number => Boolean(id && id > 0)))];
 }
+export function pickTurnSourceFields(items: readonly Pick<QueuedTurn, "source" | "sourceDeviceId">[]): {
+  source?: ChatMessageSource; sourceDeviceId?: string;
+} {
+  let source: ChatMessageSource | undefined;
+  let sourceDeviceId: string | undefined;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i]!;
+    if (!source && it.source) source = it.source;
+    if (!sourceDeviceId) sourceDeviceId = it.source?.deviceId ?? it.sourceDeviceId;
+    if (source && sourceDeviceId) break;
+  }
+  return { ...(source ? { source } : {}), ...(sourceDeviceId ? { sourceDeviceId } : {}) };
+}
+
 export function absorbMeta(a: ActiveTurn, s: QueuedTurn) {
   const added = turnInputs([s]).filter(id => !a.inputEntryIds.includes(id));
-  const prior = a.sourceDeviceId;
+  const priorSource = a.source;
+  const priorDev = a.sourceDeviceId;
   a.inputEntryIds.push(...added);
+  if (s.source) a.source = s.source;
   const dev = s.source?.deviceId ?? s.sourceDeviceId;
   if (dev) a.sourceDeviceId = dev;
   return () => {
-    a.sourceDeviceId = prior;
+    a.source = priorSource;
+    a.sourceDeviceId = priorDev;
     a.inputEntryIds.splice(a.inputEntryIds.length - added.length, added.length);
   };
 }
@@ -554,6 +584,7 @@ export function createExternalRunStreamController(params: {
         if (ev.sequence <= ctrl.lastSeq) continue;
         ctrl.lastSeq = ev.sequence;
         if (ev.type === "tool") {
+          a.sawTool = true;
           sawTool = true;
           activeTool = { id: `tool-${ev.sequence}`, name: ev.text, status: "running" };
           if (!firstTokenFlushed) sawFirstToken = true;
@@ -606,7 +637,10 @@ export function createExternalRunStreamController(params: {
         if (delta.thinkingDelta) { ctrl.run.streamingThinking = ((ctrl.run.streamingThinking ?? "") + delta.thinkingDelta).slice(-128_000); changed = true; }
       }
       const hasTok = Boolean(delta.textDelta || delta.thinkingDelta || (delta.event && (delta.event.type === "message" || delta.event.type === "thought" || delta.event.type === "tool")));
-      if (delta.state === "waiting" || delta.event?.type === "permission") eventGap = true;
+      // Terminal pushes on the original wire format carry only error text.
+      // Reconcile once for the Env receipt before deciding replay safety.
+      if (delta.state === "waiting" || delta.event?.type === "permission" ||
+          delta.state === "failed" || delta.state === "uncertain") eventGap = true;
       if (changed) ctrl.apply(ctrl.run, hasTok && !firstTokenFlushed);
       return eventGap;
     },
@@ -719,7 +753,7 @@ export function queuedHandoffs(q: QueuedTurn[]): ExternalHandoff[] {
 
 export async function closeExternalTurn(h: D.Harness, a: ActiveTurn, closed: boolean, unverifiedEffects: boolean, failed: boolean) {
   a.handoffs?.push(...queuedHandoffs([...a.preLaunchSteers, ...a.deferredSteers]));
-  const reason = closed || unverifiedEffects ? "external_result_unknown"
+  const reason = closed || unverifiedEffects || replayBlocked(a.recovery?.reason) ? "external_result_unknown"
     : !failed ? "external_incomplete" : a.dispatched ? "external_failed" : "assistant_unavailable";
   try { return await endExternal(h, a, a.cancelled && !closed ? "aborted" : reason); }
   catch { console.warn("[KuloMainBrain] Could not close pending external inputs"); }

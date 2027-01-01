@@ -20,7 +20,7 @@ import { BuiltinMemoryStore } from "../packages/hub/src/builtin-memory-store.js"
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
 const secret = "synthetic-private-data-TEST";
-const archive = "backups/kulo-before-state-v3.sqlite";
+const archive = "backups/kulo-before-state-v4.sqlite";
 function fixture() {
   const dir = useTempDir("kulo-protected-db-");
   const key = randomBytes(32);
@@ -124,7 +124,7 @@ describe("Hub encrypted SQLite storage", () => {
     expect(child.status).toBe(0);
     expect(fs.statSync(src + "-wal").size).toBeGreaterThan(0);
     const others = ["memory.sqlite", "assistant.sqlite", "health.sqlite", "authorized-history.sqlite", "conversation-history.sqlite",
-      "backups/kulo-before-state-v2.sqlite"];
+      "backups/kulo-before-state-v2.sqlite", "backups/kulo-before-state-v3.sqlite"];
     fs.mkdirSync(file("backups"));
     for (const name of others) {
       const db = new DatabaseSync(file(name));

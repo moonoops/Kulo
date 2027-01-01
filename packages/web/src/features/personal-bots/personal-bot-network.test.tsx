@@ -34,6 +34,7 @@ async function open(snapshot: () => unknown, saveIngress: () => unknown) {
   const calls = mockHttp({
     "GET /api/remote-agents/bots": snapshot,
     "PUT /api/remote-agents/bridge/ingress": saveIngress,
+    "GET /api/remote-agents/bots/muse/muse-ble-pair": { accountId: "muse", supported: true, state: "idle" },
     "GET /api/avatars/catalog": {},
   });
   function Settings() {
@@ -140,6 +141,11 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   const { usePersonalBots } = await import("./use-personal-bots");
   const calls = mockHttp({
     "GET /api/remote-agents/bots": () => ({ ingress: relay, bots: allBots }),
+    "GET /api/remote-agents/bots/muse/muse-ble-pair": () => ({ accountId: "muse", supported: true, state: "idle" }),
+    "POST /api/remote-agents/bots/muse/muse-ble-pair": () => ({
+      accountId: "muse", supported: true, state: "advertising", bleName: "MuseGadgetA1B2C3", nodeId: "gadget-a1b2c3",
+    }),
+    "DELETE /api/remote-agents/bots/muse/muse-ble-pair": () => ({ accountId: "muse", supported: true, state: "idle" }),
     "PATCH /api/remote-agents/bots/muse": () => ({ ...allBots[0]!, hasMuseSdk: true, museSdkNodeId: "node-1", deliveryMode: "push_sdk" }),
     "GET /api/avatars/catalog": {},
   });
@@ -148,8 +154,8 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   }
   await mount(<Settings />);
 
-  // Meta Muse: 3 sections + SEP-3415 + meta/muse-gadget-sdk + 2 MiB image limit + SDK save;
-  // read-only payloads and optional SDK Token / session ID stay tucked inside Advanced
+  // Meta Muse: 3 sections + 1-click Bluetooth pairing in Section 2;
+  // read-only payloads and manual pairing.json fallback stay tucked inside Advanced
   await click("管理 我的 Muse");
   await click("连接信息", '[role="menuitem"]');
   let dialog = q('[role="dialog"]');
@@ -159,14 +165,25 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   expect(text).toContain("MCP Events（SEP-3415）");
   expect(text).toContain("meta/muse-gadget-sdk");
   expect(text).toContain("2 MiB");
+  expect(text).toContain("开始蓝牙配对");
   expect(text).toContain("高级");
   expect(qa(".kulo-personal-bot-codebox", dialog).filter((el) => !isHiddenInFold(el))).toHaveLength(0);
-  expect(isHiddenInFold(find("SDK Token（mgst_...，可选）", "label"))).toBe(true);
+  expect(isHiddenInFold(find("手动导入配对凭据（pairing.json，备用）", "label"))).toBe(true);
   expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(true);
-  const pairingId = named("配对凭据（pairing.json）", "label").getAttribute("for");
+
+  // Clicking "开始蓝牙配对" starts BLE advertising and shows MuseGadget device name & steps
+  await click("开始蓝牙配对");
+  expect(q('[role="dialog"]').textContent).toContain("MuseGadgetA1B2C3");
+  await click("停止蓝牙配对");
+
+  // Expanding Advanced exposes manual pairing.json fallback, optional session ID, and read-only MCP payload
+  await click(advanced);
+  expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el)).length).toBeGreaterThanOrEqual(1);
+  expect(isHiddenInFold(find("手动导入配对凭据（pairing.json，备用）", "label"))).toBe(false);
+  expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(false);
+  const pairingId = named("手动导入配对凭据（pairing.json，备用）", "label").getAttribute("for");
   const pairingArea = pairingId ? document.getElementById(pairingId) as HTMLTextAreaElement : null;
   expect(pairingArea).toBeInstanceOf(HTMLTextAreaElement);
-  expect(isHiddenInFold(pairingArea!)).toBe(false);
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
       pairingArea!,
@@ -176,10 +193,6 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   });
   await click("保存 SDK 配置");
   expect(calls.some((c) => c.method === "PATCH" && JSON.stringify(c.body).includes("musePairingJson"))).toBe(true);
-  await click(advanced);
-  expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el)).length).toBeGreaterThanOrEqual(1);
-  expect(isHiddenInFold(find("SDK Token（mgst_...，可选）", "label"))).toBe(false);
-  expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(false);
   await click("完成");
 
   // Gemini Agent: receive + unsupported outbound notice + advanced (read-only URL tucked in Advanced)

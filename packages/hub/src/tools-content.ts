@@ -113,10 +113,10 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
     ...(options.publishAsset ? [defineTool({
       name: "kulo_publish_asset", deferred: true, replay: "safe",
       description:
-        "Publish a verified file to chat. Choose one source and omit the others. Use `asset_id` alone for a staged original, "
+        "Publish a requested file to chat. Reuse current checks. Choose one source only. Use `asset_id` directly for a submitted original, "
         + "`ticket_id` + `path` for a task file, or `env_id` + `path` for a workspace file. "
         + "Always give user-facing files a clean, descriptive `name` in the user's language (avoid raw UUID or temp names). "
-        + "Only `published` confirms delivery. Tasks return `pending_review`. Never link a local path. 关键词：发送文件 发布附件 导出图片 交付产物 分享文档",
+        + "Only a matching `published` receipt confirms each chat attachment. Tasks return `pending_review`. Never link a local path. 关键词：发送文件 发布附件 导出图片 交付产物 分享文档",
       parameters: toolObj({
         ...ASSET_REF,
         name: optStr("Clean, concise, user-facing filename in the user's language (e.g. '手机设置截图.jpg'). Pass a descriptive name whenever the source has a temporary, generic, or UUID-like name."),
@@ -131,11 +131,11 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
     ...(options.inspectAsset ? [defineTool({
       name: "kulo_inspect_asset", replay: "safe",
       description:
-        "Review images or paged text via asset_id, ticket_id + path or env_id + path. Send only on request via kulo_publish_asset.",
+        "Inspect an image or text page as needed via asset_id, ticket_id + path or env_id + path. For more text use offset=nextOffset. Metadata alone cannot verify content. Send only on request via kulo_publish_asset.",
       parameters: toolObj({ ...ASSET_REF, offset: opt(int({ minimum: 0 })), limit: opt(int({ minimum: 1, maximum: 24000 })) }),
       execute: (args, api, context) => tryRun(async () =>
         options.inspectAsset!(compact({ ...assetInput(args), offset: args.offset, limit: args.limit }), api, context),
-      "产物未能读取，尚未审核。"),
+      "本次未能读取附件内容。"),
     })] : []),
   ];
 
