@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { KULO_VERSION } from "@kulo/protocol";
 import { ensureConnectorBinary } from "../packages/desktop/scripts/ensure-connector.mjs";
 import { readUpdateTrustFile, resolveTempBaseDir } from "../packages/desktop/scripts/payload.mjs";
+import { extractZipArchive } from "../packages/hub/scripts/ensure-llama-runtime.mjs";
 import { assertNewTag, releaseNotes, releaseTag, verifyReleaseFiles } from "../scripts/desktop-release.mjs";
 import { useTempDir } from "./helpers/temp-env.js";
 
@@ -164,5 +165,15 @@ describe("desktop release on main", () => {
     // Cross-drive Windows runner (workspace on D:\, os.tmpdir() on C:\) stages on D:\ via RUNNER_TEMP or sibling .kulo-tmp.
     expect(resolveTempBaseDir("D:\\a\\Kulo\\Kulo", "win32", { RUNNER_TEMP: "D:\\a\\_temp" })).toBe("D:\\a\\_temp");
     expect(resolveTempBaseDir("D:\\a\\Kulo\\Kulo", "win32", {})).toBe("D:\\a\\Kulo\\.kulo-tmp");
+
+    // Pure Node ZIP extraction works without PowerShell Expand-Archive (immune to Windows RUNNER~1 short-path bugs).
+    const zipSrc = join(dir, "sample.zip");
+    const zipIn = join(dir, "zip-in");
+    mkdirSync(zipIn, { recursive: true });
+    writeFileSync(join(zipIn, "llama-server.exe"), "MZ-fake-pe-payload");
+    execFileSync("zip", ["-q", "-j", zipSrc, join(zipIn, "llama-server.exe")]);
+    const zipOut = join(dir, "RUNNER~1", "extract");
+    await extractZipArchive(zipSrc, zipOut);
+    expect(readFileSync(join(zipOut, "llama-server.exe"), "utf8")).toBe("MZ-fake-pe-payload");
   });
 });

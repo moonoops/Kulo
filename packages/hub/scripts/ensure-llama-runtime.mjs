@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { inflateRawSync } from "node:zlib";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -46,6 +47,78 @@ async function downloadToFile(url, destPath) {
   } finally {
     await reader.cancel().catch(() => {});
     await out.close().catch(() => {});
+  }
+}
+
+export async function extractZipArchive(archivePath, destDir) {
+  const buf = await fs.readFile(archivePath);
+  const root = path.resolve(destDir);
+  await fs.mkdir(root, { recursive: true });
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from tail (max 64 KiB comment).
+  let eocd = -1;
+  const minOff = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOff; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("无效的 ZIP 归档（未找到 EOCD 记录）。");
+
+  const totalEntries = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize > eocd) {
+    throw new Error("不支持的 ZIP64 或损坏的中央目录。");
+  }
+
+  let ptr = cdOffset;
+  for (let n = 0; n < totalEntries; n++) {
+    if (ptr + 46 > eocd || buf.readUInt32LE(ptr) !== 0x02014b50) {
+      throw new Error("损坏的 ZIP 中央目录条目。");
+    }
+    const method = buf.readUInt16LE(ptr + 10);
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const uncompSize = buf.readUInt32LE(ptr + 24);
+    const nameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const localHeaderOff = buf.readUInt32LE(ptr + 42);
+    const rawName = buf.subarray(ptr + 46, ptr + 46 + nameLen).toString("utf8").replace(/\\/g, "/");
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    if (!rawName || rawName.startsWith("/") || /^[a-zA-Z]:/.test(rawName)) {
+      throw new Error(`拒绝不安全的 ZIP 路径：${rawName}`);
+    }
+    const outPath = path.resolve(root, rawName);
+    const rel = path.relative(root, outPath);
+    if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      if (rawName.endsWith("/") && rel === "") continue;
+      throw new Error(`拒绝越界的 ZIP 路径：${rawName}`);
+    }
+    if (rawName.endsWith("/")) {
+      await fs.mkdir(outPath, { recursive: true });
+      continue;
+    }
+
+    if (localHeaderOff + 30 > buf.length || buf.readUInt32LE(localHeaderOff) !== 0x04034b50) {
+      throw new Error(`损坏的 ZIP 本地文件头：${rawName}`);
+    }
+    const lNameLen = buf.readUInt16LE(localHeaderOff + 26);
+    const lExtraLen = buf.readUInt16LE(localHeaderOff + 28);
+    const dataStart = localHeaderOff + 30 + lNameLen + lExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > buf.length) throw new Error(`ZIP 条目数据越界：${rawName}`);
+    const slice = buf.subarray(dataStart, dataEnd);
+
+    let outBytes;
+    if (method === 0) outBytes = slice;
+    else if (method === 8) outBytes = inflateRawSync(slice);
+    else throw new Error(`不支持的 ZIP 压缩算法（method=${method}）：${rawName}`);
+
+    if (outBytes.length !== uncompSize) {
+      throw new Error(`ZIP 条目解压长度不匹配（${rawName}：期望 ${uncompSize}，实际 ${outBytes.length}）。`);
+    }
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await fs.writeFile(outPath, outBytes);
   }
 }
 
@@ -100,11 +173,7 @@ export async function ensureLlamaRuntime(opts = {}) {
     if (spec.archive.endsWith(".tar.gz")) {
       await execFileAsync("tar", ["-xzf", archivePath, "-C", extractDir], { maxBuffer: 4 * 1024 * 1024 });
     } else if (spec.archive.endsWith(".zip")) {
-      if (process.platform === "win32") {
-        await execFileAsync("powershell", ["-NoProfile", "-Command", `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${extractDir}' -Force`]);
-      } else {
-        await execFileAsync("unzip", ["-q", archivePath, "-d", extractDir], { maxBuffer: 4 * 1024 * 1024 });
-      }
+      await extractZipArchive(archivePath, extractDir);
     } else {
       throw new Error(`不支持的归档格式：${spec.archive}`);
     }
