@@ -45,8 +45,31 @@ export async function writeAtomic(file, data, opts) {
   const tmp = `${file}.kulo-${randomUUID()}.tmp`;
   try { await fs.writeFile(tmp, data, { flag: "wx", ...opts }); await fs.rename(tmp, file); } finally { await rmForce(tmp); }
 }
+export function resolveTempBaseDir(refDir = workspaceRoot, plat = process.platform, env = process.env) {
+  const sysTmp = os.tmpdir();
+  if (!isWin(plat)) return sysTmp;
+  // Use win32 drive-root extraction so cross-drive C:\ vs D:\ is detected deterministically on any host.
+  const winRoot = (p) => (/^[a-zA-Z]:[\\/]/.exec(String(p))?.[0]?.slice(0, 2).toLowerCase()) ?? parse(resolve(String(p))).root.toLowerCase();
+  const refRoot = winRoot(refDir);
+  if (!refRoot || winRoot(sysTmp) === refRoot) return sysTmp;
+  const isInsideWin = (outer, inner) => {
+    const norm = (s) => String(s).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const o = norm(outer), i = norm(inner);
+    return i === o || i.startsWith(`${o}/`);
+  };
+  const runnerTmp = env.RUNNER_TEMP?.trim();
+  if (runnerTmp && winRoot(runnerTmp) === refRoot && !isInsideWin(refDir, runnerTmp) && !isInsideWin(runnerTmp, refDir)) {
+    return runnerTmp;
+  }
+  const cleanRef = String(refDir).replace(/[\\/]+$/, "");
+  const lastSep = Math.max(cleanRef.lastIndexOf("\\"), cleanRef.lastIndexOf("/"));
+  const parent = lastSep > 2 ? cleanRef.slice(0, lastSep) : `${cleanRef.slice(0, 2)}\\`;
+  return /^[a-zA-Z]:/.test(cleanRef) ? `${parent.replace(/[\\/]+$/, "")}\\.kulo-tmp` : join(dirname(resolve(refDir)), ".kulo-tmp");
+}
 export async function withTempDir(prefix, fn) {
-  const dir = await fs.mkdtemp(join(os.tmpdir(), prefix));
+  const base = resolveTempBaseDir(workspaceRoot);
+  if (base !== os.tmpdir()) await fs.mkdir(base, { recursive: true });
+  const dir = await fs.mkdtemp(join(base, prefix));
   try { return await fn(dir); } finally { await rmForce(dir, true); }
 }
 export async function readMacBundleId(bundle) {
@@ -591,11 +614,12 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   check((await readJson(join(srcRoot, "package.json"))).name === "kulo-monorepo", "候选源码不是 Kulo 工作区。");
   check(["darwin", "linux", "win32"].includes(plat), `不支持的运行制品构建平台：${plat}`);
 
+  const winTmp = isWin(plat) ? dirname(stage) : undefined;
   const pnpm = resolvePnpmInvocation(srcRoot), env = {
     ...process.env,
     pnpm_config_hoist_workspace_packages: "false",
     pnpm_config_pm_on_fail: "error",
-    ...(isWin(plat) ? { pnpm_config_node_linker: "hoisted" } : {}),
+    ...(isWin(plat) ? { pnpm_config_node_linker: "hoisted", TEMP: winTmp, TMP: winTmp } : {}),
   };
   await withPreservedWorkspaceState(srcRoot, async () => {
     try {

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { KULO_VERSION } from "@kulo/protocol";
 import { ensureConnectorBinary } from "../packages/desktop/scripts/ensure-connector.mjs";
-import { readUpdateTrustFile } from "../packages/desktop/scripts/payload.mjs";
+import { readUpdateTrustFile, resolveTempBaseDir } from "../packages/desktop/scripts/payload.mjs";
 import { assertNewTag, releaseNotes, releaseTag, verifyReleaseFiles } from "../scripts/desktop-release.mjs";
 import { useTempDir } from "./helpers/temp-env.js";
 
@@ -57,14 +57,21 @@ describe("desktop release on main", () => {
     const before = snapshot("0.2.0");
     const bumped = snapshot("0.2.1");
     writeFileSync(join(cwd, "code.js"), "export default 1;");
+    let seq = 0;
     const plan = (sha: string) => {
-      const output = join(cwd, "result-" + sha);
+      const output = join(cwd, `result-${sha}-${++seq}`);
       execFileSync(process.execPath, [resolve("scripts/desktop-release.mjs"), "plan"], {
         cwd, env: { ...process.env, BEFORE_SHA: sha, GITHUB_OUTPUT: output },
       });
       return readFileSync(output, "utf8").trim();
     };
     expect(plan(before)).toBe("tag=v0.2.1");
+    expect(plan(bumped)).toBe("tag=");
+    // When prior releases are tagged (e.g. v0.2.0) and v0.2.1 is not yet tagged, a CI fix commit still releases v0.2.1, then skips once v0.2.1 is tagged.
+    git("commit", "-m", "v0.2.1");
+    git("tag", "v0.2.0", before);
+    expect(plan(bumped)).toBe("tag=v0.2.1");
+    git("tag", "v0.2.1");
     expect(plan(bumped)).toBe("tag=");
   });
 
@@ -153,5 +160,9 @@ describe("desktop release on main", () => {
       fetch: async () => { throw new Error("should not refetch"); },
     });
     expect(cached.cached).toBe(true);
+
+    // Cross-drive Windows runner (workspace on D:\, os.tmpdir() on C:\) stages on D:\ via RUNNER_TEMP or sibling .kulo-tmp.
+    expect(resolveTempBaseDir("D:\\a\\Kulo\\Kulo", "win32", { RUNNER_TEMP: "D:\\a\\_temp" })).toBe("D:\\a\\_temp");
+    expect(resolveTempBaseDir("D:\\a\\Kulo\\Kulo", "win32", {})).toBe("D:\\a\\Kulo\\.kulo-tmp");
   });
 });

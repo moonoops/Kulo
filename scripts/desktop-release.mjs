@@ -32,11 +32,17 @@ export function assertNewTag(tag, existing) {
   }
 }
 
-// A single push may contain many commits. HEAD^ can already have the new version.
+// A single push may contain many commits. HEAD^ can already have the new version,
+// and a follow-up CI fix commit on main must still release an untagged bumped version.
 export function planRelease(before) {
   if (!/^[0-9a-f]{40}$/.test(before) || /^0+$/.test(before)) throw new Error("无法确定推送前的版本，停止发布。");
-  const tag = releaseTag(versionAt("package.json", before), versionAt("package.json"), versionAt(desktop), versionAt(desktop, before));
-  if (tag) assertNewTag(tag, git("tag", "--list", "v*").split("\n"));
+  const cur = versionAt("package.json"), desk = versionAt(desktop);
+  const existing = git("tag", "--list", "v*").split("\n").filter(Boolean);
+  let tag = releaseTag(versionAt("package.json", before), cur, desk, versionAt(desktop, before));
+  if (!tag && existing.length && existing.every(t => !t.startsWith("v") || !stableVersion.test(t.slice(1)) || compareTagSemver(`v${cur}`, t) > 0)) {
+    tag = `v${cur}`;
+  }
+  if (tag) assertNewTag(tag, existing);
   return tag;
 }
 
