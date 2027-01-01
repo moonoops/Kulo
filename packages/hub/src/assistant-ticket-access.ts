@@ -9,6 +9,7 @@ import { pendingTicketResult, ticketResultReview, ticketReviewScope } from "./ti
 import { resolveConversationAssistant } from "./topic-assistant.js";
 import type { StoredUploadRecord } from "./uploads.js";
 import { resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
+import { workspaceActor } from "./workspace-topic.js";
 
 /** A report page is readable only by the verified assistant reviewing this
  * exact delivery. A conversation reference alone cannot grant that access. */
@@ -90,6 +91,8 @@ export async function visibleAssistantTickets(
     if (ctrl.effectiveConversationId !== cid) continue;
     if (!ctrl.transferredOwner) {
       if (t.originConversationId !== cid) continue;
+      const actorId = workspaceActor(scope.state, cid);
+      if (t.memberExecution && actorId && actorId !== t.memberExecution.authorId) continue;
       if (!await isNativeConversationTicketRelayCurrentInTx(tx, cid, t, actor)) continue;
     } else {
       if (!ctrl.grantValid || bindingKey(cid, actor) !== bindingKey(cid, liveActor)) continue;

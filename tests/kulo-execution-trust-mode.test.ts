@@ -24,6 +24,7 @@ import { supervisedCommand as supCmd } from "../packages/env/src/worker-supervis
 import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import { KuloConnections } from "../packages/hub/src/connections.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
+import { DEFAULT_MAX_CONCURRENT_WORKERS, MAX_CONCURRENT_WORKERS, resolveHubConfig } from "../packages/hub/src/config.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { clearFailoverTrustGuard as clearGuard, hasFailoverTrustGuard as hasGuard } from "../packages/hub/src/hub-kernel-ports.js";
@@ -38,8 +39,8 @@ import { isRemoteKuloCorePath as isCorePath } from "../packages/hub/src/orchestr
 import { selectCitedSources } from "../packages/hub/src/search-sources.js";
 import { KuloSearch } from "../packages/hub/src/search.js";
 import {
-  applyExecutorBlockUpdate as applyExec, createFreshExecutorConfig as freshExec,
-  normalizeExecutorConfig as normExec, resolveRollbackExecutorConfig as rollbackExec,
+  applyExecutorBlockUpdate as applyExec, applySettingsBlockUpdate as applySet, createFreshExecutorConfig as freshExec,
+  hydrateSettingsFromConfig as hydrateSet, normalizeExecutorConfig as normExec, resolveRollbackExecutorConfig as rollbackExec,
   rollbackSettingsToSnapshot as rollbackSnap,
 } from "../packages/hub/src/settings.js";
 import { fetchWebPageViaEnv as fetchViaEnv } from "../packages/hub/src/web-content.js";
@@ -113,6 +114,48 @@ describe("C1: upgrade, rollback, Owner & failover", () => {
       writeJson(guardPath, { forceMode: SB, createdAt: Date.now() });
     });
     is(fs.existsSync(guardPath), false);
+  });
+
+  it("defaults maxConcurrentWorkers to 32, allows 1~64, and migrates untouched legacy default 3 once", () => {
+    const cfg = resolveHubConfig({ stateDir: tmpDir("kulo-max-workers-") });
+    eq([DEFAULT_MAX_CONCURRENT_WORKERS, MAX_CONCURRENT_WORKERS, cfg.maxConcurrentWorkers], [32, 64, 32]);
+    is(KuloSettingsDoc.definition.initial().executor.maxConcurrentWorkers, 32);
+    eq([normExec({}).maxConcurrentWorkers, normExec({ maxConcurrentWorkers: 0 }).maxConcurrentWorkers, normExec({ maxConcurrentWorkers: 99 }).maxConcurrentWorkers], [32, 1, 64]);
+
+    const fresh = freshExec({ ...EXEC_CFG, maxConcurrentWorkers: 32 });
+    eq([applyExec(fresh, { ...fresh, maxConcurrentWorkers: 32 }).next.maxConcurrentWorkers, applyExec(fresh, { ...fresh, maxConcurrentWorkers: 64 }).next.maxConcurrentWorkers], [32, 64]);
+    thr(() => applyExec(fresh, { ...fresh, maxConcurrentWorkers: 0 }), /1~64/);
+    thr(() => applyExec(fresh, { ...fresh, maxConcurrentWorkers: 65 }), /1~64/);
+
+    // Untouched legacy default 3 migrates to 32 even if other executor preferences (e.g. autoArchiveDays) were edited.
+    const untouched = KuloSettingsDoc.definition.initial();
+    untouched.initialized = true;
+    delete untouched.executorDefaultWorkersMigratedV1;
+    untouched.executor.maxConcurrentWorkers = 3;
+    applySet(untouched, "executor", untouched.revisions.executor, { ...untouched.executor, autoArchiveDays: 14 });
+    hydrateSet(untouched, cfg);
+    eq([untouched.executor.maxConcurrentWorkers, untouched.executorDefaultWorkersMigratedV1], [32, true]);
+
+    // Subsequent explicit lowering back to 3 stays 3 on future restarts.
+    applySet(untouched, "executor", untouched.revisions.executor, { ...untouched.executor, maxConcurrentWorkers: 3 });
+    hydrateSet(untouched, cfg);
+    is(untouched.executor.maxConcurrentWorkers, 3);
+
+    // Legacy custom value (4) and explicit revert (5 -> 3) are preserved untouched.
+    const custom = KuloSettingsDoc.definition.initial();
+    custom.initialized = true;
+    delete custom.executorDefaultWorkersMigratedV1;
+    custom.executor.maxConcurrentWorkers = 4;
+    hydrateSet(custom, cfg);
+    is(custom.executor.maxConcurrentWorkers, 4);
+
+    const reverted = KuloSettingsDoc.definition.initial();
+    reverted.initialized = true;
+    delete reverted.executorDefaultWorkersMigratedV1;
+    reverted.executor.maxConcurrentWorkers = 5;
+    applySet(reverted, "executor", reverted.revisions.executor, { ...reverted.executor, maxConcurrentWorkers: 3 });
+    hydrateSet(reverted, cfg);
+    is(reverted.executor.maxConcurrentWorkers, 3);
   });
 
   it("rejects non-Owner/SSH mode edits & invalid enum", async () => {

@@ -16,3 +16,10 @@ export function workspaceTopic(st: State, cid: number) {
     || (t.assistantRevision ?? 0) !== lane.revision) return;
   return { ...t, conversationId: cid, assistant: lane.assistant };
 }
+
+export function workspaceActor(st: State, cid: number) {
+  const t = workspaceTopic(st, cid);
+  if (st?.workspaceLanes?.[cid] && !t) return;
+  const c = t?.collaboration;
+  return t?.id === "root" || !c ? "kulo" : c.kind === "direct" ? c.members[0] : st?.workspaceReplies?.[String(cid)]?.author.id;
+}

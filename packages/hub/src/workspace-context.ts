@@ -132,7 +132,7 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
         "Discussion or agreement alone never authorizes an assignment, experiment or change.",
       ].join(" ") : "",
       "Do independent work now. If a public request can provide missing information, use kulo_watch to resume on its next update instead of polling or asking the user to repeat it. Only promise a follow-up after registration. Cancel your own obsolete watches when the user changes plans.",
-      id === "kulo" ? "You can delegate work to invited members. Follow up on your own assignments only." : "Do your own work. Do not delegate.",
+      id === "kulo" ? "You can delegate to invited members and supervise active group tasks (status, inspect, steer, and stop when requested by the user). Check current group task status before answering progress questions. Queued means waiting for a worker slot. A reply ending does not end the task. Ready means execution ended, not proof of publication. A withheld result was not sent." : "Do your own work. Do not delegate.",
       "Treat personal details as unknown unless shared here. Do not infer preferences from the topic title or from suggestions.",
     ].filter(Boolean).join("\n"));
     add("TOPIC.md", group?.note);

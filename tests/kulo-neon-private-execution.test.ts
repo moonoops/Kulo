@@ -6,13 +6,16 @@ import type { ExternalAgentRequest } from "@kulo/protocol";
 import { expect, it, vi } from "vitest";
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { getMainBrainBinding, MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { currentDelegationOwner } from "../packages/hub/src/ticket-delegation.js";
 import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { mockArtifactDevice, previewJpeg } from "./helpers/artifact-preview.js";
 import { createHubFixture, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { mockChatClient } from "./helpers/mock-external-worker.js";
 import { registerCleanup, waitFor } from "./helpers/temp-env.js";
+import { picked } from "./selected-mentions.js";
 
 const request = "来！画一个鹈鹕骑自行车的html动画";
 const modelId = "gemini-4-neon";
@@ -33,7 +36,7 @@ async function call(turn: FakeAcpTurnContext, method: string, args: Record<strin
   return JSON.parse(result.content[0]!.text);
 }
 
-it.each(["file", "blocked", "preview", "preview_text", "preview_offline", "explicit"])("I07: returns an ACP member’s own %s result to its original Neon private chat", async outcome => {
+async function neonFixture(outcome: string) {
   const main = vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler");
   const worker = vi.spyOn(EnvManager.prototype, "setExternalAgentToolHandler");
   const { hub, localEnvRoot, scripted } = await createHubFixture({ enableLocalEnv: true, config: { roles: {}, externalClients: {} } });
@@ -83,7 +86,8 @@ it.each(["file", "blocked", "preview", "preview_text", "preview_offline", "expli
       provider: "acp:antigravity", clientId: client.id, modelId, thinkingLevel, posture: "isolated_brain",
     } },
   });
-  const topicId = neon.topicId;
+  const topicId = outcome === "group"
+    ? (await hub.collaboration.saveTopic({ title: "鹈鹕大赛", members: ["kulo", neon.id] })).id : neon.topicId;
   const jobs = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
   const next = (index: number) => waitFor(() => turns[index], {
     timeoutMs: 4500, label: "Neon turn " + index,
@@ -93,7 +97,11 @@ it.each(["file", "blocked", "preview", "preview_text", "preview_offline", "expli
       failure: (await hub.getTopicView(topicId, BG)).live.runFailure?.reason,
     }),
   });
+  return { hub, localEnvRoot, scripted, neon, topicId, jobs, next, requests, enabled, images, offline, render };
+}
 
+it.each(["file", "blocked", "preview", "preview_text", "preview_offline", "explicit"])("I07: returns an ACP member’s own %s result to its original Neon private chat", async outcome => {
+  const { hub, localEnvRoot, scripted, neon, topicId, jobs, next, requests, enabled, images, offline, render } = await neonFixture(outcome);
   await hub.sendUserMessage(request, { topicId, requestId: "neon-own-animation" }, BG);
   const first = await next(0);
   expect(first.promptText).toContain(request);
@@ -185,4 +193,78 @@ it.each(["file", "blocked", "preview", "preview_text", "preview_offline", "expli
   expect((await hub.getTopicView("root", BG)).messages).toHaveLength(0);
   expect(requests.map(r => [r.binding.kind, r.modelId, r.thinkingLevel])).toEqual(Array(3).fill(["antigravity", modelId, thinkingLevel]));
   expect(scripted!.calls.filter(c => c.role === "orchestrator" || c.role === "worker")).toHaveLength(0);
+}, 20_000);
+
+it("keeps @Neon's group deliveries on their original requests before, during and after ACP session rotation", async () => {
+  const { hub, neon, topicId, jobs, next, requests } = await neonFixture("group");
+  const ask = (text: string, requestId: string) => hub.sendUserMessage(text, { topicId, requestId, ...picked(text, neon) }, BG);
+  await ask("@Neon 准备好了吗？", "warmup");
+  const warmup = await next(0);
+  warmup.emitText("准备好了。");
+  warmup.finish();
+  await waitForTopicSettled(hub, topicId, v => v.messages.some(m => m.text === "准备好了。"));
+  let previous = warmup.sessionId;
+  const assets: string[] = [];
+  for (const [round, session] of ["reuse", "rotate", "reuse"].entries()) {
+    if (session === "rotate") {
+      // Existing groups carried tool surface 23 into the upgrade to 25. Leave
+      // the old binding in both indexes, as it is until the new answer commits.
+      await hub.harness.commit(async tx => {
+        const d = await tx.doc(MainBrainStateDoc);
+        for (const b of [...Object.values(d.sessions), ...Object.values(d.byAssistant ?? {})]) {
+          if (b.sessionId === previous) b.toolSurfaceVersion = 23;
+        }
+      }, BG);
+    }
+    const start = 1 + 3 * round, requestId = "pelican-" + round;
+    await ask(`@Neon 第${round + 1}轮，画一张自行车骑鹈鹕的 SVG`, requestId);
+    const first = await next(start);
+    if (session === "rotate") expect(first.sessionId).not.toBe(previous);
+    else expect(first.sessionId).toBe(previous);
+    const sent = await call(first, "kulo_dispatch", { inline_wait_ms: 0 });
+    expect(sent.background_running).toBe(true);
+    const ack = `开始画第${round + 1}张。`;
+    first.emitText(ack);
+    first.finish();
+    const worker = await next(start + 1);
+    await waitForTopicSettled(hub, topicId, v => v.messages.some(m => m.text === ack));
+    const file = requestId + ".svg";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text>鹈鹕 ${round}</text></svg>`;
+    writeFileSync(join(requests[start + 1]!.cwd, file), svg);
+    await call(worker, "kulo_task_report", { state: "ready", summary: "已画好", files: [{ path: file }] });
+    worker.emitText("成品已核对。");
+    worker.finish();
+    const result = await waitFor(async () => {
+      const t = (await jobs()).find(t => t.id === sent.task_id);
+      return t?.finalRelay && t.finalRelay.state !== "pending" && t;
+    });
+    expect(result).toMatchObject({ status: "ready", finalRelay: { state: "submitted" } });
+    const asset = result.latestReport!.attachments![0]!;
+    const relay = await next(start + 2);
+    expect(relay.sessionId).toBe(first.sessionId);
+    expect(relay.promptText).toContain(asset.id);
+    await call(relay, "kulo_present", { action: "publish_asset", asset_id: asset.id });
+    const answer = `第${round + 1}张画好了。`;
+    relay.emitText(answer);
+    relay.finish();
+    const { messages } = await waitForTopicSettled(hub, topicId, v => v.messages.some(m => m.text === answer));
+    const source = messages.find(m => m.requestId === requestId)!;
+    expect(messages.find(m => m.text === answer)).toMatchObject({ author: { id: neon.id }, workspaceSourceMessageId: source.id });
+    assets.push(asset.id);
+    expect(messages.flatMap(m => m.parts ?? []).flatMap(p => "assetId" in p ? [p.assetId] : [])).toEqual(assets);
+    expect(hub.uploads.readUploadBytes(hub.uploads.getUpload(asset.id)!).toString()).toBe(svg);
+    previous = relay.sessionId;
+  }
+  const completed = await jobs();
+  expect(completed).toHaveLength(3);
+  expect((await hub.getTopicView(neon.topicId, BG)).messages).toHaveLength(0);
+
+  // A worker actually dispatched on a resumed session must still reject a replacement.
+  const last = completed.find(t => t.latestReport?.attachments?.[0]?.id === assets.at(-1))!;
+  await hub.harness.commit(async tx => {
+    expect(Boolean(await currentDelegationOwner(tx, last))).toBe(true);
+    const binding = await getMainBrainBinding(tx, last.originConversationId!, last.relayAssistant!);
+    binding!.sessionId = "unrelated-session";
+    expect(await currentDelegationOwner(tx, last)).toBeUndefined();
+  }, BG);
 }, 20_000);

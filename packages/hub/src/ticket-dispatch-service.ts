@@ -662,7 +662,7 @@ export class TicketDispatchService {
       created.workerConversationId = Number(worker.id);
       created.activeTaskId = Number(taskId);
       freezeTicketAcceptance(created);
-      await captureDelegation(tx, created, fingerprint, p.ownerAssistant, current.relayEffort);
+      await captureDelegation(tx, created, fingerprint, p.ownerAssistant, current.relayEffort, p.freshOwnerSession);
       st.tickets[created.id] = created;
       st.commandIndex[created.commandId] = created.id;
       st.conversationToTicket[String(worker.id)] = created.id;

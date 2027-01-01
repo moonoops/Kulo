@@ -29,7 +29,7 @@ export function makeSettings(o: MakeSettingsOverrides = {}): KuloSettingsView {
       executor: {
         revision: b.executor?.revision ?? rev,
         value: {
-          maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5,
+          maxConcurrentWorkers: 32, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5,
           completedTaskDisplayHours: 3, autoArchiveEnabled: true, autoArchiveDays: 7, ...b.executor?.value,
         },
       },

@@ -35,6 +35,7 @@ import {
   canReadTicketFiles, pendingTicketResult, safeTicketCard, safeTicketDetail, ticketResultReview, ticketReviewScope,
   type TicketDetail,
 } from "./ticket-review.js";
+import { canKuloSuperviseGroupTicketInTx, formatGroupTaskStatusRow } from "./workspace-task-status.js";
 
 export { validateReviewTargetTicket } from "./ticket-dispatch.js";
 
@@ -749,6 +750,58 @@ export class TicketInspectionService {
     const result = await this.#inspectWorker(t, ctx);
     await check();
     return result;
+  }
+
+  async inspectGroupTask(ticketId: string, cid: number, ctx: Context = BG, assistant?: P.TopicAssistant) {
+    const check = () => this.d.harness.commit(async tx => {
+      const match = await canKuloSuperviseGroupTicketInTx(tx, cid, ticketId, assistant);
+      if (!match) return undefined;
+      return {
+        ticket: cloneDurable(match.ticket),
+        stopped: match.stopped,
+        base: { ...formatGroupTaskStatusRow(match), ticketId: match.ticket.id, runEpoch: match.ticket.runEpoch },
+      };
+    }, ctx);
+    const snap = await check();
+    if (!snap) return undefined;
+    const { ticket: t, stopped, base } = snap;
+    if (stopped || t.status === "closed") return base;
+    const secSince = (ts: number) => Math.max(0, Math.round((Date.now() - ts) / 1000));
+    let extra: Record<string, unknown> = {};
+    if (t.externalExecution) {
+      const ext = t.externalExecution;
+      const { run, error } = t.status === "running" || t.status === "waiting" ? await this.#externalRunView(t, { compact: true }) : {};
+      const lastAct = Math.max(run?.events.at(-1)?.at ?? 0, ext.lastActivityAt ?? 0, t.latestReport?.at ?? 0, t.startedRunningAt ?? 0, t.updatedAt);
+      const { liveMode } = this.#extTelemetry(t, run);
+      const perms = run?.permissions ?? ext.pendingPermissions ?? [];
+      const terminal = t.status === "ready" ? "completed" : t.status === "failed" ? "failed" : undefined;
+      extra = compact({
+        busy: isExtBusy(t, run), phase: terminal ?? run?.phase ?? ext.phase ?? t.status,
+        idleSec: t.status === "running" && lastAct > 0 ? secSince(lastAct) : undefined,
+        runFailure: error ? { reason: "external_agent", detail: error } : undefined,
+        external: compact({
+          kind: ext.binding.kind, workspaceMode: ext.workspaceMode, uncertainReason: run?.uncertainReason ?? ext.uncertainReason,
+          pendingPermissionCount: perms.length || undefined, activeSessionMode: liveMode,
+          eventCount: (run?.events ?? ext.recentEvents)?.length || undefined,
+        }),
+      });
+    } else {
+      const live = await this.d.harness.snapshot(LiveDoc, t.workerConversationId as ConversationId, ctx);
+      const activeTools = (live?.tools ?? []).filter((tool) => tool.status !== "done")
+        .map((tool) => compact({ callId: tool.callId, name: tool.name, status: tool.status }));
+      const lastAct = Math.max(this.d.watchdog.getLastActivityAt(t.id) ?? 0, t.startedRunningAt ?? 0, t.latestReport?.at ?? 0);
+      const phase = t.status === "ready" ? "completed" : t.status === "failed" ? "failed"
+        : activeTools.length ? "tool" : live?.run ? "running" : t.status;
+      extra = compact({
+        busy: Boolean(live?.run), turns: live?.run?.turns, phase,
+        idleSec: t.status === "running" && lastAct > 0 ? secSince(lastAct) : undefined,
+        activeTools: activeTools.length ? activeTools : undefined,
+        runFailure: live?.runFailure ? { reason: live.runFailure.reason } : undefined,
+      });
+    }
+    const after = await check();
+    if (!after || after.ticket.runEpoch !== t.runEpoch) TD.failProject(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
+    return compact({ ...base, ...extra });
   }
 
   async #inspectWorker(t: Readonly<P.TicketRecord>, ctx: Context): Promise<P.WorkerInspectResult> {

@@ -228,7 +228,7 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
         || t.status === "pausing" || m.scope === "private" || (routing && (m.sourceEntryId ?? 0) >= routing.before)) continue;
       const source = await workspaceTicketSource(tx, st, t);
       if (source?.groupCid !== cid || source.projectScope !== project || !await request(source.sourceEntryId, m.authorId)) continue;
-      const status = t.status === "waiting" || t.status === "blocked" ? t.status : t.status === "queued" ? "accepted" : "running";
+      const status = t.status === "waiting" || t.status === "blocked" || t.status === "queued" ? t.status : "running";
       out.push({ sourceEntryId: source.sourceEntryId, memberId: m.authorId, executorId: m.memberId, status });
     }
     return out;

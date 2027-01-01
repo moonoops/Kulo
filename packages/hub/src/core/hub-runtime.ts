@@ -134,6 +134,7 @@ export class HubRuntime {
   }
   async closeTicket(p: CloseTicketParams, c = BG, i?: DeliveryIntent) { return this._rt.ticketControl.closeTicket(p, c, i); }
   async inspectWorker(id: string, c = BG, origin?: number) { return this._rt.ticketInspection.inspectWorker(id, c, origin); }
+  async inspectGroupTask(id: string, cid: number, c = BG) { return this._rt.ticketInspection.inspectGroupTask(id, cid, c); }
   async respondExternalAgentPermission(tid: string, pid: string, cid: string, ep: number, c = BG, fingerprint?: string) {
     return this._rt.externalRuntime.respondPermission(tid, pid, cid, ep, c, fingerprint);
   }

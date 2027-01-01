@@ -48,6 +48,7 @@ import {
 } from "./ticket-review.js";
 import { ticketInputUpload } from "./ticket-upload-access.js";
 import { resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
+import { canKuloSuperviseGroupTicketInTx, isDisallowedAutoCrossConvInput } from "./workspace-task-status.js";
 import { checkWorkerModelInTx } from "./worker-model-runtime.js";
 import * as TS from "./ticket-stop.js";
 import type { CloseTicketParams, SteerTicketParams } from "./tools-router.js";
@@ -74,6 +75,7 @@ const hasLiveChild = (st: Readonly<S.KuloDurableState>, t: Readonly<P.TicketReco
 
 type SteerTicketInput = SteerTicketParams & {
   originTurn?: TD.ModelOriginTurn;
+  assistant?: P.TopicAssistant;
   expectedControl?: TicketControlCasSnapshot;
   expectedRunEpoch?: number;
   expectedWaitingRequestId?: string;
@@ -83,9 +85,9 @@ type SteerTicketInput = SteerTicketParams & {
 };
 type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
 export type StopTicketOrigin =
-  | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
-  | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
-  | { client?: { chatWork?: P.ChatWork }; conversationId?: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string };
+  | { conversationId: number; toolTaskId: number; assistant?: P.TopicAssistant; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
+  | { conversationId?: number; originTurn: TD.ModelOriginTurn; assistant?: P.TopicAssistant; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
+  | { client?: { chatWork?: P.ChatWork }; conversationId?: number; assistant?: P.TopicAssistant; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string };
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
@@ -200,9 +202,8 @@ export class TicketControlService {
       const turnInputs = norm
         ? await resolveOriginTurnControlInputs(d.harness, norm, ctx, originConvId)
         : [await d.ports.turnContext.currentControlInput(originConvId, ctx, p.originToolTaskId)];
-      if (turnInputs.some((e) => e && (S.WorkerRecoveryEntry.is(e) || S.isAutomaticSystemInputEntry(e) || S.isLegacyAutonomousUserEntry(e)))) {
-        fail(403, "ticket_scope_denied", "自动后台回合无权跨会话控制移交任务。");
-      }
+      const allowWatchdog = Boolean(await d.harness.commit(tx => canKuloSuperviseGroupTicketInTx(tx, originConvId, t.id, p.assistant, { requireControllable: true }), ctx));
+      if (turnInputs.some((e) => isDisallowedAutoCrossConvInput(e, t.id, allowWatchdog))) fail(403, "ticket_scope_denied", "自动后台回合无权跨会话控制移交任务。");
     }
     if (p.onWorkspaceResponse && (t.status !== "waiting" || t.waiting?.requestId || t.waiting?.cardId || t.waiting?.waitToken)) {
       fail(409, "workspace_question_expired", "问题已过期，或需要单独确认。");
@@ -224,7 +225,8 @@ export class TicketControlService {
       const live = S.ownRecordValue(state.tickets, t.id) ?? t;
       const isDedupRestartContinue = p.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID
         && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true);
-      if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl, isDedupRestartContinue ? { ignoreRunEpoch: true } : undefined);
+      const isSuperagent = originConvId !== undefined && Boolean(await canKuloSuperviseGroupTicketInTx(tx, originConvId, live.id, p.assistant, { requireControllable: true }));
+      if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl, compact({ ignoreRunEpoch: isDedupRestartContinue || undefined, allowGroupSuperagent: isSuperagent || undefined }));
       if (p.expectedRunEpoch !== undefined && live.runEpoch !== p.expectedRunEpoch) {
         fail(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
       }
@@ -251,17 +253,19 @@ export class TicketControlService {
           (memberSource?.input || originConvId === undefined && member.scope === "private")) {
         const ctrl = originConvId !== undefined ? await resolveTicketControlConversationInTx(tx, state, live) : undefined;
         const isCrossOwner = Boolean(originConvId !== undefined && ctrl?.transferredOwner && ctrl.effectiveConversationId === originConvId);
-        const policy = workspaceDispatchPolicy(state, isCrossOwner ? originConvId! : live.originConversationId!, {
+        const groupSuperagent = !isCrossOwner && isSuperagent;
+        const policy = workspaceDispatchPolicy(state, isCrossOwner || groupSuperagent ? originConvId! : live.originConversationId!, {
           entryId: memberSource?.entryId, intent: memberSource?.intent, data: asRecord(memberSource?.input?.data),
           text: memberSource?.input ? chatRoutingData(memberSource.input).text : p.text,
-          guidingActiveMember: originConvId === undefined && !live.externalExecution && live.status === "running",
+          guidingActiveMember: groupSuperagent || (originConvId === undefined && !live.externalExecution && live.status === "running"),
         });
-        if (!isCrossOwner && (policy.blocked || (policy.selfOnly && member.mode !== "self") || policy.excludedMemberIds.includes(member.memberId) ||
+        if (!isCrossOwner && !groupSuperagent && (policy.blocked || (policy.selfOnly && member.mode !== "self") || policy.excludedMemberIds.includes(member.memberId) ||
             (policy.requiredMemberIds.length && !policy.requiredMemberIds.includes(member.memberId)))) {
           fail(409, "agent_binding_conflict", policy.blocked || "本次指定的成员与原任务不同，请另外安排，原任务未更换执行者。");
         }
-        if (isCrossOwner && (policy.excludedMemberIds.includes(member.memberId)
+        if ((isCrossOwner || groupSuperagent) && (policy.excludedMemberIds.includes(member.memberId)
             || (policy.requiredMemberIds.length > 0 && !policy.requiredMemberIds.includes(member.memberId)
+              && !(groupSuperagent && policy.requiredMemberIds.includes("kulo"))
               && (!ctrl?.grant?.ownerId || !policy.requiredMemberIds.includes(ctrl.grant.ownerId))))) {
           fail(409, "agent_binding_conflict", "本次指定的成员与原任务不同，请另外安排，原任务未更换执行者。");
         }
@@ -641,7 +645,8 @@ export class TicketControlService {
     const expectedWaitingReqId = origin?.expectedWaitingRequestId;
     const expectedWaitingCardId = origin?.expectedWaitingCardId;
     const authorizeStopInTx = async (tx: Tx, live: Readonly<P.TicketRecord>, ignoreRunEpoch = false) => {
-      await assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, ignoreRunEpoch ? { ignoreRunEpoch: true } : undefined);
+      const allowGroupSuperagent = callerConvId !== undefined && Boolean(await canKuloSuperviseGroupTicketInTx(tx, callerConvId, live.id, origin?.assistant, { requireControllable: true }));
+      await assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, compact({ ignoreRunEpoch: ignoreRunEpoch || undefined, allowGroupSuperagent: allowGroupSuperagent || undefined }));
       if (client?.chatWork && prior?.phase !== "admitted") {
         await assertTicketOperationInTx(tx, live, undefined, expectedControl);
         const work = chatWorkForTicket(await tx.doc(S.KuloStateDoc), live);

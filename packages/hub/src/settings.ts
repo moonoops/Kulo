@@ -27,13 +27,13 @@ const trustFlags = (prev: P.ExecutionTrustMode, next: P.ExecutionTrustMode) => (
 function err(message: string, status: 400 | 403 | 409 = 400): never { PC.settingsErr(message, status); }
 
 export function normalizeExecutorConfig(
-  raw: unknown, fallbackMax = 3, fallbackWatchdog = 5, fallbackSub = 4,
+  raw: unknown, fallbackMax = C.DEFAULT_MAX_CONCURRENT_WORKERS, fallbackWatchdog = 5, fallbackSub = 4,
   fallbackDisplay: P.ExecutorSlotsConfig["completedTaskDisplayHours"] = 3,
   fallbackTrust: P.ExecutionTrustMode = P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
 ): P.ExecutorSlotsConfig {
   const o = asRecord(raw) ?? {};
   return {
-    maxConcurrentWorkers: PC.clampInt(o.maxConcurrentWorkers ?? o.normalSlots ?? fallbackMax, fallbackMax, 1, 16),
+    maxConcurrentWorkers: PC.clampInt(o.maxConcurrentWorkers ?? o.normalSlots ?? fallbackMax, fallbackMax, 1, C.MAX_CONCURRENT_WORKERS),
     maxSubagentsPerTicket: PC.clampInt(o.maxSubagentsPerTicket ?? fallbackSub, fallbackSub, 1, 8),
     paused: Boolean(o.paused),
     watchdogMinutes: PC.clampInt(o.watchdogMinutes ?? fallbackWatchdog, fallbackWatchdog, 0, 60),
@@ -60,7 +60,7 @@ export function resolveRollbackExecutorConfig(snap: unknown, currentExecutor: P.
   const prevMode = cur.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
   const resolved = P.parseExecutionTrustMode(asRecord(snap)?.executionTrustMode)
     ?? P.stricterExecutionTrustMode(cur.executionTrustMode, P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE);
-  const next = normalizeExecutorConfig(snap, 3, 5, 4, 3, resolved);
+  const next = normalizeExecutorConfig(snap, C.DEFAULT_MAX_CONCURRENT_WORKERS, 5, 4, 3, resolved);
   next.executionTrustMode = resolved;
   return { next, ...trustFlags(prevMode, resolved) };
 }
@@ -78,10 +78,10 @@ export function applyExecutorBlockUpdate(currentExecutor: P.ExecutorSlotsConfig,
   const autoArchiveDays = val.autoArchiveDays === undefined ? prev.autoArchiveDays! : val.autoArchiveDays;
   if (typeof autoArchiveEnabled !== "boolean") err("自动归档开关需为开启或关闭。");
   if (!isArchiveDays(autoArchiveDays)) err("自动归档天数需为 1~3650 的整数。");
-  if (!Number.isInteger(maxConcurrentWorkers) || maxConcurrentWorkers < 1 || maxConcurrentWorkers > 16
+  if (!Number.isInteger(maxConcurrentWorkers) || maxConcurrentWorkers < 1 || maxConcurrentWorkers > C.MAX_CONCURRENT_WORKERS
     || !Number.isInteger(maxSubagentsPerTicket) || maxSubagentsPerTicket < 1 || maxSubagentsPerTicket > 8
     || !Number.isInteger(watchdogMinutes) || watchdogMinutes < 0 || watchdogMinutes > 60) {
-    err("并发 Worker 上限需为 1~16 的整数，单任务子智能体上限需为 1~8 的整数，巡检超时需为 0~60 的整数分钟。");
+    err(`并发 Worker 上限需为 1~${C.MAX_CONCURRENT_WORKERS} 的整数，单任务子智能体上限需为 1~8 的整数，巡检超时需为 0~60 的整数分钟。`);
   }
   const prevMode = prev.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
   let executionTrustMode: P.ExecutionTrustMode = prevMode;
@@ -340,7 +340,7 @@ interface SettingsSnapshotRecord extends P.SettingsHistoryItem {
 }
 export type KuloDurableSettings = {
   initialized: boolean; rolesMigratedV2?: boolean; rolesMigratedV3?: boolean; rolesMigratedV4?: boolean; rolesMigratedV5?: boolean;
-  gatewayMigratedV2?: boolean; googleXhighMigratedV1?: boolean; executionTrustModeRevision?: number; globalRevision: number;
+  gatewayMigratedV2?: boolean; googleXhighMigratedV1?: boolean; executorDefaultWorkersMigratedV1?: boolean; executionTrustModeRevision?: number; globalRevision: number;
   revisions: Record<P.SettingsBlockName, number>; presentation: P.PresentationConfig; executor: P.ExecutorSlotsConfig;
   roles: Record<string, P.RolePreset>; externalClients?: Record<string, P.ExternalClientConnection>; model: P.ModelGatewayConfig;
   identity: { directory: string; directoryRevision: number };
@@ -357,12 +357,13 @@ export const KuloSettingsDoc = defineDoc<KuloDurableSettings & JsonObject>({
     rolesMigratedV5: true,
     gatewayMigratedV2: true,
     googleXhighMigratedV1: true,
+    executorDefaultWorkersMigratedV1: true,
     executionTrustModeRevision: 1,
     globalRevision: 1,
     revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1 },
     presentation: { agentName: "Kulo", workbenchName: "Kulo's table" },
     executor: createFreshExecutorConfig({
-      maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, watchdogMinutes: 5, executionTrustMode: "trusted",
+      maxConcurrentWorkers: C.DEFAULT_MAX_CONCURRENT_WORKERS, maxSubagentsPerTicket: 4, watchdogMinutes: 5, executionTrustMode: "trusted",
     }),
     roles: {},
     model: {
@@ -390,7 +391,7 @@ function rememberSnapshot(doc: KuloDurableSettings, snap: SettingsSnapshotRecord
 export function hydrateSettingsFromConfig(doc: KuloDurableSettings, cfg: C.KuloHubConfig, opts?: { hasGatewayCredential?: boolean }) {
   const defId = path.join(cfg.stateDir, "identity");
   if (!doc.initialized) {
-    doc.initialized = doc.rolesMigratedV2 = doc.rolesMigratedV3 = doc.rolesMigratedV4 = doc.rolesMigratedV5 = doc.gatewayMigratedV2 = true;
+    doc.initialized = doc.rolesMigratedV2 = doc.rolesMigratedV3 = doc.rolesMigratedV4 = doc.rolesMigratedV5 = doc.gatewayMigratedV2 = doc.executorDefaultWorkersMigratedV1 = true;
     doc.presentation = PC.clonePlain(cfg.presentation);
     doc.executionTrustModeRevision = 1;
     doc.executor = createFreshExecutorConfig(cfg);
@@ -405,6 +406,17 @@ export function hydrateSettingsFromConfig(doc: KuloDurableSettings, cfg: C.KuloH
   delete (doc as Record<string, unknown>).memory;
   delete (doc.revisions as Record<string, unknown>).memory;
   doc.executor = normalizeExecutorConfig(doc.executor, cfg.maxConcurrentWorkers, cfg.watchdogMinutes, cfg.maxSubagentsPerTicket, cfg.completedTaskDisplayHours);
+  if (!doc.executorDefaultWorkersMigratedV1) {
+    const maxWorkersEdited = Array.isArray(doc.snapshots) && doc.snapshots.some((s) => {
+      if (s.block !== "executor") return false;
+      const ex = s.previousState?.executor as (P.ExecutorSlotsConfig & { normalSlots?: number }) | undefined;
+      return (ex?.maxConcurrentWorkers ?? ex?.normalSlots ?? 3) !== 3;
+    });
+    if (doc.executor.maxConcurrentWorkers === 3 && !maxWorkersEdited) {
+      doc.executor.maxConcurrentWorkers = cfg.maxConcurrentWorkers;
+    }
+    doc.executorDefaultWorkersMigratedV1 = true;
+  }
   doc.model = normalizeModelConfig(doc.model);
   SR.migrateSettingsRolesOnHydrate(doc);
   SR.syncExternalClientsInSettings(doc);

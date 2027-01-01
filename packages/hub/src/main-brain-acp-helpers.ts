@@ -67,6 +67,8 @@ export type MainBrainToolScope = Pick<
 >;
 
 export interface MainBrainAuthorizedTurn {
+  /** The runner started this turn without resuming the last committed ACP session. */
+  freshOwnerSession?: boolean;
   androidCalls?: AndroidCalls;
   output?: McpOutputTurn;
   batchForeground?: boolean; enabledTools?: readonly string[]; kuloWebFetchOnly?: true; supportsImages?: boolean;

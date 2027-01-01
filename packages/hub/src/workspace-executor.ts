@@ -8,6 +8,8 @@ import { assistantFromModel, customEffortLabel, groupEffort, retainedAssistant, 
 import { memberGrantKey, memberInScope } from "./workspace-binding.js";
 import { workspaceDispatchPolicy } from "./workspace-assignment.js";
 import { workspaceMember, workspaceTopic } from "./workspace-context.js";
+import { workspaceActor } from "./workspace-topic.js";
+export { workspaceActor };
 import { workspaceMemoryForExecution } from "./workspace-memory-grant.js";
 import { workspaceProjectAllowed } from "./workspace-context.js";
 import { requireWorkerModelDevice } from "./worker-model.js";
@@ -26,13 +28,6 @@ type ExecutionEfforts = Pick<Member, "thinkingLevelOverride" | "authorThinkingLe
 
 function fail(code: string, msg: string): never {
   throw new KuloHttpError(409, code, msg);
-}
-
-export function workspaceActor(st: State, cid: number) {
-  const t = workspaceTopic(st, cid);
-  if (st.workspaceLanes?.[cid] && !t) return;
-  const c = t?.collaboration;
-  return t?.id === "root" || !c ? "kulo" : c.kind === "direct" ? c.members[0] : st.workspaceReplies?.[String(cid)]?.author.id;
 }
 
 export function workspaceSelection(st: State, cfg: Settings, id: string, scope?: P.TopicCollaboration) {

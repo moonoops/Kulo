@@ -462,7 +462,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const schedulerExt = defineExtension({ name: "kulo-scheduler", tasks: [workerTicketTask, failureRecoveryTask] });
 
   const orchMethods = new Set<PropertyKey>([
-    "dispatchTicket", "dispatchTicketForModel", "steerTicket", "stopTicket", "closeTicket", "inspectWorker",
+    "dispatchTicket", "dispatchTicketForModel", "steerTicket", "stopTicket", "closeTicket", "inspectWorker", "inspectGroupTask",
     "respondExternalAgentPermission", "inspectStagedDiff", "getBoardSnapshot",
     "readIdentityFiles", "proposeSoul", "setAgentExpression",
   ]);

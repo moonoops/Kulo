@@ -720,6 +720,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== convId) throw new Error("该任务不属于当前会话。");
         return ticketInspection.inspectWorker(taskId, ctx, convId);
       },
+      inspectGroupTask: (taskId, convId, ctx = BG, assistant) => ticketInspection.inspectGroupTask(taskId, convId, ctx, assistant),
       inspectStagedDiff: async (convId, taskId, filePath, ctx = BG) => {
         const tk = (await harness.snapshot(KuloStateDoc, ctx))?.tickets?.[taskId];
         if (!tk) throw new Error(`未找到任务 ${taskId}。`);

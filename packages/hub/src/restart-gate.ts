@@ -15,6 +15,8 @@ import { SettingsAssistantDoc as SetDoc, isSettingsTopicDeleted as isSetDel } fr
 import * as S from "./state.js";
 import * as TR from "./task-recovery.js";
 import { injectEventToolsInTx as injTools } from "./tool-surface.js";
+import { workspaceActor } from "./workspace-executor.js";
+import { groupTaskStatus } from "./workspace-task-status.js";
 
 export const BOOT_GATE_FILENAME = "boot-gate.json";
 export const CRASH_LOOP_WINDOW_MS = 5 * 60_000;
@@ -326,14 +328,26 @@ export class HubWatchdog {
         const why = idle >= sm ? "stalled" : run >= lm ? "long_running" : null;
         const k = `${t.id}:${t.runEpoch}:${why}`;
         if (!why || now - (this.#al.get(k) ?? 0) < (why === "stalled" ? sm : lm)) continue;
-        this.#al.set(k, now);
         const org = await orgC(d, t.originConversationId, BG);
-        const base = { ticketId: t.id, title: t.title, role: t.role, reason: why, idleSec: round(idle / 1000), runningSec: round(run / 1000) } as const;
         const submitted = await d.harness.commit(async (tx) => {
+          const state = await tx.doc(SD), live = state.tickets[t.id];
+          if (!live || live.status !== "running" || live.runEpoch !== t.runEpoch || live.originConversationId !== t.originConversationId) return;
+          const member = live.memberExecution;
+          if (member && +org.id !== live.originConversationId) return;
+          const observer = member && member.scope !== "private" && workspaceActor(state, +org.id) !== member.authorId;
+          // A later speaker can own the foreground when an earlier worker
+          // trips the watchdog. Only Kulo (group SuperAgent) may supervise it.
+          const row = observer ? (await groupTaskStatus(tx, +org.id, live.id))?.[0] : undefined;
+          if (observer && !row?.canControl) return;
+          const base = { ticketId: t.id, title: row?.executor ?? t.title, role: t.role, reason: why,
+            idleSec: round(idle / 1000), runningSec: round(run / 1000) } as const;
           const isAcp = await isAcpMainBrainConversationInTx(tx, Number(org.id));
           if (!isAcp) await injTools(tx, org.id, ["kulo_inspect"]);
-          return subMeta(tx, org, `kulo:watchdog:${t.id}:${t.runEpoch}:${why}:${now}`, PR.formatWorkerWatchdogMessage(compact({ ...base, externalKind: ext?.binding.kind, acpMainBrain: isAcp })), S.WorkerWatchdogEntry.kind, { ...base, runEpoch: t.runEpoch }, now);
+          const prompt = PR.formatWorkerWatchdogMessage(compact({ ...base, externalKind: ext?.binding.kind, acpMainBrain: isAcp }));
+          return subMeta(tx, org, `kulo:watchdog:${t.id}:${t.runEpoch}:${why}:${now}`, prompt, S.WorkerWatchdogEntry.kind, { ...base, runEpoch: t.runEpoch }, now);
         }, BG);
+        if (!submitted) continue;
+        this.#al.set(k, now);
         if (submitted.acpRelay && d.onAcpMainBrainRelay) {
           await Promise.resolve(d.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});
         }

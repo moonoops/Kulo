@@ -12,7 +12,7 @@ import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
 import { directMemberOfTopic, resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
-import { workspaceTopic } from "./workspace-topic.js";
+import { workspaceActor, workspaceTopic } from "./workspace-topic.js";
 
 type Ticket = Readonly<P.TicketRecord>;
 export interface TicketReviewScope {
@@ -142,12 +142,30 @@ export async function assertTicketControlCasInTx(
   }
 }
 
+type TicketAuthOpts = { ignoreRunEpoch?: boolean; allowGroupSuperagent?: boolean };
+
+function hasTicketCallerAuthority(
+  scope: TicketReviewScope,
+  t: Ticket,
+  callerConversationId: number,
+  ctrl: Awaited<ReturnType<typeof resolveTicketControlConversationInTx>>,
+  allowGroupSuperagent?: boolean,
+): boolean {
+  if (ctrl.transferredOwner) return ctrl.grantValid && ctrl.effectiveConversationId === callerConversationId;
+  if (originStatus(scope, t) !== "active") return false;
+  if (ctrl.effectiveConversationId === callerConversationId) {
+    const actorId = workspaceActor(scope.state, callerConversationId);
+    if (!t.memberExecution || !actorId || actorId === t.memberExecution.authorId) return true;
+  }
+  return Boolean(allowGroupSuperagent);
+}
+
 export async function assertTicketStopAuthorityInTx(
   tx: Pick<Tx, "doc">,
   expected: Ticket | string,
   callerConversationId?: number,
   expectedControl?: Readonly<TicketControlCasSnapshot>,
-  opts?: { ignoreRunEpoch?: boolean },
+  opts?: TicketAuthOpts,
 ): Promise<void> {
   if (callerConversationId === undefined && !expectedControl) return;
   const scope = await ticketReviewScope(tx);
@@ -155,9 +173,7 @@ export async function assertTicketStopAuthorityInTx(
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (callerConversationId !== undefined) {
     const ctrl = await resolveTicketControlConversationInTx(tx, scope.state, t);
-    if (ctrl.effectiveConversationId !== callerConversationId
-        || (ctrl.transferredOwner && !ctrl.grantValid)
-        || (!ctrl.transferredOwner && originStatus(scope, t) !== "active")) {
+    if (!hasTicketCallerAuthority(scope, t, callerConversationId, ctrl, opts?.allowGroupSuperagent)) {
       throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
     }
   }
@@ -169,7 +185,7 @@ export async function assertTicketOperationInTx(
   expected: Ticket | string,
   originConversationId?: number,
   expectedControl?: Readonly<TicketControlCasSnapshot>,
-  opts?: { ignoreRunEpoch?: boolean },
+  opts?: TicketAuthOpts,
 ) {
   const scope = await ticketReviewScope(tx);
   const t = ownRecordValue(scope.state.tickets, typeof expected === "string" ? expected : expected.id);
@@ -179,8 +195,7 @@ export async function assertTicketOperationInTx(
     ? await resolveTicketControlConversationInTx(tx, scope.state, t)
     : undefined;
   if ((typeof expected !== "string" && (!matchesWorkerRelayRun(t, expected) || expected.finalRelay?.key !== t.finalRelay?.key))
-    || (originConversationId !== undefined && ctrl?.effectiveConversationId !== originConversationId)
-    || (ctrl?.transferredOwner && !ctrl.grantValid)
+    || (originConversationId !== undefined && !hasTicketCallerAuthority(scope, t, originConversationId, ctrl!, opts?.allowGroupSuperagent))
     || originStatus(scope, t) !== "active" || ticketResultReview(scope, t) || pendingTicketResult(t)) {
     throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
   }

@@ -7,6 +7,8 @@ import { compact, isRecord } from "./core/validation.js";
 export type OpenAIApiMode = P.OpenAIApiMode;
 export const DEFAULT_CONTEXT_WINDOW = 256_000;
 export const DEFAULT_MAX_TOKENS = 64_000;
+export const DEFAULT_MAX_CONCURRENT_WORKERS = 32;
+export const MAX_CONCURRENT_WORKERS = 64;
 export const DEFAULT_COMPACTION_CONFIG: P.CompactionConfig = {
   enabled: true, reserveTokens: 16_384, keepRecentTokens: 24_000, backgroundTokens: 32_768,
 };
@@ -270,7 +272,10 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
     extraProtectedPaths: overrides.extraProtectedPaths?.length ? [...overrides.extraProtectedPaths] : undefined,
     managedProgramPaths: overrides.managedProgramPaths?.slice(),
     customization: overrides.customization ? { ...overrides.customization } : undefined,
-    maxConcurrentWorkers: overrides.maxConcurrentWorkers ?? overrides.normalSlots ?? parseIntEnv(env.KULO_MAX_WORKERS ?? env.KULO_NORMAL_SLOTS, 3, 1),
+    maxConcurrentWorkers: Math.min(
+      MAX_CONCURRENT_WORKERS,
+      Math.max(1, overrides.maxConcurrentWorkers ?? overrides.normalSlots ?? parseIntEnv(env.KULO_MAX_WORKERS ?? env.KULO_NORMAL_SLOTS, DEFAULT_MAX_CONCURRENT_WORKERS, 1)),
+    ),
     maxSubagentsPerTicket: Math.min(8, Math.max(1, overrides.maxSubagentsPerTicket ?? parseIntEnv(env.KULO_MAX_SUBAGENTS_PER_TICKET, 4, 1))),
     watchdogMinutes: overrides.watchdogMinutes ?? parseIntEnv(env.KULO_WATCHDOG_MINUTES, 5, 0),
     inlineDispatchWaitMs: Math.min(15_000, Math.max(0, overrides.inlineDispatchWaitMs ?? parseIntEnv(env.KULO_INLINE_DISPATCH_WAIT_MS, 10_000, 0))),

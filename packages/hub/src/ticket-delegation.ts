@@ -31,7 +31,7 @@ async function ownerKey(tx: ReadTx, t: Ticket) {
   });
 }
 
-export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerprint: string, selected?: P.TopicAssistant, relayEffort?: P.ThinkingEffort) {
+export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerprint: string, selected?: P.TopicAssistant, relayEffort?: P.ThinkingEffort, freshOwnerSession = false) {
   const [st, cfg] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc)]);
   const cid = t.originConversationId!;
   const current = await resolveConversationAssistant(tx, cid);
@@ -43,7 +43,9 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
     || (current.mainBrain.clientId && mb.clientId !== current.mainBrain.clientId))) {
     throw new KuloHttpError(409, "topic_assistant_changed", "原话题的负责人已改变，无法继续派单。");
   }
-  const binding = await getMainBrainBinding(tx, cid, a);
+  // The new ACP session is persisted only after this turn finishes. During
+  // dispatch the last committed binding may still identify a retired session.
+  const binding = selected?.mainBrain && freshOwnerSession ? undefined : await getMainBrainBinding(tx, cid, a);
   const clientId = mb?.clientId ?? binding?.clientId;
   const c = clientId && cfg.externalClients?.[clientId] || undefined;
   if (selected && mb?.clientId && (!c || !P.verifiedChatModel(c, mb))) {

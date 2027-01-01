@@ -32,6 +32,7 @@ import { workspaceAssignmentRules } from "./workspace-assignment.js";
 import { workspaceTopic } from "./workspace-context.js";
 import { memberExecutionProfile, workspaceActor, workspaceCandidates, workspaceSelection } from "./workspace-executor.js";
 import { createWorkspaceWatchTool } from "./workspace-watch.js";
+import { groupTaskStatus, includeGroupTasks } from "./workspace-task-status.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionDecideTool, createHostActionTool, type HostActionController } from "./tools-host-action.js";
@@ -135,6 +136,7 @@ export interface OrchestratorController {
   ): Promise<P.TicketCardView>;
   closeTicket(params: CloseTicketParams, context: Context): Promise<P.TicketCardView>;
   inspectWorker(ticketId: string, context: Context, originConversationId?: number): Promise<P.WorkerInspectResult>;
+  inspectGroupTask?(ticketId: string, cid: number, context: Context): Promise<unknown | undefined>;
   respondExternalAgentPermission?(
     ticketId: string, permissionId: string, choiceId: string, runEpoch: number, context: Context,
   ): Promise<P.WorkerInspectResult>;
@@ -169,7 +171,7 @@ export interface OrchestratorController {
   handleSuperagentTool?(input: SuperagentToolInput, context: Context): Promise<Record<string, unknown>>;
 }
 
-const statusPrio = (t: P.TicketCardView) =>
+const statusPrio = (t: Pick<P.TicketCardView, "status" | "pendingWorkspaceApply">) =>
   t.status === "waiting" || t.status === "blocked" ? 0
     : t.status === "running" || t.status === "pausing" ? 1
       : t.status === "queued" ? 2
@@ -426,21 +428,27 @@ export function createOrchestratorToolsExtension(
       const board = await ctl.getBoardSnapshot(ctx, Number(api.conversationId));
       const limit = a.limit !== undefined && Number.isFinite(a.limit)
         ? Math.max(1, Math.min(50, Math.trunc(a.limit))) : 15;
-      const filtered = a.include_closed === true
-        ? board.tickets : board.tickets.filter((t) => t.status !== "closed");
+      const rows = typeof ctl.harness?.commit === "function"
+        ? await ctl.harness.commit(tx => groupTaskStatus(tx, Number(api.conversationId)), ctx) : undefined;
+      const all = includeGroupTasks(board.tickets, rows);
+      const filtered = a.include_closed === true ? all : all.filter((t) => t.status !== "closed");
       const ordered = [...filtered].sort((x, y) =>
         statusPrio(x) - statusPrio(y) || y.updatedAt - x.updatedAt || x.id.localeCompare(y.id));
-      const selected = ordered.slice(0, limit).map(compactTicket);
+      const selected = ordered.slice(0, limit).map(t => "task_id" in t ? t : compactTicket(t));
       const cid = Number(api.conversationId), taskId = Number(api.taskId);
       const work = Number.isSafeInteger(cid) && cid > 0 && Number.isSafeInteger(taskId) && taskId > 0
         ? await ctl.getMemberWork?.(cid, taskId, ctx) : undefined;
+      const addTools = rows?.length ? await resolveDeferredAddTools(api, ctx, ["kulo_inspect"]) : [];
       return H.jsonToolResult({
         ...(work && { member_work: work.slice(0, limit) }),
         tickets: selected, total_tickets: filtered.length, truncated: ordered.length > selected.length,
         slots: board.slots, envs: board.envs.map(compactEnv),
         current_time: new Date(api.now()).toISOString(),
         time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      }, { details: work?.some(row => isRecord(row) && row.review) ? { privateContext: true } : undefined });
+      }, compact({
+        details: work?.some(row => isRecord(row) && row.review) ? { privateContext: true } : undefined,
+        control: addTools.length ? { addTools } : undefined,
+      }));
     },
   });
 
@@ -449,7 +457,12 @@ export function createOrchestratorToolsExtension(
     description:
       "Inspect live task status upon [KULO_WORKER_WATCHDOG] or when asked what is running. For assignment history use kulo_status. 关键词：查看工单详情 运行进度 检查工单",
     parameters: toolObj({ ticket_id: reqStr("Ticket ID.") }),
-    execute: async (a, api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx, Number(api.conversationId))),
+    execute: async (a, api, ctx) => {
+      const cid = Number(api.conversationId);
+      const group = typeof ctl.harness?.commit === "function"
+        ? (await ctl.harness.commit(tx => groupTaskStatus(tx, cid, a.ticket_id), ctx))?.[0] : undefined;
+      return pretty((group && await ctl.inspectGroupTask?.(a.ticket_id, cid, ctx)) ?? group ?? await ctl.inspectWorker(a.ticket_id, ctx, cid));
+    },
   });
 
   const externalPermissionTool = defMain(

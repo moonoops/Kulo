@@ -120,7 +120,7 @@ export class MainBrainAcpRunner {
       markAssetPublished: () => { if (!expired()) a.assetPublished = true; },
       ...(a.scopedTools?.includes("kulo_evolve") && observationAccess(this.#d.harness, a, expired)),
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
-      batchForeground: a.batchForeground, enabledTools: a.enabledTools, kuloWebFetchOnly: a.kuloWebFetchOnly,
+      freshOwnerSession: !a.resumedSessionId, batchForeground: a.batchForeground, enabledTools: a.enabledTools, kuloWebFetchOnly: a.kuloWebFetchOnly,
       output: a.output, envId: a.envId, source: a.source, sourceDeviceId: a.source?.deviceId ?? a.sourceDeviceId,
       androidCalls: a.androidCalls ??= new Map(), supportsImages: a.capabilityHints?.imageInput !== false,
       markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },

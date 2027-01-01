@@ -533,7 +533,7 @@ export function extractAbsolutePaths(text: string, api: typeof path.posix | type
 }
 
 export interface ModelOriginTurn { conversationId: number; inputEntryIds: readonly number[]; }
-export type DispatchTicketInput = DispatchTicketParams & { checkpointParentRequestId?: string; ownerAssistant?: P.TopicAssistant; originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
+export type DispatchTicketInput = DispatchTicketParams & { checkpointParentRequestId?: string; ownerAssistant?: P.TopicAssistant; freshOwnerSession?: boolean; originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
 export const hasModelDispatchOrigin = (p: Pick<DispatchTicketInput, "originToolTaskId" | "originTurn">) =>
   p.originToolTaskId !== undefined || p.originTurn !== undefined;
 export const isModelDispatch = (p: Pick<DispatchTicketInput, "parentTicketId" | "originToolTaskId" | "originTurn">) =>

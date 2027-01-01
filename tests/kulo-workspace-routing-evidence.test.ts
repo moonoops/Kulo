@@ -183,7 +183,7 @@ describe("group routing evidence before recipient selection", () => {
     const status = await f.evidence(trigger, { op: "status" });
     expect(status).toMatchObject({ work: [
       { ref: ref(request), memberId: f.a.id, request: "准备预算", status: "blocked" },
-      { ref: ref(pending), memberId: f.a.id, request: "待排队处理", status: "accepted" },
+      { ref: ref(pending), memberId: f.a.id, request: "待排队处理", status: "queued" },
       { ref: ref(other), memberId: f.b.id, request: "检查排期", status: "running" },
     ] });
     expect(await f.evidence(trigger, { op: "status", ref: ref(request) })).toMatchObject({ work: [{ ref: ref(request) }] });

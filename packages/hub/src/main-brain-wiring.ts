@@ -22,6 +22,9 @@ import { resolveGoalInContinuityDoc, WorkContinuityDoc } from "./work-continuity
 import { transferWorkAuthorityInTx } from "./work-handoff.js";
 import { BACKGROUND_TASK_HINT, enrichInspectResult, sumTicket } from "./ticket-inspection.js";
 import { memberWorkStatus } from "./workspace-work-status.js";
+import {
+  canKuloSuperviseGroupTicketInTx, groupTaskStatus, includeGroupTasks, isDisallowedAutoCrossConvInput, type GroupTaskStatus,
+} from "./workspace-task-status.js";
 import { workspaceWatchInTx } from "./workspace-watch.js";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
@@ -79,7 +82,9 @@ export interface MainBrainMcpDispatchDeps {
   dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context, fitsInline?: (result: DispatchTicketModelOutcome) => boolean): Promise<DispatchTicketModelOutcome>;
   stopTicket(id: string, reason: string | undefined, ctx?: Context, origin?: StopTicketOrigin): Promise<TicketCardView>;
   listTickets(convId: number, taskId?: string, assistant?: MainBrainAuthorizedTurn["assistant"]): Promise<unknown>;
-  assertTaskAccess?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<void>;
+  groupTasks?(turn: MainBrainAuthorizedTurn, taskId?: string): Promise<GroupTaskStatus[] | undefined>;
+  inspectGroupTask?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<unknown | undefined>;
+  assertTaskAccess?(turn: MainBrainAuthorizedTurn, taskId: string, action?: string): Promise<void>;
   transferTaskAuthority?(turn: MainBrainAuthorizedTurn, input: { taskId: string; targetAgentId: string; mode: WorkTransferMode }): Promise<WorkAuthorityGrant>;
   prepareControlledTaskMutation?(
     turn: MainBrainAuthorizedTurn, taskId: string, action?: "steer" | "stop",
@@ -90,7 +95,7 @@ export interface MainBrainMcpDispatchDeps {
     input: { commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId: number; originTurn?: ModelOriginTurn },
     source: { conversationId: number; callId: string }, ctx?: Context,
   ): Promise<unknown>;
-  steerTicket?(params: SteerTicketParams & { originTurn?: ModelOriginTurn; expectedControl?: TicketControlCasSnapshot }, ctx?: Context): Promise<TicketCardView>;
+  steerTicket?(params: SteerTicketParams & { originTurn?: ModelOriginTurn; assistant?: MainBrainAuthorizedTurn["assistant"]; expectedControl?: TicketControlCasSnapshot }, ctx?: Context): Promise<TicketCardView>;
   handleExternalAgentPermission?(
     input: { ticketId: string; permissionId: string; choiceId?: string; runEpoch: number; mode: "decide" | "ask_user"; reason?: string },
     source: { conversationId: number; callId: string }, ctx?: Context,
@@ -301,7 +306,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           contextEntryIds, taskKind, workspaceMode, inlineWaitMs,
           attachmentIds: atts?.length ? atts : undefined, executeAt, repeatEverySeconds,
           preferenceIds: optStrArr(a.preference_ids, "preference_ids", 16, 128),
-          originConversationId: turn.conversationId, originTurn, ownerAssistant: turn.assistant,
+          originConversationId: turn.conversationId, originTurn, ownerAssistant: turn.assistant, freshOwnerSession: turn.freshOwnerSession,
         }), BACKGROUND_CONTEXT, fitsInline);
         const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
           && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
@@ -346,6 +351,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (a.action === "status") {
           const id = optText(a.task_id, "任务", 120);
           const list = await (turn.assistant ? deps.listTickets(turn.conversationId, id, turn.assistant) : deps.listTickets(turn.conversationId, id));
+          if (turn.topicId !== "root" && isRecord(list) && Array.isArray(list.tickets)) {
+            const rows = await deps.groupTasks?.(turn, id);
+            if (!rows?.length) return list;
+            await turn.assertScope?.();
+            return compact({ ...list, message: undefined, tickets: includeGroupTasks(list.tickets, rows) });
+          }
           const work = turn.topicId === "root" && !turn.detached && !turn.relayRequestId ? await deps.getMemberWork?.(turn, id) : undefined;
           if (!work || !isRecord(list)) return list;
           if (work.some(row => isRecord(row) && row.review)) turn.markPrivateHealth();
@@ -356,7 +367,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           && (typeof a.task_id !== "string" || !a.task_id.trim())) {
           badArg("未执行。请传入原回执中的 task_id，缺失时用 kulo_tasks(action='status') 查询，勿重新派单。");
         }
-        if (a.task_id !== undefined) await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
+        if (a.action === "inspect" && turn.topicId !== "root") {
+          const id = reqText(a.task_id, "任务", 120);
+          const group = await deps.inspectGroupTask?.(turn, id) ?? (await deps.groupTasks?.(turn, id))?.[0];
+          if (group) { await turn.assertScope?.(); return group; }
+        }
+        if (a.task_id !== undefined) await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120), typeof a.action === "string" ? a.action : undefined);
         if (a.action === "environment") {
           if (!deps.getEnvironment) fail("main_brain_tool_unavailable", "实时环境查询暂不可用。");
           if (Object.keys(a).length !== 1) badArg("environment 仅用于当前回合。");
@@ -403,6 +419,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
               interrupt: optBool(a.interrupt, "interrupt"), reviewRequestId: review ? turn.relayRequestId : undefined,
               originConversationId: turn.conversationId,
               originTurn,
+              assistant: turn.assistant,
               expectedControl: prep?.expectedControl,
             }), BACKGROUND_CONTEXT),
           };
@@ -412,7 +429,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           const prep = await deps.prepareControlledTaskMutation?.(turn, id, "stop");
           return {
             ticket: await deps.stopTicket(id, reason, BACKGROUND_CONTEXT, compact({
-              conversationId: turn.conversationId, originTurn, expectedControl: prep?.expectedControl,
+              conversationId: turn.conversationId, originTurn, assistant: turn.assistant, expectedControl: prep?.expectedControl,
             })),
           };
         }
@@ -542,8 +559,9 @@ export function createMainBrainWiring(d: {
   tickets: {
     dispatch: Pick<TicketDispatchService, "dispatchTicketForModel">;
     stop: Pick<TicketControlService, "stopTicket">;
-    steer?: (params: SteerTicketParams & { originTurn?: ModelOriginTurn; expectedControl?: TicketControlCasSnapshot }, ctx?: Context) => Promise<TicketCardView>;
+    steer?: (params: SteerTicketParams & { originTurn?: ModelOriginTurn; assistant?: MainBrainAuthorizedTurn["assistant"]; expectedControl?: TicketControlCasSnapshot }, ctx?: Context) => Promise<TicketCardView>;
     inspect?: (convId: number, taskId: string, ctx?: Context) => Promise<unknown>;
+    inspectGroupTask?: (taskId: string, convId: number, ctx?: Context, assistant?: MainBrainAuthorizedTurn["assistant"]) => Promise<unknown | undefined>;
     inspectStagedDiff?: NonNullable<MainBrainMcpDispatchDeps["inspectStagedDiff"]>;
     applyStagedChanges?: NonNullable<MainBrainMcpDispatchDeps["applyStagedChanges"]>;
     handleExternalPermission?: NonNullable<MainBrainMcpDispatchDeps["handleExternalAgentPermission"]>;
@@ -662,6 +680,16 @@ export function createMainBrainWiring(d: {
     stopTicket: (id, r, ctx, o) => d.tickets.stop.stopTicket(id, r, ctx, o),
     steerTicket: d.tickets.steer,
     inspectWorker: d.tickets.inspect,
+    groupTasks: async (turn, id) => {
+      if (turn.detached || turn.relayRequestId && !turn.relayRequestId.startsWith("kulo:watchdog:")) return;
+      return d.harness.commit(tx => groupTaskStatus(tx, turn.conversationId, id, turn.assistant), BACKGROUND_CONTEXT);
+    },
+    inspectGroupTask: async (turn, id) => {
+      if (!d.tickets.inspectGroupTask || turn.detached || turn.relayRequestId && !turn.relayRequestId.startsWith("kulo:watchdog:")) return;
+      const row = (await d.harness.commit(tx => groupTaskStatus(tx, turn.conversationId, id, turn.assistant), BACKGROUND_CONTEXT))?.[0];
+      if (!row) return;
+      return d.tickets.inspectGroupTask(id, turn.conversationId, BACKGROUND_CONTEXT, turn.assistant);
+    },
     inspectStagedDiff: d.tickets.inspectStagedDiff,
     applyStagedChanges: d.tickets.applyStagedChanges,
     handleExternalAgentPermission: d.tickets.handleExternalPermission,
@@ -678,9 +706,13 @@ export function createMainBrainWiring(d: {
       return d.evolve!(cid, source, input, signal);
     }),
     capabilities: d.capabilities,
-    assertTaskAccess: async (turn, id) => {
+    assertTaskAccess: async (turn, id, action) => {
+      const canGroupSupervise = (action === "steer" || action === "stop") && !turn.detached
+        && (!turn.relayRequestId || turn.relayRequestId.startsWith("kulo:watchdog:"));
       const ok = await d.harness.commit(async tx =>
-        (await visibleAssistantTickets(tx, turn.conversationId, id, turn.assistant)).length > 0, BACKGROUND_CONTEXT);
+        (await visibleAssistantTickets(tx, turn.conversationId, id, turn.assistant)).length > 0
+        || (canGroupSupervise && Boolean(await canKuloSuperviseGroupTicketInTx(tx, turn.conversationId, id, turn.assistant, { requireControllable: true }))),
+      BACKGROUND_CONTEXT);
       if (!ok) fail("ticket_scope_denied", "这项任务不属于当前负责人，或权限已变化。");
     },
     transferTaskAuthority: async (turn, { taskId, targetAgentId, mode }) => {
@@ -719,15 +751,18 @@ export function createMainBrainWiring(d: {
       }, BACKGROUND_CONTEXT);
     },
     prepareControlledTaskMutation: async (turn, id, action) => d.harness.commit(async tx => {
-      if (action === "stop") await assertTicketStopAuthorityInTx(tx, id, turn.conversationId);
-      else await assertTicketOperationInTx(tx, id, turn.conversationId);
+      const allowGroupSuperagent = Boolean(await canKuloSuperviseGroupTicketInTx(tx, turn.conversationId, id, turn.assistant, { requireControllable: true }));
+      if (action === "stop") await assertTicketStopAuthorityInTx(tx, id, turn.conversationId, undefined, { allowGroupSuperagent });
+      else await assertTicketOperationInTx(tx, id, turn.conversationId, undefined, { allowGroupSuperagent });
       const st = await tx.doc(KuloStateDoc);
       const tk = st.tickets[id]!;
       const crossConversationOwner = tk.originConversationId !== turn.conversationId;
       if (crossConversationOwner) {
+        const allowGroupWatchdog = action === "steer" && allowGroupSuperagent;
         for (const eid of turn.inputEntryIds) {
           const e = await tx.entry(eid as EntryId);
-          if (e && (WorkerRecoveryEntry.is(e) || isAutomaticSystemInputEntry(e) || isLegacyAutonomousUserEntry(e))) {
+          if (isDisallowedAutoCrossConvInput(e, id, allowGroupWatchdog)) {
+            if (action === "stop") fail("automatic_stop_denied", "后台巡检和回报不能代替用户停止任务。请纠偏，或让 Worker 汇报实际阻塞与所需权限。");
             fail("workspace_scope_denied", "自动后台回合无权跨会话控制移交任务。");
           }
         }
