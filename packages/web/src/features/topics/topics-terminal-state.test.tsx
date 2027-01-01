@@ -39,9 +39,9 @@ describe("AgentProfileCard, AgentTerminal, and layout CSS", () => {
           } })]} entries={[]} live={live({ busy: true })}
         onAgentClick={vi.fn()} onOpenCallTopic={vi.fn()} />,
     );
-    has(view(false), ['data-state="idle"'], ['data-working="true"', "正在工作"]);
-    has(view(true), ['data-working="true"', 'aria-label="Kulo 主会话，有待处理事项，正在工作"', "在线", "kulo-topic-attention"]);
-    has(view(true, false), ["重连中"], ['data-working="true"', "正在工作"]);
+    has(view(false), ['data-state="idle"', 'data-ring="attention"'], ['data-working="true"', "正在工作"]);
+    has(view(true), ['data-ring="attention"', 'aria-label="Kulo 主会话，有待处理事项，正在工作"', "在线", "kulo-topic-attention", ">?<"]);
+    has(view(true, false), ["重连中", 'data-disconnected="true"'], ['data-working="true"', 'data-ring="', "正在工作"]);
   });
 
   it("renders identity card, offline main chat, call states, layered grid CSS", () => {
@@ -319,7 +319,7 @@ describe("updateAgentTerminal, TopicDraftStore, and topic activity", () => {
       ...task, status: "failed", recovery: { state: "recovering", attempts: 1, startedAt: 1, deadlineAt: 100 },
     };
     eq(reconcileTopicActivity({ topics, tickets: [rec], topicActivities: {}, seen: {} }).states["project-topic"],
-      { running: true, queued: false, unread: false });
+      { running: true, queued: false, unread: false, unreadCount: 0 });
     eq(topicNotifications([rec, { ...rec, id: "c", cleanupPending: true }], "project-topic"),
       { failureCount: 0, attentionCount: 1 });
 
@@ -335,7 +335,7 @@ describe("updateAgentTerminal, TopicDraftStore, and topic activity", () => {
     const replied = runRec({ "project-topic": act(14) }, base, "root");
     is(replied.states["project-topic"]?.unread, true);
     const reloaded = runRec({}, parseSeenTopicActivities(JSON.stringify(replied.seen)), "root");
-    eq(reloaded.states["project-topic"], { running: false, queued: false, unread: true });
+    eq(reloaded.states["project-topic"], { running: false, queued: false, unread: true, unreadCount: 1 });
     is(runRec({ "project-topic": act(14) }, reloaded.seen, "project-topic").states["project-topic"]?.unread, false);
 
     const proactive = makeTopic({ id: "p-1", origin: "proactive", proactiveSeq: 1 });

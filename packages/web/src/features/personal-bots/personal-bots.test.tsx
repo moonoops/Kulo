@@ -12,6 +12,7 @@ import {
   personalBotDeliveryModeLabel,
 } from "./personal-bot-catalog";
 import { PersonalBotChatView } from "./personal-bot-chat";
+import { shouldShowPersonalBotClock, resolveTrailingWorkingStatus } from "./personal-bot-delivery";
 import { AgentNavigation } from "../topics/topic-navigation";
 import { PersonalBotsModule } from "./personal-bots-settings";
 import type { PersonalBotsController } from "./use-personal-bots";
@@ -237,10 +238,57 @@ describe("Third-party Personal Agents UI", () => {
     expect(populatedChatHtml).toContain("kulo-chat-markdown");
     expect(populatedChatHtml).toContain("kulo-message-footer");
     expect(populatedChatHtml).toContain("kulo-message-action");
-    expect(populatedChatHtml).toContain("已投递，等待对方同步");
+    expect(populatedChatHtml).toContain("kulo-personal-bot-micro-status");
+    expect(populatedChatHtml).not.toContain("已投递，等待对方同步");
     expect(populatedChatHtml).toContain("转交 Kulo");
     expect(populatedChatHtml).not.toContain("kulo-personal-bot-chat-bubble");
     expect(populatedChatHtml).not.toContain("kulo-personal-bot-composer");
+
+    // Plan A quiet window: live push hides clock for first 2s; poll mode shows clock immediately; delivered/replied are silent
+    const now = 1_700_000_001_000;
+    const freshLiveMsg: P.PersonalBotMessageRecord = {
+      id: "fresh", accountId: "dots", direction: "user", text: "hi", status: "queued",
+      createdAt: now - 500, updatedAt: now - 500,
+    };
+    const slowLiveMsg: P.PersonalBotMessageRecord = {
+      ...freshLiveMsg, id: "slow", createdAt: now - 2_500, updatedAt: now - 2_500,
+    };
+    const deliveredMsg: P.PersonalBotMessageRecord = {
+      ...slowLiveMsg, id: "deliv", status: "delivered",
+    };
+    expect(shouldShowPersonalBotClock(freshLiveMsg, dotsWork, now)).toBe(false);
+    expect(shouldShowPersonalBotClock(slowLiveMsg, dotsWork, now)).toBe(true);
+    expect(shouldShowPersonalBotClock(freshLiveMsg, dotsLife, now)).toBe(true);
+    expect(shouldShowPersonalBotClock(deliveredMsg, dotsLife, now)).toBe(false);
+
+    // Working state renders Kulo's assistant wait pill rather than text under the user bubble; failed renders left error trigger
+    const workingAndFailedHtml = renderToStaticMarkup(
+      <PersonalBotChatView
+        bot={dotsWork}
+        connected
+        initialMessages={[
+          {
+            id: "f1", accountId: "dots", direction: "user", text: "失败消息",
+            status: "failed", statusDetail: "Webhook 401", createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000,
+          },
+          {
+            id: "w1", accountId: "dots", direction: "user", text: "处理中消息",
+            status: "working", createdAt: 1_700_000_010_000, updatedAt: 1_700_000_010_000,
+          },
+        ]}
+        onMarkRead={() => {}}
+        onOpenSettings={() => {}}
+        onHandOffToKulo={() => {}}
+      />,
+    );
+    expect(workingAndFailedHtml).toContain("kulo-chat-send-failure");
+    expect(workingAndFailedHtml).toContain("Webhook 401");
+    expect(workingAndFailedHtml).toContain("kulo-live-wait-pill");
+    expect(workingAndFailedHtml).toContain("处理中");
+    expect(resolveTrailingWorkingStatus([
+      { id: "u1", accountId: "dots", direction: "user", text: "x", status: "working", createdAt: 1, updatedAt: 1 },
+      { id: "b1", accountId: "dots", direction: "bot", text: "done", status: "replied", createdAt: 2, updatedAt: 2 },
+    ])).toBeUndefined();
   });
 
   it("renders disabled composer for receive-only Gemini Agent, SDK attachments for Muse, and Grok Webhook errors", () => {

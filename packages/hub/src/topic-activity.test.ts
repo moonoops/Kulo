@@ -48,7 +48,9 @@ describe("content-free topic activity", () => {
       { id: 5, role: "user", text: "private question" },
       { id: 3, role: "assistant", createdAt: 41, text: "another private reply" },
     ], { busy: true, queuedCount: 2, streamingText: "private stream", activeTools: [{ callId: "tool", name: "private-tool" }] });
-    expect(activity).toEqual({ busy: true, queuedCount: 2, lastAssistantMessageId: 4, lastAssistantMessageAt: 42 });
+    expect(activity).toEqual({
+      busy: true, queuedCount: 2, lastAssistantMessageId: 4, lastAssistantMessageAt: 42, assistantMessageAts: [41, 42],
+    });
     expect(JSON.stringify(activity)).not.toContain("private");
   });
   it("does not count user messages as new replies", () => {
@@ -74,7 +76,16 @@ describe("content-free topic activity", () => {
     }
     expect(topicActivity(steps, { ...live, busy: false })).toEqual({ busy: false, queuedCount: 1 });
     expect(topicActivity([...messages, { id: 6, role: "assistant", createdAt: 60, text: "Done" }], live))
-      .toEqual({ busy: true, queuedCount: 1, lastAssistantMessageId: 6, lastAssistantMessageAt: 60 });
+      .toEqual({ busy: true, queuedCount: 1, lastAssistantMessageId: 6, lastAssistantMessageAt: 60, assistantMessageAts: [10, 60] });
+  });
+  it("caps recent assistant reply timestamps at 100 in ascending order", () => {
+    const many: ChatDisplayItem[] = Array.from({ length: 120 }, (_, i) => ({
+      id: i + 1, role: "assistant" as const, createdAt: 1000 + (120 - i), text: `m${i}`,
+    }));
+    const activity = topicActivity(many, { busy: false, queuedCount: 0, activeTools: [] });
+    expect(activity.assistantMessageAts).toHaveLength(100);
+    expect(activity.assistantMessageAts?.[0]).toBe(1021);
+    expect(activity.assistantMessageAts?.at(-1)).toBe(1120);
   });
   it("still announces content-only replies and visible progress alongside tool calls", () => {
     const replies: ChatDisplayItem[] = [

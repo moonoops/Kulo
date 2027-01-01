@@ -8,6 +8,7 @@ import { KuloIcon } from "../../kulo-icon";
 import type { KuloIconName } from "../../kulo-icons";
 import { KuloThinkingIndicator } from "../chat/thinking-indicator";
 import { localizeNeutralHealthSummary } from "../notifications/session-notification-format";
+import { resolveSidebarNotice, SidebarStatusBadge } from "./sidebar-status";
 import { focusEl, raf, type TopicActivityState } from "./use-topic-activity";
 
 export { focusEl, raf };
@@ -54,7 +55,8 @@ const areTopicRowPropsEqual = (a: TopicRowProps, b: TopicRowProps) =>
   a.topic === b.topic && a.selected === b.selected && a.attentionCount === b.attentionCount && (a.failureCount ?? 0) === (b.failureCount ?? 0)
   && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
   && (a.activity === b.activity || (!!a.activity?.working === !!b.activity?.working && !!a.activity?.running === !!b.activity?.running
-    && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread));
+    && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread
+    && (a.activity?.unreadCount ?? 0) === (b.activity?.unreadCount ?? 0)));
 
 export const TopicRow = memo(function TopicRow({
   topic, selected, attentionCount: attn, failureCount: fail = 0, onSelect, onPatch, onRequestDelete, activity: a,
@@ -96,23 +98,28 @@ export const TopicRow = memo(function TopicRow({
     if (ok && v && v !== topic.title) onPatch({ title: v }, topic);
   };
   const st = [
-    a?.working ? t("正在工作", "Working") : a?.running ? t("正在处理", "Processing") : a?.queued ? t("排队中", "Queued") : "",
+    a?.working ? t("正在工作", "Working") : a?.running ? t("正在处理", "Processing") : "",
     fail > 0 ? t(`${fail} 项执行失败`, `${fail} failed`) : "",
     a?.unread ? t("有新进度", "New progress") : "",
     attn > 0 ? t(`${attn} 项待处理`, `${attn} need attention`) : "",
   ].filter(Boolean).join("，");
-  const nt = fail > 0 ? "failed" : attn > 0 ? "attention" : a?.unread ? "unread" : undefined;
+  const badge = resolveSidebarNotice({
+    failed: fail > 0,
+    attention: attn > 0,
+    unread: a?.unread,
+    unreadCount: a?.unreadCount,
+  });
+  const nt = badge?.kind;
   const hasWorkRing = !!(a?.working && portrait);
-  const execution = a?.working || a?.running ? <KuloThinkingIndicator size="compact" decorative /> : a?.queued ? icon("schedule", 12) : null;
+  const execution = !hasWorkRing && (a?.working || a?.running) ? <KuloThinkingIndicator size="compact" decorative /> : null;
+  const hasRightState = !!(badge || execution);
   const archIc: KuloIconName = topic.archived ? "unarchive" : "archive";
   const acts: Record<string, () => void> = {
     settings: () => onEdit?.(), addItem: () => onAddItem?.(),
     rename: () => setRen(true), pin: () => onPatch({ pinned: !topic.pinned }, topic),
     archive: () => onPatch({ archived: !topic.archived }, topic), delete: () => onRequestDelete(topic),
   };
-  const notice = nt === "failed" ? icon("error", 12, "kulo-topic-failure")
-    : nt === "attention" ? <span className="kulo-topic-attention">{attn > 9 ? "9+" : attn}</span>
-    : nt === "unread" ? <span className="kulo-topic-unread" /> : null;
+  const notice = <SidebarStatusBadge notice={badge} />;
   const menu = (
     <Dropdown isOpen={open} onOpenChange={setOpen}>
       <Button isIconOnly size="sm" variant="ghost" aria-label={mLbl} className="kulo-topic-action kulo-topic-actions">{icon("more")}</Button>
@@ -148,10 +155,10 @@ export const TopicRow = memo(function TopicRow({
     <>
       <Button ref={selRef} variant="ghost" className="kulo-topic-select" aria-label={ttl} aria-describedby={st ? statusId : undefined}
         aria-current={selected ? "page" : undefined} onPress={() => onSelect(topic.id)}>
-        <span className="kulo-topic-label">{portrait}<span className="min-w-0 truncate" title={ttl}>{ttl}</span>{topic.pinned && icon("pin", 12, "kulo-topic-pinned shrink-0 text-muted")}</span>
+        <span className="kulo-topic-label">{portrait}<span className="kulo-sidebar-row-name min-w-0 truncate" title={ttl}>{ttl}</span>{topic.pinned && icon("pin", 12, "kulo-topic-pinned shrink-0 text-muted")}</span>
         <span id={st ? statusId : undefined} role={st ? "img" : undefined} aria-label={st || undefined} title={st || undefined} aria-hidden={!st || undefined}
-          className={hasWorkRing && !nt ? "sr-only" : "kulo-topic-state"}>
-          <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">{!hasWorkRing && execution}</span>
+          className={hasRightState ? "kulo-topic-state" : "sr-only"}>
+          <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">{execution}</span>
           <span className="kulo-topic-state-slot" data-state-slot="notice" data-notice={nt} aria-hidden="true">{notice}</span>
         </span>
       </Button>
@@ -166,6 +173,7 @@ export const TopicRow = memo(function TopicRow({
     <div data-topic-id={topic.id} data-selected={selected || undefined} data-renaming={ren || undefined}
       data-tree={control ? topic.collaboration?.kind ?? "topic" : undefined} data-done={topic.collaboration?.done || undefined}
       data-menu-open={open || undefined} data-pinned={topic.pinned || undefined} data-action-count={topic.master ? 2 : 3}
+      data-has-status={hasRightState ? "true" : undefined} data-unread={nt === "unread" ? "true" : undefined}
       className="kulo-navigation-row kulo-topic-row"
       onDoubleClick={(e) => { if (!ren && e.target instanceof Element && e.target.closest(".kulo-topic-select")) setRen(true); }}
       onContextMenu={(e) => {

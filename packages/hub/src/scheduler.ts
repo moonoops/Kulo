@@ -16,6 +16,7 @@ import * as ES from "./scheduler-external-settle.js";
 import {
   isWorkerRelayCommitted, matchesWorkerRelayRun, resolveWorkerRelayOrigin, workerRelayKey,
 } from "./scheduler-relay.js";
+import { resolveKuloFallbackRelayInTx } from "./worker-relay-fallback.js";
 import { deliverWorkerRelay, openWorkerRelayWindow, type WorkerReportDelivery } from "./scheduler-report.js";
 import * as S from "./state.js";
 import { settlePendingSubagentsInTx } from "./ticket-subagent-compat.js";
@@ -336,8 +337,14 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         const waitingForMembers = shouldParkForMembers(snap!, pending);
+        const willParkBlocked = !pending.waiting && (
+          pending.latestReport?.state === "blocked"
+          || (!pending.latestReport && !cp.unansweredReason)
+          || (pending.latestReport?.state === "ready" && Boolean(incompleteAssignment(snap!, pending)))
+        );
         const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } }
-          : waitingForMembers ? { ...pending, waiting: { reason: "members" as const, since: rt.now() } } : pending;
+          : waitingForMembers ? { ...pending, waiting: { reason: "members" as const, since: rt.now() } }
+          : willParkBlocked ? { ...pending, waiting: { reason: "coordinator" as const, since: rt.now() } } : pending;
         const cleanup = prior ? undefined : await deps.prepareTicketRelease?.(relTarget, ctx);
         let builtInDiff: P.StagedWorkspaceDiffSummary | undefined;
         let diffError: string | undefined;
@@ -526,6 +533,9 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           }
           S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
           const ownerKey = await resolveWorkerRelayOrigin(tx, pending);
+          const fallbackTarget = !ownerKey
+            ? await resolveKuloFallbackRelayInTx(tx, pending, { matchesRun: matchesWorkerRelayRun, relayKey: workerRelayKey })
+            : undefined;
           const isEvidenceReadable = typeof deps.uploads?.getUpload === "function"
             ? (assetId: string) => Boolean(deps.uploads.getUpload(assetId))
             : undefined;
@@ -542,7 +552,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           t.verification = evaluateWorkVerification({
             ticket: t,
             report: finalReport,
-            authorizationCurrent: Boolean(ownerKey && t.originConversationId),
+            authorizationCurrent: Boolean((ownerKey || fallbackTarget) && t.originConversationId),
             hasPendingWorkspaceApply: S.hasPendingWorkspaceApply(t),
             fileDeliveryFailed: hasFileDeliveryFail,
             diffError,
@@ -550,10 +560,10 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             readEvidenceText,
             now,
           });
-          if (ownerKey && t.originConversationId) {
+          if ((ownerKey || fallbackTarget) && t.originConversationId) {
             const mapped = st.conversationToTopic?.[String(t.originConversationId)];
             if (!t.originTopicId && mapped) t.originTopicId = mapped;
-            if (!prior || !t.relayOwnerKey) t.relayOwnerKey = ownerKey;
+            if (ownerKey && (!prior || !t.relayOwnerKey)) t.relayOwnerKey = ownerKey;
             bindArtifactPreviews(t, deps.uploads);
           }
           if (internal || isInternalAssignment(t)) {
@@ -563,7 +573,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             return COMPLETED;
           }
           let key = workerRelayKey(t);
-          if (!ownerKey || !t.originConversationId || (prior && prior.key !== key)) {
+          if ((!ownerKey && !fallbackTarget) || !t.originConversationId || (prior && prior.key !== key)) {
             t.finalRelay = { runEpoch, taskId, key, state: "withheld" };
             delete t.finalRelayPending;
             if (t.deliveryClaim === "inline_waiting") t.deliveryClaim = "escalated";
@@ -572,7 +582,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             return COMPLETED;
           }
           if (finalReport.state === "ready") resolveSupersededTickets(st, t, now);
-          if (t.externalExecution && finalReport.state === "failed" && deps.recoveryTask) {
+          if (ownerKey && t.externalExecution && finalReport.state === "failed" && deps.recoveryTask) {
             if (t.autoRecoverySuppressed) {
               S.transitionTicketStatus(t, "closed", now);
               t.closure = { kind: "obsolete", reason: "已忽略此前问题的自动恢复", at: now };
@@ -601,7 +611,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           }
           t.finalRelayPending = true;
           t.finalRelay = { runEpoch, taskId, key, state: "pending" };
-          openWorkerRelayWindow(st, t, now, searchEvidence);
+          if (ownerKey) openWorkerRelayWindow(st, t, now, searchEvidence);
           const activeDiff = S.hasPendingWorkspaceApply(t) ? (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff) : undefined;
           relay = compact({
             key, title: String(t.title), role: String(t.role), boardId: t.boardId, reviewTicketId: t.reviewTicketId,

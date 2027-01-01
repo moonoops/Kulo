@@ -479,13 +479,24 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
       text: "帮我查一下 X 上今天的 AI 热榜",
     });
 
-    // Push success records lastPushAt and keeps lastPushError absent
+    // Push success records lastPushAt, clears lastPushError, and transitions message queued -> delivered
     const snapOk = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
       bots: Array<{ accountId: string; lastPushAt?: number; lastPushError?: string }>;
     };
     const grokOk = snapOk.bots.find((b) => b.accountId === "grok-bot")!;
     expect(grokOk.lastPushAt).toBeGreaterThan(0);
     expect(grokOk.lastPushError).toBeUndefined();
+
+    const deliveredDeadline = Date.now() + 2_000;
+    let deliveredStatus = "";
+    while (Date.now() < deliveredDeadline && deliveredStatus !== "delivered") {
+      const checkMsgs = (await (await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, { headers: ownerHeaders })).json()) as {
+        messages: Array<{ id: string; status: string }>;
+      };
+      deliveredStatus = checkMsgs.messages.find((m) => m.id === userMsg.id)?.status ?? "";
+      if (deliveredStatus !== "delivered") await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(deliveredStatus).toBe("delivered");
 
     // Grok replies immediately over MCP post_message(reply_to_task_id)
     const mcpReply = await fetch(bot.mcpUrl, {
@@ -510,7 +521,7 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
       ["bot", "replied"],
     ]);
 
-    // Webhook 401 surfaces lastPushError without retrying, and updating secret clears it
+    // Webhook 401 surfaces lastPushError & marks message failed with statusDetail; fixing secret + retrying succeeds
     webhookMode = "unauthorized";
     const attemptsBeforeFail = attempts;
     const send2 = await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, {
@@ -519,17 +530,25 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
       body: JSON.stringify({ text: "第二次测试" }),
     });
     expect(send2.status).toBe(200);
+    const { message: failedMsg } = (await send2.json()) as { message: { id: string } };
     const failDeadline = Date.now() + 3_000;
     let recordedErr: string | undefined;
-    while (Date.now() < failDeadline && !recordedErr) {
+    let failedRecord: { id: string; status: string; statusDetail?: string } | undefined;
+    while (Date.now() < failDeadline && (!recordedErr || failedRecord?.status !== "failed")) {
       await new Promise((r) => setTimeout(r, 25));
       const snapFail = (await (await fetch(`${base}/api/remote-agents/bots`, { headers: ownerHeaders })).json()) as {
         bots: Array<{ accountId: string; lastPushError?: string }>;
       };
       recordedErr = snapFail.bots.find((b) => b.accountId === "grok-bot")?.lastPushError;
+      const msgsFail = (await (await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, { headers: ownerHeaders })).json()) as {
+        messages: Array<{ id: string; status: string; statusDetail?: string }>;
+      };
+      failedRecord = msgsFail.messages.find((m) => m.id === failedMsg.id);
     }
     expect(attempts).toBe(attemptsBeforeFail + 1);
     expect(recordedErr).toContain("HTTP 401");
+    expect(failedRecord).toMatchObject({ id: failedMsg.id, status: "failed" });
+    expect(failedRecord?.statusDetail).toContain("HTTP 401");
 
     const fixSecret = await fetch(`${base}/api/remote-agents/bots/grok-bot`, {
       method: "PATCH",
@@ -538,6 +557,25 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     });
     expect(fixSecret.status).toBe(200);
     expect(((await fixSecret.json()) as { lastPushError?: string }).lastPushError).toBeUndefined();
+
+    // Retrying the failed message after webhook recovery reuses the message row and transitions to delivered
+    webhookMode = "ok";
+    const retryRes = await fetch(`${base}/api/remote-agents/bots/grok-bot/messages/${failedMsg.id}/retry`, {
+      method: "POST",
+      headers: ownerHeaders,
+    });
+    expect(retryRes.status).toBe(200);
+    const retryDeadline = Date.now() + 3_000;
+    let retriedStatus = "";
+    while (Date.now() < retryDeadline && retriedStatus !== "delivered") {
+      await new Promise((r) => setTimeout(r, 25));
+      const msgsRetry = (await (await fetch(`${base}/api/remote-agents/bots/grok-bot/messages`, { headers: ownerHeaders })).json()) as {
+        messages: Array<{ id: string; status: string; statusDetail?: string }>;
+      };
+      const found = msgsRetry.messages.find((m) => m.id === failedMsg.id);
+      retriedStatus = found?.status ?? "";
+    }
+    expect(retriedStatus).toBe("delivered");
 
     // Grok Bot official Cursor/Automations Webhook (`Authorization: Bearer <key>`):
     // works both when pasting raw Key (`crsr_...`) and when pasting the full Header (`Authorization: Bearer crsr_...`)
@@ -909,12 +947,33 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     expect(clearHook.status).toBe(200);
     expect(await clearHook.json()).toMatchObject({ hasWebhook: false, deliveryMode: "poll" });
 
-    // 4. Idempotent inbox: tools/list includes ack_messages & wait_for_message; ack_messages clears prior queued messages
+    // 4. Live-pushed messages (MCP Events & Webhook) auto-settled to delivered; poll-mode messages stay queued until ack_messages
+    const settleDeadline = Date.now() + 2_000;
+    let dotsMsgs: Array<{ id: string; status: string }> = [];
+    while (Date.now() < settleDeadline) {
+      const res = (await (await fetch(`${base}/api/remote-agents/bots/dots/messages`, { headers: ownerHeaders })).json()) as {
+        messages: Array<{ id: string; status: string }>;
+      };
+      dotsMsgs = res.messages;
+      if (dotsMsgs.find((m) => m.id === msg1.id)?.status === "delivered" && dotsMsgs.find((m) => m.id === msg2.id)?.status === "delivered") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(dotsMsgs.find((m) => m.id === msg1.id)?.status).toBe("delivered");
+    expect(dotsMsgs.find((m) => m.id === msg2.id)?.status).toBe("delivered");
+
     const toolsRes = await mcpCall("tools/list");
     const toolNames = ((toolsRes.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name);
     expect(toolNames).toEqual(expect.arrayContaining(["ack_messages", "wait_for_message"]));
 
-    const ackRes = await mcpCall("tools/call", { name: "ack_messages", arguments: { message_ids: [msg1.id, msg2.id] } });
+    // Send 2 poll-mode messages -> stay queued until explicitly acknowledged via ack_messages
+    const pollMsg1 = ((await (await fetch(`${base}/api/remote-agents/bots/dots/messages`, {
+      method: "POST", headers: ownerHeaders, body: JSON.stringify({ text: "轮询消息 1" }),
+    })).json()) as { message: { id: string } }).message;
+    const pollMsg2 = ((await (await fetch(`${base}/api/remote-agents/bots/dots/messages`, {
+      method: "POST", headers: ownerHeaders, body: JSON.stringify({ text: "轮询消息 2" }),
+    })).json()) as { message: { id: string } }).message;
+
+    const ackRes = await mcpCall("tools/call", { name: "ack_messages", arguments: { message_ids: [pollMsg1.id, pollMsg2.id] } });
     expect((ackRes.result?.structuredContent as { acknowledged?: number })?.acknowledged).toBe(2);
     const emptyPoll = await mcpCall("tools/call", { name: "poll_messages", arguments: {} });
     expect((emptyPoll.result?.structuredContent as { messages?: unknown[] })?.messages).toHaveLength(0);
@@ -1669,6 +1728,7 @@ describe("Remote Agents & Personal Bots HTTP authorization boundaries", () => {
       ["DELETE", "/api/remote-agents/bots/dots"],
       ["GET", "/api/remote-agents/bots/dots/messages"],
       ["POST", "/api/remote-agents/bots/dots/messages", { text: "Blocked" }],
+      ["POST", "/api/remote-agents/bots/dots/messages/pbm_demo/retry", {}],
       ["POST", "/api/remote-agents/bots/dots/read", {}],
       ["PUT", "/api/remote-agents/bridge/ingress", { mode: "custom_https", publicBaseUrl: base }],
     ];
@@ -1758,5 +1818,103 @@ describe("Remote Agents & Personal Bots HTTP authorization boundaries", () => {
         });
       }
     }
+  });
+
+  it("auto-converges superseded queued user messages on reply and reconciles stuck historical records", async () => {
+    const { base, ownerHeaders, hub } = await startTestHub();
+    await fetch(`${base}/api/remote-agents/bridge/ingress`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({ mode: "custom_https", publicBaseUrl: base }),
+    });
+    const connectRes = await fetch(`${base}/api/remote-agents/bots/connect`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentKind: "grok-bot", displayName: "GrokBot" }),
+    });
+    const { bot, guide } = (await connectRes.json()) as {
+      bot: { accountId: string; mcpUrl: string };
+      guide: { bearerToken?: string };
+    };
+
+    const sendText = async (text: string) => {
+      const r = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}/messages`, {
+        method: "POST", headers: ownerHeaders, body: JSON.stringify({ text }),
+      });
+      return ((await r.json()) as { message: { id: string; taskId: string } }).message;
+    };
+    const m1 = await sendText("哈喽哈喽");
+    const m2 = await sendText("哈喽哈喽");
+    const m3 = await sendText("哈喽哈喽");
+
+    // Bot replies only to m3 -> m3 becomes replied AND earlier m1/m2 auto-converge to delivered
+    const replyRes = await fetch(bot.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${guide.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "post_message", arguments: { text: "哈喽！我在。", reply_to_task_id: m3.taskId } },
+      }),
+    });
+    expect(replyRes.status).toBe(200);
+
+    const list1 = (await (await fetch(`${base}/api/remote-agents/bots/${bot.accountId}/messages`, { headers: ownerHeaders })).json()) as {
+      messages: Array<{ id: string; direction: string; status: string }>;
+    };
+    expect(list1.messages.find((m) => m.id === m1.id)?.status).toBe("delivered");
+    expect(list1.messages.find((m) => m.id === m2.id)?.status).toBe("delivered");
+    expect(list1.messages.find((m) => m.id === m3.id)?.status).toBe("replied");
+
+    // Bot replies WITHOUT reply_to_task_id -> converges pending user message too
+    const m4 = await sendText("帮我看下日程");
+    await fetch(bot.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${guide.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "post_message", arguments: { text: "好的，今天下午 2 点开会。" } },
+      }),
+    });
+    const list2 = (await (await fetch(`${base}/api/remote-agents/bots/${bot.accountId}/messages`, { headers: ownerHeaders })).json()) as {
+      messages: Array<{ id: string; status: string }>;
+    };
+    expect(list2.messages.find((m) => m.id === m4.id)?.status).toBe("delivered");
+
+    // Proactive titled briefing does NOT prematurely swallow a fresh (<15m) poll-mode user message
+    const m5 = await sendText("顺便帮我查一下航班");
+    await fetch(bot.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${guide.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "post_message", arguments: { title: "今日晨报", text: "今天天气晴。" } },
+      }),
+    });
+    const list3 = (await (await fetch(`${base}/api/remote-agents/bots/${bot.accountId}/messages`, { headers: ownerHeaders })).json()) as {
+      messages: Array<{ id: string; status: string }>;
+    };
+    expect(list3.messages.find((m) => m.id === m5.id)?.status).toBe("queued");
+
+    // Simulate legacy stuck durable state (macmini upgrade scenario): force m1/m2 back to queued before existing bot replies
+    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+    const { PersonalBotChatDoc } = await import("../packages/hub/src/remote-agents/personal-bridge-chat.js");
+    await hub.harness.commit(async (tx) => {
+      const d = await tx.doc(PersonalBotChatDoc);
+      d.messages[bot.accountId] = (d.messages[bot.accountId] ?? []).map((m) =>
+        m.id === m1.id || m.id === m2.id ? { ...m, status: "queued" as const } : m,
+      );
+    }, BACKGROUND_CONTEXT);
+    const listAfterReconcile = (await (await fetch(`${base}/api/remote-agents/bots/${bot.accountId}/messages`, { headers: ownerHeaders })).json()) as {
+      messages: Array<{ id: string; status: string }>;
+    };
+    expect(listAfterReconcile.messages.find((m) => m.id === m1.id)?.status).toBe("delivered");
+    expect(listAfterReconcile.messages.find((m) => m.id === m2.id)?.status).toBe("delivered");
+    expect(listAfterReconcile.messages.find((m) => m.id === m5.id)?.status).toBe("queued");
   });
 });

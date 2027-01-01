@@ -64,6 +64,24 @@ export function latestAssistantReply(messages: readonly ChatDisplayItem[]): Chat
   return latest;
 }
 
+export const TOPIC_ACTIVITY_MESSAGE_ATS_LIMIT = 100;
+
+export function recentAssistantMessageAts(
+  messages: readonly Pick<ChatDisplayItem, "role" | "text" | "attachments" | "parts" | "createdAt" | "delivery">[],
+  limit = TOPIC_ACTIVITY_MESSAGE_ATS_LIMIT,
+): number[] {
+  const times: number[] = [];
+  for (const item of messages) {
+    if (item.delivery || !isUserFacingAssistantMessage(item)) continue;
+    if (typeof item.createdAt === "number" && Number.isSafeInteger(item.createdAt) && item.createdAt > 0) {
+      times.push(item.createdAt);
+    }
+  }
+  if (times.length <= 1) return times;
+  times.sort((a, b) => a - b);
+  return times.length > limit ? times.slice(-limit) : times;
+}
+
 export function messagePartFallback(part: MessagePart): string {
   switch (part.type) {
     case "markdown": return part.text;

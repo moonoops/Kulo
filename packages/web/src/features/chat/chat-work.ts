@@ -48,7 +48,7 @@ export function chatWorkState(
   }
   const activity = working.size ? { ...states } : states;
   for (const id of working) {
-    const row = states[id] ?? { running: false, queued: false, unread: false };
+    const row = states[id] ?? { running: false, queued: false, unread: false, unreadCount: 0 };
     activity[id] = { ...row, working: true };
   }
   return { activity, connected, members: [...members.values()].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id)) };

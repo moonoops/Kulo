@@ -6,7 +6,7 @@ import { ConfirmDialog } from "./components/confirm-dialog";
 import { useKuloHubConnection } from "./kulo-api";
 import { useKuloAppearance } from "./kulo-appearance";
 import { useSyncChatDisplayToRoot } from "./features/chat/chat-display-preferences";
-import { AttachmentLightbox, composerPlaceholder, KuloComposer } from "./kulo-composer";
+import { AttachmentLightbox, KuloComposer, topicComposerPlaceholder } from "./kulo-composer";
 import { translate as t, useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
 import type { PendingSubmissionBackup } from "./features/chat/reliable-outbox";
@@ -22,6 +22,7 @@ import { useClusterFailover } from "./features/cluster/use-cluster-failover";
 import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
 import { personalBotDisplayName } from "./features/personal-bots/personal-bot-catalog";
 import { usePersonalBots } from "./features/personal-bots/use-personal-bots";
+import { KuloSettingsBoard, KuloSettingsRail } from "./features/shell/settings-preload";
 import { useConversationState } from "./features/shell/use-conversation-state";
 import {
   errMsg, focusRef, readStoredPref, usePreviewCommandContextValue, useTicketProjection,
@@ -46,8 +47,6 @@ import { hasSidebarVoiceCall, VoiceShareBanner } from "./features/voice/voice-ca
 import { useVoiceWorkspace, VoiceProvider } from "./features/voice/voice-context";
 
 const HomeCollections = lazy(() => import("./features/tasks/home-collections").then((m) => ({ default: m.HomeCollections })));
-const KuloSettingsBoard = lazy(() => import("./kulo-settings").then((m) => ({ default: m.KuloSettingsBoard })));
-const KuloSettingsRail = lazy(() => import("./features/settings/settings-rail").then((m) => ({ default: m.KuloSettingsRail })));
 const KuloTaskProjection = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskProjection })));
 const KuloTaskReview = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskReview })));
 const PersonalBotChatView = lazy(() => import("./features/personal-bots/personal-bot-chat").then((m) => ({ default: m.PersonalBotChatView })));
@@ -188,7 +187,7 @@ function AppShell() {
   const sharedComposer = {
     ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onSendVoice: sub.sendVoice, onOpenCall: openCallPanel,
     ...workspaceComposerSetup(s.activeTopic, workspace.value, ws.firstChat, settings, ws.openModels), onConfigureVoice: ws.openVoice,
-    onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: composerPlaceholder(),
+    onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: topicComposerPlaceholder(s.activeTopic, agentName),
   };
 
   const mounted = useRef({ search: false, sq: false, preview: false }).current;
@@ -370,12 +369,12 @@ function AppShell() {
           rightControl={settingsMode && <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={rightLbl} aria-expanded={rightExpanded} onPress={() => togglePanel("right")}><KuloIcon name="panel-right" size={20} /></Button>}
           leftContent={(
             <TopicsSidebar
-              agentName={agentName} assistantNotice={assistantNotice ?? (topicActivity.root?.unread ? "unread" : undefined)} connected={connected} deliveryScope={deliveryScope} terminalEntries={hub.terminalEntries} agentLive={hub.live}
+              agentName={agentName} assistantNotice={assistantNotice ?? (topicActivity.root?.unread ? "unread" : undefined)} assistantUnreadCount={topicActivity.root?.unreadCount} connected={connected} deliveryScope={deliveryScope} terminalEntries={hub.terminalEntries} agentLive={hub.live}
               onAgentClick={() => { setActivePersonalBotId(null); conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root"); }}
               personalBots={personalBots.enabledBots} activePersonalBotId={activePersonalBot?.accountId ?? null}
               onSelectPersonalBot={openPersonalBot} onUpdatePersonalBot={personalBots.updateBot}
               settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} onSelectSettingsPage={ws.selectPage} onSelectSettingsModule={ws.selectModule}
-              onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
+              onEnterSettings={ws.enter} onExitSettings={ws.exit} onPreloadSettings={ws.preloadSettings} onPreloadSettingsPage={ws.preloadSettingsPage} topics={s.topics} projects={projects}
               onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId} projectedTicketId={pid}
               tickets={tickets} topicActivity={work.activity} envs={envs} settings={settings} onSettingsUpdated={ws.acceptSettings}
               onSelectTopic={(id) => { setActivePersonalBotId(null); conv.openTopic(id); }}

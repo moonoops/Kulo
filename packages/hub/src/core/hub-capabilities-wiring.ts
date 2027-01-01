@@ -28,6 +28,7 @@ import { summaryAccess } from "../living-summary-history.js";
 import type { MainBrainCapabilitiesDeps, MainBrainCapabilitySource } from "../main-brain-tools.js";
 import { MediaJobError, type KuloMediaJobs } from "../media-jobs.js";
 import type { KuloPersonality } from "../personality.js";
+import { formatMcpProfileAvatarResult, inspectProfileAvatar, isProfileAvatarRef } from "../profile-avatar-inspection.js";
 import { isWorkerRelayCommitted } from "../scheduler-relay.js";
 import type { KuloSearch } from "../search.js";
 import type { KuloSkills } from "../skills.js";
@@ -45,6 +46,7 @@ import { compact, isRecord } from "./validation.js";
 
 export interface HubCapabilityAssemblyDeps {
   stateDir: string;
+  getWebDistDir?: () => string | undefined;
   harness: Harness;
   envManager: EnvManager;
   computer: HubComputerControl;
@@ -305,7 +307,9 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     const scopes = new Set([`conversation:${cid}`]);
     const tids = new Set<string>();
     for (const t of Object.values(st?.tickets ?? {})) {
-      if ((t.originConversationId ?? 1) !== cid) continue;
+      const ownerCid = t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.state === "submitted" && t.finalRelay.fallbackConversationId
+        ? t.finalRelay.fallbackConversationId : (t.originConversationId ?? 1);
+      if (ownerCid !== cid) continue;
       tids.add(t.id);
       scopes.add(`ticket:${t.id}`);
       scopes.add(`conversation:${t.workerConversationId}`);
@@ -498,6 +502,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         if (a.asset_id !== undefined && a.path !== undefined) return badArg("path 和 asset_id 只能选择一个。");
         if (a.path !== undefined) return unavail("按路径发布工作区文件需要受保护的沙箱发布通道，请提供已托管的 asset_id。");
         const assetId = reqCapStr(a.asset_id, "asset_id", 200);
+        if (isProfileAvatarRef(assetId)) return badArg("头像标识仅用于 inspect_asset 查阅，不可直接发布。");
         if (typeof d.uiCards?.publishAsset !== "function") return unavail("资产发布服务未启用。");
         const found = checkAuthorizedUpload(ctx, assetId, await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT));
         if (!found) return badArg("未找到要发布的资产。");
@@ -526,6 +531,26 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         const assetId = reqCapStr(a.asset_id, "asset_id", 200);
         const offset = a.offset === undefined ? undefined : reqCapInt(a.offset, "offset", 0, Number.MAX_SAFE_INTEGER);
         const limit = a.limit === undefined ? undefined : reqCapInt(a.limit, "limit", 1, assetReadLimit(ctx.inlineTextBytes));
+        if (isProfileAvatarRef(assetId)) {
+          const cid = requireMainChat(ctx, "仅对话可以审阅头像。");
+          await ctx.assertScope?.();
+          const scope = await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT);
+          try {
+            const presentation = d.settingsStore.get()?.presentation ?? { agentName: "Kulo", workbenchName: "Kulo's table" };
+            const res = inspectProfileAvatar({
+              target: assetId, conversationId: cid, scope, presentation, uploads: d.uploads,
+              stateDir: d.stateDir, webDistDir: d.getWebDistDir?.(),
+              offset, limit, supportsImages: ctx.supportsImages, redact: d.redact,
+            });
+            return formatMcpProfileAvatarResult(res, ctx.supportsImages);
+          } catch (err) {
+            if (err instanceof UploadError) {
+              if (err.status === 404) return { ok: false, message: err.message };
+              return err.status === 403 ? forbid(err.message) : badArg(err.message);
+            }
+            throw err;
+          }
+        }
         const inspect = (scope: TicketReviewScope, report?: P.TicketRecord) => {
           const found = checkAuthorizedUpload(ctx, assetId, scope, report);
           if (!found) return { ok: false, message: "未找到资产。" };

@@ -1,5 +1,5 @@
 /** Pure WebSocket incoming message reducer & message identity helpers for KuloHub. */
-import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection, latestAssistantReply, TARGETED_RETRY_CAPABILITY, validWorkspaceTurns } from "@kulo/protocol";
+import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection, latestAssistantReply, recentAssistantMessageAts, TARGETED_RETRY_CAPABILITY, validWorkspaceTurns } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
@@ -260,8 +260,10 @@ const WS_HANDLERS: WsHandlers = {
       const keep = !useTopic && s.topics.find((x) => x.id === selTopic && !x.deletedAt);
       const topics = keep && !m.topics.some((x) => x.id === selTopic) ? [...m.topics, keep] : m.topics;
       const reply = m.topicActivities ? undefined : latestAssistantReply(m.messages);
+      const replyAts = m.topicActivities ? undefined : recentAssistantMessageAts(m.messages);
       const topicActivities = m.topicActivities ?? { [m.activeTopicId]: {
         busy: m.live.busy, queuedCount: m.live.queuedCount, lastAssistantMessageId: reply?.id, lastAssistantMessageAt: reply?.createdAt,
+        ...(replyAts?.length ? { assistantMessageAts: replyAts } : {}),
       } };
       const identity = m.deliveryIdentity;
       const topicReadHubId = identity?.generation ? JSON.stringify([identity.hubId, identity.generation]) : identity?.hubId ?? cluster?.hubId;

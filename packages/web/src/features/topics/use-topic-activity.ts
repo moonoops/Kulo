@@ -7,10 +7,10 @@ import { conversationTaskOwner, isConversationUpdate, isTicketRunHealthStuck, ta
 import { mergeReadCursors, visibleTopicRead } from "./topic-read-cursors";
 import { useTopicReadSync } from "./use-topic-read-sync";
 
-export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean; working?: boolean }>;
+export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean; unreadCount?: number; working?: boolean }>;
 export type SeenTopicActivity = {
   assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean;
-  conversationId?: number; proactiveSeq?: number; readAt?: number; unreadAt?: number;
+  conversationId?: number; proactiveSeq?: number; readAt?: number; unreadAt?: number; seenAt?: number;
 };
 export type SeenTopicActivities = Record<string, SeenTopicActivity>;
 export type TopicNotificationCounts = { failureCount: number; attentionCount: number };
@@ -30,10 +30,25 @@ export function raf(fn: () => void) {
   const id = requestAnimationFrame(fn);
   return () => { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id); };
 }
-// Three flags give eight immutable row values. Unchanged rows keep their identity across renders.
+// Three flags give eight base immutable row values; unread counts > 1 reuse per-count frozen rows.
 const activityRows = Array.from({ length: 8 }, (_, flags) => Object.freeze({
-  running: !!(flags & 4), queued: !!(flags & 2), unread: !!(flags & 1),
+  running: !!(flags & 4), queued: !!(flags & 2), unread: !!(flags & 1), unreadCount: flags & 1 ? 1 : 0,
 }));
+
+function activityStateRow(running: boolean, queued: boolean, unread: boolean, unreadCount: number): TopicActivityState {
+  const count = unread ? Math.max(1, unreadCount) : 0;
+  if (count <= 1) return activityRows[(running ? 4 : 0) | (queued ? 2 : 0) | (unread ? 1 : 0)]!;
+  return Object.freeze({ running, queued, unread: true, unreadCount: count });
+}
+
+function fresherMessageAts(act?: readonly number[], topic?: readonly number[]): readonly number[] | undefined {
+  if (!act?.length) return topic?.length ? topic : undefined;
+  if (!topic?.length) return act;
+  const actTail = act.at(-1) ?? 0;
+  const topicTail = topic.at(-1) ?? 0;
+  if (actTail !== topicTail) return actTail > topicTail ? act : topic;
+  return act.length >= topic.length ? act : topic;
+}
 
 export function indexTopicTasks(tickets: ActivityInput["tickets"]) {
   const byTopic = new Map<string, { list: P.TicketCardView[]; tasks: Record<string, string>; running: boolean; queued: boolean }>();
@@ -90,6 +105,7 @@ export function parseSeenTopicActivities(value: string | null): SeenTopicActivit
       && (e[1].unread === undefined || typeof e[1].unread === "boolean") && (e[1].proactiveSeq === undefined || isInt(e[1].proactiveSeq))
       && (e[1].conversationId === undefined || isInt(e[1].conversationId))
       && (e[1].readAt === undefined || isInt(e[1].readAt)) && (e[1].unreadAt === undefined || isInt(e[1].unreadAt))
+      && (e[1].seenAt === undefined || isInt(e[1].seenAt))
       && isObj(e[1].tasks) && Object.values(e[1].tasks).every((s) => typeof s === "string"),
     ));
   } catch { return {}; }
@@ -143,21 +159,33 @@ export function reconcileTopicActivity(
     }
     const pSeq = b?.proactiveSeq ?? (pro !== undefined ? (b || unread ? 0 : pro) : undefined);
     const acknowledged = covered ? readAt : prev?.readAt;
+    const seenAt = read ? (replyAt || Math.max(acknowledged ?? 0, prev?.seenAt ?? 0) || undefined) : prev?.seenAt;
     const assistant = b?.assistant ?? asst;
     const settled = covered || (read && topicReadAt && replyAt) ? asst : b?.settled ?? setl;
     const unreadAt = unread && topicReadAt && messageAt ? messageAt : undefined;
     if (prev && prev.conversationId === tp.conversationId && prev.assistant === assistant && prev.settled === settled && prev.unread === unread && prev.proactiveSeq === pSeq
-      && prev.readAt === acknowledged && prev.unreadAt === unreadAt && sameTasks(prev.tasks, tracked)) {
+      && prev.readAt === acknowledged && prev.unreadAt === unreadAt && prev.seenAt === seenAt && sameTasks(prev.tasks, tracked)) {
       next[tp.id] = prev;
     } else {
       next[tp.id] = {
         conversationId: tp.conversationId, assistant, settled, tasks: b ? tracked : { ...tracked }, unread,
         ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}), ...(acknowledged !== undefined ? { readAt: acknowledged } : {}),
-        ...(unreadAt !== undefined ? { unreadAt } : {}),
+        ...(unreadAt !== undefined ? { unreadAt } : {}), ...(seenAt !== undefined ? { seenAt } : {}),
       };
     }
-    const flags = (act?.busy || group?.running ? 4 : 0) | (act?.queuedCount || group?.queued ? 2 : 0) | (unread ? 1 : 0);
-    states[tp.id] = activityRows[flags]!;
+    let unreadCount = 0;
+    if (unread) {
+      const times = fresherMessageAts(act?.assistantMessageAts, tp.assistantMessageAts);
+      const floor = Math.max(readAt ?? 0, acknowledged ?? 0, seenAt ?? 0);
+      if (times?.length) {
+        let count = 0;
+        for (let i = times.length - 1; i >= 0 && times[i]! > floor; i--) count++;
+        unreadCount = Math.max(1, count);
+      } else {
+        unreadCount = 1;
+      }
+    }
+    states[tp.id] = activityStateRow(Boolean(act?.busy || group?.running), Boolean(act?.queuedCount || group?.queued), unread, unreadCount);
   }
   // Compare the final records, not the number of rows received. Repeated IDs must settle, too.
   const ids = Object.keys(seen);
@@ -225,7 +253,7 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
   const replyId = activity?.lastAssistantMessageId;
   const measuring = !!scrollRef && !!reply && rendered?.rows !== messages;
   if (visible && !latest && row?.unread && (measuring || (replyId && replyId > (reply?.id ?? 0)))) {
-    return { states: { ...res.states, [activeTopicId]: { ...row, unread: false } }, localReadAt, deferredTopicId: activeTopicId };
+    return { states: { ...res.states, [activeTopicId]: { ...row, unread: false, unreadCount: 0 } }, localReadAt, deferredTopicId: activeTopicId };
   }
   return { states: res.states, localReadAt, deferredTopicId: undefined };
 }

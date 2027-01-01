@@ -188,7 +188,7 @@ export class MainConversationArchiveService {
           delete root.assistantRevision;
           if (assistant) root.assistant = assistant;
           else delete root.assistant;
-          delete root.lastMessagePreview; delete root.lastMessageAt; root.lastAssistantMessageAt = 0;
+          delete root.lastMessagePreview; delete root.lastMessageAt; root.lastAssistantMessageAt = 0; delete root.assistantMessageAts;
           state.topics.root = root;
           state.conversationToTopic[oldKey] = archivedTopicId;
           state.conversationToTopic[String(newConvId)] = "root";

@@ -138,10 +138,13 @@
 
 Download signed builds from [kulo.dev/downloads](https://kulo.dev/en/downloads/) or [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest):
 
-- **macOS 14+ (Apple Silicon)**: Download `Kulo-*-macOS-arm64.dmg` and drag `Kulo.app` to `Applications`. Official builds are signed with Developer ID Application (Hardened Runtime) and Apple notarized/stapled so they open directly.
-- **Linux (x64 / arm64)**: Available as `.deb`, `AppImage`, and headless `Kulo-Runtime-*.tar.gz` tarballs for servers.
-- **iPhone, iPad & Apple Watch**: Check beta enrollment on [kulo.dev/testflight](https://kulo.dev/en/testflight/). **Android 11+ (`arm64-v8a`)** APKs are published in Releases.
-- **Attach Mode**: Point the desktop app straight at an always-on `kulo host` running on a Mac mini or Linux server.
+- **macOS 14+ (Apple Silicon)**: Download `Kulo-0.3.0-darwin-arm64.dmg` and drag `Kulo.app` to `/Applications`. Official builds are signed with Developer ID Application (Hardened Runtime) and Apple notarized/stapled so they open directly. Launch standalone (starts a local Primary Hub and Execution Environment out of the box), or switch to **Attach Mode** to connect straight to an always-on `kulo host` running on a Mac mini or Linux server.
+- **Windows 10/11 (x64, preview)**: Download `Kulo-Setup-0.3.0-win32-x64.exe` (per-user NSIS installer) and run the installer.
+- **Linux (x64 / arm64)**:
+  - **Desktop `.deb`** (Debian / Ubuntu): `sudo apt install ./Kulo-0.3.0-linux-amd64.deb` (or `Kulo-0.3.0-linux-arm64.deb`), which installs the desktop app and `/usr/bin/kulo` CLI.
+  - **Headless Server Runtime**: Extract `Kulo-Runtime-0.3.0-linux-x64.tar.gz` (or `arm64.tar.gz`) and start `./Kulo-Runtime-0.3.0-linux-x64/bin/kulo-host`.
+- **Android 11+ (`arm64-v8a`)**: Download `Kulo-Android-0.3.0-release-arm64.apk` from [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) or [kulo.dev/downloads](https://kulo.dev/en/downloads/) — serves as both a mobile companion app and an optional Execution Environment under granular permission groups.
+- **iPhone, iPad & Apple Watch (iOS 17+ / iPadOS / watchOS 10+)**: Join via TestFlight at [kulo.dev/en/testflight](https://kulo.dev/en/testflight/).
 
 ### 2. Build from Source
 
@@ -159,14 +162,18 @@ node packages/cli/dist/bin.js open
 
 `open` starts the Primary Hub and local execution environment, then opens `http://localhost:7788` where you can configure models, OAuth subscriptions, external ACP clients, and connectors.
 
-### 3. Add More Computers & Optional Runtimes
+### 3. Multi-Device Pairing, Updates & Recovery
 
 ```sh
-# Pair another macOS / Linux / Windows computer (or use one-click ~/.ssh/config deploy in Settings)
+# Pair another macOS / Linux / Windows computer (or use one-click ~/.ssh/config SSH deploy in Settings)
 node packages/cli/dist/bin.js join --hub <host-address> --invite <invitation>
 
 # Run as an always-on headless Hub on a Mac mini or Linux server
 node packages/cli/dist/bin.js host
+
+# Check for and apply signed Kulo updates (or use standalone kulo-rescue for diagnostics & rollback)
+node packages/cli/dist/bin.js update --check
+kulo-rescue inspect --data-dir <path>
 
 # Install browser automation runtime on source nodes (optional)
 pnpm --filter @kulo/env exec agent-browser install
@@ -195,7 +202,7 @@ pnpm --filter @kulo/env exec agent-browser install
 
 | Component | Current Scope |
 | :--- | :--- |
-| **Desktop** | macOS 14+ (`arm64` `.dmg`, signed & notarized), Linux (`x64`/`arm64` `.deb`, `AppImage`, headless `.tar.gz`), Windows (experimental NSIS) |
+| **Desktop** | macOS 14+ (`arm64` `.dmg`, signed & notarized), Windows 10/11 (`x64` NSIS, preview), Linux (`x64`/`arm64` `.deb` & headless `.tar.gz`) |
 | **Web & CLI** | Modern desktop and mobile browsers; cross-platform terminal TUI |
 | **Mobile & Watch** | iOS 17+, iPadOS, standalone watchOS 10+, Android 11+ (client + controlled Env) |
 | **Execution Isolation** | Node.js ≥ 22.24 with macOS Seatbelt, Linux Bubblewrap, Windows restricted isolation, and staged workspaces |

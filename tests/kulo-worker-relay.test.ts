@@ -139,7 +139,7 @@ async function fixture(queueMemory = false, onRoot = false) {
     expect(callbacks.commitProposedFacts).not.toHaveBeenCalled();
   };
   const at = (index: number, now: number) => run(undefined, false, "T" + (index + 1), index, now);
-  return { h, memory, cid, callbacks, mutate, run, delivered, ticket, expectWithheld, wake, abortTask, add, at, origin, workerEntries };
+  return { h, memory, cid, root, callbacks, mutate, run, delivered, ticket, expectWithheld, wake, abortTask, add, at, origin, workerEntries };
 }
 
 describe("worker relay arrival boundaries", () => {
@@ -613,9 +613,6 @@ describe("worker report settlement and relay", () => {
     "active task": (ticket) => { ticket.activeTaskId = 88; },
     "changed connection grants": (ticket) => { ticket.connectionRevisions = { other: 2 }; },
     "worker assignment": (ticket) => { ticket.agentAssignment!.agentId = "replacement"; },
-    "new owner": async (_, tx) => { (await tx.doc(KuloSettingsDoc)).model.mainBrain!.modelId = "two"; },
-    "new session": async (ticket, tx) => { (await tx.doc(MainBrainStateDoc)).sessions[String(ticket.originConversationId)]!.sessionId = "new"; },
-    archived: async (_, tx) => { (await tx.doc(KuloStateDoc)).topics!.topic!.archived = true; },
     deleted: async (_, tx) => { (await tx.doc(KuloStateDoc)).topics!.topic!.deletedAt = 4; },
     "topic rotation": async (_, tx) => { (await tx.doc(KuloStateDoc)).topics!.topic!.conversationId = 99; },
     "project move": async (_, tx) => { delete (await tx.doc(KuloStateDoc)).topics!.topic!.projectId; },
@@ -629,6 +626,35 @@ describe("worker report settlement and relay", () => {
     const f = await fixture();
     await f.run(mutations[reason]);
     await f.expectWithheld();
+  });
+
+  const fallbackMutations: Record<string, (ticket: TicketRecord, tx: Tx) => void | Promise<void>> = {
+    "new owner": async (_, tx) => { (await tx.doc(KuloSettingsDoc)).model.mainBrain!.modelId = "two"; },
+    "new session": async (ticket, tx) => { (await tx.doc(MainBrainStateDoc)).sessions[String(ticket.originConversationId)]!.sessionId = "new"; },
+    archived: async (_, tx) => { (await tx.doc(KuloStateDoc)).topics!.topic!.archived = true; },
+  };
+  it.each(Object.keys(fallbackMutations))("relays to Kulo main conversation without mutating origin memory after %s", async (reason) => {
+    const f = await fixture();
+    await f.run(fallbackMutations[reason]);
+    expect(await f.delivered()).toBeUndefined();
+    expect(await f.delivered(f.root.id)).toBeDefined();
+    expect(await f.ticket()).toMatchObject({
+      finalRelay: { state: "submitted", fallbackConversationId: Number(f.root.id) },
+    });
+    expect(f.callbacks.onOriginConversationRelayed).toHaveBeenCalledWith(Number(f.root.id), ctx);
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ topicId: "root", conversationId: Number(f.root.id), requestId: "kulo:relay:T1:3" }),
+      ctx,
+    );
+    expect(f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText).toContain("Routed to Kulo main conversation");
+    expect(f.callbacks.onTicketRelayCommitted).not.toHaveBeenCalled();
+    expect(f.callbacks.retainExternalMemory).not.toHaveBeenCalled();
+    expect(f.callbacks.commitProposedFacts).not.toHaveBeenCalled();
+    expect(await f.wake("kulo:relay:T1:3", Number(f.root.id))).toBe(true);
+    expect(await f.wake("kulo:relay:T1:3", f.cid)).toBe(false);
+    // Revoking directory permission immediately revokes wake access to the fallback relay.
+    await f.mutate(mutations["authorization revoked"]!);
+    expect(await f.wake("kulo:relay:T1:3", Number(f.root.id))).toBe(false);
   });
 
   it("allows a project rename that preserves its authorized directory and grant", async () => {
@@ -695,7 +721,7 @@ describe("worker report settlement and relay", () => {
     expect(f.callbacks.onTicketSettled).not.toHaveBeenCalled();
   });
 
-  it("binds an initially absent session but rejects a different owner before settlement", async () => {
+  it("binds an initially absent session and routes a switched session to Kulo main conversation", async () => {
     const f = await fixture();
     await f.mutate(async (ticket, tx) => {
       const main = await tx.doc(MainBrainStateDoc);
@@ -711,7 +737,11 @@ describe("worker report settlement and relay", () => {
       (await tx.doc(MainBrainStateDoc)).sessions[String(changed.cid)]!.sessionId = "replacement";
     });
     await changed.run();
-    await changed.expectWithheld();
+    expect(await changed.delivered()).toBeUndefined();
+    expect(await changed.delivered(changed.root.id)).toBeDefined();
+    expect(await changed.ticket()).toMatchObject({
+      finalRelay: { state: "submitted", fallbackConversationId: Number(changed.root.id) },
+    });
   });
 
   it("resumes a pending legacy report and does not repeat committed side effects", async () => {
@@ -783,16 +813,44 @@ describe("worker report settlement and relay", () => {
     } finally { await runtime.close(); }
   });
 
-  it("requires the original live settings conversation", async () => {
-    const f = await fixture();
-    await f.mutate(async (ticket, tx) => {
+  it("routes an archived settings conversation to Kulo main conversation while withholding a deleted one", async () => {
+    const archived = await fixture();
+    await archived.mutate(async (ticket, tx) => {
       const st = await tx.doc(KuloStateDoc);
       delete st.topics!.topic;
-      delete st.conversationToTopic![String(f.cid)];
-      ticket.originTopicId = `settings-${f.cid}`;
-      (await tx.doc(SettingsAssistantDoc)).conversationId = f.cid;
+      delete st.conversationToTopic![String(archived.cid)];
+      ticket.originTopicId = `settings-${archived.cid}`;
+      (await tx.doc(SettingsAssistantDoc)).conversationId = archived.cid;
     });
-    await f.run(async (_, tx) => { (await tx.doc(SettingsAssistantDoc)).deletedConversationIds = [f.cid]; });
+    await archived.run(async (_, tx) => {
+      const settings = await tx.doc(SettingsAssistantDoc);
+      settings.conversationId = null;
+      settings.archivedConversationIds = [archived.cid];
+    });
+    expect(await archived.delivered()).toBeUndefined();
+    expect(await archived.delivered(archived.root.id)).toBeDefined();
+    expect(await archived.ticket()).toMatchObject({
+      finalRelay: { state: "submitted", fallbackConversationId: Number(archived.root.id) },
+    });
+
+    const deleted = await fixture();
+    await deleted.mutate(async (ticket, tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      delete st.topics!.topic;
+      delete st.conversationToTopic![String(deleted.cid)];
+      ticket.originTopicId = `settings-${deleted.cid}`;
+      (await tx.doc(SettingsAssistantDoc)).conversationId = deleted.cid;
+    });
+    await deleted.run(async (_, tx) => { (await tx.doc(SettingsAssistantDoc)).deletedConversationIds = [deleted.cid]; });
+    await deleted.expectWithheld();
+  });
+
+  it("never falls back to Kulo main conversation when an archived topic also loses directory authorization", async () => {
+    const f = await fixture();
+    await f.run(async (_, tx) => {
+      (await tx.doc(KuloStateDoc)).topics!.topic!.archived = true;
+      (await tx.doc(KuloProjectsDoc)).needsAuthorization.p = true;
+    });
     await f.expectWithheld();
   });
 

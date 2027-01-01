@@ -25,7 +25,7 @@ import type { ConnectionPrepare } from "../settings/connections-module";
 import { syncPresentationLanguage } from "../settings/language-sync";
 import type { SettingsAssistantEntryIntent } from "../settings/settings-assistant-actions";
 import { acceptSettingsSnapshot, SETTINGS_MODULES, type SettingsModuleId } from "../settings/settings-helpers";
-import { isCollection, modulePage, SETTINGS_PAGES, settingsLink, type SettingsPage } from "../settings/settings-pages";
+import { isCollection, modulePage, SETTINGS_PAGES, settingsLink, settingsPageDirection, type SettingsPage } from "../settings/settings-pages";
 import { useHomeCollections } from "../tasks/use-home-collections";
 import { settingsSaveActivity } from "../settings/settings-save-activity";
 import { useCapabilitiesWorkspace } from "../settings/use-capabilities-workspace";
@@ -36,7 +36,8 @@ import type { SystemPermissionEntry } from "../system-permissions/system-permiss
 import { isTaskUnfinished, taskReviewTitle } from "../tasks/task-model";
 import type { TaskChatReturn } from "../tasks/task-model";
 import { useTicketReview } from "../tasks/use-ticket-review";
-import { transitionSettingsLayout } from "./settings-transition";
+import { isSettingsViewReady, preloadSettingsView } from "./settings-preload";
+import { transitionSettingsLayout, transitionSettingsPage } from "./settings-transition";
 import { readSettingsRailWidth, writeSettingsRailWidth, type WindowSizeClass } from "./workbench-shell";
 
 export { errMsg, readStored as readStoredPref, writeStored as writeStoredPref };
@@ -255,15 +256,37 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     if (prompt) void asstCtrl.send(prompt, target ?? null);
   };
 
-  const enter = (module?: SettingsModuleId) => transitionSettingsLayout("enter", () => {
-    if (typeof module === "string") enterTarget(module, { page: modulePage(module) });
-    else resetShell(true);
-  });
+  const preloadSettings = useCallback(() => {
+    void preloadSettingsView(nav.module, sizeClass === "expanded" && !rightCollapsed);
+  }, [nav.module, sizeClass, rightCollapsed]);
+  const preloadSettingsPage = useCallback((page: SettingsPage) => {
+    if (!isCollection(page)) void preloadSettingsView(SETTINGS_PAGES[page][1], false);
+  }, []);
+
+  const enter = (module?: SettingsModuleId) => {
+    const targetModule = typeof module === "string" ? module : nav.module;
+    const includeRail = sizeClass === "expanded" && !rightCollapsed;
+    const prepare = isSettingsViewReady(targetModule, includeRail)
+      ? undefined
+      : () => preloadSettingsView(targetModule, includeRail);
+    transitionSettingsLayout("enter", () => {
+      if (typeof module === "string") enterTarget(module, { page: modulePage(module) });
+      else resetShell(true);
+    }, prepare ? { prepare } : undefined);
+  };
   const exit = () => runGuarded(() => transitionSettingsLayout("exit", () => resetShell(false)));
   const selectPage = (page: SettingsPage) => {
     if (isCollection(page)) return home.openCollection(page);
     if (page === nav.page && mode) return setSheet(undefined);
-    runGuarded(() => enterTarget(SETTINGS_PAGES[page][1], { page }));
+    runGuarded(() => {
+      const targetModule = SETTINGS_PAGES[page][1];
+      if (!mode) return enterTarget(targetModule, { page });
+      const dir = settingsPageDirection(nav.page, page);
+      const prepare = isSettingsViewReady(targetModule, false)
+        ? undefined
+        : () => preloadSettingsView(targetModule, false);
+      transitionSettingsPage(dir, () => enterTarget(targetModule, { page }), prepare ? { prepare } : undefined);
+    });
   };
   const selectModule = (id: SettingsModuleId) => selectPage(modulePage(id));
   const clearNav = <K extends "intent" | "perm" | "imgReq">(k: K, empty: SettingsNav[K]) => (id: string | number) => setNav((c) => (c[k]?.id === id ? { ...c, [k]: empty } : c));
@@ -276,7 +299,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
 
   return {
     rightCollapsed, setRightCollapsed, railWidth, setRailWidth, module: nav.module, epoch: nav.epoch, bumpEpoch,
-    ...home, taskRefresh, page: nav.page, selectPage, navGuard, runGuarded, acceptSettings, clientId: asstCtrl.clientId, enter, exit, selectModule,
+    ...home, taskRefresh, page: nav.page, selectPage, navGuard, runGuarded, acceptSettings, clientId: asstCtrl.clientId, enter, exit, preloadSettings, preloadSettingsPage, selectModule,
     firstChat: needsChatSetup ? { settings, clientId: asstCtrl.clientId, onSettingsUpdated: acceptSettings, onOpenSettings: enter } : undefined,
     openModels: () => {
       sh.setActionError(null);

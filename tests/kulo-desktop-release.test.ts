@@ -1,12 +1,28 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { KULO_VERSION } from "@kulo/protocol";
+import { ensureConnectorBinary } from "../packages/desktop/scripts/ensure-connector.mjs";
+import { readUpdateTrustFile } from "../packages/desktop/scripts/payload.mjs";
 import { assertNewTag, releaseNotes, releaseTag, verifyReleaseFiles } from "../scripts/desktop-release.mjs";
 import { useTempDir } from "./helpers/temp-env.js";
 
 describe("desktop release on main", () => {
+  it("keeps KULO_VERSION, root package.json, workspace packages, and CHANGELOG aligned", () => {
+    const rootVersion = JSON.parse(readFileSync("package.json", "utf8")).version;
+    expect(rootVersion).toBe(KULO_VERSION);
+    for (const dir of readdirSync("packages", { withFileTypes: true })) {
+      if (!dir.isDirectory()) continue;
+      const pkgVersion = JSON.parse(readFileSync(join("packages", dir.name, "package.json"), "utf8")).version;
+      expect(pkgVersion, `packages/${dir.name}/package.json`).toBe(KULO_VERSION);
+    }
+    const notes = releaseNotes(readFileSync("CHANGELOG.md", "utf8"), `v${KULO_VERSION}`);
+    expect(notes).toContain("### 新功能与升级");
+    expect(notes).toContain("### 优化与修复");
+  });
+
   it("checks the entire push before any build and publishes only the verified commit", () => {
     const workflow = readFileSync(".github/workflows/release.yml", "utf8");
     expect(workflow).toContain("on:\n  push:\n    branches: [main]");
@@ -15,6 +31,8 @@ describe("desktop release on main", () => {
     expect(workflow).toContain("needs: check-version\n    if: needs.check-version.outputs.tag != ''");
     expect(workflow).toContain("needs: build-macos-cleanup");
     expect(workflow).toContain("needs: [check-version, build-desktop, verify-mac-release]");
+    expect(workflow).toContain("node packages/desktop/scripts/ensure-connector.mjs");
+    expect(workflow).toContain('KULO_REQUIRE_CONNECTOR: "1"');
     expect(workflow).toContain("name: Upload release files\n        uses: actions/upload-artifact@");
     expect(workflow).toContain("name: release-${{ matrix.platform }}-${{ matrix.arch }}");
     expect(workflow).toContain('gh release create "$RELEASE_TAG"');
@@ -96,5 +114,44 @@ describe("desktop release on main", () => {
     const log = "# Changelog\n## v0.2.10 (date)\nnew\n\n## v0.2.1 (date)\n### 优化与修复\n- 说明\n\n## v0.2.0\nold\n";
     expect(releaseNotes(log, "v0.2.1")).toBe("### 优化与修复\n- 说明");
     expect(releaseNotes(log, "v0.2.2")).toBe("");
+  });
+
+  it("falls back to keyId 'default' when KULO_RELEASE_KEY_ID is empty and verifies connector SHA-256", async () => {
+    const dir = useTempDir();
+    const { publicKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ format: "pem", type: "spki" }).toString();
+    const trustOut = join(dir, "trust.json");
+    execFileSync(process.execPath, [resolve("packages/desktop/scripts/release-feed.mjs"), "trust", "--out", trustOut], {
+      env: { ...process.env, KULO_RELEASE_PUBLIC_KEY: pubPem, KULO_RELEASE_KEY_ID: "", KULO_R2_PUBLIC_URL: "" },
+    });
+    const parsed = JSON.parse(readFileSync(trustOut, "utf8"));
+    expect(Object.keys(parsed.keys)).toEqual(["default"]);
+    await expect(readUpdateTrustFile(trustOut)).resolves.toMatchObject({
+      keys: { default: expect.stringContaining("BEGIN PUBLIC KEY") },
+    });
+
+    const payload = Buffer.from("verified-connector-binary");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const manifestPath = join(dir, "connector-manifest.json");
+    writeFileSync(manifestPath, JSON.stringify({
+      formatVersion: 1,
+      binaries: { "linux-x64": { filename: "kulo-connector-linux-x64", sha256 } },
+    }));
+    await expect(ensureConnectorBinary({
+      platform: "linux", arch: "x64", workspaceRoot: dir, manifestPath, baseUrl: "https://releases.kulo.dev",
+      fetch: async () => new Response(Buffer.from("tampered"), { status: 200 }),
+    })).rejects.toThrow(/SHA-256/);
+
+    const ok = await ensureConnectorBinary({
+      platform: "linux", arch: "x64", workspaceRoot: dir, manifestPath, baseUrl: "https://releases.kulo.dev",
+      fetch: async () => new Response(payload, { status: 200 }),
+    });
+    expect(ok.cached).toBe(false);
+    expect(readFileSync(ok.path)).toEqual(payload);
+    const cached = await ensureConnectorBinary({
+      platform: "linux", arch: "x64", workspaceRoot: dir, manifestPath, baseUrl: "https://releases.kulo.dev",
+      fetch: async () => { throw new Error("should not refetch"); },
+    });
+    expect(cached.cached).toBe(true);
   });
 });

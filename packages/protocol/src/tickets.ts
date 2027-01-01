@@ -327,6 +327,7 @@ export interface TicketRecord {
     pendingCitations?: { sources: import("./search.js").WebSource[]; searchSuggestions: string[] };
     combined?: { ticketId: string; runEpoch?: number; deliverableRevision?: string; key: string }[];
     combinedPrimary?: { ticketId: string; runEpoch: number; requestId: string };
+    fallbackConversationId?: number;
     readKey?: string; viewKey?: string;
   };
   relayOwnerKey?: string; originProjectId?: string | null;

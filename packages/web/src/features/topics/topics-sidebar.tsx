@@ -27,8 +27,9 @@ import { focusEl, indexTopicNotifications, raf } from "./use-topic-activity";
 export interface TopicsSidebarProps extends Omit<SidebarSharedProps, "onProjectsChange"> {
   agentName: string; terminalEntries: readonly AgentTerminalEntry[]; agentLive?: P.LiveStreamState;
   assistantNotice?: "attention" | "unread";
+  assistantUnreadCount?: number;
   onAgentClick: () => void; settingsMode: boolean; settingsModule: SettingsModuleId; settingsPage?: SettingsPage; onSelectSettingsPage?: (id: SettingsPage) => void;
-  onSelectSettingsModule: (id: SettingsModuleId) => void; onEnterSettings: () => void; onExitSettings: () => void;
+  onSelectSettingsModule: (id: SettingsModuleId) => void; onEnterSettings: () => void; onExitSettings: () => void; onPreloadSettings?: () => void; onPreloadSettingsPage?: (id: SettingsPage) => void;
   settings: P.KuloSettingsView | null; onSettingsUpdated: (settings: P.KuloSettingsView) => void;
   onDeleteTopic: (topicId: string, stopTasks?: boolean) => Promise<void>;
   onSearchConversations: () => void; deliveryScope?: string;
@@ -122,16 +123,23 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   const setLbl = t("设置", "Settings");
   const selectPage = p.onSelectSettingsPage ?? ((id: SettingsPage) => onMod(SETTINGS_PAGES[id][1]));
   const navigation = inSet ? (
-    <div className="kulo-sidebar-topics flex flex-1 flex-col gap-2">
-      <Button variant="ghost" className="mb-3 justify-start gap-2 px-3 py-2 text-sm font-medium" onPress={p.onExitSettings}>{icon("arrow-left", 18)}{setLbl}</Button>
-      <SettingsNavigation page={p.settingsPage ?? modulePage(p.settingsModule)} onSelect={selectPage} />
-    </div>
+    <>
+      <div className="kulo-sidebar-topics flex min-h-0 flex-1 flex-col gap-2">
+        <SettingsNavigation page={p.settingsPage ?? modulePage(p.settingsModule)} onSelect={selectPage} onPreloadPage={p.onPreloadSettingsPage} />
+      </div>
+      <footer className="kulo-navigation-footer flex shrink-0 items-center pt-2">
+        <Button size="lg" variant="ghost" className="kulo-settings-back w-full justify-center gap-2 font-medium" onPress={p.onExitSettings}>
+          {icon("arrow-left", 18)}
+          <span>{t("返回对话", "Back to chat")}</span>
+        </Button>
+      </footer>
+    </>
   ) : (
     <>
       <SidebarSplit agents={people.length || (p.onSelectPersonalBot && p.personalBots?.length) ? (
         <AgentNavigation agents={people} activeId={selectedId} activity={act} notices={notices} scope={p.deliveryScope}
           bots={p.personalBots} selectedBotId={ptid ? null : p.activePersonalBotId}
-          connected={conn} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />
+          connected={conn} settings={p.settings} envs={p.envs} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />
       ) : null}>
         <header className="flex shrink-0 items-center gap-1">
           <h2 className="kulo-group-title mr-auto px-2">{t("话题", "Topics")}</h2>
@@ -171,7 +179,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
         <SidebarUserMenu key={p.deliveryScope} settings={p.settings} connected={conn} envs={p.envs}
           onSettingsUpdated={p.onSettingsUpdated} onPlans={() => selectPage("schedules")} />
         <Tooltip delay={350} closeDelay={0}>
-          <Button isIconOnly variant="ghost" aria-label={setLbl} onPress={onSet}>{icon("settings", 18, "translate-x-px translate-y-[0.5px]")}</Button>
+          <Button isIconOnly variant="ghost" aria-label={setLbl} onHoverStart={p.onPreloadSettings} onFocus={p.onPreloadSettings} onPress={onSet}>{icon("settings", 18, "translate-x-px translate-y-[0.5px]")}</Button>
           <Tooltip.Content placement="top">{setLbl}</Tooltip.Content>
         </Tooltip>
       </footer>
@@ -192,7 +200,9 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
       {(!inSet || hasSidebarVoiceCall(voice?.call.call)) && (
         <div className="shrink-0">
           <AgentTerminal agentName={main?.name ?? p.agentName} connected={conn} entries={p.terminalEntries} live={p.agentLive} activityScope={tid} tickets={tickets}
-            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated} assistantNotice={p.assistantNotice} working={conn && act.root?.working}
+            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated} assistantNotice={p.assistantNotice}
+            unreadCount={p.assistantUnreadCount ?? (conn ? act.root?.unreadCount : undefined)} attentionCount={notices?.get("root")?.attentionCount} failureCount={notices?.get("root")?.failureCount}
+            working={conn && act.root?.working}
             mainChatSelected={!inSet && !ptid && !p.activePersonalBotId && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
         </div>
       )}

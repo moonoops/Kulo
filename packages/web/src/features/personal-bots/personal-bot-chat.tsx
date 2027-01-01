@@ -5,7 +5,7 @@ import { StatusAlert } from "../../components/ui-primitives";
 import { UserAvatar } from "../../components/user-avatar";
 import { useUserProfilePreferences, type UserAvatarValue } from "../../components/user-profile-preferences";
 import { errMsg, kuloRest, resolveAssetUrl } from "../../kulo-api";
-import { KuloComposer, useTopicAttachments, type DraftAttachment, type PreviewableImage } from "../../kulo-composer";
+import { composerPlaceholder, KuloComposer, useTopicAttachments, type DraftAttachment, type PreviewableImage } from "../../kulo-composer";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
@@ -21,15 +21,22 @@ import {
   isPersonalBotReceiveOnly,
   MUSE_SDK_ACCEPT,
   personalBotDisplayName,
-  personalBotMessageStatusLabel,
+  personalBotPendingHint,
   validateMuseSdkFile,
 } from "./personal-bot-catalog";
+import {
+  PersonalBotFailedActions,
+  PersonalBotPendingClock,
+  PersonalBotWorkingRow,
+  resolveTrailingWorkingStatus,
+  shouldShowPersonalBotClock,
+  usePersonalBotQuietClock,
+  type DisplayPersonalBotMessage,
+} from "./personal-bot-delivery";
 import "../chat/chat-bubbles.css";
 import "../chat/chat-content.css";
 import "../chat/chat-ui.css";
 import "./personal-bots.css";
-
-type DisplayPersonalBotMessage = P.PersonalBotMessageRecord & { optimistic?: boolean };
 
 const EMPTY_ATTACHMENTS: readonly DraftAttachment[] = [];
 const noopFiles = () => {};
@@ -42,7 +49,13 @@ function mergeServerMessages(
 ): P.PersonalBotMessageRecord[] {
   // A push refresh can arrive before the original POST response, including a
   // newer delivery status and replies to this exact message.
-  if (prev.some(m => m.id === incoming.id)) return [...prev];
+  const idx = prev.findIndex((m) => m.id === incoming.id);
+  if (idx >= 0) {
+    if (prev[idx]!.updatedAt >= incoming.updatedAt) return [...prev];
+    const next = [...prev];
+    next[idx] = incoming;
+    return next;
+  }
   return [...prev, incoming].sort((a, b) => a.createdAt - b.createdAt);
 }
 
@@ -50,22 +63,30 @@ function PersonalBotMessageRow({
   msg,
   bot,
   botName,
+  connected,
   bubbleMode,
   continued,
   hasNextSame,
+  deliveryNow,
   userAvatar,
   userName,
+  onRetryMessage,
+  onOpenSettings,
   onPreviewImage,
   onHandOffToKulo,
 }: {
   msg: DisplayPersonalBotMessage;
   bot: P.PersonalBridgeAccountView;
   botName: string;
+  connected: boolean;
   bubbleMode: boolean;
   continued: boolean;
   hasNextSame: boolean;
+  deliveryNow: number;
   userAvatar: UserAvatarValue;
   userName: string;
+  onRetryMessage: (messageId: string) => Promise<void>;
+  onOpenSettings: () => void;
   onPreviewImage?: (image: PreviewableImage) => void;
   onHandOffToKulo: (prompt: string) => void;
 }) {
@@ -83,44 +104,66 @@ function PersonalBotMessageRow({
 
   if (msg.direction === "user") {
     const name = userName || t("我", "Me");
-    const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
+    const showPendingClock = shouldShowPersonalBotClock(msg, bot, deliveryNow);
+    const pendingHint = showPendingClock ? personalBotPendingHint(bot, botName, msg.optimistic) : "";
     const imageArtifacts = (msg.artifacts ?? []).filter((a) => a.url && (!a.mimeType || a.mimeType.startsWith("image/")));
+    const hasTextBubble = Boolean(msg.text || (!imageArtifacts.length && clock));
+    const failureControl = !msg.optimistic && msg.status === "failed" && (
+      <PersonalBotFailedActions
+        msg={msg}
+        connected={connected}
+        onRetry={onRetryMessage}
+        onOpenSettings={onOpenSettings}
+      />
+    );
+    const imageBlock = imageArtifacts.length > 0 && (
+      <div className="kulo-personal-bot-user-images">
+        {imageArtifacts.map((art, idx) => {
+          const src = art.url!.startsWith("blob:") ? art.url! : resolveAssetUrl(art.url!);
+          return (
+            <button
+              key={`${art.name}-${idx}`}
+              type="button"
+              className="kulo-personal-bot-user-image-btn"
+              aria-label={t(`预览 ${art.name}`, `Preview ${art.name}`)}
+              onClick={() => onPreviewImage?.({ src, name: art.name })}
+            >
+              <img src={src} alt={art.name} className="kulo-personal-bot-user-image" />
+            </button>
+          );
+        })}
+        {!hasTextBubble && showPendingClock && (
+          <PersonalBotPendingClock label={pendingHint} imageOnly />
+        )}
+      </div>
+    );
+    const textBubble = hasTextBubble && (
+      <div
+        className="mc-user-message kulo-chat-user-text"
+        data-has-micro-status={showPendingClock && Boolean(clock) ? "true" : undefined}
+      >
+        {msg.text}
+        {clock}
+        {showPendingClock && <PersonalBotPendingClock label={pendingHint} withTime={Boolean(clock)} />}
+      </div>
+    );
     const userContent = (
       <MessageActionTarget role="user" bubbleName={bubbleMode ? name : undefined} copyText={msg.text} timestamp={ts}>
         <div className="kulo-chat-content" data-role="user">
-          <div className="flex w-full max-w-full flex-col items-end gap-1">
-            {imageArtifacts.length > 0 && (
-              <div className="kulo-personal-bot-user-images">
-                {imageArtifacts.map((art, idx) => {
-                  const src = art.url!.startsWith("blob:") ? art.url! : resolveAssetUrl(art.url!);
-                  return (
-                    <button
-                      key={`${art.name}-${idx}`}
-                      type="button"
-                      className="kulo-personal-bot-user-image-btn"
-                      aria-label={t(`预览 ${art.name}`, `Preview ${art.name}`)}
-                      onClick={() => onPreviewImage?.({ src, name: art.name })}
-                    >
-                      <img src={src} alt={art.name} className="kulo-personal-bot-user-image" />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {(msg.text || (!imageArtifacts.length && clock)) && (
-              <div className="mc-user-message kulo-chat-user-text">{msg.text}{clock}</div>
-            )}
-            {statusNote && (
-              <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
-                <span
-                  className={msg.status === "failed" ? "min-w-0 max-w-full break-words text-danger" : undefined}
-                  role={msg.status === "failed" ? "alert" : "status"}
-                >
-                  {statusNote}
-                </span>
-              </div>
-            )}
-          </div>
+          {imageBlock && (hasTextBubble ? (
+            <div className="kulo-chat-content-presence">{imageBlock}</div>
+          ) : (
+            <div className="kulo-chat-content-presence">
+              {failureControl}
+              {imageBlock}
+            </div>
+          ))}
+          {textBubble && (
+            <div className="kulo-chat-content-presence">
+              {failureControl}
+              {textBubble}
+            </div>
+          )}
         </div>
       </MessageActionTarget>
     );
@@ -389,12 +432,21 @@ export function PersonalBotChatView({
   const displayMessages: DisplayPersonalBotMessage[] = pendingMessages.length
     ? [...messages, ...pendingMessages]
     : messages;
+  const deliveryNow = usePersonalBotQuietClock(displayMessages, bot);
+  const trailingWorking = useMemo(() => resolveTrailingWorkingStatus(displayMessages), [displayMessages]);
   const groupFlags = useMemo(
     () => resolveChatGroupFlags(displayMessages.map((m) => ({
       role: m.direction === "user" ? "user" : m.direction === "system" ? "system_note" : "assistant", createdAt: m.createdAt,
     }))),
     [displayMessages],
   );
+
+  const retryMessage = useCallback(async (messageId: string) => {
+    const targetAccountId = bot.accountId;
+    const res = await kuloRest.retryPersonalBotMessage(targetAccountId, messageId);
+    if (activeAccountRef.current !== targetAccountId) return;
+    setMessages((prev) => mergeServerMessages(prev, res.message));
+  }, [bot.accountId]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -540,15 +592,27 @@ export function PersonalBotChatView({
                     msg={msg}
                     bot={bot}
                     botName={name}
+                    connected={connected}
                     bubbleMode={bubbleMode}
                     continued={groupFlags[idx]?.continued ?? false}
                     hasNextSame={groupFlags[idx]?.hasNextSame ?? false}
+                    deliveryNow={deliveryNow}
                     userAvatar={userProfile.userAvatar}
                     userName={userProfile.userName}
+                    onRetryMessage={retryMessage}
+                    onOpenSettings={onOpenSettings}
                     onPreviewImage={onPreviewImage}
                     onHandOffToKulo={onHandOffToKulo}
                   />
                 ))}
+                {trailingWorking && (
+                  <PersonalBotWorkingRow
+                    bot={bot}
+                    botName={name}
+                    status={trailingWorking}
+                    bubbleMode={bubbleMode}
+                  />
+                )}
               </div>
             </div>
           </div>
@@ -587,9 +651,7 @@ export function PersonalBotChatView({
               allowVoice={false}
               placeholder={receiveOnly
                 ? t(`暂不支持向 ${name} 发送消息`, `Sending to ${name} is not supported yet`)
-                : museCanAttach
-                  ? t(`给 ${name} 发消息或图片（≤2 MiB）···`, `Message or send images (≤2 MiB) to ${name}…`)
-                  : t(`给 ${name} 发消息···`, `Message ${name}…`)}
+                : composerPlaceholder(name)}
               textareaRef={textareaRef}
               conversationKey={conversationKey}
             />

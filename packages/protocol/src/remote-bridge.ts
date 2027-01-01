@@ -197,6 +197,7 @@ export interface PersonalBotMessageRecord {
   text: string;
   title?: string;
   status: PersonalBotMessageStatus;
+  statusDetail?: string;
   taskId?: string;
   actionUrl?: string;
   options?: string[];

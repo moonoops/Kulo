@@ -464,6 +464,10 @@ export const kuloRest = {
       `/api/remote-agents/bots/${enc(accountId)}/messages?markRead=false`,
       attachmentIds?.length ? { text, attachmentIds } : { text },
     ),
+  retryPersonalBotMessage: (accountId: string, messageId: string) =>
+    rest.post<{ message: P.PersonalBotMessageRecord }>(
+      `/api/remote-agents/bots/${enc(accountId)}/messages/${enc(messageId)}/retry`,
+    ),
   markPersonalBotRead: (accountId: string, throughMessageId: string) =>
     rest.post<{ ok: boolean; accountId: string; unreadCount?: number; lastMessageAt?: number }>(
       `/api/remote-agents/bots/${enc(accountId)}/read`, { throughMessageId }),

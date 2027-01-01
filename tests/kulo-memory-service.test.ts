@@ -1017,14 +1017,14 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     for (const temporal of ["2023", "2026", "2023-05-30", "2023/05/30", "2026-12-10t14:54:40-07:00", "05/30/2023", "14:54:40", "08:00"]) {
       is(isTemporalMemoryToken(temporal), true);
     }
-    for (const nonTemporal of ["8080", "18742", "1883", "0.2.15", "1.2.10", "192.168.1.50", "t-0042", "src/hub.ts", "c++"]) {
+    for (const nonTemporal of ["8080", "18742", "1883", "0.2.15", "1.2.10", "192.168.10.50", "t-0042", "src/hub.ts", "c++"]) {
       is(isTemporalMemoryToken(nonTemporal), false);
     }
     const idents = extractMemoryIdentifiers(
-      "[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: Mac (mac-1)]\nCurrent date: 2023/05/30 (Tue) 12:34\nCheck 2023-05-30 and 2023 logs on port 8080, v0.2.15, T-0042, packages/hub/src/hub.ts, 192.168.1.50, c++",
+      "[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: Mac (mac-1)]\nCurrent date: 2023/05/30 (Tue) 12:34\nCheck 2023-05-30 and 2023 logs on port 8080, v0.2.15, T-0042, packages/hub/src/hub.ts, 192.168.10.50, c++",
     );
     for (const bad of ["2026", "2023", "2023-05-30", "2023/05/30", "14:54:40", "08:00", "mac-1"]) expect(idents).not.toContain(bad);
-    for (const keep of ["8080", "v0.2.15", "t-0042", "packages/hub/src/hub.ts", "192.168.1.50", "c++"]) expect(idents).toContain(keep);
+    for (const keep of ["8080", "v0.2.15", "t-0042", "packages/hub/src/hub.ts", "192.168.10.50", "c++"]) expect(idents).toContain(keep);
 
     const kuloEntry = {
       id: 9 as never, kind: KuloUserEntry.kind,

@@ -14,7 +14,7 @@ export type {
   TicketSubagentSummary, TicketWorkspaceStaging, WorkerReportRecord, WorkerReportState,
 } from "./tickets.js";
 
-export const KULO_VERSION = "0.2.0";
+export const KULO_VERSION = "0.3.0";
 
 export type ActionConfirmationKind =
   | "customization_validate" | "settings_update" | "external_permission" | "staged_apply"
@@ -51,7 +51,14 @@ export interface LiveContextState {
 }
 export type TopicCompactResult = { compacted: true; taskId: number } | { compacted: false; reason: "nothing_to_compact" };
 
-export interface TopicActivity { busy: boolean; queuedCount: number; lastAssistantMessageId?: number; lastAssistantMessageAt?: number }
+export interface TopicActivity {
+  busy: boolean;
+  queuedCount: number;
+  lastAssistantMessageId?: number;
+  lastAssistantMessageAt?: number;
+  /** Ascending timestamps of recent visible assistant replies (capped at 100), content-free for exact unread counts. */
+  assistantMessageAts?: number[];
+}
 
 export type MainSessionNotificationKind = "reply_completed" | "attention_required" | "run_failed" | "assistant_alert";
 export interface MainSessionNotificationEvent {
@@ -74,6 +81,8 @@ export interface TopicSummary {
   computerSurfaces?: import("./computer.js").PersistedComputerSurface[]; lastMessagePreview?: string; lastMessageAt?: number;
   /** Latest visible assistant reply. Zero means none, omitted by older Hubs. */
   lastAssistantMessageAt?: number;
+  /** Ascending timestamps of recent visible assistant replies (capped at 100) for exact unread counts across restarts. */
+  assistantMessageAts?: number[];
   deletedAt?: number; deletionId?: string;
 }
 

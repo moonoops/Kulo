@@ -24,16 +24,23 @@
   }
   .kulo-ui .kulo-composer-configure, .kulo-ui .kulo-composer-voice-transcribe { border-radius: 999px; }
   .kulo-ui :is(.kulo-cat-picker-trigger, .kulo-cat-picker-choice) { border-radius: 50%; }
-  .kulo-ui .kulo-sidebar-user {
+  .kulo-ui :is(.kulo-sidebar-user, .kulo-settings-back) {
     --button-bg: color-mix(in srgb, var(--foreground) 5%, transparent);
     --button-bg-hover: var(--kulo-control-pressed);
     --button-bg-pressed: color-mix(in srgb, var(--foreground) 14%, transparent);
     --button-fg: var(--foreground);
   }
   .kulo-ui .kulo-agent-profile-overview { border-radius: var(--kulo-list-radius); }
+  .kulo-ui .kulo-settings-nav-pill {
+    border-radius: var(--kulo-control-radius);
+    background: var(--kulo-selected, var(--surface-tertiary));
+  }
   .kulo-ui .kulo-settings-navigation-item[aria-current="page"] {
     --button-bg: var(--kulo-selected, var(--surface-tertiary)); --button-bg-hover: var(--button-bg);
     --button-fg: var(--accent); border-color: transparent;
+  }
+  .kulo-ui .kulo-settings-nav[data-pill-ready="true"] .kulo-settings-navigation-item[aria-current="page"] {
+    --button-bg: transparent; --button-bg-hover: transparent;
   }
   .kulo-ui .kulo-agent-profile[data-calling="true"] .kulo-agent-profile-overview { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
   .kulo-ui .kulo-composer-control {

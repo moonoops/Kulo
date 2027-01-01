@@ -184,4 +184,34 @@ describe("topic read cursors", () => {
     expect(read.states.A).toMatchObject({ unread: false, running: true });
     expect(check(read.seen, 30, false).states.A?.unread).toBe(false);
   });
+
+  it("counts exact unread assistant replies from content-free timestamps across live and partial reads", () => {
+    const ats = [10, 20, 30, 40, 50];
+    const threeUnread = reconcileTopicActivity({
+      topics: [{ ...topic, lastAssistantMessageAt: 50, assistantMessageAts: ats }],
+      tickets: [],
+      seen: {},
+      topicReadAt: { A: 20 },
+      topicActivities: { A: { ...activity, lastAssistantMessageId: 5, lastAssistantMessageAt: 50, assistantMessageAts: ats } },
+    });
+    expect(threeUnread.states.A).toMatchObject({ unread: true, unreadCount: 3 });
+
+    const partial = reconcileTopicActivity({
+      topics: [{ ...topic, lastAssistantMessageAt: 50, assistantMessageAts: ats }],
+      tickets: [],
+      seen: threeUnread.seen,
+      topicReadAt: { A: 40 },
+      topicActivities: { A: { ...activity, lastAssistantMessageId: 5, lastAssistantMessageAt: 50, assistantMessageAts: ats } },
+    });
+    expect(partial.states.A).toMatchObject({ unread: true, unreadCount: 1 });
+
+    const cleared = reconcileTopicActivity({
+      topics: [{ ...topic, lastAssistantMessageAt: 50, assistantMessageAts: ats }],
+      tickets: [],
+      seen: partial.seen,
+      topicReadAt: { A: 50 },
+      topicActivities: { A: { ...activity, lastAssistantMessageId: 5, lastAssistantMessageAt: 50, assistantMessageAts: ats } },
+    });
+    expect(cleared.states.A).toMatchObject({ unread: false, unreadCount: 0 });
+  });
 });

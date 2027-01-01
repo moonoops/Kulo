@@ -138,10 +138,13 @@
 
 前往 [kulo.dev/downloads](https://kulo.dev/downloads/) 或 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 获取官方构建：
 
-- **macOS 14+ (Apple Silicon)**：下载最新 `Kulo-*-macOS-arm64.dmg` 并拖入「应用程序」。官方包已使用 Developer ID Application 证书（Hardened Runtime）签名并经 Apple 公证与装订，双击即可直接打开。
-- **Linux (x64 / arm64)**：提供 `.deb`、`AppImage`，以及适合服务器部署的无头包 `Kulo-Runtime-*.tar.gz`。
-- **iPhone / iPad / Apple Watch**：在 [kulo.dev/testflight](https://kulo.dev/testflight/) 查看公测状态；**Android 11+ (`arm64-v8a`)** APK 请在 Releases 中获取。
-- **附着模式**：若已在 Mac mini 或 Linux 服务器常驻运行 `kulo host`，桌面端可直接附着至该主机，无需重复启动本地 Hub。
+- **macOS 14+ (Apple Silicon)**：下载 `Kulo-0.3.0-darwin-arm64.dmg` 并将 `Kulo.app` 拖入 `/Applications`（「应用程序」）。官方包已使用 Developer ID Application 证书（Hardened Runtime）签名并经 Apple 公证与装订，双击即可直接打开。可直接以单机模式运行（内置主 Hub 与本机执行环境），也可切换为**附着模式**直连 Mac mini 或 Linux 服务器上常驻的 `kulo host`，无需重复启动本地 Hub。
+- **Windows 10/11 (x64，预览版)**：下载 `Kulo-Setup-0.3.0-win32-x64.exe`（当前用户级 NSIS 安装包），运行安装向导即可完成安装。
+- **Linux (x64 / arm64)**：
+  - **桌面 `.deb` 安装包**（Debian / Ubuntu）：执行 `sudo apt install ./Kulo-0.3.0-linux-amd64.deb`（或 `Kulo-0.3.0-linux-arm64.deb`），同时安装桌面客户端与 `/usr/bin/kulo` 命令行入口。
+  - **服务器无头运行时**：解压 `Kulo-Runtime-0.3.0-linux-x64.tar.gz`（或 `arm64.tar.gz`）后运行 `./Kulo-Runtime-0.3.0-linux-x64/bin/kulo-host`。
+- **Android 11+ (`arm64-v8a`)**：前往 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 或 [kulo.dev/downloads](https://kulo.dev/downloads/) 下载 `Kulo-Android-0.3.0-release-arm64.apk`，既可作为随身客户端，也可按细粒度权限组开启受控执行环境。
+- **iPhone / iPad / Apple Watch (iOS 17+ / iPadOS / watchOS 10+)**：前往 [kulo.dev/testflight](https://kulo.dev/testflight/) 加入 TestFlight 公测。
 
 ### 2. 从源码构建运行
 
@@ -159,14 +162,18 @@ node packages/cli/dist/bin.js open
 
 执行 `open` 后会启动主 Hub 与本机执行环境，并自动打开 `http://localhost:7788`，模型订阅、外部 ACP 客户端与连接器均可在设置页直接配置。
 
-### 3. 接入更多电脑与可选组件
+### 3. 多设备组网、更新与故障恢复
 
 ```sh
-# 将其他 macOS / Linux / Windows 主机接入主 Hub（亦可在设置页自动读取 ~/.ssh/config 一键部署）
+# 将其他 macOS / Linux / Windows 主机接入主 Hub（亦可在设置页自动读取 ~/.ssh/config 一键 SSH 部署）
 node packages/cli/dist/bin.js join --hub <host-address> --invite <invitation>
 
 # 在 Mac mini 或 Linux 服务器上以无头后台服务常驻运行 Hub
 node packages/cli/dist/bin.js host
+
+# 检查并应用签名更新（或使用独立工具 kulo-rescue 进行版本诊断与回滚）
+node packages/cli/dist/bin.js update --check
+kulo-rescue inspect --data-dir <path>
 
 # 为源码运行的节点按需安装浏览器自动化运行依赖（可选）
 pnpm --filter @kulo/env exec agent-browser install
@@ -195,7 +202,7 @@ pnpm --filter @kulo/env exec agent-browser install
 
 | 组件 | 当前范围 |
 | :--- | :--- |
-| **桌面端** | macOS 14+（`arm64` `.dmg`，已签名并公证）、Linux（`x64`/`arm64` `.deb`、`AppImage`、无头 `.tar.gz`）、Windows（实验性 NSIS） |
+| **桌面端** | macOS 14+（`arm64` `.dmg`，已签名并公证）、Windows 10/11（`x64` NSIS，预览版）、Linux（`x64`/`arm64` `.deb` 与无头 `.tar.gz`） |
 | **网页与终端** | 现代桌面及移动端浏览器；跨平台命令行 TUI |
 | **手机与手表端** | iOS 17+、iPadOS、独立 watchOS 10+、Android 11+（随身客户端 + 受控执行环境） |
 | **执行隔离** | Node.js ≥ 22.24（macOS Seatbelt、Linux Bubblewrap、Windows 受限隔离与暂存副本） |

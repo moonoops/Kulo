@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { Button, Checkbox } from "@heroui/react";
-import type { PersonalBridgeAccountView, WorkspaceAgent } from "@kulo/protocol";
+import type { EnvNodeDescriptor, KuloSettingsView, PersonalBridgeAccountView, WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
@@ -13,16 +13,18 @@ import { applySidebarOrder, useSidebarOrder } from "./sidebar-order";
 import { SidebarReorderList } from "./sidebar-reorder-list";
 import { TopicAvatar } from "./topic-avatar";
 import { ErrAlert, icon, TopicRow, type TopicRowProps } from "./topic-row";
+import { isWorkspaceAgentDisconnected, resolveSidebarNotice, SidebarStatusBadge } from "./sidebar-status";
 import { mergeSavedTopic } from "./topic-tree";
-import { WorkAvatar } from "./work-avatar";
+import { resolveAvatarRing, WorkAvatar } from "./work-avatar";
 import "./topic-navigation.css";
 
 const sidebarAvatarSize = 32;
 
-export function AgentNavigation({ agents, activeId, activity, notices, scope, bots, selectedBotId, connected, onSelectBot, onUpdateBot }: {
+export function AgentNavigation({ agents, activeId, activity, notices, scope, bots, selectedBotId, connected, settings, envs, onSelectBot, onUpdateBot }: {
   notices?: ReadonlyMap<string, { attentionCount: number; failureCount: number }>;
   agents: WorkspaceAgent[]; activeId: string; activity: SidebarSharedProps["topicActivity"];
   scope?: string; bots?: readonly PersonalBridgeAccountView[]; selectedBotId?: string | null; connected: boolean;
+  settings?: KuloSettingsView | null; envs?: readonly EnvNodeDescriptor[];
   onSelectBot?: (accountId: string) => void;
   onUpdateBot?: (accountId: string, patch: { displayName?: string; avatarUrl?: string }) => Promise<unknown>;
 }) {
@@ -32,25 +34,31 @@ export function AgentNavigation({ agents, activeId, activity, notices, scope, bo
   const rows = agents.map((agent) => {
     const selected = activeId === agent.topicId;
     const state = activity?.[agent.topicId];
-    const unread = state?.unread;
-    const working = connected && state?.working;
+    const disconnected = isWorkspaceAgentDisconnected(agent, settings, envs);
+    const unread = !!state?.unread;
+    const unreadCount = state?.unreadCount ?? (unread ? 1 : 0);
+    const working = connected && !disconnected && !!state?.working;
     const notice = notices?.get(agent.topicId);
     const failed = !!notice?.failureCount;
     const waiting = !!notice?.attentionCount;
+    const ring = resolveAvatarRing({ working, attention: waiting, failed, disconnected });
+    const badge = resolveSidebarNotice({ failed, attention: waiting, disconnected, unread, unreadCount });
     const label = failed ? t(`${agent.name}，有任务失败`, `${agent.name}, failed task`)
       : waiting ? t(`${agent.name}，有待处理事项`, `${agent.name}, needs attention`)
+      : disconnected ? t(`${agent.name}，已断线`, `${agent.name}, disconnected`)
       : unread ? t(`${agent.name}，有新进度`, `${agent.name}, new progress`) : agent.name;
     return { id: `agent:${agent.id}`, label: agent.name, content: (
-      <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true" data-selected={selected || undefined}>
+      <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true" data-selected={selected || undefined}
+        data-disconnected={disconnected || undefined} data-has-status={badge ? "true" : undefined} data-unread={badge?.kind === "unread" ? "true" : undefined}>
         <Button variant="ghost" className="kulo-personal-bot-select" onPress={() => openTopic(agent.topicId)}
           aria-current={selected ? "page" : undefined}
           aria-label={working ? t(`${label}，正在工作`, `${label}, working`) : label}>
-          <WorkAvatar working={working}>
+          <WorkAvatar ring={ring} disconnected={disconnected}>
             <WorkspaceAvatar agentId={agent.id} avatar={agent.avatar} size={sidebarAvatarSize} name={agent.name} />
           </WorkAvatar>
-          <span className="min-w-0 flex-1 truncate text-left" title={agent.name}>{agent.name}</span>
-          {failed ? icon("error", 12, "kulo-topic-failure") : waiting ? icon("schedule", 14, "kulo-topic-attention") : unread && <span className="kulo-topic-unread" />}
+          <span className="kulo-sidebar-row-name min-w-0 flex-1 truncate text-left" title={agent.name}>{agent.name}</span>
         </Button>
+        {badge && <span className="kulo-sidebar-status-slot" data-notice={badge.kind} aria-hidden="true"><SidebarStatusBadge notice={badge} /></span>}
         <div className="kulo-personal-bot-nav-actions">
           <Button size="sm" isIconOnly variant="ghost" onPress={() => editAgent(agent.id)}
             aria-label={t(`${agent.name} 设置`, `${agent.name} settings`)}>{icon("settings", 16)}</Button>
@@ -105,7 +113,12 @@ export const TopicTreeRow = memo(function TopicTreeRow({
     </Button>
   ) : <span className="kulo-topic-disclosure" aria-hidden="true" />;
   const activity = !connected && row.activity?.working ? { ...row.activity, working: false, running: false } : row.activity;
-  const portrait = !item && <WorkAvatar working={activity?.working}>
+  const ring = resolveAvatarRing({
+    working: activity?.working,
+    attention: row.attentionCount > 0,
+    failed: (row.failureCount ?? 0) > 0,
+  });
+  const portrait = !item && <WorkAvatar ring={ring}>
     <TopicAvatar title={topic.title} avatar={c?.avatar} members={c?.members ?? ["kulo"]} agents={agents} size={36} />
   </WorkAvatar>;
   return <>

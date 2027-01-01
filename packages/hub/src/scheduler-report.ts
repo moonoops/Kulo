@@ -19,9 +19,10 @@ import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import * as ES from "./scheduler-external-settle.js";
 import {
-  isWorkerRelayCommitted, isWorkerRelayOriginCurrent, isWorkerRelayWakeCurrent, ordinaryRelayRetryAt, recordOrdinaryRelay,
+  isWorkerRelayCommitted, isWorkerRelayOriginCurrent, isWorkerRelayWakeCurrent, matchesWorkerRelayRun, ordinaryRelayRetryAt, recordOrdinaryRelay,
   workerRelayGroup, workerRelayKey,
 } from "./scheduler-relay.js";
+import { resolveKuloFallbackRelayInTx } from "./worker-relay-fallback.js";
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
@@ -205,12 +206,18 @@ export async function deliverWorkerRelay(
   if (isInternalAssignment(pending)) return;
   const { id: ticketId, runEpoch } = pending;
   const { key, title, role, boardId, reviewTicketId, originConvId, report, stagedDiff, uncertainReason, hasNativeSession } = relay;
+  const stateSnap = await rt.snapshot(S.KuloStateDoc, ctx);
+  const rootConvId = stateSnap?.topics?.root?.conversationId;
   const targetConv = await rt.conversation(originConvId as ConversationId, ctx);
+  const rootConv = rootConvId && rootConvId !== originConvId
+    ? await rt.conversation(rootConvId as ConversationId, ctx)
+    : targetConv;
   const cached = pending.finalRelay?.runEpoch === runEpoch ? pending.finalRelay.pendingCitations : undefined;
   const { sources, searchSuggestions } = cached ?? citedEvidence(report, evidence);
   const requestId = `kulo:relay:${ticketId}:${runEpoch}`;
   let retryAt: number | undefined;
-  let notifyInline = false, submittedToChat = false;
+  let notifyInline = false, submittedToChat = false, usedFallback = false;
+  let deliveryConvId = originConvId;
   let committed: P.TicketRecord | undefined;
   let committedPeers: P.TicketRecord[] = [];
   let acpRelay: AcpMainBrainRelayDispatch | undefined;
@@ -219,16 +226,75 @@ export async function deliverWorkerRelay(
     const receipt = cur?.finalRelay;
     if (!cur?.finalRelayPending || !receipt || receipt.taskId !== taskId || receipt.runEpoch !== runEpoch || receipt.state !== "pending" || receipt.key !== key) return undefined;
     const sameRun = cur.runEpoch === runEpoch && cur.activeTaskId === undefined;
-    const eligible = sameRun && !isInternalAssignment(cur) && cur.deliveryClaim !== "claimed_inline"
+    const baseValid = sameRun && !isInternalAssignment(cur) && cur.deliveryClaim !== "claimed_inline"
       && !(report.state === "ready" && incompleteAssignment(st, cur))
       && cur.status === (report.state === "blocked" ? "waiting" : report.state === "failed" ? "failed" : "ready")
-      && workerRelayKey(cur) === key && await isWorkerRelayOriginCurrent(tx, cur);
-    if (!eligible || !targetConv || Number(targetConv.id) !== originConvId) {
+      && workerRelayKey(cur) === key;
+    const withhold = () => {
+      delete receipt.fallbackConversationId;
       receipt.state = "withheld";
       delete cur.finalRelayPending;
       if (sameRun && cur.deliveryClaim === "inline_waiting") { cur.deliveryClaim = "escalated"; notifyInline = true; }
-      return undefined;
-    }
+    };
+    const deliverFallbackToRoot = async () => {
+      const fb = await resolveKuloFallbackRelayInTx(tx, cur, { matchesRun: matchesWorkerRelayRun, relayKey: workerRelayKey });
+      if (!fb || !rootConv || Number(rootConv.id) !== fb.rootConvId) { withhold(); return; }
+      if (cur.deliveryClaim === "inline_waiting") { cur.deliveryClaim = "escalated"; notifyInline = true; }
+      const fbCid = fb.rootConvId;
+      const fbPaused = st.pausedChats?.[String(fbCid)];
+      const fbAlready = Boolean(await tx.submissionByRequest(rootConv.id, requestId));
+      if (fbAlready || fbPaused?.some((draft) => draft.requestId === requestId)) {
+        receipt.fallbackConversationId = fbCid;
+        receipt.state = fbAlready ? "submitted" : "pending";
+        delete cur.finalRelayPending;
+        return;
+      }
+      const { native: isAcpRoot } = await automaticRoute(tx, fbCid);
+      const fbTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
+      if (!isAcpRoot && fbTools.length) await injectEventToolsInTx(tx, rootConv.id, fbTools);
+      const fbStagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff, { acpMainBrain: isAcpRoot, ticketId }) : [];
+      const fbExt = cur.externalExecution;
+      const fbNoStaged = !stagedDiff && (isEffectiveExternalReadOnly(cur)
+        || (fbExt?.workspaceMode === "staged" && fbExt.stagedDiff?.hasChanges === false));
+      const fbRelay = compact({
+        ticketId, title, role: cur.memberExecution?.name ?? role, previewOnly: cur.memberExecution?.previewOnly, boardId, reviewTicketId,
+        report, stagedLines: fbStagedLines, sources, uncertainReason, hasNativeSession,
+        acpMainBrain: isAcpRoot, cannotResume: true, noStagedFiles: fbNoStaged, ownExecution: false, assetToolsAvailable: true,
+        fallbackRelay: compact({ originTopicTitle: fb.originLabel, originalSpeaker: cur.memberExecution?.name }),
+      });
+      const fbText = formatWorkerRelayMessage(fbRelay);
+      const fbPrimary = workerRelayMember(cur, report, key);
+      receipt.fallbackConversationId = fbCid;
+      const fbSubmitted = await submitAutomaticChatInputWithMeta(tx, rootConv, {
+        type: "input", content: fbText, whenBusy: "followUp", requestId,
+        entry: {
+          kind: S.WorkerRelayEntry.kind,
+          data: compact({
+            requestId, ...fbPrimary, fallbackFromTopicId: cur.originTopicId, fallbackFromTopicTitle: fb.originLabel,
+            title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
+            question: report.question ?? null, sources: sources.length ? sources : undefined,
+            searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
+          }),
+        },
+      }, rt.now());
+      acpRelay = fbSubmitted.acpRelay;
+      submittedToChat = fbSubmitted.submissionId !== undefined;
+      const fbQueued = !submittedToChat && Boolean(st.pausedChats?.[String(fbCid)]?.some((draft) => draft.requestId === requestId));
+      if (submittedToChat || fbQueued) {
+        receipt.state = submittedToChat ? "submitted" : "pending";
+        delete cur.finalRelayPending;
+        delete receipt.pendingCitations;
+        deliveryConvId = fbCid;
+        usedFallback = true;
+        if (submittedToChat) committed = cloneDurable(cur);
+      } else {
+        withhold();
+      }
+    };
+    const originCurrent = baseValid && await isWorkerRelayOriginCurrent(tx, cur);
+    if (!baseValid) { withhold(); return undefined; }
+    if (!originCurrent) { await deliverFallbackToRoot(); return undefined; }
+    if (!targetConv || Number(targetConv.id) !== originConvId) { withhold(); return undefined; }
     if (report.state === "blocked" && await publishMemberUpdate(tx, cur)) {
       submittedToChat = true;
       receipt.state = "submitted";
@@ -275,10 +341,10 @@ export async function deliverWorkerRelay(
     const active = st.workspaceRuns?.[originConvId];
     if (active && !active.failed) { retryAt = rt.now() + 500; return; }
     const source = await workspaceTicketSource(tx, st, cur);
-    if (st.workspaceLanes?.[originConvId] && !source) { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
+    if (st.workspaceLanes?.[originConvId] && !source) { await deliverFallbackToRoot(); return undefined; }
     const handover = cur.memberExecution ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
     if (handover === "busy") { retryAt = rt.now() + 500; return; }
-    if (handover === "withheld") { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
+    if (handover === "withheld") { await deliverFallbackToRoot(); return undefined; }
     const voiceReply = await ticketVoiceRoute(tx, cur);
     const others = await collectReadyPeers(tx, st, cur, voiceReply);
     let preparedAdvance: PreparedSequentialAdvanceOutcome = { kind: "none" };
@@ -367,7 +433,11 @@ export async function deliverWorkerRelay(
     acpRelay = submitted.acpRelay;
     submittedToChat = submitted.submissionId !== undefined;
     const queuedInPaused = !submittedToChat && Boolean(st.pausedChats?.[String(originConvId)]?.some((draft) => draft.requestId === requestId));
-    receipt.state = submittedToChat ? "submitted" : queuedInPaused ? "pending" : "withheld";
+    if (!submittedToChat && !queuedInPaused) {
+      await deliverFallbackToRoot();
+      return undefined;
+    }
+    receipt.state = submittedToChat ? "submitted" : "pending";
     delete cur.finalRelayPending;
     delete receipt.pendingCitations;
     if (submittedToChat || queuedInPaused) {
@@ -407,27 +477,29 @@ export async function deliverWorkerRelay(
       let valid = false;
       await rt.commit(async (tx) => {
         valid = id && relayKey ? await isWorkerRelayCommitted(tx, id, relayKey)
-          : await isWorkerRelayWakeCurrent(tx, requestId, originConvId);
+          : await isWorkerRelayWakeCurrent(tx, requestId, deliveryConvId);
         return undefined;
       }, ctx);
       return valid;
     };
-    if (waitingReason && await current()) deps.onTicketWaiting?.(ticketId, waitingReason);
+    if (!usedFallback && waitingReason && await current()) deps.onTicketWaiting?.(ticketId, waitingReason);
     if (submittedToChat && deps.onOriginConversationRelayed && await current()) {
-      await deps.onOriginConversationRelayed(originConvId, ctx).catch(warn("watch"));
+      await deps.onOriginConversationRelayed(deliveryConvId, ctx).catch(warn("watch"));
     }
     if (acpRelay && deps.onAcpMainBrainRelay && await current()) {
       await Promise.resolve(deps.onAcpMainBrainRelay(acpRelay, ctx)).catch(warn("wake"));
     }
-    for (const member of [committed, ...committedPeers]) {
-      const result = member.latestReport!, memberKey = member.finalRelay!.key;
-      const valid = () => current(member.id, memberKey);
-      if (deps.onTicketRelayCommitted && await valid()) await deps.onTicketRelayCommitted(member.id, memberKey, ctx);
-      if (!member.externalExecution || member.memberExecution || !isVerificationAcceptedForCurrentTicket(member)) continue;
-      if (result.state === "ready" && result.proposedFacts?.length && deps.commitProposedFacts && await valid()) {
-        await deps.commitProposedFacts(member, result.proposedFacts, ctx).catch(warn("facts"));
+    if (!usedFallback) {
+      for (const member of [committed, ...committedPeers]) {
+        const result = member.latestReport!, memberKey = member.finalRelay!.key;
+        const valid = () => current(member.id, memberKey);
+        if (deps.onTicketRelayCommitted && await valid()) await deps.onTicketRelayCommitted(member.id, memberKey, ctx);
+        if (!member.externalExecution || member.memberExecution || !isVerificationAcceptedForCurrentTicket(member)) continue;
+        if (result.state === "ready" && result.proposedFacts?.length && deps.commitProposedFacts && await valid()) {
+          await deps.commitProposedFacts(member, result.proposedFacts, ctx).catch(warn("facts"));
+        }
+        if (deps.retainExternalMemory && await valid()) await deps.retainExternalMemory(member, result, ctx).catch(warn("report"));
       }
-      if (deps.retainExternalMemory && await valid()) await deps.retainExternalMemory(member, result, ctx).catch(warn("report"));
     }
   }
 }

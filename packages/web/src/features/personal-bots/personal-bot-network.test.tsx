@@ -172,12 +172,13 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   expect(isHiddenInFold(find("手动导入配对凭据（pairing.json，备用）", "label"))).toBe(true);
   expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(true);
 
-  // Clicking "开始蓝牙配对" starts BLE advertising and shows host name & short MG-XXXX device name
+  // Clicking "开始蓝牙配对" starts BLE advertising and shows host name, short MG-XXXX device name, and Apple ID Bluetooth tip
   await click("开始蓝牙配对");
   const advertisingText = q('[role="dialog"]').textContent ?? "";
   expect(advertisingText).toContain("MG-B2C3");
   expect(advertisingText).toContain("MyMac");
-  expect(advertisingText).not.toContain("仍未连上");
+  expect(advertisingText).toContain("同 Apple ID 设备连接提示");
+  expect(advertisingText).toContain("设置 → 蓝牙");
   await click("停止蓝牙配对");
 
   // Expanding Advanced exposes manual pairing.json fallback, optional session ID, and read-only MCP payload
@@ -242,7 +243,7 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   await click("完成");
 });
 
-it("shows Bluetooth permission prompt state with host name and delayed troubleshooting hint after 25s", async () => {
+it("shows Bluetooth permission prompt state with host name and prominent same-Apple-ID Bluetooth restart tip", async () => {
   vi.useFakeTimers();
   try {
     let bleState: Record<string, unknown> = { accountId: "muse", supported: true, state: "idle", hostName: "StudioMini" };
@@ -265,6 +266,11 @@ it("shows Bluetooth permission prompt state with host name and delayed troublesh
     await mount(<Settings />);
     await click("管理 Muse");
     await click("连接信息", '[role="menuitem"]');
+    const initialText = q('[role="dialog"]').textContent ?? "";
+    expect(initialText).toContain("同 Apple ID 设备连接提示");
+    expect(initialText).toContain("登录相同 Apple ID 的设备尝试连接时");
+    expect(initialText).toContain("设置 → 蓝牙");
+
     await click("开始蓝牙配对");
 
     let text = q('[role="dialog"]').textContent ?? "";
@@ -276,13 +282,7 @@ it("shows Bluetooth permission prompt state with host name and delayed troublesh
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
     text = q('[role="dialog"]').textContent ?? "";
     expect(text).toContain("MG-9F1A");
-    expect(text).not.toContain("仍未连上");
-
-    // After 25 seconds still advertising, restrained troubleshooting hint appears
-    await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
-    text = q('[role="dialog"]').textContent ?? "";
-    expect(text).toContain("仍未连上");
-    expect(text).toContain("StudioMini");
+    expect(text).toContain("同 Apple ID 设备连接提示");
 
     await click("停止蓝牙配对");
   } finally {

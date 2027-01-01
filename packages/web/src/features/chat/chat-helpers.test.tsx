@@ -8,7 +8,7 @@ import {
 } from "@kulo/protocol";
 import { deferred } from "../../../test/helpers/react-harness";
 import { kuloRest } from "../../kulo-api";
-import { composerPlaceholder, KuloComposer, type DraftAttachment } from "../../kulo-composer";
+import { composerPlaceholder, KuloComposer, topicComposerPlaceholder, type DraftAttachment } from "../../kulo-composer";
 import { setLanguage } from "../../kulo-i18n";
 import { KULO_ICONS } from "../../kulo-icons";
 import { KuloMarkdown } from "../../kulo-markdown";
@@ -657,7 +657,23 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   ok(render(<RecommendedTasks tasks={[{ id: "1", title: "整理需求",
     prompt: "转待办" }]} onChoose={noop} />),
     ["整理需求"], ["转待办"]);
-  eq(composerPlaceholder(), "描述你的想法，提出你的问题···");
+  eq(composerPlaceholder(), "发消息…");
+  eq(composerPlaceholder("Astra"), "给 Astra 发消息…");
+  eq([
+    topicComposerPlaceholder({ master: true, title: "Kulo" }, "Kulo"),
+    topicComposerPlaceholder({ title: "Astra", collaboration: { kind: "direct" } }, "Kulo"),
+    topicComposerPlaceholder({ title: "哈喽" }, "Kulo"),
+    topicComposerPlaceholder({ title: "第一届鹅鹅大赛", collaboration: { kind: "topic" } }, "Kulo"),
+    topicComposerPlaceholder({ title: "子事项", collaboration: { kind: "item" } }, "Kulo"),
+  ], ["给 Kulo 发消息…", "给 Astra 发消息…", "给 Kulo 发消息…", "发消息…", "发消息…"]);
+  setLanguage("en");
+  eq([
+    composerPlaceholder(),
+    composerPlaceholder("Astra"),
+    topicComposerPlaceholder({ title: "Astra", collaboration: { kind: "direct" } }, "Kulo"),
+    topicComposerPlaceholder({ title: "Team", collaboration: { kind: "topic" } }, "Kulo"),
+  ], ["Message…", "Message Astra…", "Message Astra…", "Message…"]);
+  setLanguage("zh-CN");
   const en = (_z: string, e: string) => e;
   const zh = (z: string) => z;
   const [STOP, CMP, SR, ECC] = ["已停止回复", "已压缩早期上下文", "Stopped replying",

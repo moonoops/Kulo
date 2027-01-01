@@ -46,6 +46,17 @@ export const pageTitle = (page: SettingsPage, language: KuloLanguage = getLangua
 export const pageIcon = (page: SettingsPage): KuloIconName => SETTINGS_PAGES[page][5];
 export const isCollection = (page: SettingsPage): page is HomeCollection => page === "schedules" || page === "archives";
 
+const ORDERED_SETTINGS_PAGES: readonly SettingsPage[] = SETTINGS_GROUPS.flatMap((group) =>
+  (Object.keys(SETTINGS_PAGES) as SettingsPage[]).filter((page) => SETTINGS_PAGES[page][0] === group.id),
+);
+
+export function settingsPageDirection(from: SettingsPage, to: SettingsPage): "page-down" | "page-up" {
+  const fromIdx = ORDERED_SETTINGS_PAGES.indexOf(from);
+  const toIdx = ORDERED_SETTINGS_PAGES.indexOf(to);
+  if (fromIdx < 0 || toIdx < 0 || toIdx >= fromIdx) return "page-down";
+  return "page-up";
+}
+
 export function modulePage(module: SettingsModuleId, intent?: SettingsAssistantEntryIntent["intent"]): SettingsPage {
   if (module === "workers") return "roles";
   if (module === "identity") return intent === "edit-soul" ? "roles" : "memory";

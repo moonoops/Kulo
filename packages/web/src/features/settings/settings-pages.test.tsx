@@ -7,7 +7,7 @@ import { CapabilitiesModule } from "./capabilities-module";
 import { ArchivedConversationsModule } from "./archived-conversations-module";
 import { SETTINGS_MODULES } from "./settings-helpers";
 import { SettingsNavigation } from "./settings-navigation";
-import { findSettingsPages, modulePage, pageTitle, SETTINGS_GROUPS, SETTINGS_PAGES, settingsLink, type SettingsPage } from "./settings-pages";
+import { findSettingsPages, modulePage, pageTitle, SETTINGS_GROUPS, SETTINGS_PAGES, settingsLink, settingsPageDirection, type SettingsPage } from "./settings-pages";
 
 describe("settings entry points", () => {
   it("renders all 8 settings entries expanded under 3 non-collapsible groups", () => {
@@ -84,6 +84,10 @@ describe("settings entry points", () => {
     expect(modulePage("models", "add-oauth")).toBe("models");
     expect(pageTitle("models", "en")).toBe("Models & subscriptions");
     expect(pageTitle("roles", "en")).toBe("Manage Agents");
+    expect(settingsPageDirection("appearance", "machines")).toBe("page-down");
+    expect(settingsPageDirection("machines", "appearance")).toBe("page-up");
+    expect(settingsPageDirection("models", "roles")).toBe("page-down");
+    expect(settingsPageDirection("permissions", "memory")).toBe("page-up");
   });
 
   it("renders models sections top-to-bottom without tabs or background usage caps, and keeps tools unified", () => {

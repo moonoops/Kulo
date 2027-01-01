@@ -92,7 +92,7 @@ describe("current device transport observations", () => {
     const watch = (label: string) => {
       const ws = new EventEmitter() as WebSocket;
       tracker.watchRelay(ws, { "x-kulo-connector-route": "unknown", "x-kulo-connector-source-ip": source.address,
-        "x-kulo-connector-source-port": String(source.port) }, (id) => confirmed.push(`${label}:${id}`));
+        "x-kulo-connector-source-port": String(source.port) }, (m) => confirmed.push(`${label}:${m.relayNodeId}`));
       return ws;
     };
     watch("closed").emit("close");

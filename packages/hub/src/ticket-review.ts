@@ -12,6 +12,7 @@ import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
 import { directMemberOfTopic, resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
+import { isActiveFallbackRelay, isArchivedFallbackRoot } from "./worker-relay-fallback.js";
 import { workspaceActor, workspaceTopic } from "./workspace-topic.js";
 
 type Ticket = Readonly<P.TicketRecord>;
@@ -76,6 +77,12 @@ export function ticketResultReview(scope: TicketReviewScope, t: Ticket): P.Ticke
     && workerRelayKey({ ...t, originTopicId: "root" }) === fingerprint)) return deny;
   if (receipt.state === "pending") return;
   if ((receipt.state === "inline") !== (t.deliveryClaim === "claimed_inline") || t.deliveryClaim === "inline_waiting") return deny;
+  if (receipt.state === "submitted" && receipt.fallbackConversationId !== undefined) {
+    if (isActiveFallbackRelay(scope, t, workerRelayKey)) return;
+    if (!isArchivedFallbackRoot(scope.state, receipt.fallbackConversationId) && source !== "archived") return deny;
+    const key = canonicalFingerprint({ ticket: t.id, receipt: receipt.key, task: receipt.taskId, state: receipt.state, source: t.originTopicId });
+    return { state: "read", key };
+  }
   if (receipt.state !== "withheld" && source !== "archived") return;
   if (t.status === "closed" && receipt.state === "withheld") return { state: "stopped" };
   const key = canonicalFingerprint({ ticket: t.id, receipt: receipt.key, task: receipt.taskId, state: receipt.state, source: t.originTopicId });

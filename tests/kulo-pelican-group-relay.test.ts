@@ -202,7 +202,18 @@ it.each(["normal", "legacy_without_fresh_session"])("publishes each contestant�
       }, opts);
       expect(ticket.status).toBe("ready");
       if (legacy) {
-        expect(ticket.finalRelay?.state).toBe("withheld");
+        const rootCid = Number(hub.rootConversation.id);
+        expect(ticket.finalRelay?.state).toBe("submitted");
+        expect(ticket.finalRelay?.fallbackConversationId).toBe(rootCid);
+        const relay = await next(roster[0], true);
+        expect(relay.turn.promptText).toContain("第一届鹈鹕大赛");
+        const asset = ticket.latestReport!.attachments![0]!;
+        expect(asset.name).toBe(name);
+        const published = await call(relay.turn, "kulo_present", { action: "publish_asset", asset_id: asset.id });
+        expect(published).toMatchObject({ status: "published", id: asset.id });
+        relay.turn.emitText("Kulo 已转达 " + model.name);
+        relay.turn.finish();
+        await waitFor(async () => (await hub.getTopicView("root", BG)).messages.some(m => m.text === "Kulo 已转达 " + model.name), opts);
         continue;
       }
       expect.soft(ticket.finalRelay?.state, model.name).toBe("submitted");
@@ -244,6 +255,11 @@ it.each(["normal", "legacy_without_fresh_session"])("publishes each contestant�
       expect(files).toMatchObject([{ name: file(author), source: origin.id }]);
       expect(hub.uploads.readUploadBytes(hub.uploads.getUpload(files[0]!.id)!).toString()).toBe(drawing(author));
     }
-    expect((await hub.getTopicView("root", BG)).messages).toHaveLength(0);
+    const rootMessages = (await hub.getTopicView("root", BG)).messages;
+    if (legacy) {
+      expect(rootMessages.filter(m => m.text?.startsWith("Kulo 已转达 "))).toHaveLength(roster.length);
+    } else {
+      expect(rootMessages).toHaveLength(0);
+    }
   } finally { release.resolve(); }
 }, 30_000);

@@ -119,6 +119,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Provision verified kulo-connector binary
+        env:
+          KULO_R2_PUBLIC_URL: ${{ vars.KULO_R2_PUBLIC_URL || 'https://releases.kulo.dev' }}
+        run: node packages/desktop/scripts/ensure-connector.mjs
+
       - name: Build workspace packages
         env:
           KULO_MACOS_CLEANUP_PREBUILT: ${{ matrix.platform != 'darwin' && format('{0}/dist/prebuilt/macos-worker-cleanup', github.workspace) || '' }}
@@ -195,6 +200,7 @@ jobs:
           KULO_APPLE_API_ISSUER_ID: ${{ matrix.platform == 'darwin' && secrets.KULO_APPLE_API_ISSUER_ID || '' }}
           KULO_APPLE_API_KEY_P8: ${{ matrix.platform == 'darwin' && secrets.KULO_APPLE_API_KEY_P8 || '' }}
           KULO_UPDATE_TRUST_FILE: ${{ env.KULO_UPDATE_TRUST_FILE }}
+          KULO_REQUIRE_CONNECTOR: "1"
           KULO_REQUIRE_NOTARIZE: ${{ matrix.platform == 'darwin' && '1' || '' }}
         run: node packages/desktop/scripts/package.mjs ${{ matrix.extra_flags }}
 

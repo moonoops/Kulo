@@ -236,6 +236,18 @@ export async function deliverMuseSdkOutbound(opts: {
   return res.ok ? { ok: true } : res;
 }
 
+export type PushDeliveryOutcome = { ok: true } | { ok: false; error: string };
+
+export function summarizeOutboundPushOutcomes(
+  outcomes: readonly (PushDeliveryOutcome | null | undefined)[],
+): { status: "delivered" } | { status: "failed"; statusDetail?: string } | undefined {
+  const valid = outcomes.filter((o): o is PushDeliveryOutcome => Boolean(o));
+  if (!valid.length) return undefined;
+  if (valid.some((o) => o.ok)) return { status: "delivered" };
+  const firstFail = valid.find((o): o is { ok: false; error: string } => !o.ok);
+  return { status: "failed", statusDetail: firstFail?.error };
+}
+
 export async function deliverAccountWebhookOutbound(opts: {
   envelope: Readonly<P.PersonalBridgeTaskEnvelope>;
   eventType: P.McpBridgeEventType;
@@ -247,7 +259,7 @@ export async function deliverAccountWebhookOutbound(opts: {
   baseFetch?: typeof fetch;
   allowPrivateNetwork?: boolean;
   redact: (text: string) => string;
-}): Promise<{ ok: true } | { ok: false; error: string } | null> {
+}): Promise<PushDeliveryOutcome | null> {
   const wh = await opts.vault.get(opts.webhookRef);
   if (!wh?.url) return null;
   const outcome = await deliverAccountWebhookWithRetry({

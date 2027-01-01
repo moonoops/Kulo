@@ -212,7 +212,7 @@ export async function runDesktopRuntime(optionsOverride: {
         keyStore: optionsOverride.keyStore,
         unlock: async failed => stopping ? undefined : unlock.unlock(failed, readDataKeyFile),
       }, config: {
-        stateDir, identityDir, localEnvRoot: workspaceDir, authToken: token, host: "127.0.0.1", port,
+        stateDir, identityDir, webDistDir: options.webDir, localEnvRoot: workspaceDir, authToken: token, host: "127.0.0.1", port,
         envTokens: {}, workerEnvIds: [], enableLocalEnv: true, extraProtectedPaths, managedProgramPaths,
         ...(options.appRoot ? { customization: {
           dataDir, appRoot: options.appRoot, nodePath: process.execPath, runtimeArtifact: release?.artifact, macInventoryHash,

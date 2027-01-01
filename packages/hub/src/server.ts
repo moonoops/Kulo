@@ -70,6 +70,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   if (Object.values(hub.config.envTokens ?? {}).some((t) => t === authToken)) throw new Error("Env 节点密钥不能与 Hub 管理密钥相同。");
 
   const webDistDir = options.webDistDir ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
+  hub._rt.webDistDir = webDistDir;
   const devices = new DeviceInterconnectionManager(hub.config.stateDir, hub.envManager, Object.keys(hub.config.envTokens).length > 0);
   const clusterPaths = options.clusterPaths ?? resolveClusterPaths(path.dirname(hub.config.stateDir), {
     hubStateDir: hub.config.stateDir, peerConfigPath: options.peerConfigPath,

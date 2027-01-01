@@ -70,7 +70,18 @@ export function handleComposerEnter(
   return true;
 }
 
-export const composerPlaceholder = () => tr("描述你的想法，提出你的问题···", "Describe your ideas, ask your questions…");
+export function composerPlaceholder(target?: string) {
+  const name = target?.trim();
+  return name ? tr(`给 ${name} 发消息…`, `Message ${name}…`) : tr("发消息…", "Message…");
+}
+export function topicComposerPlaceholder(
+  topic?: { title?: string; master?: boolean; collaboration?: Pick<TopicCollaboration, "kind"> },
+  agentName?: string,
+) {
+  const kind = topic?.collaboration?.kind;
+  if (kind === "topic" || kind === "item") return composerPlaceholder();
+  return composerPlaceholder(kind === "direct" ? topic?.title : agentName);
+}
 const RASTER = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
 const MIME_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "audio/webm": "webm", "audio/mp4": "m4a", "audio/ogg": "ogg" };
 const MIB = 1024 * 1024;

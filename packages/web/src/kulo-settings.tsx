@@ -1,5 +1,5 @@
 /** Kulo Settings Board & Right Settings Assistant Rail (HeroUI v3). */
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Spinner } from "@heroui/react";
 import type { CapabilitiesWorkspaceSnapshot, ClusterFailoverCandidate, ClusterLocalStatusView, ConnectionWorkspaceSnapshot, EnvNodeDescriptor, KuloSettingsView, ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 import { StatusAlert } from "./components/ui-primitives";
@@ -16,20 +16,42 @@ import type { SystemPermissionEntry } from "./features/system-permissions/system
 import type { AssistantWorkspaceView } from "./kulo-api";
 import { translate as t, useI18n } from "./kulo-i18n";
 import { useDirtyEffect } from "./lib/async-hooks";
+import { preloadableLazy } from "./lib/preloadable-lazy";
 
 export { KuloSettingsRail } from "./features/settings/settings-rail";
 export { SETTINGS_MODULES, type SettingsModuleId };
 
-const ExecutorPreferences = lazy(() => import("./features/settings/executor-preferences").then(m => ({ default: m.ExecutorPreferences })));
-const AppearanceModule = lazy(() => import("./features/settings/appearance-module").then((m) => ({ default: m.AppearanceModule })));
-const AgentsModule = lazy(() => import("./features/settings/agents-module").then((m) => ({ default: m.AgentsModule })));
-const MachinesModule = lazy(() => import("./features/settings/machines-module").then((m) => ({ default: m.MachinesModule })));
-const SystemPermissionsModule = lazy(() => import("./features/settings/system-permissions-module").then((m) => ({ default: m.SystemPermissionsModule })));
-const ModelsModule = lazy(() => import("./features/settings/models-module").then((m) => ({ default: m.ModelsModule })));
-const CapabilitiesModule = lazy(() => import("./features/settings/capabilities-module").then((m) => ({ default: m.CapabilitiesModule })));
-const ConnectionsModule = lazy(() => import("./features/settings/connections-module").then((m) => ({ default: m.ConnectionsModule })));
-const BuiltinMemorySection = lazy(() => import("./features/settings/builtin-memory-section").then((m) => ({ default: m.BuiltinMemorySection })));
-const DataProtectionSection = lazy(() => import("./features/settings/data-protection-section").then((m) => ({ default: m.DataProtectionSection })));
+const ExecutorPreferences = preloadableLazy(() => import("./features/settings/executor-preferences").then(m => ({ default: m.ExecutorPreferences })));
+const AppearanceModule = preloadableLazy(() => import("./features/settings/appearance-module").then((m) => ({ default: m.AppearanceModule })));
+const AgentsModule = preloadableLazy(() => import("./features/settings/agents-module").then((m) => ({ default: m.AgentsModule })));
+const MachinesModule = preloadableLazy(() => import("./features/settings/machines-module").then((m) => ({ default: m.MachinesModule })));
+const SystemPermissionsModule = preloadableLazy(() => import("./features/settings/system-permissions-module").then((m) => ({ default: m.SystemPermissionsModule })));
+const ModelsModule = preloadableLazy(() => import("./features/settings/models-module").then((m) => ({ default: m.ModelsModule })));
+const CapabilitiesModule = preloadableLazy(() => import("./features/settings/capabilities-module").then((m) => ({ default: m.CapabilitiesModule })));
+const ConnectionsModule = preloadableLazy(() => import("./features/settings/connections-module").then((m) => ({ default: m.ConnectionsModule })));
+const BuiltinMemorySection = preloadableLazy(() => import("./features/settings/builtin-memory-section").then((m) => ({ default: m.BuiltinMemorySection })));
+const DataProtectionSection = preloadableLazy(() => import("./features/settings/data-protection-section").then((m) => ({ default: m.DataProtectionSection })));
+
+const MODULE_PRELOADERS: Record<SettingsModuleId, ReadonlyArray<{ preload: () => Promise<void>; isReady: () => boolean }>> = {
+  schedules: [],
+  archives: [],
+  connections: [ConnectionsModule],
+  capabilities: [CapabilitiesModule],
+  models: [ModelsModule],
+  workers: [AgentsModule],
+  identity: [DataProtectionSection, ExecutorPreferences, BuiltinMemorySection],
+  machines: [MachinesModule],
+  permissions: [SystemPermissionsModule, ExecutorPreferences],
+  appearance: [AppearanceModule, ExecutorPreferences],
+};
+
+export function isSettingsModuleReady(module: SettingsModuleId): boolean {
+  return MODULE_PRELOADERS[module].every((item) => item.isReady());
+}
+
+export function preloadSettingsModule(module: SettingsModuleId): Promise<void> {
+  return Promise.all(MODULE_PRELOADERS[module].map((item) => item.preload())).then(() => undefined);
+}
 
 export interface KuloSettingsBoardProps {
   deliveryScope?: string;
@@ -62,6 +84,7 @@ const HUB_MODULES = new Set<SettingsModuleId>(["models", "workers", "identity"])
 const EAGER_MODULES = new Set<SettingsModuleId>(["schedules", "archives"]);
 const NOOP = () => {};
 const ASYNC_NOOP = async () => {};
+const useIsoLayout = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function DataMemorySettings({ connected, settings, topics, onOpenModels, onSettingsUpdated, onDirtyChange }:
   Pick<KuloSettingsBoardProps, "topics" | "onOpenModels" | "onSettingsUpdated" | "onDirtyChange"> & {
@@ -85,6 +108,10 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
     p.onSelectSettingsPage!("models");
   } : p.onNavigateSettings ? () => { void p.onNavigateSettings!({ id: crypto.randomUUID(), module: "models" }).catch(NOOP); } : undefined);
   const { page } = p;
+  const boardRef = useRef<HTMLDivElement>(null);
+  useIsoLayout(() => {
+    if (boardRef.current) boardRef.current.scrollTop = 0;
+  }, [page, module]);
   useEffect(() => {
     if (page !== "memory" || p.entryIntent?.intent !== "configure-memory") return;
     p.onIntentHandled?.(p.entryIntent.id);
@@ -135,8 +162,8 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
   const content = renderers[module]();
   const fallback = <div className="flex flex-1 items-center justify-center py-12"><Spinner size="md" aria-label={t("加载设置", "Loading settings")} /></div>;
   return (
-    <div className="kulo-settings-board" data-settings-module={module} data-kulo-navigation-key={`settings:${page ?? module}`} data-kulo-navigation="content">
-      <div key={page ?? module} className="kulo-settings-page">
+    <div ref={boardRef} className="kulo-settings-board" data-settings-module={module}>
+      <div key={page ?? module} className="kulo-settings-page" data-kulo-navigation-key={`settings:${page ?? module}`} data-kulo-navigation="content">
         {HUB_MODULES.has(module) && !settings && !(suppressHubOfflineAlert && !connected) && (
           <div className="kulo-settings-form">
             <StatusAlert

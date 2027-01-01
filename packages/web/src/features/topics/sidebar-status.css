@@ -1,0 +1,62 @@
+@reference "../../kulo.css";
+
+.kulo-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 19px;
+  height: 19px;
+  padding-inline: 5px;
+  border-radius: 999px;
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.kulo-status-badge--square {
+  width: 19px;
+  padding-inline: 0;
+}
+.kulo-status-badge--unread {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.kulo-status-badge--attention {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 34%, transparent);
+}
+.kulo-status-badge--failed {
+  background: color-mix(in srgb, var(--danger) 17%, transparent);
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 36%, transparent);
+}
+.kulo-status-badge--disconnected {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+}
+
+.kulo-sidebar-status-slot {
+  position: absolute;
+  inset-inline-end: var(--kulo-nav-status-inset, 66px);
+  top: 50%;
+  z-index: 1;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.kulo-navigation-row[data-disconnected="true"] .kulo-sidebar-row-name {
+  opacity: 0.48;
+}
+.kulo-navigation-row[data-unread="true"]:not([data-selected="true"]) .kulo-sidebar-row-name {
+  color: var(--foreground);
+  font-weight: 500;
+}

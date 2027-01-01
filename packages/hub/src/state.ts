@@ -367,18 +367,21 @@ export { rWr as releaseProjectWrite, rSl as releaseSlot };
 export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).reduce((n, t) => n + +(t.status === "queued"), 0)): P.SlotSummary =>
   ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
 export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => {
-  const topic = t.assistant || t.collaboration ? clone(t) : { ...t };
+  const topic = t.assistant || t.collaboration || t.assistantMessageAts ? clone(t) : { ...t };
   if (topic.collaboration) delete topic.collaboration.adminId;
   return topic;
 })
   .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
 type PreviewMessage = Pick<P.ChatDisplayItem, "role" | "text" | "createdAt" | "voiceSummary" | "attachments" | "parts" | "delivery">;
-export type TopicPreview = { preview: string; at?: number; lastAssistantMessageAt?: number };
+export type TopicPreview = { preview: string; at?: number; lastAssistantMessageAt?: number; assistantMessageAts?: number[] };
+const sameNumberList = (a?: readonly number[], b?: readonly number[]) =>
+  a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]));
 export function summarizeTopicPreview(ms: readonly PreviewMessage[], max = 140): TopicPreview | undefined {
   // A preview may describe the user's next question even when the previous
   // reply is still unread. A single outgoing row must never advance its time.
   const reply = ms.findLast(m => !m.delivery && P.isUserFacingAssistantMessage(m));
   const lastAssistantMessageAt = reply?.createdAt ?? 0;
+  const assistantMessageAts = P.recentAssistantMessageAts(ms);
   for (let i = ms.length - 1; i >= 0; i--) {
     const m = ms[i];
     if (!m || (m.role !== "assistant" && m.role !== "user" && !m.voiceSummary)) continue;
@@ -386,7 +389,12 @@ export function summarizeTopicPreview(ms: readonly PreviewMessage[], max = 140):
     const c = raw.replace(/```[\s\S]*?```/g, " [code] ").replace(/[#>*_`~]+/g, " ").replace(/\s+/g, " ").trim();
     if (!c) continue;
     const preview = c.length > max ? `${c.slice(0, max - 1).trimEnd()}…` : c;
-    return compact({ preview, at: typeof m.createdAt === "number" && m.createdAt > 0 ? m.createdAt : undefined, lastAssistantMessageAt });
+    return compact({
+      preview,
+      at: typeof m.createdAt === "number" && m.createdAt > 0 ? m.createdAt : undefined,
+      lastAssistantMessageAt,
+      assistantMessageAts: assistantMessageAts.length ? assistantMessageAts : undefined,
+    });
   }
 }
 export function applyTopicPreview(t: P.TopicSummary, lt: TopicPreview | undefined, fbAt: number) {
@@ -395,10 +403,30 @@ export function applyTopicPreview(t: P.TopicSummary, lt: TopicPreview | undefine
   const replyAt = lt.lastAssistantMessageAt;
   const advanced = replyAt !== undefined && replyAt > (t.lastAssistantMessageAt ?? -1);
   if (advanced) t.lastAssistantMessageAt = replyAt;
-  if (t.lastMessagePreview === lt.preview && (t.lastMessageAt ?? 0) >= at) return advanced;
+  let atsChanged = false;
+  if (lt.assistantMessageAts?.length) {
+    const nextTail = lt.assistantMessageAts.at(-1) ?? 0;
+    const prevTail = t.assistantMessageAts?.at(-1) ?? 0;
+    if ((nextTail > prevTail || (nextTail === prevTail && lt.assistantMessageAts.length >= (t.assistantMessageAts?.length ?? 0)))
+      && !sameNumberList(t.assistantMessageAts, lt.assistantMessageAts)) {
+      t.assistantMessageAts = [...lt.assistantMessageAts];
+      atsChanged = true;
+    }
+  }
+  if (t.lastMessagePreview === lt.preview && (t.lastMessageAt ?? 0) >= at) return advanced || atsChanged;
   t.lastMessagePreview = lt.preview;
   t.lastMessageAt = Math.max(t.lastMessageAt ?? 0, at);
   return true;
+}
+export function enrichTopicPreview(t: P.TopicSummary, c: TopicPreview | undefined, healthSummary: string): P.TopicSummary {
+  if (!c) return t;
+  if (c.lastAssistantMessageAt !== undefined && c.lastAssistantMessageAt > (t.lastAssistantMessageAt ?? -1))
+    t = { ...t, lastAssistantMessageAt: c.lastAssistantMessageAt };
+  if (c.assistantMessageAts?.length && (c.assistantMessageAts.at(-1) ?? 0) >= (t.assistantMessageAts?.at(-1) ?? 0))
+    t = { ...t, assistantMessageAts: c.assistantMessageAts };
+  const diff = (t.lastMessageAt ?? 0) - (c.at ?? 0);
+  if (t.lastMessagePreview && (diff > 0 || (diff === 0 && c.preview !== healthSummary))) return t;
+  return { ...t, lastMessagePreview: c.preview, ...(c.at ? { lastMessageAt: c.at } : {}) };
 }
 const STG_K = ["stagedCwd", "stagedDiff"] as const;
 function clrS(t: T, now: number) {

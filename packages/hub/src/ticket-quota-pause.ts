@@ -442,7 +442,7 @@ export class TicketStagedApplyService {
       readEvidenceText,
       now,
     });
-    if (cur.finalRelay?.runEpoch === cur.runEpoch) cur.finalRelay.viewKey = workerRelayKey(cur);
+    if (ownerKey && cur.finalRelay?.runEpoch === cur.runEpoch) cur.finalRelay.viewKey = workerRelayKey(cur);
     let advancedTicket: P.TicketRecord | undefined;
     let abortedTaskIds: number[] = [];
     if (
@@ -529,14 +529,18 @@ export class TicketStagedApplyService {
       if (info.appliedAt) fail(409, "staged_already_applied", "该任务的隔离副本已经合并，不能再丢弃。");
       if (info.discardedAt) return { discarded: true };
       if (S.isTicketUnfinished(t) || t.cleanupPending) fail(409, "ticket_still_running", "请等待任务结束当前轮执行后再丢弃暂存变更。");
-      await this.d.harness.commit((tx) => assertTicketOperationInTx(tx, t, params.originConversationId), ctx);
+      if (params.originConversationId !== undefined) {
+        await this.d.harness.commit((tx) => assertTicketOperationInTx(tx, t, params.originConversationId), ctx);
+      }
       const cleanupFailed = await this.discardTicketStagedWorkspace(t);
       let advancedTicket: P.TicketRecord | undefined;
       let abortedTaskIds: number[] = [];
       await this.d.harness.commit(async (tx) => {
         const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[t.id];
         if (!cur) return;
-        await assertTicketOperationInTx(tx, t, params.originConversationId);
+        if (params.originConversationId !== undefined) {
+          await assertTicketOperationInTx(tx, t, params.originConversationId);
+        }
         if (params.commandId?.trim()) S.recordProcessedCommand(st, params.commandId.trim(), t.id, "discard_staged");
         const now = Date.now();
         TD.discardStagedMetadataInTx(cur, now);

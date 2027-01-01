@@ -730,15 +730,7 @@ export class HubTopicManager {
     this.#act.set(id, run);
   }
   #enrich(topics: Topic[]) {
-    return topics.map((t) => {
-      const c = this.#pc.get(t.id);
-      if (!c) return t;
-      if (c.lastAssistantMessageAt !== undefined && c.lastAssistantMessageAt > (t.lastAssistantMessageAt ?? -1))
-        t = { ...t, lastAssistantMessageAt: c.lastAssistantMessageAt };
-      const diff = (t.lastMessageAt ?? 0) - (c.at ?? 0);
-      if (t.lastMessagePreview && (diff > 0 || (diff === 0 && c.preview !== HEALTH_SUMMARY))) return t;
-      return { ...t, lastMessagePreview: c.preview, ...(c.at ? { lastMessageAt: c.at } : {}) };
-    });
+    return topics.map((t) => S.enrichTopicPreview(t, this.#pc.get(t.id), HEALTH_SUMMARY));
   }
   emitTopics(topics: Topic[]) {
     const enriched = this.#enrich(topics);

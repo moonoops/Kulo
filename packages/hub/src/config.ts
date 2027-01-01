@@ -157,7 +157,7 @@ export interface KuloCustomizationConfig {
   macInventoryHash?: string;
 }
 export interface KuloHubConfig {
-  stateDir: string; identityDir: string; host: string; port: number; authToken?: string;
+  stateDir: string; identityDir: string; webDistDir?: string; host: string; port: number; authToken?: string;
   envTokens: Record<string, string>; workerEnvIds: string[]; enableLocalEnv: boolean;
   localEnvId?: string; localEnvRoot?: string; localEnvName?: string; extraProtectedPaths?: string[];
   /** Executable resources and registered source. Trusted tools may inspect these under OS write protection. */
@@ -262,6 +262,7 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
   }
   return compact({
     stateDir, identityDir: rawIdDir ? path.resolve(rawIdDir) : path.join(stateDir, "identity"),
+    webDistDir: overrides.webDistDir,
     host: overrides.host ?? (env.KULO_HUB_HOST?.trim() || "127.0.0.1"),
     port: overrides.port ?? parseIntEnv(env.KULO_HUB_PORT, 7788, 1),
     authToken: overrides.authToken ?? (env.KULO_AUTH_TOKEN?.trim() || undefined),

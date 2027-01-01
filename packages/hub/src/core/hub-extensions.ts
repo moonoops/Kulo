@@ -330,6 +330,10 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     cards: () => h().uiCards, projects: pr, envManager: em, uploads,
     chatDevice: (...args) => chatToolPlan(h(), ...args),
     protectedPaths: () => [config.stateDir, liveIdDir()], redact, knownSecrets: () => cm.knownSecrets,
+    profileAvatar: {
+      stateDir: config.stateDir, getPresentation: () => ss.get().presentation,
+      getWebDistDir: () => gh()?._rt.webDistDir ?? config.webDistDir,
+    },
   });
   const publishDiagram = createDiagramPublisher({ cards: () => h().uiCards, uploads, redact });
   const contentExt = createContentToolsExtension({

@@ -98,7 +98,7 @@ export const taskReviewTitle = (review: Tk["resultReview"]) =>
   : review?.state === "unavailable" ? t("访问权限已变更", "Access changed")
   : t("任务结果", "Task result");
 const needAttn = (tk: Tk) => Boolean(
-  tk.resultReview?.state === "unread" || tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk)
+  tk.cleanupPending || tk.pendingWorkspaceApply || (tk.status === "failed" && !isRec(tk)) || isWaitingUser(tk)
   || isWaitingExternalPermissionUser(tk) || isTicketQuotaPaused(tk),
 );
 const doneAt = (tk: StatusTk) => tk.completedAt ?? (tk.status === "ready" && tk.latestReport?.state === "ready" ? tk.latestReport.at : undefined)
@@ -173,17 +173,17 @@ export const ticketTone = (s: P.TicketStatus): TaskTone =>
 export const taskRailTone = (tk: Tk): TaskTone =>
   tk.cleanupPending || tk.pendingWorkspaceApply || hasUndeliveredResult(tk) ? "ask" : isRec(tk) ? "run"
   : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : isRetainedDraft(tk) ? "draft" : isWaitingExternalPermission(tk) ? "wait" : ticketTone(tk.status);
-// Worker activity stays private. A relayed result already has a chat message.
+// Worker activity stays private. Relayed results already appear as chat replies,
+// and opaque result-review / withheld cards are never pushed directly to chat.
 export function isConversationUpdate(tk: Tk) {
   if (tk.status === "closed") return false;
-  if (tk.resultReview) return tk.resultReview.state === "read" || tk.resultReview.state === "unread" || Boolean(tk.cleanupPending);
+  if (tk.resultReview) return Boolean(tk.cleanupPending);
   if (isRec(tk)) return !!tk.cleanupPending;
   if (needAttn(tk) || hasUnmergedChanges(tk) || isTicketRunHealthStuck(tk)) return true;
-  return tk.status === "ready" && (!tk.resultDelivery || hasUndeliveredResult(tk));
+  return tk.status === "ready" && !tk.resultDelivery;
 }
 
-// When the Hub withholds a result, its source is deliberately absent. Only
-// offer the opaque review action in the main chat. Never project its contents.
+// Route cleanup-only review cards to the main chat without exposing their origin.
 export const conversationTaskOwner = (tk: Tk) => tk.resultReview ? "root" : norm(tk.originTopicId);
 
 export const taskHasExpired = (tk: Tk, now: number, hrs: number | null) =>

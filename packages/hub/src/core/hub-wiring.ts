@@ -98,7 +98,7 @@ import { HubQuietDelivery } from "../quiet-delivery.js";
 export interface HubInternals {
   quietDelivery: HubQuietDelivery;
   ext: HubExtensionsBundle; providerId: string; models: Models; providerManager: KuloProviderManager | null;
-  defaultIdentityDir: string; mainWorkspaceDir: string; settingsStore: LiveSettingsStore;
+  defaultIdentityDir: string; mainWorkspaceDir: string; webDistDir?: string; settingsStore: LiveSettingsStore;
   releaseProxy: () => Promise<void>; stateOwner: HubStateOwner; bootGate: BootGateStartResult;
   bootWasFailover: boolean; kuloScrubDigest?: string; memScrubDigest?: string; hasCustomStorage: boolean;
   activeRootConversation: Conversation; listeners: Set<HubEventListener>; inlineWaiters: InlineDispatchWaiters;
@@ -174,7 +174,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const assistantEchoSuppressor = new AssistantEchoSuppressor();
 
   const _rt = {
-    ext, providerId, models, providerManager: pm, defaultIdentityDir, mainWorkspaceDir, settingsStore: ss,
+    ext, providerId, models, providerManager: pm, defaultIdentityDir, mainWorkspaceDir, webDistDir: config.webDistDir, settingsStore: ss,
     releaseProxy: p.releaseProxy, stateOwner: p.stateOwner, bootGate: p.bootGate,
     bootWasFailover: p.bootWasFailover, kuloScrubDigest: p.kuloScrubDigest,
     hasCustomStorage: Boolean(p.hasCustomStorage), activeRootConversation: p.rootConversation,
@@ -653,7 +653,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   const capAssembly = createHubCapabilityAssembly({
     customizationEnabled: !!config.customization,
-    stateDir: config.stateDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
+    stateDir: config.stateDir, getWebDistDir: () => _rt.webDistDir, harness, envManager: em, computer, settingsStore: ss, ambientModel,
     memoryRuntime: mr, personality, skills, search, uploads, uiCards,
     proposeSkill: (cid, input) => settingsAssistant.proposeMainSkillChange(cid, input),
     voice, mediaJobs, appleHealth, connectionsBridge, mediaDelivery, getAndroidHubId: () => _rt.androidHubId, redact, knownSecrets: () => cm.knownSecrets,

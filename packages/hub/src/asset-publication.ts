@@ -19,6 +19,7 @@ import { compact, isRecord } from "./core/validation.js";
 import type { ChatDevicePlan } from "./env-routing-policy.js";
 import { isInternalAssignment, isLegacyExecution } from "./execution-wait-guard.js";
 import { KuloProjectsDoc, assertProjectBinding, type KuloProjects } from "./projects.js";
+import { inspectProfileAvatar, isProfileAvatarRef } from "./profile-avatar-inspection.js";
 import {
   SettingsAssistantDoc, isActiveSettingsConversation, parseSettingsTopicConversationId, settingsTopicId,
   type SettingsAssistantState,
@@ -52,6 +53,11 @@ interface AssetPublisherOptions {
   }) => Promise<ChatDevicePlan>;
   protectedPaths: () => string[]; redact: (text: string) => string;
   knownSecrets?: () => readonly string[];
+  profileAvatar?: {
+    stateDir: string;
+    getPresentation: () => import("@kulo/protocol").PresentationConfig;
+    getWebDistDir?: () => string | undefined;
+  };
 }
 
 export const ASSET_INSPECTION_MAX_SERIALIZED_BYTES = 44 * 1024;
@@ -317,7 +323,9 @@ const inside = (val: string, root: string, impl: typeof path.posix) => {
 };
 const escapedText = (v: string) => v.replace(/[!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/g, "\\$&");
 const ticketMatchesOrigin = (t: TicketRecord, originCid: number, topicId: string | undefined) =>
-  (t.originConversationId ?? Number(ROOT_CONVERSATION_ID)) === originCid && (t.originTopicId ?? "root") === topicId;
+  ((t.originConversationId ?? Number(ROOT_CONVERSATION_ID)) === originCid && (t.originTopicId ?? "root") === topicId)
+  || (topicId === "root" && t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.state === "submitted"
+    && t.finalRelay.fallbackConversationId === originCid);
 const isLiveTicket = (t: TicketRecord | undefined) =>
   Boolean(t && !["stopped", "closed"].includes(t.status) && !t.cleanupPending && t.executionDomain !== "android");
 const sameGrant = (
@@ -514,6 +522,9 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
           });
 
       if (input.assetId) {
+        if (isProfileAvatarRef(input.assetId)) {
+          throw new UiCardError("attachment_delivery_failed", "头像标识仅用于 kulo_inspect_asset 查阅，不可直接作为聊天附件发布。", 400);
+        }
         checkCard(!input.envId, "invalid_asset_publication", "env_id 只用于指定文件路径所在的电脑。");
         checkCard(input.path === `asset:${input.assetId}`, "invalid_asset_publication", "path 和 asset_id 只能选择一个。");
         const init = receivedAsset(await snapshotUploadScope(api, ctx), api, input);
@@ -619,6 +630,19 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
       isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settings),
       "asset_review_denied", "只有主会话可以用此工具查阅附件。", 403,
     );
+    if (input.assetId && isProfileAvatarRef(input.assetId)) {
+      checkCard(!input.envId && !input.ticketId && input.path === `asset:${input.assetId}`, "invalid_asset_publication", "查阅头像只需传入 asset_id。");
+      checkCard(Boolean(opts.profileAvatar), "asset_review_unavailable", "头像查阅服务暂不可用。", 503);
+      const agent = await api.agent(ctx);
+      const model = agent.model && api.models.getModel(agent.model.provider, agent.model.modelId);
+      const supportsImages = model ? model.input.includes("image") : false;
+      return inspectProfileAvatar({
+        target: input.assetId, conversationId: Number(api.conversationId), scope,
+        presentation: opts.profileAvatar!.getPresentation(), uploads: opts.uploads,
+        stateDir: opts.profileAvatar!.stateDir, webDistDir: opts.profileAvatar!.getWebDistDir?.(),
+        offset: input.offset, limit: input.limit, supportsImages, redact: opts.redact,
+      });
+    }
     const asset = input.assetId ? receivedAsset(scope, api, input).asset : await publish(input, api, ctx, true);
     if (asset.kind === "image") {
       const agent = await api.agent(ctx);

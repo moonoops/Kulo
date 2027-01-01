@@ -21,6 +21,8 @@ import {
   buildBridgeAccountView,
   deliverAccountWebhookOutbound,
   deliverMuseSdkOutbound,
+  summarizeOutboundPushOutcomes,
+  type PushDeliveryOutcome,
 } from "./personal-bridge-outbound.js";
 import {
   decodeSignedArtifactToken, encodeSignedArtifactToken, PERSONAL_BRIDGE_CORE_MCP_TOOLS as MCP_TOOLS,
@@ -112,6 +114,7 @@ export interface PersonalBridgeMcpChatHooks {
     botLabel: string;
     taskId: string;
     status: P.PersonalBotMessageStatus;
+    statusDetail?: string;
     text?: string;
     actionUrl?: string;
     options?: string[];
@@ -477,25 +480,20 @@ export class PersonalBridgeManager {
     const subs = Object.values(doc?.subscriptions ?? {}).filter(
       (s) => s.active && s.accountId === envelope.accountId && (!s.expiresAt || s.expiresAt > now),
     );
-    const deliveries: Promise<unknown>[] = [];
+    const trackMessageDelivery =
+      eventType === "message.received" || eventType === "task.available" || eventType === "task.follow_up";
+    const deliveries: Promise<PushDeliveryOutcome | null>[] = [];
     for (const sub of subs) {
       const matched = candidateTypes.find((et) => sub.events.includes(et));
       if (!matched) continue;
       deliveries.push(this.#deliverMcpEvent(sub, {
-        eventType: matched,
-        taskId: envelope.taskId,
-        runId: envelope.runId,
-        accountId: envelope.accountId,
-        agentKind: envelope.agentKind,
-        title: envelope.title,
-        text: envelope.goal,
-        messageId: opts?.messageId,
-        mcpUrl,
-        now,
+        eventType: matched, taskId: envelope.taskId, runId: envelope.runId, accountId: envelope.accountId,
+        agentKind: envelope.agentKind, title: envelope.title, text: envelope.goal,
+        messageId: opts?.messageId, mcpUrl, now,
       }, ctx));
     }
 
-    const recordPushOutcome = async (outcome: { ok: true } | { ok: false; error: string }) => {
+    const recordPushOutcome = async (outcome: PushDeliveryOutcome) => {
       await this.#o.harness.commit(async (tx) => {
         const acc = (await tx.doc(PersonalBridgeDoc)).accounts[envelope.accountId];
         if (!acc) return;
@@ -505,32 +503,15 @@ export class PersonalBridgeManager {
       this.#o.chatHooks?.onSubscriptionsChanged?.(envelope.accountId);
     };
 
-    if (
-      account?.agentKind === "muse"
-      && account.museSdkVaultRef
-      && this.#o.vault
-      && (eventType === "message.received" || eventType === "task.available" || eventType === "task.follow_up")
-    ) {
+    if (account?.agentKind === "muse" && account.museSdkVaultRef && this.#o.vault && trackMessageDelivery) {
       deliveries.push((async () => {
         const outcome = await deliverMuseSdkOutbound({
-          envelope,
-          museSdkVaultRef: account.museSdkVaultRef!,
-          vault: this.#o.vault!,
-          uploads: this.#o.uploads,
-          baseFetch: this.#o.baseFetch,
-          allowPrivateNetwork: this.#o.allowPrivateNetwork,
-          redact: this.#o.redact,
-          rememberSecrets: this.#o.rememberSecrets,
+          envelope, museSdkVaultRef: account.museSdkVaultRef!, vault: this.#o.vault!, uploads: this.#o.uploads,
+          baseFetch: this.#o.baseFetch, allowPrivateNetwork: this.#o.allowPrivateNetwork,
+          redact: this.#o.redact, rememberSecrets: this.#o.rememberSecrets,
         });
         await recordPushOutcome(outcome);
-        if (outcome.ok) {
-          await this.#o.chatHooks?.onTaskEvent?.({
-            accountId: envelope.accountId,
-            botLabel: account.label,
-            taskId: envelope.taskId,
-            status: "delivered",
-          });
-        }
+        return outcome;
       })());
     }
 
@@ -538,55 +519,60 @@ export class PersonalBridgeManager {
     if (webhookRef && this.#o.vault) {
       deliveries.push((async () => {
         const outcome = await deliverAccountWebhookOutbound({
-          envelope,
-          eventType,
-          webhookRef,
-          messageId: opts?.messageId,
-          mcpUrl,
-          vault: this.#o.vault!,
-          now: () => this.#now(),
-          baseFetch: this.#o.baseFetch,
-          allowPrivateNetwork: this.#o.allowPrivateNetwork,
+          envelope, eventType, webhookRef, messageId: opts?.messageId, mcpUrl, vault: this.#o.vault!,
+          now: () => this.#now(), baseFetch: this.#o.baseFetch, allowPrivateNetwork: this.#o.allowPrivateNetwork,
           redact: this.#o.redact,
         });
         if (outcome) await recordPushOutcome(outcome);
+        return outcome;
       })());
     }
-    if (deliveries.length) await Promise.allSettled(deliveries);
+    if (!deliveries.length) return;
+    const settled = await Promise.allSettled(deliveries);
+    if (!trackMessageDelivery) return;
+    const summary = summarizeOutboundPushOutcomes(settled.map((r) => (
+      r.status === "fulfilled" ? r.value : { ok: false as const, error: this.#o.redact(r.reason instanceof Error ? r.reason.message : String(r.reason)) }
+    )));
+    if (summary) {
+      await this.#o.chatHooks?.onTaskEvent?.({
+        accountId: envelope.accountId,
+        botLabel: account?.label ?? envelope.accountId,
+        taskId: envelope.taskId,
+        status: summary.status,
+        ...("statusDetail" in summary && summary.statusDetail ? { statusDetail: summary.statusDetail } : {}),
+      });
+    }
   }
 
   async #deliverMcpEvent(
     sub: P.McpEventSubscriptionRecord,
     input: BridgeEventDeliveryPayloadInput,
     ctx: Context,
-  ): Promise<void> {
+  ): Promise<PushDeliveryOutcome> {
     const secret = sub.signingSecretRef && this.#o.vault
       ? (await this.#o.vault.get(sub.signingSecretRef))?.secret
       : undefined;
     const previousSecret = this.#eventState.getRotatedSecret(sub.id, this.#now());
     const outcome = await deliverWebhookWithRetry({
-      sub,
-      input,
-      secret,
-      previousSecret,
-      now: () => this.#now(),
-      baseFetch: this.#o.baseFetch,
-      allowPrivateNetwork: this.#o.allowPrivateNetwork,
-      redact: this.#o.redact,
+      sub, input, secret, previousSecret, now: () => this.#now(),
+      baseFetch: this.#o.baseFetch, allowPrivateNetwork: this.#o.allowPrivateNetwork, redact: this.#o.redact,
     });
     if (outcome.ok) {
       await this.#o.harness.commit(async (tx) => {
         const s = (await tx.doc(PersonalBridgeDoc)).subscriptions[sub.id];
         if (s) { s.lastDeliveredAt = this.#now(); delete s.lastError; }
       }, ctx);
-    } else if (outcome.gone) {
-      await this.#removeSubscriptions(sub.accountId, [sub.id], ctx);
-    } else {
-      await this.#o.harness.commit(async (tx) => {
-        const s = (await tx.doc(PersonalBridgeDoc)).subscriptions[sub.id];
-        if (s) s.lastError = outcome.error;
-      }, ctx);
+      return { ok: true };
     }
+    if (outcome.gone) {
+      await this.#removeSubscriptions(sub.accountId, [sub.id], ctx);
+      return { ok: false, error: "MCP 事件订阅已失效（HTTP 410），请重新订阅。" };
+    }
+    await this.#o.harness.commit(async (tx) => {
+      const s = (await tx.doc(PersonalBridgeDoc)).subscriptions[sub.id];
+      if (s) s.lastError = outcome.error;
+    }, ctx);
+    return { ok: false, error: outcome.error };
   }
 
   async handleMcpJsonRpc(account: StoredBridgeAccount, body: unknown, ctx: Context = BG): Promise<Record<string, unknown> | null> {

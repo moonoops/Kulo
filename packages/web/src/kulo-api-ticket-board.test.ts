@@ -429,7 +429,7 @@ it("refreshes topic task status on ticket deltas without rewriting seen activity
   const tk = makeTicket({ originTopicId: "A", status: "queued" });
   ws.rx(snap([tk], 1, { topics, selectionVersion: 0 }));
   const first = drawTopics(false);
-  expect(first.A).toEqual({ running: false, queued: true, unread: false });
+  expect(first.A).toEqual({ running: false, queued: true, unread: false, unreadCount: 0 });
   expect(write.mock.calls.some(([key]) => key.startsWith("kulo:topics:seen-activity"))).toBe(true);
   write.mockClear();
   ws.rx(F("topic_activity", { topicId: "B", activity: activity(0, true) }));
@@ -442,7 +442,7 @@ it("refreshes topic task status on ticket deltas without rewriting seen activity
   expect(drawTopics(false).B?.running).toBe(false);
   expect(write.mock.calls.some(([key]) => key.startsWith("kulo:topics:seen-activity"))).toBe(false);
   ws.rx(dlt(1, [{ ...tk, status: "running" }]));
-  expect(drawTopics(false).A).toEqual({ running: true, queued: false, unread: true });
+  expect(drawTopics(false).A).toEqual({ running: true, queued: false, unread: true, unreadCount: 1 });
   ws.rx(dlt(2, [{ ...tk, status: "running", originTopicId: "B" }]));
   const moved = drawTopics(false);
   expect(moved.A?.running).toBe(false);
@@ -458,7 +458,7 @@ it("ignores thinking and tool records when a snapshot lacks topic activity", asy
     { ...reply(3), text: "", toolCalls: [{ id: "t", name: "read", argsSummary: "" }] },
   ];
   ws.rx(vs(0, "root", { messages: [reply(1), reply(0), ...steps], live: live(true) }));
-  expect(ren().topicActivities.root).toEqual(activity(1, true));
+  expect(ren().topicActivities.root).toEqual({ ...activity(1, true), assistantMessageAts: [10] });
   ws.rx(vs(0, "root", { messages: steps }));
   expect(ren().topicActivities.root?.lastAssistantMessageId).toBeUndefined();
 });

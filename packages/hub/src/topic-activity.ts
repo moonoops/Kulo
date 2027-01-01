@@ -4,5 +4,12 @@ export function topicActivity(messages: readonly P.ChatDisplayItem[], live: P.Li
   const latest = P.latestAssistantReply(messages);
   const { busy, queuedCount } = live;
   if (!latest) return { busy, queuedCount };
-  return { busy, queuedCount, lastAssistantMessageId: latest.id, ...(latest.createdAt ? { lastAssistantMessageAt: latest.createdAt } : {}) };
+  const assistantMessageAts = P.recentAssistantMessageAts(messages);
+  return {
+    busy,
+    queuedCount,
+    lastAssistantMessageId: latest.id,
+    ...(latest.createdAt ? { lastAssistantMessageAt: latest.createdAt } : {}),
+    ...(assistantMessageAts.length ? { assistantMessageAts } : {}),
+  };
 }

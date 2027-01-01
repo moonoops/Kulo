@@ -72,7 +72,7 @@ export function MessageReply({ reply, onNavigateReply }: { reply: ChatReplyRefer
 const MessageReplyContext = createContext<((excerpt: string) => void) | undefined>(undefined);
 export const useMessageReply = () => useContext(MessageReplyContext);
 
-const NON_QUOTE = "chat-code-toolbar chat-code-footer chat-playback-row artifact-header artifact-collapsed artifact-feedback artifact-error document-pager xlsx-bar message-reply message-sources message-device-source message-footer selection-quote-bar bubble-sender bubble-time"
+const NON_QUOTE = "chat-code-toolbar chat-code-footer chat-playback-row artifact-header artifact-collapsed artifact-feedback artifact-error document-pager xlsx-bar message-reply message-sources message-device-source message-footer selection-quote-bar bubble-sender bubble-time personal-bot-micro-status"
   .split(" ").map((s) => `.kulo-${s}`).join(", ");
 const EXCLUDED = `${NON_QUOTE}, button, input, textarea, [role="dialog"], iframe`;
 const STRIP = `[aria-hidden="true"], ${NON_QUOTE}`;

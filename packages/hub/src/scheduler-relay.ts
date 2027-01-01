@@ -17,6 +17,7 @@ import { CoordinatorEventEntry, isActiveRootConversation, type KuloDurableState,
 import { currentDelegationOwner } from "./ticket-delegation.js";
 import { isTicketClosed } from "./ticket-card-view.js";
 import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
+import { isWorkerFallbackRelayCurrentInTx } from "./worker-relay-fallback.js";
 import { isWorkerRelayRequest, parseWorkerRelayRequest, relayRequestMatches } from "./worker-relay-request.js";
 import {
   applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, detectReviewRejectionGap,
@@ -202,12 +203,14 @@ async function validateWorkerRelay(tx: ReadTx, ticketId: string, key: string, re
   if (!t || !receipt || receipt.runEpoch !== t.runEpoch || t.deliveryClaim === "inline_waiting"
     || receipt.key !== key || (t.activeTaskId !== undefined && t.activeTaskId !== receipt.taskId)
     || (workerRelayKey(t) !== key && receipt.viewKey !== workerRelayKey(t))) return false;
+  const targetCid = receipt.fallbackConversationId ?? t.originConversationId;
   const requestId = receipt.combinedPrimary?.requestId ?? `kulo:relay:${t.id}:${t.runEpoch}`;
-  const inPaused = Boolean(t.originConversationId && st.pausedChats?.[String(t.originConversationId)]?.some((d) => d.requestId === requestId));
+  const inPaused = Boolean(targetCid && st.pausedChats?.[String(targetCid)]?.some((d) => d.requestId === requestId));
   const validDraft = receipt.state === "pending" && !t.finalRelayPending
-    && (inPaused ? resuming : Boolean(t.originConversationId && await tx.submissionByRequest?.(t.originConversationId as ConversationId, requestId)));
+    && (inPaused ? resuming : Boolean(targetCid && await tx.submissionByRequest?.(targetCid as ConversationId, requestId)));
   if (receipt.state !== "inline" && receipt.state !== "submitted" && !validDraft) return false;
   if ((receipt.state === "inline") !== (t.deliveryClaim === "claimed_inline")) return false;
+  if (receipt.fallbackConversationId !== undefined) return isWorkerFallbackRelayCurrentInTx(tx, t, receipt.fallbackConversationId, { matchesRun: matchesWorkerRelayRun, relayKey: workerRelayKey });
   // Only the shared prompt depends on every peer. A later revision of T2
   // cannot undo a previously verified T1 submission.
   if (!resuming) return isWorkerRelayOriginCurrent(tx, t);
@@ -251,7 +254,9 @@ export async function isWorkerRelayWakeCurrent(
   const match = parseWorkerRelayRequest(requestId);
   if (!match) return false;
   const t = (await tx.doc(KuloStateDoc)).tickets[match[2]!];
-  if (!t || t.originConversationId !== conversationId || t.runEpoch !== Number(match[3])) return false;
+  if (!t || t.runEpoch !== Number(match[3])) return false;
+  const targetCid = t.finalRelay?.runEpoch === t.runEpoch ? (t.finalRelay.fallbackConversationId ?? t.originConversationId) : t.originConversationId;
+  if (targetCid !== conversationId) return false;
   if (match[1] === "external-permission") {
     const permissionId = match[4];
     if (!permissionId || !t.externalExecution?.notifiedPermissions?.includes(permissionId)) return false;
@@ -276,7 +281,7 @@ export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestI
   if (!match) return isWorkerDecisionRequest(requestId) ? (await decisionTicket(tx, cid, requestId))?.relayAssistant : undefined;
   const { tickets } = await tx.doc(KuloStateDoc);
   const t = tickets[match[2]!];
-  if (!t?.relayAssistant || t.originConversationId !== cid || t.runEpoch !== Number(match[3])) return;
+  if (!t?.relayAssistant || (t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.fallbackConversationId !== undefined) || t.originConversationId !== cid || t.runEpoch !== Number(match[3])) return;
   if (match[1] !== "external-permission") {
     if (!relayRequestMatches(t, match)) return;
     if (t.finalRelay?.runEpoch === t.runEpoch) {
@@ -864,17 +869,11 @@ export function resolveTicketSettlementAnchor(
         }
       }
       if (!tName && rawCid) tName = toolNameByCallId.get(rawCid) ?? "";
-      if (tName ? tName !== "kulo_dispatch" : Boolean(Array.isArray(d?.tickets) || d?.action === "inspect" || d?.action === "status")) {
-        continue;
-      }
+      if (tName ? tName !== "kulo_dispatch" : Boolean(Array.isArray(d?.tickets) || d?.action === "inspect" || d?.action === "status")) continue;
       const ownId = extractDispatchedOwnTicketId(e);
-      if (ownId && ownId.toUpperCase() === t.id.toUpperCase()) {
-        anchorId = Number(e.id);
-        break;
-      }
+      if (ownId && ownId.toUpperCase() === t.id.toUpperCase()) { anchorId = Number(e.id); break; }
     }
-    const followUpMinId = anchorId ?? t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId ?? 0;
-    return { anchorId, followUpMinId, boundReqIds };
+    return { anchorId, followUpMinId: anchorId ?? t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId ?? 0, boundReqIds };
   }
   const receipt = t.finalRelay!;
   const curDelivRev = computeDeliverableRevision(t);
@@ -882,10 +881,8 @@ export function resolveTicketSettlementAnchor(
     if (!WorkerRelayEntry.is(e) && !CoordinatorEventEntry.is(e)) continue;
     const d = asRecord(e.data);
     const directMatch = d?.requestId === ownReqId || d?.requestId === effReqId || (d?.ticketId === t.id && !d?.requestId);
-    const rawMembers = Array.isArray(d?.combinedMembers) ? d.combinedMembers : undefined;
-    const memberMatch = rawMembers?.map(asRecord).find((m) =>
-      m?.ticketId === t.id
-      && (m.runEpoch === undefined || Number(m.runEpoch) === t.runEpoch)
+    const memberMatch = (Array.isArray(d?.combinedMembers) ? d.combinedMembers : undefined)?.map(asRecord).find((m) =>
+      m?.ticketId === t.id && (m.runEpoch === undefined || Number(m.runEpoch) === t.runEpoch)
       && (typeof m.relayKey !== "string" || m.relayKey === receipt.key)
       && (typeof m.deliverableRevision !== "string" || m.deliverableRevision === curDelivRev || receipt.viewKey !== undefined),
     );

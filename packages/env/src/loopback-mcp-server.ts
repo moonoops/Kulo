@@ -676,7 +676,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     name: S(120), type_label: S(120), instructions: S(8000),
   }, []), false),
   kulo_web: makeWebTool(),
-  kulo_present: T("kulo_present", "publish_asset(asset_id): check published per file. inspect_asset: offset=nextOffset. generate_*(operation_id,prompt).", O({
+  kulo_present: T("kulo_present", "publish_asset(asset_id): check published. inspect_asset(asset_id|user_avatar|agent_avatar): offset=nextOffset. generate_*(operation_id,prompt).", O({
     action: E(["ui_show", "ui_update", "diagram", "publish_asset", "inspect_asset", "synthesize_speech", "generate_image", "generate_video", "media_status", "report_progress"]),
     evidence: S(480),
     title: S(240), card_id: S(128), revision: I(1, 1_000_000_000), spec_json: S(65_536),

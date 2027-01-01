@@ -414,3 +414,67 @@ it("rejects Object.prototype keys in assertTicketOperationInTx, assertTicketStop
     expect(parseDueTimestamp(impossible, undefined, undefined, 1_700_000_000_000)).toBeUndefined();
   }
 });
+
+it("allows active Kulo fallback relay asset access for an archived topic and immediately revokes it on grant change", async () => {
+  const f = await fixture("submitted");
+  const rootCid = Number(f.hub.rootConversation.id);
+  await f.change(async (t, tx) => {
+    (await tx.doc(KuloStateDoc)).topics![f.topic.id]!.archived = true;
+    t.finalRelay!.fallbackConversationId = rootCid;
+  });
+  expect(f.card().resultReview).toBeUndefined();
+  const { api } = await f.startHttpServer();
+  const asset = "/api/uploads/" + f.file.id;
+  expect((await api.get(asset)).status).toBe(200);
+  await expect(f.hub._rt.capAssembly!.capabilityKernel.present(
+    { scope: "main", conversationId: rootCid }, { action: "inspect_asset", asset_id: f.file.id },
+  )).resolves.toBeDefined();
+  await f.change(async (_, tx) => { (await tx.doc(KuloProjectsDoc)).projects.demo!.grantRevision++; });
+  expect(f.card().resultReview?.state).toBe("unavailable");
+  expect((await api.get(asset)).status).toBe(403);
+  await expect(f.hub._rt.capAssembly!.capabilityKernel.present(
+    { scope: "main", conversationId: rootCid }, { action: "inspect_asset", asset_id: f.file.id },
+  )).rejects.toMatchObject({ code: "capability_forbidden" });
+});
+
+it("lets the user archive/close or discard staged changes on archived or revoked tickets while still blocking model calls", async () => {
+  // 1) Archived topic with reviewed resultReview card (user clicking 归档)
+  const archived = await fixture("submitted");
+  await archived.change(async (_, tx) => { (await tx.doc(KuloStateDoc)).topics![archived.topic.id]!.archived = true; });
+  expect(archived.card().resultReview?.state).toBe("read");
+  await expect(archived.hub.closeTicket({
+    ticketId: id, commandId: "model-close", kind: "obsolete", reason: "model", originConversationId: archived.topic.conversationId,
+  })).rejects.toMatchObject({ code: "ticket_scope_denied" });
+  const closedArchived = await archived.hub.closeTicket({
+    ticketId: id, commandId: "user-archive", kind: "obsolete", reason: "用户归档",
+  });
+  expect(closedArchived.status).toBe("closed");
+  clean(closedArchived);
+
+  // 2) Revoked directory grant with staged changes: user can discard & release write lock, model cannot
+  const revoked = await fixture("submitted");
+  vi.spyOn(revoked.hub._rt.stagedApply, "discardTicketStagedWorkspace").mockResolvedValue(false);
+  await revoked.change(async (t, tx) => {
+    delete t.externalExecution;
+    t.workspaceStaging = {
+      mode: "staged", stagedCwd: "/tmp/staged-copy",
+      stagedDiff: { hasChanges: true, added: ["a.txt"], modified: [], deleted: [], conflictFiles: [] },
+    };
+    const st = await tx.doc(KuloStateDoc);
+    st.slots.writeHolders = [id];
+    (await tx.doc(KuloProjectsDoc)).projects.demo!.grantRevision++;
+  });
+  expect(revoked.card().resultReview?.state).toBe("unavailable");
+  await expect(revoked.hub._rt.stagedApply.discardStagedChanges({
+    ticketId: id, commandId: "model-discard", originConversationId: revoked.topic.conversationId,
+  })).rejects.toMatchObject({ code: "ticket_scope_denied" });
+  await expect(revoked.hub._rt.stagedApply.discardStagedChanges({
+    ticketId: id, commandId: "user-discard",
+  })).resolves.toEqual({ discarded: true });
+  const closedRevoked = await revoked.hub.closeTicket({
+    ticketId: id, commandId: "user-close-revoked", kind: "obsolete", reason: "用户忽略",
+  });
+  expect(closedRevoked.status).toBe("closed");
+  clean(closedRevoked);
+  expect((await revoked.hub.harness.snapshot(KuloStateDoc, BG))?.slots.writeHolders).toEqual([]);
+});

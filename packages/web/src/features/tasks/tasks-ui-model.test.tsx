@@ -289,17 +289,22 @@ describe("task model & lifecycle", () => {
     has(detail, ["已回报", "执行结果", "缺少核验依据"], ["交付结果", "已交付"]);
   });
 
-  it("keeps unread results visible without disclosing titles, old actions, report text or source topics", () => {
+  it("keeps safe labels on review cards without pushing raw result-review cards into chat", () => {
     const held = tk("held", {
       status: "ready", title: "private title", userSummary: "private summary", originTopicId: "other",
       resultDelivery: "withheld", resultReview: { state: "unread", key: "result-key" },
       latestReport: { state: "ready", summary: "private report", at: 1 },
     });
+    const reviewed = { ...held, id: "reviewed", resultDelivery: "submitted" as const, resultReview: { state: "read" as const, key: "result-key" } };
     const rail = ssr(<ConversationTaskMessage ticket={held} now={Date.now()} onProject={noop} onArchive={noop} />);
     has(rail, ["有一项结果待查看"], ["private", "result-key", "归档任务", "暂无后台任务"]);
     const dispatch = { ticketId: held.id, title: held.title, userSummary: held.userSummary, actionLabel: "任务" };
     has(ssr(<TaskDispatchCard dispatch={dispatch} liveTicket={held} onProject={noop} />), ["有一项结果待查看"], ["private", "result-key"]);
-    eq(tm.visibleTaskCards([held], 99_000_000, 1), [held]);
+    eq(tm.isConversationUpdate(held), false);
+    eq(tm.isConversationUpdate(reviewed), false);
+    eq(tm.isConversationUpdate({ ...held, cleanupPending: true }), true);
+    eq(tm.taskNeedsAttention(held), false);
+    eq(tm.visibleTaskCards([held], 99_000_000, 1), []);
     eq(tm.visibleTaskCards([{ ...held, latestReport: undefined, resultReview: { state: "read", key: "result-key" } }], 99_000_000, 1), []);
   });
 
@@ -451,12 +456,13 @@ describe("conversation updates", () => {
       cp("r", { status: "failed", recovery: { state: "recovering", attempts: 1, startedAt: 1, deadlineAt: now + 1000 } }),
       cp("draft", { status: "ready", pendingWorkspaceApply: true, completedAt: 1 }),
       cp("done", { status: "ready", completedAt: now }),
-      ...(["submitted", "inline", "pending"] as const).map(resultDelivery => cp(resultDelivery, { status: "ready", resultDelivery })),
+      ...(["submitted", "inline", "pending", "withheld"] as const).map(resultDelivery => cp(resultDelivery, { status: "ready", resultDelivery })),
       cp("held", { status: "ready", resultReview: { state: "unread", key: "safe" }, resultDelivery: "withheld" }),
+      cp("archived-read", { status: "ready", resultReview: { state: "read", key: "archived" }, resultDelivery: "submitted" }),
       cp("elsewhere", { status: "blocked", originTopicId: "elsewhere" }),
     ];
     expect(conversationTickets(rows, "other-chat", now).map(r => r.id).sort()).toEqual(["done", "draft", "failure", "user"]);
-    expect(conversationTickets(rows, "root", now).map(r => r.id)).toEqual(["held"]);
+    expect(conversationTickets(rows, "root", now).map(r => r.id)).toEqual([]);
     expect(conversationTickets(rows, "elsewhere", now).map(r => r.id)).toEqual(["elsewhere"]);
     expect(conversationTickets(rows, "unknown", now)).toEqual([]);
     has(update(rows[2]!), ["还需要哪个城市？", "待确认"], ["private-device-id", "other-chat"]);

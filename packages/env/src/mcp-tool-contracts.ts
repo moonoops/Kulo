@@ -94,7 +94,7 @@ export const mainContracts: ToolContracts = {
       diagram: { required: ["title", "svg", "fallback_text"], only: ["caption", "motion", "allow_geometry_warnings"] },
       publish_asset: { required: ["asset_id"], only: ["name", "mime_type", "caption"], usage: "Provide a managed asset_id, never a file path." },
       inspect_asset: { required: ["asset_id"], only: ["limit", "offset"], units: { limit: "UTF-16 units", offset: "UTF-16 units" },
-        usage: "Provide a managed asset_id, never a file path. limit is a ceiling. Continue at nextOffset." },
+        usage: "Provide a managed asset_id (or user_avatar/agent_avatar), never a file path. limit is a ceiling. Continue at nextOffset." },
       synthesize_speech: { required: ["text"], only: [] },
       generate_image: { required: ["operation_id", "prompt"], only: [...mediaFields, "aspect_ratio", "count"], fields: { name: S(180) } },
       generate_video: { required: ["operation_id", "prompt"], only: [...mediaFields, "duration_seconds"], fields: { name: S(180) } },

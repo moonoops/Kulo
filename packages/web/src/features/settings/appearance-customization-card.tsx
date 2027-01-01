@@ -6,6 +6,7 @@ import {
 } from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { getAppearanceCustomization, previewAppearanceCustomization, saveAppearanceCustomizationProposal } from "../../kulo-appearance";
+import { composerPlaceholder } from "../../kulo-composer";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
 
@@ -111,7 +112,7 @@ function ValidCard({
           <span className="font-medium">Kulo</span>
           <div className={`${P}__chat`}>{t("今天想一起做点什么？", "What shall we work on today?")}<br />中文阅读 · English text · 0123456789</div>
           <pre className={`${P}__code text-xs`}>const idea = "Hello, Kulo";</pre>
-          <div className={`${P}__input`}>{t("描述你的想法，提出你的问题···", "Describe your ideas, ask your questions…")}</div>
+          <div className={`${P}__input`}>{composerPlaceholder("Kulo")}</div>
           <span className={`${P}__accent`}>{t("发送", "Send")}</span>
         </div>
         <dl className="flex min-w-0 flex-col gap-2 text-xs">

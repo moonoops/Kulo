@@ -172,7 +172,7 @@ export function mcpCallGuide(
     const hint = tool.name === "kulo_skill" || tool.name === "kulo_tool_output_read" ? contract.usage
       : tool.name === "kulo_dispatch" ? [!listed && tool.description, "Default inline_wait_ms=0. Repeats need zoned ISO execute_at."].filter(Boolean).join(" ")
       : tool.name === "kulo_tasks" && !listed ? "diff/apply only for staged projects."
-      : tool.name === "kulo_present" ? "Check published per file. For inspect_asset omit limit for a full page. Use offset=nextOffset as needed."
+      : tool.name === "kulo_present" ? "Check published per file. For inspect_asset (asset_id, user_avatar, or agent_avatar) omit limit for a full page. Use offset=nextOffset as needed."
       : !listed && ["kulo_android", "kulo_connections", "kulo_connection_use", "kulo_task_report", "kulo_service", "kulo_work", "kulo_context", "kulo_artifact"].includes(tool.name)
         ? tool.description : "";
     const parts = [signature && "action: " + signature, fields, actionLimits(schema, contract), hint].filter(Boolean);

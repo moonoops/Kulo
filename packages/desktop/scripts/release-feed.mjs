@@ -195,7 +195,7 @@ if (isDirect) {
     const repo = parseArg(argv, "--repo") ?? process.env.GITHUB_REPOSITORY ?? DEFAULT_REPO;
     const r2PublicUrl = parseArg(argv, "--r2-url") ?? process.env.KULO_R2_PUBLIC_URL ?? "";
     const minDataVersion = parseArg(argv, "--min-data-version") ?? process.env.KULO_MIN_DATA_VERSION;
-    const keyId = (parseArg(argv, "--key-id") ?? process.env.KULO_RELEASE_KEY_ID ?? "default").trim();
+    const keyId = parseArg(argv, "--key-id")?.trim() || process.env.KULO_RELEASE_KEY_ID?.trim() || "default";
     const privKey = process.env.KULO_RELEASE_SIGNING_KEY?.trim();
     if (!tag) throw new Error("缺少 --tag 或 RELEASE_TAG。");
     let macHealth;
@@ -227,9 +227,9 @@ if (isDirect) {
     if (!pubKey) throw new Error("缺少 KULO_RELEASE_PUBLIC_KEY。");
     const trust = buildDefaultUpdateTrustJson({
       publicKeyPem: pubKey,
-      keyId: (process.env.KULO_RELEASE_KEY_ID ?? "default").trim(),
-      r2PublicUrl: process.env.KULO_R2_PUBLIC_URL ?? DEFAULT_R2_URL,
-      repo: process.env.GITHUB_REPOSITORY ?? DEFAULT_REPO,
+      keyId: parseArg(argv, "--key-id")?.trim() || process.env.KULO_RELEASE_KEY_ID?.trim() || "default",
+      r2PublicUrl: process.env.KULO_R2_PUBLIC_URL?.trim() || DEFAULT_R2_URL,
+      repo: process.env.GITHUB_REPOSITORY?.trim() || DEFAULT_REPO,
     });
     fs.writeFileSync(out, JSON.stringify(trust, null, 2) + "\n");
     console.log(`Generated update trust config: ${out}`);

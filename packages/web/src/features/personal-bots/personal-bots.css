@@ -31,22 +31,6 @@
   background: var(--warning);
 }
 
-.kulo-personal-bot-unread {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: var(--kulo-text-caption);
-  line-height: var(--kulo-leading-caption);
-  font-weight: 600;
-  background: var(--foreground);
-  color: var(--background);
-  flex-shrink: 0;
-}
-
 .kulo-personal-bot-sidebar {
   display: flex;
   flex-direction: column;
@@ -138,6 +122,19 @@
   padding-inline-end: 64px;
 }
 
+.kulo-personal-bot-nav-row[data-has-status="true"] .kulo-personal-bot-select,
+.kulo-personal-bot-nav-row[data-editable="true"][data-has-status="true"] .kulo-personal-bot-select,
+.kulo-personal-bot-nav-row[data-has-vendor="true"][data-has-status="true"] .kulo-personal-bot-select,
+.kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"][data-has-status="true"] .kulo-personal-bot-select {
+  padding-inline-end: calc(var(--kulo-nav-status-inset, 66px) + 26px);
+}
+.kulo-personal-bot-nav-row[data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select,
+.kulo-personal-bot-nav-row[data-editable="true"][data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select,
+.kulo-personal-bot-nav-row[data-has-vendor="true"][data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select,
+.kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"][data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select {
+  padding-inline-end: calc(var(--kulo-nav-status-inset, 66px) + 42px);
+}
+
 @media (hover: hover) {
   .kulo-personal-bot-nav-row:not([data-selected="true"]):hover {
     background: color-mix(in oklab, var(--foreground) 4%, transparent);
@@ -206,6 +203,58 @@
   object-fit: cover;
 }
 
+/* Plan A: quiet in-bubble micro-status clock next to BubbleTime without shifting avatar alignment. */
+.kulo-chat-user-text[data-has-micro-status="true"] > .kulo-bubble-time {
+  padding-inline-end: 16px;
+}
+
+.kulo-chat-user-text[data-has-micro-status="true"] > .kulo-bubble-time::after {
+  inset-inline-end: 28px;
+}
+
+.kulo-personal-bot-micro-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-inline-start: 6px;
+  vertical-align: -2px;
+  border-radius: 999px;
+  color: color-mix(in srgb, currentColor 78%, transparent);
+  cursor: help;
+  user-select: none;
+  animation: kulo-personal-bot-clock-pulse 2.2s ease-in-out infinite;
+}
+
+.kulo-personal-bot-micro-status[data-with-time="true"] {
+  position: absolute;
+  bottom: 8px;
+  inset-inline-end: 11px;
+  margin-inline-start: 0;
+  vertical-align: baseline;
+}
+
+.kulo-personal-bot-micro-status--media {
+  align-self: flex-end;
+  color: var(--muted);
+  margin-inline-start: 0;
+}
+
+@keyframes kulo-personal-bot-clock-pulse {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+
+@media (max-width: 650px) {
+  .kulo-chat-user-text[data-has-micro-status="true"] > .kulo-bubble-time::after {
+    inset-inline-end: 26px;
+  }
+  .kulo-personal-bot-micro-status[data-with-time="true"] {
+    inset-inline-end: 9px;
+  }
+}
+
 @media (pointer: coarse) {
   .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-actions {
     opacity: 1;
@@ -224,6 +273,18 @@
   .kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"] .kulo-personal-bot-select {
     padding-inline-end: 74px;
   }
+  .kulo-personal-bot-nav-row[data-has-status="true"] .kulo-personal-bot-select,
+  .kulo-personal-bot-nav-row[data-editable="true"][data-has-status="true"] .kulo-personal-bot-select,
+  .kulo-personal-bot-nav-row[data-has-vendor="true"][data-has-status="true"] .kulo-personal-bot-select,
+  .kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"][data-has-status="true"] .kulo-personal-bot-select {
+    padding-inline-end: calc(var(--kulo-nav-status-inset, 74px) + 26px);
+  }
+  .kulo-personal-bot-nav-row[data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select,
+  .kulo-personal-bot-nav-row[data-editable="true"][data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select,
+  .kulo-personal-bot-nav-row[data-has-vendor="true"][data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select,
+  .kulo-personal-bot-nav-row[data-editable="true"][data-has-vendor="true"][data-has-status="true"]:has(.kulo-status-badge:not(.kulo-status-badge--square)) .kulo-personal-bot-select {
+    padding-inline-end: calc(var(--kulo-nav-status-inset, 74px) + 42px);
+  }
   .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-nav-status {
     inset-inline-end: 46px;
   }
@@ -233,4 +294,13 @@
   .kulo-personal-bot-nav-actions {
     transition: none;
   }
+  .kulo-personal-bot-micro-status {
+    animation: none;
+    opacity: 0.85;
+  }
+}
+
+:root[data-reduce-motion="true"] .kulo-personal-bot-micro-status {
+  animation: none;
+  opacity: 0.85;
 }

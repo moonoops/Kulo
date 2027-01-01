@@ -489,6 +489,18 @@ const apiRouter = createHubRouter<HubHttpRouteContext>([
     );
     return { message };
   }, { keys: ["text", "attachmentIds"], err: badReq("消息参数无效。") }],
+  ["POST", "/api/remote-agents/bots/:accountId/messages/:messageId/retry", async (c) => {
+    assertPersonalBotAccess(c, true);
+    const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));
+    const messageId = decodeUriParam(c.params.messageId!, badReq("消息标识无效。"));
+    const message = await c.hub.remoteAgents.retryPersonalBotMessage(
+      id,
+      messageId,
+      undefined,
+      { ownerId: c.authority.principalId },
+    );
+    return { message };
+  }],
   ["POST", "/api/remote-agents/bots/:accountId/read", async (c) => {
     assertPersonalBotAccess(c, true);
     const id = decodeUriParam(c.params.accountId!, badReq("账号标识无效。"));

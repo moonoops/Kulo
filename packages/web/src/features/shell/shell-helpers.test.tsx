@@ -3,7 +3,7 @@ import { Popover } from "@heroui/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { deferred, findElements, renderWithHooks, resetReactHarness, visibleText } from "../../../test/helpers/react-harness";
 import { setLanguage } from "../../kulo-i18n";
-import { transitionSettingsLayout as trans } from "./settings-transition";
+import { transitionSettingsLayout as trans, transitionSettingsPage as transPage } from "./settings-transition";
 import { TopicContextMenu } from "./topic-context-menu";
 import { useSettingsRailCollapsed } from "./use-workbench-state";
 import { clampPaneSize as clampW, stepPaneSize } from "./pane-resizer";
@@ -167,4 +167,63 @@ it("settings transitions", async () => {
   d2.resolve();
   await d2.promise;
   eq(kt(r2), undefined);
+
+  // Async preload waits briefly before committing, succeeds when uninterrupted, and ignores stale commits when interrupted.
+  const prepOk = deferred<void>();
+  const prepOkFin = deferred<void>();
+  let okCapture: Promise<void> | undefined;
+  stub(vi.fn((cap: () => Promise<void> | void) => {
+    const res = cap();
+    if (res && typeof (res as Promise<void>).then === "function") okCapture = res as Promise<void>;
+    return mkTr(prepOkFin.promise);
+  }));
+  const okUpd = vi.fn();
+  trans("enter", okUpd, { prepare: () => prepOk.promise, prepareTimeoutMs: 500 });
+  expect(okUpd).not.toHaveBeenCalled();
+  prepOk.resolve();
+  await okCapture;
+  expect(okUpd).toHaveBeenCalledOnce();
+  prepOkFin.resolve();
+  await prepOkFin.promise;
+
+  const prep1 = deferred<void>();
+  const prepFin1 = deferred<void>();
+  const prepFin2 = deferred<void>();
+  const skipPrep = vi.fn();
+  let capturedAsync: Promise<void> | undefined;
+  let m = 0;
+  stub(vi.fn((cap: () => Promise<void> | void) => {
+    const res = cap();
+    if (res && typeof (res as Promise<void>).then === "function") capturedAsync = res as Promise<void>;
+    return mkTr(++m === 1 ? prepFin1.promise : prepFin2.promise, skipPrep);
+  }));
+  const staleUpd = vi.fn();
+  const nextUpd = vi.fn();
+  trans("enter", staleUpd, { prepare: () => prep1.promise, prepareTimeoutMs: 500 });
+  expect(staleUpd).not.toHaveBeenCalled();
+  trans("exit", nextUpd);
+  expect(skipPrep).toHaveBeenCalledOnce();
+  expect(nextUpd).toHaveBeenCalledOnce();
+  prep1.resolve();
+  await capturedAsync;
+  expect(staleUpd).not.toHaveBeenCalled();
+  prepFin1.resolve();
+  prepFin2.resolve();
+  await Promise.all([prepFin1.promise, prepFin2.promise]);
+
+  // Settings page transitions flip title slots (a -> b) during commit and clean up on finish.
+  const pageFin = deferred<void>();
+  const slotHistory: Array<string | undefined> = [];
+  const rPage = stub(vi.fn((cap: () => void) => {
+    slotHistory.push(rPage.dataset.kuloTitleSlot);
+    cap();
+    slotHistory.push(rPage.dataset.kuloTitleSlot);
+    return mkTr(pageFin.promise);
+  }));
+  const pageUpd = vi.fn();
+  transPage("page-down", pageUpd);
+  eq([kt(rPage), slotHistory, pageUpd.mock.calls.length], ["page-down", ["a", "b"], 1]);
+  pageFin.resolve();
+  await pageFin.promise;
+  eq([kt(rPage), rPage.dataset.kuloTitleSlot], [undefined, undefined]);
 });

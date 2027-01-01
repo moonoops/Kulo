@@ -1664,7 +1664,7 @@ describe("rename tool, WS activity, auto-archive, and preview", () => {
       { role: "system_note", text: "ignored", createdAt: 1500 },
       { role: "assistant", text: "### Morning Briefing\n- Build **passed** with `0` warnings.",
         createdAt: 2000 },
-    ]), { preview: "Morning Briefing - Build passed with 0 warnings.", at: 2000, lastAssistantMessageAt: 2000 });
+    ]), { preview: "Morning Briefing - Build passed with 0 warnings.", at: 2000, lastAssistantMessageAt: 2000, assistantMessageAts: [2000] });
     const trunc = summarizeTopicPreview([{ role: "assistant", text: "```ts\nconst x = 1;\n```\n" + "A".repeat(200),
       createdAt: 3000 }], 40);
     eq([trunc?.preview.startsWith("[code] A"), trunc?.preview.endsWith("…"),

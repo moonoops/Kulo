@@ -49,7 +49,7 @@ export function bindTicketPushAuthorization(harness: Pick<Harness, "commit">, re
           if (title !== redact(t.title) || body !== (summary && redact(summary))) return;
           if (resultDelivery !== undefined) {
             const r = t.finalRelay;
-            if (!r || r.state !== "submitted" || !await isWorkerRelayCommitted(tx, id, r.key)) return;
+            if (!r || r.state !== "submitted" || r.fallbackConversationId !== undefined || !await isWorkerRelayCommitted(tx, id, r.key)) return;
             return r.taskId + ":" + r.key;
           }
           // An ordinary foreground request for user input can exist without a worker result.

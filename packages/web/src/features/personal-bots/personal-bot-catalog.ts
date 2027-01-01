@@ -155,13 +155,45 @@ export function personalBotStatusText(bot: Pick<P.PersonalBridgeAccountView, "en
   return { label: t("待授权", "Waiting to link"), tone: "pending" };
 }
 
+export function isPersonalBotLivePush(
+  bot: Pick<P.PersonalBridgeAccountView, "deliveryMode" | "hasEventSubscription" | "hasWebhook" | "hasMuseSdk"> & {
+    agentKind?: P.PersonalExternalAgentKind;
+  },
+): boolean {
+  if (isPersonalBotReceiveOnly(bot)) return false;
+  const mode = bot.deliveryMode
+    ?? (bot.hasEventSubscription ? "push_events" : bot.hasMuseSdk ? "push_sdk" : bot.hasWebhook ? "push_webhook" : "poll");
+  return mode === "push_events" || mode === "push_webhook" || mode === "push_sdk";
+}
+
+export function personalBotPendingHint(
+  bot: Pick<P.PersonalBridgeAccountView, "connected" | "lastSeenAt" | "deliveryMode" | "hasEventSubscription" | "hasWebhook" | "hasMuseSdk"> & {
+    agentKind?: P.PersonalExternalAgentKind;
+  },
+  botName: string,
+  optimistic?: boolean,
+): string {
+  if (optimistic) return t("正在发送…", "Sending…");
+  if (!bot.connected && !bot.lastSeenAt) {
+    return t(`${botName} 尚未完成连接，连接后自动同步`, `${botName} is not linked yet — will sync once linked`);
+  }
+  if (isPersonalBotLivePush(bot)) {
+    return t(`正在同步给 ${botName}…`, `Syncing to ${botName}…`);
+  }
+  return t(`已送达 Kulo，等待 ${botName} 下次拉取`, `Sent to Kulo · waiting for ${botName} to pull`);
+}
+
+export function personalBotWorkingLabel(status: "claimed" | "working"): string {
+  return status === "claimed" ? t("已认领", "Claimed") : t("处理中", "Working");
+}
+
 export function personalBotMessageStatusLabel(status: P.PersonalBotMessageStatus): string {
   switch (status) {
-    case "queued": return t("已投递，等待对方同步", "Sent · waiting for bot to sync");
-    case "claimed": return t("对方已认领", "Claimed by bot");
-    case "working": return t("对方处理中", "Bot is working");
-    case "attention": return t("需要你确认", "Needs your input");
-    case "failed": return t("执行失败", "Failed");
+    case "queued": return t("等待同步", "Waiting to sync");
+    case "claimed": return t("已认领", "Claimed");
+    case "working": return t("处理中", "Working");
+    case "attention": return t("需要确认", "Needs input");
+    case "failed": return t("送达失败", "Failed");
     case "replied":
     case "delivered":
     default: return "";

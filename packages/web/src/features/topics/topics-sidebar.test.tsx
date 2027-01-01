@@ -13,14 +13,17 @@ import { TopicAvatar } from "./topic-avatar";
 import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 import { TopicsSidebar } from "./topics-sidebar";
 
-const { createPresses, settingsPresses } = vi.hoisted(() => ({
-  createPresses: [] as Array<() => void>, settingsPresses: [] as Array<() => void>,
+const { createPresses, settingsPresses, exitSettingsPresses } = vi.hoisted(() => ({
+  createPresses: [] as Array<() => void>, settingsPresses: [] as Array<() => void>, exitSettingsPresses: [] as Array<() => void>,
 }));
 vi.mock("@heroui/react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@heroui/react")>();
   return { ...actual, Button: (props: ComponentProps<typeof actual.Button>) => {
       if (typeof props.className === "string" && props.className.includes("kulo-navigation-create")) {
         createPresses.push(() => props.onPress?.({} as never));
+      }
+      if (typeof props.className === "string" && props.className.includes("kulo-settings-back")) {
+        exitSettingsPresses.push(() => props.onPress?.({} as never));
       }
       if (props["aria-label"] === "设置") settingsPresses.push(() => props.onPress?.({} as never));
       return <actual.Button {...props} />;
@@ -36,6 +39,7 @@ const topic = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id,
 function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}, context: Partial<CollaborationContextValue> = {}) {
   createPresses.length = 0;
   settingsPresses.length = 0;
+  exitSettingsPresses.length = 0;
   return renderToStaticMarkup(<CollaborationContext.Provider value={{
     agents: [], available: true, reload: vi.fn(async () => {}), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(), ...context,
   }}><TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
@@ -147,7 +151,17 @@ describe("TopicsSidebar navigation", () => {
     settingsPresses[0]!();
     expect(enterSettings).toHaveBeenCalledOnce();
     expect(selectPage).not.toHaveBeenCalled();
-    expect(renderSidebar([], { ...props, settingsMode: true })).not.toContain("用户菜单");
+    const exitSettings = vi.fn();
+    const settingsHtml = renderSidebar([], { ...props, settingsMode: true, onExitSettings: exitSettings });
+    expect(settingsHtml).not.toContain("用户菜单");
+    const settingsFooter = settingsHtml.match(/<footer\b[^>]*class="[^"]*kulo-navigation-footer[^"]*"[^>]*>([\s\S]*?)<\/footer>/)?.[1] ?? "";
+    expect(settingsFooter).toContain("kulo-settings-back");
+    expect(settingsFooter).toContain("button--lg");
+    expect(settingsFooter).toContain("返回对话");
+    expect(settingsHtml.indexOf("搜索设置")).toBeLessThan(settingsHtml.indexOf("kulo-settings-back"));
+    expect(exitSettingsPresses).toHaveLength(1);
+    exitSettingsPresses[0]!();
+    expect(exitSettings).toHaveBeenCalledOnce();
   });
 
   it("scopes failures and cleanup counts and renders flat pinned-first topics without groups", () => {
@@ -302,29 +316,64 @@ function renderRow(activity?: TopicRowActivity, attentionCount = 0, selected = f
 }
 
 describe("TopicRow", () => {
-  it("renders running, queued, idle, failure, and capped attention states with accessible labels", () => {
-    const running = renderRow({ running: true, queued: false, unread: true }, 2, true);
+  it("renders unified left rings and right soft badges across working, unread counts, attention, failure, and disconnected states", () => {
+    const running = renderRow({ running: true, queued: false, unread: true, unreadCount: 3 }, 2, true);
     expect(running).toContain('aria-current="page"');
     expect(running).toContain('aria-label="正在处理，有新进度，2 项待处理"');
     expect(running).toContain("kulo-thinking-indicator--compact");
     expect(running).toContain('data-notice="attention"');
+    expect(running).toContain(">?<");
 
     const queued = renderRow({ running: false, queued: true, unread: false }, 2);
-    expect(queued).toContain('aria-label="排队中，2 项待处理"');
+    expect(queued).toContain('aria-label="2 项待处理"');
+    expect(queued).not.toContain("排队中");
     expect(queued).not.toContain("kulo-thinking-indicator");
 
     const idle = renderRow({ running: false, queued: false, unread: false });
     expect(idle).not.toContain('role="img"');
     expect(idle.match(/class="kulo-topic-state-slot"/g)).toHaveLength(2);
 
-    const failed = renderRow({ running: true, queued: true, unread: true }, 2, false, 1);
+    const failed = renderRow({ running: true, queued: true, unread: true, unreadCount: 4 }, 2, false, 1);
     expect(failed).toContain('aria-label="正在处理，1 项执行失败，有新进度，2 项待处理"');
     expect(failed).toContain('data-notice="failed"');
+    expect(failed).toContain(">!<");
     expect(failed).not.toContain("kulo-topic-attention");
 
-    const capped = renderRow({ running: false, queued: false, unread: true }, 14);
+    const unreadCount = renderRow({ running: false, queued: false, unread: true, unreadCount: 120 });
+    expect(unreadCount).toContain('data-notice="unread"');
+    expect(unreadCount).toContain(">99+<");
+
+    const capped = renderRow({ running: false, queued: false, unread: true, unreadCount: 5 }, 14);
     expect(capped).toContain('aria-label="有新进度，14 项待处理"');
-    expect(capped).toContain('class="kulo-topic-attention">9+</span>');
+    expect(capped).toContain('data-status-kind="attention">?<');
+  });
+
+  it("shows disconnected dimming and right unlink badge for offline external workspace agents and unlinked personal bots", () => {
+    const offlineAgent = {
+      id: "codex-agent", name: "Codex", topicId: "private-codex", instructions: "", memory: "", revision: 1,
+      assistant: { defaultModel: "", thinkingLevel: "medium" as const, mainBrain: { provider: "acp:codex" as const, modelId: "gpt-5", thinkingLevel: "medium" as const, clientId: "client-1" } },
+    };
+    const settings = {
+      blocks: { roles: { value: {} } },
+      externalClients: {
+        "client-1": { id: "client-1", kind: "codex", envId: "mac-mini", models: [], updatedAt: 1 },
+      },
+    } as never;
+    const envs = [{ id: "mac-mini", name: "Mac mini", kind: "reverse-ws", online: false, platform: "darwin", arch: "arm64", rootDir: "/", capabilities: [], connectedAt: 1, lastSeenAt: 1 }] as never;
+    const html = renderSidebar([], {
+      connected: true,
+      settings,
+      envs,
+      personalBots: [{
+        accountId: "grok-1", agentKind: "grok-bot", label: "GrokBot", enabled: true, hasToken: true, hasWebhook: false,
+        privacyTier: "public_safe", connected: false, createdAt: 1, updatedAt: 1,
+      }],
+      onSelectPersonalBot: vi.fn(),
+    }, { agents: [offlineAgent] });
+    expect(html).toContain('aria-label="Codex，已断线"');
+    expect(html.match(/data-disconnected="true"/g)?.length).toBeGreaterThanOrEqual(4);
+    expect(html.match(/data-status-kind="disconnected"/g)).toHaveLength(2);
+    expect(html).not.toContain('data-ring="');
   });
 
   it("exposes quick pin/archive actions, neutral menu trigger, and pinned/archived attributes", () => {

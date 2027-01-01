@@ -22,13 +22,16 @@ import { MuseBlePairingManager } from "./muse-ble-manager.js";
 import { vaultRecordToMuseSdkCredentials } from "./muse-link-client.js";
 import { PersonalBridgeManager } from "./personal-bridge.js";
 import {
-  connectPersonalBotFlow,
   PERSONAL_BOT_CHAT_MCP_TOOLS,
   PersonalBotChatStore,
+} from "./personal-bridge-chat.js";
+import {
+  connectPersonalBotFlow,
+  retryPersonalBotMessageFlow,
   sendPersonalBotMessageFlow,
   updatePersonalBotFlow,
   type PersonalBotsBridgePorts,
-} from "./personal-bridge-chat.js";
+} from "./personal-bridge-chat-flows.js";
 import { createPersonalBridgeDriver } from "./personal-bridge-driver.js";
 import { PersonalBridgeOAuthManager } from "./personal-bridge-oauth.js";
 import {
@@ -136,8 +139,8 @@ export class RemoteAgentService {
         onSubscriptionsChanged: (accountId) => options.onPersonalBotsChanged?.(accountId),
         onExtraTool: (acc, name, args, ctx) => this.chat.handleChatMcpTool(acc, name, args, ctx),
         onTaskEvent: async (ev) => {
-          if (ev.status === "claimed" || ev.status === "working" || ev.status === "delivered") {
-            await this.chat.updateMessageStatusByTask(ev.accountId, ev.taskId, ev.status);
+          if (ev.status === "claimed" || ev.status === "working" || ev.status === "delivered" || (ev.status === "failed" && !ev.text)) {
+            await this.chat.updateMessageStatusByTask(ev.accountId, ev.taskId, ev.status, ev.statusDetail);
           } else if (ev.text) {
             await this.chat.appendBotMessage(ev.accountId, ev.botLabel, {
               text: ev.text, status: ev.status, taskId: ev.taskId,
@@ -375,6 +378,15 @@ export class RemoteAgentService {
     opts?: { attachmentIds?: readonly string[]; ownerId?: string },
   ) {
     return sendPersonalBotMessageFlow(this.chat, this.#botPorts(), accountId, text, markRead, ctx, opts);
+  }
+
+  retryPersonalBotMessage(
+    accountId: string,
+    messageId: string,
+    ctx: Context = BG,
+    opts?: { ownerId?: string },
+  ) {
+    return retryPersonalBotMessageFlow(this.chat, this.#botPorts(), accountId, messageId, ctx, opts);
   }
 
   async saveVaultCredential(ref: string, fields: Record<string, string>): Promise<void> {

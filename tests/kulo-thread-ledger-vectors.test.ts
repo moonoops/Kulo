@@ -3,6 +3,7 @@ import {
   reduceThreadLedger, threadPageItems, threadSendKey, type ChatDisplayItem, type ThreadEvent, type ThreadLedger,
 } from "@kulo/protocol";
 import { currentThreadPage, type HubState, type PatchHubState } from "../packages/web/src/kulo-api";
+import { TopicMemoryCache } from "../packages/web/src/features/chat/offline-cache-client";
 import { dispatchHubWsMessage, type IncomingHubMsg, type WsCtx } from "../packages/web/src/kulo-api-ws";
 import { bindSendAliases, mergeChatSubmissions, outboxSubmissions, type ReliableOutboxRecord } from "../packages/web/src/features/chat/reliable-outbox";
 import fixture from "./fixtures/thread-ledger-vectors.json" with { type: "json" };
@@ -26,7 +27,7 @@ function webThread() {
   let state = { recentMessages: [], outboxRecords: records, ticketSnapshotVersion: 0, topicActivities: {}, agentTerminal: null } as unknown as HubState;
   const patch: PatchHubState = update => { state = typeof update === "function" ? update(state) : { ...state, ...update }; };
   const ctx = {
-    ws: {}, sock: {}, r: { topic: "root", selVer: 0, seenIds: new Set() },
+    ws: {}, sock: {}, r: { topic: "root", selVer: 0, seenIds: new Set(), topicCache: new TopicMemoryCache() },
     ops: { patch, applyDeliveryIdentity() {}, cancelLive() {} }, acceptsFrame: () => true,
   } as unknown as WsCtx;
   const dispatch = (frame: object) => dispatchHubWsMessage(frame as IncomingHubMsg, ctx);

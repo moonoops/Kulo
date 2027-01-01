@@ -787,13 +787,17 @@ export class TicketControlService {
       if (S.ownRecordValue(st.processedCommands, cleanCmdId)) DR.legacyDeliveryConflict();
       assertRecoveryGuard(st, recoveryGuard);
       if (recoveryGuard && eff.kind !== "superseded") throw new Error("未解决的失败不能在自动恢复中忽略。");
+      const viewCard = async () => {
+        const scope = await ticketReviewScope(tx), review = ticketResultReview(scope, t);
+        return review || pendingTicketResult(t) ? safeTicketCard(t, review) : this.#card(t);
+      };
       if (t.status === "closed" && eff.originConversationId === undefined) {
         await DR.writeDeliveryReceipt(tx, intent, { ticketId: eff.ticketId });
-        return { card: this.#card(t), changed: false };
+        return { card: await viewCard(), changed: false };
       }
       if (S.isTicketUnfinished(t)) throw new Error(`Ticket '${eff.ticketId}' is still ${t.status}; stop it or wait until settled before closing.`);
       if (t.status === "stopped" && eff.originConversationId !== undefined) throw new Error(`Ticket '${eff.ticketId}' is human-stopped; cannot overwrite as closed.`);
-      if (t.status !== "stopped") await assertTicketOperationInTx(tx, t);
+      if (eff.originConversationId !== undefined && t.status !== "stopped") await assertTicketOperationInTx(tx, t);
       if (eff.kind === "superseded") {
         if (!eff.replacementTicketId) throw new Error("replacementTicketId is required when kind='superseded'");
         const rep = S.ownRecordValue(st.tickets, eff.replacementTicketId);
@@ -843,7 +847,7 @@ export class TicketControlService {
         }
       }
       pruneClosedSubagentsInTx(st);
-      return { card: this.#card(t), changed: true, stagedToDiscard: staged };
+      return { card: await viewCard(), changed: true, stagedToDiscard: staged };
     }, ctx);
     if (stagedToDiscard) {
       await d.ports.stagedApply.discardTicketStagedWorkspace(stagedToDiscard);

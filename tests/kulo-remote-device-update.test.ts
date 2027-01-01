@@ -698,17 +698,19 @@ describe("remote device version & upgrade protocol", () => {
     stubCleanHubEnv();
     const trustDir = useTempDir("kulo-trust-");
     const { publicPem, privateKey } = makeEd25519Keys();
+    const [maj, min] = KULO_VERSION.split(".").map(Number);
+    const newerVersion = `${maj}.${min + 1}.0`;
     const feedUrl = await startLocalFeedServer({
       formatVersion: 1,
-      version: "0.3.0",
-      tag: "v0.3.0",
+      version: newerVersion,
+      tag: `v${newerVersion}`,
       publishedAt: new Date().toISOString(),
       artifacts: [{
         target: "linux-x64-runtime",
         platform: "linux",
         arch: "x64",
         kind: "headless-runtime",
-        name: "Kulo-Runtime-0.3.0-linux-x64.tar.gz",
+        name: `Kulo-Runtime-${newerVersion}-linux-x64.tar.gz`,
         size: 1024,
         sha256: sha256("dummy"),
       }],
@@ -744,12 +746,12 @@ describe("remote device version & upgrade protocol", () => {
     const checkedRes = await api.post<{ hubVersion: string; latestRelease?: { version: string }; view: DeviceInterconnectionView }>("/api/devices/check-updates", {});
     expect(checkedRes.status).toBe(200);
     expect(checkedRes.data.hubVersion).toBe(KULO_VERSION);
-    expect(checkedRes.data.latestRelease?.version).toBe("0.3.0");
-    expect(checkedRes.data.view.latestRelease?.version).toBe("0.3.0");
+    expect(checkedRes.data.latestRelease?.version).toBe(newerVersion);
+    expect(checkedRes.data.view.latestRelease?.version).toBe(newerVersion);
 
     const localUpdate = await api.post("/api/devices/local/update", { force: false });
     expect(localUpdate.status).toBe(200);
-    expect(onLocalDesktopUpdate).toHaveBeenCalledWith(expect.any(Function), "0.3.0", undefined);
+    expect(onLocalDesktopUpdate).toHaveBeenCalledWith(expect.any(Function), newerVersion, undefined);
 
     // Pair a computer peer reporting older version 0.1.0 with remote-update-v1.
     const invRes = await api.post<{ deviceId: string; command: string }>("/api/devices/invitations", {
