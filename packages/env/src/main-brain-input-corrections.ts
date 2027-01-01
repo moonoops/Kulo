@@ -1,4 +1,4 @@
-import { parseHistoryCitationRef } from "@kulo/protocol";
+import { MCP_TEXT_MAX_BYTES, parseHistoryCitationRef } from "@kulo/protocol";
 import { CTRL_RE, isObj } from "./external-agent-rpc.js";
 import { E, I, O, S, validBySchema, type SchemaField } from "./mcp-input-schema.js";
 
@@ -18,10 +18,10 @@ const readMistakeSchema = O({
 }, ["action"]);
 const readLimitMistake = O({
   action: E(["history_read"]), ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER),
-  limit: I(1, 6000), length: I(1, 6000), maxChars: I(1, 6000),
+  limit: I(1, MCP_TEXT_MAX_BYTES), length: I(1, MCP_TEXT_MAX_BYTES), maxChars: I(1, MCP_TEXT_MAX_BYTES),
 }, ["action", "ref"]);
 const readRefMistake = O({
-  action: E(["history_read"]), id: S(64), source_ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
+  action: E(["history_read"]), id: S(64), source_ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, MCP_TEXT_MAX_BYTES),
 }, ["action"]);
 
 function memoryReadInputHint(args: Record<string, unknown>, validate: Validator): InputCorrection | undefined {
@@ -44,7 +44,7 @@ function memoryReadInputHint(args: Record<string, unknown>, validate: Validator)
   }
   if (args.action === "history_read" && parseHistoryCitationRef(args.ref) && validBySchema(args, readLimitMistake, true)
     && ["limit", "length", "maxChars"].filter(k => Object.hasOwn(args, k)).length === 1) {
-    return { code: "history_read_max_chars", text: "No history was read. Retry history_read with the exact ref, optional offset and max_chars (1–6000) only." };
+    return { code: "history_read_max_chars", text: "No history was read. Retry history_read with the exact ref, optional offset and max_chars only. Omit max_chars for a full page." };
   }
   if (!validBySchema(args, readMistakeSchema, true)) return;
   if (args.query_text !== undefined) {

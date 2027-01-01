@@ -34,6 +34,8 @@ export function revisionEvidence(ticket: Ticket, feedback: string, uploads: Pick
   const files = [...(report.attachments ?? []), ...(report.overflowAsset ? [report.overflowAsset] : [])];
   const evidence = canonicalFingerprint({
     body: files.length ? undefined : (report.deliverable || report.summary).trim(),
+    ...(report.publicSubmission && { publicText: report.publicSubmission.text,
+      selected: report.publicSubmission.files.map(({ digest, caption }) => ({ digest, caption })) }),
     files: files.map(file => {
       const record = uploads.getUpload(file.id)?.record;
       if (!record?.sha256 || record.size !== file.size) throw new KuloHttpError(409, "assignment_review_blocked", "无法核实原成果版本。");

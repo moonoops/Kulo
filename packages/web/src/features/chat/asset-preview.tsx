@@ -1,13 +1,12 @@
-import { Button, Card, Link, Modal } from "@heroui/react";
+import { Button, Card } from "@heroui/react";
 import type { ChatAttachment } from "@kulo/protocol";
 import { createPortal } from "react-dom";
 import {
-  lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState,
-  type ComponentType, type KeyboardEvent, type PointerEvent,
+  lazy, Suspense, useEffect, useLayoutEffect, useRef, useState,
+  type ComponentType,
 } from "react";
 import { AppModal } from "../../components/ui-primitives";
 import { resolveAssetUrl } from "../../kulo-api";
-import { useResolvedAppearanceMode } from "../../kulo-appearance";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { KuloMarkdown } from "../../kulo-markdown";
@@ -16,36 +15,27 @@ import { useImageRefresh } from "../../lib/use-image-refresh";
 import { CodeBlock } from "./code-block";
 import { filePreviewKind, isOversizedOfficeFile, movePreview, readFileAsset, readTextPreview, type FilePreviewKind } from "./file-actions";
 import type { PreviewFile } from "./markdown-document";
-import { FileActions, FileHeader, FileName, formatAssetSize } from "./file-header";
+import { FileActions, FileHeader, FileName } from "./file-header";
 import { PreviewTable, delimitedSheet } from "./table-preview";
 import { HtmlPreview, SvgPreview, useFileReading } from "./file-reading";
 import "./file-preview.css";
+import {
+  constrainPreviewPan, constrainPreviewScale, fitPreviewScale, ImageLightbox, previewPanLimits,
+  safeContentUrl, usePaperTheme, zoomPreviewAtPoint,
+  type ImagePreviewSource, type PreviewableImage, type PreviewSize,
+} from "./image-lightbox";
 import { ModalFooterComposer, usePreviewCommandContext, type ModalFooterComposerTarget } from "./modal-footer-composer";
-import { PreviewFeedback, useElementSize } from "./office-preview-shell";
+import { PreviewFeedback } from "./office-preview-shell";
 import "./chat-content.css";
 import "./chat-ui.css";
 
 export { isPreviewableFile } from "./file-actions";
-export interface PreviewSize { width: number; height: number }
-export interface ImagePreviewSource { asset?: ChatAttachment; src: string; name: string; size?: number; width?: number; height?: number }
-export interface PreviewableImage extends ImagePreviewSource { gallery?: ImagePreviewSource[]; index?: number }
-type Pan = { x: number; y: number };
+export {
+  constrainPreviewPan, constrainPreviewScale, fitPreviewScale, ImageLightbox as AssetPreview,
+  previewPanLimits, safeContentUrl, zoomPreviewAtPoint,
+  type ImagePreviewSource, type PreviewableImage, type PreviewSize,
+};
 type LoadState = { forSrc: string | undefined; useOriginal: boolean; failed: boolean; attempt: number };
-const PAD = 24;
-const MAX_SCALE = 8;
-const DIRS: Record<string, [number, number]> = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
-const inner = (v: number) => Math.max(1, v - PAD * 2);
-const clamp = (v: number, lim: number) => (lim > 0 ? Math.max(-lim, Math.min(lim, v)) : 0);
-
-export const fitPreviewScale = (img: PreviewSize, vp: PreviewSize) =>
-  img.width <= 0 || img.height <= 0 || vp.width <= 0 || vp.height <= 0 ? 1 : Math.min(1, inner(vp.width) / img.width, inner(vp.height) / img.height);
-export const constrainPreviewScale = (scale: number, fit: number) => Math.min(MAX_SCALE, Math.max(Math.min(fit, 0.1), scale));
-export const previewPanLimits = (img: PreviewSize, vp: PreviewSize, scale: number): Pan =>
-  ({ x: Math.max(0, (img.width * scale - inner(vp.width)) / 2), y: Math.max(0, (img.height * scale - inner(vp.height)) / 2) });
-export function constrainPreviewPan(pan: Pan, img: PreviewSize, vp: PreviewSize, scale: number): Pan {
-  const lim = previewPanLimits(img, vp, scale);
-  return { x: clamp(pan.x, lim.x), y: clamp(pan.y, lim.y) };
-}
 export const initialAssetImageLoadState = (forSrc: string | undefined): LoadState => ({ forSrc, useOriginal: false, failed: false, attempt: 0 });
 const normLoad = (s: LoadState, src: string | undefined) => (s.forSrc === src ? s : initialAssetImageLoadState(src));
 export const resolveAssetImageDisplaySrc = (src: string | undefined, thumb: string | undefined, s: LoadState) =>
@@ -58,18 +48,7 @@ export function transitionAssetImageError(s: LoadState, src: string | undefined,
 export const transitionAssetImageRetry = (s: LoadState, src: string | undefined): LoadState =>
   ({ forSrc: src, useOriginal: false, failed: false, attempt: normLoad(s, src).attempt + 1 });
 export { formatAssetSize } from "./file-header";
-export const safeContentUrl = (v: string, allowBlob = false) =>
-  !v || /[\u0000-\u0020\\]/.test(v) ? undefined
-    : (v.startsWith("/") && !v.startsWith("//")) || /^https?:\/\//i.test(v) || (allowBlob && /^blob:https?:\/\//i.test(v)) ? v : undefined;
 export const resolveImageThumbUrl = (url: string) => (/^\/api\/uploads\/[^/?#]+$/.test(url) ? `${url}?variant=thumb` : url);
-
-function usePaperTheme() {
-  const appTheme = useResolvedAppearanceMode();
-  const [state, setState] = useState<{ theme: "light" | "dark"; dark: boolean }>(() => ({ theme: appTheme, dark: appTheme === "dark" }));
-  if (state.theme !== appTheme) setState({ theme: appTheme, dark: appTheme === "dark" });
-  const dark = state.theme === appTheme ? state.dark : appTheme === "dark";
-  return { dark, toggle: () => setState({ theme: appTheme, dark: !dark }) };
-}
 
 export function AssetImage({ image, onPreviewImage, count }: { image: PreviewableImage; onPreviewImage?: (i: PreviewableImage) => void; count?: number }) {
   useI18n();
@@ -103,7 +82,7 @@ export function AssetImage({ image, onPreviewImage, count }: { image: Previewabl
           {src && <Button size="sm" variant="secondary" onPress={retry}>{tr("重试", "Retry")}</Button>}
         </span>
       )}
-      {!onPreviewImage && <AssetPreview image={preview} onClose={() => setPreview(null)} />}
+      {!onPreviewImage && <ImageLightbox image={preview} onClose={() => setPreview(null)} />}
     </span>
   );
 }
@@ -118,163 +97,8 @@ export function AssetImageGallery({ assets, onPreviewImage }: { assets: ChatAtta
       {images.slice(0, 4).map((image, i) => (
         <AssetImage key={assets[i]!.id} image={{ ...image, gallery: images, index: i }} onPreviewImage={onPreviewImage ?? setSelected} count={i === 3 ? images.length - 4 : undefined} />
       ))}
-      {!onPreviewImage && <AssetPreview image={selected} onClose={() => setSelected(null)} />}
+      {!onPreviewImage && <ImageLightbox image={selected} onClose={() => setSelected(null)} />}
     </div>
-  );
-}
-
-type View = { failed: boolean; loaded: boolean; attempt: number; dragging: boolean; natural: PreviewSize | null; scale: number | null; pan: Pan };
-const EMPTY: View = { failed: false, loaded: false, attempt: 0, dragging: false, natural: null, scale: null, pan: { x: 0, y: 0 } };
-
-export function AssetPreview({ image, onClose }: { image: PreviewableImage | null; onClose: () => void }) {
-  const { locale } = useI18n();
-  const retained = useRef<PreviewableImage | null>(image);
-  if (image) retained.current = image;
-  const shown = image ?? retained.current;
-  const [index, setIndex] = useState(0);
-  const { dark, toggle: togglePaper } = usePaperTheme();
-  const [view, setView] = useState<View>(EMPTY);
-  const [stage, setStage] = useState<HTMLDivElement | null>(null);
-  const vp = useElementSize(stage);
-  const refs = useRef<{ out: HTMLButtonElement | null; in: HTMLButtonElement | null; drag: { id: number; x: number; y: number; pan: Pan } | null }>({ out: null, in: null, drag: null });
-  useLayoutEffect(() => void (image && setIndex(image.index ?? 0)), [image]);
-
-  const gallery = shown?.gallery?.length ? shown.gallery : shown ? [shown] : [];
-  const current = gallery[index] ?? shown;
-  const src = current ? safeContentUrl(current.src, true) : undefined;
-  const refresh = useImageRefresh(image ? src : undefined);
-  const fit = view.natural ? fitPreviewScale(view.natural, vp) : 1;
-  const scale = view.scale ?? fit;
-  const lim = view.natural ? previewPanLimits(view.natural, vp, scale) : { x: 0, y: 0 };
-  const ready = view.loaded && view.natural !== null && vp.width > 0 && vp.height > 0;
-  const canPan = ready && (lim.x > 0 || lim.y > 0);
-  const finishDrag = useCallback(() => {
-    const id = refs.current.drag?.id;
-    refs.current.drag = null;
-    setView((v) => (v.dragging ? { ...v, dragging: false } : v));
-    if (id !== undefined && stage?.hasPointerCapture(id)) stage.releasePointerCapture(id);
-  }, [stage]);
-
-  useLayoutEffect(() => {
-    setView(EMPTY);
-    finishDrag();
-  }, [src, finishDrag]);
-  useLayoutEffect(() => {
-    if (!view.natural) return;
-    const nat = view.natural;
-    setView((v) => ({ ...v, pan: constrainPreviewPan(v.pan, nat, vp, scale) }));
-  }, [view.natural, vp, scale]);
-
-  const move = (step: number) => setIndex((v) => (v + step + gallery.length) % gallery.length);
-  const setZoom = (next: number | null) => {
-    const ns = next === null ? null : constrainPreviewScale(next, fit);
-    const vis = ns ?? fit;
-    const active = document.activeElement;
-    if (active && ((active === refs.current.out && vis <= Math.min(fit, 0.1)) || (active === refs.current.in && vis >= MAX_SCALE))) {
-      stage?.focus({ preventScroll: true });
-    }
-    finishDrag();
-    setView((v) => ({ ...v, scale: ns, pan: { x: 0, y: 0 } }));
-  };
-  const beginPan = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || !canPan) return;
-    e.preventDefault();
-    e.currentTarget.focus({ preventScroll: true });
-    e.currentTarget.setPointerCapture(e.pointerId);
-    refs.current.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, pan: view.pan };
-    setView((v) => ({ ...v, dragging: true }));
-  };
-  const updatePan = (e: PointerEvent<HTMLDivElement>) => {
-    const d = refs.current.drag;
-    if (!d || d.id !== e.pointerId || !view.natural) return;
-    const pan = constrainPreviewPan({ x: d.pan.x + e.clientX - d.x, y: d.pan.y + e.clientY - d.y }, view.natural, vp, scale);
-    setView((v) => ({ ...v, pan }));
-  };
-  const onStageKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!ready) return;
-    if (e.key === "+" || e.key === "=" || e.key === "-" || e.key === "0") {
-      e.preventDefault();
-      setZoom(e.key === "0" ? null : e.key === "-" ? scale / 1.25 : scale * 1.25);
-    } else if (canPan && view.natural && DIRS[e.key]) {
-      e.preventDefault();
-      const [dx, dy] = DIRS[e.key]!;
-      const step = e.shiftKey ? 120 : 48;
-      const nat = view.natural;
-      setView((v) => ({ ...v, pan: constrainPreviewPan({ x: v.pan.x + dx * step, y: v.pan.y + dy * step }, nat, vp, scale) }));
-    }
-  };
-  const onNavKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!e.defaultPrevented && gallery.length > 1 && !(e.target instanceof HTMLInputElement) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
-      e.preventDefault();
-      move(e.key === "ArrowLeft" ? -1 : 1);
-    }
-  };
-  const meta = [current?.width && current.height ? `${current.width} × ${current.height}` : "", formatAssetSize(current?.size), gallery.length > 1 ? `${index + 1} / ${gallery.length}` : ""].filter(Boolean).join(" · ");
-  const scaleText = ready ? `${new Intl.NumberFormat(locale, { maximumFractionDigits: scale < 0.01 ? 2 : 0 }).format(scale * 100)}%` : "—";
-
-  return (
-    <Modal.Backdrop isOpen={image !== null} onOpenChange={(open) => void (!open && onClose())}>
-      <Modal.Container size="cover" placement="center" className="kulo-chat-preview-container">
-        <div className="kulo-chat-preview-events" onKeyDown={onNavKey}>
-          <Modal.Dialog className="kulo-chat-preview-dialog" aria-label={tr("图片预览", "Image preview")}>
-            <Modal.CloseTrigger aria-label={tr("关闭图片预览", "Close image preview")} />
-            <Modal.Header className="kulo-chat-preview-header">
-              <Modal.Heading className="kulo-chat-truncate">{current?.name ?? tr("图片", "Image")}</Modal.Heading>
-              <span className="kulo-chat-meta">{meta}</span>
-            </Modal.Header>
-            <Modal.Body className="kulo-chat-preview-body">
-              <div
-                ref={setStage} className="kulo-chat-preview-stage kulo-image-paper" data-paper={dark ? "dark" : "light"} data-pannable={canPan || undefined} data-dragging={view.dragging || undefined}
-                tabIndex={0} role="region" aria-label={tr("图片画布", "Image canvas")} aria-keyshortcuts="+ - 0 ArrowLeft ArrowRight ArrowUp ArrowDown"
-                onKeyDown={onStageKey} onPointerDown={beginPan} onPointerMove={updatePan}
-                onPointerUp={finishDrag} onPointerCancel={finishDrag} onLostPointerCapture={finishDrag}
-              >
-                {src && !view.failed ? (
-                  <>
-                    <img
-                      key={`${src}:${view.attempt}`} className="kulo-chat-preview-image" src={src} alt={current?.name ?? tr("图片", "Image")} draggable={false} data-ready={ready || undefined}
-                      style={{ width: view.natural?.width, height: view.natural?.height, transform: `translate(calc(-50% + ${view.pan.x}px), calc(-50% + ${view.pan.y}px)) scale(${scale})` }}
-                      onLoad={(e) => {
-                        const { naturalWidth: width, naturalHeight: height } = e.currentTarget;
-                        setView((v) => ({ ...v, natural: { width, height }, loaded: true }));
-                      }}
-                      onError={() => setView((v) => ({ ...v, failed: true, loaded: false }))}
-                    />
-                    {!ready && <span role="status">{tr("加载中…", "Loading…")}</span>}
-                  </>
-                ) : <span role="status">{tr("图片无法显示", "Image unavailable")}</span>}
-              </div>
-            </Modal.Body>
-            <Modal.Footer className="kulo-chat-preview-footer">
-              {gallery.length > 1 && (
-                <div className="kulo-chat-actions">
-                  <Button size="sm" variant="secondary" aria-label={tr("上一张图片", "Previous image")} onPress={() => move(-1)}><KuloIcon name="arrow-left" size={16} /></Button>
-                  <Button size="sm" variant="secondary" aria-label={tr("下一张图片", "Next image")} onPress={() => move(1)}><KuloIcon name="chevron-right" size={16} /></Button>
-                </div>
-              )}
-              <div className="kulo-chat-preview-tools" role="group" aria-label={tr("图片缩放", "Image zoom")}>
-                {src && view.failed && (
-                  <Button size="sm" variant="secondary" onPress={() => refresh(() => setView((v) => ({ ...v, failed: false, attempt: v.attempt + 1 })))}>
-                    {tr("重试", "Retry")}
-                  </Button>
-                )}
-                <Button ref={(el) => void (refs.current.out = el)} size="sm" variant="ghost" isIconOnly aria-label={tr("缩小图片", "Zoom out")} isDisabled={!ready || scale <= Math.min(fit, 0.1)} onPress={() => setZoom(scale / 1.25)}>
-                  <span aria-hidden="true">−</span>
-                </Button>
-                <output className="kulo-chat-preview-scale" aria-label={tr("图片缩放比例", "Image zoom level")}>{scaleText}</output>
-                <Button ref={(el) => void (refs.current.in = el)} size="sm" variant="ghost" isIconOnly aria-label={tr("放大图片", "Zoom in")} isDisabled={!ready || scale >= MAX_SCALE} onPress={() => setZoom(scale * 1.25)}>
-                  <KuloIcon name="add" size={18} />
-                </Button>
-                <Button size="sm" variant="secondary" isDisabled={!ready} aria-pressed={view.scale === null} onPress={() => setZoom(null)}>{tr("适应窗口", "Fit to window")}</Button>
-                <Button size="sm" variant="ghost" isDisabled={!ready} aria-pressed={view.scale === 1} onPress={() => setZoom(1)}>100%</Button>
-                {current?.asset ? <FileActions asset={current.asset} dark={dark} onPaperChange={togglePaper} />
-                  : src && <Link href={src} download={current?.name} target="_blank" rel="noopener noreferrer" className="kulo-chat-download-link">{tr("另存为", "Save as")}</Link>}
-              </div>
-            </Modal.Footer>
-          </Modal.Dialog>
-        </div>
-      </Modal.Container>
-    </Modal.Backdrop>
   );
 }
 

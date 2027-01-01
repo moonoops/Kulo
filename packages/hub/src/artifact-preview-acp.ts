@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { TicketRecord } from "@kulo/protocol";
+import { preparedInputDigest } from "./execution-inputs.js";
 import { previewTaskArtifact } from "./artifact-preview.js";
 import { externalWorkerHints } from "./execution-capabilities.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
@@ -27,7 +28,7 @@ export class ExternalArtifactPreviews {
     this.#runs.set(runId, running);
     try {
       const ticket = await authorize();
-      const images = () => externalWorkerHints(ticket.externalExecution?.binding, d.liveSettings.getExternalClients())?.imageInput !== false;
+      const images = () => externalWorkerHints(ticket.externalExecution?.binding, d.liveSettings.getExternalClients(), ticket.externalExecution?.clientId)?.imageInput !== false;
       const allowImages = images();
       const current = async () => {
         const live = await authorize();
@@ -41,6 +42,7 @@ export class ExternalArtifactPreviews {
       };
       return await previewTaskArtifact({
         ticket, ctx, current, manager: d.envManager, uploads: d.uploads, images: allowImages,
+        inputDigest: (t, name) => preparedInputDigest(d, t, name, ctx),
         protectedPaths: [d.stateDir, d.liveSettings.getIdentityDir()],
         env: root => d.envManager.createExecutionEnv(ticket.envId, root, { sandboxed: true, readOnly: true, offline: true }),
       }, args);

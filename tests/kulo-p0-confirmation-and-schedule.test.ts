@@ -579,7 +579,7 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
 
 describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
   it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 13-tool MCP budget", async () => {
-    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(23);
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(25);
     const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
     const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
     const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));
@@ -646,7 +646,6 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     const sharedGroup = await hub.collaboration.saveTopic({
       title: "架构联调群",
       members: ["kulo", coder.id],
-      adminId: coder.id,
     });
     const stSnap = (await hub.harness.snapshot(KuloStateDoc, BG))!;
     const coderConvId = stSnap.topics![coder.topicId]!.conversationId;
@@ -725,11 +724,10 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     });
     expect(hijackGroup.isError).toBe(true);
 
-    // Five-Power #5b: Group adminId === "kulo" NEVER grants implicit control over a multi-member group plan without explicit owner transfer!
+    // Group membership never grants implicit control over a multi-member topic.
     const kuloAdminGroup = await hub.collaboration.saveTopic({
       title: "Kulo 任管理员的协作群",
       members: ["kulo", coder.id],
-      adminId: "kulo",
     });
     const kuloAdminGroupCid = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![kuloAdminGroup.id]!.conversationId;
     const kuloAdminGroupCheckin = await hub.mainCheckins.create({

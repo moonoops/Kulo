@@ -23,11 +23,11 @@ describe("workspace topics and items", () => {
     expect(ids(["first"])).toEqual(["second", "first", "project"]);
   });
 
-  it("clears a removed admin and keeps member order and previous drafts intact", () => {
-    const draft = { title: "Work", members: ["a", "b"], adminId: "b", note: "", directories: [] };
-    expect(changeMembership(draft, "a")).toMatchObject({ members: ["b"], adminId: "b" });
-    expect(changeMembership(draft, "b")).toMatchObject({ members: ["a"], adminId: undefined });
-    expect(changeMembership(draft, "c")).toMatchObject({ members: ["a", "b", "c"], adminId: "b" });
+  it("keeps member order and previous drafts intact", () => {
+    const draft = { title: "Work", members: ["a", "b"], note: "", directories: [] };
+    expect(changeMembership(draft, "a")).toMatchObject({ members: ["b"] });
+    expect(changeMembership(draft, "b")).toMatchObject({ members: ["a"] });
+    expect(changeMembership(draft, "c")).toMatchObject({ members: ["a", "b", "c"] });
     expect(draft.members).toEqual(["a", "b"]);
   });
 

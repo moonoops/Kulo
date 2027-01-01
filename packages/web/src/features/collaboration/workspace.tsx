@@ -50,7 +50,7 @@ export function workspaceComposerSetup(
     }
     if (openModels) return { onConfigure: openModels };
   }
-  const id = scope.adminId ?? (scope.members.length === 1 ? scope.members[0] : undefined);
+  const id = scope.members.length === 1 ? scope.members[0] : undefined;
   if (id && !firstChat && members.some(a => a.id === id)) return { onConfigure: () => workspace.editAgent(id) };
   return { firstChat };
 }

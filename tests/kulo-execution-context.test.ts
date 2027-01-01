@@ -47,7 +47,7 @@ const workerTask = defineTask<JsonObject, { phase: "wait" }, null>({
   abort: async (_, rt, c) => { await rt.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), c); },
 });
 
-async function fixture(opts: { direct?: boolean; padding?: number } = {}) {
+async function fixture(opts: { direct?: boolean; padding?: number; firstText?: string } = {}) {
   const registry = createRegistry();
   registry.install(defineExtension({ name: "test-context", tasks: [workerTask] }));
   const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, BG);
@@ -70,7 +70,7 @@ async function fixture(opts: { direct?: boolean; padding?: number } = {}) {
   const ask = async (text: string, data: JsonObject = {}, cid = root) => +(await harness.commit(tx =>
     tx.appendEntry(KuloUserEntry, cid, { data: { kuloContentVersion: 1, attachments: [], text, projectScope: null, ...data },
       model: [{ role: "user", content: text, timestamp: 9 }] }), BG)).id;
-  const first = await ask("我喜欢绿色的鹈鹕");
+  const first = await ask(opts.firstText ?? "我喜欢绿色的鹈鹕");
   const unrelated = await ask("私聊中另一只鹈鹕", {}, direct);
   const masked = await ask("健康状态与鹈鹕", { privateContext: true });
   const sensitive = await ask("sensitive-sample 鹈鹕");
@@ -122,6 +122,35 @@ async function fixture(opts: { direct?: boolean; padding?: number } = {}) {
 }
 
 describe("execution task context in durable transactions", () => {
+  it("uses the trusted MCP budget only for referenced worker history, including escaped text and Unicode", async () => {
+    const body = '🌊 海边鹈鹕 "海风"\n'.repeat(2400);
+    const f = await fixture({ firstText: body });
+    await f.make();
+    const page = await f.read({ action: "history_search", query: "海边鹈鹕" });
+    if (!("results" in page)) throw new Error("Missing results");
+    const ref = page.results[0]!.ref;
+    const read = (inlineTextBytes: number, offset = 0, limit?: number) => f.run((t, tx) => readExecutionContextInTx(tx, t,
+      { action: "history_read", ref, offset, limit }, redact, inlineTextBytes));
+    const first = await read(48 * 1024);
+    if (!("nextOffset" in first)) throw new Error("Missing cursor");
+    expect(first).toMatchObject({ contentProvided: true, offset: 0, totalLength: body.length });
+    expect(first.nextOffset).toBe(first.text.length);
+    expect(first.text.length).toBeGreaterThan(6000);
+    expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(48 * 1024);
+    expect(first.text).not.toMatch(/[\uD800-\uDBFF]$/);
+    const second = await read(48 * 1024, first.nextOffset!, 131_072);
+    expect(second).toMatchObject({ nextOffset: null, text: body.slice(first.nextOffset!) });
+    expect(await read(128 * 1024, 0, 131_072)).toMatchObject({ text: body, nextOffset: null });
+    expect(await read(128 * 1024, 0, 2)).toMatchObject({ text: "🌊", nextOffset: 2 });
+    await expect(read(8192, 1)).rejects.toMatchObject({ status: 400 });
+    await expect(read(8192, 0, 1)).rejects.toMatchObject({ status: 400 });
+    await expect(read(8192, 0, 131_073)).rejects.toMatchObject({ status: 400 });
+    await expect(read(1)).rejects.toMatchObject({ status: 413 });
+    const local = await f.read({ action: "history_read", ref });
+    expect(local).toMatchObject({ nextOffset: 3000 });
+    expect(local).not.toHaveProperty("contentProvided");
+  });
+
   it("omits private source refs, closed-loop assignments and grant fingerprints from ticket detail projections", async () => {
     const f = await fixture();
     await f.make(false, [f.first]);

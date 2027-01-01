@@ -1,7 +1,8 @@
 import type { Message } from "@earendil-works/pi-ai";
 import { defineEntry, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
+import type { VoiceCallMember } from "@kulo/protocol";
 
-export interface VoiceTranscriptData {
+export interface VoiceTranscriptData extends VoiceCallMember {
   callId: string;
   callGroupId?: string;
   video?: boolean;
@@ -15,9 +16,9 @@ export interface VoiceTranscriptData {
 
 export const VoiceTranscriptEntry = defineEntry<VoiceTranscriptData & JsonObject>("kulo.voice.transcript");
 
-export const voiceTranscriptSpeaker = (role: VoiceTranscriptData["role"], scoped = false) =>
-  role === "user" ? "用户" : scoped ? "助手" : "Kulo";
-export const VOICE_TRANSCRIPT_HEADER = /^\[KULO_VOICE_CONTEXT: (?:(?:[\dT:+.\-]+ )?(?:用户|助手|Kulo)在(?:语音|视频)?通话中说(?:（[^\n\]]+）)?|(?:User|Assistant|Kulo) spoke in call)\]\n?/;
+export const voiceTranscriptSpeaker = (role: VoiceTranscriptData["role"], scoped = false, name?: string) =>
+  role === "user" ? "用户" : name ? "助手「" + name.replace(/[\r\n\]」]/g, " ") + "」" : scoped ? "助手" : "Kulo";
+export const VOICE_TRANSCRIPT_HEADER = /^\[KULO_VOICE_CONTEXT: (?:(?:[\dT:+.\-]+ )?(?:用户|助手(?:「[^」\n]*」)?|Kulo)在(?:语音|视频)?通话中说(?:（[^\n\]]+）)?|(?:User|Assistant|Kulo) spoke in call)\]\n?/;
 
 export const voiceTranscriptEvidence = (role: VoiceTranscriptData["role"]) =>
   role === "user" ? "转写，仅作背景" : "转写，逐字播放范围未知";

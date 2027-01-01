@@ -43,9 +43,10 @@ function normalizeRelayMatch(res: string | RelayMatch | undefined, fallbackBackh
  * relay instead dials from a paired Env. Match the two ends of the live socket. */
 export class ConnectorTransports {
   readonly #forwarded = new Map<number, DeviceTransport>();
+  readonly #publicClients = new Map<number, string>();
   readonly #pending = new Map<string, (match: RelayMatch) => void>();
 
-  track(socket: Socket, relayNodeId?: string, ipFamily?: IpFamily, relayIpFamily?: IpFamily) {
+  track(socket: Socket, relayNodeId?: string, ipFamily?: IpFamily, relayIpFamily?: IpFamily, clientAddress?: string) {
     const port = socket.localPort;
     if (!port || socket.destroyed) return;
     const observed: DeviceTransport = relayNodeId
@@ -59,9 +60,23 @@ export class ConnectorTransports {
           ...(ipFamily ? { ipFamily } : {}),
         };
     this.#forwarded.set(port, observed);
+    if (!relayNodeId && clientAddress) this.#publicClients.set(port, clientAddress);
+    else this.#publicClients.delete(port);
     socket.once("close", () => {
-      if (this.#forwarded.get(port) === observed) this.#forwarded.delete(port);
+      if (this.#forwarded.get(port) === observed) {
+        this.#forwarded.delete(port);
+        this.#publicClients.delete(port);
+      }
     });
+  }
+
+  readPublicClientAddress(headers: IncomingHttpHeaders): string | undefined {
+    if (headers["x-kulo-connector-route"] !== "loopback") return undefined;
+    const source = connectorSource(headers);
+    if (!source || source.address !== "127.0.0.1") return undefined;
+    return this.#forwarded.get(source.port)?.transportRoute === "public"
+      ? this.#publicClients.get(source.port)
+      : undefined;
   }
 
   // The control channel can lag the TLS handshake. Only keep the connector's

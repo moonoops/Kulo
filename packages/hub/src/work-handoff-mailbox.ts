@@ -735,8 +735,8 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     authTopicId = ticket.originTopicId ?? (ticket.originConversationId !== undefined ? stateDoc.conversationToTopic?.[String(ticket.originConversationId)] : undefined) ?? "root";
     if (authProjectId === undefined) authProjectId = ticket.projectId;
     const originTp = authTopicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[authTopicId], directOwner = directMemberOfTopic(stateDoc, authTopicId);
-    authOwnerId ??= authTopicId === "root" ? "kulo" : originTp?.collaboration?.kind === "topic"
-      ? (ticket.memberExecution?.authorId ?? originTp.collaboration.adminId ?? "kulo") : (directOwner ?? ticket.memberExecution?.memberId ?? "kulo");
+    authOwnerId ??= authTopicId === "root" ? "kulo" : originTp?.collaboration && originTp.collaboration.kind !== "direct"
+      ? ticket.memberExecution?.authorId : (directOwner ?? ticket.memberExecution?.memberId ?? "kulo");
   } else if (input.kind === "goal") {
     if (!existingGoal || existingGoal.status === "cancelled") throw scheduleAuthorityDenied("移交目标 Goal 不存在或已取消。");
     authTopicId = existingGoal.topicId;
@@ -747,7 +747,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     if (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot) throw scheduleAuthorityDenied("移交目标会话不存在或已归档。");
     authTopicId = rawTid;
     if (authProjectId === undefined) authProjectId = tp.projectId;
-    authOwnerId ??= directMemberOfTopic(stateDoc, rawTid) ?? "kulo";
+    authOwnerId ??= directMemberOfTopic(stateDoc, rawTid) ?? (tp.collaboration && rawTid !== "root" ? undefined : "kulo");
   }
 
   const prevMatch = lookupGrantAlias(doc, input.targetKey, input.kind), prev = prevMatch?.grant;
@@ -770,6 +770,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
 
   const inheritedParent = !hasSelfOwner && parentTopicGrant && parentValid && parentOwnerTransferred ? parentTopicGrant : undefined;
   if (inheritedParent) authOwnerId = inheritedParent.ownerId;
+  if (!authOwnerId && !prevEpochLive && input.kind !== "goal") throw scheduleAuthorityDenied("无法核实原工作负责人，请确认归属后再移交。");
   const effSeedOwner = inheritedParent ? inheritedParent.ownerId : (prev?.ownerId ?? authOwnerId ?? "kulo");
   const effSeedSups = inheritedParent
     ? [...new Set([...(prev?.supervisors ?? []), ...(existingGoal?.supervisors ?? []), ...inheritedParent.supervisors])].filter((s) => s && s !== effSeedOwner)

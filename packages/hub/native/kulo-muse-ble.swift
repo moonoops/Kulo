@@ -20,7 +20,9 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
     private let txID = CBUUID(string: "d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c")
     private var tx: CBMutableCharacteristic!
     private var central: CBCentral?
+    private var subscribed = false
     private var pending: [Data] = []
+    private var lastTxPacket = Data()
     private var advertisingWanted = true
     private var serviceAdded = false
 
@@ -28,6 +30,14 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
         self.localName = name
         self.advertisementMode = advertisementMode
         super.init()
+        let authName: String = switch CBManager.authorization {
+        case .notDetermined: "not_determined"
+        case .restricted: "restricted"
+        case .denied: "denied"
+        case .allowedAlways: "allowed_always"
+        @unknown default: "unknown"
+        }
+        emit(["event": "authorization", "state": authName])
         self.manager = CBPeripheralManager(delegate: self, queue: .main)
     }
 
@@ -42,6 +52,14 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
         @unknown default: "unknown"
         }
         emit(["event": "bluetooth", "state": stateName])
+        if peripheral.state == .resetting || peripheral.state == .poweredOff {
+            serviceAdded = false
+            central = nil
+            subscribed = false
+            pending.removeAll()
+            lastTxPacket = Data()
+            return
+        }
         guard peripheral.state == .poweredOn, !serviceAdded else { return }
         serviceAdded = true
         let rx = CBMutableCharacteristic(
@@ -63,13 +81,14 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
         guard error == nil else {
+            serviceAdded = false
             emit(["event": "error", "code": "service_failed", "detail": error?.localizedDescription ?? ""])
             return
         }
         if advertisingWanted {
             var payload: [String: Any] = [CBAdvertisementDataLocalNameKey: localName]
-            // macOS can drop long local names when a 128-bit UUID fills the primary advert.
-            // The GATT service remains published in both modes.
+            // With a short local name (<= 8 ASCII bytes), both the 128-bit Muse service UUID
+            // and Complete Local Name fit inside the single 31-byte legacy BLE ADV packet.
             if advertisementMode == "name-and-service" {
                 payload[CBAdvertisementDataServiceUUIDsKey] = [serviceID]
             }
@@ -91,10 +110,16 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
         didSubscribeTo characteristic: CBCharacteristic
     ) {
         if let existing = self.central, existing.identifier != central.identifier {
-            emit(["event": "error", "code": "second_central_rejected"])
-            return
+            if self.subscribed {
+                emit(["event": "error", "code": "second_central_rejected"])
+                return
+            }
+            pending.removeAll()
+            lastTxPacket = Data()
+            emit(["event": "disconnected"])
         }
         self.central = central
+        self.subscribed = true
         emit(["event": "subscribed", "mtu": min(central.maximumUpdateValueLength, 160) + 3])
         drain()
     }
@@ -106,31 +131,59 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
     ) {
         guard self.central?.identifier == central.identifier else { return }
         self.central = nil
+        self.subscribed = false
         pending.removeAll()
+        lastTxPacket = Data()
         emit(["event": "disconnected"])
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        guard let first = requests.first else { return }
+        var accepted: [Data] = []
         for request in requests {
-            guard central?.identifier == request.central.identifier else {
-                peripheral.respond(to: request, withResult: .insufficientAuthorization)
-                continue
+            if let existing = self.central {
+                if existing.identifier != request.central.identifier {
+                    if self.subscribed {
+                        peripheral.respond(to: first, withResult: .insufficientAuthorization)
+                        return
+                    }
+                    pending.removeAll()
+                    lastTxPacket = Data()
+                    emit(["event": "disconnected"])
+                    self.central = request.central
+                    emit(["event": "subscribed", "mtu": min(request.central.maximumUpdateValueLength, 160) + 3])
+                }
+            } else {
+                // Allow initial writes arriving right before didSubscribeTo completes.
+                self.central = request.central
+                emit(["event": "subscribed", "mtu": min(request.central.maximumUpdateValueLength, 160) + 3])
             }
             guard request.characteristic.uuid == rxID,
                   request.offset == 0,
                   let value = request.value,
                   value.count <= 512 else {
-                peripheral.respond(to: request, withResult: .invalidAttributeValueLength)
-                continue
+                peripheral.respond(to: first, withResult: .invalidAttributeValueLength)
+                return
             }
+            accepted.append(value)
+        }
+        peripheral.respond(to: first, withResult: .success)
+        for value in accepted {
             emit(["event": "write", "data": value.base64EncodedString()])
-            peripheral.respond(to: request, withResult: .success)
         }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
-        request.value = Data()
-        peripheral.respond(to: request, withResult: request.offset == 0 ? .success : .invalidOffset)
+        guard request.characteristic.uuid == txID else {
+            peripheral.respond(to: request, withResult: .attributeNotFound)
+            return
+        }
+        guard request.offset >= 0, request.offset <= lastTxPacket.count else {
+            peripheral.respond(to: request, withResult: .invalidOffset)
+            return
+        }
+        request.value = lastTxPacket.subdata(in: request.offset..<lastTxPacket.count)
+        peripheral.respond(to: request, withResult: .success)
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
@@ -138,8 +191,9 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
     }
 
     private func drain() {
-        guard let central else { return }
+        guard subscribed, let central else { return }
         while let packet = pending.first {
+            lastTxPacket = packet
             if !manager.updateValue(packet, for: tx, onSubscribedCentrals: [central]) {
                 return
             }
@@ -154,12 +208,16 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
                   let data = Data(base64Encoded: text),
                   data.count <= 160,
                   pending.count < 512 else { return }
+            if pending.isEmpty || lastTxPacket.isEmpty {
+                lastTxPacket = data
+            }
             pending.append(data)
             drain()
         case "stop_advertising":
             advertisingWanted = false
             manager.stopAdvertising()
         case "stop":
+            advertisingWanted = false
             manager.stopAdvertising()
             manager.removeAllServices()
             NSApplication.shared.terminate(nil)
@@ -170,10 +228,10 @@ final class MuseBlePeripheral: NSObject, CBPeripheralManagerDelegate {
 }
 
 let args = CommandLine.arguments
-guard args.count == 3 else { exit(2) }
+guard args.count == 2 || args.count == 3 else { exit(2) }
 let localName = args[1]
-guard localName.range(of: "^MuseGadget[0-9A-F]{6}$", options: .regularExpression) != nil else { exit(2) }
-let mode = args[2]
+guard localName.range(of: "^(?:MG-[0-9A-Za-z]{1,5}|MuseGadget[0-9A-F]{6})$", options: .regularExpression) != nil else { exit(2) }
+let mode = args.count == 3 ? args[2] : "name-and-service"
 guard mode == "name-only" || mode == "name-and-service" else { exit(2) }
 
 let app = NSApplication.shared

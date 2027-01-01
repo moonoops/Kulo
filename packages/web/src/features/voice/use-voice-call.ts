@@ -1,10 +1,12 @@
 /// <reference types="vite/client" />
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { redactSecrets, type VoiceCallEvent, type VoiceCallSession, type VoiceCallState } from "@kulo/protocol";
+import { KuloApiError } from "../../kulo-api";
 import { translate as t } from "../../kulo-i18n";
 import { pauseOtherMedia } from "../chat/media-message";
 import { isMicrophonePermissionFailure, microphonePermissionFailureMessage } from "../system-permissions/permission-recovery";
 import { noteMicrophoneAccess } from "../system-permissions/system-permissions";
+import { callTargetFields, reselectMessage, verifyCallTarget, type VoiceCallTarget } from "./voice-call-target";
 import { voiceApi, voiceEdgeSocketUrl, voiceSocketUrl } from "./voice-api";
 import { LiveTools, voiceUiContext, type CallUiSelection, type LiveState } from "./live-tools";
 import { supportsVoiceWebRtc, videoUnavailable, VoiceWebRtc, type CallVideo, type VideoSource } from "./voice-webrtc";
@@ -13,11 +15,13 @@ import { VoiceFrameVideo } from "./voice-video-frames";
 import voiceCaptureWorkletUrl from "./voice-capture.worklet.js?url&no-inline";
 
 export type VoiceCallMode = "audio" | "video";
-export type VoiceCallTarget = { topicId: string; title: string; projectId?: string; checkTarget?: () => void };
+export type { VoiceCallTarget } from "./voice-call-target";
+const targetError = (code?: string) => !!code && ["voice_target_required", "voice_target_changed", "voice_topic_changed",
+  "voice_call_command_conflict", "voice_resume_invalid", "voice_call_forbidden", "voice_call_disabled"].includes(code);
 export type VoiceCaption = { id: string; role: "user" | "assistant"; text: string; final: boolean };
 export interface ActiveVoiceCall {
   target: VoiceCallTarget; state: VoiceCallState; startedAt?: number; muted: boolean;
-  video?: CallVideo; live?: LiveState; notice?: string;
+  video?: CallVideo; live?: LiveState; notice?: string; reselect?: boolean;
   captionsEnabled: boolean; captions: VoiceCaption[]; minimized: boolean; error?: string; permissionRequired?: "microphone";
 }
 export const VOICE_CAPTURE_WORKLET_URL = voiceCaptureWorkletUrl;
@@ -175,7 +179,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
   }, [videoMode]);
   const resRef = useRef<CallRes | undefined>(undefined);
   const uiRef = useRef(ui);
-  const dropped = useRef<{ id?: string; callGroupId?: string; topicId: string; mode: VoiceCallMode } | undefined>(undefined);
+  const dropped = useRef<{ id?: string; callGroupId?: string; topicId: string; agentId?: string; mode: VoiceCallMode } | undefined>(undefined);
   useEffect(() => {
     uiRef.current = ui;
     const cur = resRef.current;
@@ -218,7 +222,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
     if (remote && cur.session) void voiceApi.closeCall(cur.session.id, clientId).catch(onErr);
   }, [clientId]);
 
-  const stopCall = useCallback((failed?: { error: string; permissionRequired?: "microphone" }) => {
+  const stopCall = useCallback((failed?: { error: string; permissionRequired?: "microphone"; reselect?: boolean }) => {
     meta.current.op++;
     release(true, !failed);
     if (!failed) setCall(null);
@@ -226,6 +230,10 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
   }, [release]);
   const hangup = useCallback(() => { dropped.current = undefined; stopCall(); }, [stopCall]);
   const fail = useCallback((error: string, permissionRequired?: "microphone") => stopCall({ error, permissionRequired }), [stopCall]);
+  const reselect = useCallback((error = reselectMessage()) => {
+    dropped.current = undefined;
+    stopCall({ error, reselect: true });
+  }, [stopCall]);
   const cancelPendingCamera = useCallback(() => {
     const cur = resRef.current;
     if (cur?.cameraOnConnect) {
@@ -239,7 +247,9 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
 
   const dial = useCallback(async (target: VoiceCallTarget, mode: VoiceCallMode, retry = false) => {
     if (resRef.current) return patch({ minimized: false });
-    const prior = retry && dropped.current?.topicId === target.topicId ? dropped.current : undefined;
+    const agentId = target.callee?.id;
+    const prior = retry && dropped.current?.topicId === target.topicId && dropped.current.agentId === agentId ? dropped.current : undefined;
+    if (retry && agentId && !prior) return reselect();
     const resumeCallId = prior?.id;
     const resumeGroupId = prior?.callGroupId;
     if (!retry) dropped.current = undefined;
@@ -250,7 +260,8 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
     setCall({ target, state: "connecting", muted: false, captionsEnabled: false, captions: [], minimized: false,
       video: cameraOnConnect ? { camera: true, screen: false, busy: true, pending: "camera" } : undefined });
     try {
-      target.checkTarget?.();
+      const selection = callTargetFields(target);
+      target.checkTarget?.(target);
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error(t("通话需要 HTTPS 或本机地址，并允许麦克风访问", "Calls require HTTPS or localhost and microphone access"));
       const webrtc = videoMode === "webrtc" && canStartVideo;
       const frameVideo = videoMode === "frames" && canStartVideo && mode === "video";
@@ -263,7 +274,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
       const rememberDrop = () => {
         const id = cur.session?.id ?? cur.resumeCallId;
         const callGroupId = cur.session?.callGroupId ?? cur.callGroupId;
-        dropped.current = { topicId: cur.topicId, mode: cur.mode, ...(id ? { id } : {}), ...(callGroupId ? { callGroupId } : {}) };
+        dropped.current = { topicId: cur.topicId, agentId, mode: cur.mode, ...(id ? { id } : {}), ...(callGroupId ? { callGroupId } : {}) };
       };
       const interrupted = (message: string) => {
         if (resRef.current !== cur) return;
@@ -298,8 +309,13 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
           interrupted(t("通话控制连接已中断，请重新连接", "Call control connection lost. Reconnect to continue."));
           return false;
         }
-        try { target.checkTarget?.(); return true; }
-        catch (err) { dropped.current = undefined; fail(formatVoiceCallError(err)); return false; }
+        try { target.checkTarget?.(target); return true; }
+        catch (err) {
+          dropped.current = undefined;
+          if (agentId) reselect(formatVoiceCallError(err));
+          else fail(formatVoiceCallError(err));
+          return false;
+        }
       };
       const preparePcm = async () => {
         if (typeof AudioContext === "undefined" || typeof AudioWorkletNode === "undefined") throw new Error(t("当前浏览器不支持实时语音", "This browser does not support real-time voice"));
@@ -323,14 +339,13 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
       const opusSupported = !webrtc && await supportsWebOpus();
       if (!valid()) return;
       const session = await voiceApi.createCall({
-        topicId: target.topicId, ...(target.projectId ? { projectId: target.projectId } : {}), clientId,
+        topicId: target.topicId, ...selection, ...(target.projectId ? { projectId: target.projectId } : {}), clientId,
         commandId: `voice-${crypto.randomUUID()}`, ...(webrtc ? { webrtc: true } : frameVideo ? { video: true } : {}),
         ...(opusSupported ? { audioCodecs: ["opus", "pcm16"] } : {}),
         ...(resumeCallId ? { resumeCallId } : {}),
         ...(resumeGroupId ? { callGroupId: resumeGroupId } : {}),
       }, cur.ctrl.signal);
       cur.session = session;
-      cur.callGroupId = session.callGroupId ?? resumeGroupId;
       if (op !== meta.current.op) return void voiceApi.closeCall(session.id, clientId).catch((e: unknown) => console.warn("Voice session cleanup failed", formatVoiceCallError(e)));
       if (!valid()) return;
 
@@ -339,6 +354,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
 
       const attachSession = async (activeSession: VoiceCallSession, allowWebRtcFallback: boolean) => {
         cur.session = activeSession;
+        if (!verifyCallTarget(target, activeSession, cur.callGroupId)) return reselect();
         cur.callGroupId = activeSession.callGroupId ?? cur.callGroupId;
         if (activeSession.transport !== "webrtc" && !cur.ctx) {
           await preparePcm();
@@ -357,7 +373,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
           if (!connectedOnce) return interrupted(t("通话连接未能建立，请重试", "Could not establish the call. Try again."));
           dropped.current = undefined;
           release(false);
-          patch({ state: "ended", video: undefined, live: undefined, notice: undefined });
+          patch({ state: "ended", video: undefined, live: undefined, notice: undefined, reselect: !!agentId });
         };
         let hubState: VoiceCallState = "connecting";
         let hubListening = false;
@@ -437,7 +453,8 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
             else if (msg.type === "error") {
               const error = formatVoiceCallError(new Error(msg.message));
               if (msg.code === "voice_live_disconnected" || msg.code === "voice_upstream_closed") interrupted(error);
-              else if (msg.code === "voice_topic_changed" || msg.code === "voice_call_forbidden" || msg.code === "voice_call_disabled") {
+              else if (targetError(msg.code)) {
+                if (agentId) return reselect(error);
                 dropped.current = undefined;
                 fail(error);
               } else {
@@ -619,6 +636,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
         }
         patch({ video: undefined, state: "connecting" });
         try {
+          if (agentId && !cur.callGroupId) return reselect();
           if (failedSession) {
             await voiceApi.closeCall(failedSession.id, clientId).catch((e: unknown) => console.warn("Voice fallback cleanup failed", formatVoiceCallError(e)));
           }
@@ -626,7 +644,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
           const fallbackOpus = await supportsWebOpus();
           if (op !== meta.current.op || !valid()) return;
           const nextSession = await voiceApi.createCall({
-            topicId: target.topicId,
+            topicId: target.topicId, ...selection,
             ...(target.projectId ? { projectId: target.projectId } : {}),
             clientId,
             commandId: `voice-${crypto.randomUUID()}`,
@@ -637,9 +655,10 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
           if (op !== meta.current.op) {
             return void voiceApi.closeCall(nextSession.id, clientId).catch((e: unknown) => console.warn("Voice session cleanup failed", formatVoiceCallError(e)));
           }
+          cur.session = nextSession;
           if (!valid()) return;
           if (nextSession.transport === "webrtc") {
-            void voiceApi.closeCall(nextSession.id, clientId).catch((e: unknown) => console.warn("Voice session cleanup failed", formatVoiceCallError(e)));
+            if (!verifyCallTarget(target, nextSession, cur.callGroupId)) return reselect();
             rememberDrop();
             fail(origMessage);
             return;
@@ -653,6 +672,7 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
           await attachSession(nextSession, false);
         } catch (err) {
           if (resRef.current !== cur) return;
+          if (agentId && err instanceof KuloApiError && targetError(err.code)) return reselect(formatVoiceCallError(err));
           rememberDrop();
           fail(formatVoiceCallError(err));
         }
@@ -665,14 +685,17 @@ export function useVoiceCall(clientId: string, beforeStart: () => void, allowVid
       if (needsPerm) noteMicrophoneAccess(false);
       const id = resRef.current?.session?.id ?? resumeCallId;
       const callGroupId = resRef.current?.session?.callGroupId ?? resumeGroupId;
-      dropped.current = { topicId: target.topicId, mode, ...(id ? { id } : {}), ...(callGroupId ? { callGroupId } : {}) };
+      if (target.groupRevision !== undefined && ((!needsPerm && !id && !callGroupId) || (err instanceof KuloApiError && targetError(err.code)))) {
+        return reselect(formatVoiceCallError(err));
+      }
+      dropped.current = { topicId: target.topicId, agentId, mode, ...(id ? { id } : {}), ...(callGroupId ? { callGroupId } : {}) };
       fail(formatVoiceCallError(err), needsPerm ? "microphone" : undefined);
     }
-  }, [clientId, beforeStart, fail, release, canStartVideo, videoMode, cancelPendingCamera]);
+  }, [clientId, beforeStart, fail, release, canStartVideo, videoMode, cancelPendingCamera, reselect]);
 
   const start = useCallback((target: VoiceCallTarget, mode: VoiceCallMode = "audio") => dial(target, mode), [dial]);
   const retry = useCallback(() => {
-    if (call?.state !== "ended") return;
+    if (call?.state !== "ended" || call.reselect) return;
     const mode = dropped.current?.topicId === call.target.topicId ? dropped.current.mode : "audio";
     return dial(call.target, mode, true);
   }, [call, dial]);

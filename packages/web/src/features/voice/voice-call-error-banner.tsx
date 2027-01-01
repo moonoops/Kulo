@@ -4,6 +4,7 @@ import { StatusAlert } from "../../components/ui-primitives";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { requestSystemPermissionHelp } from "../system-permissions/system-permissions";
 import type { ActiveVoiceCall } from "./use-voice-call";
+import { callTitle } from "./voice-call-target";
 import { useVoiceWorkspace } from "./voice-context";
 
 export const isFailedVoiceCall = (call: ActiveVoiceCall | null | undefined): call is ActiveVoiceCall & { error: string } =>
@@ -14,15 +15,16 @@ export function VoiceCallErrorAlert({ call, retryDisabled = false, onRetry, onDi
 }) {
   useI18n();
   if (!isFailedVoiceCall(call)) return null;
+  const title = call.startedAt !== undefined ? tr("通话已中断", "Call interrupted") : tr("无法开始通话", "Could not start call");
   return (
     <div className="shrink-0 px-4 pt-3">
       <StatusAlert
         status="danger" role="alert"
-        title={call.startedAt !== undefined ? tr("通话已中断", "Call interrupted") : tr("无法开始通话", "Could not start call")}
+        title={call.target.callee ? `${title} · ${callTitle(call.target)}` : title}
         action={(
           <>
             {call.permissionRequired && <Button size="sm" variant="secondary" onPress={() => requestSystemPermissionHelp({ kind: "microphone" })}>{tr("检查权限", "Check permissions")}</Button>}
-            <Button size="sm" variant="primary" isDisabled={retryDisabled} onPress={onRetry}>{tr("重新通话", "Call again")}</Button>
+            {!call.reselect && <Button size="sm" variant="primary" isDisabled={retryDisabled} onPress={onRetry}>{tr("重新通话", "Call again")}</Button>}
             <Button ref={closeButtonRef} size="sm" variant="ghost" onPress={onDismiss}>{tr("关闭", "Close")}</Button>
           </>
         )}
@@ -42,7 +44,7 @@ export function VoiceCallErrorBanner({ connected, onOpenCall, onErrorShown, onAf
   const closeRef = useRef<HTMLButtonElement>(null);
   const shownRef = useRef(onErrorShown);
   shownRef.current = onErrorShown;
-  const errorKey = failed ? `${failed.target.topicId}:${failed.startedAt ?? "init"}:${failed.error}` : null;
+  const errorKey = failed ? `${failed.target.topicId}:${failed.target.callee?.id}:${failed.startedAt ?? "init"}:${failed.error}` : null;
   useEffect(() => {
     if (!errorKey) return;
     shownRef.current?.();

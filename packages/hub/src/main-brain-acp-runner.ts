@@ -20,7 +20,7 @@ import { compact } from "./core/validation.js";
 import {
   absorbMeta, after, pickTurnSourceFields, prepareExternalPrompt, queuedHandoffs, turnInputs, isAutoTurnItem, cancelRemoteExternalRun, closeExternalTurn, computeNextConsumedPublications, computeNextSyncedEntryId,
   createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions, waitForNextPoll,
-  canReuseMainBrainSession, mainBrainRestoreContext, scanMainBrainDeltaEntries,
+  canReuseMainBrainSession, mainBrainRestoreContext, mainBrainToolSurface, scanMainBrainDeltaEntries,
   type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainPromptSource, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
@@ -42,7 +42,6 @@ import { confirmPendingMainTool, mainSkillBundles, verifyCodexRun, prewarmMainCl
 import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 export { pickRunnerFallbackPermissionChoice } from "./main-brain-routing.js";
 export type { MainBrainAuthorizedTurn, MainBrainEnqueueInput, MainBrainSettingsSlice, MainBrainToolScope } from "./main-brain-acp-helpers.js";
-import { externalChatTools } from "./workspace-context.js";
 import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
 import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
@@ -115,13 +114,14 @@ export class MainBrainAcpRunner {
     if (expired()) return undefined;
     const inputId = a.inputEntryIds.at(-1);
     return {
-      markBackgroundDispatch: ticketId => {
-        if (!expired() && !a.isWake) { a.dispatchedInput = inputId; a.dispatchedTicketId = ticketId; }
+      markBackgroundDispatch: (ticketId, announced) => {
+        if (!expired() && !a.isWake) { a.dispatchedInput = inputId; a.dispatchedTicketId = ticketId; if (announced) a.announcedInput = inputId; }
       },
       markAssetPublished: () => { if (!expired()) a.assetPublished = true; },
       ...(a.scopedTools?.includes("kulo_evolve") && observationAccess(this.#d.harness, a, expired)),
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
-      batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, source: a.source, sourceDeviceId: a.source?.deviceId ?? a.sourceDeviceId,
+      batchForeground: a.batchForeground, enabledTools: a.enabledTools, kuloWebFetchOnly: a.kuloWebFetchOnly,
+      output: a.output, envId: a.envId, source: a.source, sourceDeviceId: a.source?.deviceId ?? a.sourceDeviceId,
       androidCalls: a.androidCalls ??= new Map(), supportsImages: a.capabilityHints?.imageInput !== false,
       markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },
       assertScope: async () => {
@@ -487,16 +487,16 @@ export class MainBrainAcpRunner {
       };
       if (stopped()) return;
       const resolveMcpFn = this.#d.resolveEnabledMcpTools ?? settings.resolveEnabledMcpTools;
-      const surface = resolveMcpFn
-        ? resolveMcpFn({ envId: client.envId, kind: client.kind, posture, capabilityHints: client.capabilityHints }).filter((t) => (P.MAIN_BRAIN_MCP_TOOL_NAMES as readonly string[]).includes(t))
-        : undefined;
-      const enabledMcpTools = externalChatTools(surface ?? P.MAIN_BRAIN_MCP_TOOL_NAMES, profile.scoped, !!projects.length, profile.toolTopic, profile.author?.id);
+      const { enabledMcpTools, kuloWebFetchOnly } = mainBrainToolSurface(resolveMcpFn, client, posture,
+        envMgr.getEnvDescriptor(client.envId)?.capabilities, profile.scoped, !!projects.length, profile.toolTopic, profile.author?.id);
+      a.kuloWebFetchOnly = kuloWebFetchOnly;
       a.enabledTools = enabledMcpTools;
       if (profile.scoped) a.scopedTools = enabledMcpTools;
       const safeSkillBundles = profile.scoped ? [] : await mainSkillBundles(this.#d, settings, client.kind);
       const trust = `${settings.executor?.executionTrustMode ?? ""}:${settings.executionTrustModeRevision ?? 0}`;
       a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, profile.binding ? trust + profile.binding : trust);
-      const runtimeBinding = DS.shortPromptHash(JSON.stringify([a.fingerprint, posture, P.MAIN_BRAIN_TOOL_SURFACE_VERSION, ...(access ? [access] : [])]));
+      const runtimeBinding = DS.shortPromptHash(JSON.stringify([a.fingerprint, posture, P.MAIN_BRAIN_TOOL_SURFACE_VERSION, kuloWebFetchOnly,
+        client.capabilityHints?.nativeWebSearch, client.capabilityHints?.nativeBrowser, ...(access ? [access] : [])]));
       const convWatermarkMatches = !route.watermarks
         || (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope);
       const sameClient = !item.forceNewSession && convWatermarkMatches && canReuseMainBrainSession(prev, a, client, posture, runtimeBinding);
@@ -630,7 +630,8 @@ export class MainBrainAcpRunner {
       const promptCtx = {
         conversationId: cid, historyEnabled: route.historyEnabled, speech: tid === "root" && !profile.scoped,
         agentName: profile.author?.name ?? settings.presentation?.agentName, userName: settings.presentation?.userName, language: settings.presentation?.language,
-        kind: client.kind, posture, enabledMcpTools, identityDocuments, envs: profile.scoped ? [] : envs, localEnvId: envMgr.localEnvId,
+        kind: client.kind, posture, enabledMcpTools, kuloWebFetchOnly, identityDocuments, envs: profile.scoped ? [] : envs, localEnvId: envMgr.localEnvId,
+        nativeWebSearch: client.capabilityHints?.nativeWebSearch, nativeBrowser: client.capabilityHints?.nativeBrowser,
         executionTrustMode: P.resolveEffectiveExecutionMode({ hubTrustMode: settings.executor?.executionTrustMode ?? "sandboxed",
           descriptor: envMgr.getEnvDescriptor(client.envId), isLocal: client.envId === envMgr.localEnvId }),
         projects, workspaceMemberId: profile.author?.id, scoped: profile.scoped,
@@ -666,12 +667,12 @@ export class MainBrainAcpRunner {
         modelRequirement: client.kind === "codex" ? { modelId: mb.modelId, version: client.version!, accountRef: client.accountRef! } : undefined,
         sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: P.MODEL_TIMEOUTS.totalMs,
         ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
-        ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),
+        enabledMcpTools, kuloWebFetchOnly,
         mainBrain: compact({
           mode: "main_brain" as const, conversationId: cid, turnToken: a.turnToken, ...route.nativeIdentity,
           posture, warmSession: restore.warmSession,
           ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
-          ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),
+          enabledMcpTools,
           staticPrompt, ...(sessionSeed ? { sessionSeed } : {}), ...(contextDelta ? { contextDelta } : {}),
           reanchorInstructions: reanchor,
         }),
@@ -808,7 +809,7 @@ export class MainBrainAcpRunner {
       const safe = !declared ? raw : a.deferredSteers.length ? "" : item.carriedText ? parseSpeech(raw, false).first : raw;
       let combined = joinCarried(safe).trim();
       if (!combined && !a.deferredSteers.length) {
-        combined = DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1));
+        combined = DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1), a.announcedInput);
         a.dispatchOnly = true;
       }
       const sessionId = run.sessionId || prevSessionId;

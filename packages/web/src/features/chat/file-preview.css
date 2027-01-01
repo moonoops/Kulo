@@ -9,7 +9,7 @@
 }
 .kulo-chat-artifact[data-compact="true"] { width: min(100%, 390px); }
 .kulo-artifact-inline-stage { min-width: 0; border-top: 1px solid var(--kulo-file-divider); }
-.kulo-artifact-live-preview, .kulo-image-paper {
+.kulo-artifact-live-preview {
   color-scheme: only light;
   --surface: color-mix(in srgb, CanvasText 1%, Canvas);
   --foreground: CanvasText;
@@ -30,7 +30,7 @@
   --color-surface-secondary: var(--surface-secondary);
   color: var(--foreground); background: var(--surface);
 }
-:is(.kulo-artifact-live-preview, .kulo-image-paper)[data-paper="dark"] { color-scheme: only dark; }
+.kulo-artifact-live-preview[data-paper="dark"] { color-scheme: only dark; }
 .kulo-artifact-live-preview[data-paper="dark"] .kulo-chat-code-token { color: var(--code-token-dark, var(--foreground)); }
 .kulo-artifact-live-preview[data-paper="light"] .kulo-chat-code-token { color: var(--code-token-light, var(--foreground)); }
 .kulo-artifact-live-preview {

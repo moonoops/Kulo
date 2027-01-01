@@ -20,7 +20,7 @@ describe("personal Hub read positions", () => {
     } });
     const { hub } = f;
     const member = await hub.collaboration.saveAgent({ name: "Demo", instructions: "", memory: "" });
-    const { id } = await hub.collaboration.saveTopic({ title: "Checks", adminId: "kulo", members: ["kulo", member.id] });
+    const { id } = await hub.collaboration.saveTopic({ title: "Checks", members: ["kulo", member.id] });
     const a = await connectHubWs(f.server!.clientWsUrl), b = await connectHubWs(f.server!.clientWsUrl);
     await Promise.all([a, b].map(c => c.waitType("hub.snapshot")));
     a.send({ type: "topic.select", topicId: id, requestId: "group" });

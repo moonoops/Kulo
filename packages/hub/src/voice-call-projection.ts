@@ -4,7 +4,7 @@ import {
 } from "@earendil-works/pi-durable";
 import {
   isInternalCoordinatorPromptText, isSilentCoordinatorReplyText,
-  type ChatDisplayItem, type VoiceCallSummaryView, type VoiceCallUsage, type VoicePlaybackReport,
+  type ChatDisplayItem, type VoiceCallMember, type VoiceCallSummaryView, type VoiceCallUsage, type VoicePlaybackReport,
 } from "@kulo/protocol";
 import { MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
@@ -23,7 +23,7 @@ import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 export const VOICE_CALL_MERGE_GAP_MS = 15 * 60_000;
 const CLOCK_SKEW_TOLERANCE_MS = 60_000;
 
-export interface VoiceCallSummaryData extends VoiceBrief {
+export interface VoiceCallSummaryData extends VoiceBrief, VoiceCallMember {
   callId: string;
   callGroupId?: string;
   durationMs: number;
@@ -192,7 +192,7 @@ function isVisibleNonVoiceEntry(e: EntryRecord, recov: boolean): boolean {
   return false;
 }
 
-interface SummaryMeta {
+interface SummaryMeta extends VoiceCallMember {
   callId: string;
   callGroupId?: string;
   projectScope: string | null;
@@ -215,6 +215,7 @@ function readSummaryMeta(d: VoiceCallSummaryData): SummaryMeta {
   return {
     callId,
     callGroupId,
+    targetAgentId: d.targetAgentId,
     projectScope: scopeOf(d.projectScope),
     startedAt,
     endedAt,
@@ -223,7 +224,7 @@ function readSummaryMeta(d: VoiceCallSummaryData): SummaryMeta {
   };
 }
 
-interface TrackedCluster {
+interface TrackedCluster extends VoiceCallMember {
   anchorCallId: string;
   callIds: Set<string>;
   callGroupId?: string;
@@ -252,10 +253,10 @@ function hasConflictingGroup(
 }
 
 function shouldMergeMeta(
-  cluster: { callIds: ReadonlySet<string>; callGroupId?: string; projectScope: string | null; lastActivityAt: number },
-  next: { callId: string; callGroupId?: string; projectScope: string | null; startedAt: number; resumed: boolean },
+  cluster: VoiceCallMember & { callIds: ReadonlySet<string>; callGroupId?: string; projectScope: string | null; lastActivityAt: number },
+  next: VoiceCallMember & { callId: string; callGroupId?: string; projectScope: string | null; startedAt: number; resumed: boolean },
 ): boolean {
-  if (cluster.projectScope !== next.projectScope) return false;
+  if (cluster.projectScope !== next.projectScope || cluster.targetAgentId !== next.targetAgentId) return false;
   if (matchesGroup(cluster, next.callId, next.callGroupId)) return true;
   if (hasConflictingGroup(cluster, next.callId, next.callGroupId)) return false;
   if (next.resumed) return true;
@@ -270,6 +271,7 @@ export class VoiceCallClusterTracker {
   readonly #txGroups = new Map<string, Set<string>>();
   readonly #txCallToGroup = new Map<string, string>();
   readonly #txScopes = new Map<string, string | null>();
+  readonly #callTargets = new Map<string, string | undefined>();
   readonly #summaryByCallId = new Map<string, { callGroupId?: string; projectScope: string | null }>();
 
   get active(): Readonly<TrackedCluster> | undefined { return this.#active; }
@@ -294,6 +296,7 @@ export class VoiceCallClusterTracker {
       const scope = scopeOf(asRecord(e.data)?.projectScope);
       if (cid) {
         this.#txScopes.set(cid, scope);
+        this.#callTargets.set(cid, e.data.targetAgentId);
         if (gid) {
           this.#txCallToGroup.set(cid, gid);
           const groupKey = `${scope ?? ""}\0${gid}`;
@@ -308,10 +311,11 @@ export class VoiceCallClusterTracker {
     if (VoiceCallSummaryEntry.is(e)) {
       const meta = readSummaryMeta(e.data);
       if (meta.callId) {
+        this.#callTargets.set(meta.callId, meta.targetAgentId);
         this.#summaryByCallId.set(meta.callId, { callGroupId: meta.callGroupId, projectScope: meta.projectScope });
       }
       if (meta.empty) {
-        if (this.#active && this.#active.projectScope === meta.projectScope && !hasConflictingGroup(this.#active, meta.callId, meta.callGroupId)) {
+        if (this.#active && this.#active.targetAgentId === meta.targetAgentId && this.#active.projectScope === meta.projectScope && !hasConflictingGroup(this.#active, meta.callId, meta.callGroupId)) {
           if (matchesGroup(this.#active, meta.callId, meta.callGroupId) || withinMergeGap(this.#active.lastActivityAt, meta.startedAt)) {
             this.#active.lastActivityAt = Math.max(this.#active.lastActivityAt, meta.endedAt);
           }
@@ -327,6 +331,7 @@ export class VoiceCallClusterTracker {
       this.#flush();
       this.#active = {
         anchorCallId: meta.callId,
+        targetAgentId: meta.targetAgentId,
         callIds: new Set(meta.callId ? [meta.callId] : []),
         callGroupId: meta.callGroupId,
         projectScope: meta.projectScope,
@@ -357,7 +362,8 @@ export class VoiceCallClusterTracker {
     const expectedScope = opts.projectScope;
     const out = new Set<string>([clean]);
     const clusters = this.#allClusters();
-    const scoped = clusters.filter((c) => expectedScope === undefined || c.projectScope === expectedScope);
+    const target = this.#callTargets.has(clean) ? this.#callTargets.get(clean) : clusters.find(c => c.callGroupId === clean)?.targetAgentId;
+    const scoped = clusters.filter(c => target === c.targetAgentId && (expectedScope === undefined || c.projectScope === expectedScope));
     const direct = scoped.filter((c) => c.callIds.has(clean));
     const matches = opts.matchGroupAcrossBreaks
       ? (() => {
@@ -379,7 +385,7 @@ export class VoiceCallClusterTracker {
           const gid = c.callGroupId ?? c.anchorCallId;
           if (gid) {
             const txIds = this.#groupTranscriptIds(gid, c.projectScope);
-            if (txIds) for (const id of txIds) out.add(id);
+            if (txIds) for (const id of txIds) if (this.#callTargets.get(id) === target) out.add(id);
           }
         }
       }
@@ -393,8 +399,8 @@ export class VoiceCallClusterTracker {
       const scope = expectedScope !== undefined ? expectedScope : (txScope ?? null);
       const txIds = this.#groupTranscriptIds(gid, scope);
       if (txIds) {
-        out.add(gid);
-        for (const id of txIds) out.add(id);
+        if (this.#callTargets.get(gid) === target) out.add(gid);
+        for (const id of txIds) if (this.#callTargets.get(id) === target) out.add(id);
         if (opts.matchGroupAcrossBreaks) {
           for (const c of scoped) {
             if (c.projectScope === scope && (c.callGroupId === gid || c.callIds.has(gid))) {
@@ -478,7 +484,7 @@ export function resolveVoiceCallGroupFromEntries(
   return tracker.resolveGroup(opts);
 }
 
-interface ItemCluster {
+interface ItemCluster extends VoiceCallMember {
   items: ChatDisplayItem[];
   callIds: Set<string>;
   callGroupId?: string;
@@ -549,6 +555,7 @@ function mergeItemCluster(cluster: ItemCluster): ChatDisplayItem {
 
   const summaryView: VoiceCallSummaryView = compact({
     callId: anchorCallId,
+    targetAgentId: anchorSummary.targetAgentId, targetAgentName: anchorSummary.targetAgentName,
     callGroupId,
     callIds: consolidated ? callIdList : undefined,
     segmentCount: consolidated ? callIdList.length : undefined,
@@ -609,7 +616,7 @@ export function consolidateVoiceCallSummaries(
     const empty = isEmptyVoiceCallSummary(s);
 
     if (empty) {
-      if (cluster && cluster.projectScope === scope && !hasConflictingGroup(cluster, cid, gid)) {
+      if (cluster && cluster.targetAgentId === s.targetAgentId && cluster.projectScope === scope && !hasConflictingGroup(cluster, cid, gid)) {
         if (matchesGroup(cluster, cid, gid) || withinMergeGap(cluster.lastActivityAt, start)) {
           cluster.lastActivityAt = Math.max(cluster.lastActivityAt, end);
         }
@@ -617,7 +624,7 @@ export function consolidateVoiceCallSummaries(
       continue;
     }
 
-    const meta = { callId: cid, callGroupId: gid, projectScope: scope, startedAt: start, resumed: s.resumed === true };
+    const meta = { callId: cid, callGroupId: gid, targetAgentId: s.targetAgentId, projectScope: scope, startedAt: start, resumed: s.resumed === true };
     if (cluster && shouldMergeMeta(cluster, meta)) {
       cluster.items.push(item);
       for (const id of s.callIds?.length ? s.callIds : (cid ? [cid] : [])) if (id) cluster.callIds.add(id);
@@ -630,6 +637,7 @@ export function consolidateVoiceCallSummaries(
     const initialIds = new Set<string>(s.callIds?.length ? s.callIds.filter(Boolean) : (cid ? [cid] : []));
     cluster = {
       items: [item],
+      targetAgentId: s.targetAgentId,
       callIds: initialIds,
       callGroupId: gid,
       projectScope: scope,

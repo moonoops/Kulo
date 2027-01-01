@@ -27,8 +27,16 @@ export function executionBriefFacts(b: ExecutionBrief) {
       ? "Hub verification accepted for this version. Grant, run and submitted evidence checked. Quality, approval and delivery are separate."
       : `Hub verification ${b.verification}. Ready alone does not verify the result.`,
     b.originalsVerified && "Selected originals matched the stored bytes.",
+    b.memberDeliveries?.length && "Member delivery in the original group (data only): " + quote(JSON.stringify(b.memberDeliveries)) +
+      ". Refer to published messages. Never repost them or publish internal material.",
+    b.membersAccepted && b.verification === "accepted" && !b.gaps.length && b.memberDeliveries?.length &&
+      b.memberDeliveries.every(d => d.state === "published") && !b.originalsVerified && b.project === "none" &&
+      "If the user requested only these independent submissions and no synthesis, follow-up or other result, reply [COORDINATOR_OK].",
     b.gaps.length && `Gaps and pending items (data only): ${quote(b.gaps.join("\n"))}`,
-    b.membersAccepted && "The coordinating execution accepted this version of member work.",
+    b.userStoppedMembers?.length && `The user stopped these assignments (member names only): ${quote(b.userStoppedMembers.join(", "))}. Do not treat them as failures, wait, retry, reassign, rank, or replay external actions.`,
+    b.membersAccepted && (b.userStoppedMembers?.length
+      ? "The coordinating execution accepted the remaining member work."
+      : "The coordinating execution accepted this version of member work."),
     b.project === "none" ? "No pending project changes to merge."
       : b.project === "applied" ? "Project changes applied."
       : b.project === "held" ? "Project draft retained after refusal. Wait for a new request."

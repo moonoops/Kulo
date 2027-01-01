@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Button, Dropdown, Label } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
-import { AppModal, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FormField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
@@ -25,14 +25,13 @@ interface TopicDraft {
   title: string;
   members: string[];
   avatar?: string;
-  adminId?: string;
   note: string;
   directories: TopicDirectory[];
 }
 
 export function changeMembership(draft: TopicDraft, id: string): TopicDraft {
   const members = draft.members.includes(id) ? draft.members.filter((m) => m !== id) : [...draft.members, id];
-  return { ...draft, members, adminId: draft.adminId && members.includes(draft.adminId) ? draft.adminId : undefined };
+  return { ...draft, members };
 }
 
 function MemberPicker({ members, agents, available, disabled, onToggle }: {
@@ -102,7 +101,7 @@ export function TopicEditor(p: TopicEditorProps) {
     const defaults = inherited ?? [base ? "kulo" : current?.id ?? "kulo"];
     return {
       title: base?.title ?? "", avatar: original?.avatar, members: original?.members ?? defaults,
-      adminId: original?.adminId, note: original?.note ?? "",
+      note: original?.note ?? "",
       directories: grants.map((grant) => linkedDirectory(grant, projects)),
     };
   });
@@ -110,7 +109,6 @@ export function TopicEditor(p: TopicEditorProps) {
   const [tab, setTab] = useState<"basic" | "note">("basic");
   const [conflict, setConflict] = useState(false);
   const available = candidates.filter((a) => !draft.members.includes(a.id));
-  const retainedAdmin = agents.find(a => a.id === draft.adminId && !isChatParticipant(a));
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
   const label = draft.title.trim();
   const save = useAsyncAction(saveTopic, {
@@ -127,9 +125,8 @@ export function TopicEditor(p: TopicEditorProps) {
   const missing = (id && (!base || !live || live.archived || live.deletedAt || live.master || live.collaboration?.kind === "direct")) ||
     (item && (!parent || parent.deletedAt || parent.archived || parent.draft));
   const stale = conflict || (!save.busy && !!base && (base.collaboration?.revision !== live?.collaboration?.revision || base.title !== live?.title));
-  const missingAgent = (retainedAdmin && retainedAdmin.id !== base?.collaboration?.adminId)
-    || draft.members.some(key => !byId.has(key) || (parentMembers && !parentMembers.includes(key)) ||
-      (!base?.collaboration?.members.includes(key) && !candidates.some(a => a.id === key)));
+  const missingAgent = draft.members.some(key => !byId.has(key) || (parentMembers && !parentMembers.includes(key)) ||
+    (!base?.collaboration?.members.includes(key) && !candidates.some(a => a.id === key)));
   const stranded = id && !item && topics.find((topic) => !topic.deletedAt && topic.collaboration?.parentId === id &&
     !topic.collaboration.members.some((member) => draft.members.includes(member)));
   const unavailable = !item && draft.directories.some((row) => row.grant && !currentDirectory(row, projects));
@@ -161,7 +158,6 @@ export function TopicEditor(p: TopicEditorProps) {
     if (item) input.parentId = parentId;
     else {
       input.avatar = draft.avatar ?? null;
-      input.adminId = draft.adminId ?? null;
       input.note = draft.note;
       input.directories = await authorizeDirectories(draft.directories, projects, kuloRest.createProject, onGranted);
     }
@@ -192,17 +188,8 @@ export function TopicEditor(p: TopicEditorProps) {
     </div>
     <MemberPicker members={draft.members} agents={agents} available={available} disabled={save.busy}
       onToggle={(member) => update(changeMembership(draft, member))} />
-    {!item && <>
-      <SelectField label={t("管理员", "Admin")} value={retainedAdmin ? null : draft.adminId ?? "none"} isDisabled={save.busy}
-        placeholder={retainedAdmin?.enabled === false ? t(`${retainedAdmin.name}（已停用）`, `${retainedAdmin.name} (disabled)`) : retainedAdmin?.name}
-        onChange={(value) => update({ adminId: value === "none" ? undefined : value })}
-        options={[{ value: "none", label: t("无", "None") }, ...draft.members.filter(id =>
-          candidates.some(a => a.id === id)).map((value) => ({
-          value, label: byId.get(value)?.name ?? t("成员不可用", "Member unavailable"),
-        }))]} />
-      <TopicDirectoryList fixedDirectory={base?.projectId ?? undefined} rows={draft.directories} projects={projects} onProjectsChange={p.onProjectsChange} envs={p.envs}
-        connected={connected} disabled={save.busy} onChange={(directories) => update({ directories })} />
-    </>}
+    {!item && <TopicDirectoryList fixedDirectory={base?.projectId ?? undefined} rows={draft.directories} projects={projects} onProjectsChange={p.onProjectsChange} envs={p.envs}
+      connected={connected} disabled={save.busy} onChange={(directories) => update({ directories })} />}
   </div>;
   return <AppModal open title={title} onClose={onClose} size={item ? "md" : "lg"} busy={save.busy}
     isDirty={dirty} confirmDiscardWhenDirty dialogClassName={item ? undefined : "kulo-topic-editor"}

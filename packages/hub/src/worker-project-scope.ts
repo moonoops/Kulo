@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { ProjectRecord, TicketRecord } from "@kulo/protocol";
+import { hasMemberDerivedStop, hasUserStop } from "./execution-wait-guard.js";
 import { KuloStateDoc } from "./state.js";
 import { memberTicketInScope } from "./workspace-binding.js";
 import { hasValidProjectGrant } from "./main-brain-scope.js";
@@ -14,6 +15,20 @@ export const matchesTicketProjectBinding = (
 ) => p.grantRevision === t.grantRevision && p.directoryId === t.directoryId && p.deviceId === t.envId && (!checkWs || p.workspaceDir === t.workspaceDir);
 
 export function matchesWorkerProjectGrant(projects: Readonly<KuloProjectsState> | undefined, t: Ticket) {
+  return (!t.projectId || !projects?.cancellations?.[t.id]) && matchesProjectScope(projects, t);
+}
+
+/** A stop transaction queues resource cleanup before notifying the owner.
+ * Retained history and the stop signal may outlive this worker lease. Never
+ * ignore a directory revocation or use this check to read a new result. */
+export function retainsStoppedProjectGrant(projects: Readonly<KuloProjectsState>, t: Ticket) {
+  const cancellation = projects.cancellations?.[t.id];
+  return (hasUserStop(t) || hasMemberDerivedStop(t))
+    && (!cancellation || (cancellation.cancellationId === undefined && cancellation.projectId === t.projectId
+      && cancellation.requestedAt >= (t.stoppedAt ?? Infinity))) && matchesProjectScope(projects, t);
+}
+
+function matchesProjectScope(projects: Readonly<KuloProjectsState> | undefined, t: Ticket) {
   const id = t.projectId;
   if (id === undefined) return true;
   const p = projects?.projects[id];
@@ -21,7 +36,7 @@ export function matchesWorkerProjectGrant(projects: Readonly<KuloProjectsState> 
   return Boolean(id && projects && p && p.id === id && !p.requiresAuthorization && hasValidProjectGrant(p)
     && (p.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && !projects.cleanup[`${p.deviceId}:${id}`]
-    && !projects.cancellations?.[t.id] && !projects.bindings[id] && !projects.needsAuthorization[id] && !projects.errors[id]
+    && !projects.bindings[id] && !projects.needsAuthorization[id] && !projects.errors[id]
     && (!t.externalExecution || t.externalExecution.binding.envId === t.envId)
     && matchesTicketProjectBinding(p, t));
 }
@@ -47,6 +62,7 @@ export function workerSessionScope(t: Ticket) {
     "scoped-summary-v2", t.id, t.role, t.envId, t.projectId, t.directoryId, t.grantRevision, t.workspaceDir,
     ext?.binding.kind, ext?.binding.envId, ext?.binding.agentRef, ext?.workspaceMode, ext?.effectiveReadOnly,
     ...(t.workspaceEpoch ? [t.workspaceEpoch] : []),
+    ...(t.executionRoute?.kind === "assignment" && t.executionRoute.inputs ? [t.executionRoute.inputs.map(i => i.ref)] : []),
     ...(t.connectionIds?.length ? [t.connectionIds, t.connectionRevisions] : []),
   ])).digest("hex");
 }

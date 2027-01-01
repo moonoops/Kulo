@@ -247,6 +247,7 @@ export function computeDeliverableRevision(
   return canonicalFingerprint({
     ticketId: t.id, runEpoch: t.runEpoch, state: r?.state ?? "none",
     summary: r?.summary ?? "", deliverable: r?.deliverable ?? "",
+    ...(r?.publicSubmission && { publicSubmission: r.publicSubmission }),
     overflowAssetId: r?.overflowAsset?.id ?? null,
     attachments: (r?.attachments ?? []).map((a) => a.id),
     readOnlyViolation: Boolean(r?.readOnlyViolation || t.externalExecution?.readOnlyViolation),

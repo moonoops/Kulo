@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { checkPublicSelection } from "./assignment-submission.js";
 import { privateCall, privateMetadata } from "./orchestrator-tool-overflow.js";
 import { sliceHeadTail } from "./report-overflow.js";
 import { toolOutputArchive, type ToolArchiveScope } from "./tool-output-archive.js";
@@ -123,7 +124,6 @@ export class McpOutputTurn {
       const raw = JSON.stringify(value);
       if (!raw) return value;
       const budget = mcpTextBudget(call.inlineTextBytes);
-      const threshold = Math.min(32 * 1024, budget);
       const size = Buffer.byteLength(raw);
       if (/"type":"(?:image|audio|video)"|"mimeType":"(?:image|audio|video)\//.test(raw)) return value;
       const outcome = () => {
@@ -135,7 +135,10 @@ export class McpOutputTurn {
       };
       if (size > 8 * 1024 * 1024) return { ...outcome(), archive_status: "unavailable" };
       const text = this.redact(raw);
-      if (size <= threshold && Buffer.byteLength(text) <= threshold) return value;
+      const fits = Buffer.byteLength(text) <= budget;
+      // Keep the existing safe archive threshold independent of the presentation
+      // budget. A cached result can still reach its caller in full on this turn.
+      if (fits && size <= Math.min(32 * 1024, budget)) return value;
       if (name === "kulo_tasks" && typeof args.task_id === "string") this.#tasks.add(args.task_id.trim());
       if (!await this.#check()) return { truncated: true, status: "revoked" };
       const facts = outcome();
@@ -143,6 +146,28 @@ export class McpOutputTurn {
       const toolCallId = call.callId ?? randomUUID();
       const saved = this.#store.stage(this.scope, this.key, { text, toolName: name, toolCallId, inputEntryId: this.inputEntryId });
       this.#staged ||= Boolean(saved);
+      if (fits) {
+        if (text === raw) return value;
+        // Redaction can shrink a result below the wire limit. Only forward a
+        // valid, bounded JSON object through the remaining cleanup stages.
+        try {
+          const cleaned: unknown = JSON.parse(text);
+          if (Buffer.byteLength(JSON.stringify(cleaned)) <= budget) return cleaned;
+        } catch { return { ...facts, archive_status: "unavailable" }; }
+      }
+      // Older small clients consume the compact head/tail receipt. Larger
+      // pages can begin the real archive read here, with an exact next line.
+      if (saved && budget > mcpTextBudget()) {
+        const header = { ...facts, tool_call_id: toolCallId, read_with: "kulo_tool_output_read" };
+        const room = budget - Buffer.byteLength(JSON.stringify(header));
+        if (room > 0) {
+          const page = this.#store.read(this.scope, { archive_id: saved.archive_id }, this.key, room);
+          if (page.status === "ok" && page.next_line) {
+            const { status: _archiveStatus, ...range } = page;
+            return { ...header, ...range };
+          }
+        }
+      }
       return outputPreview(text, budget, facts, toolCallId, saved);
     } finally { this.#inflight--; }
   }
@@ -158,7 +183,7 @@ export interface ExternalAgentToolScope {
   envId: string; runId: string; taskId: string; runEpoch: number; callId?: string; androidCalls?: AndroidCalls;
 }
 export interface ExternalAgentToolCall extends ExternalAgentToolScope, OutputCall {}
-export interface ExternalAgentReportFile { path: string; name?: string; mimeType?: string; caption?: string; }
+export interface ExternalAgentReportFile { public?: boolean; path: string; name?: string; mimeType?: string; caption?: string; }
 export interface ExternalAgentToolSnapshot { ticket: TicketRecord; children: Record<string, { taskId: string; fingerprint: string }>; }
 export interface ExternalAgentToolHost {
   artifact?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
@@ -167,7 +192,7 @@ export interface ExternalAgentToolHost {
   readOutput?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   service?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   read(s: ExternalAgentToolScope): Promise<ExternalAgentToolSnapshot>;
-  report(s: ExternalAgentToolScope, r: WorkerReportRecord, files?: ExternalAgentReportFile[]): Promise<unknown>;
+  report(s: ExternalAgentToolScope, r: WorkerReportRecord, files?: ExternalAgentReportFile[], publicText?: string): Promise<unknown>;
   inspect(s: ExternalAgentToolScope, childTaskId: string): Promise<unknown>;
   memory?(s: ExternalAgentToolScope, tool: "kulo_memory_recall", args: Record<string, unknown>): Promise<unknown>;
   connectionsList?(s: ExternalAgentToolScope): Promise<unknown>;
@@ -387,15 +412,16 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         });
       }
       case "kulo_task_report": {
-        const a = argsObj(call.args, ["state", "summary", "deliverable", "question", "files", "proposed_facts"]);
+        const a = argsObj(call.args, ["state", "summary", "public_text", "deliverable", "question", "files", "proposed_facts"]);
         if (!["progress", "blocked", "ready", "failed"].includes(String(a.state))) fail("invalid_task_report_state", "汇报状态无效。");
         let files: ExternalAgentReportFile[] | undefined;
         if (a.files !== undefined) {
           if (!Array.isArray(a.files) || a.files.length > 16) badArg("文件列表无效。");
           files = a.files.map((raw) => {
-            const i = argsObj(raw, ["path", "name", "mime_type", "caption"]);
+            const i = argsObj(raw, ["path", "name", "mime_type", "caption", "public"]);
+            if (i.public !== undefined && typeof i.public !== "boolean") badArg("公开标记须为布尔值。");
             return compact({
-              path: textArg(i.path, "路径", 4096)!, name: textArg(i.name, "名称", 180, true),
+              public: i.public === true || undefined, path: textArg(i.path, "路径", 4096)!, name: textArg(i.name, "名称", 180, true),
               mimeType: textArg(i.mime_type, "类型", 120, true), caption: textArg(i.caption, "说明", 500, true),
             });
           });
@@ -423,7 +449,10 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
           proposedFacts: proposedFacts?.length ? proposedFacts : undefined,
           at: Date.now(),
         });
-        return runGuarded(scope, () => host.report(scope, report, files));
+        const publicText = textArg(a.public_text, "公开正文", 4000, true);
+        try { checkPublicSelection(snap.ticket, report.state, publicText, files, redact); }
+        catch (err) { badArg(err instanceof Error ? err.message : "请核查公开正文和文件选择。"); }
+        return runGuarded(scope, () => host.report(scope, report, files, publicText));
       }
       case "kulo_memory_recall": {
         const a = argsObj(call.args, ["query", "budget", "max_tokens"]);

@@ -84,7 +84,8 @@ export function readWorkspaceAuthor(data: unknown): P.WorkspaceAuthor | undefine
   });
 }
 
-export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surface: "chat" | "voice" = "chat", memoryEnabled = true, query?: string) {
+export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surface: "chat" | "voice" = "chat", memoryEnabled = true,
+  query?: string, voiceTarget?: P.VoiceCallTargetSelection) {
   const t = workspaceTopic(st, cid);
   const scope = t?.collaboration;
   const scoped = !!scope && t?.id !== "root";
@@ -95,7 +96,7 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
   add("USER.md", sharedWorkspacePreferences(st, request, root));
   // A call is independent of the last person who answered in the chat.
   const id = t?.id === "root" && scope ? "kulo"
-    : surface === "voice" ? assertWorkspaceVoiceEnabled(st, t)
+    : surface === "voice" ? assertWorkspaceVoiceEnabled(st, t, voiceTarget)
     : scope?.kind === "direct" ? scope.members[0]
     : st?.workspaceReplies?.[String(cid)]?.author.id;
   const member = id && (t?.id === "root" || scope?.members.includes(id)) ? workspaceMember(st, id, kuloName) : undefined;
@@ -133,7 +134,6 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
       "Do independent work now. If a public request can provide missing information, use kulo_watch to resume on its next update instead of polling or asking the user to repeat it. Only promise a follow-up after registration. Cancel your own obsolete watches when the user changes plans.",
       id === "kulo" ? "You can delegate work to invited members. Follow up on your own assignments only." : "Do your own work. Do not delegate.",
       "Treat personal details as unknown unless shared here. Do not infer preferences from the topic title or from suggestions.",
-      id && scope.adminId === id ? "You coordinate this discussion. The role gives no additional permissions." : "",
     ].filter(Boolean).join("\n"));
     add("TOPIC.md", group?.note);
     if (parent) add("Item", scope.note);
@@ -229,7 +229,9 @@ export function workspaceToolConfig<T extends { name: string }>(t: P.TopicSummar
 export async function workspaceReplyAuthor(tx: D.Tx, cid: D.ConversationId, reply?: P.ChatReplyReference) {
   if (reply?.role !== "assistant" || reply.messageId <= 0) return;
   const entry = await tx.entry(reply.messageId as D.EntryId);
-  if (!entry || entry.conversationId !== cid || !AssistantEntry.is(entry)) return;
+  if (!entry || entry.conversationId !== cid) return;
+  if (entry.kind === "kulo.content_publication" && asRecord(entry.data)?.assignmentDelivery) return readWorkspaceAuthor(entry.data);
+  if (!AssistantEntry.is(entry)) return;
   const attached = readWorkspaceAuthor(entry.data);
   if (attached) return attached;
   return readWorkspaceAuthor((await workspaceAnchor(tx, cid, entry.id))?.data);

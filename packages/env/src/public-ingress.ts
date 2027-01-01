@@ -1,11 +1,11 @@
 import net, { type Server, type Socket } from "node:net";
-import { ipFamilyOf, type IpFamily, type PublicFirewallStatus } from "@kulo/protocol";
+import { ipFamilyOf, normalizeIp, type IpFamily, type PublicFirewallStatus } from "@kulo/protocol";
 import { verifyPinnedTarget } from "./pinned-tls.js";
 import { PublicFirewallManager, type PublicFirewallController } from "./public-firewall.js";
 
 const SNIFF_LIMIT = 16 * 1024, DRAIN_MS = 15_000;
 
-export interface PublicIngressForwardMeta { clientIpFamily?: IpFamily }
+export interface PublicIngressForwardMeta { clientIpFamily?: IpFamily; clientAddress?: string }
 export interface PublicIngressConnection { clientSocket: Socket; initialBuffer: Buffer; remoteKey: string; serverName?: string; release: () => void }
 export type PublicIngressHandler = (connection: PublicIngressConnection) => void | Promise<void>;
 export interface PublicIngressListenOptions { maxConnections?: number; maxPerIpConnections?: number }
@@ -112,7 +112,8 @@ function sniff(conn: Omit<PublicIngressConnection, "initialBuffer" | "serverName
 export async function connectPublicIngress({ clientSocket: cli, initialBuffer }: PublicIngressConnection, target: { host: string; port: number; onForward?: (socket: Socket, meta?: PublicIngressForwardMeta) => void }): Promise<void> {
   const err = (m: string) => new Error(`Ingress ${m}`);
   if (cli.destroyed) throw err("client closed");
-  const clientIpFamily = ipFamilyOf(cli.remoteAddress);
+  const clientAddress = cli.remoteAddress ? normalizeIp(cli.remoteAddress) : undefined;
+  const clientIpFamily = clientAddress ? ipFamilyOf(clientAddress) : ipFamilyOf(cli.remoteAddress);
   const up = net.connect({ host: target.host.replace(/^\[|\]$/gu, ""), port: target.port, allowHalfOpen: true });
   await new Promise<void>((resolve, reject) => {
     let st: "dial" | "up" | "end" = "dial";
@@ -130,7 +131,10 @@ export async function connectPublicIngress({ clientSocket: cli, initialBuffer }:
       if (st !== "dial") return;
       if (cli.destroyed || up.destroyed) return fail(err("closed"));
       st = "up"; manageSocket(up);
-      target.onForward?.(up, clientIpFamily ? { clientIpFamily } : undefined);
+      const forwardMeta: PublicIngressForwardMeta | undefined = clientIpFamily || clientAddress
+        ? { ...(clientIpFamily ? { clientIpFamily } : {}), ...(clientAddress ? { clientAddress } : {}) }
+        : undefined;
+      target.onForward?.(up, forwardMeta);
       const go = () => { if (!cli.destroyed && !up.destroyed) cli.pipe(up); };
       if (up.write(initialBuffer)) go(); else up.once("drain", go);
       up.pipe(cli); resolve();

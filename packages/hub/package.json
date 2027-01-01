@@ -17,6 +17,10 @@
     "./cluster-lifecycle": {
       "types": "./src/cluster-lifecycle.ts",
       "default": "./dist/cluster-lifecycle.js"
+    },
+    "./muse-ble": {
+      "types": "./src/muse-ble.ts",
+      "default": "./dist/muse-ble.js"
     }
   },
   "dependencies": {

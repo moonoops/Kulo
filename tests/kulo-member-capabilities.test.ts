@@ -185,7 +185,7 @@ describe("built-in computer tasks", () => {
   it.each([false, true])("requires a user-bound device for computer tools in shared discussions (bound %s)", async bound => {
     const f = await fixture([discover(), reportTurn()]);
     const member = await f.addMember();
-    const topic = await f.hub.collaboration.saveTopic({ title: "讨论", members: [member.id], adminId: member.id });
+    const topic = await f.hub.collaboration.saveTopic({ title: "讨论", members: [member.id] });
     const t = await f.run({}, "请核实公开页面的按钮。", topic.id, bound ? device : undefined);
     expect(t.memberExecution).toMatchObject({ scope: "topic", mode: "self", memberId: member.id });
     const ctx = f.calls().at(-1)!;

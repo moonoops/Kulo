@@ -36,6 +36,7 @@ export type KuloDurableState = {
   workspaceReplies?: Rec<{
     author: P.WorkspaceAuthor; remaining: string[]; revision: number; sourceSubmissionId: number; cursor: number;
     remainingEfforts?: WorkspaceReplyEffort[];
+    groupVoice?: true;
     passages?: WorkspacePassage[];
   }>;
   nextTicketNumber: number; tickets: Rec<T>; commandIndex: Rec; processedCommands?: Rec<ProcessedCommandEntry>;
@@ -251,6 +252,11 @@ export function isExecutionChildOf(parent: RT, child: RT) {
     && child.originTopicId === parent.originTopicId;
 }
 
+export function stopsChildTicket(parent: RT, child: RT) {
+  return child.id !== parent.id && (child.parentTicketId === parent.id || isExecutionChildOf(parent, child))
+    && (isUnf(child) || !!child.cleanupPending);
+}
+
 /** A parked owner still owns any unmerged draft. Never queue another writer
  * that would need that same lock to finish and wake its owner. */
 export function executionWriteConflict(s: RS, parent: RT, child: RT) {
@@ -360,7 +366,11 @@ function rSl(s: S, id: string, o: { force?: boolean; releaseWrite?: boolean } = 
 export { rWr as releaseProjectWrite, rSl as releaseSlot };
 export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).reduce((n, t) => n + +(t.status === "queued"), 0)): P.SlotSummary =>
   ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
-export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => t.assistant || t.collaboration ? clone(t) : { ...t })
+export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => {
+  const topic = t.assistant || t.collaboration ? clone(t) : { ...t };
+  if (topic.collaboration) delete topic.collaboration.adminId;
+  return topic;
+})
   .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
 type PreviewMessage = Pick<P.ChatDisplayItem, "role" | "text" | "createdAt" | "voiceSummary" | "attachments" | "parts" | "delivery">;
 export type TopicPreview = { preview: string; at?: number; lastAssistantMessageAt?: number };

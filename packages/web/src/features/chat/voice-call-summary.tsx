@@ -62,6 +62,7 @@ interface PendingCluster<T extends ChatDisplayItem> {
 }
 
 interface PendingBridge {
+  targetAgentId?: string;
   ids: number[];
   lastAt?: number;
   groupId?: string;
@@ -165,6 +166,7 @@ function finalizeCluster<T extends ChatDisplayItem>(cluster: PendingCluster<T>):
 
   const mergedSummary: VoiceCallSummaryView = {
     callId: anchorCallId,
+    ...(firstSummary.targetAgentId ? { targetAgentId: firstSummary.targetAgentId, targetAgentName: firstSummary.targetAgentName } : {}),
     durationMs,
     turnCount,
     delegatedTicketIds: [...ticketSet],
@@ -213,6 +215,10 @@ export function consolidateVoiceCallSummaries<T extends ChatDisplayItem>(items: 
     const existingIds = (item as VoiceMergedDisplayItem<T>).mergedMessageIds;
     const itemIds = existingIds?.length ? [...existingIds] : [item.id];
 
+    // A time gap or shared callGroupId must never attribute legacy or unrelated calls to this member.
+    if ((cluster && cluster.items[0]!.voiceSummary!.targetAgentId !== summary.targetAgentId)
+      || (bridge && bridge.targetAgentId !== summary.targetAgentId)) flush();
+
     if (isEmptyVoiceCallSummary(summary)) {
       if (cluster) {
         const distinctGroups = Boolean(cluster.groupId && groupId && cluster.groupId !== groupId);
@@ -222,7 +228,7 @@ export function consolidateVoiceCallSummaries<T extends ChatDisplayItem>(items: 
           if (end !== undefined) cluster.lastActivityAt = cluster.lastActivityAt === undefined ? end : Math.max(cluster.lastActivityAt, end);
         }
       } else {
-        if (!bridge) bridge = { ids: [...itemIds], lastAt: end, groupId };
+        if (!bridge) bridge = { targetAgentId: summary.targetAgentId, ids: [...itemIds], lastAt: end, groupId };
         else {
           bridge.ids.push(...itemIds);
           if (end !== undefined) bridge.lastAt = bridge.lastAt === undefined ? end : Math.max(bridge.lastAt, end);
@@ -280,6 +286,7 @@ export function formatVoiceCallSummaryHeadline(
   summary: Pick<VoiceCallSummaryView, "durationMs" | "video"> & Partial<VoiceCallSummaryView>,
 ): string {
   return [
+    ...(summary.targetAgentId ? [summary.targetAgentName || summary.targetAgentId] : []),
     summary.video ? tr("视频通话", "Video call") : tr("语音通话", "Voice call"),
     formatVoiceCallSummaryDuration(summary.durationMs),
   ].join(" · ");

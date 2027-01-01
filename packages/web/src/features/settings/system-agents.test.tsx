@@ -870,7 +870,7 @@ describe("built-in specialist Agents", () => {
   });
 
   it("keeps disabled participants in existing groups but excludes them from new groups, items and member menus", async () => {
-    const parent = makeTopic({ id: "parent", collaboration: { kind: "topic", members: ["evolver", "kulo"], adminId: "evolver", revision: 1 } });
+    const parent = makeTopic({ id: "parent", collaboration: { kind: "topic", members: ["evolver", "kulo"], revision: 1 } });
     const render = (options: { id?: string; parentId?: string }) => mount(
       <CollaborationContext.Provider value={context([kulo, planner, disabled, ordinary])}>
         <TopicEditor {...options} activeTopicId={disabled.topicId} topics={[parent]} projects={[]} envs={[]} connected
@@ -888,7 +888,6 @@ describe("built-in specialist Agents", () => {
     await dom.unmount();
     await render({ id: parent.id });
     expect(named("移除 复盘")).toBeTruthy();
-    await press(q('button[aria-haspopup="listbox"]'));
-    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["无", "Kulo"]);
+    expect(qa('button[aria-haspopup="listbox"]')).toHaveLength(0);
   });
 });

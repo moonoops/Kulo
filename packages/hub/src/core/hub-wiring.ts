@@ -34,7 +34,6 @@ import { HubTopicManager } from "../hub-topic-manager.js";
 import { HubFailureRecovery, HubWatchdog } from "../restart-gate.js";
 import { KuloImageConfiguration } from "../image-configuration.js";
 import { createMainBrainWiring } from "../main-brain-wiring.js";
-import { prepareMainReviewInTx } from "../main-review.js";
 import { MainConversationArchiveService } from "../main-conversation-archive.js";
 import { McpAppBridgeService } from "../mcp-app-bridge.js";
 import { KuloMediaJobs } from "../media-jobs.js";
@@ -302,42 +301,43 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     resolveModel: (pid, mid) => pm?.resolveConfiguredModel(pid, mid) ?? Promise.resolve(undefined),
     asr: p.voiceAsr ?? new LocalVoiceAsr({ stateDir: config.stateDir, onStatus: () => void bcastVoice().catch(logErr("[KuloVoice]")) }),
   });
-  const checkVoiceTarget = (topicId: string, conversationId: number | undefined, expected?: string | null) =>
+  const checkVoiceTarget = (topicId: string, conversationId: number | undefined, expected?: string | null, target?: P.VoiceCallTargetSelection) =>
     harness.commit(async tx => {
       const st = await tx.doc(KuloStateDoc), topic = st.topics?.[topicId];
-      if (!topic || topic.conversationId !== conversationId || topic.archived || topic.deletedAt) {
+      if (!topic || topic.conversationId !== conversationId || st.conversationToTopic?.[String(conversationId)] !== topicId ||
+          topic.archived || topic.deletedAt != null) {
         throw new VoiceError(409, "voice_topic_changed", "通话所属会话已变更。");
       }
-      assertWorkspaceVoiceEnabled(st, topic);
+      assertWorkspaceVoiceEnabled(st, topic, target);
       return chatProjectScope(tx, topic, undefined, expected);
     }, BG);
   const voiceCalls = new KuloVoiceCalls({
     voice, openLive: p.voiceOpenLive,
-    canCreateCall: async (topicId) => {
+    canCreateCall: async (topicId, target) => {
       if (!_rt.acceptingNewWork || _rt.closed) throw new VoiceError(503, "voice_calls_closed", "语音服务已关闭。");
       if (topicId === "root" && mainArchive?.isArchivingRoot()) throw new VoiceError(409, "main_archive_in_progress", "主对话正在归档，请稍后再发起语音通话。");
       const st = await harness.snapshot(KuloStateDoc, BG);
       const topic = st?.topics && Object.hasOwn(st.topics, topicId) ? st.topics[topicId] : undefined;
       if (!topic || topic.deletedAt) throw new VoiceError(404, "voice_topic_not_found", "通话所属会话不存在或已删除。");
       if (topic.archived) throw new VoiceError(409, "topic_archived", "会话已归档，请还原后再发起语音通话。");
-      assertWorkspaceVoiceEnabled(st, topic);
+      assertWorkspaceVoiceEnabled(st, topic, target);
     },
     redact,
-    checkTarget: async t => { await checkVoiceTarget(t.topicId, t.conversationId, t.projectScope); },
+    checkTarget: async t => { await checkVoiceTarget(t.topicId, t.conversationId, t.projectScope, t); },
     acceptsImage: (t) => t.conversationId !== undefined
-      ? conversationAcceptsVoiceImage({ harness, models, providerId, envs }, t.conversationId)
+      ? conversationAcceptsVoiceImage({ harness, models, providerId, envs }, t.conversationId, t)
       : Promise.resolve(true),
-    context: async (topicId, _principalId, resumeCallId, callGroupId) => {
+    context: async (topicId, _principalId, resumeCallId, callGroupId, voiceTarget) => {
       const cache = await rt._voiceTopic(topicId), st = await harness.snapshot(KuloStateDoc, BG);
       const conversationId = Number(cache.conversation.id);
-      const projectScope = await checkVoiceTarget(topicId, conversationId);
+      const projectScope = await checkVoiceTarget(topicId, conversationId, undefined, voiceTarget);
       for (const tk of Object.values(st?.tickets ?? {})) {
         if (tk.originTopicId === topicId && tk.latestReport?.summary && !isSilentRecoveryFailure(st!, tk)) {
           voiceCalls.taskUpdated(topicId, tk.id, redact(tk.latestReport.summary), tk.status);
         }
       }
       const settings = live();
-      const privilegedVoice = privateConnectionChat(st, conversationId, true);
+      const privilegedVoice = privateConnectionChat(st, conversationId, true, voiceTarget?.targetAgentId);
       const connectedApps = cm.listConnectionRecords()
         .filter(c => connectionPermitted(c, privilegedVoice) && !c.deviceStatus && c.status === "verified" && c.name.trim() &&
           (c.kind === "app" || c.kind === "connector" || (c.kind === "mcp" && !c.mcpDisabled &&
@@ -346,7 +346,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       const vc = await createVoiceContext({
         conversation: cache.conversation, harness, state: st,
         agentName: settings.presentation.agentName, userName: settings.presentation.userName,
-        projectScope, resumeCallId, callGroupId,
+        projectScope, resumeCallId, callGroupId, voiceTarget,
         envs: envs(), localEnvId: em.localEnvId,
         executionTrustMode: ss.getExecutionTrustMode(),
         webSearchAvailable: _rt.webSearchAvailable, connectedApps,
@@ -355,11 +355,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       return { ...vc, projectScope, conversationId, ...(cache.live.runFailure ? { priorFailureTaskId: cache.live.runFailure.taskId ?? "router" } : {}) };
     },
     transcript: (tid, ev, cid, convId, scope, groupId, video) => rt._recordVoiceTranscript(tid, ev, cid, convId, scope, groupId, video),
-    remember: async ({ topicId, conversationId, callId, text, projectScope }) => {
+    remember: async (voiceTarget) => {
+      const { topicId, conversationId, callId, text, projectScope } = voiceTarget;
       const { conversation } = await rt._voiceTopic(topicId);
       if (conversationId !== Number(conversation.id)) return;
       return persistVoiceFact({
-        harness, target: { topicId, conversationId, conversation, archived: false }, callId, text, projectScope,
+        harness, target: { topicId, conversationId, conversation, archived: false }, callId, text, projectScope, voiceTarget,
         redact, refreshConversation: id => topics.refreshByConversation(id),
       }, BG);
     },
@@ -522,7 +523,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     steerWorkspaceReply: (p, ctx) => ticketControl.steerTicket(p, ctx),
     resolveWorkspaceAgent: assistant => rt._resolveOrchestratorAgent(assistant),
     completeBackgroundJson: input => ambientModel.completeDedicatedBackgroundJson(input),
-    prepareRoutingReview: (tx, topicId, cid) => prepareMainReviewInTx(tx, { harness, ambient: ambientModel, defaultProviderId: providerId }, topicId, cid),
     ...core, topics, getMainBrainRunner: () => mainBrain?.runner,
     transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
     canHandleNativeAudio: (assistant, record) => {

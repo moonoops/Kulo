@@ -58,12 +58,51 @@ export function assertWorkspaceAgentEnabled(st: State, id: string | undefined) {
   throw new KuloHttpError(409, "workspace_agent_unavailable", "请刷新 Agent 设置后重试。");
 }
 
-// Voice uses the group's chosen host, independently of its last text speaker.
-export function assertWorkspaceVoiceEnabled(st: State, t: P.TopicSummary | undefined) {
+function groupVoiceParticipant(st: State, t: P.TopicSummary, id: string) {
+  const c = t.collaboration;
+  if (!c || c.enabled === false || !c.members.includes(id) || !isGroupParticipant(st, id)) return false;
+  if (c.kind === "item") {
+    const parent = c.parentId && st?.topics?.[c.parentId];
+    if (!parent || parent.deletedAt != null || parent.archived || parent.collaboration?.kind !== "topic" ||
+      parent.collaboration.enabled === false || !parent.collaboration.members.includes(id)) return false;
+  }
+  const agent = st?.workspaceAgents?.[id];
+  if (id === "kulo") return !agent || (agent.id === id && agent.enabled !== false && agent.topicId === "root");
+  const direct = agent && st?.topics?.[agent.topicId];
+  return agent?.id === id && !!direct && !direct.archived && direct.deletedAt == null && direct.collaboration?.kind === "direct" &&
+    direct.collaboration.enabled !== false && direct.collaboration.members.length === 1 && direct.collaboration.members[0] === id;
+}
+
+const voiceTargetChanged = () => new KuloHttpError(409, "voice_target_changed", "通话对象或成员列表已变更，请重新选择。");
+
+export function voiceCallTargets(st: State, t: P.TopicSummary | undefined, presentation: P.PresentationConfig): P.VoiceCallTargets {
+  if (!t || t.deletedAt != null || t.archived) throw new KuloHttpError(409, "voice_topic_changed", "通话所属会话已变更。");
+  const c = t.collaboration, group = t.id !== "root" && c && c.kind !== "direct";
+  const ids = group ? c.members.filter(id => groupVoiceParticipant(st, t, id)) : [assertWorkspaceVoiceEnabled(st, t) ?? "kulo"];
+  const members = ids.flatMap(id => {
+    const agent = st?.workspaceAgents?.[id];
+    const name = id === "kulo" ? presentation.agentName : agent?.name;
+    const avatar = id === "kulo" ? presentation.avatar : agent?.avatar;
+    return name ? [{ id, name, ...(avatar && { avatar }) }] : [];
+  });
+  return { topicId: t.id, kind: group ? "group" : "direct", revision: c?.revision ?? 0, members };
+}
+
+// Calls never inherit the last text speaker, even for a one-member group.
+export function assertWorkspaceVoiceEnabled(st: State, t: P.TopicSummary | undefined, selection?: P.VoiceCallTargetSelection) {
   const scope = t?.collaboration;
-  const id = scope?.kind === "direct" ? scope.members[0]
-    : scope?.adminId ?? (scope?.members.length === 1 ? scope.members[0] : undefined);
+  if (t && t.id !== "root" && scope && scope.kind !== "direct") {
+    const id = selection?.targetAgentId;
+    if (!id || selection.expectedWorkspaceRevision === undefined) {
+      throw new KuloHttpError(409, "voice_target_required", "请先选择一位群成员再拨号。如果没有选人入口，请更新客户端。");
+    }
+    if (scope.revision !== selection.expectedWorkspaceRevision || !groupVoiceParticipant(st, t, id)) throw voiceTargetChanged();
+    return id;
+  }
+  if (selection?.targetAgentId !== undefined || selection?.expectedWorkspaceRevision !== undefined) throw voiceTargetChanged();
+  const id = scope?.kind === "direct" ? scope.members[0] : undefined;
   assertWorkspaceAgentEnabled(st, id);
+  if (scope?.enabled === false) throw voiceTargetChanged();
   return id;
 }
 

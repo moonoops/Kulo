@@ -3,7 +3,7 @@ import type { ContextView, Conversation, Harness } from "@earendil-works/pi-dura
 import {
   hasAndroidNativeCapability, isIosPlatform, isSilentCoordinatorReplyText,
   isWorkerEnvReady, redactSecrets, redactSensitiveText,
-  type EnvNodeDescriptor, type ExecutionTrustMode,
+  type EnvNodeDescriptor, type ExecutionTrustMode, type VoiceCallTargetSelection,
 } from "@kulo/protocol";
 import { finalVoiceReply, splitVoiceReply, VoiceReplyTracker } from "./voice-delivery.js";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
@@ -27,7 +27,7 @@ import { voiceSpeechEagerness, type LiveMode } from "./voice-live-session.js";
 import { VoiceTranscriptEntry, VOICE_TRANSCRIPT_HEADER } from "./voice-transcripts.js";
 import { readClosedContextInTx } from "./work-continuity.js";
 import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "./working-memory.js";
-import { WORKSPACE_REPLY, workspacePrompt } from "./workspace-context.js";
+import { readWorkspaceAuthor, WORKSPACE_REPLY, workspacePrompt, workspaceTurnAnchor } from "./workspace-context.js";
 
 type HistMsg = { role: "user" | "assistant"; text: string };
 type TaggedHistMsg = { item: HistMsg; isResumed: boolean };
@@ -187,7 +187,7 @@ function privateVoiceEntries(view: ContextView, mask?: RevocationMask) {
 
 export function voiceHistory(view: ContextView, redact: (text: string) => string, mask?: RevocationMask,
   scope?: {
-    projectScope: string | null; conversationId: number;
+    projectScope: string | null; conversationId: number; targetAgentId?: string;
     resumeCallId?: string; resumeGroupId?: string; resumeMatchIds?: ReadonlySet<string>;
     matched: HistMsg[];
     resumedChronological?: HistMsg[];
@@ -204,12 +204,15 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
   const privateIds = privateVoiceEntries(view, mask);
   const playback = voicePlaybackNotes(view.entries);
   const routes = new VoiceReplyTracker();
+  let author: ReturnType<typeof readWorkspaceAuthor>;
   for (const [i, e] of view.entries.entries()) {
     const voice = routes.advance(e);
+    if (scope?.targetAgentId && workspaceTurnAnchor(e)) author = readWorkspaceAuthor(e.data);
     const contrib = view.contributions[i] ?? [];
     if (i <= boundary || privateIds.has(+e.id) || VoiceFactEntry.is(e)
       || (scope && e.conversationId != null && +e.conversationId !== scope.conversationId)) continue;
     if (VoiceTranscriptEntry.is(e)) {
+      if (scope?.targetAgentId && e.data.targetAgentId !== scope.targetAgentId) continue;
       if (e.data.incomplete || (scope?.projectScope && e.data.projectScope !== scope.projectScope)) continue;
       const t = contrib.filter((m) => m.role === "user" || m.role === "assistant").map((m) => textOf(m.content))
         .filter(raw => !isMemoryContextMessageText(raw) && !isContextSyncMessageText(raw)).join("\n")
@@ -244,7 +247,10 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (voice && m.role === "assistant" && result?.delivery !== "chat") continue;
       const t = m.role === "user" ? stripChatPromptMetadata(raw) : result ? splitVoiceReply(raw).text : raw;
       if ((m.role !== "assistant" || !isSilentCoordinatorReplyText(t)) && t.trim()) {
-        const item: HistMsg = { role: m.role, text: t };
+        const speaker = scope?.targetAgentId && m.role === "assistant" ? readWorkspaceAuthor(e.data) ?? author : undefined;
+        const item: HistMsg = speaker && speaker.id !== scope?.targetAgentId
+          ? { role: "user", text: "[Shared group reply, context only] " + JSON.stringify({ member: speaker.name, text: t }) }
+          : { role: m.role, text: t };
         hist.push(item);
         if (scope?.resumedChronological) taggedForResume.push({ item, isResumed: false });
       }
@@ -361,7 +367,7 @@ export async function createVoiceContext(opts: {
   conversation: Conversation; harness: Harness; state: Readonly<KuloDurableState> | undefined;
   builtinMemoryRecall?: (input: { conversationId: number; projectId?: string; query: string }, ctx: Context) => Promise<{ privateText: string; sharedText: string }>;
   agentName: string; userName?: string; redact: (text: string) => string;
-  projectScope?: string | null; resumeCallId?: string; callGroupId?: string; now?: () => number;
+  projectScope?: string | null; resumeCallId?: string; callGroupId?: string; now?: () => number; voiceTarget?: VoiceCallTargetSelection;
   liveMode?: LiveMode;
   envs?: readonly EnvNodeDescriptor[];
   localEnvId?: string;
@@ -380,21 +386,23 @@ export async function createVoiceContext(opts: {
   ]);
   const cid = Number(conv.id), topicId = opts.state?.conversationToTopic?.[String(cid)];
   const topic = topicId ? opts.state?.topics?.[topicId] : undefined;
-  const profile = workspacePrompt(opts.state, cid, opts.agentName, "voice", mask?.memoryEnabled);
+  const profile = workspacePrompt(opts.state, cid, opts.agentName, "voice", mask?.memoryEnabled, undefined, opts.voiceTarget);
+  const targetAgentId = opts.voiceTarget?.targetAgentId;
   const canResume = Boolean(
     topic && !topic.archived && topic.deletedAt == null && topic.conversationId === cid
     && Boolean(topic.projectId) === Boolean(opts.projectScope),
   );
   const scopeNull = opts.projectScope ?? null;
   let resolvedGroup: ResolvedVoiceCallGroup = {};
-  if (canResume && !mask?.paused) {
+  if (canResume && !mask?.paused && (!targetAgentId || opts.resumeCallId || opts.callGroupId)) {
     const boundary = view.entries.findLastIndex(e => {
       const binding = asRecord(e.data)?.projectScope;
       return binding !== undefined && binding !== scopeNull;
     });
     const privateIds = privateVoiceEntries(view, mask);
     const visibleEntries = view.entries.filter((e, i) =>
-      i > boundary && !privateIds.has(+e.id) && (e.conversationId == null || +e.conversationId === cid),
+      i > boundary && !privateIds.has(+e.id) && (e.conversationId == null || +e.conversationId === cid) &&
+      (!(VoiceTranscriptEntry.is(e) || VoiceCallSummaryEntry.is(e)) || e.data.targetAgentId === targetAgentId),
     );
     resolvedGroup = resolveVoiceCallGroupFromEntries(visibleEntries, {
       projectScope: scopeNull,
@@ -408,7 +416,7 @@ export async function createVoiceContext(opts: {
   const matched: HistMsg[] = [];
   const resumedChronological: HistMsg[] = [];
   const ordinary = voiceHistory(view, redact, mask, {
-    conversationId: cid, projectScope: scopeNull,
+    conversationId: cid, projectScope: scopeNull, targetAgentId,
     resumeCallId: matchedExplicit ? opts.resumeCallId : undefined,
     resumeGroupId: matchedExplicit ? resolvedGroup.callGroupId : undefined,
     resumeMatchIds: matchedExplicit ? resolvedGroup.resumeMatchIds : undefined,
@@ -587,6 +595,7 @@ export async function createVoiceContext(opts: {
 
   return {
     history, messageIds: view.entries.map((e) => e.id), speechEagerness,
+    ...(targetAgentId && { targetAgentName: profile.author?.name }),
     ...(resumed.length ? { resumed: true as const } : {}),
     ...(resolvedGroup.callGroupId ? { callGroupId: resolvedGroup.callGroupId } : {}),
     instructions,

@@ -102,7 +102,8 @@ describe("WorkbenchShell", () => {
   type X = { settingsMode?: boolean; rightResize?: WorkbenchRailResizeConfig; rightHeaderActions?: ReactNode };
   const [W, EX, AH, IN, DC] = ["--kulo-rail-custom-width", "expanded", 'aria-hidden="true"', 'inert=""', 'data-collapsed="true"'] as const;
   const rsz = (width: number, label?: string): X => ({ settingsMode: true, rightResize: { width, onWidthChange: noop, label } });
-  const sepOf = (h: string) => h.match(/<div\b[^>]*role="separator"[^>]*>/)?.[0] ?? "";
+  const sepOf = (h: string, side = "end") =>
+    h.match(/<div\b[^>]*role="separator"[^>]*>/g)?.find(tag => tag.includes(`data-side="${side}"`)) ?? "";
   const asides = (h: string) => h.match(/<aside\b[^>]*>/g) ?? [];
   const sh = (sizeClass: WindowSizeClass, left = false, right = left, x?: X) =>
     ssr(
@@ -148,6 +149,18 @@ describe("WorkbenchShell", () => {
     }
   });
 
+  it("links the width handle to the inline sidebar and omits it from drawers", () => {
+    for (const layout of ["expanded", "medium"] as const) {
+      const h = sh(layout);
+      const sep = sepOf(h, "start");
+      has(sep, [al("调整侧栏宽度"), 'aria-orientation="vertical"', 'aria-valuenow="248"', 'tabindex="0"']);
+      const id = sep.match(/aria-controls="([^"]+)"/)?.[1];
+      expect(asides(h)[0]).toContain(`id="${id}"`);
+      has(sepOf(sh(layout, true), "start"), [AH, IN, 'tabindex="-1"', DC]);
+    }
+    has(sh("compact"), [], ['role="separator"']);
+  });
+
   it("clamped separator, rail actions, drag CSS", () => {
     const h = ex(rsz(640, "调整宽度"));
     const sep = sepOf(h);
@@ -158,7 +171,7 @@ describe("WorkbenchShell", () => {
     has(h, [`<aside id="${id}"`, `${W}:640px`]);
     has(ex(rsz(900)), [`${W}:792px`, 'aria-valuenow="792"']);
     has(sepOf(ex(rsz(520), true)), [AH, IN, 'tabindex="-1"', DC]);
-    for (const s of [sh("medium", false, false, rsz(520)), ex()]) has(s, [], ['role="separator"', W]);
+    for (const s of [sh("medium", false, false, rsz(520)), ex()]) has(s, [], ['data-side="end"', W]);
     const act: X = { rightHeaderActions: <button type="button" className="kulo-window-control" aria-label="全删任务" /> };
     const slot = ex(act).match(/<div class="kulo-window-rail-control">([\s\S]*?)<\/div>/)?.[1] ?? "";
     has(slot, [al("全删任务"), al("切换任务栏")]);

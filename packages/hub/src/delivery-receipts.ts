@@ -52,7 +52,7 @@ export function clientDeliveryIntent(m: ReliableClientMessage, principalId = "lo
   if (!validId(id)) bad("消息标识无效。");
   const { requestId: _r, commandId: _c, ...pay } = m as unknown as Record<string, unknown>;
   // The transport still owns uploads and authorization. Only the receipt follows a verified paired Watch.
-  if ((m.type === "chat.send" || m.type === "chat.abort" || m.type === "ticket.steer") &&
+  if ((m.type === "chat.send" || m.type === "chat.abort" || m.type === "ticket.steer" || m.type === "ticket.stop") &&
       source?.kind === "watchos" && m.originDeviceId === source.deviceId) {
     principalId = source.deviceId;
     delete pay.originDeviceId;
@@ -113,6 +113,12 @@ export function validateReliableClientMessage(m: ReliableClientMessage): void {
   if (m.type === "chat.send" && (typeof m.content !== "string" || (m.whenBusy !== undefined && m.whenBusy !== "steer" && m.whenBusy !== "followUp"))) inv();
   if (m.type === "ticket.steer" && (typeof m.text !== "string" || (m.decisionOptionId !== undefined && !validId(m.decisionOptionId)))) inv();
   if (m.type === "ticket.stop" && m.reason !== undefined && typeof m.reason !== "string") inv();
+  if (m.type === "ticket.stop" && m.chatWork !== undefined) {
+    const work = m.chatWork;
+    if (!validId(m.commandId) || !isRecord(work) || !validId(work.topicId) || !validId(work.memberId)
+        || ![work.conversationId, work.runEpoch, work.startedAt].every(n => Number.isSafeInteger(n) && n > 0)
+        || Object.keys(work).length !== 5) inv();
+  }
   if (m.type === "ticket.close" && ((m.kind !== "obsolete" && m.kind !== "superseded") || typeof m.reason !== "string" || (m.replacementTicketId !== undefined && !validId(m.replacementTicketId)))) inv();
   if (m.type === "assistant.item_action" && (!validId(m.itemId) || !Number.isSafeInteger(m.expectedRevision) || m.expectedRevision < 1 || !isAssistantItemAction(m.action))) inv();
   if (m.type === "assistant.item_action" && m.expected !== undefined && (

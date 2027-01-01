@@ -58,5 +58,7 @@ npx wrangler deploy
 
 ```sh
 pnpm --filter @kulo/p2p-signal build
-node dist/node/adapters/node-server.js
+node packages/p2p-signal/dist/node/adapters/node-server.js
 ```
+
+See also: [Kulo Repository](../../README.md) · [Official Services & Privacy](https://kulo.dev/en/docs/official-services-privacy/)

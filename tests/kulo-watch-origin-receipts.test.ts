@@ -19,6 +19,8 @@ it("preserves Watch control identity only for a verified source and the exact sa
   for (const control of [
     { type: "chat.abort", topicId: "room", expectedConversationId: 7, expectedWorkspaceTurnId: "first", requestId: "abort" },
     { type: "ticket.steer", ticketId: "ticket", text: "change", commandId: "steer" },
+    { type: "ticket.stop", ticketId: "ticket", commandId: "stop",
+      chatWork: { topicId: "room", conversationId: 7, memberId: "a", startedAt: 100, runEpoch: 1 } },
   ] as const) {
     const direct = clientDeliveryIntent(control, "watch")!;
     const relay = { ...control, originDeviceId: "watch" };
@@ -136,7 +138,8 @@ describe.skipIf(!hasWatchTestConnector)("paired Watch delivery receipts", () => 
     registerCleanup(f.close);
     const android = await f.pairAndroid();
     const coder = await f.hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: null });
-    const room = await f.hub.collaboration.saveTopic({ title: "Test", members: ["kulo", coder.id], adminId: coder.id });
+    const room = await f.hub.collaboration.saveTopic({ title: "Test", members: ["kulo", coder.id] });
+    vi.spyOn(f.hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValue(JSON.stringify({ ids: [coder.id] }));
     for (const viaPhone of [false, true]) {
       const requestId = viaPhone ? "relay-first" : "direct-first";
       const command = { type: "chat.send", topicId: room.id, requestId, content: "@Coder review", whenBusy: "followUp",

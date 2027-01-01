@@ -7,7 +7,7 @@ import { conversationTaskOwner, isConversationUpdate, isTicketRunHealthStuck, ta
 import { mergeReadCursors, visibleTopicRead } from "./topic-read-cursors";
 import { useTopicReadSync } from "./use-topic-read-sync";
 
-export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean }>;
+export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean; working?: boolean }>;
 export type SeenTopicActivity = {
   assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean;
   conversationId?: number; proactiveSeq?: number; readAt?: number; unreadAt?: number;

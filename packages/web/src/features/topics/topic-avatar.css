@@ -1,0 +1,36 @@
+@reference "../../kulo.css";
+
+.kulo-topic-avatar-stack {
+  --plate: color-mix(in srgb, var(--foreground) 12%, var(--surface-secondary));
+  display: inline-grid;
+  place-items: center;
+  position: relative;
+  flex: none;
+  overflow: hidden;
+  border-radius: 50%;
+  color: var(--muted);
+  background: var(--plate);
+  box-shadow: inset 0 0 0 .85px color-mix(in srgb, var(--foreground) 9%, transparent);
+}
+.kulo-topic-avatar-face,
+.kulo-topic-avatar-more {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+}
+.kulo-topic-avatar-face {
+  display: grid;
+  box-shadow: 0 0 0 .8px var(--plate);
+}
+.kulo-topic-avatar-more {
+  left: 69.5%;
+  top: 67%;
+  width: 40%;
+  height: 40%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11.5%;
+  color: color-mix(in srgb, var(--foreground) 88%, var(--plate));
+}
+.kulo-topic-avatar-more > i { width: 16%; height: 16%; border-radius: 50%; background: currentColor; }

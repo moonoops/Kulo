@@ -51,7 +51,7 @@ it("brings only a necessary question back through Kulo after a private group ass
   });
   const c = await hub.collaboration.saveAgent({ name: "Coder", memory: "", instructions: "" });
   memberId = c.id;
-  const group = await hub.collaboration.saveTopic({ title: "协作", members: ["kulo", c.id], adminId: "kulo" });
+  const group = await hub.collaboration.saveTopic({ title: "协作", members: ["kulo", c.id] });
   const text = "@Kulo 让 Coder 看一下布局，你跟进。";
   await hub.sendUserMessage(text, { topicId: group.id, requestId: randomUUID(), ...picked(text, mainMember) }, BG);
   const messages = await waitFor(async () => {
@@ -99,7 +99,7 @@ async function ask() {
   });
   const { hub, scripted } = fx;
   const c = await hub.collaboration.saveAgent({ name: "Coder", memory: "", instructions: "" });
-  const t = await hub.collaboration.saveTopic({ title: "协作", members: ["kulo", c.id], adminId: "kulo" });
+  const t = await hub.collaboration.saveTopic({ title: "协作", members: ["kulo", c.id] });
   const jobs = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
   const rows = async () => (await hub.getTopicView(t.id, BG)).messages;
   const diagnostic = async () => ({

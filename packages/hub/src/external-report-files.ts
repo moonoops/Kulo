@@ -15,7 +15,11 @@ export function reportDraft(t: Ticket, raw: string, platform?: string) {
   const allowedRoot = scratch ? t.scratchDir
     : staged.kind === "external" ? (staged.active ? staged.stagedCwd : undefined) : t.workspaceDir;
   if (!allowedRoot) throw new ExternalAgentToolError("artifact_workspace_unavailable", "未确认本次任务的暂存目录，无法提交文件。");
-  return { allowedRoot, resolvedPath: api.resolve(allowedRoot, raw) };
+  const resolvedPath = api.resolve(allowedRoot, raw);
+  if (t.executionRoute && t.scratchDir && isInsideDir(api, api.join(t.scratchDir, "inputs"), resolvedPath)) {
+    throw new ExternalAgentToolError("report_input_forbidden", "输入材料只能读取，不能作为生成的成果提交。");
+  }
+  return { allowedRoot, resolvedPath };
 }
 
 /** An outbox belongs to Env, not to the worker. Never open a path supplied by a peer. */

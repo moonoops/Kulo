@@ -7,8 +7,9 @@ import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 
 const ACTIVE_BLE_STATES = new Set<P.MuseBlePairingState>([
-  "starting", "advertising", "connected", "handshaking", "verifying",
+  "starting", "awaiting_permission", "advertising", "connected", "handshaking", "verifying",
 ]);
+const SLOW_ADVERTISING_HINT_MS = 25_000;
 
 export const MUSE_GADGETS_PORTAL_URL = "https://gadgets.muse.ai";
 
@@ -16,7 +17,6 @@ export interface MuseBlePairingPanelProps {
   accountId: string;
   liveGuideBot?: P.PersonalBridgeAccountView;
   connected: boolean;
-  advertisementMode: P.MuseBleAdvertisementMode;
   museBusy: boolean;
   museError: string | null;
   onClearMuseSdk: () => Promise<void>;
@@ -27,7 +27,6 @@ export function MuseBlePairingPanel({
   accountId,
   liveGuideBot,
   connected,
-  advertisementMode,
   museBusy,
   museError,
   onClearMuseSdk,
@@ -39,18 +38,22 @@ export function MuseBlePairingPanel({
   const [repairOpen, setRepairOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [slowAdvertising, setSlowAdvertising] = useState(false);
   const activeRef = useRef(false);
 
   const isBleActive = Boolean(bleStatus && ACTIVE_BLE_STATES.has(bleStatus.state));
   activeRef.current = isBleActive;
   const isPaired = Boolean(liveGuideBot?.hasMuseSdk);
   const showPairingControls = !isPaired || repairOpen || isBleActive;
+  const hostName = bleStatus?.hostName;
+  const bleName = bleStatus?.bleName ?? "MG-kulo";
 
   useEffect(() => {
     let cancelled = false;
     setBleStatus(null);
     setLocalError(null);
     setRepairOpen(false);
+    setSlowAdvertising(false);
     if (!connected) return;
     void kuloRest.getMuseBlePairing(accountId)
       .then((status) => { if (!cancelled) setBleStatus(status); })
@@ -76,12 +79,21 @@ export function MuseBlePairingPanel({
         // Keep polling while modal is open and active.
       }
     };
-    const timer = window.setInterval(() => { void poll(); }, 1_200);
+    const initialTimer = window.setTimeout(() => { void poll(); }, 300);
+    const intervalTimer = window.setInterval(() => { void poll(); }, 1_200);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
     };
   }, [accountId, connected, isBleActive, t]);
+
+  useEffect(() => {
+    setSlowAdvertising(false);
+    if (bleStatus?.state !== "advertising") return;
+    const timer = window.setTimeout(() => setSlowAdvertising(true), SLOW_ADVERTISING_HINT_MS);
+    return () => window.clearTimeout(timer);
+  }, [bleStatus?.state, bleStatus?.bleName]);
 
   useEffect(() => () => {
     if (activeRef.current) {
@@ -95,10 +107,10 @@ export function MuseBlePairingPanel({
     onBusyChange?.(true);
     setLocalError(null);
     try {
-      const status = await kuloRest.startMuseBlePairing(accountId, {
-        ...(sdkToken.trim() ? { sdkToken: sdkToken.trim() } : {}),
-        advertisementMode,
-      });
+      const status = await kuloRest.startMuseBlePairing(
+        accountId,
+        sdkToken.trim() ? { sdkToken: sdkToken.trim() } : {},
+      );
       setBleStatus(status);
     } catch (e) {
       setLocalError(errMsg(e, "无法启动蓝牙配对", "Could not start Bluetooth pairing"));
@@ -125,6 +137,30 @@ export function MuseBlePairingPanel({
   };
 
   const errorText = localError ?? museError ?? (bleStatus?.state === "error" ? bleStatus.error : undefined) ?? liveGuideBot?.lastPushError;
+
+  const statusTitle = !bleStatus
+    ? ""
+    : bleStatus.state === "awaiting_permission"
+      ? t("等待蓝牙权限授权…", "Waiting for Bluetooth permission…")
+      : bleStatus.state === "starting"
+        ? (hostName
+          ? t(`正在启动「${hostName}」蓝牙广播…`, `Starting Bluetooth on ${hostName}…`)
+          : t("正在启动本机蓝牙广播…", "Starting Mac Bluetooth advertising…"))
+        : bleStatus.state === "advertising"
+          ? (hostName
+            ? t(`正在通过「${hostName}」广播：${bleName}`, `Advertising on ${hostName}: ${bleName}`)
+            : t(`正在广播蓝牙设备：${bleName}`, `Advertising Bluetooth device: ${bleName}`))
+          : bleStatus.state === "connected"
+            ? t("已连接手机 Muse App，等待握手…", "Phone Muse App connected, waiting for handshake…")
+            : bleStatus.state === "handshaking"
+              ? t("正在完成加密握手，请在手机 Muse App 确认…", "Completing encrypted handshake — confirm in Muse App…")
+              : t("已收到配对凭据，正在校验并保存…", "Credentials received, verifying and saving…");
+
+  const tokenPlaceholder = liveGuideBot?.museSdkHasToken
+    ? (bleStatus?.pairingSource === "local-peer"
+      ? t("重新在本机配对时请粘贴 SDK Token（mgst_...）", "Paste SDK Token (mgst_...) to re-pair on this Mac")
+      : t("已保存 SDK Token，留空将沿用现有凭据", "Saved SDK Token will be reused if left blank"))
+    : "mgst_...";
 
   return (
     <>
@@ -167,9 +203,7 @@ export function MuseBlePairingPanel({
               onChange={(v) => { setSdkToken(v); setLocalError(null); }}
               type="password"
               code
-              placeholder={liveGuideBot?.museSdkHasToken
-                ? t("已保存 SDK Token，留空将沿用现有凭据", "Saved SDK Token will be reused if left blank")
-                : "mgst_..."}
+              placeholder={tokenPlaceholder}
               description={t(
                 "在 gadgets.muse.ai 账户设置中生成 SDK Token 后填入，再点击下方按钮通过 Mac 蓝牙配对。",
                 "Generate your SDK Token at gadgets.muse.ai, paste it here, then start Bluetooth pairing.",
@@ -203,37 +237,60 @@ export function MuseBlePairingPanel({
             </div>
 
             {isBleActive && bleStatus && (
-              <StatusAlert
-                status="default"
-                title={bleStatus.state === "starting"
-                  ? t("正在启动本机蓝牙广播…", "Starting Mac Bluetooth advertising…")
-                  : bleStatus.state === "advertising"
-                    ? t(`正在广播蓝牙设备：${bleStatus.bleName ?? "MuseGadget"}`, `Advertising Bluetooth device: ${bleStatus.bleName ?? "MuseGadget"}`)
-                    : bleStatus.state === "connected"
-                      ? t("已连接手机 Muse App，等待握手…", "Phone Muse App connected, waiting for handshake…")
-                      : bleStatus.state === "handshaking"
-                        ? t("正在完成加密握手，请在手机 Muse App 确认…", "Completing encrypted handshake — confirm in Muse App…")
-                        : t("已收到配对凭据，正在校验并保存…", "Credentials received, verifying and saving…")}
-              >
+              <StatusAlert status="default" title={statusTitle}>
                 {bleStatus.state === "advertising" ? (
-                  <ol className="m-0 list-decimal pl-4 text-xs">
-                    <li>
-                      {t(
-                        "手机打开 Muse App → Settings → Devices，开启 Developer mode 和 Allow community devices",
-                        "Open Muse App → Settings → Devices and enable Developer mode & Allow community devices",
-                      )}
-                    </li>
-                    <li>
-                      {t(
-                        `点击 Add Device，选择「${bleStatus.bleName ?? "MuseGadget"}」完成配对，成功后此处自动变绿`,
-                        `Tap Add Device and select “${bleStatus.bleName ?? "MuseGadget"}” — this screen updates automatically`,
-                      )}
-                    </li>
-                  </ol>
+                  <>
+                    <ol className="m-0 list-decimal pl-4 text-xs">
+                      <li>
+                        {t(
+                          "手机打开 Muse App → Settings → Devices，开启 Developer mode 和 Allow community devices",
+                          "Open Muse App → Settings → Devices and enable Developer mode & Allow community devices",
+                        )}
+                      </li>
+                      <li>
+                        {t(
+                          `点击 Add Device，选择「${bleName}」完成配对，成功后此处自动变绿`,
+                          `Tap Add Device and select “${bleName}” — this screen updates automatically`,
+                        )}
+                      </li>
+                    </ol>
+                    {slowAdvertising && (
+                      <p className="mt-2 mb-0 text-xs text-muted">
+                        {hostName
+                          ? t(
+                            `仍未连上？请将手机靠近「${hostName}」，确认 Muse App 已开启 Developer mode 与 Allow community devices，或停止后重试。`,
+                            `Still waiting? Keep your phone close to ${hostName}, verify Developer mode & Allow community devices in Muse App, or stop and retry.`,
+                          )
+                          : t(
+                            "仍未连上？请将手机靠近 Mac，确认 Muse App 已开启 Developer mode 与 Allow community devices，或停止后重试。",
+                            "Still waiting? Keep your phone close to your Mac, verify Developer mode & Allow community devices in Muse App, or stop and retry.",
+                          )}
+                      </p>
+                    )}
+                  </>
+                ) : bleStatus.state === "awaiting_permission" ? (
+                  <div className="flex items-center gap-2 text-xs">
+                    <Spinner size="sm" aria-label={t("等待授权", "Waiting for permission")} />
+                    <span>
+                      {hostName
+                        ? t(
+                          `请在「${hostName}」的系统弹窗中允许 Kulo 使用蓝牙。`,
+                          `Allow Kulo to use Bluetooth in the system prompt on ${hostName}.`,
+                        )
+                        : t(
+                          "请在系统弹窗中允许 Kulo 使用蓝牙。",
+                          "Allow Kulo to use Bluetooth in the system prompt.",
+                        )}
+                    </span>
+                  </div>
                 ) : (
                   <div className="flex items-center gap-2 text-xs">
                     <Spinner size="sm" aria-label={t("配对中", "Pairing")} />
-                    <span>{t("请保持手机靠近 Mac，勿关闭本窗口。", "Keep your phone near your Mac and leave this dialog open.")}</span>
+                    <span>
+                      {hostName
+                        ? t(`请保持手机靠近「${hostName}」，勿关闭本窗口。`, `Keep your phone near ${hostName} and leave this dialog open.`)
+                        : t("请保持手机靠近 Mac，勿关闭本窗口。", "Keep your phone near your Mac and leave this dialog open.")}
+                    </span>
                   </div>
                 )}
               </StatusAlert>

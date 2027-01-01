@@ -53,7 +53,8 @@ const areTopicRowPropsEqual = (a: TopicRowProps, b: TopicRowProps) =>
   a.control === b.control && a.portrait === b.portrait && a.onEdit === b.onEdit && a.onAddItem === b.onAddItem &&
   a.topic === b.topic && a.selected === b.selected && a.attentionCount === b.attentionCount && (a.failureCount ?? 0) === (b.failureCount ?? 0)
   && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
-  && (a.activity === b.activity || (!!a.activity?.running === !!b.activity?.running && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread));
+  && (a.activity === b.activity || (!!a.activity?.working === !!b.activity?.working && !!a.activity?.running === !!b.activity?.running
+    && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread));
 
 export const TopicRow = memo(function TopicRow({
   topic, selected, attentionCount: attn, failureCount: fail = 0, onSelect, onPatch, onRequestDelete, activity: a,
@@ -95,12 +96,14 @@ export const TopicRow = memo(function TopicRow({
     if (ok && v && v !== topic.title) onPatch({ title: v }, topic);
   };
   const st = [
-    a?.running ? t("正在处理", "Processing") : a?.queued ? t("排队中", "Queued") : "",
+    a?.working ? t("正在工作", "Working") : a?.running ? t("正在处理", "Processing") : a?.queued ? t("排队中", "Queued") : "",
     fail > 0 ? t(`${fail} 项执行失败`, `${fail} failed`) : "",
     a?.unread ? t("有新进度", "New progress") : "",
     attn > 0 ? t(`${attn} 项待处理`, `${attn} need attention`) : "",
   ].filter(Boolean).join("，");
   const nt = fail > 0 ? "failed" : attn > 0 ? "attention" : a?.unread ? "unread" : undefined;
+  const hasWorkRing = !!(a?.working && portrait);
+  const execution = a?.working || a?.running ? <KuloThinkingIndicator size="compact" decorative /> : a?.queued ? icon("schedule", 12) : null;
   const archIc: KuloIconName = topic.archived ? "unarchive" : "archive";
   const acts: Record<string, () => void> = {
     settings: () => onEdit?.(), addItem: () => onAddItem?.(),
@@ -146,10 +149,9 @@ export const TopicRow = memo(function TopicRow({
       <Button ref={selRef} variant="ghost" className="kulo-topic-select" aria-label={ttl} aria-describedby={st ? statusId : undefined}
         aria-current={selected ? "page" : undefined} onPress={() => onSelect(topic.id)}>
         <span className="kulo-topic-label">{portrait}<span className="min-w-0 truncate" title={ttl}>{ttl}</span>{topic.pinned && icon("pin", 12, "kulo-topic-pinned shrink-0 text-muted")}</span>
-        <span id={st ? statusId : undefined} role={st ? "img" : undefined} aria-label={st || undefined} title={st || undefined} aria-hidden={!st || undefined} className="kulo-topic-state">
-          <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">
-            {a?.running ? <KuloThinkingIndicator size="compact" decorative /> : a?.queued ? icon("schedule", 12) : null}
-          </span>
+        <span id={st ? statusId : undefined} role={st ? "img" : undefined} aria-label={st || undefined} title={st || undefined} aria-hidden={!st || undefined}
+          className={hasWorkRing && !nt ? "sr-only" : "kulo-topic-state"}>
+          <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">{!hasWorkRing && execution}</span>
           <span className="kulo-topic-state-slot" data-state-slot="notice" data-notice={nt} aria-hidden="true">{notice}</span>
         </span>
       </Button>

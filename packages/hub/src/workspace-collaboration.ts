@@ -105,11 +105,6 @@ function editorView(st: State, agent: Agent) {
   }
   return view;
 }
-const selectAdmin = (id: unknown, members: string[]) => {
-  if (id == null) return undefined;
-  if (typeof id !== "string" || !members.includes(id)) invalid("管理员必须是当前成员。");
-  return id;
-};
 
 function invalidateReplies(st: State, t: Topic, assistant?: P.TopicAssistant) {
   if (assistant) t.assistant = clone(assistant);
@@ -740,7 +735,7 @@ export class WorkspaceCollaboration {
           if (!Object.keys(c.thinkingLevels).length) delete c.thinkingLevels;
         }
         if (!c.members.length) throw empty();
-        if (c.adminId === id) delete c.adminId;
+        delete c.adminId;
         c.revision++;
       }
       // Removing the direct-chat scope must not turn its transcript into a
@@ -755,6 +750,7 @@ export class WorkspaceCollaboration {
       return this.#d.closeSideQuestions(tx, direct.id, direct.conversationId, "Agent 已删除");
     }, ctx);
     await this.#d.abortSideQuestions(sideQuestions, ctx);
+    await this.#d.recheckVoiceTargets();
     await this.#d.publish(ctx);
     return { deleted: id };
   }
@@ -764,16 +760,14 @@ export class WorkspaceCollaboration {
       const c = t.collaboration!;
       const members = c.members.filter(id => parent.members.includes(id));
       if (!members.length) throw empty();
-      const admin = parent.adminId && members.includes(parent.adminId) ? parent.adminId : undefined;
+      delete c.adminId;
       const directories = inheritedDirectories(t, parent);
       const directoriesChanged = !isDeepStrictEqual(clone(c.directories ?? []), directories);
-      if (members.length === c.members.length && c.adminId === admin && !directoriesChanged) continue;
+      if (members.length === c.members.length && !directoriesChanged) continue;
       await this.#ensureIdle(tx, st, t, directoriesChanged);
       if (directoriesChanged) purgeWorkspaceWatches(st, t.conversationId);
       else for (const id of c.members) if (!members.includes(id)) purgeWorkspaceWatches(st, t.conversationId, id);
       c.members = members;
-      if (admin) c.adminId = admin;
-      else delete c.adminId;
       if (directories.length) c.directories = clone(directories);
       else delete c.directories;
       c.revision++;
@@ -783,6 +777,7 @@ export class WorkspaceCollaboration {
 
   async saveTopic(input: unknown, ownerId?: string, ctx: Context = BG, source: "desktop" | "mobile" = "desktop") {
     if (!isRecord(input)) invalid();
+    if (input.adminId != null) invalid("群聊已不再设置管理员，请更新客户端。");
     const topic = await this.#d.harness.commit(async tx => {
       const st = await tx.doc(KuloStateDoc);
       const cfg = await tx.doc(KuloSettingsDoc);
@@ -806,14 +801,15 @@ export class WorkspaceCollaboration {
         } else if (!Array.isArray(input.members)) invalid("请选择群成员。");
       }
       if (parent?.collaboration?.kind === "item" || parent?.draft) invalid("请选择已有话题。");
-      if (parent && (input.avatar !== undefined || input.note !== undefined || input.directories !== undefined || input.adminId !== undefined)) {
-        invalid("请在所属话题中调整头像、说明、管理员和目录。");
+      if (parent && (input.avatar !== undefined || input.note !== undefined || input.directories !== undefined)) {
+        invalid("请在所属话题中调整头像、说明和目录。");
       }
       if (input.done !== undefined && (!parent || typeof input.done !== "boolean")) invalid("只有事项可标记完成。");
       // Completion only marks the item. A revoked directory must still block new
       // access and dispatch, but it cannot prevent recording completed work.
       if (old && previous?.kind === "item" && typeof input.done === "boolean"
           && Object.keys(input).every(k => ["id", "revision", "done"].includes(k))) {
+        delete previous.adminId;
         previous.done = input.done;
         previous.revision++;
         old.updatedAt = Date.now();
@@ -824,11 +820,6 @@ export class WorkspaceCollaboration {
       if (!old && inheritedMembers?.length === 0) invalid("请先为所属话题添加一位可参与对话的成员。");
       const members = workspaceMembers(input.members === undefined ? previous?.members ?? inheritedMembers ?? ["kulo"] : input.members, st, parent, previous);
       for (const id of members) if (!previous?.members.includes(id)) assertWorkspaceAgentEnabled(st, id);
-      const adminId = parent
-        ? (inherited?.adminId && members.includes(inherited.adminId) ? inherited.adminId : undefined)
-        : selectAdmin(input.adminId === undefined ? previous?.adminId : input.adminId, members);
-      if (!parent && adminId === "orchestrator" && adminId !== previous?.adminId) invalid("请选择能参与对话的成员担任管理员。");
-      if (adminId && adminId !== previous?.adminId) assertWorkspaceAgentEnabled(st, adminId);
       const avatar = workspaceAvatar(input.avatar, previous?.avatar);
       const note = input.note === undefined ? previous?.note : workspaceText(input.note, 32000, this.#d.redact);
       const projects = await tx.doc(KuloProjectsDoc);
@@ -838,7 +829,7 @@ export class WorkspaceCollaboration {
         : input.directories === undefined ? previous?.directories ?? [] : input.directories, projects);
       const collab: P.TopicCollaboration = compact({
         kind: parent ? "item" as const : "topic" as const, revision: (previous?.revision ?? 0) + 1,
-        members, adminId, avatar, parentId: parent?.id, note: note || undefined,
+        members, avatar, parentId: parent?.id, note: note || undefined,
         done: parent ? (typeof input.done === "boolean" ? input.done : old ? previous?.done : false) : undefined,
         legacyGrantRevision: previous?.legacyGrantRevision,
         directories: directories.length ? directories : undefined,
@@ -851,7 +842,7 @@ export class WorkspaceCollaboration {
       if (old) {
         t = old;
         const directoriesChanged = !isDeepStrictEqual(clone(previous?.directories ?? []), directories);
-        const selectionChanged = !isDeepStrictEqual(clone(previous?.members ?? ["kulo"]), members) || previous?.adminId !== adminId;
+        const selectionChanged = !isDeepStrictEqual(clone(previous?.members ?? ["kulo"]), members);
         const legacyAssistant = previous ? previous.legacyAssistant : old.assistant;
         if (!selectionChanged && legacyAssistant) collab.legacyAssistant = clone(legacyAssistant);
         if (directoriesChanged || selectionChanged || previous?.note !== collab.note || !previous) {
@@ -879,6 +870,7 @@ export class WorkspaceCollaboration {
       if (avatar && previous?.avatar !== avatar) bindPresentationAvatarUploads(this.#d.uploads, { avatar }, ownerId);
       return clone(t);
     }, ctx);
+    await this.#d.recheckVoiceTargets();
     await this.#d.publish(ctx);
     return topic;
   }

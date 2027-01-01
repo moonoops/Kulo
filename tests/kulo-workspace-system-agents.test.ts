@@ -248,7 +248,7 @@ describe("built-in workspace agents", () => {
     const writer = await ws.saveAgent({ name: "Writer", instructions: "", memory: "" });
     const last = await ws.saveAgent({ name: "Reader", instructions: "", memory: "" });
     const members = ["kulo", neon.id, writer.id, last.id];
-    const group = await ws.saveTopic({ title: "讨论", members, adminId: neon.id });
+    const group = await ws.saveTopic({ title: "讨论", members });
     const topicId = group.id;
     const text = "@Kulo @Neon @Writer @Reader 依次答一次";
     await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...picked(text, mainMember, neon, writer, last) });
@@ -336,7 +336,7 @@ describe("built-in workspace agents", () => {
     const [main, , rawEvolver] = await ws.listAgents();
     const e = await ws.saveAgent({ ...draft(rawEvolver!), enabled: true });
     const members = [main!.id, e.id];
-    const group = await ws.saveTopic({ title: "群聊", members, adminId: e.id });
+    const group = await ws.saveTopic({ title: "群聊", members });
     const topicId = group.id;
     const text = "@Kulo @Evolver 依次答一次";
     await hub.sendUserMessage(text, { topicId, requestId: randomUUID(), ...picked(text, main!, e) });

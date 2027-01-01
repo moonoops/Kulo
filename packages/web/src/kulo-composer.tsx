@@ -17,6 +17,8 @@ import type { ComposerDeviceJoin } from "./features/chat/use-chat-submission";
 import { MicrophoneGlyph, RecordingStopGlyph, RecordingWaveform, useVoiceRecorder, type TranscribeVoice } from "./features/chat/voice-recorder";
 import { hasBlockingOverlay, isComposingKeyboardEvent } from "./features/shortcuts/shortcuts";
 import { requestSystemPermissionHelp } from "./features/system-permissions/system-permissions";
+import { VoiceCallPicker } from "./features/voice/voice-call-picker";
+import { callTitle, reselectMessage } from "./features/voice/voice-call-target";
 import { CallStatusIcon } from "./features/voice/call-status-icon";
 import type { VoiceCallMode, VoiceCallTarget } from "./features/voice/use-voice-call";
 import { useVoiceWorkspace } from "./features/voice/voice-context";
@@ -256,7 +258,7 @@ export interface KuloComposerProps {
   allowVoice?: boolean; isSendDisabled?: boolean;
   firstChat?: FirstChatSetup; onConfigure?: () => void; conversationKey?: string; onTranscribeVoice?: TranscribeVoice;
   voiceCallTarget?: VoiceCallTarget; onResolveVoiceCallTarget?: () => Promise<VoiceCallTarget>;
-  checkVoiceTarget?: () => void;
+  voiceScope?: string; checkVoiceTarget?: VoiceCallTarget["checkTarget"];
   onOpenCall?: () => void; onConfigureVoice?: () => void; replyTo?: ChatReplyReference;
   onCancelReply?: () => void; deviceJoin?: ComposerDeviceJoin;
 }
@@ -330,11 +332,12 @@ export function KuloComposer(p: KuloComposerProps) {
   const voiceActive = allowVoice && (voice.phase === "requesting" || isRec || isTrans);
   const callCfg = Boolean(voiceWs?.snapshot?.call.enabled && voiceWs.snapshot.call.hasCredential);
   const callDisabled = !callActive && (!p.connected || Boolean(voiceWs?.loading) || Boolean(voiceWs?.recordingActive) || voiceActive || ui.prep || busy);
-  const callLabel = callActive
-    ? (call?.muted ? tr("返回通话（已静音）", "Return to call (muted)") : tr("返回通话", "Return to call"))
+  const groupRevision = p.voiceCallTarget?.groupRevision;
+  const returnLabel = call?.muted ? tr("返回通话（已静音）", "Return to call (muted)") : tr("返回通话", "Return to call");
+  const callLabel = callActive ? (call?.target?.callee ? `${returnLabel} · ${callTitle(call.target)}` : returnLabel)
     : callCfg ? tr("语音通话", "Voice call") : tr("设置语音通话", "Set up voice calls");
 
-  const openCall = async (mode: VoiceCallMode = "audio") => {
+  const openCall = async (mode: VoiceCallMode = "audio", callee?: VoiceCallTarget["callee"]) => {
     if (!voiceWs || (!p.voiceCallTarget && !p.onResolveVoiceCallTarget) || callDisabled) return;
     if (callActive) {
       voiceWs.call.expand();
@@ -350,8 +353,9 @@ export function KuloComposer(p: KuloComposerProps) {
     try {
       const target = p.onResolveVoiceCallTarget ? await p.onResolveVoiceCallTarget() : p.voiceCallTarget!;
       if (cancelled || rt.current.callOp !== op) return;
+      if (callee && (target.topicId !== p.voiceCallTarget?.topicId || target.groupRevision !== groupRevision)) throw new Error(reselectMessage());
       p.onOpenCall?.();
-      await voiceWs.call.start({ ...target, checkTarget: p.checkVoiceTarget }, mode);
+      await voiceWs.call.start({ ...target, ...(callee ? { callee } : {}), checkTarget: p.checkVoiceTarget }, mode);
     } catch (e) {
       if (rt.current.callOp === op) setUi((c) => ({ ...c, err: redactSecrets(e instanceof Error ? e.message : tr("无法开始通话，请重试", "Could not start the call. Try again")) }));
     } finally {
@@ -364,7 +368,7 @@ export function KuloComposer(p: KuloComposerProps) {
     setUi({ drag: false, prep: false });
     rt.current.dragDepth = 0;
     return () => void rt.current.callOp++;
-  }, [p.conversationKey]);
+  }, [p.conversationKey, p.voiceScope, p.voiceCallTarget?.topicId, groupRevision]);
   useEffect(() => {
     if (!p.onTranscribeVoice) return;
     voiceWs?.setRecordingActive(voiceActive);
@@ -408,7 +412,7 @@ export function KuloComposer(p: KuloComposerProps) {
     : !inputDisabled && canQueueMessages && !isSendDisabled && !mentions.saving && !configure && !voiceActive && !uploading && !p.attachments.some((i) => i.status === "error") && hasPayload;
   const { primary: action, showStop } = p.deviceJoin ? { primary: "send" as const, showStop: false } : resolveComposerActions({
     busy, canStop: Boolean(p.onAbort), allowBusySend: !isSendDisabled && !mentions.saving, needsConfiguration: Boolean(configure),
-    hasPayload, hasAttachments: p.attachments.length > 0, canCall: Boolean(allowVoice && voiceWs && (p.voiceCallTarget || p.onResolveVoiceCallTarget)),
+    hasPayload, hasAttachments: p.attachments.length > 0, canCall: Boolean(allowVoice && voiceWs && (callCfg || callActive) && (p.voiceCallTarget || p.onResolveVoiceCallTarget)),
   });
   const [stopLbl, addAttLbl] = [tr("停止生成", "Stop generating"), tr("添加附件", "Add attachment")];
   const actionLbl = p.deviceJoin
@@ -581,7 +585,15 @@ export function KuloComposer(p: KuloComposerProps) {
               {action === "configure" && p.firstChat ? (
                 <FirstChatAIButton {...p.firstChat} connected={p.connected} open={!!ui.choosing} onOpenChange={setChoosing} />
               ) : action === "configure" ? chooseAIButton(p.onConfigure)
-              : action === "call" && !callActive && callCfg && voiceWs?.call.canStartVideo ? (
+              : action === "call" && !callActive && callCfg && groupRevision !== undefined && p.voiceCallTarget ? (
+                <VoiceCallPicker key={JSON.stringify([p.voiceScope, p.conversationKey, p.voiceCallTarget.topicId, groupRevision])}
+                  topicId={p.voiceCallTarget.topicId} revision={groupRevision} connected={p.connected} video={!!voiceWs?.call.canStartVideo} onDial={openCall}>
+                  <CtrlBtn aria-label={tr("选择通话对象", "Choose who to call")} data-composer-action="call" className={primaryCls}
+                    isDisabled={callDisabled && p.connected} isPending={ui.prep}>
+                    <span className="kulo-composer-action-icon" aria-hidden="true">{ui.prep ? <Spinner size="sm" /> : <KuloIcon name="phone" size={20} />}</span>
+                  </CtrlBtn>
+                </VoiceCallPicker>
+              ) : action === "call" && !callActive && callCfg && voiceWs?.call.canStartVideo ? (
                 <Dropdown>
                   <CtrlBtn aria-label={tr("选择通话方式", "Choose call type")} data-composer-action="call" className={primaryCls}
                     isDisabled={callDisabled} isPending={ui.prep}>

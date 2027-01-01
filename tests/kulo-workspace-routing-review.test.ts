@@ -45,26 +45,27 @@ async function setup({ kulo = true, grant = true } = {}) {
   return { hub, topic, neon, send, rows, router, review, revoke, scripted: scripted! };
 }
 
-describe("independent review at group selection", () => {
-  it("reviews the same public question and lookup results once, without disclosing query text or publishing a review", async () => {
+describe("group selection by the dedicated background model", () => {
+  it("can look up public evidence without consulting the main model", async () => {
     const { hub, topic, neon, send, rows, router, review, scripted } = await setup();
-    router.mockResolvedValueOnce(lookup).mockResolvedValueOnce(ask);
-    scripted.setHandlers({ respond: ctx => JSON.stringify(ctx).includes(question)
-      ? JSON.stringify({ ids: [neon.id] }) : "我还在交接。" });
+    router.mockResolvedValueOnce(lookup).mockImplementationOnce(async input => {
+      input.onDiagnostic?.({ result: "ok", dispatched: true });
+      return JSON.stringify({ ids: [neon.id] });
+    });
+    scripted.setHandlers({ respond: () => "我还在交接。" });
     const content = "这样最初接这个安排的人能再解释一下吗", requestId = randomUUID();
     const ack = await send(content, requestId);
     const messages = await rows(4);
     expect(await send(content, requestId)).toMatchObject({ ...ack, deduplicated: true });
     expect(router).toHaveBeenCalledTimes(2);
-    expect(router.mock.calls[1]![0].systemPrompt).toContain("needs_review");
-    expect(router.mock.calls[1]![0].diagnosticResult?.(ask)).toBe("needs_review");
-    expect(review).toHaveBeenCalledOnce();
-    const [, , { systemPrompt, userContent }] = review.mock.calls[0]!;
-    expect(systemPrompt).not.toMatch(/needs_review|needs_evidence/);
+    expect(review).not.toHaveBeenCalled();
+    const { systemPrompt, userContent } = router.mock.calls[1]![0];
+    expect(systemPrompt).not.toContain("needs_review");
     const payload = JSON.parse(userContent);
-    expect(payload).toMatchObject({ question, message: content });
+    expect(payload.message).toBe(content);
     expect(JSON.stringify(payload.evidence)).toContain(marker);
-    expect(userContent).not.toMatch(/hidden-|probe-phrase|needs_evidence/);
+    expect(userContent).not.toMatch(/hidden-|needs_evidence/);
+    expect(JSON.stringify(scripted.calls.at(-1)!.ctx)).not.toContain("probe-phrase");
     expect(messages).toHaveLength(4);
     expect(messages[3]).toMatchObject({ role: "assistant", author: { id: neon.id }, workspaceSourceMessageId: messages[2]!.id, text: "我还在交接。" });
     expect(lastUserText(scripted.calls.at(-1)!.ctx)).not.toContain(question);
@@ -91,43 +92,25 @@ describe("independent review at group selection", () => {
     expect(review).not.toHaveBeenCalled();
   });
 
-  it("cancels before transmission if the independent review grant changed during selection", async () => {
-    const { hub, send, rows, router, scripted } = await setup();
-    const providerCalls = scripted.calls.length;
-    router.mockImplementationOnce(async () => {
-      await hub.harness.commit(tx => grantBackstageDirectApiInTx(tx, { consent: "declined" }), BG);
-      return ask;
-    });
-    await send("负责交接的说说。");
-    expect((await rows(4))[3]).toMatchObject({ role: "system_note", text: expect.stringContaining("授权已变更") });
-    expect(scripted.calls).toHaveLength(providerCalls);
-  });
-
-  it.each([ask, lookup, '{"ids":["not-in-group"]}'])("cannot recursively review, read more or select an outsider (%#)", async raw => {
+  it.each([ask, '{"ids":["not-in-group"]}'])("fails closed without a fallback even with review authorization (%#)", async raw => {
     const { send, rows, router, review } = await setup();
-    router.mockResolvedValue(ask);
-    review.mockImplementation(async (_provider, _model, input) => {
-      await input.beforeSend!();
-      await input.onWireSend!();
-      return raw;
-    });
+    router.mockResolvedValueOnce(raw);
     await send("谁来说明交接细节？");
-    expect((await rows(4))[3]).toMatchObject({ role: "system_note", text: expect.stringContaining("复核") });
+    expect((await rows(4))[3]!.role).toBe("system_note");
     expect(router).toHaveBeenCalledOnce();
-    expect(review).toHaveBeenCalledOnce();
+    expect(review).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("revalidates public sources when revoked during provider handoff (after send: %s)", async sent => {
     const { send, rows, router, review, revoke, neon } = await setup();
-    router.mockResolvedValueOnce(ask);
-    review.mockImplementationOnce(async (_provider, _model, input) => {
-      if (sent) await input.onWireSend!();
+    router.mockImplementationOnce(async input => {
+      if (sent) await input.beforeSend!();
       await revoke();
       if (!sent) await input.beforeSend!();
       return JSON.stringify({ ids: [neon.id] });
     });
     await send("负责交接的说说。");
     expect((await rows(4))[3]).toMatchObject({ role: "system_note", text: expect.stringContaining("授权已变更") });
-    expect(review).toHaveBeenCalledOnce();
+    expect(review).not.toHaveBeenCalled();
   });
 });

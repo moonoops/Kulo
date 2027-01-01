@@ -21,6 +21,10 @@ import { isGroupParticipant } from "./workspace-system-agents.js";
 import { workspaceTicketOpen, workspaceTicketSource } from "./workspace-ticket-source.js";
 
 export function publishedText(e: D.EntryRecord) {
+  if (e.kind === "kulo.content_publication" && asRecord(e.data)?.assignmentDelivery) {
+    const text = asRecord(e.data)?.fallbackText;
+    return typeof text === "string" ? visibleWorkspaceText(text).trim() : undefined;
+  }
   if (!D.AssistantEntry.is(e)) return;
   const m = e.model?.[0], saved = asRecord(e.data)?.workspaceText;
   const text = typeof saved === "string" && isParallelWorkspaceEntry(e) ? saved.trim()
@@ -176,6 +180,13 @@ export async function workspacePublicScope(tx: D.Tx, st: Readonly<State>, cid: n
     if (isParallelWorkspaceEntry(e) || data?.memberUpdate) {
       const id = data?.workspaceSourceEntryId;
       if (!idOf(id) || id >= +e.id || !author) return;
+      if (data?.assignmentDelivery && e.kind === "kulo.content_publication") {
+        const recipient = asRecord(data.assignmentDelivery)?.recipient;
+        if (recipient !== "kulo") return;
+        const q = await request(id, recipient);
+        if (!q || !member(author.id) || echoesForgottenPreference(q.text, text, forgotten)) return;
+        return { text, sourceEntryId: id, recipient, authorId: author.id, from: author.name };
+      }
       let receiver = author;
       if (data?.memberUpdate) {
         const t = typeof data.ticketId === "string" && st.tickets[data.ticketId];

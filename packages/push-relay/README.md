@@ -88,3 +88,5 @@ Check `GET https://<your-hostname>/healthz` for HTTP 200 and `attestMode: "stric
 | `POST /v1/revoke` | Revokes the grant named by `relayToken`. |
 
 Final APNs JSON is limited to 4096 UTF-8 bytes, including the generic template and all metadata. Encrypted content including the authentication tag is limited to 2700 bytes. Use `GET /healthz` for container health and an attested test device to check end-to-end delivery.
+
+See also: [Kulo Repository](../../README.md) · [Official Services & Privacy](https://kulo.dev/en/docs/official-services-privacy/)

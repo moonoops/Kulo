@@ -13,6 +13,32 @@ const source = '🦜 海边 "quote" e\u0301\n\\end\t⛰'.repeat(400);
 type Page = { text: string; offset: number; nextOffset: number | null; totalLength: number; truncated: boolean };
 
 describe("managed asset pages", () => {
+  it("fills an authorized MCP page beyond the local character and byte limits while respecting explicit ranges", async () => {
+    const { hub } = await createHubFixture({ orchestrator: "好。" });
+    await sendAndWait(hub, "读取授权附件");
+    const { conversationId, messages } = await waitForTopicSettled(hub);
+    const body = '海风🌊 "ok"\n'.repeat(6000);
+    const asset = hub.uploads.saveUpload({ name: "long.txt", mimeType: "text/plain", ownerId: "agent:" + conversationId, bytes: Buffer.from(body) });
+    const read = (inlineTextBytes: number, offset = 0, limit?: number) => hub._rt.capAssembly!.mainBrainCapabilities.present!({
+      callId: "page-" + offset, inputEntryIds: [messages.find(m => m.role === "user")!.id], inlineTextBytes,
+      conversationId, topicId: "root", envId: "local", markPrivateHealth: () => {},
+    }, { action: "inspect_asset", asset_id: asset.id, offset, limit }) as Promise<Page>;
+    const max = 128 * 1024;
+    const all = await read(max);
+    expect(all.nextOffset).toBeNull();
+    expect(all.text).toBe(body);
+    expect(bytes(all)).toBeLessThanOrEqual(max);
+    const first = await read(48 * 1024, 0, max);
+    expect(bytes(first)).toBeGreaterThan(48 * 1024 - 10);
+    expect(bytes(first)).toBeLessThanOrEqual(48 * 1024);
+    expect(first.nextOffset).toBe(first.text.length);
+    expect(first.text + (await read(max, first.nextOffset!)).text).toBe(body);
+    expect(await read(max, 2, 2)).toMatchObject({ text: "🌊", nextOffset: 4 });
+    await expect(read(max, 0, max + 1)).rejects.toThrow();
+    expect(inspectAssetContent({ assetId: asset.id }, hub.uploads).details).toMatchObject({ nextOffset: 12_000 });
+    expect(() => inspectAssetContent({ assetId: asset.id, limit: 24_001 }, hub.uploads)).toThrow();
+  });
+
   it.each([600, 993, 4096])("counts JSON, escaping and captions in the %i byte text budget", inlineTextBytes => {
     const up = store();
     const a = up.saveUpload({ name: "source.txt", mimeType: "text/plain", bytes: Buffer.from(source) });

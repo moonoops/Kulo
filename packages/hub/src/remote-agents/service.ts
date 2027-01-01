@@ -275,6 +275,7 @@ export class RemoteAgentService {
 
   async deleteBridgeAccount(accountId: string, ctx: Context = BG) {
     this.museBle.stopPairing(accountId);
+    this.museBle.clearIdentity(accountId);
     await this.bridge.deleteAccount(accountId, ctx);
     await this.oauth.revokeAccountTokens(accountId, ctx);
     await this.chat.deleteAccount(accountId, ctx);
@@ -360,8 +361,10 @@ export class RemoteAgentService {
     return connectPersonalBotFlow(this.chat, this.#botPorts(), input, ctx);
   }
 
-  updatePersonalBot(accountId: string, patch: Parameters<typeof updatePersonalBotFlow>[3], ctx: Context = BG) {
-    return updatePersonalBotFlow(this.chat, this.#botPorts(), accountId, patch, ctx);
+  async updatePersonalBot(accountId: string, patch: Parameters<typeof updatePersonalBotFlow>[3], ctx: Context = BG) {
+    const updated = await updatePersonalBotFlow(this.chat, this.#botPorts(), accountId, patch, ctx);
+    if (patch.clearMuseSdk) this.museBle.clearIdentity(accountId);
+    return updated;
   }
 
   sendPersonalBotMessage(

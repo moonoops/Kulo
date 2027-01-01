@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { ExternalArtifactPreviews } from "./artifact-preview-acp.js";
 import fs from "node:fs";
+import { publicSubmission } from "./assignment-submission.js";
 import { readPendingFile, reportDraft } from "./external-report-files.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import * as P from "@kulo/protocol";
+import { materializeExecutionInputs } from "./execution-inputs.js";
 import { assertExactWorkerAccess } from "./agent-routing.js";
 import type { AndroidCalls } from "./capability-kernel.js";
 import { externalPermissionFingerprint } from "./action-confirmations.js";
@@ -356,10 +358,12 @@ export class TicketReconciler {
       if (live.waiting?.reason === "time") {
         live.activeTaskId = await TD.spawnWorkerTaskInTx(tx, ports.workerTicketTask, live, { runEpoch: live.runEpoch, promptOverride: null });
       }
-      return settleRecoveredWait(tx, st, live, { workerTask: ports.workerTicketTask, online: this.#online }, now);
+      const handled = await settleRecoveredWait(tx, st, live, { workerTask: ports.workerTicketTask, online: this.#online }, now);
+      return st.tickets[ticketId]?.status === "stopped" ? "stopped" : handled;
     }, BG);
     this.#parking.delete(ticketId);
     ports.watchdog.untrack(ticketId, t.runEpoch);
+    if (groupQuestion === "stopped") await this.d.projects.reconcileCancellations(BG, ticketId);
     if ((await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId]?.wakePending) {
       await this.resumeWaitingTicket(ticketId, BG);
     }
@@ -637,12 +641,13 @@ export class TicketExternalRuntime {
         const ticket = cloneDurable(t.connectionIds?.length ? { ...t, connectionIds: liveTicketConnections(d.connectionManager, t) } : t);
         return { ticket, children: cloneDurable(t.externalExecution!.children ?? {}) };
       },
-      report: async (scope, report, files) => {
+      report: async (scope, report, files, publicText) => {
         const t = await snapT(scope);
         const proof = report.state === "progress" ? await output(scope)?.progressEvidence() : undefined;
         const stagedAtts = files?.length ? await this.#stageReportFiles(scope, files) : undefined;
         if (stagedAtts) await this.#requireGrant(t);
-        const { finalized, nextVer } = this.#finalizeReport(t, report, stagedAtts);
+        const selection = publicSubmission(t, report.state, publicText, files, stagedAtts, d.uploads, this.#redact);
+        const { finalized, nextVer } = this.#finalizeReport(t, selection ? { ...report, publicSubmission: selection } : report, stagedAtts);
         await d.harness.commit(async (tx) => {
           const live = assertExternalAgentScope(scope, (await tx.doc(S.KuloStateDoc)).tickets);
           await checkWorkerModelInTx(tx, d.envManager, live, true);
@@ -751,7 +756,8 @@ export class TicketExternalRuntime {
 
   async materializeAttachments(t: Readonly<P.TicketRecord>, attIds: readonly string[], ctx: Context) {
     const { harness, envManager, uploads } = this.d;
-    if (!attIds.length || !t.scratchDir) return [];
+    const results: import("./prompts/external-agent.js").MaterializedExternalAttachment[] = await materializeExecutionInputs(this.d, t, ctx);
+    if (!attIds.length || !t.scratchDir) return results;
     const envDesc = envManager.getEnvDescriptor(t.envId);
     if (!envDesc?.online) return [];
     const api = TD.pathApiForPlatform(envDesc.platform);
@@ -780,7 +786,6 @@ export class TicketExternalRuntime {
     await assertActive(attIds);
     getOrThrow(await env.createDir(inputsDir, { recursive: true }, ctx));
     const epochPfx = t.runEpoch > 1 ? `e${t.runEpoch}-` : "";
-    const results: Array<{ id: string; name: string; mimeType: string; path: string; size: number; sha256: string }> = [];
     for (const [index, id] of attIds.entries()) {
       const [loaded] = await assertActive([id]);
       if (!loaded) continue;
@@ -838,6 +843,7 @@ export class TicketExternalRuntime {
       }
       const { finalized, nextVer } = this.#finalizeReport(cur, compact({
         state: pending.state, summary: this.#redact(pending.summary),
+        publicSubmission: publicSubmission(cur, pending.state, pending.publicText, pending.files, stagedAtts, uploads, this.#redact),
         deliverable: pending.deliverable ? this.#redact(pending.deliverable) : undefined,
         question: pending.question ? this.#redact(pending.question) : undefined,
         proposedFacts: (pending as { proposedFacts?: P.WorkerReportRecord["proposedFacts"] }).proposedFacts,

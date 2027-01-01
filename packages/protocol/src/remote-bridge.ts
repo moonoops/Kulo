@@ -27,6 +27,7 @@ export const MUSE_SDK_IMAGE_MIME_TYPES = [
 export type MuseBlePairingState =
   | "idle"
   | "starting"
+  | "awaiting_permission"
   | "advertising"
   | "connected"
   | "handshaking"
@@ -36,6 +37,8 @@ export type MuseBlePairingState =
 
 export type MuseBleAdvertisementMode = "name-only" | "name-and-service";
 
+export type MuseBlePairingSource = "hub" | "local-peer";
+
 export interface MuseBlePairingStatus {
   accountId: string;
   supported: boolean;
@@ -44,6 +47,8 @@ export interface MuseBlePairingStatus {
   bluetoothState?: string;
   bleName?: string;
   nodeId?: string;
+  hostName?: string;
+  pairingSource?: MuseBlePairingSource;
   advertisementMode?: MuseBleAdvertisementMode;
   expiresAt?: number;
   error?: string;

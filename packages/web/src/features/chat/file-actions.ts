@@ -152,6 +152,104 @@ export function fileAssetUrl(assetId: string): string {
   if (!/^[a-zA-Z0-9_-]{1,160}$/.test(assetId)) throw new Error(tr("文件编号无效", "Invalid file identifier"));
   return `/api/uploads/${encodeURIComponent(assetId)}`;
 }
+export function extractUploadAssetId(url: string): string | undefined {
+  return /^\/api\/uploads\/([a-zA-Z0-9_-]{1,160})(?:[?#]|$)/.exec(url)?.[1];
+}
+
+const IMAGE_MIME_EXT: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/avif": ".avif",
+  "image/svg+xml": ".svg",
+  "image/bmp": ".bmp",
+};
+
+export function resolveImageFileName(name: string, mimeType?: string, src?: string): string {
+  const trimmed = name.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_") || "image";
+  if (/\.[a-z0-9]{1,8}$/i.test(trimmed)) return trimmed;
+  const mime = mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (IMAGE_MIME_EXT[mime]) return `${trimmed}${IMAGE_MIME_EXT[mime]}`;
+  const pathExt = src ? /\.([a-z0-9]{1,8})(?:[?#]|$)/i.exec(src)?.[1]?.toLowerCase() : undefined;
+  if (pathExt && /^(?:jpe?g|png|webp|gif|avif|svg|bmp|ico|heic|tiff?)$/.test(pathExt)) return `${trimmed}.${pathExt}`;
+  return trimmed;
+}
+
+type SaveFilePickerWindow = Window & {
+  showSaveFilePicker?: (opts?: { suggestedName?: string; types?: Array<{ accept: Record<string, string[]> }> }) => Promise<{
+    createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void> }>;
+  }>;
+};
+
+export async function saveBlobAs(blob: Blob, fileName: string): Promise<"saved" | "canceled"> {
+  const win = typeof window === "undefined" ? undefined : (window as SaveFilePickerWindow);
+  if (!desktopFileBridge() && typeof win?.showSaveFilePicker === "function") {
+    const ext = /\.[a-z0-9]{1,8}$/i.exec(fileName)?.[0]?.toLowerCase();
+    const mime = blob.type.split(";", 1)[0]?.trim().toLowerCase();
+    const types = ext && mime && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(mime) ? [{ accept: { [mime]: [ext] } }] : undefined;
+    try {
+      const handle = await win.showSaveFilePicker({ suggestedName: fileName, ...(types ? { types } : {}) });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return "saved";
+    } catch (error) {
+      if ((error as { name?: string })?.name === "AbortError") return "canceled";
+    }
+  }
+  downloadBlob(blob, fileName);
+  return "saved";
+}
+
+export async function saveImageAsset(
+  source: { asset?: ChatAttachment; src: string; name: string },
+  sig?: AbortSignal,
+): Promise<"saved" | "canceled"> {
+  const desktop = desktopFileBridge();
+  const uploadId = source.asset?.id ?? extractUploadAssetId(source.src);
+  if (uploadId && desktop) return desktop.saveFile(uploadId);
+  if (uploadId) {
+    const blob = await (await readFileAsset(uploadId, sig)).blob();
+    sig?.throwIfAborted();
+    return saveBlobAs(blob, resolveImageFileName(source.asset?.name ?? source.name, blob.type || source.asset?.mimeType, source.src));
+  }
+  const src = source.src;
+  const fallbackName = resolveImageFileName(source.name, undefined, src);
+  if (src.startsWith("/") && !src.startsWith("//")) {
+    const blob = await (await fetchAuthFile(src, { signal: sig })).blob();
+    sig?.throwIfAborted();
+    return saveBlobAs(blob, resolveImageFileName(source.name, blob.type, src));
+  }
+  if (/^blob:https?:\/\//i.test(src)) {
+    const res = await fetch(src, { signal: sig });
+    if (!res.ok) throw new Error(tr(`文件读取失败（${res.status}）`, `Unable to read file (${res.status})`));
+    const blob = await res.blob();
+    sig?.throwIfAborted();
+    return saveBlobAs(blob, resolveImageFileName(source.name, blob.type, src));
+  }
+  if (/^https?:\/\//i.test(src)) {
+    try {
+      const res = await fetch(src, { signal: sig, mode: "cors" });
+      if (res.ok) {
+        const blob = await res.blob();
+        sig?.throwIfAborted();
+        return saveBlobAs(blob, resolveImageFileName(source.name, blob.type, src));
+      }
+    } catch (error) {
+      if (sig?.aborted) throw error;
+    }
+    const a = Object.assign(document.createElement("a"), { href: src, download: fallbackName, target: "_blank", rel: "noopener noreferrer" });
+    document.body?.append(a);
+    try {
+      a.click();
+    } finally {
+      a.remove?.();
+    }
+    return "saved";
+  }
+  throw new Error(tr("图片地址不可用", "Image URL unavailable"));
+}
 
 export async function fetchAuthFile(url: string, opts?: { signal?: AbortSignal; head?: boolean }): Promise<Response> {
   const token = getAuthTokenFromUrl();

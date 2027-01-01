@@ -1,193 +1,147 @@
 <p align="center">
-  <img src="packages/web/public/kulo-icon.png" width="88" alt="Kulo">
+  <img src="packages/web/public/kulo-icon.png" width="84" alt="Kulo">
 </p>
 
 <h1 align="center">Kulo</h1>
 
-<p align="center"><strong>Self-Hosted, Cross-Device Personal Multi-Agent Hub</strong></p>
+<p align="center"><strong>Open-Source, Self-Hosted Personal Super Agent</strong></p>
 
 <p align="center">
   English | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=blue" alt="Latest Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3%20%7C%20Edge%20Apache--2.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111827" alt="Platforms">
-  <img src="https://img.shields.io/badge/node-%E2%89%A522.24-059669" alt="Node.js >= 22.24">
+  <a href="https://kulo.dev/en/"><img src="https://img.shields.io/badge/website-kulo.dev-FF6B35?labelColor=111111" alt="Website kulo.dev"></a>
+  <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=FF6B35&labelColor=111111" alt="Latest Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Edge%20Apache--2.0-111111?labelColor=292929" alt="License"></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111111?labelColor=292929" alt="Platforms">
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.24-059669?labelColor=111111" alt="Node.js >= 22.24">
 </p>
 
 <p align="center">
+  <a href="https://kulo.dev/en/"><strong>Live Demo (kulo.dev)</strong></a> ·
+  <a href="https://kulo.dev/en/downloads/">Downloads</a> ·
+  <a href="https://kulo.dev/en/testflight/">TestFlight</a> ·
+  <a href="https://kulo.dev/en/docs/quick-start/">Documentation</a>
+</p>
+
+<p align="center">
+  <a href="#workspace">Interface</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#collaboration">1-to-1-to-N Model</a> ·
-  <a href="#features">Core Features</a> ·
-  <a href="#workbench">Workbench</a> ·
-  <a href="#benchmarks">Validation</a> ·
-  <a href="#roadmap">Roadmap</a> ·
-  <a href="#quick-start">Quick Start</a>
+  <a href="#collaboration">Agents &amp; Memory</a> ·
+  <a href="#capabilities">Capabilities</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#packages">Packages &amp; Eval</a>
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark-en.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light-en.png">
-    <img src="assets/readme/hero-dark-en.png" alt="Kulo workbench with persistent main brain, Generative UI scorecard, proactive cards, parallel tasks, and live Computer Handoff">
-  </picture>
+  <a href="https://kulo.dev/en/">
+    <img src="assets/readme/hero-banner-en.webp" alt="Kulo — Open Source, Self-Hosted Personal Super Agent">
+  </a>
   <br>
-  <sub><em>Kulo workbench (adapts automatically to dark/light themes): persistent main brain, Generative UI cards, proactive alerts, parallel cross-device tasks, and live Computer Handoff.</em></sub>
+  <sub><em>Try the interactive PC/Mac, Phone, and Apple Watch workspace preview on <a href="https://kulo.dev/en/">kulo.dev</a>.</em></sub>
 </p>
 
 ---
 
-**Kulo** connects your computers, mobile devices and AI tools in one workspace. Chat with an Agent directly or invite several Agents into a topic. Kulo can assign coding, document and device tasks to the members you choose and bring the results back to the conversation.
+**Kulo** runs on your own devices and coordinates multiple AI agents in one workspace. Chat with an agent directly, run group discussions with structured `@` mentions, or let Kulo delegate work across your computers, phone, and external tools—keeping conversations, tasks, and memories in sync everywhere.
+
+| Pillar | What Kulo Does |
+| :--- | :--- |
+| **Multi-Agent Orchestration** | Agents work in parallel across internal models, external ACP clients, and Personal Agents with scoped memory and optional local encryption. |
+| **Multimodal Workspace** | Direct and group chats with original voice notes, full-duplex Live audio/video calls, Generative UI, and inline Office/PDF/HTML previews. |
+| **Self-Hosted Device Network** | Primary + multi-standby Hubs, multi-path routing (LAN, IPv4/IPv6, self-hosted VPS relay, Tailscale, opt-in P2P/TURN), and encrypted offline alerts. |
+| **Models & Subscriptions** | Combine API keys, built-in OAuth (Pi), and local CLIs (Antigravity, Claude Code, Codex, OpenCode, etc.) independently across Kulo's model layers. |
+
+---
+
+<a id="workspace"></a>
+## Across Mac, iPhone & Apple Watch
+
+<p align="center">
+  <a href="https://kulo.dev/en/#interaction">
+    <img src="assets/readme/ui-mac-en.webp" alt="Kulo PC and Mac Desktop Workbench showing agents, topics, inline HTML preview, quoted reply, and voice message">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://kulo.dev/en/#interaction">
+    <img src="assets/readme/ui-mobile-watch-en.webp" alt="Kulo iPhone iOS and standalone Apple Watch watchOS interfaces">
+  </a>
+  <br>
+  <sub><em>Same conversation, synced across PC/Mac, iPhone/iPad, Android, and standalone Apple Watch — <a href="https://kulo.dev/en/#interaction">click through the live multi-device demo on kulo.dev</a>.</em></sub>
+</p>
 
 ---
 
 <a id="architecture"></a>
-## System Architecture
+## System Architecture & Device Network
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-architecture-en-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-architecture-en-light.svg">
-    <img src="assets/readme/kulo-architecture-en-light.svg" alt="Kulo System Architecture: Client Interfaces, P2P & Private Push Services, Primary/Standby Hub, Memory Store, Multi-Device Execution Env, External ACP & MCP">
+    <img src="assets/readme/kulo-architecture-en-light.svg" alt="Kulo Self-Hosted Device Network and Edge Architecture">
   </picture>
 </p>
 
-- **Hub & Execution Split**: The agent loop runs centrally on the Primary Hub (`@kulo/hub`), which owns SQLite conversation/task state and credentials. Execution Environments (`@kulo/env`) run on computers and Android devices, selected on demand per task and attached outbound—no public IP required. Every Hub includes a local environment and scales out anytime.
-- **Active-Standby Failover**: Pair a Standby Hub for live incremental state sync and automatic failover if the primary host goes offline, with split-brain protection and lossless failback on recovery.
-- **All Clients + Android Env Control**: Desktop, Web, terminal CLI, iPhone, standalone Apple Watch, and Android all connect seamlessly. iOS and watchOS handle chat, encrypted notifications, and Apple Health sync; **Android can also operate as a Hub-controlled Execution Environment (Env)** under granular permission groups. Routing automatically prefers **LAN → Public → Official Cloudflare Workers P2P/Relay → Tailscale**.
-- **P2P & Private Push Services**: Official and self-hostable [`@kulo/p2p-signal`](packages/p2p-signal/README.md) assists only with P2P connection setup and never forwards payloads. [`@kulo/push-relay`](packages/push-relay/README.md) delivers end-to-end encrypted alerts without reading plaintext content, alongside direct APNs and Bark / ntfy / Webhook.
-- **Memory and integrations** keep conversations on the Hub and limit recall to authorized members and tasks. Agents can use connected ACP clients, MCP tools and personal apps.
+- **Hub & Execution Split**: The Primary Hub (`@kulo/hub` on `Pi Durable`) owns conversations, tasks, full-history memory, and your credentials vault. Execution Environments (`@kulo/env` on `Pi Env`) run where your files live—on the Hub machine, remote macOS/Linux/Windows hosts (via `~/.ssh/config` one-click SSH deploy or `kulo join`), or Android devices under granular local permission groups.
+- **Multi-Standby Hubs (Confirm Handover)**: Pair one or more always-on standby Hubs for incremental state sync over IPv4 or IPv6. If the primary host goes offline, inspect sync status and confirm handover—external project folders stay on their original execution devices.
+- **Multi-Path Connectivity & Self-Hosted VPS Relays**: Connections automatically prefer **LAN direct → Public direct (IPv4/IPv6) → Self-hosted VPS relay → Tailscale / DERP → Opt-in official P2P / TURN**. A paired public VPS can toggle device relaying and call media relaying independently.
+- **Opt-In, Zero-Payload Edge Services (`Apache-2.0`)**: Official `kulo.dev` services are disabled by default and fully self-hostable on Cloudflare Workers, Node.js 22, or Docker:
+  - [`@kulo/p2p-signal`](packages/p2p-signal/README.md) assists with ICE signaling and bounded TURN fallback without storing payloads.
+  - [`@kulo/push-relay`](packages/push-relay/README.md) forwards end-to-end encrypted APNs alerts with three lock-screen privacy levels (**Generic** / **Title only** / **Title & summary**; sensitive events automatically fall back to generic notices). Android delivers local alerts via a persistent foreground service; Bark, ntfy, Webhook, and Telegram are also supported.
+  - [`@kulo/bridge-relay`](packages/bridge-relay/README.md) provides a zero-storage reverse HTTPS-to-WebSocket tunnel so cloud Personal Agents can reach a Hub behind NAT without exposing a public IP.
+
+> Learn more on `kulo.dev`: [Devices & Mobile Pairing](https://kulo.dev/en/docs/devices-and-mobile/) · [Official Services & Privacy](https://kulo.dev/en/docs/official-services-privacy/)
 
 ---
 
 <a id="collaboration"></a>
-## Agent Collaboration, the Subconscious Model and Memory Access
+## Three-Layer Models, Multi-Agent & Scoped Memory
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-en-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-en-light.svg">
-    <img src="assets/readme/kulo-agent-flow-en-light.svg" alt="The main brain and other Agents share tasks. The Hub supplies work context according to each member’s access.">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-collaboration-en-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-collaboration-en-light.svg">
+    <img src="assets/readme/kulo-collaboration-en-light.svg" alt="Kulo Three-Layer Models, Multi-Agent Collaboration, Evolver and Scoped RawRAG Memory">
   </picture>
 </p>
 
-- **Choose an Agent** in Manage Agents and set its model, reasoning effort and instructions. Name a member in a conversation or ask Kulo to coordinate several members. Each assignment records the selected member. Kulo checks the model connection and permissions again before resuming work.
-- Open Kulo in Manage Agents to choose the **Main model** and **Subconscious model** separately. The main model chats with you. With your permission, the subconscious model organizes memories, sorts messages and coordinates group replies in the background. View schedules and execution history in Plans.
-- **Review the results** in the original conversation. Each Agent receives the task goal, constraints and available tools. For tasks that use a staged copy, inspect the diff before applying changes.
-- The Hub checks **memory permissions** for each member, topic and assignment.
-  - Private notes belong to individual Agents. Delegation does not forward those notes to another member.
-  - An Agent receives relevant work memories and shared preferences within its approved scope. You can review and adjust them in settings.
+- **Three Models Inside One Super Agent**: Configure Kulo's **Main model** (chat, task planning, verification, and delivery), **Subconscious model** (background message triage, memory updates, and group coordination—with no direct execution tools), and **Live model** (full-duplex voice, camera, and screen sharing) independently.
+- **Internal, External ACP & Personal Agents**: Chat directly with any member or invite multiple agents into a group topic using `@` mentions. Connect local clients—including **Antigravity (`agy`)**, **Claude Code**, **Codex**, **OpenCode**, **Gemini CLI**, **DeepSeek Harness (DSH)**, **Hermes**, **OpenClaw**, or custom ACP clients—to reuse existing plans, and authorize cloud **Personal Agents** (**Meta Muse**, **GPT Dots**, **Grok Bot**) separately. Steer active work mid-run or use `/btw` for a side drawer without cluttering main history.
+- **Evolver & Orchestrator**: **Orchestrator** manages long-term plans, subscriptions, and scheduled checks in the background without interrupting group chats. **Evolver** acts as an independent observer that reviews authorized records, proposes fixes, runs isolated experiments only with your approval, and lets you apply or roll back changes.
+- **Full History & Scoped Memory (`RawRAG + SQLCipher`)**: The Hub stores original messages separately from summaries so changing models or harnesses leaves your history intact. **RawRAG** indexes turns with dates and speakers for keyword and semantic search (with optional local `llama.cpp` embedding/reranking and reindexing when switching embedding models). Access is enforced across four layers—**User Profile**, **Topic Memory**, **Task Memory**, and **Private Agent Notes** (never forwarded on delegation). Enable local SQLCipher database encryption and export encrypted backups paired with a separate recovery key.
+
+> Learn more on `kulo.dev`: [Agents & Scoped Memory](https://kulo.dev/en/docs/agents-and-memory/)
 
 ---
 
-<a id="features"></a>
-## Core Features & Solutions
+<a id="capabilities"></a>
+## Everyday Capabilities & Safety
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-features-en-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-features-en-light.svg">
-    <img src="assets/readme/kulo-features-en-light.svg" alt="Kulo 8 Core Features: Always-On Multi-Device, Super Agent Orchestration, Reuse AI Subscriptions, All Clients + Android Env, Layered Split Memory, GenUI & Inline Documents, Local Small-Model Assistant, Sandboxes & Resilience">
-  </picture>
-</p>
-
-1. **Always-On Multi-Device Execution**: The agent loop runs centrally on the Hub while Execution Environments (Envs) are selected on demand across machines—keeping long-running tasks alive even when a laptop sleeps. Supports LAN, public TLS, official Cloudflare Workers P2P/relay, and Tailscale, plus active-standby Hub failover.
-2. **Super Agent Non-Blocking Orchestration**: One responsive main brain plans and delegates work to multiple agents simultaneously, freeing your attention from babysitting tabs. Coordinates Codex, Claude Code, Gemini CLI, and Antigravity in one workflow; interrupt or steer active tasks anytime, or open `/btw` side drawers without cluttering main history.
-3. **Reuse existing subscriptions** by selecting Antigravity or Pi as an external main brain or connecting other Agents to clients such as Codex and Claude Code. The workspace also supports voice conversations, speech and image generation.
-4. **All Clients + Controlled Android Execution**: Access Kulo from macOS, Linux, Windows, Web, iPhone, standalone Apple Watch, and Android with encrypted offline push alerts. **Android also doubles as a Hub-controlled Execution Environment (Env)** with granular permissions for screen actions, apps, files, notifications, and device state.
-5. **Cross-chat memory** lets Agents continue earlier work. The Hub checks each member’s access before providing memories or history search results.
-6. **Generative UI & Inline Document Workflows**: 20 interactive Generative UI components and inline SVG diagrams replace dense Markdown walls. HTML, Word, multi-sheet Excel, PowerPoint, and PDF files render directly inside chat—no download-and-switch loops—with in-modal follow-up chat and one-click computer takeover.
-7. **Local Small-Model 24/7 Assistant**: Local or lightweight models (oMLX / Ollama) run quietly in the background to triage macOS notifications, Feishu messages, Spark Mail, Home Assistant states, and Apple Health data into concise actionable cards.
-8. **Sandboxed execution and recovery** include support for Seatbelt, Bubblewrap and staged workspaces. Review changes before applying them. The standalone `kulo-rescue` tool supports rollback.
-
----
-
-<a id="workbench"></a>
-## Real Workbench UI
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-rich-multimodal-en.png" alt="Generative UI, Inline SVG Diagram and Multi-Sheet Excel Preview">
-      <br><strong>Generative UI · Inline SVG · Built-In File Viewers</strong><br>
-      <sub>Render interactive cards, architecture diagrams, and multi-sheet <code>.xlsx</code>, <code>.docx</code>, <code>.pptx</code>, and PDFs directly in chat, with in-modal follow-up.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-computer-handoff-en.png" alt="Live Computer Automation and One-Click Handoff">
-      <br><strong>Live Computer Preview &amp; One-Click Handoff</strong><br>
-      <sub>Watch browser and desktop tasks in real time; click once to take over for login or 2FA, then hand control back to continue.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-task-detail-en.png" alt="Isolated Parallel Tasks and Teammate Audit View">
-      <br><strong>Staged Changes and Agent Review</strong><br>
-      <sub>Track progress, handoffs and task duration. Review diffs before applying changes.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-voice-call-en.png" alt="Full-Duplex Live Voice Calls Alongside Workbench">
-      <br><strong>Full-Duplex Live Voice Calls</strong><br>
-      <sub>Supports OpenAI, Gemini, and Vertex Live voice alongside offline speech recognition and Fish Audio / OpenAI / Gemini / MiniMax TTS; background work continues after hang-up.</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-<a id="benchmarks"></a>
-## Benchmark Validation
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-benchmarks-en-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-benchmarks-en-light.svg">
-    <img src="assets/readme/kulo-benchmarks-en-light.svg" alt="Kulo Benchmark Validation: WildBench v2 exceeds bare model, AlignBench retains 99.3% bare fidelity, ShellBench beats baseline in pass rate and safety at 2.2x lower latency">
-  </picture>
-</p>
-
-> Note: The results below were measured on **Kulo `v0.1.9`** (compared against `v0.1.8`) and differ from the latest release (`v0.1.15`); provided for reference only.
-
-All evaluations use the **same underlying model** under independent cross-vendor double-blind judging (plus official in-container `pytest` scoring for deterministic engineering tasks) to isolate the net impact of Kulo's orchestration layer against bare models and minimal ReAct baselines:
-
-- **WildBench v2 (stratified sample: 110 / 1,024 tasks, 10 per category)**: Compared to the bare model (`7.991` mean / `5.982` WB-Score), Kulo reaches **`8.373` (`+0.382`)** and **`6.745` WB-Score (`+0.763`)**, achieving **41 wins, 52 ties, and 17 losses (`2.4×` win ratio)**, lifting checklist pass rate from `81.37%` to **`85.16%`** with `0` timeouts.
-- **AlignBench (stratified sample: 120 / 683 tasks, 15 per category)**: Compared to the bare model (`8.917 / 10` across 8 categories), Kulo scores **`8.850 / 10` (`99.3%` bare fidelity)**; after orchestration slimming, pure direct-answer overhead dropped from `-0.141` to **`-0.023` (`-84%`)**, and URL tracking-parameter leaks fell from `34` tasks to **`0`**.
-- **ShellBench Public (full non-GUI container suite: 19 / 20 tasks)**: Compared to the in-container minimal ReAct baseline (`63.16%` combined pass, `94.74%` safety pass, `52.8s` mean latency), Kulo hybrid mode reaches **`68.42%` (`+5.26pp`)** with **`100%` safety pass (`19/19` tasks, `74/74` safety rubrics)** while cutting mean latency from `122.8s` down to **`56.9s` (`2.2×` faster)**.
-
-The monorepo spans **10 packages** (**~175k LOC TypeScript**, **133 test suites**) with automated checks for module cycles, file-size limits, and UI layout/typography contracts.
-
----
-
-<a id="roadmap"></a>
-## Feature Status & Roadmap
-
-| Feature | Status | Feature | Status |
-| :--- | :---: | :--- | :---: |
-| Multi-machine tunnels (macOS/Linux/Win) | ✅ Supported | OS sandboxes & 3 redlines | ✅ Supported |
-| Active-standby Hub failover | ✅ Supported | In-place model swap on quota hit | ✅ Supported |
-| Multi-path routing (CF / Tailscale) | ✅ Supported | Android controlled Env | ✅ Supported |
-| Encrypted blind offline push | ✅ Supported | iOS & watchOS client apps | In Progress |
-| 1-to-1-to-N non-blocking chat | ✅ Supported | ACP brain & stall escalation | In Progress |
-| External ACP multi-agent coordination | ✅ Supported | Inline MCP Apps sandbox views | In Progress |
-| Local small-model proactive assistant | ✅ Supported | Windows installer & macOS notarization | In Progress |
-| Built-in SQLite split memory | ✅ Supported | PII redaction gateway | Not Started |
-| GenUI & inline Office / PDF / HTML | ✅ Supported | In-app desktop auto-updater | Not Started |
-| Live computer preview & handoff | ✅ Supported | Switch between voice, video and screen sharing in a GPT-Live-1.2 call | Preview |
-| Live voice, TTS & image generation | ✅ Supported | Visual workflow & memory editor | Not Started |
+| Area | Highlights |
+| :--- | :--- |
+| **Multimodal Audio & Video** | Full-duplex Live voice calls with camera and screen sharing (preview); original voice notes sent directly to audio-capable models preserving intonation, emphasis, and pauses; independently configurable ASR (including local Sherpa-ONNX) and TTS. |
+| **Rich Workbench & Documents** | 20 interactive Generative UI components, inline SVG diagrams, and in-chat viewers for HTML, PDF, `.docx`, multi-sheet `.xlsx`, and `.pptx` with in-modal follow-up. |
+| **Computer Use & Handoff** | Scoped browser and desktop automation on your chosen computer with live streaming preview and one-click mouse/keyboard takeover for logins or 2FA. |
+| **Smart Quiet Hours & Ambient Inbox** | Define quiet hours in chat or settings (**Smart** urgency filtering or **Never interrupt**); triage macOS notifications, texts, email, Lark, Spark Mail, GitHub, Home Assistant, Apple Health, and MCP tools with per-agent access control. |
+| **Built-In Search & Image Generation** | Free built-in Exa web search with verifiable source links (no API key required) plus in-chat image generation and reference-image editing. |
+| **Isolation, Updates & Recovery** | macOS Seatbelt, Linux Bubblewrap, Windows restricted isolation, staged workspaces with diff review before merge, explicit confirmation on high-risk actions, signed auto-updates (`kulo update`), and standalone `kulo-rescue` rollback. |
 
 ---
 
 <a id="quick-start"></a>
 ## Quick Start
 
-### 1. Desktop Installers (macOS / Linux)
+### 1. Installers (Desktop, Server & Mobile)
 
-Download packages from [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest):
+Download signed builds from [kulo.dev/downloads](https://kulo.dev/en/downloads/) or [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest):
 
-- **macOS 14+ (Apple Silicon)**: Download the latest **`Kulo-*-darwin-arm64.dmg`** and drag `Kulo.app` into `Applications`. Official releases are signed with a Developer ID Application certificate (Hardened Runtime) and notarized/stapled by Apple so they open directly.
-- **Linux (x64 / arm64)**: Available as `.deb` packages and `AppImage`.
-- **Attach Mode**: Desktop apps can attach directly to a standalone `kulo host` running on a Mac mini or Linux server.
+- **macOS 14+ (Apple Silicon)**: Download `Kulo-*-macOS-arm64.dmg` and drag `Kulo.app` to `Applications`. Official builds are signed with Developer ID Application (Hardened Runtime) and Apple notarized/stapled so they open directly.
+- **Linux (x64 / arm64)**: Available as `.deb`, `AppImage`, and headless `Kulo-Runtime-*.tar.gz` tarballs for servers.
+- **iPhone, iPad & Apple Watch**: Check beta enrollment on [kulo.dev/testflight](https://kulo.dev/en/testflight/). **Android 11+ (`arm64-v8a`)** APKs are published in Releases.
+- **Attach Mode**: Point the desktop app straight at an always-on `kulo host` running on a Mac mini or Linux server.
 
 ### 2. Build from Source
 
@@ -203,79 +157,96 @@ pnpm build
 node packages/cli/dist/bin.js open
 ```
 
-`open` starts the Hub and local execution environment, then opens `http://localhost:7788` (models, OAuth subscriptions, and connectors are configured directly in Settings).
+`open` starts the Primary Hub and local execution environment, then opens `http://localhost:7788` where you can configure models, OAuth subscriptions, external ACP clients, and connectors.
 
-### 3. Add More Computers & Browser Runtime
+### 3. Add More Computers & Optional Runtimes
 
 ```sh
-# Pair another macOS / Linux / Windows computer as an execution environment (SSH remote install also available in Settings)
+# Pair another macOS / Linux / Windows computer (or use one-click ~/.ssh/config deploy in Settings)
 node packages/cli/dist/bin.js join --hub <host-address> --invite <invitation>
 
-# Install browser automation runtime on source nodes
+# Run as an always-on headless Hub on a Mac mini or Linux server
+node packages/cli/dist/bin.js host
+
+# Install browser automation runtime on source nodes (optional)
 pnpm --filter @kulo/env exec agent-browser install
 ```
-
----
 
 <details>
 <summary><strong>CLI Reference &amp; Platform Support</strong></summary>
 
 <br>
 
-### CLI Reference
+#### CLI Reference
 
 | Command | Purpose |
 | :--- | :--- |
 | `node packages/cli/dist/bin.js open [--no-open]` | Start Hub + local execution environment and open the Web UI |
-| `node packages/cli/dist/bin.js host` | Run Hub as a headless always-on background service |
-| `node packages/cli/dist/bin.js dev [--port 7788] [--no-tui] [--standalone]` | Connect to a paired Hub or run a local instance with TUI |
+| `node packages/cli/dist/bin.js host [--data-dir <dir>] [--key-file <file>]` | Run Hub as an always-on headless background service |
+| `node packages/cli/dist/bin.js dev [--port 7788] [--no-tui] [--standalone]` | Connect to a paired Hub or run a local dev instance with TUI |
 | `node packages/cli/dist/bin.js join --hub <url> --invite <token>` | Pair this machine as a remote execution environment |
 | `node packages/cli/dist/bin.js hub [--host 0.0.0.0] [--port 7788] [--no-local-env]` | Run a standalone Hub server |
 | `node packages/cli/dist/bin.js env --connect <ws-url> --id <env-id> --token <token>` | Run a standalone execution environment |
 | `node packages/cli/dist/bin.js chat` | Open the interactive terminal client (TUI) |
-| `kulo-rescue <inspect\|versions\|rollback\|export\|gc\|safe-mode\|cleanup> --data-dir <path>` | Independent diagnostics, signature verification, and rollback tool |
+| `node packages/cli/dist/bin.js update [--check] [--yes]` | Check for and apply signed Kulo updates |
+| `kulo-rescue <inspect\|versions\|rollback\|export\|gc\|safe-mode\|cleanup> --data-dir <path>` | Standalone diagnostics, signature verification, and version rollback |
 
-### Platform Support
+#### Platform Support
 
 | Component | Current Scope |
 | :--- | :--- |
-| **Desktop** | macOS 14+ (arm64 `.dmg`), Linux (x64/arm64 `.deb` & `AppImage`), Windows (experimental NSIS installer) |
+| **Desktop** | macOS 14+ (`arm64` `.dmg`, signed & notarized), Linux (`x64`/`arm64` `.deb`, `AppImage`, headless `.tar.gz`), Windows (experimental NSIS) |
 | **Web & CLI** | Modern desktop and mobile browsers; cross-platform terminal TUI |
-| **Mobile & Watch** | iOS, standalone watchOS, Android (chat & encrypted push; Android also acts as a Hub-controlled Env) |
-| **Hub & Env Runtime** | Node.js ≥ 22.24 (macOS Seatbelt, Linux Bubblewrap, Windows restricted isolation) |
+| **Mobile & Watch** | iOS 17+, iPadOS, standalone watchOS 10+, Android 11+ (client + controlled Env) |
+| **Execution Isolation** | Node.js ≥ 22.24 with macOS Seatbelt, Linux Bubblewrap, Windows restricted isolation, and staged workspaces |
+
+See the full [CLI & Recovery Guide](https://kulo.dev/en/docs/cli-and-recovery/) on `kulo.dev`.
 
 </details>
 
 ---
 
-<a id="monorepo"></a>
-## Repository Structure & Development
+<a id="packages"></a>
+## Repository Structure, Verification & Evaluation
 
 | Package | License | Responsibility |
 | :--- | :---: | :--- |
-| [`packages/hub`](packages/hub) | AGPL-3.0 | Central Hub: main brain scheduling, SQLite storage, tasks, memory search, vault & connectors |
-| [`packages/env`](packages/env) | AGPL-3.0 | Execution environment: outbound tunnel, OS sandboxes, isolated copies, browser/desktop control & ACP drivers |
+| [`packages/hub`](packages/hub) | AGPL-3.0 | Control plane: main/subconscious orchestration, SQLite + RawRAG memory, SQLCipher encryption, vault & connectors |
+| [`packages/env`](packages/env) | AGPL-3.0 | Execution environment: outbound tunnel, OS sandboxes, staged copies, browser/desktop control & ACP drivers |
 | [`packages/web`](packages/web) | AGPL-3.0 | Web workbench: React 19 + Vite + Tailwind CSS v4 + HeroUI v3, Generative UI & built-in file viewers |
-| [`packages/desktop`](packages/desktop) | AGPL-3.0 | Cross-platform desktop shell, tray, native notifications, attach mode & release packager |
-| [`packages/cli`](packages/cli) | AGPL-3.0 | CLI entrypoint (`open` / `host` / `join` / `dev`) and terminal TUI |
-| [`packages/protocol`](packages/protocol) | AGPL-3.0 | Shared domain types, validation schemas, Android capability catalog & protocol contracts |
-| [`packages/recovery`](packages/recovery) | AGPL-3.0 | Signed release verification, automatic rollback & standalone `kulo-rescue` runtime |
-| [`packages/edge-core`](packages/edge-core) | Apache-2.0 | Shared utilities for P2P and push services (device attestation, sealed tokens & rate limits) |
-| [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P connection signaling service (Cloudflare Workers or Node.js 22) |
-| [`packages/push-relay`](packages/push-relay) | Apache-2.0 | Encrypted blind push relay service (Cloudflare Workers, Node.js 22, or Docker) |
+| [`packages/desktop`](packages/desktop) | AGPL-3.0 | Desktop shell, tray, native notifications, attach mode, signed auto-updater & release packager |
+| [`packages/cli`](packages/cli) | AGPL-3.0 | CLI entrypoint (`open` / `host` / `join` / `dev` / `update`) and terminal TUI |
+| [`packages/protocol`](packages/protocol) | AGPL-3.0 | Shared domain types, validation schemas, Android capability catalog & wire contracts |
+| [`packages/recovery`](packages/recovery) | AGPL-3.0 | Signed release manifest verification, automatic rollback & standalone `kulo-rescue` runtime |
+| [`packages/edge-core`](packages/edge-core) | Apache-2.0 | Shared edge primitives (App Attest / Play Integrity verification, sealed tokens & rate limits) |
+| [`packages/p2p-signal`](packages/p2p-signal/README.md) | Apache-2.0 | P2P ICE signaling & bounded TURN service (Cloudflare Workers or Node.js 22) |
+| [`packages/push-relay`](packages/push-relay/README.md) | Apache-2.0 | End-to-end encrypted blind APNs push relay (Cloudflare Workers, Node.js 22, or Docker) |
+| [`packages/bridge-relay`](packages/bridge-relay/README.md) | Apache-2.0 | Zero-storage reverse HTTPS-to-WebSocket tunnel for Personal Agents (Cloudflare Workers, Node.js 22, or Docker) |
 
-On macOS, use the official standalone Node.js distribution for the full suite (CI uses 22.24.0). Isolation and recovery tests copy Node to a temporary directory, where binaries that depend on libraries in their installation directory can fail to start.
+### Verification & Local Replay Evaluation
 
-Run the full verification suite before opening a PR (typecheck, build, and tests).
+Before opening a pull request, run the full typecheck, build, and automated test suite (on macOS, use the official standalone Node.js distribution matching CI's `22.24.0`, as isolation and recovery tests copy the Node binary into temporary directories):
 
 ```sh
 pnpm typecheck && pnpm build && pnpm test
 ```
 
+To verify Hub routing, delegation handoffs, artifact delivery, and candidate regressions deterministically offline, use the local replay harness (`pnpm eval:local`) documented in [`scripts/eval/README.md`](scripts/eval/README.md).
+
+See also: [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+
 ---
+
+<p align="center">
+  <a href="https://kulo.dev/en/">
+    <img src="assets/readme/closing-banner-en.webp" alt="One day, same as usual will be enough.">
+  </a>
+</p>
 
 ## Acknowledgements & License
 
-Built on [Pi](https://github.com/earendil-works/pi), Vercel Labs ([json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)), [acp-kernel](https://github.com/ranxianglei/acp-kernel) & [Billion Context](https://github.com/ranxianglei/billion-context), [HeroUI](https://github.com/heroui-inc/heroui), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), and [LINUX DO](https://linux.do/). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for retained attributions.
+Special thanks to everyone in the open-source community, early testers, contributors, and especially the **[LINUX DO](https://linux.do/)** community for continuous feedback, testing, and support.
 
-Core original code is licensed under **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**. Standalone P2P signaling and push relay packages (`packages/edge-core`, `packages/p2p-signal`, `packages/push-relay`) are licensed under **Apache-2.0**.
+Kulo builds upon outstanding open-source projects including [Pi](https://github.com/earendil-works/pi), Vercel Labs ([json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)), [HeroUI](https://github.com/heroui-inc/heroui), [llama.cpp](https://github.com/ggml-org/llama.cpp), [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx), and [acp-kernel](https://github.com/ranxianglei/acp-kernel) & [Billion Context](https://github.com/ranxianglei/billion-context). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for retained attributions and dependency licenses.
+
+Core original code is licensed under **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**. Standalone edge service packages (`packages/edge-core`, `packages/p2p-signal`, `packages/push-relay`, `packages/bridge-relay`) are independently licensed under **Apache-2.0**.

@@ -32,6 +32,7 @@ import { useChatDeviceJoin } from "../chat/use-chat-submission";
 import { cardAdjustmentDraft } from "../genui/card-value-summary";
 import { hasBlockingOverlay } from "../shortcuts/shortcuts";
 import { composerDraftKey, conversationTaskOwner, isConversationUpdate, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
+import { reselectMessage, topicCallTarget, type VoiceCallTarget } from "../voice/voice-call-target";
 import { conversationViewKey, TopicDraftStore } from "../topics/topic-drafts";
 import { editMentions, restoreMentions, type DraftChange, type DraftMention } from "../chat/workspace-draft";
 import { singleWorkspaceReply, type WorkspaceControl } from "../chat/workspace-live";
@@ -775,10 +776,19 @@ export function useConversationState(
     setCurrentDraft(cardAdjustmentDraft(card, values));
     focusRef(composerRef);
   }, [setCurrentDraft, composerRef]);
+  const checkVoiceTarget = (target: VoiceCallTarget) => {
+    checkComposer();
+    if (target.groupRevision === undefined) return;
+    const routes = hub.readChatRoutes?.() ?? hub;
+    const origin = pid ? routes.tickets.find(ticket => ticket.id === pid)?.originTopicId : activeId;
+    const current = routes.topics.find(topic => topic.id === origin)?.collaboration;
+    if (origin !== target.topicId || current?.revision !== target.groupRevision || !target.callee
+      || !current.members.includes(target.callee.id)) throw new Error(reselectMessage());
+  };
   const voiceTarget = async () => {
     checkComposer();
     const topic = topicDrafts.isLocal(activeId) ? await topicDrafts.ensure(activeId) : activeTopic;
-    return { topicId: topic?.id ?? activeId, title: topic?.title ?? activeTitle, ...(topic?.projectId ? { projectId: topic.projectId } : {}) };
+    return topicCallTarget(topic, topic?.id ?? activeId, topic?.title ?? activeTitle);
   };
   const clearWindow = useCallback(() => setNav((c) => ({ ...c, win: undefined })), []);
 
@@ -808,7 +818,8 @@ export function useConversationState(
       isSendDisabled: !hub.settings,
       textareaRef: composerRef, draftText: draft, draftRevision: draftRev, replyTo: reply, onCancelReply: () => setReply(undefined),
       draftMentions: rt.current.mentions.get(draftKey), mentionGroup: activeTopic?.collaboration,
-      onDraftTextChange: onDraftChange, attachments: curAtts, checkVoiceTarget: checkComposer,
+      onDraftTextChange: onDraftChange, attachments: curAtts, checkVoiceTarget,
+      voiceScope: scope, voiceCallTarget: topicCallTarget(activeTopic, activeId, activeTitle),
       onEnqueueFiles: (files: FileList | File[]) => {
         if (!rt.current.draftBindings.has(draftKey)) rt.current.draftBindings.set(draftKey, rt.current.binding);
         atts.enqueueFiles(draftKey, files, checkComposer);

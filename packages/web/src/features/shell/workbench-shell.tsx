@@ -1,24 +1,18 @@
-import {
-  useCallback, useEffect, useId, useRef, useState,
-  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
-} from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Drawer } from "@heroui/react";
 import { useI18n } from "../../kulo-i18n";
-import { listenAll } from "../chat/message-motion";
+import { clampPaneSize, PaneResizer, usePanePreference, type PaneBounds } from "./pane-resizer";
 
 export const SETTINGS_RAIL_WIDTH_STORAGE_KEY = "kulo:settings-rail-width";
 export const SETTINGS_RAIL_MIN_WIDTH = 320;
 export const SETTINGS_RAIL_MAX_WIDTH = 912;
-export const RESIZE_KEYBOARD_STEP = 24;
-export const RESIZE_KEYBOARD_LARGE_STEP = 64;
-export interface RailWidthBounds { min: number; max: number }
+const NAVIGATION_WIDTH = 248;
+const PANE_GAP = 10;
+const PANE_INSETS = 20;
+const MIN_MAIN_WIDTH = 360;
 
-export function clampRailWidth(width: number, bounds: RailWidthBounds): number {
-  const min = Math.round(bounds.min);
-  return Math.min(Math.max(min, Math.round(bounds.max)), Math.max(min, Math.round(width)));
-}
 export const parseRailWidthPreference = (raw: unknown, min = SETTINGS_RAIL_MIN_WIDTH, max = SETTINGS_RAIL_MAX_WIDTH): number | null =>
-  typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? clampRailWidth(raw, { min, max }) : null;
+  typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? clampPaneSize(raw, { min, max }) : null;
 export function readSettingsRailWidth(): number | null {
   try {
     const raw = localStorage.getItem(SETTINGS_RAIL_WIDTH_STORAGE_KEY);
@@ -36,32 +30,25 @@ export function writeSettingsRailWidth(width: number | null): void {
     // ignore
   }
 }
-export function computeRightRailBounds({ workbenchWidth, leftVisible, minWidth = SETTINGS_RAIL_MIN_WIDTH, maxWidth = SETTINGS_RAIL_MAX_WIDTH, minMainWidth = 360 }: {
-  workbenchWidth: number; leftVisible: boolean; minWidth?: number; maxWidth?: number; minMainWidth?: number;
-}): RailWidthBounds {
+export function navigationBounds(workbenchWidth: number, minRightWidth: number, minMainWidth = MIN_MAIN_WIDTH): PaneBounds {
+  const available = workbenchWidth - PANE_INSETS - PANE_GAP - minMainWidth - (minRightWidth ? minRightWidth + PANE_GAP : 0);
+  return { min: 216, max: Math.max(216, Math.min(480, Math.floor(available))) };
+}
+
+export function computeRightRailBounds({ workbenchWidth, leftWidth, minWidth = SETTINGS_RAIL_MIN_WIDTH, maxWidth = SETTINGS_RAIL_MAX_WIDTH, minMainWidth = MIN_MAIN_WIDTH }: {
+  workbenchWidth: number; leftWidth: number; minWidth?: number; maxWidth?: number; minMainWidth?: number;
+}): PaneBounds {
   const min = Math.round(minWidth);
-  const available = Math.max(0, workbenchWidth - (30 + (leftVisible ? 258 : 0)));
-  return { min, max: Math.max(min, Math.min(Math.max(min, Math.round(maxWidth)), Math.floor(available - minMainWidth))) };
+  const available = workbenchWidth - PANE_INSETS - PANE_GAP - (leftWidth ? leftWidth + PANE_GAP : 0);
+  return { min, max: Math.max(min, Math.min(Math.round(maxWidth), Math.floor(available - minMainWidth))) };
 }
-export const defaultSettingsRailWidth = (workbenchWidth: number, bounds: RailWidthBounds): number =>
-  clampRailWidth(Math.min(400, Math.max(340, Math.round(workbenchWidth * 0.28))), bounds);
-export function stepRailWidth(currentWidth: number, key: string, shiftKey: boolean, bounds: RailWidthBounds, rtl = false): number | "reset" | null {
-  const delta = (shiftKey ? RESIZE_KEYBOARD_LARGE_STEP : RESIZE_KEYBOARD_STEP) * (rtl ? -1 : 1);
-  if (key === "ArrowLeft") return clampRailWidth(currentWidth + delta, bounds);
-  if (key === "ArrowRight") return clampRailWidth(currentWidth - delta, bounds);
-  if (key === "Home") return rtl ? bounds.min : bounds.max;
-  if (key === "End") return rtl ? bounds.max : bounds.min;
-  return key === "Enter" ? "reset" : null;
-}
+export const defaultSettingsRailWidth = (workbenchWidth: number, bounds: PaneBounds): number =>
+  clampPaneSize(Math.min(400, Math.max(340, Math.round(workbenchWidth * 0.28))), bounds);
 
 export type WindowSizeClass = "expanded" | "medium" | "compact";
 export interface WorkbenchRailResizeConfig {
   width: number | null; onWidthChange: (width: number | null) => void;
   minWidth?: number; maxWidth?: number; minMainWidth?: number; label?: string;
-}
-interface ResizeDrag {
-  pointerId: number; startX: number; startWidth: number; latestWidth: number;
-  moved: boolean; rtl: boolean; target: HTMLDivElement; cleanup: () => void;
 }
 
 function WorkbenchDrawer(p: {
@@ -97,18 +84,19 @@ export interface WorkbenchShellProps {
 export function WorkbenchShell(p: WorkbenchShellProps) {
   const { sizeClass, leftCollapsed, rightCollapsed, settingsMode = false, rightResize } = p;
   const { t } = useI18n();
+  const leftPaneId = useId();
   const rightPaneId = useId();
   const workbenchRef = useRef<HTMLDivElement>(null);
-  const railRef = useRef<HTMLElement>(null);
-  const dragRef = useRef<ResizeDrag | null>(null);
   const [showInlineLeft, showInlineRight] = [sizeClass !== "compact", sizeClass === "expanded"];
   const [leftVisible, rightVisible] = [showInlineLeft && !leftCollapsed, showInlineRight && !rightCollapsed];
   const rightResizable = Boolean(showInlineRight && rightResize);
   const nativeTitlebar = typeof navigator !== "undefined" && /\bElectron\/\d/.test(navigator.userAgent) && /Macintosh|Mac OS X/.test(navigator.userAgent);
 
   const [workbenchWidth, setWorkbenchWidth] = useState(() => (typeof window !== "undefined" ? window.innerWidth : 1440));
-  const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const resizing = dragWidth !== null;
+  const [savedLeft, saveLeft] = usePanePreference("kulo:navigation-width");
+  const [dragLeft, setDragLeft] = useState<number | null>(null);
+  const [dragRight, setDragRight] = useState<number | null>(null);
+  const resizing = dragLeft !== null || dragRight !== null;
 
   useEffect(() => {
     const sync = () => {
@@ -119,95 +107,30 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
     const el = workbenchRef.current;
     const observer = typeof ResizeObserver !== "undefined" && el ? new ResizeObserver(sync) : null;
     observer?.observe(el!);
-    const unbind = listenAll([[window, "resize", sync]]);
+    window.addEventListener("resize", sync);
     return () => {
       observer?.disconnect();
-      unbind();
+      window.removeEventListener("resize", sync);
     };
   }, []);
 
-  const railBounds = computeRightRailBounds({ workbenchWidth, leftVisible, minWidth: rightResize?.minWidth, maxWidth: rightResize?.maxWidth, minMainWidth: rightResize?.minMainWidth });
-  const liveRef = useRef({ railBounds, rightResize });
-  liveRef.current = { railBounds, rightResize };
-
-  const cancelDrag = useCallback(() => {
-    const s = dragRef.current;
-    if (!s) return;
-    dragRef.current = null;
-    s.cleanup();
-    try {
-      if (s.target.hasPointerCapture?.(s.pointerId)) s.target.releasePointerCapture(s.pointerId);
-    } catch {
-      // ignore
-    }
-    setDragWidth(null);
-  }, []);
-  useEffect(() => void ((!rightResizable || rightCollapsed) && cancelDrag()), [rightResizable, rightCollapsed, cancelDrag]);
-  useEffect(() => cancelDrag, [cancelDrag]);
-
-  const displayedRightWidth = !rightResizable ? null : dragWidth !== null ? clampRailWidth(dragWidth, railBounds) : rightResize?.width != null ? clampRailWidth(rightResize.width, railBounds) : null;
-  const ariaRightWidth = displayedRightWidth ?? defaultSettingsRailWidth(workbenchWidth, railBounds);
-  const isRtl = (el: HTMLElement) => typeof getComputedStyle === "function" && getComputedStyle(el).direction === "rtl";
-  const measuredRail = () => {
-    const w = railRef.current?.getBoundingClientRect().width;
-    return w && w > 0 ? w : null;
-  };
-
-  const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!rightResizable || rightCollapsed || (event.pointerType === "mouse" && event.button !== 0)) return;
-    event.preventDefault();
-    cancelDrag();
-    const target = event.currentTarget;
-    const w = measuredRail();
-    const startWidth = w ? clampRailWidth(w, liveRef.current.railBounds) : ariaRightWidth;
-    try {
-      target.setPointerCapture?.(event.pointerId);
-    } catch {
-      // ignore
-    }
-    const finish = (commit: boolean) => {
-      const s = dragRef.current;
-      if (!s) return;
-      const finalWidth = commit && s.moved ? s.latestWidth : null;
-      cancelDrag();
-      if (finalWidth !== null) liveRef.current.rightResize?.onWidthChange(finalWidth);
-    };
-    const cleanup = listenAll([
-      [window, "pointermove", ((e: PointerEvent) => {
-        const s = dragRef.current;
-        if (!s || e.pointerId !== s.pointerId) return;
-        const delta = s.rtl ? e.clientX - s.startX : s.startX - e.clientX;
-        if (!s.moved && Math.abs(delta) < 1) return;
-        const next = clampRailWidth(s.startWidth + delta, liveRef.current.railBounds);
-        Object.assign(s, { moved: true, latestWidth: next });
-        setDragWidth(next);
-      }) as EventListener],
-      [window, "pointerup", ((e: PointerEvent) => void (dragRef.current?.pointerId === e.pointerId && finish(true))) as EventListener],
-      [window, "pointercancel", ((e: PointerEvent) => void (dragRef.current?.pointerId === e.pointerId && finish(false))) as EventListener],
-      [window, "blur", () => finish(false)],
-      [document, "keydown", ((e: KeyboardEvent) => {
-        if (e.key !== "Escape" || !dragRef.current) return;
-        e.preventDefault();
-        e.stopPropagation();
-        finish(false);
-      }) as EventListener, true],
-    ]);
-    dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth, latestWidth: startWidth, moved: false, rtl: isRtl(target), target, cleanup };
-    setDragWidth(startWidth);
-  };
-
-  const handleResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!rightResizable || rightCollapsed || !rightResize) return;
-    const w = measuredRail();
-    const next = stepRailWidth(displayedRightWidth ?? (w ? Math.round(w) : ariaRightWidth), event.key, event.shiftKey, railBounds, isRtl(event.currentTarget));
-    if (next === null) return;
-    event.preventDefault();
-    rightResize.onWidthChange(next === "reset" ? null : next);
-  };
+  // Keep the preferred widths intact when a smaller window temporarily constrains either pane.
+  const minRight = rightVisible ? rightResize?.minWidth ?? (rightResize ? SETTINGS_RAIL_MIN_WIDTH : 280) : 0;
+  const leftBounds = navigationBounds(workbenchWidth, minRight, rightResize?.minMainWidth);
+  const leftWidth = clampPaneSize(dragLeft ?? savedLeft ?? NAVIGATION_WIDTH, leftBounds);
+  const railBounds = computeRightRailBounds({
+    workbenchWidth, leftWidth: leftVisible ? leftWidth : 0,
+    minWidth: rightResize?.minWidth, maxWidth: rightResize?.maxWidth, minMainWidth: rightResize?.minMainWidth,
+  });
+  const rightWidth = clampPaneSize(dragRight ?? rightResize?.width ?? defaultSettingsRailWidth(workbenchWidth, railBounds), railBounds);
+  const widths = {
+    "--kulo-navigation-width": `${leftWidth}px`,
+    "--kulo-rail-custom-width": rightResizable ? `${rightWidth}px` : undefined,
+  } as CSSProperties;
 
   return (
     <div
-      ref={workbenchRef} style={displayedRightWidth !== null ? ({ "--kulo-rail-custom-width": `${displayedRightWidth}px` } as CSSProperties) : undefined}
+      ref={workbenchRef} style={widths}
       className="kulo-workbench" data-layout={settingsMode ? "settings" : "conversation"} data-native-titlebar={nativeTitlebar || undefined}
       data-left-visible={leftVisible} data-right-visible={rightVisible} data-resizing={resizing || undefined}
     >
@@ -218,27 +141,23 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
       </header>
       <div className="kulo-workbench-panes">
         {showInlineLeft && (
-          <aside aria-label={p.leftLabel} aria-hidden={leftCollapsed || undefined} inert={leftCollapsed} data-collapsed={leftCollapsed} className="kulo-workbench-navigation">
+          <aside id={leftPaneId} aria-label={p.leftLabel} aria-hidden={leftCollapsed || undefined} inert={leftCollapsed} data-collapsed={leftCollapsed} className="kulo-workbench-navigation">
             <div className="kulo-workbench-panel-content">{p.leftContent}</div>
           </aside>
         )}
+        {showInlineLeft && (
+          <PaneResizer side="start" paneId={leftPaneId} label={t("调整侧栏宽度", "Resize sidebar width")}
+            collapsed={leftCollapsed} bounds={leftBounds} size={leftWidth} resizing={dragLeft !== null}
+            onPreview={setDragLeft} onChange={saveLeft} />
+        )}
         <main className="kulo-workbench-main" tabIndex={-1}><div className="kulo-workbench-main-content">{p.centerContent}</div></main>
-        {rightResizable && (
-          <div
-            role="separator" aria-orientation="vertical" aria-label={rightResize?.label ?? t("调整设置对话宽度", "Resize settings chat width")}
-            aria-controls={rightPaneId} aria-valuemin={railBounds.min} aria-valuemax={railBounds.max} aria-valuenow={ariaRightWidth}
-            aria-hidden={rightCollapsed || undefined} inert={rightCollapsed} tabIndex={rightCollapsed ? -1 : 0}
-            data-collapsed={rightCollapsed} data-resizing={resizing || undefined} className="kulo-workbench-resizer"
-            onPointerDown={handleResizePointerDown} onKeyDown={handleResizeKeyDown}
-            onDoubleClick={() => {
-              if (!rightResizable || rightCollapsed || !rightResize) return;
-              cancelDrag();
-              rightResize.onWidthChange(null);
-            }}
-          />
+        {showInlineRight && rightResize && (
+          <PaneResizer side="end" paneId={rightPaneId} label={rightResize.label ?? t("调整设置对话宽度", "Resize settings chat width")}
+            collapsed={rightCollapsed} bounds={railBounds} size={rightWidth} resizing={dragRight !== null}
+            onPreview={setDragRight} onChange={rightResize.onWidthChange} />
         )}
         {showInlineRight && (
-          <aside id={rightResizable ? rightPaneId : undefined} ref={railRef} aria-label={p.rightLabel} aria-hidden={rightCollapsed || undefined} inert={rightCollapsed} data-collapsed={rightCollapsed} className={settingsMode ? "kulo-workbench-rail kulo-workbench-settings-rail" : "kulo-workbench-rail"}>
+          <aside id={rightResizable ? rightPaneId : undefined} aria-label={p.rightLabel} aria-hidden={rightCollapsed || undefined} inert={rightCollapsed} data-collapsed={rightCollapsed} className={settingsMode ? "kulo-workbench-rail kulo-workbench-settings-rail" : "kulo-workbench-rail"}>
             <div className={settingsMode ? "kulo-workbench-panel-content kulo-workbench-settings-content" : "kulo-workbench-panel-content"}>{p.rightContent}</div>
           </aside>
         )}

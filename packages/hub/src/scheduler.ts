@@ -2,11 +2,12 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { defineTask, type AgentChange, type Extension, type TaskRuntime } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { assignmentDeliveries } from "./assignment-receipts.js";
 import { bindArtifactPreviews } from "./artifact-evidence.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
-import { hasCurrentReceipt, isInternalAssignment } from "./execution-wait-guard.js";
+import { assignmentWork, hasCurrentReceipt, isInternalAssignment } from "./execution-wait-guard.js";
 import { executionStartBlock, incompleteAssignment, parkForMembers, receiveMemberReport, shouldParkForMembers } from "./execution-wait.js";
 import { runMemberExecution } from "./member-execution.js";
 import { pendingMemberGuidance } from "./member-execution-tools.js";
@@ -51,7 +52,9 @@ export interface WorkerTicketTaskDependencies {
   isTicketRunnable?: (ticket: RO, state: Readonly<S.KuloDurableState>) => boolean;
   onTicketWaiting?: (ticketId: string, reason: P.TicketWait["reason"]) => void;
   resumeWaitingTicket?: (ticketId: string, context: Context) => Promise<unknown>;
+  reconcileCancellation?: (ticketId: string, context: Context) => Promise<void>;
   prepareTicketRelease?: TAsync<{ cleanupPending: boolean }>;
+  connectionManager?: { readonly knownSecrets: readonly string[] };
   redact?: (text: string) => string; ticketAgentBlock?: (ticket: RO) => string | undefined;
   getProjectMeta?: (projectId: string, context: Context) => Promise<{ id: string; name: string; workspaceDir: string } | undefined>;
   materializeExternalAttachments?: (ticket: RO, attachmentIds: readonly string[], context: Context) => Promise<MaterializedExternalAttachment[]>;
@@ -80,7 +83,7 @@ export interface WorkerTicketTaskDependencies {
   getLivingSummary?: (opts: { topicId?: string; projectId?: string }, context: Context) => Promise<string | undefined>;
   getSkillBundlePaths?: (ticket: RO, context: Context) => Promise<string[]>;
   resolveEnabledMcpTools?: (ticket: RO, context: Context) => Promise<string[]>;
-  getCapabilityFlags?: (ticket: RO, context: Context) => Promise<{ browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean }>;
+  getCapabilityFlags?: (ticket: RO, context: Context) => Promise<{ browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; kuloWebFetchOnly?: true }>;
   commitProposedFacts?: (ticket: RO, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context) => Promise<void>;
   outputBoundary?: (t: RO, phase: "begin" | "complete" | "discard") => Promise<void>;
   onExternalStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
@@ -342,6 +345,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         let discardPending = false;
         let extZeroDiscarded = false;
         let parked = false;
+        let stoppedOwner: string | undefined;
         let interruptedContinue = false;
         let settledRun = false, finishingRelay = false;
         let waitingReason: P.TicketWait["reason"] | undefined;
@@ -456,7 +460,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           }
           if (shouldParkForMembers(st, t)) {
             attachBuiltInDiff(t, builtInDiff);
-            await parkForMembers(tx, st, t, { workerTask, online }, now);
+            stoppedOwner = await parkForMembers(tx, st, t, { workerTask, online }, now);
             parked = true;
             return COMPLETED;
           }
@@ -474,11 +478,19 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             finalReport = unverified.report;
             unverifiedWaitingDetail = unverified.waitingDetail;
           }
-          const missing = incompleteAssignment(st, t);
+          let missing = incompleteAssignment(st, t);
+          if (!missing && finalReport.state === "ready" && t.executionRoute?.kind === "own" &&
+              (await assignmentDeliveries(tx, st, t)).some(d => !d.publication)) missing = "原群的成员交付凭据不完整，请先核实已发内容。";
           if (missing && finalReport.state === "ready") {
             finalReport = { state: "blocked", summary: missing, question: missing, at: now };
           }
-          const pendArts = missing ? [] : [...new Map([...(st.workerArtifacts?.[t.id] ?? []), ...(finalReport.attachments ?? [])].map((a) => [a.id, a])).values()];
+          // Staging supports inspection and downstream work. Once members
+          // publish independently their files are not new coordinator outputs.
+          const children = t.executionRoute?.kind === "own" ? assignmentWork(st, t).remaining : [];
+          const independent = children.some(c => c.executionRoute?.kind === "assignment" && c.executionRoute.delivery);
+          const privateFiles = new Set(independent ? children.flatMap(c => c.latestReport?.attachments?.map(a => a.id) ?? []) : []);
+          const staged = (st.workerArtifacts?.[t.id] ?? []).filter(a => !privateFiles.has(a.id));
+          const pendArts = missing ? [] : [...new Map([...staged, ...(finalReport.attachments ?? [])].map((a) => [a.id, a])).values()];
           if (pendArts.length) finalReport = { ...finalReport, attachments: pendArts };
           const delivFail = st.fileDeliveryFailures?.[t.id];
           const hasFileDeliveryFail = Boolean(delivFail?.runEpoch === t.runEpoch && Object.keys(delivFail.errors).length);
@@ -545,7 +557,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             bindArtifactPreviews(t, deps.uploads);
           }
           if (internal || isInternalAssignment(t)) {
-            await receiveMemberReport(tx, st, t, { workerTask, online }, now);
+            await receiveMemberReport(tx, st, t, { workerTask, online }, now, deps.uploads, redact, deps.connectionManager?.knownSecrets);
             waitingReason = undefined;
             parked = true;
             return COMPLETED;
@@ -608,6 +620,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         }
         if (parked) {
           if (!internal) deps.onInlineCandidateSettled?.(ticketId);
+          if (stoppedOwner) await deps.reconcileCancellation?.(stoppedOwner, ctx);
           if (interruptedContinue) await deps.resumeWaitingTicket?.(ticketId, ctx);
           return;
         }

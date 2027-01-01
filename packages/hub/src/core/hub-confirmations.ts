@@ -582,7 +582,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput, app
             if (!resolvedDenied) {
               throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已被其他操作处理。");
             }
-            admitted = await admitTicketStopInTx(tx, { ticketId, reason });
+            admitted = await admitTicketStopInTx(tx, { ticketId, reason, userStopWake: rt._rt.ticketControl.finalizeTicketStopDeps().memberWake });
             return { resultSummary: "已停止任务", systemEffect: { kind: "ticket_stopped", ticketId, reason: admitted.stoppedReason } as JsonObject };
           }
           const resolvedSettled = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id, stopCas);
@@ -599,7 +599,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput, app
             const snap = await rt.harness.snapshot(KuloStateDoc, BG), tk = snap?.tickets[ticketId];
             if (tk) {
               await finalizeTicketStop(rt._rt.ticketControl.finalizeTicketStopDeps(), {
-                ticketId, reason: admitted.stoppedReason, epoch: admitted.epoch, previousEpoch: admitted.previousEpoch,
+                ticketId, reason: admitted.stoppedReason, ...admitted,
                 ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }), snapshot: snap, ticket: tk,
               }, BG);
             }

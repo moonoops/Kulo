@@ -1,0 +1,78 @@
+@reference "../../kulo.css";
+
+.kulo-working-members {
+  position: relative; container-type: inline-size;
+  --work-height: 28px;
+  --work-background: color-mix(in srgb, var(--accent) 8%, var(--surface-secondary));
+}
+.kulo-work-list {
+  @apply scrollbar;
+  position: relative; display: flex; flex-wrap: wrap; gap: 6px; overflow-y: auto; overscroll-behavior: contain;
+  max-height: calc(2 * var(--work-height) + 18px);
+}
+.kulo-work-list:not(:empty) { padding: 4px 6px 8px; }
+.kulo-work-exits { position: absolute; bottom: 0; inset-inline: 0; pointer-events: none; }
+.kulo-work-pill {
+  --work-inset: 11px; --work-gap: 4px;
+  display: flex; position: relative; isolation: isolate; max-width: 100%; min-width: 0; height: var(--work-height); white-space: nowrap;
+}
+.kulo-work-plate {
+  position: absolute; inset: 0; pointer-events: none; z-index: -1; transform-origin: left; border-radius: 999px;
+  background: var(--work-background); border: 1px solid color-mix(in srgb, var(--accent) 16%, var(--work-background));
+  transition: background-color .2s, border-color .2s;
+}
+.kulo-work-pill:is([data-open="true"], :hover) .kulo-work-plate {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--work-background));
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-secondary));
+}
+.kulo-work-summary, .kulo-work-stop, .kulo-work-stopped {
+  font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption);
+  height: var(--work-height); min-height: 0; align-items: center;
+}
+.kulo-work-summary, .kulo-work-stopped {
+  min-width: 0; flex-shrink: 1; padding: 0 var(--work-inset); gap: var(--work-gap);
+}
+.kulo-work-name {
+  overflow: hidden; text-overflow: ellipsis; font-weight: 550;
+  color: color-mix(in srgb, var(--accent) 47%, var(--foreground));
+}
+.kulo-work-label { color: color-mix(in srgb, var(--foreground) 73%, var(--work-background)); font-weight: 400; }
+.kulo-work-label[data-error="true"] { color: var(--danger); }
+.kulo-work-dots { display: inline-flex; align-items: center; gap: 3px; margin-left: 2px; color: var(--accent); }
+.kulo-work-dots i { width: 3px; height: 3px; background: currentColor; border-radius: 50%; }
+.kulo-work-elapsed { margin-left: 5px; font-variant-numeric: tabular-nums; font-weight: 500; }
+.kulo-work-stop { min-width: 58px; padding: 0 12px 0 10px; flex-shrink: 0; }
+.kulo-work-stop-label { display: inline-flex; align-items: center; gap: 5px; color: var(--danger); }
+.kulo-work-pill[data-coordinating] .kulo-work-stop-label { color: var(--foreground); }
+.kulo-work-stop-label::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 1.5px; }
+.kulo-work-stop-label::after { content: ""; position: absolute; left: 0; width: 1px; height: 12px; background: color-mix(in srgb, var(--foreground) 17%, transparent); }
+.kulo-work-stopped { background: var(--surface-secondary); border-radius: 999px; color: var(--muted); }
+.kulo-work-stopped .kulo-work-name { color: inherit; }
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .kulo-work-dots i {
+    animation: kulo-work-wave 1.48s ease-in-out infinite;
+    animation-delay: calc(var(--work-phase, 0s) + var(--work-dot, 0s) - 1.48s);
+  }
+  .kulo-work-pill:nth-child(3n+2) { --work-phase: -.19s; }
+  .kulo-work-pill:nth-child(3n) { --work-phase: -.38s; }
+  .kulo-work-dots i:nth-child(2) { --work-dot: .18s; }
+  .kulo-work-dots i:nth-child(3) { --work-dot: .36s; }
+  :root:not([data-reduce-motion="true"]) :is(.kulo-work-elapsed, .kulo-work-stop-label) { animation: kulo-work-reveal 175ms ease-out 55ms backwards; }
+}
+@keyframes kulo-work-wave {
+  0%, 64%, 100% { transform: translateY(.4px); opacity: .36; }
+  30% { transform: translateY(-1.8px); opacity: 1; }
+}
+@keyframes kulo-work-reveal { from { opacity: 0; transform: translateX(-5px); } }
+@media (pointer: coarse) { .kulo-working-members { --work-height: 44px; } }
+@container (max-width: 340px) {
+  .kulo-work-pill { --work-inset: 7px; --work-gap: 3px; }
+  .kulo-work-elapsed { margin-left: 2px; }
+  .kulo-work-stop { min-width: 48px; padding-inline: 8px; }
+}
+@container (max-width: 263px) { .kulo-work-pill[data-open="true"] .kulo-work-dots { display: none; } }
+@container (max-width: 230px) {
+  .kulo-work-pill[data-open="true"]:not([data-coordinating]) .kulo-work-label:not([data-error="true"]) { display: none; }
+  .kulo-work-pill[data-coordinating] .kulo-work-stop { display: none; }
+}

@@ -1,10 +1,11 @@
+import { allowedOriginalScopes } from "./execution-original.js";
 import type { Tx } from "@earendil-works/pi-durable";
 import {
   ARTIFACT_PREVIEW_CAPABILITY, isHtmlArtifact, type ArtifactPreviewArgs, type ArtifactPreviewResult, type ArtifactPreviewView,
   type ChatAttachment, type KuloMcpImageBlock, type TicketRecord,
 } from "@kulo/protocol";
 import { canonicalFingerprint, errCode, isHex64, sha256 } from "./capability-helpers.js";
-import { currentAssignments, executionBindingValid, executionRouteCurrent } from "./execution-wait-guard.js";
+import { assignmentWork, executionBindingValid, executionRouteCurrent } from "./execution-wait-guard.js";
 import { ProjectError } from "./projects.js";
 import { isWorkerRelayOriginCurrent, workerRelayKey, workerRunIdentity } from "./scheduler-relay.js";
 import { ticketResultReview, ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
@@ -112,7 +113,7 @@ export function rememberArtifactPreview(
 function ownedOriginal(uploads: KuloUploadStore, t: Ticket, file: ChatAttachment) {
   const loaded = uploads.getUpload(file.id), r = loaded?.record;
   const owner = "agent:" + t.workerConversationId;
-  const allowed = new Set(["ticket:" + t.id, "conversation:" + t.workerConversationId, "conversation:" + t.originConversationId]);
+  const allowed = allowedOriginalScopes(t, file.id);
   if (!r || r.ownerId !== owner || r.internalKind || r.internalOnly || t.inputAttachmentIds?.includes(file.id) ||
       !r.referenceScopes?.includes("ticket:" + t.id) || r.referenceScopes.some(ref => !allowed.has(ref)) ||
       r.size !== file.size || r.mimeType !== file.mimeType || r.name !== file.name || r.kind !== file.kind) return;
@@ -202,7 +203,7 @@ export async function reportArtifactPreviews(tx: Tx, source: Ticket, uploads: Ku
   }
   add(ticket);
   if (ticket.executionRoute.kind === "own") {
-    for (const child of currentAssignments(scope.state, ticket)) {
+    for (const child of assignmentWork(scope.state, ticket).remaining) {
       const route = child.executionRoute;
       if (route?.kind !== "assignment" || route.accepted?.runEpoch !== child.runEpoch ||
           route.accepted.key !== route.receipt?.key || !isVerificationAcceptedForCurrentTicket(child) ||

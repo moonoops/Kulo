@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Separator, Tooltip } from "@heroui/react";
+import { Button, Tooltip } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
@@ -17,6 +17,7 @@ import { AgentTerminal } from "./agent-terminal";
 import type { AgentTerminalEntry } from "./agent-terminal-state";
 import { applySidebarOrder, useSidebarOrder } from "./sidebar-order";
 import { SidebarReorderList } from "./sidebar-reorder-list";
+import { SidebarSplit } from "./sidebar-split";
 import { AgentNavigation, TopicTreeRow } from "./topic-navigation";
 import { isChatParticipant, topicTree } from "./topic-tree";
 import { DeleteConfirmDialog, ErrAlert, icon, type TopicPatch } from "./topic-row";
@@ -44,7 +45,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   const people = agents.filter((agent) => agent.id !== "kulo" && isChatParticipant(agent));
   const main = agents.find((agent) => agent.id === "kulo");
   const videoCall = voice?.call.call?.video;
-  const navClass = `flex flex-1 flex-col gap-2 ${voice?.call.call?.live ? "min-h-32 pointer-coarse:min-h-40" : videoCall ? "min-h-40" : "min-h-0"}`;
+  const callMode = voice?.call.call?.live ? "live" : videoCall ? "video" : undefined;
   const {
     topics, projects, tickets, topicActivity: act = {}, connected: conn, settingsMode: inSet, activeTopicId: tid, projectedTicketId: ptid,
     onSelectSettingsModule: onMod, onEnterSettings: onSet,
@@ -121,14 +122,17 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
   const setLbl = t("设置", "Settings");
   const selectPage = p.onSelectSettingsPage ?? ((id: SettingsPage) => onMod(SETTINGS_PAGES[id][1]));
   const navigation = inSet ? (
-    <div className={navClass}>
+    <div className="kulo-sidebar-topics flex flex-1 flex-col gap-2">
       <Button variant="ghost" className="mb-3 justify-start gap-2 px-3 py-2 text-sm font-medium" onPress={p.onExitSettings}>{icon("arrow-left", 18)}{setLbl}</Button>
       <SettingsNavigation page={p.settingsPage ?? modulePage(p.settingsModule)} onSelect={selectPage} />
     </div>
   ) : (
     <>
-      <Separator />
-      <div className={navClass}>
+      <SidebarSplit agents={people.length || (p.onSelectPersonalBot && p.personalBots?.length) ? (
+        <AgentNavigation agents={people} activeId={selectedId} activity={act} notices={notices} scope={p.deliveryScope}
+          bots={p.personalBots} selectedBotId={ptid ? null : p.activePersonalBotId}
+          connected={conn} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />
+      ) : null}>
         <header className="flex shrink-0 items-center gap-1">
           <h2 className="kulo-group-title mr-auto px-2">{t("话题", "Topics")}</h2>
           <Button size="sm" isIconOnly variant="ghost" className="kulo-navigation-search-trigger shrink-0" aria-label={t("搜索对话正文", "Search conversation messages")}
@@ -147,7 +151,7 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
               expanded={expanded} expandable={expandable} onToggle={onToggle} onTopicsChange={p.onTopicsChange}
               onSelect={onSel} onPatch={onPatch} onRequestDelete={onReqDel} />,
           }))} />
-      </div>
+      </SidebarSplit>
       {updater.supported && updater.status?.state === "ready" && updater.status.availableVersion && (
         <div className="shrink-0 pt-1">
           <Button
@@ -184,17 +188,14 @@ export function TopicsSidebar(p: TopicsSidebarProps) {
     if (id !== undefined) focusRow(id);
   };
   return (
-    <div ref={sbRef} className={`kulo-sidebar flex h-full min-h-0 flex-col gap-2 ${videoCall ? "kulo-sidebar--video scrollbar overflow-y-auto" : ""}`}>
+    <div ref={sbRef} data-call={callMode} className={`kulo-sidebar scrollbar -mx-1 flex h-full min-h-0 flex-col gap-2 overflow-y-auto px-1 ${videoCall ? "kulo-sidebar--video" : ""}`}>
       {(!inSet || hasSidebarVoiceCall(voice?.call.call)) && (
         <div className="shrink-0">
           <AgentTerminal agentName={main?.name ?? p.agentName} connected={conn} entries={p.terminalEntries} live={p.agentLive} activityScope={tid} tickets={tickets}
-            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated} assistantNotice={p.assistantNotice}
+            settings={p.settings} onSettingsUpdated={p.onSettingsUpdated} assistantNotice={p.assistantNotice} working={conn && act.root?.working}
             mainChatSelected={!inSet && !ptid && !p.activePersonalBotId && !!curTopic?.master} onAgentClick={p.onAgentClick} onOpenCallTopic={p.onSelectTopic} onCallClosed={onCallClosed} />
         </div>
       )}
-      {!inSet && <AgentNavigation agents={people} activeId={selectedId} activity={act} notices={notices} scope={p.deliveryScope}
-        bots={p.personalBots} selectedBotId={ptid ? null : p.activePersonalBotId}
-        connected={conn} onSelectBot={p.onSelectPersonalBot} onUpdateBot={p.onUpdatePersonalBot} />}
       {!inSet && conn && error && <ErrAlert msg={error} retry={reload} />}
       {navigation}
       <DeleteConfirmDialog open={!!delTgt} title={t("删除会话？", "Delete conversation?")} stop={stop}

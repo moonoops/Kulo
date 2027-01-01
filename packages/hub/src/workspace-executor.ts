@@ -158,7 +158,8 @@ export function resolveWorkspaceExecutor(
     "You are " + JSON.stringify(member.name) + ". Execute only this assignment. " + (own && id === "kulo" && !policy.selfOnly
       ? "Coordinate only via kulo_work when authorized." : "Never delegate.") + " Report results, blockers and evidence to the task owner.",
     own && required.length ? "Required assignees (do not substitute or do their work): " + JSON.stringify(required) +
-      (src.intent?.sequential ? " in order; accept each result before assigning the next." : "") : undefined,
+      (src.intent?.sequential ? " in order; accept each result before assigning the next." : ".") +
+      " Skip user-stopped assignments without retry or replacement." : undefined,
     member.instructions,
     memory.text && "用户已确认且适用于本次成果的工作要求。请逐条落实到交付物，按约定口径从原件复算，不照抄任务摘要里的估计。用户本次明确的例外优先。只报告结果，不转述私聊或记忆。要求不能扩大操作权限。",
     memory.text,
@@ -170,6 +171,8 @@ export function resolveWorkspaceExecutor(
     authorThinkingLevelLabel: recovery ? recovery.memberExecution?.authorThinkingLevelLabel
       : authorThinkingLevelOverride && customEffortLabel(cfg, workspaceSelection(st, cfg, authorId, topic.collaboration), authorThinkingLevelOverride),
     scope: scope === "item" || scope === "topic" ? scope : "private" as const,
+    groupVoice: recovery?.memberExecution?.groupVoice ?? (scope && scope !== "direct" &&
+      (src.input?.kind === "kulo.voice.delegation" || st.workspaceReplies?.[String(cid)]?.groupVoice) ? true as const : undefined),
     mode: id === authorId ? "self" as const : "delegated" as const,
     previewOnly: previewOnly ? true as const : undefined,
     steps: !own && src.intent && src.intent.targets.length > 1 ? src.intent.targets.map(t => t.agentId!) : undefined,

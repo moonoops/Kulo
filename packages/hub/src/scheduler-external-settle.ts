@@ -437,8 +437,10 @@ export async function startExternalWorkerRun(
     }
   }
   const attIds = [...new Set([...(input.attachmentIds ?? []), ...(!isResuming ? (t.inputAttachmentIds ?? []) : []), ...consumedAtts])];
-  let materialized;
+  let materialized: import("./prompts/external-agent.js").MaterializedExternalAttachment[];
   try {
+    const selected = t.executionRoute?.kind === "assignment" ? t.executionRoute.inputs : undefined;
+    if (selected?.length && isRemoteT(deps, t)) throw new WorkerModelError(409, "execution_input_unavailable", "无法隔离上游成果。");
     if (attIds.length && isRemoteT(deps, t)) {
       materialized = attIds.flatMap((id) => {
         const loaded = deps.uploads.getUpload(id);
@@ -449,7 +451,10 @@ export async function startExternalWorkerRun(
         })];
       });
     } else {
-      materialized = attIds.length && deps.materializeExternalAttachments ? await deps.materializeExternalAttachments(t, attIds, ctx) : [];
+      materialized = (attIds.length || selected?.length) && deps.materializeExternalAttachments ? await deps.materializeExternalAttachments(t, attIds, ctx) : [];
+      if (selected?.some(i => !materialized.some(f => f.id === i.ref && f.source?.task_id === i.taskId))) {
+        throw new WorkerModelError(409, "execution_input_unavailable", "上游成果无法完整读取，需要复核。");
+      }
     }
   } catch (err) {
     if (!(err instanceof WorkerModelError)) throw err;
@@ -470,12 +475,14 @@ export async function startExternalWorkerRun(
   if (collab?.reviewMaterialized?.length) {
     materialized = [...materialized, ...collab.reviewMaterialized];
   }
-  const [livingSummary, skillBundlePaths, enabledMcpTools, capFlags] = await Promise.all([
+  const [livingSummary, skillBundlePaths, selectedTools, capFlags] = await Promise.all([
     projectMemory ? deps.getLivingSummary?.({ topicId: t.originTopicId, projectId: projectMemory }, ctx).catch(() => undefined) : undefined,
     deps.getSkillBundlePaths?.(t, ctx).catch(() => undefined),
     deps.resolveEnabledMcpTools?.(t, ctx).catch(() => undefined),
     deps.getCapabilityFlags?.(t, ctx).catch(() => undefined),
   ]);
+  // A missing operation grant must never turn a fetch-only tool into a full one.
+  const enabledMcpTools = deps.getCapabilityFlags && !capFlags ? selectedTools?.filter(name => name !== "kulo_web") : selectedTools;
   const envDesc = deps.envManager.getEnvDescriptor(t.envId);
   const runReq = buildExternalAgentRunRequest(compact({
     ticket: t, runEpoch: input.runEpoch, runId, isResumingNativeSession: isResuming, followUpText: followUp,
@@ -484,7 +491,7 @@ export async function startExternalWorkerRun(
     memoryEnabled: Boolean(projectMemory && deps.isExternalMemoryEnabled?.()),
     memoryMode: t.memberExecution ? "none" : deps.getExternalMemoryMode ? (t.projectId ? deps.getExternalMemoryMode() : "none") : undefined,
     envCapabilities: envDesc?.capabilities,
-    livingSummary, skillBundlePaths, enabledMcpTools,
+    livingSummary, skillBundlePaths, enabledMcpTools, kuloWebFetchOnly: capFlags?.kuloWebFetchOnly,
     browserPoolEnabled: capFlags?.browserPoolEnabled,
     desktopEnabled: capFlags?.desktopEnabled,
     androidAvailable: capFlags?.androidAvailable,

@@ -40,7 +40,8 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
     const f = await openWatchTestHub();
     registerCleanup(f.close);
     const a = await f.hub.collaboration.saveAgent({ name: "Astra", instructions: "", memory: "" });
-    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id], adminId: "kulo" });
+    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id] });
+    const router = vi.spyOn(f.hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValue(JSON.stringify({ ids: ["kulo"] }));
     const content = "📩 后面没有再@你了。@Astra 和 @Astra";
     const selected = [{ id: a.id, name: a.name, start: content.lastIndexOf("@"), end: content.length }];
     const android = await f.pairAndroid();
@@ -68,6 +69,7 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
         if (topicId === group.id) expect(rows.at(-1).author.id).toBe(kind === "picked" ? a.id : "kulo");
       }
     }
+    expect(router.mock.calls.filter(([q]) => q.diagnosticPurpose === "group_routing")).toHaveLength(2);
   }, 20_000);
 
   it("honors a phone's forget request on the second reader, the next model request and pending shares", async () => {
@@ -242,7 +244,8 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
     const f = await openWatchTestHub();
     registerCleanup(f.close);
     const a = await f.hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: null });
-    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id], adminId: a.id });
+    const group = await f.hub.collaboration.saveTopic({ title: "Review", members: ["kulo", a.id] });
+    vi.spyOn(f.hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValue(JSON.stringify({ ids: [a.id] }));
     const command = async (body: object) => {
       const response = await f.request("/api/client/commands", "POST", body);
       expect(response.status, JSON.parse(response.data).code).toBe(200);

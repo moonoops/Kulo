@@ -11,6 +11,8 @@ import { KuloHttpError } from "../core/errors.js";
 import { compact, isRecord, readNonEmptyString } from "../core/validation.js";
 import { isNonPublicMcpUrl, textField } from "../mcp-presets.js";
 import { assertMediaTarget } from "../upload-access.js";
+import { KuloStateDoc } from "../state.js";
+import { voiceCallTargets } from "../workspace-system-agents.js";
 import { VoiceError } from "../voice-service.js";
 import { readStaticLiveVoicePreview } from "../voice-call-preview.js";
 import {
@@ -228,21 +230,31 @@ const router = createHubRouter<HubHttpRouteContext>([
       writeResponse(c.res, 200, { "content-type": audio.mimeType, "content-length": audio.bytes.length, "x-content-type-options": "nosniff", "cache-control": "no-store" }, audio.bytes);
     }
   }, { keys: ["text", "clientId", "preview"], err: () => new VoiceError(400, "invalid_voice_synthesis", "语音合成请求无效。") }],
+  ["GET", "/api/voice/targets", async (c) => {
+    const topicId = reqStr(qStr(c, "topicId"), c.err);
+    await assertMediaTarget(c.hub.harness, { topicId }, BACKGROUND_CONTEXT);
+    const st = await c.hub.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
+    return voiceCallTargets(st, st?.topics?.[topicId], c.hub.getSettingsView().blocks.presentation.value);
+  }],
   ["POST", "/api/voice/calls", async (c) => {
     const { disallowVideo } = assertTurnVoiceCallCreateAllowed(c.transportEvidence?.(c.req));
     const topicId = reqStr(c.body.topicId, c.err), projectId = optStr(c.body.projectId, c.err);
     const rawCodecs = c.body.audioCodecs;
     const audioCodecs = rawCodecs === undefined ? undefined : P.normalizeVoiceAudioCodecs(rawCodecs);
     if (rawCodecs !== undefined && !audioCodecs) throw c.err();
+    const revision = c.body.expectedWorkspaceRevision;
+    if (revision !== undefined && (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0)) throw c.err();
     await assertMediaTarget(c.hub.harness, { topicId, projectId }, BACKGROUND_CONTEXT);
     return jsonResponse(201, await c.hub.voiceCalls.create(compact({
       topicId, clientId: reqStr(c.body.clientId, c.err), webrtc: optBool(c.body.webrtc, c.err), video: optBool(c.body.video, c.err),
       disallowVideo: disallowVideo || undefined,
       commandId: reqStr(c.body.commandId, c.err), principalId: c.currentDevice(c.req, c.parsedUrl),
       resumeCallId: optStr(c.body.resumeCallId, c.err), callGroupId: optStr(c.body.callGroupId, c.err),
+      targetAgentId: optStr(c.body.targetAgentId, c.err), expectedWorkspaceRevision: revision,
       audioCodecs,
     })));
-  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc", "video", "resumeCallId", "callGroupId", "audioCodecs"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
+  }, { keys: ["topicId", "projectId", "clientId", "commandId", "webrtc", "video", "resumeCallId", "callGroupId", "audioCodecs",
+    "targetAgentId", "expectedWorkspaceRevision"], err: () => new VoiceError(400, "invalid_voice_call", "通话请求无效。") }],
   ["GET", "/api/voice/calls/:callId/transcript", async (c) => ({ callId: c.params.callId!, turns: await c.hub.getVoiceCallTranscript(qStr(c, "topicId")?.trim() || "root", c.params.callId!) })],
   ["DELETE", "/api/voice/calls/:callId", async (c) => {
     await c.hub.voiceCalls.end(c.params.callId!, c.currentDevice(c.req, c.parsedUrl));

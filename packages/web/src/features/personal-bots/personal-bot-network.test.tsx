@@ -139,13 +139,14 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   ];
   const { PersonalBotsModule } = await import("./personal-bots-settings");
   const { usePersonalBots } = await import("./use-personal-bots");
+  let bleState: Record<string, unknown> = { accountId: "muse", supported: true, state: "idle", hostName: "MyMac" };
   const calls = mockHttp({
     "GET /api/remote-agents/bots": () => ({ ingress: relay, bots: allBots }),
-    "GET /api/remote-agents/bots/muse/muse-ble-pair": () => ({ accountId: "muse", supported: true, state: "idle" }),
-    "POST /api/remote-agents/bots/muse/muse-ble-pair": () => ({
-      accountId: "muse", supported: true, state: "advertising", bleName: "MuseGadgetA1B2C3", nodeId: "gadget-a1b2c3",
+    "GET /api/remote-agents/bots/muse/muse-ble-pair": () => bleState,
+    "POST /api/remote-agents/bots/muse/muse-ble-pair": () => (bleState = {
+      accountId: "muse", supported: true, state: "advertising", bleName: "MG-B2C3", nodeId: "gadget-a1b2c3", hostName: "MyMac",
     }),
-    "DELETE /api/remote-agents/bots/muse/muse-ble-pair": () => ({ accountId: "muse", supported: true, state: "idle" }),
+    "DELETE /api/remote-agents/bots/muse/muse-ble-pair": () => (bleState = { accountId: "muse", supported: true, state: "idle", hostName: "MyMac" }),
     "PATCH /api/remote-agents/bots/muse": () => ({ ...allBots[0]!, hasMuseSdk: true, museSdkNodeId: "node-1", deliveryMode: "push_sdk" }),
     "GET /api/avatars/catalog": {},
   });
@@ -171,13 +172,18 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   expect(isHiddenInFold(find("手动导入配对凭据（pairing.json，备用）", "label"))).toBe(true);
   expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(true);
 
-  // Clicking "开始蓝牙配对" starts BLE advertising and shows MuseGadget device name & steps
+  // Clicking "开始蓝牙配对" starts BLE advertising and shows host name & short MG-XXXX device name
   await click("开始蓝牙配对");
-  expect(q('[role="dialog"]').textContent).toContain("MuseGadgetA1B2C3");
+  const advertisingText = q('[role="dialog"]').textContent ?? "";
+  expect(advertisingText).toContain("MG-B2C3");
+  expect(advertisingText).toContain("MyMac");
+  expect(advertisingText).not.toContain("仍未连上");
   await click("停止蓝牙配对");
 
   // Expanding Advanced exposes manual pairing.json fallback, optional session ID, and read-only MCP payload
+  // (and does NOT show the obsolete Bluetooth advertisement mode dropdown)
   await click(advanced);
+  expect(q('[role="dialog"]').textContent).not.toContain("蓝牙广播模式");
   expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el)).length).toBeGreaterThanOrEqual(1);
   expect(isHiddenInFold(find("手动导入配对凭据（pairing.json，备用）", "label"))).toBe(false);
   expect(isHiddenInFold(find("目标会话 ID（可选）", "label"))).toBe(false);
@@ -234,4 +240,52 @@ it("renders the 3 dynamic setup sections (receive, send, advanced) across Muse, 
   await click(advanced);
   expect(qa(".kulo-personal-bot-codebox", q('[role="dialog"]')).filter((el) => !isHiddenInFold(el))).toHaveLength(2);
   await click("完成");
+});
+
+it("shows Bluetooth permission prompt state with host name and delayed troubleshooting hint after 25s", async () => {
+  vi.useFakeTimers();
+  try {
+    let bleState: Record<string, unknown> = { accountId: "muse", supported: true, state: "idle", hostName: "StudioMini" };
+    const { PersonalBotsModule } = await import("./personal-bots-settings");
+    const { usePersonalBots } = await import("./use-personal-bots");
+    mockHttp({
+      "GET /api/remote-agents/bots": () => ({ ingress: relay, bots: [{ ...bot, mcpUrl: relay.publicBaseUrl + "/a/muse/mcp" }] }),
+      "GET /api/remote-agents/bots/muse/muse-ble-pair": () => bleState,
+      "POST /api/remote-agents/bots/muse/muse-ble-pair": () => (bleState = {
+        accountId: "muse", supported: true, state: "awaiting_permission", hostName: "StudioMini",
+      }),
+      "DELETE /api/remote-agents/bots/muse/muse-ble-pair": () => (bleState = {
+        accountId: "muse", supported: true, state: "idle", hostName: "StudioMini",
+      }),
+      "GET /api/avatars/catalog": {},
+    });
+    function Settings() {
+      return <PersonalBotsModule connected controller={usePersonalBots(true)} onOpenPersonalBot={vi.fn()} />;
+    }
+    await mount(<Settings />);
+    await click("管理 Muse");
+    await click("连接信息", '[role="menuitem"]');
+    await click("开始蓝牙配对");
+
+    let text = q('[role="dialog"]').textContent ?? "";
+    expect(text).toContain("等待蓝牙权限授权");
+    expect(text).toContain("StudioMini");
+
+    // Transition to advertising via polling
+    bleState = { accountId: "muse", supported: true, state: "advertising", bleName: "MG-9F1A", hostName: "StudioMini" };
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    text = q('[role="dialog"]').textContent ?? "";
+    expect(text).toContain("MG-9F1A");
+    expect(text).not.toContain("仍未连上");
+
+    // After 25 seconds still advertising, restrained troubleshooting hint appears
+    await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+    text = q('[role="dialog"]').textContent ?? "";
+    expect(text).toContain("仍未连上");
+    expect(text).toContain("StudioMini");
+
+    await click("停止蓝牙配对");
+  } finally {
+    vi.useRealTimers();
+  }
 });

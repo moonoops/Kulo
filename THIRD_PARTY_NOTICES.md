@@ -1,8 +1,10 @@
 # Third-party notices
 
-Kulo's original code is licensed under the GNU Affero General Public License,
-version 3 only (`AGPL-3.0-only`); see [LICENSE](LICENSE). Third-party code,
-documentation, runtimes, models, and services retain their own copyrights,
+Kulo's core original code is licensed under the GNU Affero General Public License,
+version 3 only (`AGPL-3.0-only`); see [LICENSE](LICENSE). Standalone edge service
+packages (`packages/edge-core`, `packages/p2p-signal`, `packages/push-relay`, and
+`packages/bridge-relay`) are independently licensed under `Apache-2.0`. Third-party
+code, documentation, runtimes, models, and services retain their own copyrights,
 licenses, and terms. Kulo's license does not replace those terms or grant rights
 to third-party services, accounts, or trademarks.
 

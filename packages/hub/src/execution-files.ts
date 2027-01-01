@@ -95,6 +95,7 @@ catch (e) { process.exit(e.code === 'EEXIST' ? 17 : 18); }`;
 export async function writeExecutionFile(i: {
   env: ExecutionEnv; root: string; target: string; size: number; hash: string;
   chunks: AsyncIterable<Uint8Array>; overwrite?: boolean; assertActive: () => Promise<void>; context: Context;
+  assertScratchCleanup?: (context: Context) => Promise<void>;
 }) {
   const { env, context: ctx, assertActive } = i;
   const check = (p: string, cp?: boolean) => checkedExecutionPath(env, i.root, p, ctx, { createParents: cp, assertActive });
@@ -146,9 +147,13 @@ export async function writeExecutionFile(i: {
     return { path: target, reused: false };
   } finally {
     if (created && !committed) {
-      await assertActive();
-      await checkedExecutionPath(env, i.root, tmp, withoutAbortSignal(ctx), { assertActive });
-      getOrThrow(await env.remove(tmp, { force: true }, withoutAbortSignal(ctx)));
+      // Revocation must stop all transfers, but cannot leave the already-written
+      // prefix behind. Only remove this call's private temp file, after checking
+      // the same root and all path components again without following symlinks.
+      const cleanup = withoutAbortSignal(ctx);
+      const assertScope = i.assertScratchCleanup;
+      await checkedExecutionPath(env, i.root, tmp, cleanup, { assertActive: assertScope ? () => assertScope(cleanup) : assertActive });
+      getOrThrow(await env.remove(tmp, { force: true }, cleanup));
     }
   }
 }

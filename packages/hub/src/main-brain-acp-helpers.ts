@@ -16,6 +16,8 @@ import { syncNativeInputs } from "./native-input-cards.js";
 import type { KuloUiCards } from "./ui-cards.js";
 import { endExternal, type ExternalHandoff, type ExternalRecall } from "./conversation-links.js";
 import { replayBlocked, type RecoveryTurn } from "./main-brain-recovery.js";
+import { externalChatTools } from "./workspace-context.js";
+import { webFetchOnly } from "./execution-capabilities.js";
 
 export interface MainBrainEnqueueInput {
   hasReply?: boolean;
@@ -67,9 +69,9 @@ export type MainBrainToolScope = Pick<
 export interface MainBrainAuthorizedTurn {
   androidCalls?: AndroidCalls;
   output?: McpOutputTurn;
-  batchForeground?: boolean; enabledTools?: readonly string[]; supportsImages?: boolean;
+  batchForeground?: boolean; enabledTools?: readonly string[]; kuloWebFetchOnly?: true; supportsImages?: boolean;
   scopedTools?: string[];
-  markBackgroundDispatch?: (ticketId?: string) => void;
+  markBackgroundDispatch?: (ticketId?: string, announced?: boolean) => void;
   markAssetPublished?: () => void;
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
   conversationId: number; topicId: string; inputEntryIds: number[]; envId: string; source?: ChatMessageSource; sourceDeviceId?: string;
@@ -104,9 +106,10 @@ export interface ActiveTurn extends RecoveryTurn {
   recall?: ExternalRecall;
   handoffs?: ExternalHandoff[];
   dispatchOnly?: boolean;
+  announcedInput?: number;
   voiceReply?: MainBrainEnqueueInput["voiceReply"];
   androidCalls?: AndroidCalls;
-  workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[];
+  workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[]; kuloWebFetchOnly?: true;
   output?: McpOutputTurn;
   workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;
   turnId: string; turnToken: string; topicId: string; envId: string;
@@ -118,6 +121,18 @@ export interface ActiveTurn extends RecoveryTurn {
   preLaunchSteers: QueuedTurn[]; steerChain: Promise<void>; deferredSteers: QueuedTurn[];
   doneResolvers: Array<() => void>; cancelSnapshot?: P.ExternalAgentRun; cancelling?: Promise<void>;
   wakePoll?: () => void; finished: Promise<void>; resolveFinished: () => void;
+}
+
+export function mainBrainToolSurface(resolve: MainBrainSettingsSlice["resolveEnabledMcpTools"], client: P.ExternalClientConnection,
+  posture: P.MainBrainPosture, caps: readonly string[] | undefined, scoped: boolean, hasProjects: boolean,
+  topic?: Parameters<typeof externalChatTools>[3], speaker?: string) {
+  const { envId, kind, capabilityHints } = client;
+  const surface = resolve?.({ envId, kind, posture, capabilityHints, scoped })
+    .filter(t => (P.MAIN_BRAIN_MCP_TOOL_NAMES as readonly string[]).includes(t));
+  const enabledMcpTools = externalChatTools(surface ?? P.MAIN_BRAIN_MCP_TOOL_NAMES, scoped, hasProjects, topic, speaker);
+  const kuloWebFetchOnly = enabledMcpTools.includes("kulo_web")
+    ? webFetchOnly(kind, capabilityHints, caps, scoped ? "member" : "main") : undefined;
+  return { enabledMcpTools, kuloWebFetchOnly };
 }
 
 export function canReuseMainBrainSession(

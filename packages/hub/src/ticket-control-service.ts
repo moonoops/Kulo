@@ -7,6 +7,7 @@ import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
 import * as AR from "./agent-routing.js";
+import { chatWorkForTicket } from "./chat-work.js";
 import { chatRoutingData, KuloUserEntry } from "./chat-submissions.js";
 import { memberFileBoundary } from "./member-preview.js";
 import { workspaceDispatchPolicy } from "./workspace-assignment.js";
@@ -84,7 +85,7 @@ type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
 export type StopTicketOrigin =
   | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
   | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
-  | { conversationId?: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string };
+  | { client?: { chatWork?: P.ChatWork }; conversationId?: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string };
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
@@ -295,7 +296,7 @@ export class TicketControlService {
           const expWaitId = p.expectedWaitingRequestId ?? t.waiting?.requestId;
           if (!expWaitId) fail(409, "ticket_authority_changed", "任务缺少有效等待确认请求标识，旧停止指令已失效。");
           const expCardId = p.expectedWaitingCardId ?? t.waiting?.cardId;
-          const directOrigin: StopTicketOrigin = compact({
+          const directOrigin: StopTicketOrigin = compact({ client: {},
             expectedControl: p.expectedControl, expectedWaitingRequestId: expWaitId, expectedWaitingCardId: expCardId,
           });
           return this.#stopTicket(p.ticketId, stopReason, ctx, cleanCmdId, directOrigin, intent, prior);
@@ -514,7 +515,9 @@ export class TicketControlService {
           entry && KuloUserEntry.is(entry) && !entry.data.workspaceAnswer && originConvId === live.originConversationId &&
           entry.conversationId === originConvId && !chatRoutingData(entry).requestId?.startsWith("kulo:")
             ? chatRoutingData(entry).text : undefined;
-        retiring = await amendExecution(tx, st, live, correction && this.#redact(correction));
+        const source = entry && KuloUserEntry.is(entry) && live.memberExecution?.scope !== "private"
+          ? entry.data.workspaceSourceEntryId ?? entry.data.workspaceReceivedId ?? +entry.id : undefined;
+        retiring = await amendExecution(tx, st, live, correction && this.#redact(correction), typeof source === "number" ? source : undefined);
       }
       if (freeText && !reviewRequestId && live.status === "ready") live.requestedReplyEpoch = live.runEpoch + 1;
       if (replyTo) await tx.appendEntry(workerConv.id, userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, { createdAt: Date.now() }, replyTo));
@@ -608,6 +611,9 @@ export class TicketControlService {
         if (!pending) d.runtimeGates.resumeIfNotRecovering();
         this.#resumeWorkspace(ticket);
       },
+      reconcileStoppedOwner: id => {
+        void d.projects.reconcileCancellations(BG, id).catch(e => console.error(`[KuloOwnerCleanup:${id}]`, e));
+      },
       broadcastTickets: (c) => d.runtimeGates.broadcastTickets(c),
     };
   }
@@ -631,10 +637,18 @@ export class TicketControlService {
       fail(409, "automatic_stop_denied", "后台巡检和回报不能代替用户停止任务。请纠偏，或让 Worker 汇报实际阻塞与所需权限。");
     }
     const expectedControl = origin?.expectedControl;
+    const client = origin && "client" in origin ? origin.client : undefined;
     const expectedWaitingReqId = origin?.expectedWaitingRequestId;
     const expectedWaitingCardId = origin?.expectedWaitingCardId;
     const authorizeStopInTx = async (tx: Tx, live: Readonly<P.TicketRecord>, ignoreRunEpoch = false) => {
       await assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, ignoreRunEpoch ? { ignoreRunEpoch: true } : undefined);
+      if (client?.chatWork && prior?.phase !== "admitted") {
+        await assertTicketOperationInTx(tx, live, undefined, expectedControl);
+        const work = chatWorkForTicket(await tx.doc(S.KuloStateDoc), live);
+        if (!work || work.stopBlocked || live.memberExecution?.scope === "private" || !DR.sameDeliveryValue(work, client.chatWork)) {
+          fail(409, "ticket_authority_changed", "本次工作已结束或发生变化，请查看最新状态。");
+        }
+      }
       if (!ignoreRunEpoch && expectedWaitingReqId !== undefined && (live.status !== "waiting" || !live.waiting?.requestId || live.waiting.requestId !== expectedWaitingReqId)) {
         fail(409, "ticket_authority_changed", "任务等待确认请求已变更，旧停止指令已失效。");
       }
@@ -684,7 +698,7 @@ export class TicketControlService {
       await d.actionConfirmations.settlePendingForTicket(ticketId, "任务已停止", undefined, ctx);
       return this.#card(t);
     }
-    let epoch: number, previousEpoch: number, activeTaskId: number | undefined, priorWaitingCardId = t.waiting?.cardId;
+    let stoppedOwnerId: string | undefined, epoch: number, previousEpoch: number, activeTaskId: number | undefined, priorWaitingCardId = t.waiting?.cardId;
     if (prior?.phase === "admitted") {
       if (callerConvId !== undefined || expectedControl) {
         await d.harness.commit(async (tx) => {
@@ -692,6 +706,8 @@ export class TicketControlService {
           if (cur) await authorizeStopInTx(tx, cur, true);
         }, ctx);
       }
+      if (typeof prior.continuation.stoppedOwnerId === "string") stoppedOwnerId = prior.continuation.stoppedOwnerId;
+      if (typeof prior.continuation.priorWaitingCardId === "string") priorWaitingCardId = prior.continuation.priorWaitingCardId;
       epoch = Number(prior.continuation.epoch);
       previousEpoch = Number(prior.continuation.previousEpoch ?? t.runEpoch);
       activeTaskId = typeof prior.continuation.taskId === "number" ? prior.continuation.taskId : undefined;
@@ -709,15 +725,16 @@ export class TicketControlService {
       }, ctx);
     } else {
       const admitted = await d.harness.commit(
-        (tx) => TS.admitTicketStopInTx(tx, { ticketId, reason, commandId, intent, deleteSchedule, authorizeInTx: authorizeStopInTx }),
+        (tx) => TS.admitTicketStopInTx(tx, { ticketId, reason, commandId, intent, deleteSchedule,
+          userStopWake: client ? this.finalizeTicketStopDeps().memberWake : undefined, authorizeInTx: authorizeStopInTx }),
         ctx,
       );
-      ({ epoch, previousEpoch, activeTaskId } = admitted);
+      ({ epoch, previousEpoch, activeTaskId, stoppedOwnerId } = admitted);
       priorWaitingCardId = admitted.priorWaitingCardId ?? priorWaitingCardId;
     }
     const card = await TS.finalizeTicketStop(
       this.finalizeTicketStopDeps(),
-      { ...compact({ ticketId, epoch, previousEpoch, ticket: t, activeTaskId, priorWaitingCardId, intent }), snapshot: snap, reason },
+      { ...compact({ ticketId, epoch, previousEpoch, ticket: t, activeTaskId, priorWaitingCardId, intent, stoppedOwnerId }), snapshot: snap, reason },
       ctx,
     );
     const stopped = S.ownRecordValue((await this.#snap(ctx))?.tickets, ticketId);

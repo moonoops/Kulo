@@ -1,6 +1,6 @@
 import type { KuloLanguage, TicketRecord, VerificationVerdict } from "@kulo/protocol";
 import { chatAttachmentPolicy } from "./attachment-request.js";
-import { currentAssignments, executionBindingValid, executionRouteCurrent } from "./execution-wait-guard.js";
+import { assignmentWork, executionBindingValid, executionRouteCurrent } from "./execution-wait-guard.js";
 import type { KuloDurableState } from "./state.js";
 import { hasPendingWorkspaceApply, stagedInfoOf } from "./ticket-card-view.js";
 import { isStagedDraft } from "./ticket-handoff.js";
@@ -26,9 +26,11 @@ export type ExecutionBrief = {
   project: "none" | "staged" | "held" | "applied" | "unknown";
   externalActions: boolean;
   membersAccepted: boolean;
+  userStoppedMembers?: string[];
   withholdAttachments: boolean;
   unavailable: string[];
   published: string[];
+  memberDeliveries?: { member: string; messageId?: number; files: number; state: "published" | "pending" | "unavailable" }[];
 };
 
 export function projectDelivery(t: Ticket): ExecutionBrief["project"] {
@@ -93,12 +95,14 @@ export function ownExecutionBrief(st: State, t: Ticket, input: {
   const verification = accepted ? "accepted" : !receipt && t.verification ? "outdated"
     : receipt && receipt.verdict !== "accepted" ? receipt.verdict : "unavailable";
   const requestedHold = (s?: string) => !!s && chatAttachmentPolicy(s) === "withheld";
+  const { remaining, stopped } = assignmentWork(st, t);
   return {
     language: input.language, runEpoch: t.runEpoch, revision: route.revision, executor: input.redact(t.memberExecution!.name || t.role),
     request: input.request, amendment: input.amendment, verification, project, gaps: [...gaps],
     originalsVerified: accepted && !!report?.attachments?.length,
     externalActions: !!t.outwardActions?.some(a => a.runEpoch === t.runEpoch),
-    membersAccepted: input.membersCurrent && currentAssignments(st, t).length > 0,
+    membersAccepted: input.membersCurrent && remaining.length > 0,
+    ...(stopped.length && { userStoppedMembers: stopped.map(c => input.redact(c.memberExecution!.name || c.role)) }),
     withholdAttachments: !!(t.memberExecution?.previewOnly || requestedHold(input.request) || requestedHold(input.amendment)
       || t.wakePending || t.cleanupPending || ext?.pendingPermissions?.length || ext?.pendingClarifications?.length
       || ext?.uncertainReason || ext?.readOnlyViolation || report?.readOnlyViolation || !input.membersCurrent),

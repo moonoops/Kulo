@@ -5,7 +5,7 @@
  */
 
 export const KULO_DISPATCH_DESCRIPTION =
-  "Use {} for your own execution. The original request and authorized attachments carry over. Add only needed context, preserve assignments and limits. Omit schedule fields to run now. Use project_id for authorized directories, omit for scratch. Use target_scope when ungrouped and execution_domain='android' for phones. Reuse command_id on retry. Keep ticket_id for follow-up.";
+  "Use {} for your own execution. The original request and authorized attachments carry over. Add only needed context, preserve assignments and limits. Omit schedule fields to run now. Use project_id for authorized directories, omit for scratch. Use target_scope when ungrouped and execution_domain='android' for phones. Reuse command_id on retry. For long work, optional notice announces your plan once.";
 
 export const KULO_DISPATCH_GOAL_DESCRIPTION =
   "Task for a trigger without a chat request. Omit for chat.";

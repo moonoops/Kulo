@@ -13,6 +13,7 @@ import {
 import {
   createPiNativeMediaPatchSession, hasPiNativeRpcMediaSupport,
 } from "./pi-native-media-patch.js";
+import { preparePiMcpResults } from "./pi-mcp-results.js";
 
 const { arr, asObj, asStr, defined, trim } = R;
 
@@ -165,7 +166,7 @@ export function buildPiLaunchArgs(opts: {
   }
 
   if (opts.noLocalClient) {
-    // Isolated main brain: strip built-in fs/shell tools and third-party extensions; load ONLY builtin:mcp.
+    // No built-in fs/shell or discovered extensions. Only builtin:mcp and Kulo's explicit per-run modules.
     args.push(
       "--no-builtin-tools",
       "--no-extensions",
@@ -345,6 +346,7 @@ export async function connectPi(
       })
     : undefined;
 
+  const mcpResults = probe ? undefined : preparePiMcpResults(ctx, runDir.agentDir);
   const args = buildPiLaunchArgs({
     probe,
     noLocalClient: Boolean(ctx.noLocalClient),
@@ -357,7 +359,10 @@ export async function connectPi(
     modelRef: requestedModel,
     thinkingLevel: requestedThinking,
     extraArgs: ctx.extraArgs,
-    extraExtensionPaths: mediaPatch ? [mediaPatch.extensionPath] : undefined,
+    extraExtensionPaths: [
+      ...(mediaPatch ? [mediaPatch.extensionPath] : []),
+      ...(mcpResults ? [mcpResults.extensionPath] : []),
+    ],
   });
 
   const pending = new Map<string, PendingRpc>();
@@ -367,6 +372,9 @@ export async function connectPi(
   let stdoutBuf = "";
   let stderrTail = "";
   let pipe: R.ExternalAgentPipe | undefined;
+  let loadingMcp = Boolean(mcpResults);
+  const mcpLoadFailed = () => loadingMcp &&
+    stderrTail.includes(`Failed to load extension "${mcpResults?.extensionPath}"`);
 
   const st = {
     sid: ctx.sessionId,
@@ -648,6 +656,7 @@ export async function connectPi(
       env: {
         ...(ctx.warmEnv ?? {}),
         ...(mediaPatch?.env ?? {}),
+        ...mcpResults?.env,
         PI_CODING_AGENT_DIR: runDir.agentDir,
         PI_OFFLINE: "1",
         PI_SKIP_VERSION_CHECK: "1",
@@ -660,12 +669,13 @@ export async function connectPi(
         const txt = Buffer.from(d).toString("utf8");
         stderrTail = (stderrTail + txt).slice(-4000);
         // Pi prints an informational warning to stderr when no models are configured yet; avoid spamming probe noise.
-        if (!probe && !/^Warning: No models available/i.test(txt.trim())) {
+        if (!probe && !mcpLoadFailed() && !/^Warning: No models available/i.test(txt.trim())) {
           ctx.event("error", txt);
         }
       },
     });
     ctx.registerCleanup?.(async () => {
+      loadingMcp = false;
       if (pipe) await R.cleanupPipe(pipe).catch(() => false);
       runDir.cleanup();
       return true;
@@ -675,6 +685,7 @@ export async function connectPi(
       const tail = stderrTail.trim();
       const exitMsg = tail || `Pi exited with code ${code}`;
       rejectAllPending(new Error(exitMsg));
+      if (mcpLoadFailed()) return; // get_state will fail before any prompt was written.
       if (!probe && !st.settled) {
         const diag = diagnosePiFailure(exitMsg, ctx.modelId)?.message ?? exitMsg;
         const [outcome, err] = R.resolveCancelOutcome(
@@ -695,6 +706,8 @@ export async function connectPi(
 
     const getState = async () => asObj((await sendCommand({ type: "get_state" })).data);
     const state = await getState();
+    loadingMcp = false;
+    mcpResults?.activate();
     if (mediaPatch && hasPiNativeRpcMediaSupport(state)) mediaPatch.disable();
     const activeModel = asObj(state.model);
     if (typeof activeModel.contextWindow === "number" && activeModel.contextWindow > 0) {
@@ -788,8 +801,14 @@ export async function connectPi(
     };
   } catch (err) {
     driver.close();
-    if (pipe) await R.cleanupPipe(pipe).catch(() => {});
+    const cleaned = pipe && await R.cleanupPipe(pipe).catch(() => false);
     runDir.cleanup();
+    // Pi exits on a missing or broken explicit -e module. Only its own
+    // startup diagnostic permits a second launch, with the module disabled.
+    if (cleaned && mcpResults && mcpLoadFailed() && !st.sawOut && !st.settled && !st.cancelReq && !st.aborted) {
+      mcpResults.downgrade();
+      return connectPi(ctx, probe, opts);
+    }
     const diagnosed = diagnosePiFailure(err, ctx.modelId);
     if (diagnosed) throw diagnosed;
     throw err;

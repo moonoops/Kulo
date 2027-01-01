@@ -11,6 +11,7 @@ import {
   CUSTOMIZATION_TOOL_DESCRIPTION, WEB_CUSTOMIZATION_ACTIONS, isBrowserBatchReadAction,
   type ExternalAgentMcpToolName, type KuloMcpImageBlock, type MainBrainMcpToolName,
 } from "@kulo/protocol";
+import { type McpDelivery, supportsLargeMcpReply } from "./mcp-delivery.js";
 import { fitToolReply } from "./mcp-result.js";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj, RunawayTrajectory } from "./external-agent-rpc.js";
 import { endpointInputCorrection, localInputCorrection, memoryScopeField, type InputCorrection } from "./main-brain-input-corrections.js";
@@ -47,6 +48,9 @@ function hasForbiddenKeys(v: unknown): boolean {
 
 export interface LoopbackMcpServer<N extends string = string> {
   server: { name: N; url: string; headers: Array<{ name: string; value: string }> };
+  readonly delivery?: McpDelivery;
+  readonly enabledTools: readonly string[];
+  validCall(name: string, args: unknown): boolean;
   queueRunawayReminder(message: string): void;
   callGuide(): string;
   localCorrection(name: string, args: unknown): boolean;
@@ -60,6 +64,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
   serverName: N; label: string; instructions: string; tools: readonly McpToolDef[];
   contracts: ToolContracts;
   coordinating?: boolean;
+  delivery?: McpDelivery;
   acceptsImages?: () => boolean;
   denied?: (name: string, args: Record<string, unknown>) => boolean;
   validationSchema?: (name: string) => SchemaField | undefined;
@@ -71,7 +76,10 @@ async function startLoopbackMcp<N extends string>(cfg: {
   redact?: (text: string) => string; requestTimeoutMs: number;
 }): Promise<LoopbackMcpServer<N>> {
   const bearer = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
+  const { delivery } = cfg;
   const allowed = new Map(cfg.tools.map(t => [t.name, t]));
+  const validCall = (name: string, args: unknown) => !closed && allowed.has(name) && ordinaryArguments(args)
+    && !cfg.denied?.(name, args) && cfg.validateArgs(name, cfg.normalizeArgs?.(name, args) ?? args);
   const scoped = cfg.tools.map(tool => ({ ...tool, inputSchema: cfg.validationSchema?.(tool.name) ?? tool.inputSchema }));
   const instructions = [cfg.instructions, mcpCallGuide(cfg.serverName, scoped, cfg.contracts, allowed)].filter(Boolean).join("\n");
   const corrections = new Map<string, { code: string; count: number }>();
@@ -115,7 +123,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (req.headers.host !== host || req.url !== "/mcp" || badOrigin || badFetchSite) return send(res, 403);
     if (!safeTokenEqual(req.headers.authorization, bearer)) return send(res, 401);
     const session = req.headers["mcp-session-id"];
-    if (hasAndroid && session !== undefined && (typeof session !== "string" || !sessions.has(session))) return send(res, 404);
+    if ((hasAndroid || delivery) && session !== undefined && (typeof session !== "string" || !sessions.has(session))) return send(res, 404);
     if (req.method === "HEAD") return send(res, 200);
     if (req.method === "OPTIONS") {
       res.setHeader("Allow", "HEAD, OPTIONS, POST, DELETE");
@@ -173,7 +181,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
       if (hasAndroid || isMcpTextBudget(declared)) {
         if (sessions.size >= 64) return send(res, 429);
         const issued = randomBytes(32).toString("hex");
-        sessions.set(issued, mcpTextBudget(isMcpTextBudget(declared) ? declared : undefined));
+        sessions.set(issued, isMcpTextBudget(declared) ? mcpTextBudget(declared) : delivery ? MCP_TEXT_MAX_BYTES : mcpTextBudget());
         res.setHeader("Mcp-Session-Id", issued);
         anonymous = sessions.size === 1 ? issued : undefined;
         usedAnonymously = false;
@@ -186,16 +194,31 @@ async function startLoopbackMcp<N extends string>(cfg: {
       });
     }
     if (msg.method === "ping") return reply({});
-    if (msg.method === "tools/list") return reply({ tools: cfg.tools });
+    if (msg.method === "tools/list") {
+      const tools = delivery?.client === "claude-code" && delivery.enhanced
+        ? cfg.tools.map(t => supportsLargeMcpReply(t.name) ? { ...t, _meta: { "anthropic/maxResultSizeChars": MCP_TEXT_MAX_BYTES } } : t)
+        : cfg.tools;
+      return reply({ tools });
+    }
     if (msg.method !== "tools/call") return fail(-32601, "Method not found");
     const params = msg.params;
     if (!isObj(params) || typeof params.name !== "string" || !allowed.has(params.name)) {
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
     const name = params.name;
-    const inlineTextBytes = mcpTextBudget(typeof session === "string" ? sessions.get(session) : undefined);
-    const replyTool = (body: Parameters<typeof fitToolReply>[0]) => reply(fitToolReply(body, inlineTextBytes));
     const rawArgs = params.arguments === undefined ? {} : params.arguments;
+    const claim = delivery?.agyHook?.claim(name, rawArgs);
+    // A negotiated smaller ceiling also applies when the only client omits
+    // its session header. A missing ambiguous session never inherits a larger cap.
+    const negotiated = typeof session === "string" ? sessions.get(session)
+      : delivery && sessions.size ? (anonymous ? sessions.get(anonymous) : mcpTextBudget()) : undefined;
+    const inlineTextBytes = delivery?.budget(negotiated, claim, name, !!nativeReminder) ?? mcpTextBudget(negotiated);
+    const replyTool = (body: Parameters<typeof fitToolReply>[0], failed = false) => {
+      if (closed) return send(res, 503);
+      return reply(delivery && isObj(rawArgs)
+        ? delivery.finish(name, rawArgs, claim, body, inlineTextBytes, failed)
+        : fitToolReply(body, inlineTextBytes));
+    };
     const args = cfg.normalizeArgs ? cfg.normalizeArgs(name, rawArgs) : rawArgs;
     if (isObj(args) && cfg.denied?.(name, args)) {
       return replyTool({ isError: true, structuredContent: { code: "unavailable_action", tool: name, side_effect: false },
@@ -264,13 +287,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
           ...(queued ? [queued] : []),
           ...(reminder ? [guardBlock(reminder)] : []),
         ],
-      });
+      }, failed);
     };
+    const release = delivery?.reserve(inlineTextBytes);
     try {
       const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
       const rpc = digest([typeof id, id]);
       const callId = id == null ? undefined : name === "kulo_android" ? androidMcpCallId(digest([session ?? anonymous, rpc]), rpc) : rpc;
-      const room = inlineTextBytes - (queued ? Buffer.byteLength(queued.text) : 0);
+      const room = inlineTextBytes - (queued ? Buffer.byteLength(queued.text) + (delivery ? 1 : 0) : 0);
       const rawResult = await cfg.invoke(name, args, callId, room > 0 ? room : inlineTextBytes);
       const multimodal = isKuloMcpMultimodalResult(rawResult) ? rawResult : undefined;
       let result = multimodal ? multimodal.data : rawResult;
@@ -285,7 +309,10 @@ async function startLoopbackMcp<N extends string>(cfg: {
       }
       let serialized = JSON.stringify(result);
       if (serialized === undefined) throw new Error("Result unavailable. Verify state before acting.");
-      if (Buffer.byteLength(serialized) > MCP_TEXT_MAX_BYTES) {
+      // Keep source offsets until the final, post-redaction page fit. Other
+      // oversized values can be side-effect receipts and must never be retried.
+      const page = isObj(result) && (result.contentProvided === true || result.transcriptProvided === true) && typeof result.text === "string";
+      if (!page && Buffer.byteLength(serialized) > MCP_TEXT_MAX_BYTES) {
         const receipt = mcpReceipt(result);
         if (!receipt) throw new Error("Result too large. Verify state. Do not repeat the operation.");
         serialized = JSON.stringify(receipt);
@@ -295,7 +322,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
     } catch (e) {
       const msg = redact(errMsg(e, `${cfg.label} tool failed`)).slice(0, 2000);
       respond(msg, msg, true, true);
-    }
+    } finally { release?.(); }
   });
 
   server.requestTimeout = cfg.requestTimeoutMs;
@@ -311,16 +338,16 @@ async function startLoopbackMcp<N extends string>(cfg: {
   server.once("close", () => { ACTIVE_LOOPBACK_MCP_PORTS.delete(port); });
   return {
     server: { name: cfg.serverName, url: `http://127.0.0.1:${port}/mcp`, headers: [{ name: "Authorization", value: bearer.toString() }] },
+    delivery, enabledTools: [...allowed.keys()], validCall,
     callGuide: () => mcpCallGuide(cfg.serverName, scoped, cfg.contracts),
     // Only the task-specific loopback can attest to this capability. The
     // Hub checks the owner, assignment, epoch and any required approvals again.
     grantedTaskCall: (name, args) => {
-      if (closed || cfg.serverName !== TASK_MCP_SERVER_NAME ||
-          !allowed.has(name) || !ordinaryArguments(args) || cfg.denied?.(name, args) ||
-          !cfg.validateArgs(name, cfg.normalizeArgs?.(name, args) ?? args)) return false;
+      if (cfg.serverName !== TASK_MCP_SERVER_NAME || !isObj(args) || !validCall(name, args)) return false;
       if (name === "kulo_artifact") return args.action === "preview";
       if (!cfg.coordinating || !allowed.has("kulo_work")) return false;
-      if (name === "kulo_work" || name === "kulo_task_context" || name === "kulo_context") return true;
+      if (name === "kulo_work") return args.notice === undefined || args.action === "status" || args.action === "inspect";
+      if (name === "kulo_task_context" || name === "kulo_context") return true;
       if (name === "kulo_skill") return args.action === "read" || args.action === "list";
       return name === "kulo_task_report" && !args.files && !args.proposed_facts;
     },
@@ -337,6 +364,7 @@ async function startLoopbackMcp<N extends string>(cfg: {
     close: () => {
       if (!closing) {
         closed = true;
+        delivery?.close();
         nativeReminder = undefined;
         ACTIVE_LOOPBACK_MCP_PORTS.delete(port);
         closing = closeServer(server);
@@ -365,6 +393,12 @@ const makeSkillTool = (actions: readonly string[]) => T("kulo_skill", "list(), r
   ...(actions.includes("import") ? { source: S(2048), audiences: A(E(["settings", "chat", "worker"]), 3) } : {}),
 }, ["action"]), false);
 
+const fetchOnlyTool = <N extends string>(tool: McpToolDef<N>, restrict?: boolean): McpToolDef<N> =>
+  !restrict || tool.name !== "kulo_web" ? tool : {
+    ...tool, description: "Fetch an HTTP(S) URL. Use native search for queries.",
+    inputSchema: O({ action: E(["fetch"]), url: S(4096) }, ["action", "url"]),
+  };
+
 const makeWebTool = () => T("kulo_web", "search(query) or fetch(url) over HTTP(S).", O({
   action: E(["search", "fetch"]), query: S(1000), url: S(4096), max_results: I(1, 10),
   include_domains: A(S(256), 20), exclude_domains: A(S(256), 20), time_range: E(["day", "week", "month", "year"]),
@@ -381,6 +415,8 @@ export interface ExternalAgentMcpScope {
 }
 export interface ExternalAgentMcpInvocation extends ExternalAgentMcpScope { callId?: string; inlineTextBytes?: number; name: string; args: Record<string, unknown> }
 export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
+  delivery?: McpDelivery;
+  kuloWebFetchOnly?: boolean;
   readOnly?: boolean;
   taskTools?: boolean;
   acceptsImages?: () => boolean;
@@ -397,8 +433,8 @@ const serviceTool = T("kulo_service", "Request a scoped service in the original 
 // Keep wire names recognizable for older nodes, without offering a callable
 // schema even if a stale run still asks to enable these tools.
 const retired = <N extends ExternalAgentMcpToolName>(name: N) => ["retired", T(name, "Retired tool.", O({}), true)] as const;
-const outputReadTool = T("kulo_tool_output_read", "One archive_id or tool_call_id, never a path.", O({
-  archive_id: S(512), tool_call_id: S(512), start_line: I(1, Number.MAX_SAFE_INTEGER), end_line: I(1, Number.MAX_SAFE_INTEGER), max_bytes: I(1, 65536),
+const outputReadTool = T("kulo_tool_output_read", "archive_id or tool_call_id, never a path. Omit max_bytes/end_line. Resume at start_line=next_line.", O({
+  archive_id: S(512), tool_call_id: S(512), start_line: I(1, Number.MAX_SAFE_INTEGER), end_line: I(1, Number.MAX_SAFE_INTEGER), max_bytes: I(1, MCP_TEXT_MAX_BYTES),
 }), true);
 const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
   kulo_artifact: ["execution", T("kulo_artifact", ARTIFACT_PREVIEW_DESCRIPTION, O({
@@ -408,21 +444,22 @@ const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpTo
   kulo_context_recall: ["execution", T("kulo_context_recall", "Recall authorized context for this assignment.", O({
     query: S(1024),
   }, ["query"]), true)],
-  kulo_context: ["execution", T("kulo_context", "Read authorized context. recall(query), own history_search(query) or history_read(ref,offset?,limit?).", O({
-    action: E(["recall", "history_search", "history_read"]), query: S(1024), ref: S(128), offset: I(0, Number.MAX_SAFE_INTEGER), limit: I(1, 6000),
+  kulo_context: ["execution", T("kulo_context", "Read authorized context. recall(query), own history_search(query) or history_read(ref,offset?,limit?). Omit limit for a full page. Continue at nextOffset.", O({
+    action: E(["recall", "history_search", "history_read"]), query: S(1024), ref: S(128), offset: I(0, Number.MAX_SAFE_INTEGER), limit: I(1, MCP_TEXT_MAX_BYTES),
   }, ["action"]), true)],
-  kulo_work: ["execution", T("kulo_work", "Coordinate this task. delegate(member_id,goal), inspect(task_id), accept/revise(task_id,feedback). End turn on waiting=true.", O({
-    action: E(["members", "delegate", "status", "inspect", "accept", "revise", "wait"]),
-    task_id: S(160), member_id: S(200), goal: S(16000), scope: S(4000), acceptance: S(4000),
-    context_summary: S(16_000), attachments: A(S(200)), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64), feedback: S(4000),
-    asset_id: S(200), offset: I(0, Number.MAX_SAFE_INTEGER), limit: I(1, 24000), read_only: B(),
+  kulo_work: ["execution", T("kulo_work", "delegate(member_id,goal), inspect(task_id), accept/revise(task_id,feedback). Use result_refs[].ref as inputs to prepare files or delegate accepted outputs. limit is a cap, offset=nextOffset. End turn on waiting=true.", O({
+    action: E(["members", "delegate", "status", "inspect", "prepare", "accept", "revise", "deliver", "wait"]),
+    delivery: E(["internal", "on_ready", "on_accept"]), task_id: S(160), member_id: S(200), goal: S(16000), scope: S(4000), acceptance: S(4000),
+    review_ids: A(S(160), 64), notice: S(160),
+    context_summary: S(16_000), attachments: A(S(200)), inputs: A(S(128), 16), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64), feedback: S(4000),
+    asset_id: S(200), offset: I(0, Number.MAX_SAFE_INTEGER), limit: I(1, MCP_TEXT_MAX_BYTES), read_only: B(),
   }, ["action"]), false)],
   kulo_service: ["service", serviceTool],
   kulo_tool_output_read: ["core", outputReadTool],
   kulo_task_context: ["core", T("kulo_task_context", "Read task metadata and workspace paths.", O({}), true)],
-  kulo_task_report: ["core", T("kulo_task_report", "Give state and summary with key results, figures, checks run, untested scope, blockers and open decisions. For file-only results, files and summary suffice. Use deliverable for separate requested text, usage, sources or evidence. Report progress then continue. Add question if blocked. With ready submit files once. Submission is not publication.", O({
-    state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000), deliverable: S(60_000), question: S(2000),
-    files: A(O({ path: S(4096), name: S(180), mime_type: S(120), caption: S(500) }, ["path"])),
+  kulo_task_report: ["core", T("kulo_task_report", "Give state and summary with key results, figures, checks run, untested scope, blockers and open decisions. For file-only results, files and summary suffice. Use deliverable for separate requested text, usage, sources or evidence. Report progress then continue. Add question if blocked. With ready submit files once. Only if instructed, include public_text or mark public files for Hub delivery.", O({
+    state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000), public_text: S(4000), deliverable: S(60_000), question: S(2000),
+    files: A(O({ path: S(4096), public: B(), name: S(180), mime_type: S(120), caption: S(500) }, ["path"])),
     proposed_facts: A(O({ title: S(240), content: S(8000), category: S(64) }, ["content"]), 16),
   }, ["state", "summary"]), false)],
   kulo_agents: retired("kulo_agents"),
@@ -468,14 +505,14 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
     if (g === "desktop") return allowSet ? o.desktopEnabled !== false : Boolean(o.desktopEnabled);
     if (g === "android") return allowSet ? o.androidAvailable !== false : Boolean(o.androidAvailable);
     return Boolean(allowSet);
-  }).map(([, d]) => scopeTool(d, o.readOnly ? "readOnly" : "worker", contracts));
+  }).map(([, d]) => fetchOnlyTool(scopeTool(d, o.readOnly ? "readOnly" : "worker", contracts), o.kuloWebFetchOnly));
   const byName = new Map(tools.map((d) => [d.name as string, d]));
   const hasAny = (...names: string[]) => names.some((n) => byName.has(n));
   const instructions = [
     hasAny("kulo_task_context") ? "Use kulo_task_context for task metadata." : "",
     hasAny("kulo_task_report") ? "Use kulo_task_report for reports." : "",
     hasAny("kulo_child_task") ? "Use kulo_child_task only to inspect previously linked children." : "",
-    hasAny("kulo_work") ? "Use kulo_work within this task. End the turn on waiting=true." : "",
+    hasAny("kulo_work") ? "Use kulo_work within this task. wait(review_ids?) wakes early on blockers or listed tasks. End the turn on waiting=true." : "",
     hasAny("kulo_memory_recall") ? "Read shared memory for this working directory with kulo_memory_recall." : "",
     hasAny("kulo_connections") ? "Use kulo_connections for authorized connections." : "",
     hasAny("kulo_connection_use") ? "Use kulo_connection_use for authorized operations." : "",
@@ -484,7 +521,7 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
   ].filter(Boolean).join(" ");
   return startLoopbackMcp({
     coordinating: !!o.readOnly && hasAny("kulo_work"), acceptsImages: o.acceptsImages,
-    serverName: TASK_MCP_SERVER_NAME, label: "task", contracts, onCorrection: o.onCorrection, instructions: tools.length ? instructions : "No task tools enabled.", tools, redact: o.redact, requestTimeoutMs: 30_000,
+    delivery: o.delivery, serverName: TASK_MCP_SERVER_NAME, label: "task", contracts, onCorrection: o.onCorrection, instructions: tools.length ? instructions : "No task tools enabled.", tools, redact: o.redact, requestTimeoutMs: 30_000,
     normalizeArgs: (name, args) =>
       isObj(args) && (name === "kulo_browser" || name === "kulo_desktop")
         ? normalizeComputerToolArgs(name === "kulo_browser" ? "browser" : "desktop", args) : args,
@@ -527,6 +564,8 @@ export interface MainBrainMcpInvocation extends MainBrainMcpScope {
   scopeKind: "main"; allowSubagents: false; name: MainBrainMcpToolName; args: Record<string, unknown>;
 }
 export interface MainBrainMcpOptions extends MainBrainMcpScope {
+  delivery?: McpDelivery;
+  kuloWebFetchOnly?: boolean;
   handler: (inv: MainBrainMcpInvocation) => Promise<unknown>; redact?: (t: string) => string;
   enabledTools?: readonly string[];
   scopedChat?: boolean;
@@ -560,20 +599,20 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "history_recent(limit?) no scope,history_search(query),history_read(ref),recall(query|dates),retain(content,no secrets/health). 3-4 calls.", O({
+  kulo_memory: T("kulo_memory", "history_recent(limit?) no scope,history_search(query),history_read(ref,offset=nextOffset),recall(query|dates),retain(content,no secrets/health).", O({
     action: E(["recall", "retain", "history_recent", "history_search", "history_read"]),
     query: { ...S(3000, 0), description: "Nonblank for search." },
     content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: memoryScopeField,
     mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
-    ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
+    ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, MCP_TEXT_MAX_BYTES),
   }, ["action"]), false),
   kulo_dispatch: T("kulo_dispatch", "{} carries original request and attachments. context_summary for extra context. Visible user entry IDs only, never refs.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), context_entry_ids: A(I(1, Number.MAX_SAFE_INTEGER), 16),
     task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
     read_only: B(), workspace_mode: E(["staged", "direct", "read_only"]),
-    inline_wait_ms: I(0, 24_000), scope: S(4000),
+    inline_wait_ms: I(0, 24_000), scope: S(4000), notice: S(160),
     context_summary: S(16_000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16, 1),
   }), false),
   kulo_watch: T("kulo_watch", WORKSPACE_WATCH_DESCRIPTION, O({
@@ -637,14 +676,14 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     name: S(120), type_label: S(120), instructions: S(8000),
   }, []), false),
   kulo_web: makeWebTool(),
-  kulo_present: T("kulo_present", "publish_asset(asset_id) to chat. Check published per file. inspect_asset(asset_id) as needed (text limit=12000). generate_*(operation_id,prompt).", O({
+  kulo_present: T("kulo_present", "publish_asset(asset_id): check published per file. inspect_asset: offset=nextOffset. generate_*(operation_id,prompt).", O({
     action: E(["ui_show", "ui_update", "diagram", "publish_asset", "inspect_asset", "synthesize_speech", "generate_image", "generate_video", "media_status", "report_progress"]),
     evidence: S(480),
     title: S(240), card_id: S(128), revision: I(1, 1_000_000_000), spec_json: S(65_536),
     actions: A(O({ id: S(64), label: S(120), kind: E(["submit", "cancel"]), fields_json: S(16_384) }, ["id", "label", "kind"]), 12),
     svg: S(120_000), fallback_text: S(8000), caption: S(500), motion: E(["none", "reveal", "step"]),
     allow_geometry_warnings: B(), asset_id: S(200),
-    name: S(240), mime_type: S(120), offset: I(0, 10_000_000), limit: I(1, 24_000),
+    name: S(240), mime_type: S(120), offset: I(0, Number.MAX_SAFE_INTEGER), limit: I(1, MCP_TEXT_MAX_BYTES),
     text: S(16_000), operation_id: S(128), prompt: S(16_000), capability_id: S(128),
     job_id: S(128), aspect_ratio: S(32), format: E(["png", "jpeg", "webp", "gif", "svg", "mp4"]),
     duration_seconds: I(1, 60), count: I(1, 10),
@@ -695,9 +734,9 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
   }
   const allowSet = o.enabledTools !== undefined ? new Set(o.enabledTools) : undefined;
   const enabled = allowSet ? MAIN_BRAIN_MCP_TOOLS.filter((t) => allowSet.has(t.name)) : MAIN_BRAIN_MCP_TOOLS;
-  const tools = o.scopedChat ? enabled.map(t => scopeTool(t, "member", mainContracts)) : enabled;
+  const tools = enabled.map(t => fetchOnlyTool(o.scopedChat ? scopeTool(t, "member", mainContracts) : t, o.kuloWebFetchOnly));
   const schemas = new Map<string, SchemaField>(tools.map(t => {
-    const raw = MAIN_BRAIN_SPEC_MAP[t.name];
+    const raw = fetchOnlyTool(MAIN_BRAIN_SPEC_MAP[t.name], o.kuloWebFetchOnly);
     return [t.name, (o.scopedChat ? scopeTool(raw, "member", mainContracts) : raw).inputSchema];
   }));
   const enabledNames = new Set<string>(tools.map((t) => t.name));
@@ -707,17 +746,19 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
     enabledNames.has("kulo_life") && "kulo_life uses health_status for Apple Health.",
   ].filter(Boolean).join("\n");
   return startLoopbackMcp({
-    serverName: MAIN_BRAIN_MCP_SERVER_NAME, label: "main-brain", instructions,
+    delivery: o.delivery, serverName: MAIN_BRAIN_MCP_SERVER_NAME, label: "main-brain", instructions,
     tools, contracts: mainContracts, validationSchema: name => schemas.get(name), redact: o.redact, requestTimeoutMs: 90_000,
     normalizeArgs: normalizeMainBrainMemoryArgs, onCorrection: o.onCorrection,
     denied: (name, args) => typeof args.action === "string" && (
+      (o.kuloWebFetchOnly && name === "kulo_web" && args.action !== "fetch") ||
       (name === "kulo_life" && /^(ha_|expression_set$|health_(?:profile_update|log_training|update_training|fuse_workout|sync_training)$)/.test(args.action)) ||
       (!!o.scopedChat && !!mainValidators.get(name)?.properties?.action?.enum?.includes(args.action)
         && !memberChatActionAllowed(name, args.action))
     ),
     invalidArgsHint: (name, args) => o.scopedChat && name === "kulo_memory" ? undefined : mainBrainLocalCorrection(name, args) ?? endpointInputCorrection(name, args),
     validateArgs: (name, args): args is Record<string, unknown> =>
-      enabledNames.has(name) && validateMainBrainToolArguments(name, args) && (!o.scopedChat || memberChatActionAllowed(name, args.action)),
+      enabledNames.has(name) && (!o.kuloWebFetchOnly || name !== "kulo_web" || isObj(args) && args.action === "fetch")
+      && validateMainBrainToolArguments(name, args) && (!o.scopedChat || memberChatActionAllowed(name, args.action)),
     invoke: (name, args, callId, inlineTextBytes) => o.handler({
       inlineTextBytes,
       ...(callId && { callId }), scopeKind: "main", runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd,

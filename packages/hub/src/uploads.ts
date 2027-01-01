@@ -260,6 +260,10 @@ export function resolveGeneratedMediaName(
 export const sanitizeDiskFilename = (name: string): string =>
   name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^[._-]+/, "").slice(0, 80) || "file";
 
+export const isTextMime = (m: string) =>
+  m.startsWith("text/") || m === "image/svg+xml" ||
+  /^application\/(?:json|[^/]+\+json|xml|[^/]+\+xml|javascript|typescript|x-ndjson|(?:x-)?yaml|toml)$/.test(m);
+
 export function normalizeUploadMimeType(rawMime: string | undefined, fileName: string): string {
   const base = ((rawMime ?? "").split(";")[0] ?? "").trim().toLowerCase();
   if (base === "image/jpg") return "image/jpeg";

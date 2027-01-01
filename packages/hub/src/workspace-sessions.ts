@@ -151,7 +151,7 @@ export class WorkspaceSessions {
         if (!st.workspaceWakes?.some(w => sameWake(wake, w)) || wake.revision !== revision) throw assistantConflict();
         st.workspaceWakes = st.workspaceWakes.filter(w => !sameWake(wake, w));
       } else await this.inbox.consume(tx, st, d, false);
-      const facts = await groupContext(tx, st, group, author.id, d.projectScope ?? null, this.#red, source, wake);
+      const facts = await groupContext(tx, st, group, author.id, d.projectScope ?? null, this.#red, source, wake, d.passages);
       const text = [facts, prompt].filter(Boolean).join("\n\n");
       const { content } = uploads.buildMultimodalContent(text, d.attachmentIds);
       const data = { ...entry.data, workspaceSourceEntryId: source, workspaceAuthor: author } as unknown as D.JsonObject;

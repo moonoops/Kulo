@@ -372,7 +372,12 @@ export async function createHubWsHub(
           }
           send({ type: "hub.ticket_detail", ...detail });
           receipt = { ticketId: msg.ticketId };
-        } else if (DELIVER_ACTIONS.has(msg.type)) receipt = await hub.deliverClientMessage(msg as never, deviceId);
+        } else if (DELIVER_ACTIONS.has(msg.type)) {
+          if (msg.type === "ticket.stop" && !devices.isLocalPrincipal(principal) && !devices.isActivePairedPrincipal(principal)) {
+            throw new ProjectError(403, "device_revoked", "设备互联已关闭或配对已失效。");
+          }
+          receipt = await hub.deliverClientMessage(msg as never, deviceId);
+        }
         else if (msg.type !== "client.ping") throw Object.assign(new Error("当前中枢不支持此操作，请更新并重新启动中枢。"), { code: "unsupported_action" });
         ack(receipt);
       } catch (err) {

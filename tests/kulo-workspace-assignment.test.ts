@@ -138,14 +138,16 @@ describe("workspace addressees and stable member assignments", () => {
     expect(await choose("@Kulo 让 @Coder 做这个功能，你跟进", kulo)).toEqual([["kulo"], []]);
     expect(await choose("@Kulo @Coder 各说说看", kulo, coder)).toEqual([["kulo", "a-1"], []]);
     expect(await choose("@Kulo 让 Coder 和 Designer 一起做", kulo)).toEqual([["kulo"], ["a-1", "a-2"]]);
+    expect(router).not.toHaveBeenCalled();
+    router.mockResolvedValueOnce('{"ids":["kulo"]}');
     expect(await choose("Kulo，你安排 Designer 定布局，Coder 按定稿实现")).toEqual([["kulo"], ["a-2", "a-1"]]);
     expect((await choose("@Kulo @Coder @Designer，各说一个风险", kulo, coder, designer))[0]).toEqual(["kulo", "a-1", "a-2"]);
     expect((await choose("@Designer 定布局，@Coder 按定稿改", designer, coder))[0]).toEqual(["a-2", "a-1"]);
     expect(await choose("@Kulo “让 @Coder 写代码” \n> @Designer 答\n `@Coder`", kulo)).toEqual([["kulo"], []]);
     await expect(choose("@Kulo 让 Outsider 写代码", kulo)).rejects.toMatchObject({ code: "workspace_mention_required" });
-    expect(router).not.toHaveBeenCalled();
-    expect(await choose("帮忙看看")).toEqual([["a-2"], []]);
     expect(router).toHaveBeenCalledTimes(1);
+    expect(await choose("帮忙看看")).toEqual([["a-2"], []]);
+    expect(router).toHaveBeenCalledTimes(2);
     router.mockResolvedValueOnce('{"ids":["a-2","a-1","a-2"]}');
     expect(await choose("帮忙看看")).toEqual([["a-2", "a-1"], []]);
     router.mockResolvedValueOnce('{"ids":["a-2"],"assign":["a-1"]}');

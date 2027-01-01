@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { LoopbackMcpServer } from "./loopback-mcp-server.js";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
@@ -50,6 +51,7 @@ export interface ExternalDriverContext {
   modelRequirement?: ExternalModelRequirement; accountRefDir?: string;
   connectionCheck?: boolean;
   runEpoch?: number; timeoutMs: number;
+  managedMcp?: LoopbackMcpServer;
   servers: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>;
   pipe: ExternalAgentPipeFactory;
   event(type: "message" | "thought" | "tool" | "permission" | "state" | "error", text: string): void;
@@ -197,6 +199,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
       if (method === "fs/write_text_file") {
         chk(typeof p.content === "string", "Invalid ACP file write");
         const target = checkedPath(p.path, true), inNotes = Boolean(ctx.scratchNotesDir && inDir(target, ctx.scratchNotesDir));
+        if (ctx.inputsDir) chk(!inDir(target, ctx.inputsDir), "Task inputs are read-only");
         if (ctx.readOnly || ctx.workspaceMode === "read_only") chk(inNotes, "Read-only task cannot write outside scratch notes");
         else if (ctx.workspaceMode === "staged") chk(inDir(target, ctx.cwd) || inNotes, "Staged task cannot write outside staged workspace");
         const content = acpFileText(p.content as string);
@@ -369,6 +372,9 @@ export async function connectAcp(
       if (!closed && !cancelReq) permCancel = true;
       if (!opt) return { outcome: { outcome: "cancelled" } };
     }
+    if (opt.kind === "allow_once" && callName === "call_mcp_tool" && !closed && !cancelReq) {
+      ctx.managedMcp?.delivery?.agyHook?.authorize(callId, call.rawInput);
+    }
     return { outcome: { outcome: "selected", optionId: choice } };
   };
   const handleNotification = (method: string, params: RpcValue) => {
@@ -426,6 +432,7 @@ export async function connectAcp(
       sawOut = true;
       const id = asStr(u.toolCallId);
       if (u.title) tools.set(id, asStr(u.title));
+      if (u.status === "completed" || u.status === "failed") ctx.managedMcp?.delivery?.agyHook?.settle(id);
       guard.acpUpdate(u, tools.get(id));
       ctx.event("tool", asStr(u.title) || tools.get(id) || "Tool update");
     }
@@ -600,6 +607,7 @@ export async function connectAcp(
     } finally {
       lease?.endHandshake();
     }
+    ctx.managedMcp?.delivery?.agyHook?.bindSession(sessionId);
     ctx.session(sessionId);
     const mergeCfg = () => { const b = bufCfg.get(sessionId!) ?? bufCfg.get("__pending__"); if (b && (!Array.isArray(session.configOptions) || !session.configOptions.length)) session = { ...session, configOptions: b }; };
     mergeCfg();

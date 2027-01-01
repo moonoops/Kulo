@@ -219,7 +219,7 @@ export async function resolveConversationAssistant(tx: Pick<Tx, "doc">, conversa
   const scope = topic?.collaboration;
   if (scope) {
     const member = topic.id === "root" ? "kulo" : scope.kind === "direct" ? scope.members[0]
-      : state.workspaceReplies?.[String(conversationId)]?.author.id ?? scope.adminId ?? (scope.members.length === 1 ? scope.members[0] : undefined);
+      : state.workspaceReplies?.[String(conversationId)]?.author.id ?? (scope.members.length === 1 ? scope.members[0] : undefined);
     if (member && scope.members.includes(member)) return memberAssistant(state, scope, member, cfg);
     return { defaultModel: "", thinkingLevel: "off" };
   }

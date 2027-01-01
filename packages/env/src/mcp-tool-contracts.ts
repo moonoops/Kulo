@@ -94,7 +94,7 @@ export const mainContracts: ToolContracts = {
       diagram: { required: ["title", "svg", "fallback_text"], only: ["caption", "motion", "allow_geometry_warnings"] },
       publish_asset: { required: ["asset_id"], only: ["name", "mime_type", "caption"], usage: "Provide a managed asset_id, never a file path." },
       inspect_asset: { required: ["asset_id"], only: ["limit", "offset"], units: { limit: "UTF-16 units", offset: "UTF-16 units" },
-        usage: "Provide a managed asset_id, never a file path." },
+        usage: "Provide a managed asset_id, never a file path. limit is a ceiling. Continue at nextOffset." },
       synthesize_speech: { required: ["text"], only: [] },
       generate_image: { required: ["operation_id", "prompt"], only: [...mediaFields, "aspect_ratio", "count"], fields: { name: S(180) } },
       generate_video: { required: ["operation_id", "prompt"], only: [...mediaFields, "duration_seconds"], fields: { name: S(180) } },
@@ -132,23 +132,27 @@ export const workerContracts: ToolContracts = {
   kulo_work: {
     actions: {
       members: { only: [] },
-      delegate: { required: ["member_id", "goal"], only: ["read_only", "scope", "acceptance", "context_summary", "attachments", "assignment_versions"],
+      delegate: { required: ["member_id", "goal"], only: ["delivery", "read_only", "scope", "acceptance", "context_summary", "attachments", "inputs", "assignment_versions"],
         usage: "Use a brief objective and only authorized context or attachment IDs. Create files in execution." },
-      status: { only: ["task_id"] },
-      inspect: { required: ["task_id"], only: ["asset_id", "limit", "offset"], units: { limit: "UTF-16 units", offset: "UTF-16 units" } },
+      status: { only: ["task_id", "notice"] },
+      prepare: { required: ["inputs"], only: [], usage: "Use result_refs from inspect. Prepare files without paging." },
+      inspect: { required: ["task_id"], only: ["asset_id", "limit", "offset", "notice"], usage: "limit is a ceiling. Continue at nextOffset.", units: { limit: "UTF-16 units", offset: "UTF-16 units" } },
+      deliver: { required: ["task_id"], only: [] },
       accept: { required: ["task_id", "feedback"], only: [] },
       revise: { required: ["task_id", "feedback"], only: [] },
-      wait: { only: [], usage: "End the turn on waiting=true." },
+      wait: { only: ["review_ids"], usage: "End the turn on waiting=true." },
     },
   },
   kulo_connections: { usage: "List authorized connections with {}." },
   kulo_connection_use: deviceContracts.kulo_connection_use!,
   kulo_task_context: { usage: "Read the current task with {}." },
   kulo_task_report: {
-    usage: "Supply state and summary. files is an array of {path,name?,mime_type?,caption?}. proposed_facts is an array of {content,title?,category?}.",
+    usage: "Supply state and summary. files is an array of {path,name?,mime_type?,caption?,public?}. Only if instructed, select public_text and public files for ready. proposed_facts is an array of {content,title?,category?}.",
     check(a) {
       if (!nonBlank(a.summary)) return "Provide nonblank summary.";
-      for (const key of ["deliverable", "question"]) if (a[key] !== undefined && !nonBlank(a[key])) return `Provide nonblank ${key} or omit it.`;
+      if (a.state !== "ready" && (a.public_text !== undefined || Array.isArray(a.files) && a.files.some(f => isObj(f) && f.public)))
+        return "Only ready may select public_text or public files.";
+      for (const key of ["deliverable", "question", "public_text"]) if (a[key] !== undefined && !nonBlank(a[key])) return `Provide nonblank ${key} or omit it.`;
       if (Array.isArray(a.files) && a.files.some(f => !isObj(f) || !nonBlank(f.path))) return "Each file requires a nonblank path.";
       if (Array.isArray(a.proposed_facts) && a.proposed_facts.some(f => !isObj(f) || !nonBlank(f.content))) return "Each fact requires nonblank content.";
     },

@@ -139,6 +139,20 @@ describe("VoiceCall UI", () => {
     vi.restoreAllMocks();
   });
 
+  it("identifies the selected member and original group in active and failed calls", () => {
+    const target = { ...baseCall.target, groupRevision: 2, callee: { id: "neon", name: "Neon" } };
+    expect(renderPanel({ target, minimized: true })).toContain("Neon · 项目讨论");
+    expect(renderPanel({ target, state: "connecting" })).toContain("与Neon的通话");
+    const failed: ActiveVoiceCall = { ...baseCall, target, state: "ended", error: "已退出", reselect: true };
+    const error = render(<VoiceCallErrorAlert call={failed} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(error).toContain("Neon · 项目讨论");
+    expect(error).not.toContain("重新通话");
+    vi.spyOn(voiceContext, "useVoiceWorkspace").mockReturnValue({
+      call: { call: { ...baseCall, target, minimized: true } },
+    } as unknown as voiceContext.VoiceWorkspace);
+    expect(render(<VoiceShareBanner />)).toContain("Neon · 项目讨论");
+  });
+
   it("CallStatusIcon distinguishes idle, connecting, active, muted, and ended call states", () => {
     expect(render(<CallStatusIcon />)).toContain(KULO_ICONS.waveform);
     const active = render(<CallStatusIcon state="listening" />);

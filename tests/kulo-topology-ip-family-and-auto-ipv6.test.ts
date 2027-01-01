@@ -70,15 +70,21 @@ describe("Topology IPv4/IPv6 family observation across all device links", () => 
 
     // Public ingress tracked socket (client connected over IPv6)
     const pubSock = Object.assign(new EventEmitter(), { localPort: 45100, destroyed: false });
-    transports.track(pubSock as never, undefined, "ipv6");
-    expect(transports.read({ "x-kulo-connector-route": "loopback", "x-kulo-connector-source-ip": "127.0.0.1", "x-kulo-connector-source-port": "45100" }, noRelay))
+    transports.track(pubSock as never, undefined, "ipv6", undefined, "3fff:c00:300:1::4c99");
+    const pubHeaders = { "x-kulo-connector-route": "loopback", "x-kulo-connector-source-ip": "127.0.0.1", "x-kulo-connector-source-port": "45100" };
+    expect(transports.read(pubHeaders, noRelay))
       .toEqual({ transportRoute: "public", ipFamily: "ipv6" });
+    expect(transports.readPublicClientAddress(pubHeaders)).toBe("3fff:c00:300:1::4c99");
+    pubSock.emit("close");
+    expect(transports.readPublicClientAddress(pubHeaders)).toBeUndefined();
 
     // WS-relay tracked socket (client IPv6 -> relay -> hub IPv4)
     const relaySock = Object.assign(new EventEmitter(), { localPort: 45101, destroyed: false });
-    transports.track(relaySock as never, "relay-cn", "ipv6", "ipv4");
-    expect(transports.read({ "x-kulo-connector-route": "loopback", "x-kulo-connector-source-ip": "127.0.0.1", "x-kulo-connector-source-port": "45101" }, noRelay))
+    transports.track(relaySock as never, "relay-cn", "ipv6", "ipv4", "3fff:c00:300:1::4c99");
+    const relayHeaders = { "x-kulo-connector-route": "loopback", "x-kulo-connector-source-ip": "127.0.0.1", "x-kulo-connector-source-port": "45101" };
+    expect(transports.read(relayHeaders, noRelay))
       .toEqual({ transportRoute: "relay", relayNodeId: "relay-cn", ipFamily: "ipv6", relayIpFamily: "ipv4" });
+    expect(transports.readPublicClientAddress(relayHeaders)).toBeUndefined();
 
     // Direct-TCP relay immediate match + late confirmRelays match
     const directMatcher = (ip: string, port: number) =>
@@ -169,13 +175,16 @@ describe("Hub default-on public IPv6 direct access & IPv6 probe false-unreachabl
   const mkService = (opts: {
     localPublicAccess?: P.NodePublicAccessConfig;
     localPublicIps: string[];
+    localLanIps?: string[];
     envs?: P.EnvNodeDescriptor[];
     requestPublicProbe?: (id: string, q: P.HubPublicProbeRequest) => Promise<P.EnvPublicProbeResult>;
     setLocalHubTarget?: () => Promise<void>;
   }) => {
     let localCfg = opts.localPublicAccess;
+    let envs = opts.envs ?? [];
     const localDev = (): P.InterconnectedDevice => ({
       id: "hub-1", name: "MacMini", kind: "local", deviceKind: "computer", status: "online", rootDir: "/tmp",
+      ...(opts.localLanIps ? { info: { hostname: "macmini", platform: "darwin", arch: "arm64", release: "27.2", cpu: "M6", memoryBytes: 16e9, ips: opts.localLanIps } } : {}),
       ...(localCfg ? { publicAccess: localCfg } : {}),
     });
     const probeSpy = vi.fn(opts.requestPublicProbe ?? (async () => ({ requestId: "", configRevision: 0, origin: "", ok: false, error: "unexpected" })));
@@ -188,7 +197,7 @@ describe("Hub default-on public IPv6 direct access & IPv6 probe false-unreachabl
         recordLocalMobileSpkiSHA256: () => {}, publishMobileEndpointRevision: () => 1, isActivePairedPrincipal: () => true,
       },
       env: {
-        listEnvs: () => opts.envs ?? [],
+        listEnvs: () => envs,
         sendRelayConfig: () => true,
         requestPublicProbe: probeSpy,
       },
@@ -201,10 +210,25 @@ describe("Hub default-on public IPv6 direct access & IPv6 probe false-unreachabl
         activeListenPort: 7789,
       },
       ingress: { setLocalHubTarget: bindSpy, clearLocalHubTarget: () => {}, releaseIdleListener: async () => {} },
-      getDeviceView: () => ({ enabled: true, role: "hub", hubId: "hub-1", hubName: "MacMini", currentDeviceId: "hub-1", hubUrls: [], devices: [localDev()] }),
+      getDeviceView: () => ({
+        enabled: true, role: "hub", hubId: "hub-1", hubName: "MacMini", currentDeviceId: "hub-1", hubUrls: [],
+        devices: [
+          localDev(),
+          ...envs.map((e) => ({
+            id: e.id, name: e.name, kind: e.kind, deviceKind: "computer" as const,
+            status: e.online ? "online" as const : "offline" as const, rootDir: e.rootDir,
+            ...(e.info ? { info: e.info } : {}),
+            publicRelayCapable: e.capabilities.includes(P.PUBLIC_RELAY_CAPABILITY),
+          })),
+        ],
+      }),
     });
     registerCleanup(() => svc.close());
-    return { svc, probeSpy, bindSpy, setLocalCfg: (c: P.NodePublicAccessConfig | undefined) => { localCfg = c; } };
+    return {
+      svc, probeSpy, bindSpy,
+      setLocalCfg: (c: P.NodePublicAccessConfig | undefined) => { localCfg = c; },
+      setEnvs: (next: P.EnvNodeDescriptor[]) => { envs = next; },
+    };
   };
 
   it("auto-enables public IPv6 ONLY on port 7790 when localPublicAccess is unset, respects opt-out, and fails softly on port conflict", async () => {
@@ -285,5 +309,162 @@ describe("Hub default-on public IPv6 direct access & IPv6 probe false-unreachabl
     expect(formatPublicProbeError("connect EHOSTUNREACH 3fff::1:7790", { isIpv6: true })).toContain("路由器防火墙");
     expect(formatPublicProbeError("connect ETIMEDOUT 3fff::1:7790", { isIpv6: true })).toContain("超时");
     expect(formatPublicProbeError("connect ECONNREFUSED 3fff::1:7790", { isIpv6: true })).toContain("连接被拒绝");
+  });
+
+  it("never lets same-LAN IPv6 peers or same-LAN traffic falsely mark Hub public IPv6 ready, and re-verifies once an external IPv6 peer registers", async () => {
+    const lanPeer: P.EnvNodeDescriptor = {
+      id: "lan-linux", name: "lan-linux", kind: "ssh", online: true, platform: "linux", arch: "x64", rootDir: "/tmp",
+      executionKind: "pi-env", capabilities: [P.PUBLIC_RELAY_CAPABILITY], connectedAt: 1, lastSeenAt: 1,
+      info: { hostname: "lan-linux", platform: "linux", arch: "x64", release: "6.8", cpu: "x64", memoryBytes: 16e9, ips: ["192.168.1.50", "3fff:a00:100:1::50"] },
+      publicIps: ["3fff:a00:100:1::50"],
+    };
+    const extIpv6Peer: P.EnvNodeDescriptor = {
+      id: "cloud-v6", name: "cloud-v6", kind: "ssh", online: true, platform: "linux", arch: "x64", rootDir: "/tmp",
+      executionKind: "pi-env", capabilities: [P.PUBLIC_RELAY_CAPABILITY], connectedAt: 2, lastSeenAt: 2,
+      info: { hostname: "cloud-v6", platform: "linux", arch: "x64", release: "6.8", cpu: "x64", memoryBytes: 8e9, ips: ["10.0.0.14", "3fff:b00:200:1::1"] },
+      publicIps: ["3fff:b00:200:1::1"],
+    };
+
+    const f = mkService({
+      localPublicAccess: { enabled: true, port: 7790, allowRelay: false },
+      localLanIps: ["192.168.1.2", "3fff:a00:100:1::2"],
+      localPublicIps: ["3fff:a00:100:1::2"],
+      envs: [lanPeer],
+      requestPublicProbe: async (id, q) => {
+        if (id === "lan-linux") {
+          return {
+            requestId: q.requestId, configRevision: q.configRevision, origin: q.origin, ok: true,
+            addressFamily: "ipv6", resolvedIp: "3fff:a00:100:1::2",
+            proofHmac: f.svc.computeProbeProof(q.probeNonce, q.origin),
+          };
+        }
+        return {
+          requestId: q.requestId, configRevision: q.configRevision, origin: q.origin, ok: false,
+          error: "connect ETIMEDOUT 3fff:a00:100:1::2:7790",
+        };
+      },
+    });
+
+    // 1. Only same-LAN IPv6 peer online -> MUST NOT probe it or falsely promote to ready!
+    const stLanOnly = await f.svc.verifyNodePublicAccess("local", { force: true });
+    expect(stLanOnly.state).toBe("unverified_local");
+    expect(f.probeSpy).not.toHaveBeenCalled();
+
+    // 2. Authenticated traffic from same-LAN IPv6 /64, LAN IPv4, link-local, or Tailscale MUST NOT promote to ready!
+    for (const localIp of ["3fff:a00:100:1::99", "192.168.1.152", "::ffff:192.168.1.152", "fe80::1%en0", "fd7a:115c:a1e0::99"]) {
+      f.svc.noteExternalAuthenticatedTraffic("[3fff:a00:100:1::2]:7790", localIp);
+      expect(f.svc.getNodeStatus("local").state, `expected ${localIp} not to promote`).toBe("unverified_local");
+    }
+
+    // 3. External IPv6 peer registers later -> automatically re-verifies externally and detects router firewall block!
+    f.setEnvs([lanPeer, extIpv6Peer]);
+    await f.svc.onPeerRegistered("cloud-v6");
+    await vi.waitFor(() => expect(f.svc.getNodeStatus("local").state).toBe("unreachable"));
+    expect(f.probeSpy).toHaveBeenCalledTimes(1);
+    expect(f.probeSpy).toHaveBeenCalledWith("cloud-v6", expect.anything());
+    expect(f.svc.getNodeStatus("local").error).toContain("超时");
+    const metaBlocked = await f.svc.buildMobileMetadata();
+    expect(metaBlocked.candidates.some((c) => c.route === "public")).toBe(false);
+
+    // 4. Same-LAN Wi-Fi phone hitting :7790 MUST NOT override unreachable back to ready!
+    f.svc.noteExternalAuthenticatedTraffic("[3fff:a00:100:1::2]:7790", "3fff:a00:100:1::88");
+    expect(f.svc.getNodeStatus("local").state).toBe("unreachable");
+
+    // 5. Genuine external IPv6 client (e.g. cellular 3fff:c00::) DOES promote to ready and re-advertises candidate!
+    f.svc.noteExternalAuthenticatedTraffic("[3fff:a00:100:1::2]:7790", "3fff:c00:300:1::4c99");
+    expect(f.svc.getNodeStatus("local").state).toBe("ready");
+    const metaReady = await f.svc.buildMobileMetadata();
+    expect(metaReady.candidates.some((c) => c.route === "public" && c.origin === "https://[3fff:a00:100:1::2]:7790")).toBe(true);
+  });
+
+  it("refuses same-LAN IPv6 resolution for custom domains and falls through unroutable external IPv6 probers to a working one", async () => {
+    const lanPeer: P.EnvNodeDescriptor = {
+      id: "lan-mac", name: "Macbook", kind: "reverse-ws", online: true, platform: "darwin", arch: "arm64", rootDir: "/tmp",
+      executionKind: "pi-env", capabilities: [P.PUBLIC_RELAY_CAPABILITY], connectedAt: 1, lastSeenAt: 1,
+      info: { hostname: "macbook", platform: "darwin", arch: "arm64", release: "27.2", cpu: "M4", memoryBytes: 16e9, ips: ["192.168.1.196", "3fff:a00:100:1::196"] },
+      publicIps: ["3fff:a00:100:1::196"],
+    };
+    const fDomain = mkService({
+      localPublicAccess: { enabled: true, port: 7790, customHost: "home.example", allowRelay: false },
+      localLanIps: ["192.168.1.2", "3fff:a00:100:1::2"],
+      localPublicIps: ["3fff:a00:100:1::2"],
+      envs: [lanPeer],
+      requestPublicProbe: async (_id, q) => ({
+        requestId: q.requestId, configRevision: q.configRevision, origin: q.origin, ok: true,
+        addressFamily: "ipv6", resolvedIp: "3fff:a00:100:1::2",
+        proofHmac: fDomain.svc.computeProbeProof(q.probeNonce, q.origin),
+      }),
+    });
+    const domainSt = await fDomain.svc.verifyNodePublicAccess("local", { force: true });
+    expect(domainSt.state).toBe("unverified_local");
+
+    // Two external IPv6 peers: first lacks outbound IPv6 route (Local (:::0)), second succeeds -> ready!
+    const brokenV6Peer: P.EnvNodeDescriptor = {
+      id: "vps-no-v6-route", name: "vps-1", kind: "ssh", online: true, platform: "linux", arch: "x64", rootDir: "/tmp",
+      executionKind: "pi-env", capabilities: [P.PUBLIC_RELAY_CAPABILITY], connectedAt: 1, lastSeenAt: 1,
+      publicIps: ["2606:4700::11"],
+    };
+    const goodV6Peer: P.EnvNodeDescriptor = {
+      id: "cloud-v6", name: "cloud-v6", kind: "ssh", online: true, platform: "linux", arch: "x64", rootDir: "/tmp",
+      executionKind: "pi-env", capabilities: [P.PUBLIC_RELAY_CAPABILITY], connectedAt: 2, lastSeenAt: 2,
+      publicIps: ["3fff:b00:200:1::1"],
+    };
+    const fMulti = mkService({
+      localPublicIps: ["3fff:a00:100:1::2"],
+      envs: [brokenV6Peer, goodV6Peer],
+      requestPublicProbe: async (id, q) => {
+        if (id === "vps-no-v6-route") {
+          return {
+            requestId: q.requestId, configRevision: q.configRevision, origin: q.origin, ok: false,
+            error: "connect EHOSTUNREACH 3fff:a00:100:1::2:7790 - Local (:::0)",
+          };
+        }
+        return {
+          requestId: q.requestId, configRevision: q.configRevision, origin: q.origin, ok: true,
+          addressFamily: "ipv6", resolvedIp: "3fff:a00:100:1::2",
+          proofHmac: fMulti.svc.computeProbeProof(q.probeNonce, q.origin),
+        };
+      },
+    });
+    const multiSt = await fMulti.svc.verifyNodePublicAccess("local", { force: true });
+    expect(multiSt.state).toBe("ready");
+    expect(fMulti.probeSpy.mock.calls.map((c) => c[0])).toEqual(["vps-no-v6-route", "cloud-v6"]);
+
+    // Mid-flight registration race: if cloud-v6 registers while an earlier IPv4-only/unroutable verification is still in flight,
+    // Hub queues one re-verification so cloud-v6 still probes once the first flight settles at unverified_local.
+    let releaseFirst!: () => void;
+    const firstProbeStarted = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let finishFirst!: (res: P.EnvPublicProbeResult) => void;
+    const firstProbeDone = new Promise<P.EnvPublicProbeResult>((resolve) => {
+      finishFirst = resolve;
+    });
+    const fRace = mkService({
+      localPublicIps: ["3fff:a00:100:1::2"],
+      envs: [brokenV6Peer],
+      requestPublicProbe: async (id, q) => {
+        if (id === "vps-no-v6-route") {
+          releaseFirst();
+          const res = await firstProbeDone;
+          return { ...res, requestId: q.requestId, configRevision: q.configRevision, origin: q.origin };
+        }
+        return {
+          requestId: q.requestId, configRevision: q.configRevision, origin: q.origin, ok: false,
+          error: "connect ETIMEDOUT 3fff:a00:100:1::2:7790",
+        };
+      },
+    });
+    const firstFlight = fRace.svc.verifyNodePublicAccess("local", { force: true });
+    await firstProbeStarted;
+    fRace.setEnvs([brokenV6Peer, goodV6Peer]);
+    await fRace.svc.onPeerRegistered("cloud-v6");
+    finishFirst({
+      requestId: "", configRevision: 0, origin: "", ok: false,
+      error: "connect EHOSTUNREACH 3fff:a00:100:1::2:7790 - Local (:::0)",
+    });
+    await firstFlight;
+    await vi.waitFor(() => expect(fRace.svc.getNodeStatus("local").state).toBe("unreachable"));
+    expect(fRace.probeSpy).toHaveBeenCalledWith("cloud-v6", expect.anything());
   });
 });

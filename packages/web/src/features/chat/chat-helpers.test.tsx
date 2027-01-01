@@ -521,6 +521,18 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
     voiceCallId: summary.callId, voiceSummary: summary,
   });
   const t0 = 1_700_000_000_000;
+  const memberNote = (id: number, targetAgentId?: string, empty = false) => callNote(id, {
+    callId: `call-${id}`, callGroupId: "same", durationMs: 4000, turnCount: empty ? 0 : 1, delegatedTicketIds: [],
+    targetAgentId, targetAgentName: targetAgentId?.toUpperCase(), startedAt: t0 + id * 5000,
+  });
+  const attributed = consolidateVoiceCallSummaries([
+    memberNote(1), memberNote(2, "a"), memberNote(3, "a"), memberNote(4, "b", true), memberNote(5, "b"), memberNote(6),
+  ]);
+  expect(attributed.map(item => item.voiceSummary?.targetAgentId)).toEqual([undefined, "a", "b", undefined]);
+  expect(attributed[1]?.voiceSummary).toMatchObject({ targetAgentName: "A", callIds: ["call-2", "call-3"] });
+  expect(fmtHead(attributed[1]!.voiceSummary!)).toContain("A · 语音通话");
+  expect(attributed[2]?.mergedMessageIds).toEqual([4, 5]);
+  expect(visibleMessageId([memberNote(7, "b")], [memberNote(1, "a")], 7)).toBeUndefined();
   const fragmented: ChatDisplayItem[] = [
     callNote(1, { callId: "c1", durationMs: 4000, turnCount: 0, delegatedTicketIds: [], startedAt: t0, endedAt: t0 + 4000, usage: { seconds: 4, estimatedUsd: 0.0125 } }),
     callNote(2, { callId: "c2", durationMs: 4000, turnCount: 0, delegatedTicketIds: [], startedAt: t0 + 5000, endedAt: t0 + 9000, usage: { seconds: 4, estimatedUsd: 0.0125 } }),

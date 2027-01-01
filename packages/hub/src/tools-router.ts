@@ -65,6 +65,7 @@ export function workspaceDispatchOptions(st: Readonly<KuloDurableState> | undefi
 }
 
 export interface DispatchTicketParams {
+  notice?: string;
   implicitCommand?: boolean;
   commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; attachmentIds?: string[];
@@ -84,6 +85,7 @@ export interface BoardToolParams {
   kind?: (typeof BOARD_KINDS)[number]; note?: string; supersedesSeq?: number; status?: "active" | "archived";
 }
 export interface DispatchTicketModelOutcome {
+  notice?: import("./execution-notice.js").NoticeOutcome;
   ticket: P.TicketCardView;
   inlineDelivery?: {
     state: P.WorkerReportState; summary: string; deliverable?: string | null;
@@ -278,7 +280,7 @@ export function createOrchestratorToolsExtension(
     })),
     task_kind: optEnum(P.AGENT_TASK_KINDS), env_id: optStr("Target device ID."),
     execution_domain: optEnum(["computer", "android"] as const),
-    source_request_id: optStr("Multi-device only."),
+    source_request_id: optStr("Multi-device only."), notice: opt(str({ maxLength: 160 })),
     android_device_ids: opt(arr(str(), { maxItems: 8 })),
     project_id: optStr("Directory grant ID."), connection_ids: optStrArr(),
     inline_wait_ms: opt(int({ minimum: 0, maximum: 24_000, description: "Default 0 for background work." })),
@@ -308,7 +310,7 @@ export function createOrchestratorToolsExtension(
         executionDomain: a.execution_domain, androidDeviceIds: a.android_device_ids, projectId: a.project_id,
         connectionIds: a.connection_ids, inlineWaitMs: a.inline_wait_ms,
         supersedes: a.supersedes?.map((s) => ({ ticketId: s.ticket_id, reason: s.reason })), ...originIds(api),
-        sourceRequestId: a.source_request_id, boardId: a.board_id?.trim() || undefined,
+        notice: a.notice, sourceRequestId: a.source_request_id, boardId: a.board_id?.trim() || undefined,
         boardTitle: a.board_title?.trim() || undefined, reviewTicketId: a.review_ticket_id?.trim() || undefined,
       };
       const out = ctl.dispatchTicketForModel
@@ -319,7 +321,7 @@ export function createOrchestratorToolsExtension(
         sources: out.inlineDelivery?.sources?.length ? out.inlineDelivery.sources : undefined,
       });
       return H.jsonToolResult(compact({
-        ticket_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
+        ticket_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery, notice: out.notice,
         background_running: !out.inlineDelivery && !out.blockedByPendingMerge &&
           (out.ticket.status === "queued" || out.ticket.status === "running" || !!out.ticket.schedule) || undefined,
         next_action: out.ticket.quietWarning && "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。",

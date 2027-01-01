@@ -4,7 +4,7 @@ import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { allToolResults, toolResultText, allUserText, createHubFixture, reportTurn, sendAndWait, toolTurn, collectContextTools } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
 
-const launch = () => toolTurn("kulo_dispatch", { command_id: "self", title: "动画", goal: "偏好绿色", scope: "只写成品", inline_wait_ms: 0 });
+const launch = (notice?: string) => toolTurn("kulo_dispatch", { ...(notice && { notice }), command_id: "self", title: "动画", goal: "偏好绿色", scope: "只写成品", inline_wait_ms: 0 });
 const task = "来！画一个鹈鹕骑自行车的html动画";
 
 describe("a user's own execution", () => {
@@ -28,7 +28,7 @@ describe("a user's own execution", () => {
     const observations: string[] = [];
     const { hub, scripted } = await createHubFixture({ enableLocalEnv: true,
       config: { roles: {}, externalClients: {}, executor: { maxConcurrentWorkers: 1 } },
-      orchestrator: [launch(), "正在做", "刚才的动画做好了"],
+      orchestrator: [launch("我先安排分工，稍后核对结果。"), "正在做", "刚才的动画做好了"],
       worker: ctx => {
         const names = collectContextTools(ctx);
         if (!names.has("kulo_work")) {
@@ -41,9 +41,9 @@ describe("a user's own execution", () => {
           case 1:
             taskId = JSON.parse(observations.at(-1) || "{}").task_id;
             return toolTurn("kulo_work", { action: "delegate", goal: " 画动画 ", member_id: target });
-          case 2: return toolTurn("kulo_work", { action: "wait" });
+          case 2: return toolTurn("kulo_work", { action: "wait", review_ids: [taskId] });
           case 3: return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: "未查验" });
-          case 4: return toolTurn("kulo_work", { action: "inspect", task_id: taskId });
+          case 4: return toolTurn("kulo_work", { action: "inspect", task_id: taskId, notice: "我会核对交互细节，再整理结果。" });
           case 5: return toolTurn("kulo_work", { action: "accept", task_id: taskId, feedback: "已核对交互结果" });
           default: return reportTurn("动画完成，已核对画面和交互");
         }
@@ -54,7 +54,7 @@ describe("a user's own execution", () => {
     const jobs = async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
     await sendAndWait(hub, "请交给 Neon 制作一份 HTML 动画。");
     await waitFor(async () => (await jobs()).some(t => t.finalRelay?.state === "submitted"), {
-      timeoutMs: 6500, label: "one private round trip", diagnose: async () => ({ parentSteps, childSteps, observations,
+      timeoutMs: 6500, label: "one private round trip", diagnose: async () => ({ results: scripted!.calls.flatMap(c => allToolResults(c.ctx, "kulo_dispatch").map(toolResultText)), parentSteps, childSteps, observations,
         tickets: (await jobs()).map(t => [t.status,t.executionRoute,t.latestReport?.summary,t.waiting]) }),
     });
     const [root,child] = await jobs();
@@ -64,6 +64,11 @@ describe("a user's own execution", () => {
     expect(observations[4]).toContain("请先检查");
     expect(observations[5]).toContain("子任务私有检查");
     expect(childSteps).toBe(1);
+    expect(JSON.parse(observations[5]!)).toMatchObject({ notice: "published", created_at: expect.any(Number),
+      submitted_at: expect.any(Number), received_at: expect.any(Number), verified_at: expect.any(Number) });
+    expect(root?.executionRoute).toMatchObject({ notices: { dispatch: { revision: 1 }, review: { revision: 1 } } });
+    const progress = (await hub.getTopicView("root", BG)).messages.filter(m => m.speech?.kind === "progress");
+    expect(progress.map(m => m.text)).toEqual(["我先安排分工，稍后核对结果。", "我会核对交互细节，再整理结果。"]);
     expect(child?.executionRoute).toMatchObject({ kind: "assignment", parentId: root!.id, accepted: { runEpoch: 1 } });
     expect(child?.finalRelay).toBeUndefined();
     expect(root?.latestReport?.state).toBe("ready");

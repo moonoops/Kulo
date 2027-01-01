@@ -1,6 +1,8 @@
 /** Capacity of one tool response's text blocks in UTF-8, excluding the RPC
  * envelope. This is a page budget, not a bound on the source or the model. */
 export const MCP_TEXT_MAX_BYTES = 128 * 1024;
+// Existing archive indexes count Unicode code points per virtual line.
+export const MCP_ARCHIVE_LINE_WIDTH = 240;
 const DEFAULT_PAGE_BYTES = 8 * 1024;
 
 export function isMcpTextBudget(value: unknown): value is number {
@@ -24,6 +26,7 @@ export function mcpOutcome(value: unknown): Record<string, unknown> {
     const v = fields[k];
     if ((typeof v === "string" && v.length <= 256) || Number.isSafeInteger(v)) facts[k] = v;
   }
+  if (typeof fields.ref === "string" && /^result_[0-9a-f]{64}$/.test(fields.ref)) facts.ref = fields.ref;
   return facts;
 }
 
@@ -38,6 +41,18 @@ export function mcpReceipt(value: unknown, budget = MCP_TEXT_MAX_BYTES): Record<
   const receipt: Record<string, unknown> = {
     ...facts, truncated: true, note: "Partial result. Check existing state before acting.",
   };
+  const refs = source?.result_refs;
+  if (Array.isArray(refs) && typeof facts.task_id === "string" && !Array.isArray(list)) {
+    const encoder = new TextEncoder();
+    const selected = refs.flatMap<Record<string, unknown>>(item => {
+      const { asset_id, ref } = mcpOutcome(item);
+      if (!ref || !item || typeof item !== "object") return [];
+      return asset_id ? [{ asset_id, ref }] : item.field === "deliverable" ? [{ field: "deliverable", ref }] : [];
+    });
+    if (selected.length === refs.length && encoder.encode(JSON.stringify({ ...receipt, result_refs: selected })).byteLength <= budget) {
+      receipt.result_refs = selected;
+    }
+  }
   if (Array.isArray(list)) {
     const encoder = new TextEncoder();
     const bytes = (v: unknown) => encoder.encode(JSON.stringify(v)).byteLength;

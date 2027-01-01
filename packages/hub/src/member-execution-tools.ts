@@ -5,12 +5,14 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { ARTIFACT_PREVIEW_DESCRIPTION, ARTIFACT_PREVIEW_ROOTS, isKuloMcpMultimodalResult } from "@kulo/protocol";
+import { preparedInputDigest } from "./execution-inputs.js";
 import { previewTaskArtifact } from "./artifact-preview.js";
+import { checkPublicSelection, publicSubmission } from "./assignment-submission.js";
 import { canCoordinate } from "./execution-handoff.js";
 import type { ExecutionTool } from "./execution-actions.js";
 import type { EnvManager } from "@kulo/env";
 import { withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
-import type { TicketRecord, WorkerReportRecord } from "@kulo/protocol";
+import type { ChatAttachment, TicketRecord, WorkerReportRecord } from "@kulo/protocol";
 import { optStr, reqStr, strEnum, textToolResult, toolErrorResult, toolObj } from "./core/tool-helpers.js";
 import { asRecord, compact } from "./core/validation.js";
 import { checkedExecutionPath, executionFileInfo } from "./execution-files.js";
@@ -392,6 +394,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         };
         const result = await previewTaskArtifact({
           current, ticket: await current(), env: api.env, manager: opts.envManager, ctx,
+          inputDigest: (t, name) => preparedInputDigest({ harness: opts.harness(), uploads: opts.uploads, envManager: opts.envManager, redact: opts.redact }, t, name, ctx),
           protectedPaths: opts.protectedPaths(), uploads: opts.uploads, images: await acceptsImages(api, ctx),
         }, a);
         return isKuloMcpMultimodalResult(result)
@@ -417,12 +420,15 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
   }
   const work = defineTool({
     name: "kulo_work", replay: "safe",
-    description: "Coordinate this task. members; delegate(member_id,goal); wait to suspend; status; inspect(task_id); accept or revise(task_id,feedback) after inspection.",
+    description: "Use inspect result_refs[].ref as inputs to prepare files or delegate accepted outputs. limit is a cap, offset=nextOffset. members; delegate(member_id,goal); wait(review_ids?) to suspend until all results, a blocker or a listed task arrives; optional notice on status/inspect only for a long next step; status; inspect(task_id); accept or revise(task_id,feedback) after inspection.",
     parameters: toolObj({
-      action: strEnum(["members","delegate","status","inspect","accept","revise","wait"]),
+      action: strEnum(["members","delegate","status","inspect","prepare","accept","revise","deliver","wait"]),
+      delivery: opt(strEnum(["internal","on_ready","on_accept"])),
       task_id: optStr(), member_id: optStr(), goal: opt(str({minLength:1,maxLength:16000})),
       scope: opt(str({maxLength:4000})), acceptance: opt(str({maxLength:4000})), context_summary: opt(str({maxLength:16000})),
       read_only: opt(bool()), attachments: opt(arr(str(), { maxItems: 16 })),
+      inputs: opt(arr(str({maxLength:128}), { minItems: 1, maxItems: 16 })),
+      review_ids: opt(arr(str({maxLength:160}), {maxItems:64})), notice: opt(str({maxLength:160})),
       assignment_versions: opt(arr(int({minimum:1}), {maxItems:64})), feedback: opt(str({maxLength:4000})),
       asset_id: optStr(), offset: opt(int({minimum:0})), limit: opt(int({minimum:1,maximum:24000})),
     }),
@@ -445,13 +451,14 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
   });
   const report = defineTool({
     name: "kulo_report", replay: "safe",
-    description: "Report a milestone with progress and continue. Use blocked with one question for missing input, failed for unresolved errors, ready after checking results. Only ready may submit files. Submission does not publish to chat. A final report ends this turn.",
+    description: "Report a milestone with progress and continue. Use blocked with one question for missing input, failed for unresolved errors, ready after checking results. Only ready may submit files. Only if instructed, provide public_text and/or mark public files for Hub delivery. A final report ends this turn.",
     parameters: toolObj({
       state: strEnum(["progress", "blocked", "failed", "ready"]),
       summary: reqStr("In the user's language, include key results and figures, checks run, untested scope, blockers and open decisions."),
       question: optStr("Required for blocked."),
       deliverable: optStr("Optional when files and summary suffice. Preserve separate requested text, usage, sources and evidence. For progress, quote a complete sentence from a verified read in both summary and deliverable."),
-      files: opt(arr(obj({ path: str({ minLength: 1, maxLength: 4096 }), name: optStr() }), { maxItems: 16 })),
+      public_text: opt(str({ minLength: 1, maxLength: 4000 })),
+      files: opt(arr(obj({ path: str({ minLength: 1, maxLength: 4096 }), name: optStr(), public: opt(bool()), caption: opt(str({ maxLength: 500 })) }), { maxItems: 16 })),
     }),
     execute: async (a, api, ctx) => {
       if (!a.summary.trim() || (a.state === "blocked" && !a.question?.trim())) return toolErrorResult("请简述结果，受阻时需提供具体问题。");
@@ -465,16 +472,19 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
           pending.report = { state: "blocked", summary: missingMaterials, question: missingMaterials, at: api.now() };
           return true;
         }, ctx)) return textToolResult(missingMaterials, { control: { terminate: true } });
+        checkPublicSelection(t, a.state, a.public_text, a.files, opts.redact);
+        const submitted: ChatAttachment[] = [];
         for (const [idx, file] of (a.files ?? []).entries()) {
           const path = await checkedFile(t, "kulo_publish_asset", file.path, api, ctx);
           await check(api, ctx, "kulo_publish_asset");
-          await opts.publishAsset(compact({ path, name: file.name }), { ...api, callId: `${api.callId}:file:${idx}` }, ctx);
+          submitted.push(await opts.publishAsset(compact({ path, name: file.name }), { ...api, callId: `${api.callId}:file:${idx}` }, ctx));
         }
         await api.commit(async tx => {
           const { t: cur, pending, input } = await activeMember(tx, api.conversationId, opts);
           if (cur.runEpoch !== t.runEpoch || (cur.latestReport && cur.latestReport.state !== "progress")) throw new MemberExpired();
           const result = memberReport(cur, opts.uploads, api.callId, compact({
             state: a.state, summary: opts.redact(a.summary.trim()), at: api.now(),
+            publicSubmission: publicSubmission(cur, a.state, a.public_text, a.files, submitted, opts.uploads, opts.redact),
             deliverable: a.deliverable?.trim() ? opts.redact(a.deliverable.trim()) : undefined,
             question: a.state === "blocked" ? opts.redact(a.question!.trim()) : undefined,
           }));

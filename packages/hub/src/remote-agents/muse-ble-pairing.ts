@@ -90,7 +90,7 @@ export function generateMuseDeviceIdentity(rand: (n: number) => Buffer = randomB
     suffix,
     nodeId: `gadget-${suffix}`,
     deviceId: `hatch-link:${mac}`,
-    bleName: `MuseGadget${suffix.toUpperCase()}`,
+    bleName: `MG-${suffix.slice(-4).toUpperCase()}`,
   };
 }
 
@@ -566,6 +566,7 @@ export class MuseBleSetupController {
       allowPrivateNetwork?: boolean;
       onStage?: (stage: "handshaking" | "verifying") => void;
       onProvision: (creds: MuseBleProvisionedCredentials, isStillValid: () => boolean) => Promise<void>;
+      onError?: (status: string) => void;
       onComplete: () => void;
     },
   ) {}
@@ -647,8 +648,12 @@ export class MuseBleSetupController {
       plaintext = this.opts.pairing.decrypt(envelope);
     } catch (err) {
       const status = err instanceof MusePairingError ? err.status : "error_pairing_decrypt";
-      await this.sendStatus(status);
-      this.opts.transport.disconnect(DISCONNECT_AFTER_ERROR_MS);
+      try {
+        await this.sendStatus(status);
+      } finally {
+        this.opts.onError?.(status);
+        this.opts.transport.disconnect(DISCONNECT_AFTER_ERROR_MS);
+      }
       return;
     }
     await this.handleMessage(Buffer.from(plaintext, "utf8"), true);
@@ -657,8 +662,12 @@ export class MuseBleSetupController {
   async #handleClientFinished(command: Record<string, unknown>): Promise<void> {
     const generation = this.opts.pairing.handleClientFinished(command);
     if (!generation) {
-      await this.sendStatus("error_pairing_decrypt");
-      this.opts.transport.disconnect(DISCONNECT_AFTER_ERROR_MS);
+      try {
+        await this.sendStatus("error_pairing_decrypt");
+      } finally {
+        this.opts.onError?.("error_pairing_decrypt");
+        this.opts.transport.disconnect(DISCONNECT_AFTER_ERROR_MS);
+      }
       return;
     }
     await this.sendStatus("pairing_confirmed", generation);
@@ -718,8 +727,12 @@ export class MuseBleSetupController {
         await this.opts.onProvision(creds, () => this.opts.pairing.isProvisioningValid(generation));
       } catch (err) {
         const status = err instanceof MuseProvisionFailedError ? err.status : "auth_failed";
-        await this.sendStatus(status, generation);
-        this.opts.transport.disconnect(500);
+        try {
+          await this.sendStatus(status, generation);
+        } finally {
+          this.opts.onError?.(status);
+          this.opts.transport.disconnect(500);
+        }
         return;
       }
       await this.sendStatus("auth_ok", generation);

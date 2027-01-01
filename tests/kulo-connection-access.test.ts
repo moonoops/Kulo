@@ -5,7 +5,7 @@ import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import type { MainBrainMcpToolName } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { KuloConnections } from "../packages/hub/src/connections.js";
-import { connectionSpeaker, privateConnectionChat } from "../packages/hub/src/connection-access.js";
+import { connectionSpeaker, privateConnectionChat, privateConnectionExecutor } from "../packages/hub/src/connection-access.js";
 import type { ConnectionExecutionBackend } from "../packages/hub/src/connection-execution.js";
 import { reviewedMaterial } from "../packages/hub/src/recurring-handoff.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
@@ -51,6 +51,25 @@ async function fixture() {
 }
 
 describe("controlled connection access", () => {
+  it("keeps group voice and its delegated work unprivileged even when only Kulo remains", async () => {
+    const { hub, bridge, hidden, open } = await fixture();
+    const t = await hub.collaboration.saveTopic({ title: "Call", members: ["kulo"] });
+    const list = async () => (await bridge.list(caller(t.conversationId), BG)).connections.map(c => c.id);
+    const opts = { topicId: t.id };
+    expect(await list()).toContain(hidden.id);
+    await sendAndWait(hub, "检查一下", { ...opts, requestId: "voice:test:1", voiceDelegation: true, voiceRawText: "检查一下",
+      voiceTarget: { targetAgentId: "kulo", expectedWorkspaceRevision: t.collaboration!.revision },
+      voiceReply: { callId: "test", delegationId: "1", delivery: "chat" } });
+    expect(await list()).toEqual([open.id]);
+    await expect(bridge.use(caller(t.conversationId), op(hidden.id), BG)).rejects.toMatchObject({ code: "connection_not_found" });
+    await waitForTopicSettled(hub, t.id);
+    await sendAndWait(hub, "改用文字", opts);
+    await waitForTopicSettled(hub, t.id, v => v.messages.filter(m => m.role === "assistant").length === 2);
+    expect(await list()).toContain(hidden.id);
+    expect(privateConnectionExecutor({ version: 1, mode: "self", memberId: "kulo", authorId: "kulo", groupVoice: true,
+      assistant, instructions: "", name: "Kulo", scope: "topic", grantKey: "test" })).toBe(false);
+  });
+
   it("separates ordinary chat and time queries, receipt-only projections and hidden connector turns", async () => {
     const { hub, scripted, hidden, execute } = await fixture();
     let report = "", page = "", connectorRead = false, saved = false;
@@ -159,13 +178,21 @@ describe("controlled connection access", () => {
       await expect(f.bridge.describe(c, { id: f.hidden.id, name: "not allowed", expectedRevision: f.hidden.revision }, BG)).rejects.toThrow();
       expect(await f.bridge.use(c, op(f.open.id), BG)).toMatchObject({ output: "payload-QR971" });
     }
-    const group = await f.hub.collaboration.saveTopic({ title: "Orchestrator", members: ["kulo", f.member.id], adminId: "kulo" });
+    const group = await f.hub.collaboration.saveTopic({ title: "Orchestrator", members: ["kulo", f.member.id] });
     const st = structuredClone(await f.state());
     const talk = st.topics![group.id]!.conversationId;
     st.workspaceReplies = { [talk]: { author: { id: f.member.id, name: "Orchestrator" }, remaining: [], revision: 1, sourceSubmissionId: 10, cursor: 0 } };
     expect(connectionSpeaker(st, talk)).toBe(f.member.id);
     expect(privateConnectionChat(st, talk)).toBe(false);
     expect(privateConnectionChat(st, talk, true)).toBe(false);
+    expect(connectionSpeaker(st, talk, true)).toBeUndefined();
+    expect(connectionSpeaker(st, talk, true, "kulo")).toBe("kulo");
+    expect(connectionSpeaker(st, talk, true, f.member.id)).toBe(f.member.id);
+    expect(privateConnectionChat(st, talk, true, "kulo")).toBe(false);
+    st.topics![group.id]!.collaboration!.members = ["kulo"];
+    expect(connectionSpeaker(st, talk, true)).toBeUndefined();
+    expect(connectionSpeaker(st, talk, true, f.member.id)).toBeUndefined();
+    expect(privateConnectionChat(st, talk, true, "kulo")).toBe(false);
     st.workspaceAgents![f.member.id]!.systemRole = "orchestrator";
     expect(privateConnectionChat(st, (await f.actor(f.member.id)).conversationId)).toBe(false);
     await f.hub.harness.commit(async tx => { (await tx.doc(SettingsAssistantDoc)).conversationId = 98765; }, BG);

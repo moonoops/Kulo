@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import { defineEntry, type EntryId, type Harness, type JsonObject } from "@earendil-works/pi-durable";
-import { wrapUntrustedXmlBlock } from "@kulo/protocol";
+import { wrapUntrustedXmlBlock, type VoiceCallTargetSelection } from "@kulo/protocol";
+import { assertWorkspaceVoiceEnabled } from "./workspace-system-agents.js";
 import { chatProjectScope } from "./chat-project-scope.js";
 import { historyRevocations } from "./history-revocations.js";
 import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
@@ -21,7 +22,7 @@ const recent = 16;
 
 export async function persistVoiceFact(
   deps: Access & { target: ResolvedVoiceConversation; callId: string; text: string; projectScope?: string | null;
-    refreshConversation: (id: number) => void },
+    voiceTarget?: VoiceCallTargetSelection; refreshConversation: (id: number) => void },
   ctx: Context = BG,
 ): Promise<string | undefined> {
   const { target, callId } = deps;
@@ -33,6 +34,7 @@ export async function persistVoiceFact(
     const topic = state.topics?.[target.topicId];
     if (!topic || topic.deletedAt != null || topic.archived || topic.conversationId !== +cid
       || state.conversationToTopic?.[String(cid)] !== topic.id) return;
+    assertWorkspaceVoiceEnabled(state, topic, deps.voiceTarget);
     const projectScope = await chatProjectScope(tx, topic, undefined, deps.projectScope ?? null);
     const memory = await tx.doc(BuiltinMemoryDoc);
     if (memory.unverifiedReplica || findMatchingForgottenTerm(text, forgottenForScope(await tx.doc(PersonalityDoc), topic.projectId))) return;

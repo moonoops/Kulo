@@ -47,7 +47,8 @@ function resolveCommandSource(devices: CommandDevices, principalId: string, know
 }
 
 export const isSharedClientCommand = (v: { type?: unknown }): v is P.ClientHttpCommand =>
-  P.CLIENT_HTTP_COMMAND_TYPES.some((a) => a === v.type);
+  // Mobile HTTP only exposes a stop bound to one live chat execution.
+  P.CLIENT_HTTP_COMMAND_TYPES.some((a) => a === v.type) && (v.type !== "ticket.stop" || "chatWork" in v && v.chatWork !== undefined);
 
 export function clientCommandReference(msg: P.ClientToHubMessage, selectedTopic?: string): CommandRef {
   const topicId = ("topicId" in msg ? readNonEmptyString(msg.topicId) : undefined) ?? (TOPIC_ACTIONS.has(msg.type) ? selectedTopic : undefined);
@@ -112,7 +113,7 @@ export async function dispatchClientCommand(
   }
   if (msg.type === "ticket.close") return hub.deliverClientMessage(msg, principalId);
   const source = resolveCommandSource(devices, principalId, session.sourceDeviceKnown, msg.originDeviceId);
-  if (msg.type === "ticket.steer") return hub.deliverClientMessage(msg, principalId, BACKGROUND_CONTEXT, source);
+  if (msg.type === "ticket.steer" || msg.type === "ticket.stop") return hub.deliverClientMessage(msg, principalId, BACKGROUND_CONTEXT, source);
   const topicId = msg.topicId || selectedTopic;
   if (msg.type === "chat.abort") return hub.deliverClientMessage({ ...msg, topicId }, principalId, BACKGROUND_CONTEXT, source);
   if (msg.targetDeviceId !== undefined && (typeof msg.targetDeviceId !== "string" || msg.targetDeviceId.length > 256 || /[\u0000-\u001f]/.test(msg.targetDeviceId))) {

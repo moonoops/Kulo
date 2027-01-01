@@ -1,0 +1,41 @@
+@reference "../../kulo.css";
+
+.kulo-work-avatar {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  pointer-events: none;
+}
+.kulo-agent-profile-header > .kulo-cat-picker-trigger,
+.kulo-topic-tree .kulo-topic-select { overflow: visible; }
+/* The group portrait is 36px, centered on the same grid as a 32px private portrait. */
+.kulo-topic-label > .kulo-work-avatar { margin-inline: -2px; }
+.kulo-work-avatar-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  opacity: 0;
+  transition: opacity 240ms;
+  background: color-mix(in srgb, var(--accent) 17%, transparent);
+  mask-image: radial-gradient(farthest-side, transparent calc(100% - 1.4px),
+    black calc(100% - 1px), black calc(100% - .4px), transparent);
+}
+.kulo-work-avatar-ring::before {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  background: conic-gradient(transparent 0deg 195deg, color-mix(in srgb, var(--accent) 28%, transparent) 260deg,
+    var(--accent) 318deg, color-mix(in srgb, var(--accent) 76%, var(--foreground)) 348deg, var(--accent) 354deg, transparent);
+  animation: kulo-work-avatar-spin 3.2s linear infinite paused;
+}
+.kulo-work-avatar[data-working] > .kulo-work-avatar-ring { opacity: 1; }
+.kulo-work-avatar[data-working] > .kulo-work-avatar-ring::before { animation-play-state: running; }
+@keyframes kulo-work-avatar-spin { to { transform: rotate(1turn); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .kulo-work-avatar-ring { transition: none; background: var(--accent); }
+  .kulo-work-avatar-ring::before { content: none; }
+}
+:root[data-reduce-motion="true"] .kulo-work-avatar-ring { transition: none; background: var(--accent); }
+:root[data-reduce-motion="true"] .kulo-work-avatar-ring::before { content: none; }

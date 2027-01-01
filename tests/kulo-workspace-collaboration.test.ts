@@ -27,7 +27,7 @@ describe("workspace collaboration", () => {
     const ws = hub.collaboration;
     const a = await ws.saveAgent(coder);
     const members = [a.id, "kulo"];
-    const group = await ws.saveTopic({ title: "Team", members, adminId: a.id });
+    const group = await ws.saveTopic({ title: "Team", members });
     const item = await ws.saveTopic({ title: "Work", parentId: group.id });
     const toggle = { id: a.id, name: a.name, revision: a.revision, enabled: false };
     const off = await api.post<P.WorkspaceAgent>(agents, toggle);
@@ -48,9 +48,9 @@ describe("workspace collaboration", () => {
     expect(list.find(t => t.id === a.topicId)?.collaboration?.enabled).toBe(false);
     for (const topic of [group, item]) {
       const current = list.find(t => t.id === topic.id)!;
-      expect(current.collaboration).toMatchObject({ members, adminId: a.id });
+      expect(current.collaboration).toMatchObject({ members });
       const renamed = await restored.saveTopic({ ...update(current), title: current.title + " 2" });
-      expect(renamed.collaboration).toMatchObject({ members, adminId: a.id });
+      expect(renamed.collaboration).toMatchObject({ members });
     }
     const on = await restored.saveAgent({ id: a.id, name: edited.name, revision: edited.revision, enabled: true });
     expect(on).toMatchObject({ ...edited, enabled: true, revision: edited.revision + 1 });
@@ -133,8 +133,8 @@ describe("workspace collaboration", () => {
       await code(ws.saveTopic({ ...update(main), members }, undefined, BG, source), "invalid_collaboration");
     }
     const legacy = await legacyPlanTopic(hub, "Legacy", members, "orchestrator");
-    const renamed = await ws.saveTopic({ ...update(legacy), title: "Renamed", members, adminId: "orchestrator" });
-    expect(renamed.collaboration).toMatchObject({ members, adminId: "orchestrator" });
+    const renamed = await ws.saveTopic({ ...update(legacy), title: "Renamed", members });
+    expect(renamed.collaboration).toMatchObject({ members });
     expect((await ws.getEfforts(legacy.id)).members.map(m => m.id)).toEqual(["kulo"]);
     const item = await ws.saveTopic({ title: "New item", parentId: legacy.id }, undefined, BG, "mobile");
     expect(item.collaboration?.members).toEqual(["kulo"]);
@@ -142,9 +142,10 @@ describe("workspace collaboration", () => {
     await code(ws.saveTopic({ title: "New", parentId: legacy.id, members }), "invalid_collaboration");
     const explicit = await legacyPlanTopic(hub, "Explicit", ["orchestrator"], "orchestrator", legacy.id);
     const updated = await ws.saveTopic({ ...update(explicit), title: "Renamed item" });
-    expect(updated.collaboration).toMatchObject({ members: ["orchestrator"], adminId: "orchestrator" });
-    const demoted = await ws.saveTopic({ ...update(renamed), adminId: "kulo" });
-    await code(ws.saveTopic({ ...update(demoted), adminId: "orchestrator" }), "invalid_collaboration");
+    expect(updated.collaboration).toMatchObject({ members: ["orchestrator"] });
+    expect(updated.collaboration).not.toHaveProperty("adminId");
+    expect(renamed.collaboration).not.toHaveProperty("adminId");
+    await code(ws.saveTopic({ ...update(renamed), adminId: "kulo" }), "invalid_collaboration");
     const solo = await legacyPlanTopic(hub, "Legacy solo", ["orchestrator"]);
     await code(ws.saveTopic({ title: "Solo item", parentId: solo.id }), "invalid_collaboration");
     expect((await ws.saveTopic({ ...update(solo), title: "Still here" })).collaboration?.members).toEqual(["orchestrator"]);
@@ -156,10 +157,12 @@ describe("workspace collaboration", () => {
     const ws = hub.collaboration;
     const who = await ws.saveAgent(coder);
     const members = ["kulo", who.id];
-    const group = (await api.post<P.TopicSummary>(topics, { title: "Build", members, adminId: who.id, note: "Deadline", avatar: "shiba" })).data;
-    expect(group.collaboration).toMatchObject({ kind: "topic", members, adminId: who.id, revision: 1 });
+    const group = (await api.post<P.TopicSummary>(topics, { title: "Build", members, note: "Deadline", avatar: "shiba" })).data;
+    expect(group.collaboration).toMatchObject({ kind: "topic", members, revision: 1 });
+    expect(group.collaboration).not.toHaveProperty("adminId");
+    await code(ws.saveTopic({ ...update(group), adminId: who.id, title: "Bad rename" }), "invalid_collaboration");
     const item = await ws.saveTopic({ title: "Check", parentId: group.id });
-    expect(item.collaboration).toMatchObject({ kind: "item", members, adminId: who.id, done: false });
+    expect(item.collaboration).toMatchObject({ kind: "item", members, done: false });
     expect(item.conversationId).not.toBe(group.conversationId);
     const done = await ws.saveTopic({ ...update(item), done: true });
     expect(done.collaboration).toMatchObject({ done: true, revision: 2 });

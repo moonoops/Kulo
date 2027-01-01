@@ -121,3 +121,21 @@ it("keeps foreground model calls and their actual input bounded across a long re
   // Allow timestamps and varying IDs. One added review alone is over 2 KiB.
   long.forEach((bytes, i) => expect(bytes).toBeLessThanOrEqual(short[i]! + 256));
 });
+
+it("answers a plain blocker from known context and resumes the original assignment", async () => {
+  const clarification = "按原要求使用昨天的公开数据。";
+  const attempts: string[] = [];
+  const { children } = await exercise(["Neon"], ids => {
+    const coordinate = assignmentWorker(() => ids[0]!, "核对订单", "", [clarification]);
+    return (ctx, call) => {
+      if (collectContextTools(ctx).has("kulo_work")) return coordinate(ctx, call);
+      attempts.push(allUserText(ctx));
+      return attempts.length === 1
+        ? reportTurn("缺少日期", { state: "blocked", question: "使用哪一天的数据？" })
+        : reportTurn("已核对昨天的公开数据。");
+    };
+  }, "请让 Neon 根据昨天的公开数据核对订单。");
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toContain(clarification);
+  expect(children[0]?.runEpoch).toBe(2);
+});

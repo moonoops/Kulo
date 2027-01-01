@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,13 +42,14 @@ const HELPER_INFO_PLIST = [
 ].join("");
 
 export interface MuseBleTransportCallbacks {
+  onAuthorization?: (state: string) => void;
   onBluetoothState: (state: string) => void;
   onAdvertising: () => void;
   onSubscribed: (mtu: number) => void;
   onWrite: (packet: Buffer) => void;
   onDisconnected: () => void;
   onError: (code: string, detail?: string) => void;
-  onStopped: () => void;
+  onStopped: (detail?: string) => void;
 }
 
 export interface MuseBleRunningTransport extends MuseBleTransportPort {
@@ -66,6 +68,8 @@ export type MuseBleTransportFactory = (
 export interface MuseBlePairingManagerOptions {
   stateDir?: string;
   binaryPath?: string;
+  hostName?: string;
+  pairingSource?: P.MuseBlePairingSource;
   baseFetch?: typeof fetch;
   allowPrivateNetwork?: boolean;
   redact: (text: string) => string;
@@ -84,6 +88,29 @@ export interface MuseBlePairingManagerOptions {
   onStatusChanged?: (accountId: string) => void;
 }
 
+const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/;
+const SUFFIX_RE = /^[0-9a-f]{6}$/;
+const SHORT_BLE_NAME_RE = /^MG-[0-9A-F]{4}$/;
+
+function resolveDisplayHostName(override?: string): string | undefined {
+  const raw = (override ?? os.hostname()).trim().replace(/\.local$/i, "");
+  return raw || undefined;
+}
+
+function parsePersistedIdentity(raw: unknown): MuseDeviceIdentity | undefined {
+  if (!isRecord(raw)) return undefined;
+  const mac = typeof raw.mac === "string" ? raw.mac.trim().toLowerCase() : "";
+  const suffix = typeof raw.suffix === "string" ? raw.suffix.trim().toLowerCase() : "";
+  const nodeId = typeof raw.nodeId === "string" ? raw.nodeId.trim() : "";
+  const deviceId = typeof raw.deviceId === "string" ? raw.deviceId.trim().toLowerCase() : "";
+  if (!MAC_RE.test(mac) || !SUFFIX_RE.test(suffix) || nodeId !== `gadget-${suffix}` || deviceId !== `hatch-link:${mac}`) {
+    return undefined;
+  }
+  const rawBle = typeof raw.bleName === "string" ? raw.bleName.trim() : "";
+  const bleName = SHORT_BLE_NAME_RE.test(rawBle) ? rawBle : `MG-${suffix.slice(-4).toUpperCase()}`;
+  return { mac, suffix, nodeId, deviceId, bleName };
+}
+
 function runCommand(command: string, args: readonly string[], timeoutMs = 60_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"], env: { PATH: "/usr/bin:/bin" } });
@@ -100,16 +127,19 @@ function runCommand(command: string, args: readonly string[], timeoutMs = 60_000
   });
 }
 
-function bluetoothErrorMessage(state: string): string {
+function bluetoothErrorMessage(state: string, hostName?: string): string {
+  const hostPrefix = hostName ? `「${hostName}」` : "";
   switch (state) {
     case "powered_off":
-      return "Mac 蓝牙未开启，请先在系统设置中打开蓝牙后重试。";
+      return `${hostPrefix || "Mac "}蓝牙未开启，请先在系统设置中打开蓝牙后重试。`;
     case "unauthorized":
-      return "未授予蓝牙权限，请在「系统设置 → 隐私与安全性 → 蓝牙」中允许 Kulo 使用蓝牙后重试。";
+      return hostName
+        ? `未授予蓝牙权限，请在「${hostName}」的「系统设置 → 隐私与安全性 → 蓝牙」中允许 Kulo 使用蓝牙后重试。`
+        : "未授予蓝牙权限，请在「系统设置 → 隐私与安全性 → 蓝牙」中允许 Kulo 使用蓝牙后重试。";
     case "unsupported":
-      return "当前 Mac 硬件不支持低功耗蓝牙（BLE）外设广播。";
+      return `${hostPrefix || "当前 Mac "}硬件不支持低功耗蓝牙（BLE）外设广播。`;
     default:
-      return `蓝牙不可用（${state}），请检查本机蓝牙状态后重试。`;
+      return `${hostPrefix}蓝牙不可用（${state}），请检查本机蓝牙状态后重试。`;
   }
 }
 
@@ -130,6 +160,7 @@ class ActiveBleSession {
   state: P.MuseBlePairingState = "starting";
   bluetoothState?: string;
   error?: string;
+  provisionError?: string;
   transport?: MuseBleRunningTransport;
   windowTimer?: ReturnType<typeof setTimeout>;
   shutdownTimer?: ReturnType<typeof setTimeout>;
@@ -147,6 +178,8 @@ export class MuseBlePairingManager {
   readonly #o: MuseBlePairingManagerOptions;
   #active: ActiveBleSession | null = null;
   #lastByAccount = new Map<string, P.MuseBlePairingStatus>();
+  #identities = new Map<string, MuseDeviceIdentity>();
+  #identitiesLoaded = false;
   #helperPromise?: Promise<string>;
 
   constructor(options: MuseBlePairingManagerOptions) {
@@ -154,13 +187,77 @@ export class MuseBlePairingManager {
   }
 
   #now(): number { return this.#o.now ? this.#o.now() : Date.now(); }
+  #hostName(): string | undefined { return resolveDisplayHostName(this.#o.hostName); }
+  #pairingSource(): P.MuseBlePairingSource { return this.#o.pairingSource ?? "hub"; }
+
+  #identityStorePath(): string | undefined {
+    if (!this.#o.stateDir) return undefined;
+    return path.join(this.#o.stateDir, ".secure", "muse-ble", "identities.json");
+  }
+
+  #loadPersistedIdentities(): void {
+    if (this.#identitiesLoaded) return;
+    this.#identitiesLoaded = true;
+    const filePath = this.#identityStorePath();
+    if (!filePath || !fs.existsSync(filePath)) return;
+    try {
+      const st = fs.lstatSync(filePath);
+      if (!st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024) return;
+      const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!isRecord(parsed)) return;
+      for (const [accountId, val] of Object.entries(parsed)) {
+        const identity = parsePersistedIdentity(val);
+        if (identity) this.#identities.set(accountId, identity);
+      }
+    } catch {
+      // Ignore corrupt cache and generate fresh identity on demand.
+    }
+  }
+
+  #savePersistedIdentities(): void {
+    const filePath = this.#identityStorePath();
+    if (!filePath) return;
+    const dir = path.dirname(filePath);
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const dirSt = fs.lstatSync(dir);
+      if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) return;
+      if (fs.existsSync(filePath)) {
+        const existingSt = fs.lstatSync(filePath);
+        if (existingSt.isSymbolicLink() || !existingSt.isFile()) return;
+      }
+      const payload = JSON.stringify(Object.fromEntries(this.#identities.entries()), null, 2);
+      const tmp = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, payload, { mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+    } catch {
+      // Keep in-memory identity if disk persistence is unavailable.
+    }
+  }
+
+  #getOrCreateIdentity(accountId: string): MuseDeviceIdentity {
+    this.#loadPersistedIdentities();
+    const existing = this.#identities.get(accountId);
+    if (existing) return existing;
+    const created = generateMuseDeviceIdentity();
+    this.#identities.set(accountId, created);
+    this.#savePersistedIdentities();
+    return created;
+  }
+
+  clearIdentity(accountId: string): void {
+    this.#loadPersistedIdentities();
+    if (this.#identities.delete(accountId)) {
+      this.#savePersistedIdentities();
+    }
+  }
 
   isSupported(): { supported: boolean; reason?: string } {
     if (this.#o.createTransport) return { supported: true };
     if (process.platform !== "darwin") {
       return {
         supported: false,
-        reason: "一键蓝牙配对仅支持运行在 macOS 上的 Kulo Hub；其他系统可在下方「高级」手动导入 pairing.json。",
+        reason: "一键蓝牙配对仅支持运行在 macOS 上的 Kulo；其他系统可在下方「高级」手动导入 pairing.json。",
       };
     }
     return { supported: true };
@@ -172,12 +269,22 @@ export class MuseBlePairingManager {
       return this.#snapshotSession(this.#active, cap);
     }
     const prev = this.#lastByAccount.get(accountId);
-    if (prev) return { ...prev, supported: cap.supported, unsupportedReason: cap.reason };
+    if (prev) {
+      return compact({
+        ...prev,
+        supported: cap.supported,
+        unsupportedReason: cap.reason,
+        hostName: this.#hostName(),
+        pairingSource: this.#pairingSource(),
+      });
+    }
     return compact({
       accountId,
       supported: cap.supported,
       unsupportedReason: cap.reason,
       state: "idle" as const,
+      hostName: this.#hostName(),
+      pairingSource: this.#pairingSource(),
     });
   }
 
@@ -201,13 +308,13 @@ export class MuseBlePairingManager {
       throw new KuloHttpError(400, "invalid_muse_sdk_config", "SDK Token 格式无效（应为 gadgets.muse.ai 签发的 mgst_...）。");
     }
     const effectiveSdkToken = inputToken || existing?.sdkToken;
-    const advertisementMode: P.MuseBleAdvertisementMode = opts.advertisementMode === "name-and-service"
-      ? "name-and-service"
-      : "name-only";
+    const advertisementMode: P.MuseBleAdvertisementMode = opts.advertisementMode === "name-only"
+      ? "name-only"
+      : "name-and-service";
 
     this.#stopActiveSession();
 
-    const identity = generateMuseDeviceIdentity();
+    const identity = this.#getOrCreateIdentity(accountId);
     const windowMs = this.#o.setupWindowMs ?? SETUP_WINDOW_MS;
     const session = new ActiveBleSession(accountId, identity, advertisementMode, this.#now() + windowMs);
     this.#active = session;
@@ -224,23 +331,41 @@ export class MuseBlePairingManager {
 
     let controller: MuseBleSetupController | null = null;
     const callbacks: MuseBleTransportCallbacks = {
+      onAuthorization: (authState) => {
+        if (session.closed) return;
+        if (authState === "not_determined") {
+          session.bluetoothState = "not_determined";
+          if (session.state === "starting") {
+            session.state = "awaiting_permission";
+            this.#notify(session);
+          }
+        } else if (authState === "denied" || authState === "restricted") {
+          session.bluetoothState = "unauthorized";
+          this.#failSession(session, bluetoothErrorMessage("unauthorized", this.#hostName()));
+        }
+      },
       onBluetoothState: (btState) => {
         if (session.closed) return;
         session.bluetoothState = btState;
-        if (btState === "powered_off" || btState === "unauthorized" || btState === "unsupported") {
-          this.#failSession(session, bluetoothErrorMessage(btState));
+        if (btState === "powered_on") {
+          if (session.state === "awaiting_permission") {
+            session.state = "starting";
+            this.#notify(session);
+          }
+        } else if (btState === "powered_off" || btState === "unauthorized" || btState === "unsupported") {
+          this.#failSession(session, bluetoothErrorMessage(btState, this.#hostName()));
         }
       },
       onAdvertising: () => {
         if (session.closed) return;
-        if (session.state === "starting" || session.state === "connected") {
+        if (session.state === "starting" || session.state === "awaiting_permission" || session.state === "connected") {
           session.state = "advertising";
           this.#notify(session);
         }
       },
       onSubscribed: () => {
         if (session.closed) return;
-        if (session.state === "advertising" || session.state === "starting") {
+        if (session.state === "advertising" || session.state === "starting" || session.state === "awaiting_permission") {
           session.state = "connected";
           this.#notify(session);
         }
@@ -262,10 +387,14 @@ export class MuseBlePairingManager {
         if (code === "second_central_rejected") return;
         this.#failSession(session, transportErrorMessage(code, detail));
       },
-      onStopped: () => {
+      onStopped: (detail) => {
         if (session.closed) return;
         if (session.state !== "paired" && session.state !== "error") {
-          this.#failSession(session, "蓝牙配对进程已意外退出，请重试。");
+          const cleanDetail = detail ? this.#o.redact(detail).trim() : "";
+          const fallback = cleanDetail
+            ? `蓝牙配对进程已意外退出（${cleanDetail}），请重试。`
+            : "蓝牙配对进程已意外退出，请重试。";
+          this.#failSession(session, session.provisionError || fallback);
         }
       },
     };
@@ -300,6 +429,17 @@ export class MuseBlePairingManager {
       },
       onProvision: async (creds, isStillValid) => {
         await this.#verifyAndCommit(session, creds, effectiveSdkToken, isStillValid);
+      },
+      onError: (status) => {
+        if (session.closed || session.state === "paired" || session.state === "error") return;
+        const message = session.provisionError || (
+          status === "error_pairing_decrypt"
+            ? "蓝牙加密握手校验失败，请重试。"
+            : status === "auth_failed"
+              ? "Muse 账号凭据校验失败，请确认 SDK Token 有效后重试。"
+              : `蓝牙配对失败（${status}），请重试。`
+        );
+        this.#failSessionDeferred(session, message, Math.min(this.#o.shutdownDelayMs ?? BLE_SHUTDOWN_DELAY_MS, 500));
       },
       onComplete: () => {
         if (session.closed) return;
@@ -359,9 +499,11 @@ export class MuseBlePairingManager {
     });
     const vmRes = await fetchMuseVms(probeCreds, this.#o.baseFetch, this.#o.allowPrivateNetwork, this.#o.redact);
     if (vmRes.status < 200 || vmRes.status >= 300 || vmRes.vms.length === 0) {
+      session.provisionError = "Muse 账号凭据校验失败，请确认 SDK Token 有效后重试。";
       throw new MuseProvisionFailedError("auth_failed");
     }
     if (!isStillValid() || session.closed) {
+      session.provisionError = "配对会话已失效，请重新开始蓝牙配对。";
       throw new MuseProvisionFailedError("error_storage");
     }
     const pairingRecord: Record<string, unknown> = compact({
@@ -381,7 +523,11 @@ export class MuseBlePairingManager {
         pairingJson: JSON.stringify(pairingRecord),
         ...(sdkToken ? { sdkToken } : {}),
       });
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? this.#o.redact(err.message).trim() : "";
+      session.provisionError = detail
+        ? `已收到配对凭据，但保存到 Kulo 失败：${detail}`
+        : "已收到配对凭据，但保存到 Kulo 失败，请重试。";
       throw new MuseProvisionFailedError("error_storage");
     }
   }
@@ -397,6 +543,21 @@ export class MuseBlePairingManager {
     this.#lastByAccount.set(session.accountId, snap);
     if (this.#active === session) this.#active = null;
     this.#notify(session);
+  }
+
+  #failSessionDeferred(session: ActiveBleSession, message: string, delayMs: number): void {
+    session.state = "error";
+    session.error = message;
+    if (session.windowTimer) { clearTimeout(session.windowTimer); session.windowTimer = undefined; }
+    const snap = this.#snapshotSession(session, this.isSupported());
+    this.#lastByAccount.set(session.accountId, snap);
+    this.#notify(session);
+    session.shutdownTimer = setTimeout(() => {
+      session.closed = true;
+      session.transport?.stop();
+      if (this.#active === session) this.#active = null;
+    }, Math.max(0, delayMs));
+    session.shutdownTimer.unref?.();
   }
 
   #stopActiveSession(): void {
@@ -422,6 +583,8 @@ export class MuseBlePairingManager {
       bluetoothState: session.bluetoothState,
       bleName: session.identity.bleName,
       nodeId: session.identity.nodeId,
+      hostName: this.#hostName(),
+      pairingSource: this.#pairingSource(),
       advertisementMode: session.advertisementMode,
       expiresAt: session.expiresAt,
       error: session.error,
@@ -487,7 +650,13 @@ export class MuseBlePairingManager {
     let currentMtu = MUSE_BLE_DEFAULT_ATT_MTU;
     let closed = false;
     let lineBuf = "";
+    let stderrTail = "";
     const staggerMs = this.#o.chunkStaggerMs ?? MUSE_BLE_CHUNK_STAGGER_MS;
+
+    child.stdin?.on("error", () => { closed = true; });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
+    });
 
     const sendCmd = (record: Record<string, unknown>) => {
       if (closed || !child.stdin || child.stdin.destroyed) return;
@@ -504,7 +673,9 @@ export class MuseBlePairingManager {
       try { parsed = JSON.parse(line); } catch { return; }
       if (!isRecord(parsed)) return;
       const ev = typeof parsed.event === "string" ? parsed.event : "";
-      if (ev === "bluetooth") {
+      if (ev === "authorization") {
+        if (typeof parsed.state === "string") callbacks.onAuthorization?.(parsed.state);
+      } else if (ev === "bluetooth") {
         if (typeof parsed.state === "string") callbacks.onBluetoothState(parsed.state);
       } else if (ev === "advertising") {
         callbacks.onAdvertising();
@@ -537,13 +708,26 @@ export class MuseBlePairingManager {
       if (lineBuf.length > 8192) lineBuf = "";
     });
 
-    const markClosed = () => {
+    const formatExitDetail = (codeOrErr?: number | Error | null, signal?: NodeJS.Signals | null): string | undefined => {
+      const lastLine = stderrTail
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(-1)[0];
+      if (lastLine) return lastLine.slice(0, 200);
+      if (codeOrErr instanceof Error && codeOrErr.message) return codeOrErr.message.slice(0, 200);
+      if (signal) return `signal ${signal}`;
+      if (typeof codeOrErr === "number" && codeOrErr !== 0) return `exit ${codeOrErr}`;
+      return undefined;
+    };
+
+    const markClosed = (codeOrErr?: number | Error | null, signal?: NodeJS.Signals | null) => {
       if (closed) return;
       closed = true;
-      callbacks.onStopped();
+      callbacks.onStopped(formatExitDetail(codeOrErr, signal));
     };
-    child.once("exit", markClosed);
-    child.once("error", markClosed);
+    child.once("close", (code, signal) => markClosed(code, signal));
+    child.once("error", (err) => markClosed(err));
 
     const stop = () => {
       if (!closed) {

@@ -295,9 +295,9 @@ describe("Kulo model-facing tool contracts", () => {
     const { call, handler, tools, mcp } = await setup("main");
     const present = tools.find(t => t.name === "kulo_present")!.inputSchema.properties!;
     expect(present.actions).toMatchObject({ maxItems: 12, items: { properties: { fields_json: { maxLength: 16_384 } } } });
-    expect(present.limit).toMatchObject({ minimum: 1, maximum: 24_000 });
+    expect(present.limit).toMatchObject({ minimum: 1, maximum: 131_072 });
     const guide = mcp.callGuide();
-    for (const term of ["limit=12000", "nextOffset", "fields_json", "16384", "120000", "65536", "30000", "8000", "UTF-8 bytes", "mode=phrase", "256"])
+    for (const term of ["omit limit", "nextOffset", "fields_json", "16384", "120000", "65536", "30000", "8000", "UTF-8 bytes", "mode=phrase", "256"])
       expect(guide).toContain(term);
     const zh = "中".repeat(15_998);
     const valid = [
@@ -331,8 +331,8 @@ describe("Kulo model-facing tool contracts", () => {
     const bytes = (await call("kulo_batch_read", { code: "中".repeat(6000) })).result;
     expect(bytes.structuredContent).toMatchObject({ issues: [{ unit: "UTF-8 bytes", actual: 18000, maximum: 16384 }] });
     const page = { action: "inspect_asset", asset_id: "authorized" };
-    const limit = (await call("kulo_present", { ...page, limit: 25_000 })).result;
-    expect(limit.structuredContent).toMatchObject({ issues: [{ actual: 25_000, minimum: 1, maximum: 24_000, unit: "UTF-16 units" }] });
+    const limit = (await call("kulo_present", { ...page, limit: 131_073 })).result;
+    expect(limit.structuredContent).toMatchObject({ issues: [{ actual: 131_073, minimum: 1, maximum: 131_072, unit: "UTF-16 units" }] });
     expect(limit.content[0]!.text).toContain("offset=nextOffset");
     expect(handler).not.toHaveBeenCalled();
     for (const args of [page, { ...page, offset: 12000, limit: 24_000 }])
@@ -392,7 +392,7 @@ describe("Kulo model-facing tool contracts", () => {
     const delegate = { action: "delegate", member_id: "id", goal: "do work" };
     for (const [name, args] of [
       ["kulo_context", { action: "recall", query: "a", ref: "b" }],
-      ["kulo_context", { action: "history_read", ref: "a", limit: 6001 }],
+      ["kulo_context", { action: "history_read", ref: "a", limit: 131_073 }],
       ["kulo_work", { action: "wait", task_id: "a" }],
       ["kulo_work", { action: "revise", task_id: "a" }],
       ["kulo_work", { ...delegate, context_summary: "x".repeat(16_001), attachments: Array(17).fill("a") }],
@@ -411,6 +411,20 @@ describe("Kulo model-facing tool contracts", () => {
       ["kulo_work", { action: "accept", task_id: "a", feedback: "ok" }],
     ] as const) expect((await own.call(name, args)).result.isError).toBeUndefined();
     expect(own.handler).toHaveBeenCalledTimes(8);
+  });
+
+  it("keeps managed result inputs scoped to prepare and delegate on the coordinator's MCP", async () => {
+    const { call, handler } = await setup("readOnly", ["kulo_work"]);
+    const inputs = ["result_" + "a".repeat(64)];
+    for (const args of [
+      { action: "prepare" }, { action: "prepare", inputs, path: "x" },
+      { action: "prepare", inputs: Array(17).fill(inputs[0]) }, { action: "status", inputs },
+    ]) expect((await call("kulo_work", args)).result.structuredContent).toMatchObject({ side_effect: false });
+    expect(handler).not.toHaveBeenCalled();
+    for (const args of [
+      { action: "prepare", inputs }, { action: "delegate", member_id: "tester", goal: "verify", inputs },
+    ]) expect((await call("kulo_work", args)).result.isError).toBeUndefined();
+    expect(handler).toHaveBeenCalledTimes(2);
   });
 
   it("accepts each skill, history, web and presentation action after rejecting missing fields", async () => {

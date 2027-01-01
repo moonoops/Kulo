@@ -21,6 +21,7 @@ import { asksAboutHistory, hasSemanticRecallCue, historyQuery, isOnlyQuestion, n
 import { declinesHistory, historyQuestions, questionMatch } from "./history-questions.js";
 import type { HistoryOmission } from "./recall-observation.js";
 import { HistorySearchCoverage, promoteUnseen, restoreSearchOrder } from "./history-search-coverage.js";
+import { historyReadLimit, historyReadPage } from "./history-read-page.js";
 import { firstMatchOffset, historyExcerptLength, normalizeHistory, pickBestWindowTurn, queryTokensForWindow, rareHistoryTerms, sliceSpeakerSafeExcerpt } from "./history-ranking.js";
 import type { RawRagHistoryCandidateInput } from "./rawrag-service.js";
 import {
@@ -803,9 +804,9 @@ export class AuthorizedHistory {
     const [prevContext, nextContext] = await Promise.all([toSnippet(adj.prev, true), toSnippet(adj.next, false)]);
     return { prevContext, nextContext };
   }
-  async read(caller: number, input: P.MemoryHistoryRead, ctx: Context = BG): Promise<P.MemoryHistoryPage> {
+  async read(caller: number, input: P.MemoryHistoryRead, ctx: Context = BG, inlineTextBytes?: number): Promise<P.MemoryHistoryPage> {
     if (!uint(caller, 1)) denied();
-    const { topicId: _t, topicTitle: _n, messageId: _m, archived: _a, ...page } = await this.#read(input, ctx, caller);
+    const { topicId: _t, topicTitle: _n, messageId: _m, archived: _a, ...page } = await this.#read(input, ctx, caller, undefined, inlineTextBytes);
     return page;
   }
   /** Old project tool, now using exactly the same consent and live turn checks.
@@ -875,24 +876,23 @@ export class AuthorizedHistory {
       for (const ref of refs) await this.#authorizedLink(tx, access, ref, caller);
     }, ctx);
   }
-  #read(input: P.MemoryHistoryRead, context: Context, caller?: number, topicId?: string): Promise<P.MemoryHistoryOriginal> {
+  #read(input: P.MemoryHistoryRead, context: Context, caller?: number, topicId?: string, inlineTextBytes?: number): Promise<P.MemoryHistoryOriginal> {
     if (!input || typeof input.ref !== "string" || !/^[0-9a-f]{40}$/.test(input.ref)
-      || (input.offset != null && !uint(input.offset)) || (input.limit != null && !uint(input.limit, 1, 16000))) invalid();
+      || (input.offset != null && !uint(input.offset)) || (input.limit != null && !uint(input.limit, 1, historyReadLimit(16_000, inlineTextBytes)))) invalid();
     return this.#tx(async (tx, access) => {
       const { link, source, item, withContext } = await this.#authorizedLink(tx, access, input.ref, caller, topicId);
-      const offset = input.offset ?? link.offset;
-      if (offset > item.text.length) invalid();
-      const text = item.text.slice(offset, offset + (input.limit ?? 3000));
-      const to = offset + text.length;
+      if ((input.offset ?? link.offset) > item.text.length) invalid();
       const { prevContext, nextContext } = withContext && (input.offset === undefined || input.offset === 0)
         ? await this.#neighborSnippets(tx, access, source, item, RAWRAG_NEIGHBOR_SNIPPET_MAX_CHARS)
         : { prevContext: undefined, nextContext: undefined };
-      return compact({
-        ref: input.ref, citation: citation(input.ref), topicId: source.topic.id, topicTitle: source.topic.title,
-        messageId: item.id, archived: !!source.topic.archived, role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
-        offset, text, totalLength: item.text.length, nextOffset: to < item.text.length ? to : undefined,
+      const meta = compact({
+        ref: input.ref, citation: citation(input.ref), role: item.role, createdAt: item.createdAt, date: date(item.createdAt),
         prevContext, nextContext, source: provenance(access, source, item),
       });
+      const page = historyReadPage(item.text, input, inlineTextBytes, (text, end, offset) => compact({
+        ...meta, offset, text, totalLength: item.text.length, nextOffset: end < item.text.length ? end : undefined,
+      }), link.offset);
+      return { ...page, topicId: source.topic.id, topicTitle: source.topic.title, messageId: item.id, archived: !!source.topic.archived };
     }, context);
   }
 }

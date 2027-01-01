@@ -4,7 +4,7 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import type { Harness } from "@earendil-works/pi-durable";
-import type { EnvNodeDescriptor } from "@kulo/protocol";
+import type { EnvNodeDescriptor, VoiceCallTargetSelection } from "@kulo/protocol";
 import { buildCleanEnv, sha256 } from "./capability-helpers.js";
 import { assertChatDestination } from "./chat-attachment-deliveries.js";
 import { chatProjectScope } from "./chat-project-scope.js";
@@ -12,7 +12,9 @@ import { KuloHttpError } from "./core/errors.js";
 import type { MessageSubmissionOptions } from "./hub-chat-pipeline.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
-import { isAssistantAvailable, resolveConversationAssistant } from "./topic-assistant.js";
+import { isAssistantAvailable, memberAssistant, resolveConversationAssistant } from "./topic-assistant.js";
+import { assertWorkspaceVoiceEnabled } from "./workspace-system-agents.js";
+import { workspaceTopic } from "./workspace-topic.js";
 import type { KuloUploadStore } from "./uploads.js";
 import { isVoiceDelivery, voiceReplyInstructions, type VoiceReplyRoute } from "./voice-delivery.js";
 import type { KuloVoiceCallsOptions } from "./voice-calls.js";
@@ -97,11 +99,15 @@ interface VoiceDelegationHost {
 async function acceptsImageTx(
   tx: Parameters<Parameters<Harness["commit"]>[0]>[0],
   host: Pick<VoiceDelegationHost, "models" | "providerId" | "envs">,
-  conversationId: number,
+  conversationId: number, target?: VoiceCallTargetSelection,
 ): Promise<boolean> {
-  const assistant = await resolveConversationAssistant(tx, conversationId);
-  const mb = assistant.mainBrain;
+  const state = await tx.doc(KuloStateDoc), topic = workspaceTopic(state, conversationId);
+  assertWorkspaceVoiceEnabled(state, topic, target);
   const settings = await tx.doc(KuloSettingsDoc);
+  const assistant = target?.targetAgentId && topic?.collaboration
+    ? memberAssistant(state, topic.collaboration, target.targetAgentId, settings)
+    : await resolveConversationAssistant(tx, conversationId);
+  const mb = assistant.mainBrain;
   return Boolean(
     mb
       ? mb.clientId && settings.externalClients?.[mb.clientId]?.capabilityHints?.imageInput === true
@@ -112,9 +118,9 @@ async function acceptsImageTx(
 
 export async function conversationAcceptsVoiceImage(
   host: Pick<VoiceDelegationHost, "harness" | "models" | "providerId" | "envs">,
-  conversationId: number,
+  conversationId: number, target?: VoiceCallTargetSelection,
 ): Promise<boolean> {
-  return host.harness.commit(tx => acceptsImageTx(tx, host, conversationId), BG);
+  return host.harness.commit(tx => acceptsImageTx(tx, host, conversationId, target), BG);
 }
 
 export async function delegateVoiceRequest(host: VoiceDelegationHost, input: VoiceInput) {
@@ -133,8 +139,9 @@ export async function delegateVoiceRequest(host: VoiceDelegationHost, input: Voi
     if (topic.id !== topicId || state.conversationToTopic?.[String(conversationId)] !== topicId) {
       throw new KuloHttpError(409, "voice_topic_changed", "通话所属会话已变更。");
     }
+    assertWorkspaceVoiceEnabled(state, topic, input);
     const projectScope = await chatProjectScope(tx, topic, undefined, input.projectScope ?? null);
-    if (frame && !await acceptsImageTx(tx, host, conversationId)) {
+    if (frame && !await acceptsImageTx(tx, host, conversationId, input)) {
       throw new KuloHttpError(409, "voice_vision_required", "当前会话的 AI 无法接收图片，请只发送文字或切换 AI。");
     }
     return { projectScope, projectId: topic.projectId, assistantRevision: topic.assistantRevision ?? 0 };
@@ -156,6 +163,7 @@ export async function delegateVoiceRequest(host: VoiceDelegationHost, input: Voi
       : "");
   await host.sendUserMessage(prompt, {
     topicId, expectedConversationId: conversationId, principalId, requestId, voiceDelegation: true,
+    ...(input.targetAgentId && { voiceTarget: { targetAgentId: input.targetAgentId, expectedWorkspaceRevision: input.expectedWorkspaceRevision } }),
     voiceRawText: text, voiceReply, whenBusy: "followUp",
     expectedProjectScope: grant.projectScope, expectedAssistantRevision: grant.assistantRevision,
     ...(attachment ? { attachments: [attachment] } : {}),

@@ -85,6 +85,7 @@ export {
 } from "./peer-runtime-owner.js";
 export {
   type DevicePeerRuntime, getPeerConfigPath, normalizePeerHubUrl,
+  type PeerMuseBleHubApi, type PeerMuseBlePairingBridge,
   readPeerConfig, removePeerConfig, savePeerConfig,
   type StandbyHostBridge, startDevicePeer,
 } from "./peer.js";

@@ -52,7 +52,7 @@ interface NodeRt {
   directForwards?: P.RelayDirectForward[];
   id: string; key: string; rev: number; status: PublicEndpointStatus; origins: string[];
   listening: boolean; excluded: Set<string>; attempt: number; syncAttempt: number; nextProbe: number;
-  fw?: P.PublicFirewallStatus; flight?: Promise<PublicEndpointStatus>; portSave?: PortSave;
+  fw?: P.PublicFirewallStatus; flight?: Promise<PublicEndpointStatus>; reverify?: boolean; portSave?: PortSave;
   autoIpv6?: boolean;
   voiceEdgeReady?: boolean;
   voiceEdgeSpkiSHA256?: string;
@@ -262,7 +262,15 @@ export class PublicEndpointsService {
       this.#update(n, state, { effectiveOrigin: best?.origin ?? n.origins[0], ...(state === "ready" ? { verifiedAt: this.#now() } : { error: err }) });
       if (state !== "ready") n.nextProbe = this.#now() + 10_000;
       return n.status;
-    })().finally(() => { if (n.flight === flight) n.flight = undefined; });
+    })().finally(() => {
+      if (n.flight === flight) {
+        n.flight = undefined;
+        if (n.reverify) {
+          n.reverify = false;
+          if (!this.#closed && this.#n.get(d.id) === n && n.status.state === UNVER) this.#bgVerify(n, true);
+        }
+      }
+    });
     return (n.flight = flight);
   }
 
@@ -286,30 +294,45 @@ export class PublicEndpointsService {
           ext: C.independentVantage(env, d, n.status.detectedPublicIps ?? [], (() => { const p = view.devices.find((x) => x.id === env.id); return p && this.#ssh(p); })()),
         }));
       if (isIpv6Origin) {
-        const ipv6Peer = peers.find((p) => p.ext && p.hasIpv6) ?? peers.find((p) => p.hasIpv6);
-        if (!ipv6Peer) {
+        const ipv6Peers = peers.filter((p) => p.ext && p.hasIpv6);
+        if (!ipv6Peers.length) {
           return { origin, state: UNVER, error: "当前无支持 IPv6 的外网验证节点，公网 IPv6 入口已就绪，等待 IPv6 客户端直连验证。" };
         }
-        const q = mkReq();
-        try {
-          const r = await this.#o.env.requestPublicProbe(ipv6Peer.env.id, q);
-          if (ok(q, r)) return { state: "ready", origin };
-          if (r.requestId === q.requestId && r.configRevision === q.configRevision && r.origin === origin) {
-            if (isProberIpv6UnroutableError(r.error) && /Local\s*\(:::\d+\)|\b(?:EAFNOSUPPORT|EADDRNOTAVAIL)\b/i.test(r.error ?? "")) {
-              return { origin, state: UNVER, error: "验证节点暂不具备 IPv6 出站路由，公网 IPv6 入口已就绪，等待 IPv6 客户端直连验证。" };
+        let unroutable = false;
+        for (const ipv6Peer of ipv6Peers) {
+          const q = mkReq();
+          try {
+            const r = await this.#o.env.requestPublicProbe(ipv6Peer.env.id, q);
+            if (ok(q, r)) return { state: "ready", origin };
+            if (r.requestId === q.requestId && r.configRevision === q.configRevision && r.origin === origin) {
+              if (isProberIpv6UnroutableError(r.error) && /Local\s*\(:::\d+\)|\b(?:EAFNOSUPPORT|EADDRNOTAVAIL)\b/i.test(r.error ?? "")) {
+                unroutable = true;
+                continue;
+              }
+              error = formatPublicProbeError(r.error, { isIpv6: true });
+              return { origin, state: UNREACH, error };
             }
-            error = formatPublicProbeError(r.error, { isIpv6: true });
-            if (ipv6Peer.ext) return { origin, state: UNREACH, error };
-          }
-        } catch (e) { error = formatPublicProbeError(errMsg(e), { isIpv6: true }); }
-        return { origin, state: UNVER, error };
+          } catch (e) { error = formatPublicProbeError(errMsg(e), { isIpv6: true }); }
+        }
+        return {
+          origin,
+          state: UNVER,
+          error: unroutable
+            ? "验证节点暂不具备 IPv6 出站路由，公网 IPv6 入口已就绪，等待 IPv6 客户端直连验证。"
+            : error,
+        };
       }
       const peer = peers.find((p) => p.ext) ?? peers[0];
       if (peer) {
         const q = mkReq();
         try {
           const r = await this.#o.env.requestPublicProbe(peer.env.id, q);
-          if (ok(q, r)) return { state: "ready", origin };
+          if (ok(q, r)) {
+            if (peer.ext || (r.addressFamily !== "ipv6" && !r.resolvedIp?.includes(":") && !C.isLocalNetworkClientAddress(r.resolvedIp, d.info?.ips, n.status.detectedPublicIps, origin))) {
+              return { state: "ready", origin };
+            }
+            return { origin, state: UNVER, error: "仅通过同局域网节点连通，等待外网验证。" };
+          }
           if (r.requestId === q.requestId && r.configRevision === q.configRevision && r.origin === origin) {
             error = formatPublicProbeError(r.error, { isIpv6: false });
             if (peer.ext) return { origin, state: UNREACH, error };
@@ -345,7 +368,7 @@ export class PublicEndpointsService {
     return { origin, state: UNREACH, error: formatPublicProbeError(r.error ?? error, { isIpv6: isIpv6Origin }) };
   }
 
-  noteExternalAuthenticatedTraffic(externalHost?: string) {
+  noteExternalAuthenticatedTraffic(externalHost?: string, clientAddress?: string) {
     if (!externalHost || this.#closed) return;
     const n = this.#n.get(this.#o.devices.localNodeId);
     if (!this.#o.devices.enabled || !n || n.status.state === DIS || n.status.errorCode) return;
@@ -354,6 +377,11 @@ export class PublicEndpointsService {
     let origin: string;
     try { origin = new URL(`https://${auth}`).origin; } catch (e) { if (e instanceof TypeError) return; throw e; }
     if (!n.origins.includes(origin) || (n.status.state === "ready" && n.status.effectiveOrigin === origin)) return;
+    if (clientAddress) {
+      const localDev = this.#o.getDeviceView().devices.find((x) => x.id === this.#o.devices.localNodeId);
+      const localPubIps = n.status.detectedPublicIps ?? (localDev ? this.#ips(localDev) : []);
+      if (C.isLocalNetworkClientAddress(clientAddress, localDev?.info?.ips, localPubIps, origin)) return;
+    }
     n.attempt++; n.excluded.delete(origin);
     this.#update(n, "ready", { effectiveOrigin: origin, verifiedAt: this.#now() });
   }
@@ -544,7 +572,10 @@ export class PublicEndpointsService {
 
   onPeerRegistered(id: string) {
     const local = this.#n.get(this.#o.devices.localNodeId);
-    if (local?.status.state === UNVER && isRelayEnv(this.#o.env.listEnvs().find((e) => e.id === id))) this.#bgVerify(local, true);
+    if (local && isRelayEnv(this.#o.env.listEnvs().find((e) => e.id === id))) {
+      if (local.status.state === UNVER) this.#bgVerify(local, true);
+      else if (local.status.state === "verifying" && local.flight) local.reverify = true;
+    }
     const remote = this.#n.get(id);
     if (id !== this.#o.devices.localNodeId && remote && remote.status.state !== DIS) {
       remote.listening = false; remote.voiceEdgeReady = false; remote.voiceEdgeSpkiSHA256 = undefined;

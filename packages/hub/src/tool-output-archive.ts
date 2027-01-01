@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { MCP_ARCHIVE_LINE_WIDTH, mcpTextBudget } from "@kulo/protocol";
 import { ephemeralDatabaseLifetime, HUB_EPHEMERAL_DATABASES, isProtectedDatabase } from "./core/protected-sqlite.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 
@@ -100,7 +101,7 @@ function walkLines(
       start = i + 1;
       width = 0;
     } else if ((b & 0xc0) !== 0x80 && !(b === 13 && data[i + 1] === 10)) {
-      if (width === 240) {
+      if (width === MCP_ARCHIVE_LINE_WIDTH) {
         if (!visit(start, i, true)) return;
         start = i;
         width = 0;
@@ -156,7 +157,12 @@ function render(
     const buf = chunk.payload;
     walkLines(buf, Math.max(0, offset - chunk.byte_offset), chunk.byte_offset + buf.length === row.bytes, (start, end, wrap) => {
       if (line >= first) {
-        if (lines.length) limit--;
+        // Archive lines are bounded segments, not necessarily physical lines.
+        // MCP continuation pages concatenate verbatim, including real CR/LF
+        // separators but never adding newlines to the middle of long JSON.
+        if (inlineBytes !== undefined) {
+          if (!wrap && end < buf.length) end += buf[end] === 13 ? 2 : 1;
+        } else if (lines.length) limit--;
         if (end - start > limit) {
           truncated = true;
           // A client paging by line cannot resume inside a partial first line.
@@ -177,7 +183,7 @@ function render(
   const page = (n: number): ReadResult => {
     const more = inlineBytes !== undefined && first + n <= row.line_count;
     return {
-      status: "ok", archive_id: row.archive_id, text: lines.slice(0, n).join("\n"),
+      status: "ok", archive_id: row.archive_id, text: lines.slice(0, n).join(inlineBytes === undefined ? "\n" : ""),
       start_line: first, end_line: first + n - 1, line_count: row.line_count,
       source_line: original, segment, truncated: truncated || more,
       ...(more && { next_line: first + n }),
@@ -193,7 +199,7 @@ function render(
     else high = mid;
   }
   return low ? page(low) : {
-    status: "unavailable", truncated: true, hint: "First line exceeds the read limit. No lines returned.",
+    status: "unavailable", truncated: true, hint: "No complete segment fits. Omit max_bytes or increase the read limit.",
   };
 }
 
@@ -429,10 +435,14 @@ class ToolOutputArchive {
   read(scope: ToolArchiveScope, args: ToolOutputReadArgs, turnKey?: string, inlineBytes?: number): ReadResult {
     const tag = scopeId(scope);
     if (!tag) return revoked;
-    const { archive_id: id, tool_call_id: call, start_line: start = 1, end_line: end = start + 199, max_bytes: max = 16384 } = args;
+    // The storage block size only governs local reads. A negotiated MCP page
+    // can span several indexed blocks, stopping at a complete virtual line.
+    const budget = inlineBytes === undefined ? undefined : mcpTextBudget(inlineBytes);
+    const { archive_id: id, tool_call_id: call, start_line: start = 1,
+      end_line: end = budget === undefined ? start + 199 : Number.MAX_SAFE_INTEGER, max_bytes: max = budget ?? 16384 } = args;
     if (!positive(start) || !positive(end) || end < start || !positive(max) ||
         !(present(id) && call === undefined || present(call) && id === undefined)) return missing;
-    const limit = Math.min(max, CHUNK), now = Date.now();
+    const limit = Math.min(max, budget ?? CHUNK), now = Date.now();
     if (id && !/^to\.[\w-]{43}\.[\w-]{43}\.[\w-]{22}\.\d{1,16}\.[\w-]{22}$/.test(id)) return missing;
     const [, stamp, owner, generation, expiry] = id?.split(".") ?? [];
     if (id && stamp !== tag) return revoked;
@@ -451,7 +461,7 @@ class ToolOutputArchive {
         if (row.cache_epoch !== epoch || row.node_id !== node) return moved;
         if (row.expires_at <= now) return expired;
         return render(row, start, end, limit, line =>
-          row.chunks.filter((_, i, all) => (all[i + 1]?.first_line ?? Infinity) > line), inlineBytes);
+          row.chunks.filter((_, i, all) => (all[i + 1]?.first_line ?? Infinity) > line), budget);
       }
       if (!existsSync(this.#file)) return missing;
       return this.#withDb(true, db => {
@@ -466,7 +476,7 @@ class ToolOutputArchive {
         const page = render(item, start, end, limit, line =>
           db.prepare(`SELECT byte_offset, first_line, payload FROM tool_output_chunks
             WHERE archive_id=? AND last_line>=? AND first_line<=? ORDER BY chunk_no`)
-            .iterate(item.archive_id, line, end) as unknown as Iterable<Chunk>, inlineBytes);
+            .iterate(item.archive_id, line, end) as unknown as Iterable<Chunk>, budget);
         if (page.status === "ok") db.prepare("UPDATE tool_outputs SET last_accessed_at=? WHERE archive_id=?").run(nextAccess(db, now), item.archive_id);
         return page;
       });

@@ -49,6 +49,7 @@ export async function workerRelayOwnerKey(tx: ReadTx, conversationId: number): P
 export function workerRunIdentity(t: Ticket) {
   const e = t.externalExecution;
   return {
+    ...(t.executionRoute?.kind === "assignment" && t.executionRoute.inputs && { inputs: t.executionRoute.inputs }),
     authorityEpoch: t.delegation?.authorityEpoch,
     delegation: t.delegation?.id, grant: t.delegation?.executor.bindingKey, id: t.id, createdAt: t.createdAt, commandId: t.commandId, runEpoch: t.runEpoch, worker: t.workerConversationId,
     role: t.role, assignment: t.agentAssignment, parentTicketId: t.parentTicketId, envId: t.envId, workspaceDir: t.workspaceDir,
@@ -92,7 +93,7 @@ export function matchesWorkerRelayRun(live: Ticket, expected: Ticket) {
 }
 
 export async function memberInputsCurrent(tx: ReadTx, t: Ticket) {
-  if (!await executionInputsCurrent(tx, t)) return false;
+  if (!await executionInputsCurrent(tx, t, workerRelayKey)) return false;
   if (!t.memberExecution?.prerequisites?.length) return true;
   const st = await tx.doc(KuloStateDoc);
   for (const ref of t.memberExecution?.prerequisites ?? []) {

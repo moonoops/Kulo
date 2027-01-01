@@ -196,7 +196,7 @@ export function createClusterServerRuntime(
     return view;
   };
   publicEndpoints = new PublicEndpointsService({
-    onPublicForward: (socket, meta) => transports.track(socket, undefined, meta?.clientIpFamily),
+    onPublicForward: (socket, meta) => transports.track(socket, undefined, meta?.clientIpFamily, undefined, meta?.clientAddress),
     devices, env: hub.envManager, connector: mobileConnector, ingress: publicIngress, getDeviceView: rawDeviceView,
     getClusterTopology: () => (isClusterActive() ? buildTopology() : undefined),
     getSshConnectionHost: serverOptions.getSshConnectionHost ?? ((id) => {
@@ -339,7 +339,7 @@ export function createClusterServerRuntime(
       const observed = via ? transportEvidence(req) : {};
       const legacyConnector = via && req.headers["x-kulo-connector-route"] === undefined;
       if (typeof extHost === "string" && (observed.transportRoute === "public" || legacyConnector) && extHost.toLowerCase().split(":")[0] !== "p2p.kulo.internal") {
-        publicEndpoints.noteExternalAuthenticatedTraffic(extHost);
+        publicEndpoints.noteExternalAuthenticatedTraffic(extHost, via ? transports.readPublicClientAddress(req.headers) : undefined);
       }
       if (auth.isMobilePrincipal && (auth.isTrustedMobilePeer || auth.isDirectLoopback) && auth.authSource === "bearer" &&
           !parsedUrl.searchParams.has("token") && parsedUrl.pathname.startsWith("/api/") && !req.headers.upgrade &&

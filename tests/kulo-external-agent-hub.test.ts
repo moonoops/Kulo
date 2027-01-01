@@ -986,6 +986,22 @@ describe("Task-scoped external agent tools & loopback MCP transport", () => {
     called(host.report, 0);
   });
 
+  it("keeps member-selected public fields separate and rejects selection outside a ready group assignment", async () => {
+    const { snap, host, invoke } = makeToolFx();
+    const args = { state: "ready", summary: "private", public_text: "published",
+      files: [{ path: "draft.txt" }, { path: "result.csv", public: true, caption: "items" }] };
+    await rej(invoke(REP_T, args), "invalid_task_tool_arguments");
+    snap.ticket.executionRoute = { version: 1, kind: "assignment", delivery: "on_accept", destination: { groupCid: 99 } };
+    for (const invalid of [
+      { state: "ready", summary: "private" },
+      { ...args, state: "progress" }, { ...args, public_text: "/private/workspace/notes" },
+      { ...args, files: [{ path: "result.csv", public: "yes" }] }, { ...args, author: "other" },
+    ]) await rej(invoke(REP_T, invalid), "invalid_task_tool_arguments");
+    called(host.report, 0);
+    await invoke(REP_T, args);
+    expect(host.report).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ summary: "private" }), args.files, "published");
+  });
+
   it("enforces brief isolation, revocation, readOnly, idempotency, redaction & child guards", async () => {
     const { snap, host, invoke } = makeToolFx();
     const col = (request_id: string, agent_id = "checker", goal = "R", ex: Rec = {}) => invoke(COL, { request_id, agent_id, goal, ...ex });

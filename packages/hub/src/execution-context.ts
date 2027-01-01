@@ -7,6 +7,7 @@ import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { executionHistoryPolicy } from "./execution-context-grant.js";
 import { historyQuery } from "./history-relevance.js";
+import { historyReadLimit, historyReadPage } from "./history-read-page.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 import { KuloStateDoc } from "./state.js";
 import { BuiltinMemoryDoc, historySearchEnabled } from "./summary-source-doc.js";
@@ -32,12 +33,12 @@ function queryOf(args: Data) {
   return args.query.trim();
 }
 
-function readRange(args: Data) {
-  const { ref, offset = 0, limit = 3000 } = args;
+function readRange(args: Data, inlineTextBytes?: number) {
+  const { ref, offset = 0, limit } = args;
   if (Object.keys(args).some(k => !["action", "ref", "offset", "limit"].includes(k)) ||
       typeof ref !== "string" || !ref.trim() || ref.length > 128 ||
       typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-      typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 6000) invalid();
+      (limit !== undefined && (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > historyReadLimit(6000, inlineTextBytes)))) invalid();
   return { ref, offset, limit };
 }
 
@@ -132,7 +133,7 @@ export async function bindExecutionContextInTx(
 
 /** Read and pin in a single Hub commit. The adapter supplies an authenticated
  * worker snapshot and the active memory service, never caller-supplied ids. */
-export async function readExecutionContextInTx(tx: Tx, expected: Ticket, args: Data, redact: (s: string) => string) {
+export async function readExecutionContextInTx(tx: Tx, expected: Ticket, args: Data, redact: (s: string) => string, inlineTextBytes?: number) {
   const st = await tx.doc(KuloStateDoc);
   const ticket = st.tickets[expected.id], member = ticket?.memberExecution;
   if (!ticket || !member || member.version !== 1 || ticket.executionVersion !== "member-v2" ||
@@ -150,15 +151,15 @@ export async function readExecutionContextInTx(tx: Tx, expected: Ticket, args: D
     return { kind: "authorized_work_preferences", text: redact(text) };
   }
   if (args.action === "history_read") {
-    const read = readRange(args);
+    const read = readRange(args, inlineTextBytes);
     const link = ticket.executionContextGrant?.history?.find(h => signature([h.policy, h.cid, h.entryId]) === read.ref);
     if (!link) denied();
     const { rows } = await historyWindow(tx, ticket, redact, [link.entryId]);
     const hit = rows[0]!;
     if (read.offset > hit.text.length) invalid();
-    const text = hit.text.slice(read.offset, read.offset + read.limit);
-    const end = read.offset + text.length;
-    return { kind: "historical_user_text", ref: read.ref, text, total: hit.text.length, nextOffset: end < hit.text.length ? end : null };
+    return historyReadPage(hit.text, read, inlineTextBytes, (text, end) => ({
+      kind: "historical_user_text", ref: read.ref, text, total: hit.text.length, nextOffset: end < hit.text.length ? end : null,
+    }));
   }
   if (args.action !== "history_search") invalid();
   const query = queryOf(args).normalize("NFKC").toLowerCase();

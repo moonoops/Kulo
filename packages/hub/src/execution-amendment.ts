@@ -10,7 +10,7 @@ export type RetiredAssignment = AdmittedTicketStop & { ticket: TicketRecord };
 
 /** Seal the old intent and its worker leases in the same commit as the new
  * instructions. Out-of-process cancellation uses the durable stop machinery. */
-export async function amendExecution(tx: Tx, st: KuloDurableState, owner: TicketRecord, correction?: string): Promise<RetiredAssignment[]> {
+export async function amendExecution(tx: Tx, st: KuloDurableState, owner: TicketRecord, correction?: string, sourceEntryId?: number): Promise<RetiredAssignment[]> {
   const route = owner.executionRoute;
   const stops: RetiredAssignment[] = [];
   if (route?.kind !== "own" || owner.schedule) return stops;
@@ -29,8 +29,11 @@ export async function amendExecution(tx: Tx, st: KuloDurableState, owner: Ticket
   delete route.amendment;
   if (owner.originConversationId && correction) {
     route.amendment = { revision: route.revision, conversationId: owner.originConversationId, text: correction };
+    if (sourceEntryId) route.amendment.sourceEntryId = sourceEntryId;
   }
   delete route.waitForMembers;
+  delete route.reviewIds;
+  delete route.notices;
   // Keep historical references for review. No previously accepted files
   // should be automatically collected by the new report.
   if (st.workerArtifacts?.[owner.id]) delete st.workerArtifacts[owner.id];

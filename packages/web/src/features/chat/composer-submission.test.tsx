@@ -612,6 +612,18 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     }
   });
 
+  it("binds voice selection to the current group revision and membership", async () => {
+    const h = await mountWorkbench({ member: "coder" });
+    const conv = h.getConv();
+    const target = { ...await conv.voiceTarget(), callee: { id: "coder", name: "Coder" } };
+    expect(target).toMatchObject({ groupRevision: 1, topicId: "team" });
+    expect(conv.composerProps.voiceCallTarget).toMatchObject({ groupRevision: 1, topicId: "team" });
+    expect(() => conv.composerProps.checkVoiceTarget(target)).not.toThrow();
+    expect(() => conv.composerProps.checkVoiceTarget({ ...target, callee: undefined })).toThrow("重新选择");
+    await h.replaceMember("other");
+    expect(() => h.getConv().composerProps.checkVoiceTarget(target)).toThrow("重新选择");
+  });
+
   it("centers a newly created conversation while awaiting its first snapshot only", async () => {
     const h = await mountWorkbench({ member: "coder" });
     await h.setLoaded(false);

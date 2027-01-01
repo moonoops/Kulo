@@ -106,11 +106,13 @@ describe("specialist authority derives from the stored direct identity", () => {
     expect(workspaceSpeakerEnabled(st, topic(3))).toBe(false);
     expect(workspaceNames(st, "Kulo").some(a => a.id === e.id)).toBe(false);
     const active = route(5);
-    expect(active.adminId).toBeUndefined();
-    const router = vi.fn(async () => '{"id":"evolver"}');
+    expect(active).not.toHaveProperty("adminId");
+    const router = vi.fn(async () => '{"id":"custom"}').mockResolvedValueOnce('{"ids":null}');
     const choose = (text: string, reply?: typeof e, selected?: typeof e) =>
       chooseWorkspaceMembers(active, text, reply, router, undefined, selected ? picked(text, selected) : {});
-    expect((await choose("@复盘员 帮我看看")).recipients.map(m => m.id)).toEqual(["custom"]);
+    await expect(choose("@复盘员 帮我看看")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    expect(router).toHaveBeenCalledOnce();
+    router.mockClear();
     await expect(choose("@复盘员 帮我看看", undefined, e)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     await expect(choose("你说呢", e)).rejects.toMatchObject({ code: "workspace_agent_disabled" });
     expect(router).not.toHaveBeenCalled();
@@ -119,7 +121,8 @@ describe("specialist authority derives from the stored direct identity", () => {
     await expect(choose("你说呢", st.workspaceAgents!.orchestrator)).rejects.toMatchObject({ code: "workspace_agent_unavailable" });
     expect((await choose("@全员 各自回答")).recipients.map(m => m.id)).toEqual(["custom"]);
     expect((await choose("评价一下")).recipients.map(m => m.id)).toEqual(["custom"]);
-    expect(router).not.toHaveBeenCalled();
+    expect(router).toHaveBeenCalledTimes(3);
+    router.mockClear().mockResolvedValueOnce('{"id":"evolver"}');
     expect((await choose("@Orchestrator 回复", undefined, st.workspaceAgents!.custom)).recipients[0]?.id).toBe("custom");
     expect(group.collaboration.members).toEqual(["custom", "orchestrator", "evolver"]);
     const mixed = workspaceRoute(st, { ...group, collaboration: { ...group.collaboration, members: [...group.collaboration.members, "kulo"] } }, "Kulo", model)!;

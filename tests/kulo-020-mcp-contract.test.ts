@@ -344,7 +344,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
         isError: true, structuredContent: { code: "invalid_arguments", side_effect: false, correction },
       });
     }
-    for (const args of [{ ...reference, max_bytes: 65537 }, { ...reference, conversation_id: 2 }, { ...reference, file_path: "other" }]) {
+    for (const args of [{ ...reference, max_bytes: 131073 }, { ...reference, conversation_id: 2 }, { ...reference, file_path: "other" }]) {
       expect((await cli.call(read, args)).result).toMatchObject({ isError: true, structuredContent: { code: "invalid_arguments", side_effect: false } });
     }
 

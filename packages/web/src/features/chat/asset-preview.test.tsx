@@ -1,5 +1,5 @@
 import { act, StrictMode } from "react";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { deferred } from "../../../test/helpers/react-harness";
 import { DEFAULT_PRESET } from "../../appearance-presets";
@@ -189,5 +189,122 @@ describe("chat image and diagram previews", () => {
     await dom.click("重试", "button", dialog);
     expect(dialog.querySelector("iframe")?.getAttribute("src")).toBe("/api/uploads/diagram/preview");
     expect(dialog.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("dismisses on empty backdrop click, supports double-click/wheel/toggle zoom, and saves images with error recovery", async () => {
+    const photo = { id: "shot2", name: "客厅温控.jpeg", kind: "image" as const, mimeType: "image/jpeg", size: 226300, url: "/api/uploads/shot2", width: 1264, height: 2728 };
+    const saveFile = vi.fn().mockRejectedValueOnce(new Error("磁盘空间不足")).mockResolvedValueOnce("saved");
+    const origRO = globalThis.ResizeObserver;
+    const observers: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(private cb: () => void) { observers.push(cb); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    window.kuloDesktop = { openFile: vi.fn(), revealFile: vi.fn(), saveFile };
+    const ev = (type: string, props: Record<string, unknown>) => Object.assign(new Event(type, { bubbles: true, cancelable: true }), props);
+    try {
+      await dom.mount(<AssetImageGallery assets={[photo]} />);
+      await dom.click("预览图片：客厅温控.jpeg");
+      const stage = dom.q<HTMLDivElement>(".kulo-chat-preview-stage");
+      const image = preview();
+      Object.defineProperties(stage, { clientWidth: { value: 1200, configurable: true }, clientHeight: { value: 800, configurable: true } });
+      stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1200, height: 800, right: 1200, bottom: 800, x: 0, y: 0, toJSON: () => ({}) });
+      Object.defineProperties(image, { naturalWidth: { value: 1264 }, naturalHeight: { value: 2728 } });
+      await act(async () => {
+        observers.forEach((cb) => cb());
+        image.dispatchEvent(new Event("load"));
+      });
+      const scaleBtn = dom.q<HTMLButtonElement>(".kulo-chat-preview-scale-btn");
+      expect(scaleBtn.textContent).toBe("24%");
+      const initialTransform = image.style.transform;
+
+      // Single-clicking on the image itself must not dismiss the lightbox.
+      await act(async () => {
+        image.dispatchEvent(ev("click", { button: 0, clientX: 600, clientY: 400 }));
+      });
+      const backdrop = dom.q<HTMLDivElement>(".kulo-chat-preview-backdrop");
+      expect(backdrop.getAttribute("data-exiting")).toBeNull();
+
+      // Double-clicking the image toggles zoom (fit -> 100% -> fit).
+      await act(async () => {
+        image.dispatchEvent(ev("dblclick", { clientX: 600, clientY: 250 }));
+      });
+      expect(scaleBtn.textContent).toBe("100%");
+      expect(image.style.transform).not.toBe(initialTransform);
+      await act(async () => {
+        image.dispatchEvent(ev("dblclick", { clientX: 600, clientY: 250 }));
+      });
+      expect(scaleBtn.textContent).toBe("24%");
+      expect(image.style.transform).toBe(initialTransform);
+
+      // Scale button in the floating dock toggles fit <-> 100%.
+      await dom.click(scaleBtn.getAttribute("aria-label")!);
+      expect(scaleBtn.textContent).toBe("100%");
+      await dom.click(scaleBtn.getAttribute("aria-label")!);
+      expect(scaleBtn.textContent).toBe("24%");
+
+      // Mouse wheel zooms smoothly anchored at pointer.
+      await act(async () => {
+        stage.dispatchEvent(ev("wheel", { deltaY: -120, deltaMode: 0, ctrlKey: false, metaKey: false, clientX: 600, clientY: 400 }));
+      });
+      expect(scaleBtn.textContent).not.toBe("24%");
+
+      // Keyboard "0" resets to fit and "1" jumps to 100%.
+      await act(async () => { stage.dispatchEvent(ev("keydown", { key: "0" })); });
+      expect(scaleBtn.textContent).toBe("24%");
+      await act(async () => { stage.dispatchEvent(ev("keydown", { key: "1" })); });
+      expect(scaleBtn.textContent).toBe("100%");
+
+      // Save As surfaces failures cleanly and succeeds on retry.
+      await dom.click("另存为：客厅温控.jpeg");
+      expect(dom.q('[role="alert"]').textContent).toContain("磁盘空间不足");
+      await dom.click("另存为：客厅温控.jpeg");
+      expect(saveFile).toHaveBeenCalledTimes(2);
+      expect(saveFile).toHaveBeenLastCalledWith("shot2");
+      expect(dom.document!.querySelector(".kulo-chat-preview-error")).toBeNull();
+
+      // Clicking the empty backdrop outside the image dismisses the lightbox.
+      await act(async () => {
+        stage.dispatchEvent(ev("click", { button: 0, detail: 0, clientX: 40, clientY: 400 }));
+      });
+      expect(backdrop.getAttribute("data-exiting")).toBe("true");
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      delete window.kuloDesktop;
+    }
+  });
+
+  it("toggles small images between 100% and 200% and shows Save As for non-asset images", async () => {
+    const origRO = globalThis.ResizeObserver;
+    const observers: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(private cb: () => void) { observers.push(cb); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      await dom.mount(<AssetImage image={{ src: "blob:https://kulo.test/icon", name: "小图标.png" }} />);
+      await dom.click("预览图片：小图标.png");
+      const stage = dom.q<HTMLDivElement>(".kulo-chat-preview-stage");
+      const image = preview();
+      Object.defineProperties(stage, { clientWidth: { value: 1200, configurable: true }, clientHeight: { value: 800, configurable: true } });
+      Object.defineProperties(image, { naturalWidth: { value: 200 }, naturalHeight: { value: 200 } });
+      await act(async () => {
+        observers.forEach((cb) => cb());
+        image.dispatchEvent(new Event("load"));
+      });
+      const scaleBtn = dom.q<HTMLButtonElement>(".kulo-chat-preview-scale-btn");
+      expect(scaleBtn.textContent).toBe("100%");
+      await dom.click(scaleBtn.getAttribute("aria-label")!);
+      expect(scaleBtn.textContent).toBe("200%");
+      await dom.click(scaleBtn.getAttribute("aria-label")!);
+      expect(scaleBtn.textContent).toBe("100%");
+      expect(dom.named("另存为：小图标.png")).toBeDefined();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
   });
 });

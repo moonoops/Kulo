@@ -18,6 +18,7 @@ interface PreviewOptions {
   ticket: Ticket;
   /** Authenticates this call again, including current tool visibility. */
   current(): Promise<Ticket>;
+  inputDigest?(ticket: Ticket, filename: string): Promise<string>;
   manager: DevicePort;
   env: ExecutionEnv | ((root: string) => ExecutionEnv);
   uploads: KuloUploadStore;
@@ -36,10 +37,14 @@ const unavailable = "当前任务或执行设备不能预览这份草稿，尚�
 async function snapshot(o: PreviewOptions, root: string, args: P.ArtifactPreviewArgs, platform?: string) {
   const path = pathApiForPlatform(platform);
   const target = path.resolve(root, args.path);
-  if (!path.isAbsolute(root) || !isInsideDir(path, root, target) ||
-      (o.ticket.scratchDir && isInsideDir(path, path.join(o.ticket.scratchDir, "inputs"), target))) {
-    throw new Error("只能预览所选任务目录内的草稿。");
+  if (!path.isAbsolute(root) || !isInsideDir(path, root, target)) throw new Error("只能预览所选任务目录内的文件。");
+  const inputs = o.ticket.scratchDir && path.join(o.ticket.scratchDir, "inputs");
+  let inputDigest: (() => Promise<string>) | undefined;
+  if (inputs && isInsideDir(path, inputs, target)) {
+    if (!o.inputDigest || args.root !== "scratch" || path.dirname(target) !== inputs) throw new Error(unavailable);
+    inputDigest = () => o.inputDigest!(o.ticket, path.basename(target));
   }
+  const expected = await inputDigest?.();
   const env = typeof o.env === "function" ? o.env(root) : o.env;
   // openExecutionAsset checks links inside the root. Also reject a replaced scratch directory itself.
   if (root === o.ticket.scratchDir && (await executionFileInfo(env, root, o.ctx))?.kind !== "directory") throw new Error(unavailable);
@@ -55,7 +60,11 @@ async function snapshot(o: PreviewOptions, root: string, args: P.ArtifactPreview
     let html: string;
     try { html = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
     catch { throw new Error("预览文件必须是 UTF-8 编码的 HTML。"); }
-    return { html, target: opened.absolute, digest: createHash("sha256").update(bytes).digest("hex") };
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const recheck = async () => {
+      if (inputDigest && (expected !== digest || await inputDigest() !== digest)) throw new Error("输入原件已变化，请重新核对。");
+    };
+    return { html, target: opened.absolute, digest, recheck, input: !!inputDigest };
   } finally {
     await opened.reader.close(withoutAbortSignal(o.ctx));
   }
@@ -90,10 +99,12 @@ export async function previewTaskArtifact(o: PreviewOptions, args: unknown) {
   };
   if (!P.isArtifactPreviewRequest(request)) throw new Error("无法读取所选 HTML 内容。");
   await active();
+  await file.recheck();
   const result = await manager.requestArtifactPreview(t.envId, request, ctx.abortSignal);
   await active();
+  await file.recheck();
   if (!P.isArtifactPreviewResult(result, request)) throw new Error("未取得与本次预览条件相符的观测。");
-  rememberArtifactPreview(t, args, file.digest, result, o.uploads, file.target);
+  if (!file.input) rememberArtifactPreview(t, args, file.digest, result, o.uploads, file.target);
   const images: P.KuloMcpImageBlock[] = [], imageWidths: number[] = [];
   const views = result.views.map(({ image, ...view }) => {
     if (image) { images.push(image); imageWidths.push(view.width); }

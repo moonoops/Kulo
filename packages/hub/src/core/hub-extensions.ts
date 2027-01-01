@@ -364,7 +364,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     });
   };
   const workerTicketTask = createWorkerTicketTask({
-    services: { envManager: em, uploads, settings: ss, redact }, recoveryTask: failureRecoveryTask,
+    services: { envManager: em, uploads, settings: ss, redact }, connectionManager: cm, recoveryTask: failureRecoveryTask,
     resolveMemberAgent: assistant => h()._resolveOrchestratorAgent(assistant),
     memberExtensions: (tk, sandboxed) => {
       const names = memberToolNames(tk, sandboxed, computerSurface);
@@ -388,6 +388,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     isTicketRunnable: (tk) => Boolean(gh()?._isTicketRunnable(tk)),
     onTicketWaiting: (id, r) => gh()?._onTicketWaiting(id, r),
     resumeWaitingTicket: async (id, ctx) => void (await gh()?._rt.ticketReconciler.resumeWaitingTicket(id, ctx)),
+    reconcileCancellation: (id, ctx) => h().projects.reconcileCancellations(ctx, id),
     prepareTicketRelease: (tk) => hr().ticketReconciler.releaseTicketExecution(tk, { park: Boolean(tk.waiting) && isTicketUnfinished(tk) }),
     ticketAgentBlock: (tk) => gh()?._ticketAgentBlock(tk),
     getProjectMeta: async (pid, ctx) => gh()?.projects.get(pid, ctx).then((p) => ({ id: p.id, name: p.name, workspaceDir: p.workspaceDir }), () => undefined),

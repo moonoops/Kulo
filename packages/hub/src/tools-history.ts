@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, type Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { arr, compile, int, lit, opt, str, type Schema, type Static } from "@earendil-works/pi-schema";
-import { MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef } from "@kulo/protocol";
+import { MAX_ASSISTANT_HISTORY_HOURS, MCP_TEXT_MAX_BYTES, parseHistoryCitationRef } from "@kulo/protocol";
 import { localAssistantDigestView, readAssistantHistory } from "./assistant-history-view.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import type { AuthorizedHistory } from "./authorized-history.js";
@@ -56,12 +56,14 @@ const field = (maxLength: number) => str({ minLength: 1, maxLength, pattern: "\\
 const count = (maximum: number) => opt(int({ minimum: 1, maximum }));
 const timestamp = opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
 
-const outputReadSchema = toolObj({
+const archiveReadSchema = (maxBytes: number) => toolObj({
   archive_id: opt(field(512)), tool_call_id: opt(field(512)), start_line: count(Number.MAX_SAFE_INTEGER),
-  end_line: count(Number.MAX_SAFE_INTEGER), max_bytes: count(65536),
+  end_line: count(Number.MAX_SAFE_INTEGER), max_bytes: count(maxBytes),
 });
+const outputReadSchema = archiveReadSchema(65536);
 const validOutputRead = (a: Static<typeof outputReadSchema>) =>
   !!a.archive_id !== !!a.tool_call_id && (a.end_line ?? Infinity) >= (a.start_line ?? 1);
+export const mcpBatchArchiveRead = localRead(archiveReadSchema(MCP_TEXT_MAX_BYTES), (host, a) => host.readArchive(a), validOutputRead);
 
 // The registry is deliberately separate from general tool dispatch. Its
 // arguments cannot select an Env, connector, model, or caller identity.

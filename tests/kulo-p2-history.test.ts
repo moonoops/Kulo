@@ -3,8 +3,9 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { AssistantEntry, defineEntry, type ConversationId, type JsonObject } from "@earendil-works/pi-durable";
-import type { MemoryHistoryOptions, MemoryHistoryResult, ProjectRecord } from "@kulo/protocol";
+import type { MemoryHistoryOptions, MemoryHistoryPage, MemoryHistoryResult, ProjectRecord } from "@kulo/protocol";
 import { isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
+import { fitToolReply } from "../packages/env/src/mcp-result.js";
 import { createMainBrainMcpDispatcher } from "../packages/hub/src/main-brain-wiring.js";
 import { createMainBrainMemoryBridge } from "../packages/hub/src/main-brain-memory-bridge.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
@@ -76,10 +77,7 @@ describe("P2 authorized verbatim history", () => {
     }
   });
 
-  it("binds external MCP search, keyword mode and original reads to the active turn", async () => {
-    const f = await fixture(), t = await f.hub.createTopic("老计划");
-    const id = await f.append(t.conversationId, "行程选择高铁。");
-    await f.history.drain();
+  function mcpMemory(f: Awaited<ReturnType<typeof fixture>>, id: number) {
     const bridge = createMainBrainMemoryBridge({
       harness: f.hub.harness, getEffectiveConfig: () => f.hub.config.memory, builtinMemory: f.memory, history: f.hub.history,
       authorizedHistory: f.history, getForgottenTerms: async () => [],
@@ -90,10 +88,17 @@ describe("P2 authorized verbatim history", () => {
       dispatchTicketForModel: async () => { throw new Error("unexpected"); }, stopTicket: async () => { throw new Error("unexpected"); },
       listTickets: async () => ({ tickets: [] }), ...bridge, redact: s => s,
     });
-    const call = (args: Record<string, unknown>, turnToken = "active") => dispatch({
+    return (args: Record<string, unknown>, turnToken = "active", inlineTextBytes?: number) => dispatch({
       scopeKind: "main", allowSubagents: false, envId: "local", runId: "run", taskId: "chat", runEpoch: 1, cwd: "/tmp",
-      conversationId: f.root, turnToken, name: "kulo_memory", args,
+      conversationId: f.root, turnToken, name: "kulo_memory", args, inlineTextBytes,
     });
+  }
+
+  it("binds external MCP search, keyword mode and original reads to the active turn", async () => {
+    const f = await fixture(), t = await f.hub.createTopic("老计划");
+    const id = await f.append(t.conversationId, "行程选择高铁。");
+    await f.history.drain();
+    const call = mcpMemory(f, id);
     const input = { action: "history_search", query: "行程 高铁", scope: "personal", mode: "keywords", after: "2026-04-10", before: "2026-04-10" };
     const result = await call(input) as MemoryHistoryResult;
     expect(result.matches).toHaveLength(1);
@@ -107,6 +112,52 @@ describe("P2 authorized verbatim history", () => {
     await expect(call({ ...input, mode: "bad" })).rejects.toMatchObject({ code: "invalid_main_brain_tool_arguments" });
     await f.hub.deleteTopic(t.id);
     await expect(call(request)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("budgets only the authorized history page, retaining the cursor and rechecking the reference", async () => {
+    const f = await fixture(), t = await f.hub.createTopic("地点");
+    const body = "青岛候鸟观察 " + '海风🌊 "seagull"\n'.repeat(3900) + "尾部";
+    const id = await f.append(t.conversationId, body);
+    await f.history.drain();
+    const call = mcpMemory(f, id);
+    const { matches } = await call({ action: "history_search", query: "青岛候鸟观察", scope: "personal", mode: "phrase" }) as MemoryHistoryResult;
+    expect(matches[0]!.excerpt.length).toBeLessThanOrEqual(1200);
+    const { ref } = matches[0]!;
+    const read = (inlineTextBytes: number, offset = 0, max_chars?: number) =>
+      call({ action: "history_read", ref, offset, max_chars }, "active", inlineTextBytes) as Promise<MemoryHistoryPage>;
+    const max = 128 * 1024;
+    const first = await read(48 * 1024);
+    expect(first.nextOffset).toBe(first.text.length);
+    expect(first.text.length).toBeGreaterThan(16_000);
+    expect(first.text).not.toMatch(/[\uD800-\uDBFF]$/);
+    expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(48 * 1024);
+    expect(first).not.toHaveProperty("topicId");
+    const sent = fitToolReply({ content: [
+      { type: "text", text: JSON.stringify(first) }, { type: "text", text: "请留意剩余上下文。".repeat(16) },
+    ] }, 48 * 1024);
+    const shorter = JSON.parse(sent.content[0]!.text!) as MemoryHistoryPage;
+    expect(shorter).toMatchObject({ ref, offset: 0, nextOffset: expect.any(Number) });
+    expect(shorter.nextOffset).toBeLessThan(first.nextOffset!);
+    expect(shorter.text + (await read(max, shorter.nextOffset)).text).toBe(body);
+    const second = await read(max, first.nextOffset, max);
+    expect(first.text + second.text).toBe(body);
+    expect(second.nextOffset).toBeUndefined();
+    expect((await read(max)).text).toBe(body);
+    expect(await read(max, 0, 2)).toMatchObject({ text: "青岛", nextOffset: 2 });
+    await expect(read(max, 0, max + 1)).rejects.toMatchObject({ code: "invalid_main_brain_tool_arguments" });
+    expect((await f.history.read(f.root, { ref, offset: 0 })).nextOffset).toBe(3000);
+    const tail = await call({ action: "history_search", query: "尾部", scope: "personal", mode: "phrase" }) as MemoryHistoryResult;
+    const anchor = tail.matches[0]!;
+    expect(anchor.offset).toBeGreaterThan(0);
+    const request = { action: "history_read", ref: anchor.ref };
+    const whole = await call(request, "active", max) as MemoryHistoryPage;
+    expect(whole.offset).toBe(0);
+    expect(whole.text).toBe(body);
+    expect(await call(request, "active", 8192)).toMatchObject({ offset: anchor.offset });
+    expect(await call({ ...request, max_chars: 10 }, "active", max)).toMatchObject({ offset: anchor.offset });
+    expect((await f.history.read(f.root, { ref: anchor.ref })).offset).toBe(anchor.offset);
+    await f.hub.deleteTopic(t.id);
+    await expect(read(max, first.nextOffset)).rejects.toMatchObject({ status: 403 });
   });
 
   it("segments an upgraded enabled chat by message position, honors skip and excludes disabled windows", async () => {

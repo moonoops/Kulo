@@ -459,6 +459,8 @@ export function buildOfflineReport(
     return v.trim();
   };
   const sum = field(raw.summary, 4000, true)!;
+  const publicText = field(raw.public_text, 4000);
+  if (state !== "ready" && publicText) throw new Error("Only a final ready report may select public content");
   const deliv = field(raw.deliverable, 60_000);
   const q = field(raw.question, 2000);
   const reportId = `outbox-${randomUUID().replace(/-/g, "").slice(0, 20)}`;
@@ -472,7 +474,8 @@ export function buildOfflineReport(
     const dir = outboxDirectory(root, st.run.id, true);
     let total = 0;
     for (const [i, item] of raw.files.entries()) {
-      if (!isObj(item)) throw new Error("Invalid file entry");
+      if (!isObj(item) || item.public !== undefined && typeof item.public !== "boolean" ||
+          item.public && state !== "ready") throw new Error("Invalid file entry");
       const rawP = field(item.path, 4096, true)!;
       if (CTRL_RE.test(rawP) || rawP.replace(/\\/g, "/").split("/").includes("..")) throw new Error(`Invalid snapshot file: ${rawP}`);
       const abs = path.isAbsolute(rawP) ? path.resolve(rawP) : path.resolve(lexBase, rawP);
@@ -515,7 +518,7 @@ export function buildOfflineReport(
       const snap = path.join(dir, reportFilename(reportId, i, rawP));
       fs.writeFileSync(snap, bytes, { mode: 0o600, flag: "wx" });
       files.push(defined({
-        originalPath: rawP, snapshotPath: snap, size: bytes.byteLength, sha256: sha256(bytes),
+        public: item.public === true || undefined, originalPath: rawP, snapshotPath: snap, size: bytes.byteLength, sha256: sha256(bytes),
         name: trim(item.name, 180), mimeType: trim(item.mime_type, 120), caption: trim(item.caption, 500),
       }));
     }
@@ -539,6 +542,7 @@ export function buildOfflineReport(
   return {
     entry: defined({
       reportId, state: state as Report["state"], summary: redact(sum), at: Date.now(),
+      publicText: publicText ? redact(publicText) : undefined,
       deliverable: deliv ? redact(deliv) : undefined, question: q ? redact(q) : undefined, files: files.length ? files : undefined,
       proposedFacts: proposedFacts?.length ? proposedFacts : undefined,
     }),

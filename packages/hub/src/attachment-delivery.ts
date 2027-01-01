@@ -4,6 +4,7 @@ import {
   type ConversationId, type EntryId, type EntryRecord, type Harness, type Tx,
 } from "@earendil-works/pi-durable";
 import type { ChatAttachment, TicketRecord } from "@kulo/protocol";
+import { assignmentDeliveries } from "./assignment-receipts.js";
 import { chatAttachmentPolicy, requestsAttachmentPath, requestsChatAttachment } from "./attachment-request.js";
 import { sha256 } from "./capability-helpers.js";
 import { KuloUserEntry } from "./chat-submissions.js";
@@ -98,8 +99,24 @@ function expected(turn: Turn) {
 const retryMarker = "[KULO_MEDIA_RELAY]\nAttachment delivery check:";
 const retryTools = new Set(["tool_search", "read", "kulo_inspect_asset", "kulo_publish_asset", "kulo_inspect", "kulo_status"]);
 const retryMemo = "kulo.attachment-check";
-async function evidence(tx: Tx, turn: Turn) {
-  const sent: { asset: ChatAttachment; receipt: AttachmentReceipt }[] = [];
+async function memberPublications(tx: Tx, turn: Turn) {
+  const sent: { asset: ChatAttachment; receipt: AttachmentReceipt; groupCid?: number }[] = [];
+  const state = await tx.doc(KuloStateDoc);
+  for (const owner of turn.tickets) {
+    for (const { ticket, publication, groupCid } of await assignmentDeliveries(tx, state, owner)) {
+      if (!publication) continue;
+      for (const f of ticket.latestReport?.publicSubmission?.files ?? []) {
+        const asset = ticket.latestReport?.attachments?.find(a => a.id === f.id);
+        if (asset) sent.push({ asset, groupCid, receipt: { sourceEntryId: turn.sourceEntryId, inputEntryId: turn.inputEntryId,
+          digest: f.digest, ticketId: owner.id, runEpoch: owner.runEpoch } });
+      }
+    }
+  }
+  return sent;
+}
+
+async function evidence(tx: Tx, turn: Turn, published?: Awaited<ReturnType<typeof memberPublications>>) {
+  const sent = published ?? await memberPublications(tx, turn);
   const writes = new Set<string>(), written = new Set<string>(), inspected = new Set<string>();
   // A foreground reply can publish a fast member's result before its queued
   // relay runs. Only the receipt is shared, never tool or recovery authority.
@@ -186,7 +203,12 @@ export async function prepareAttachmentPublication(
   const turn = await attachmentTurn(tx, cid, inputEntryId);
   if (!turn) return;
   if (turn.withheld) deny(publishDenied);
+  const published = await memberPublications(tx, turn);
+  const previous = published.find(s => s.groupCid && s.asset.id === asset.id);
+  if (previous && readableDigest(uploads, await ticketReviewScope(tx), previous.groupCid!, asset, true) === previous.receipt.digest)
+    return { duplicate: previous.asset };
   if (!turn.explicit) return;
+  const { sent, retried, written, inspected } = await evidence(tx, turn, published);
   const staged = expected(turn);
   const ticketId = input?.ticketId;
   // A named ticket and the file must have the same owner. Never credit the
@@ -197,7 +219,6 @@ export async function prepareAttachmentPublication(
     deny("这份附件与本轮任务提交的原件不匹配。请核对本次回报中的附件。");
   }
   const [ticket] = owners;
-  const { sent, retried, written, inspected } = await evidence(tx, turn);
   if (retried) {
     if (staged.length && !inspected.has(asset.id)) deny("请先读取并核对本轮任务提交的原件。");
     if (!staged.length) checkCorrectionPath(turn, written, input?.path);
@@ -221,9 +242,9 @@ async function checkAnswer(tx: Tx, uploads: Uploads, cid: number, text: string, 
   const confirmed = new Set<string>();
   if (sent.length) {
     const scope = await ticketReviewScope(tx);
-    for (const { asset, receipt } of sent) {
+    for (const { asset, receipt, groupCid } of sent) {
       try {
-        if (readableDigest(uploads, scope, cid, asset, true) === receipt.digest) confirmed.add(asset.id);
+        if (readableDigest(uploads, scope, groupCid ?? cid, asset, true) === receipt.digest) confirmed.add(asset.id);
       } catch (err) {
         console.warn("[KuloAttachment] Could not confirm delivery", cid, err instanceof Error ? err.name : "unreadable");
       }

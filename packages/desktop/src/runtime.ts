@@ -182,10 +182,16 @@ export async function runDesktopRuntime(optionsOverride: {
       if (stopping || restarting) throw new Error("Kulo 正在关闭或恢复数据。");
       if (!cfg.publicAccess?.enabled || cfg.publicAccess.allowRelay === false) await publicIngress.stop();
       await closeActive(); peer = cfg; sandbox = undefined;
+      let museBlePairing: import("@kulo/env").PeerMuseBlePairingBridge | undefined;
+      if (process.platform === "darwin") {
+        const { createPeerMuseBlePairingBridge } = await import("@kulo/hub/muse-ble");
+        museBlePairing = createPeerMuseBlePairingBridge({ stateDir, redact: safeText });
+      }
       return bind(await startDevicePeer(cfg, {
         runtimeOwner: owner, publicIngress, port, configPath: peerConfigPath, authToken: token, webDistDir: options.webDir,
         protectedPaths: [...sharedProt, ...managedProgramPaths], roleTransitions: roles, standbyHost: createStandbyHostBridge({ paths: clusterPaths }), onLog,
         offlineCacheKeyStore: optionsOverride.keyStore ?? systemKeyStore(stateDir, dataDir),
+        ...(museBlePairing ? { museBlePairing } : {}),
         updateMode, macInventoryHash,
         ...(updateMode === "desktop" ? {
           onRemoteUpdate: async (req, ctx) => {

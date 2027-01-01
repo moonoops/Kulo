@@ -30,7 +30,10 @@ export interface UiCardSource {
 }
 export interface UiAssetPublicationInput { path: string; envId?: string; assetId?: string; name?: string; mimeType?: string; caption?: string; ticketId?: string }
 export interface UiDiagramPublicationInput { title: string; svg: string; fallbackText: string; caption?: string; motion?: P.DiagramMotionMode; allowGeometryWarnings?: boolean }
-export interface ContentPublicationData { speech?: P.SpeechSegment; responseId?: number; parts: P.MessagePart[]; fallbackText: string; createdAt?: number; source?: { conversationId: number; callId: string }; delivery?: AttachmentReceipt }
+export interface ContentPublicationData {
+  workspaceAuthor?: P.WorkspaceAuthor; workspaceSourceEntryId?: number;
+  assignmentDelivery?: { id: string; recipient: string; digests: string[]; supersedes?: number };
+  speech?: P.SpeechSegment; responseId?: number; parts: P.MessagePart[]; fallbackText: string; createdAt?: number; source?: { conversationId: number; callId: string }; delivery?: AttachmentReceipt }
 export const ContentPublicationEntry = defineEntry<ContentPublicationData & JsonObject>("kulo.content_publication");
 export const UiActionEntry = defineEntry<JsonObject>("kulo.ui_action");
 export { KuloUserEntry };

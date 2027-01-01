@@ -479,11 +479,12 @@ export class KuloProjects {
       }
     });
   }
-  reconcileCancellations(ctx: Context = BG) {
-    return this.#cancelPending(ctx);
+  reconcileCancellations(ctx: Context = BG, ticketId?: string) {
+    return this.#cancelPending(ctx, undefined, ticketId);
   }
-  async #cancelPending(ctx: Context, projectId?: string) {
+  async #cancelPending(ctx: Context, projectId?: string, onlyTicketId?: string) {
     for (const [ticketId, cancel] of Object.entries((await this.#snap(ctx))?.cancellations ?? {})) {
+      if (onlyTicketId !== undefined && ticketId !== onlyTicketId) continue;
       if (projectId && cancel.projectId !== projectId) continue;
       await this.#d.stopTicket(ticketId, cancel.reason);
       await this.#commit(ctx, (s) => {

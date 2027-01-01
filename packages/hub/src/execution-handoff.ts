@@ -7,12 +7,12 @@ import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import type { DispatchTicketInput, DispatchSourceContext } from "./ticket-dispatch.js";
 import type { KuloDurableState } from "./state.js";
-import { currentAssignments, executionRouteCurrent, hasCurrentReceipt } from "./execution-wait-guard.js";
+import { assignmentWork, executionRouteCurrent, hasCurrentReceipt } from "./execution-wait-guard.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 import type { resolveWorkspaceExecutor } from "./workspace-executor.js";
 
 type Ticket = Readonly<TicketRecord>;
-export type AssignmentSource = { parentId: string; parentEpoch: number; revision: number; workerConversationId: number };
+export type AssignmentSource = { inputs?: string[]; delivery?: "on_ready" | "on_accept"; parentId: string; parentEpoch: number; revision: number; workerConversationId: number };
 type Member = ReturnType<typeof resolveWorkspaceExecutor>;
 
 function deny(message: string): never {
@@ -29,7 +29,7 @@ export function canCoordinate(t: Ticket) {
 // Tool task IDs change on an otherwise identical retry. Scope implicit handoffs
 // to the actual user entries. Keep explicit, timer and manual operation IDs intact.
 export function bindDispatchIdentity(p: DispatchTicketInput, inputs: readonly EntryRecord[], sources?: number[]) {
-  const { inlineWaitMs, checkpointParentRequestId, implicitCommand, ...request } = p;
+  const { notice, inlineWaitMs, checkpointParentRequestId, implicitCommand, ...request } = p;
   const entries = sources ?? (implicitCommand ? inputs.filter(e => KuloUserEntry.is(e)
     && Number(e.conversationId) === p.originConversationId && !/^kulo:/.test(chatRoutingData(e).requestId ?? ""))
     .map(e => Number(e.id)) : []);
@@ -127,14 +127,18 @@ export async function authorizedParent(
     deny("当前执行会话、授权或任务版本已改变。");
   }
   if (memberId) {
-    const children = currentAssignments(st, parent);
+    const { remaining, stoppedRoles, required } = assignmentWork(st, parent);
+    if (stoppedRoles.has(memberId)) deny("用户已停止该成员的本轮分工，请勿重新派发。");
     if (memberId === "kulo" || r.excludedMemberIds?.includes(memberId) ||
         (r.requiredMemberIds.length && !r.requiredMemberIds.includes(memberId))) deny("所选成员不符合本次分工。");
-    if (r.sequential) for (const id of r.requiredMemberIds.slice(0, r.requiredMemberIds.indexOf(memberId))) {
-      const prior = children.find(t => t.role === id);
-      if (!prior || prior.executionRoute?.kind !== "assignment" || !hasCurrentReceipt(prior) ||
-          prior.executionRoute.accepted?.key !== prior.executionRoute.receipt?.key ||
-          !await isWorkerRelayOriginCurrent(tx, prior)) deny("需要先验收前一个成员的有效成果。");
+    if (r.sequential) for (const id of required.slice(0, required.indexOf(memberId))) {
+      const previous = remaining.filter(t => t.role === id);
+      if (!previous.length) deny("需要先验收前一个成员的有效成果。");
+      for (const prior of previous) {
+        if (prior.executionRoute?.kind !== "assignment" || !hasCurrentReceipt(prior) ||
+            prior.executionRoute.accepted?.key !== prior.executionRoute.receipt?.key ||
+            !await isWorkerRelayOriginCurrent(tx, prior)) deny("需要先验收前一个成员的有效成果。");
+      }
     }
   }
   return parent;

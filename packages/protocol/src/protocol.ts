@@ -5,7 +5,7 @@ import type {
   TicketClosureKind, TicketRecord, TopicActivity, TopicSummary, WorkspaceMention,
 } from "./domain.js";
 import type {
-  ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing, ProjectEnvRequest, ProjectView,
+  ChatWork, ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing, ProjectEnvRequest, ProjectView,
   StagedWorkspacePrepareResult, SubagentCardView, TicketBoardDelta,
 } from "./tickets.js";
 import type { SettingsAssistantContext, SettingsAssistantDecision, SettingsAssistantSnapshot } from "./roles.js";
@@ -150,8 +150,16 @@ export type VoiceCallEvent =
   | { type: "transcript"; role: "user" | "assistant"; text: string; final: boolean; id?: string; incomplete?: boolean }
   | { type: "error"; message: string; code?: string };
 
-export interface VoiceCallTranscriptTurn { id?: string; role: "user" | "assistant"; text: string; createdAt?: number; incomplete?: boolean }
-export interface VoiceCallSummaryView {
+export interface VoiceCallTranscriptTurn extends VoiceCallMember { id?: string; role: "user" | "assistant"; text: string; createdAt?: number; incomplete?: boolean }
+export interface VoiceCallTargets {
+  topicId: string; kind: "group" | "direct"; revision: number;
+  members: { id: string; name: string; avatar?: string }[];
+}
+/** Required together for group calls. Direct calls retain their fixed recipient. */
+export interface VoiceCallTargetSelection { targetAgentId?: string; expectedWorkspaceRevision?: number }
+/** Snapshot at call creation. Legacy calls have no attributed member. */
+export interface VoiceCallMember { targetAgentId?: string; targetAgentName?: string }
+export interface VoiceCallSummaryView extends VoiceCallMember {
   callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[];
   /** A confirmed note or request without a transcribed turn or ticket. */
   hasActivity?: true;
@@ -159,7 +167,7 @@ export interface VoiceCallSummaryView {
   video?: true; brief?: string; usage?: VoiceCallUsage; resumed?: true;
   callIds?: string[]; callGroupId?: string; segmentCount?: number;
 }
-export interface VoiceCallCreateRequest {
+export interface VoiceCallCreateRequest extends VoiceCallTargetSelection {
   topicId: string; projectId?: string; clientId: string; commandId: string;
   webrtc?: boolean; video?: boolean; resumeCallId?: string; callGroupId?: string;
   audioCodecs?: import("./voice-binary.js").VoiceAudioCodec[];
@@ -177,7 +185,8 @@ export interface VoiceCallEdgeTarget {
   sniHost?: string;
 }
 
-export interface VoiceCallSession {
+export interface VoiceCallSession extends VoiceCallMember {
+  topicId?: string;
   id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number;
   transport?: "webrtc"; videoTransport?: "webrtc" | "frames"; liveTools?: true; callGroupId?: string;
   audioCodec?: import("./voice-binary.js").VoiceAudioCodec;
@@ -207,7 +216,7 @@ export type ClientToHubMessage =
       retryOf?: { sourceMessageId: number; failureTaskId: number } }
   | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string; originDeviceId?: string }
   | { type: "ticket.retry"; ticketId: string; commandId?: string }
-  | { type: "ticket.stop"; ticketId: string; reason?: string; commandId?: string }
+  | { type: "ticket.stop"; ticketId: string; reason?: string; commandId?: string; chatWork?: ChatWork; originDeviceId?: string }
   | { type: "ticket.close"; ticketId: string; kind: TicketClosureKind; reason: string; replacementTicketId?: string; commandId?: string }
   | { type: "schedule.stop"; ticketId: string; commandId?: string }
   | { type: "schedule.delete"; ticketId: string; commandId?: string }
@@ -220,9 +229,10 @@ export type ClientToHubMessage =
 
 export type ClientWsActionType = ClientToHubMessage["type"];
 export const CLIENT_HTTP_COMMAND_TYPES = [
-  "state.sync", "chat.send", "chat.abort", "ticket.steer", "ticket.close", "topic.select", "client.presence",
+  "state.sync", "chat.send", "chat.abort", "ticket.steer", "ticket.close", "ticket.stop", "topic.select", "client.presence",
 ] as const satisfies readonly ClientWsActionType[];
-export type ClientHttpCommand = Extract<ClientToHubMessage, { type: typeof CLIENT_HTTP_COMMAND_TYPES[number] }>;
+export type ClientHttpCommand = Extract<ClientToHubMessage, { type: Exclude<typeof CLIENT_HTTP_COMMAND_TYPES[number], "ticket.stop"> }>
+  | (Extract<ClientToHubMessage, { type: "ticket.stop" }> & { chatWork: ChatWork });
 
 /** Delivered only to the paired Android principal. Never include user or tool text. */
 export interface LiveTaskProjection {

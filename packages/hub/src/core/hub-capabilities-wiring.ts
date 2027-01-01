@@ -6,11 +6,11 @@ import * as P from "@kulo/protocol";
 import { KuloStateDoc } from "../state.js";
 import { resolveAndroidToolAssets } from "../android-delivery.js";
 import type { AmbientModelService } from "../ambient-model-service.js";
-import { createDiagramPublisher, formatMcpInspectAssetResult, inspectAssetContent } from "../asset-publication.js";
+import { assetReadLimit, createDiagramPublisher, formatMcpInspectAssetResult, inspectAssetContent } from "../asset-publication.js";
 import { prepareAttachmentPublication } from "../attachment-delivery.js";
 import { matchesReportUpload, submittedReportForReview } from "../assistant-ticket-access.js";
 import { arbitrateCapabilities } from "../capability-arbitrator.js";
-import { DEFAULT_HINTS_BY_KIND, canPreviewArtifact, computerAccess, externalWorkerHints, type MainBrainToolSelection } from "../execution-capabilities.js";
+import { DEFAULT_HINTS_BY_KIND, canPreviewArtifact, computerAccess, externalWorkerHints, webFetchOnly, type MainBrainToolSelection } from "../execution-capabilities.js";
 import {
   CapabilityKernelError, createCapabilityKernel, workerSkillBundles, type CapabilityCallContext, type CapabilityKernel,
 } from "../capability-kernel.js";
@@ -81,7 +81,7 @@ export interface HubCapabilityAssembly {
   resolveExternalWorkerMcpTools(ticket: Readonly<P.TicketRecord>): string[];
   isExternalWorkerToolAllowed(ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName): boolean;
   getSkillBundlePathsForAgent(kind: P.ExternalAgentKind, ticket?: Readonly<P.TicketRecord>): Promise<string[]>;
-  getCapabilityFlags(ticket?: Readonly<P.TicketRecord>): { browserPoolEnabled: boolean; desktopEnabled: boolean; androidAvailable: boolean };
+  getCapabilityFlags(ticket?: Readonly<P.TicketRecord>): { browserPoolEnabled: boolean; desktopEnabled: boolean; androidAvailable: boolean; kuloWebFetchOnly?: true };
   commitProposedFacts(
     ticket: Readonly<P.TicketRecord>, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context,
   ): Promise<void>;
@@ -524,8 +524,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       },
       inspectAsset: async (ctx, a) => {
         const assetId = reqCapStr(a.asset_id, "asset_id", 200);
-        const offset = a.offset === undefined ? undefined : reqCapInt(a.offset, "offset", 0, 10_000_000);
-        const limit = a.limit === undefined ? undefined : reqCapInt(a.limit, "limit", 1, 24_000);
+        const offset = a.offset === undefined ? undefined : reqCapInt(a.offset, "offset", 0, Number.MAX_SAFE_INTEGER);
+        const limit = a.limit === undefined ? undefined : reqCapInt(a.limit, "limit", 1, assetReadLimit(ctx.inlineTextBytes));
         const inspect = (scope: TicketReviewScope, report?: P.TicketRecord) => {
           const found = checkAuthorizedUpload(ctx, assetId, scope, report);
           if (!found) return { ok: false, message: "未找到资产。" };
@@ -725,21 +725,26 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     },
   };
 
-  const getCapabilityFlags = (ticket?: Readonly<P.TicketRecord>) => {
-    const access = ticket ? computerAccess(deviceFor(ticket.envId), d.computer.settings, ticket) : d.computer.settings;
+  const hintsFor = (ticket?: Readonly<P.TicketRecord>) =>
+    externalWorkerHints(ticket?.externalExecution?.binding, d.settingsStore.getExternalClients?.() ?? {}, ticket?.externalExecution?.clientId);
+  const getCapabilityFlags = (ticket?: Readonly<P.TicketRecord>, hints = hintsFor(ticket)) => {
+    const device = ticket && deviceFor(ticket.envId);
+    const access = ticket ? computerAccess(device, d.computer.settings, ticket) : d.computer.settings;
     return { browserPoolEnabled: access.browserEnabled, desktopEnabled: access.desktopEnabled,
+      kuloWebFetchOnly: webFetchOnly(ticket?.externalExecution?.binding.kind, hints, device?.online ? device.capabilities : undefined, "worker"),
       androidAvailable: ticket ? androidTargetsOf(ticket).length > 0 : listOnlineAndroids().length > 0 };
   };
 
-  const workerContext = async (s: ExternalAgentToolScope, tool: "browser" | "desktop" | "skill" | "web") => {
+  const workerContext = async (s: ExternalAgentToolScope, tool: "browser" | "desktop" | "skill" | "web", action?: unknown) => {
     const st = await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), t = st?.tickets[s.taskId];
     if (!t || t.status !== "running" || t.waiting || t.envId !== s.envId || t.runEpoch !== s.runEpoch) return forbid("任务执行资格已失效。");
     if (t.externalExecution || t.memberExecution) assertExternalAgentScope(s, st?.tickets);
     const mode = st?.ticketExecutionModes?.[t.id];
     const member = t.memberExecution && t.memberExecution.memberId !== "kulo";
     const frozen = member || mode?.runEpoch !== t.runEpoch ? "sandboxed" : mode.mode;
-    const tools = resolveExternalWorkerMcpTools(t);
+    const { tools, kuloWebFetchOnly } = workerSurface(t);
     if (!tools.includes(`kulo_${tool}`)) return forbid("本次任务无权使用此工具。");
+    if (tool === "web" && kuloWebFetchOnly && action !== "fetch") return forbid("本次任务的 kulo_web 只允许 fetch。");
     return { ...capCtxFromWorker(s, t), workerFrozenMode: frozen, ...deviceContext(s.envId, tools, t, frozen) };
   };
   const externalWorkerCapabilities: ExternalCapabilityRuntime = {
@@ -750,7 +755,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       return capKernel.android({ ...capCtxFromWorker(s, ticket), envId: s.envId }, args);
     },
     skill: async (s, args) => capKernel.skill(await workerContext(s, "skill"), args),
-    web: async (s, args) => capKernel.web(await workerContext(s, "web"), args),
+    web: async (s, args) => capKernel.web(await workerContext(s, "web", args.action), args),
     livingSummary: async (s, args) => {
       const ticket = assertExternalAgentScope(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets);
       return capKernel.livingSummary({ ...capCtxFromWorker(s, ticket), envId: s.envId }, args);
@@ -761,6 +766,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     const hints = opts.capabilityHints ?? DEFAULT_HINTS_BY_KIND[opts.kind];
     return arbitrateCapabilities({
       kind: opts.kind, posture: opts.posture, scope: "main",
+      kuloWebFetchOnly: webFetchOnly(opts.kind, hints, deviceFor(opts.envId)?.capabilities, opts.scoped ? "member" : "main"),
       httpMcp: hints?.httpMcp, nativeWebSearch: hints?.nativeWebSearch, nativeBrowser: hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
@@ -773,16 +779,16 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     }).enabledMcpTools;
   };
 
-  const resolveExternalWorkerMcpTools = (ticket: Readonly<P.TicketRecord>) => {
+  const workerSurface = (ticket: Readonly<P.TicketRecord>) => {
     const binding = ticket.externalExecution?.binding;
     const kind = binding?.kind ?? "acp";
-    const clients = d.settingsStore.getExternalClients?.() ?? {};
-    const hints = externalWorkerHints(binding, clients);
-    const flags = getCapabilityFlags(ticket);
+    const hints = hintsFor(ticket);
+    const flags = getCapabilityFlags(ticket, hints);
     const isAndroidDomain = ticket.executionDomain === "android";
     const enabled = arbitrateCapabilities({
       kind, posture: P.mainBrainPostureForKind(kind),
       scope: ticket.projectId ? "worker_project" : "worker_ephemeral",
+      kuloWebFetchOnly: flags.kuloWebFetchOnly,
       httpMcp: hints?.httpMcp, nativeWebSearch: hints?.nativeWebSearch,
       nativeBrowser: hints?.nativeBrowser,
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
@@ -801,9 +807,10 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       if (d.memoryRuntime.builtinMemory.isSharedEffectiveActive()) enabled.push(ticket.executionRoute.kind === "own" ? "kulo_context" : "kulo_context_recall");
     }
     if (ticket.memberExecution?.sourceEntryId && !ticket.parentTicketId && !ticket.schedule && hints?.httpMcp !== false) enabled.push("kulo_service");
-    return enabled;
+    return { tools: enabled, kuloWebFetchOnly: flags.kuloWebFetchOnly };
   };
 
+  const resolveExternalWorkerMcpTools = (ticket: Readonly<P.TicketRecord>) => workerSurface(ticket).tools;
   const isExternalWorkerToolAllowed = (ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName) =>
     resolveExternalWorkerMcpTools(ticket).includes(toolName);
 

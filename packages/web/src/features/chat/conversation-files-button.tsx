@@ -21,7 +21,7 @@ export function visibleMessageId(
   if (original?.role === "system_note" && original.voiceSummary) {
     const cid = original.voiceSummary.callId;
     const gid = original.voiceSummary.callGroupId;
-    const match = rendered.find((item) => item.role === "system_note" && item.voiceSummary && (
+    const match = rendered.find((item) => item.role === "system_note" && item.voiceSummary && item.voiceSummary.targetAgentId === original.voiceSummary?.targetAgentId && (
       (cid && (item.voiceSummary.callId === cid || item.voiceSummary.callIds?.includes(cid)))
       || (gid && item.voiceSummary.callGroupId === gid)
     ));

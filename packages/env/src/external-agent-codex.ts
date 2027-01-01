@@ -9,12 +9,15 @@ import { approvedAgentEnv, attachDriverPipe, augmentedNativePath, createExternal
 import { prependKuloInstructions, resolveDriverImages } from "./external-agent-validation.js";
 import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
 import { MAIN_BRAIN_MCP_SERVER_NAME, type MainBrainMcpServer } from "./loopback-mcp-server.js";
+import { checkCodexToolMode, codexMcpApprovals, codexServerName, managedCodexServer } from "./codex-mcp.js";
+import { supportsLargeMcpReply } from "./mcp-delivery.js";
 import { writeFileExclusive } from "./host-layout.js";
 import { hasForbiddenPosixPermissions, isOwnerMismatch } from "./platform-fs.js";
 
 const { arr, asObj, asStr, defined, trim } = R;
 const REASONING_EV = new Set(["item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/reasoning/summaryPartAdded"]);
 const EXEC_EV = new Set(["item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta", "turn/plan/updated", "turn/diff/updated"]);
+const UNSUPPORTED_MCP_FIELD = /\b(?:unknown|unsupported) (?:field|key|option)\s*[:=]?\s*[`'"]?(?:[\w.-]+\.)?(?:omit_tools_from|output_token_limit|enabled_tools)\b/i;
 
 // Only account/read's canonical identity is suitable. Never infer it from an email, plan or API key.
 const isNativeAccountId = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_:-]{1,256}$/.test(v);
@@ -87,17 +90,31 @@ function requestsWritePerms(perms: unknown): boolean {
     root.write === true || fsP.write === true || Object.keys(fsP).some((k) => /write|modify|delete|create/i.test(k));
 }
 type LoopbackTools = { server: MainBrainMcpServer["server"]; enabled: readonly string[] };
-const buildThreadConfig = (servers: ExternalDriverContext["servers"], withGrace: boolean, loopback?: LoopbackTools): Record<string, unknown> | undefined =>
-  servers.length ? {
-    ...Object.fromEntries(servers.map((s) => [`mcp_servers.${s.name.replace(/[^A-Za-z0-9_-]/g, "_") || "kulo-task"}`, {
-      enabled: true, url: s.url, http_headers: headersMap(s),
-      // The Hub validates the actual actor and request again at tool execution.
-      ...(s === loopback?.server ? { tools: Object.fromEntries(
-        ["kulo_dispatch", "kulo_watch"].filter(name => loopback.enabled.includes(name)).map(name => [name, { approval_mode: "approve" }]),
-      ) } : {}),
-    }])),
+function buildThreadConfig(
+  servers: ExternalDriverContext["servers"], withGrace: boolean, loopback?: LoopbackTools, managed?: ExternalDriverContext["managedMcp"],
+): Record<string, unknown> | undefined {
+  if (!servers.length) return;
+  return {
+    ...Object.fromEntries(servers.map(s => {
+      const direct = s === managed?.server && managed.delivery?.enhanced ? managed.enabledTools : undefined;
+      const large = direct?.filter(supportsLargeMcpReply) ?? [];
+      // Only the pre-existing, verified isolated-chat scope can set approval_mode.
+      const approved = s === loopback?.server
+        ? ["kulo_dispatch", "kulo_watch"].filter(name => loopback.enabled.includes(name) && (!managed || managed.enabledTools.includes(name)))
+        : [];
+      const names = [...new Set([...approved, ...large])];
+      return [`mcp_servers.${codexServerName(s.name)}`, {
+        enabled: true, url: s.url, http_headers: headersMap(s),
+        ...(direct && { omit_tools_from: ["code_mode", "deferred"], enabled_tools: direct }),
+        ...(names.length && { tools: Object.fromEntries(names.map(name => [name, {
+          ...(approved.includes(name) && { approval_mode: "approve" }),
+          ...(large.includes(name) && { output_token_limit: 32_768 }),
+        }])) }),
+      }];
+    })),
     ...(withGrace ? { mcp_optional_startup_grace_ms: 10_000 } : {}),
-  } : undefined;
+  };
+}
 function parseServiceTiers(v: R.RpcValue): P.ExternalAgentServiceTierInfo[] {
   const byId = new Map<string, P.ExternalAgentServiceTierInfo>();
   for (const x of arr(v.serviceTiers)) {
@@ -126,6 +143,7 @@ export async function connectCodex(
   }
   const isResuming = Boolean(ctx.sessionId);
   const ro = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
+  const managed = managedCodexServer(ctx, probe);
   const loopback = required && ro && ctx.noLocalClient && ctx.warmPosture === "isolated_brain" &&
     servers.length === 1 && ctx.loopback?.server.name === MAIN_BRAIN_MCP_SERVER_NAME &&
     ctx.loopback.server === servers[0] && /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(ctx.loopback.server.url)
@@ -138,10 +156,12 @@ export async function connectCodex(
   const commentary = new Set<string>(), streamed = new Set<string>();
   let currentMessage = "";
   const st = {
-    sid: ctx.sessionId, turnId: undefined as string | undefined,
+    sid: ctx.sessionId, turnId: undefined as string | undefined, confirmedTurnId: undefined as string | undefined,
     dispatchDenied: false, dispatchSucceeded: false,
     submitted: false, closed: false, cancelReq: false, pendingInt: false, permCancel: false, sawOut: false,
   };
+  const approvals = managed && codexMcpApprovals(ctx, managed, st);
+  let startingTurn: Promise<R.RpcValue> | undefined;
   const flushInt = () => {
     if (!st.pendingInt || !st.sid || !st.turnId || st.closed) return;
     st.pendingInt = false;
@@ -149,6 +169,12 @@ export async function connectCodex(
   };
   const rpc = new R.ExternalAgentRpc({
     request: async (method, p, id) => {
+      if (method === "mcpServer/elicitation/request") {
+        // A response and the first tool events can be decoded in one pipe read.
+        if (startingTurn && !st.confirmedTurnId) await startingTurn;
+        const allow = approvals && await approvals.approve(p, id);
+        return { action: allow ? "accept" : "decline", content: allow ? {} : null, _meta: null };
+      }
       const askPerm = (key: string, title: string, choices: Array<{ id: string; label: string }>) =>
         ctx.permission(`codex:${R.sha256(key)}`, title, choices, undefined, { requestHash: R.sha256(JSON.stringify([method, p])) });
       if (required && !st.submitted) throw new ModelVerificationError("Codex model verification is pending");
@@ -190,6 +216,7 @@ export async function connectCodex(
     notification: (method, p) => {
       if (required && !st.submitted) return;
       if (p.threadId && p.threadId !== st.sid) return;
+      approvals?.observe(method, p);
       if (method === "thread/tokenUsage/updated") {
         if (st.submitted && st.sid && p.threadId === st.sid && (!st.turnId || st.turnId === p.turnId)) {
           usage.observe(asStr(p.turnId), p.tokenUsage);
@@ -234,6 +261,7 @@ export async function connectCodex(
           }
         }
       } else if (method === "turn/started") {
+        if (st.confirmedTurnId && asObj(p.turn).id !== st.confirmedTurnId) return;
         commentary.clear();
         streamed.clear();
         currentMessage = "";
@@ -241,6 +269,7 @@ export async function connectCodex(
         flushInt();
       } else if (method === "turn/completed") {
         const turn = asObj(p.turn);
+        if (st.confirmedTurnId && turn.id && turn.id !== st.confirmedTurnId) return;
         const turnId = asStr(turn.id) || st.turnId;
         const reported = turnId && (!st.turnId || st.turnId === turnId) && usage.get(turnId);
         if (reported && st.sid && !st.closed) ctx.tokenUsage?.(reported, st.sid);
@@ -328,7 +357,7 @@ export async function connectCodex(
           baseInstructions: ctx.noLocalClient && ctx.threePlaneTurn
             ? "Use the current name and profile supplied by the chat host. Leave unspecified traits and duties unset. Respect tool permissions and keep private context confidential."
             : undefined,
-          ephemeral: ctx.connectionCheck || undefined, config: buildThreadConfig(servers, grace, loopback),
+          ephemeral: ctx.connectionCheck || undefined, config: buildThreadConfig(servers, grace, loopback, managed),
         })).catch((err: unknown) => {
           // Only an explicit missing thread on resume can use the Hub's
           // pre-submission recovery. Never relay the provider's raw error.
@@ -339,13 +368,20 @@ export async function connectCodex(
         });
       };
       let thread: R.RpcValue;
-      try {
-        thread = await openThread(true);
-      } catch (err) {
-        const code = R.errCode(err);
-        const msg = R.errMsg(err, String(err));
-        if (servers.length && (code === -32600 || code === -32602 || /failed to load configuration|mcp_optional_startup_grace_ms|invalid params/i.test(msg))) thread = await openThread(false);
-        else throw err;
+      let grace = true;
+      for (;;) {
+        try {
+          thread = await openThread(grace);
+          break;
+        } catch (err) {
+          const code = R.errCode(err);
+          const msg = R.errMsg(err, String(err));
+          if (managed?.delivery?.enhanced && UNSUPPORTED_MCP_FIELD.test(msg)) {
+            managed.delivery.downgrade();
+          } else if (grace && servers.length && (code === -32600 || code === -32602 || /failed to load configuration|mcp_optional_startup_grace_ms|invalid params/i.test(msg))) {
+            grace = false;
+          } else throw err;
+        }
       }
       if (ctx.connectionCheck && (asObj(thread.thread).ephemeral !== true || asObj(thread.thread).path != null)) {
         throw new ModelVerificationError("Codex 未确认临时会话，已停止连接测试。");
@@ -357,13 +393,14 @@ export async function connectCodex(
         throw new Error("Selected thinking level is not advertised by Codex");
       }
       assertServiceTier(sel, serviceTier);
+      st.sid = asStr(asObj(thread.thread).id);
+      if ((required || managed) && ctx.sessionId && st.sid !== ctx.sessionId) throw new ModelVerificationError("Codex resumed a different thread");
+      if (!st.sid) throw new Error("Codex returned no thread ID");
+      await checkCodexToolMode(rpc, st.sid, managed);
       if (required && accountReference(ctx, await readAccount()) !== required.accountRef) {
         throw new ModelVerificationError("Codex account changed while opening the thread");
       }
       ctx.assertWorkspace?.();
-      st.sid = asStr(asObj(thread.thread).id);
-      if (required && ctx.sessionId && st.sid !== ctx.sessionId) throw new ModelVerificationError("Codex resumed a different thread");
-      if (!st.sid) throw new Error("Codex returned no thread ID");
       if (!ctx.connectionCheck) ctx.session(st.sid);
       const text = ctx.threePlaneTurn ? buildThreePlaneTurnPrompt(ctx.threePlaneTurn)
         : isResuming ? ctx.prompt : prependKuloInstructions(ctx.developerInstructions, ctx.prompt);
@@ -371,13 +408,15 @@ export async function connectCodex(
       ctx.observe?.({ version: required?.version, modelId: thread.model, accountRef: required?.accountRef, sentImages: !!imgs.length });
       ctx.submitted(confirmed);
       st.submitted = true;
-      const turn = await rpc.call("turn/start", defined({
+      startingTurn = rpc.call("turn/start", defined({
         threadId: st.sid, cwd,
         input: [{ type: "text", text, text_elements: [] }, ...imgs.map((i) => ({ type: "localImage", path: i.path }))],
         model: modelId || undefined, effort: thinkingLevel || undefined, serviceTier: serviceTier || undefined,
         sandboxPolicy: ro ? { type: "readOnly" } : undefined,
       }));
-      st.turnId = asStr(asObj(turn.turn).id) || st.turnId;
+      const turn = await startingTurn;
+      st.confirmedTurnId = asStr(asObj(turn.turn).id) || undefined;
+      st.turnId = st.confirmedTurnId || st.turnId;
       flushInt();
     }
     return defined({ driver, models, authenticated, accountRef: probe ? accountRef : undefined });

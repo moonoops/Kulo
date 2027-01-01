@@ -671,6 +671,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
     const blocked = "Blocked main-brain permission (command): run_command — untrusted detail";
     expect(backgroundDispatchReceipt([], "zh", 3, 3)).toContain("结果待确认");
+    expect(backgroundDispatchReceipt([], "zh", 3, 3, 3)).toBe("");
+    expect(backgroundDispatchReceipt([], "zh", 3, 3, 2)).toContain("结果待确认");
+    expect(() => backgroundDispatchReceipt([], "zh", 3, 4, 3)).toThrow(EmptyMainBrainResponse);
     expect(() => backgroundDispatchReceipt([], "zh", 3, 4)).toThrow(EmptyMainBrainResponse);
     expect(() => backgroundDispatchReceipt([], "en")).toThrow(EmptyMainBrainResponse);
     expect(() => backgroundDispatchReceipt([{ type: "state", text: blocked, sequence: 2, at: 1 }], "en", 3, 3)).toThrow(EmptyMainBrainResponse);
@@ -1058,7 +1061,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 24_000 })).toBe(true);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "Analyze logs", inline_wait_ms: 24_001 })).toBe(false);
     const memTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_memory");
-    expect(memTool?.description).toContain("3-4");
+    expect(memTool?.description).toContain("history_read(ref,offset=nextOffset)");
 
     // R2-4 trust-mode effective execution mode: trusted -> direct (local & remote w/ cap), sandboxed -> staged
     expect(resolveEffectiveExecutionMode({ hubTrustMode: "trusted", isLocal: true })).toBe("trusted");
@@ -1115,14 +1118,15 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
   it("11. R3-1: kulo_dispatch emits anti-polling background_running hint; kulo_tasks status/inspect mark terminal ready as completed", async () => {
     const longSummary = `Deliverable summary: ${"x".repeat(1200)} END_MARKER`;
     let returnInline = false;
-    let accepted = 0;
+    let accepted = 0, announced = false;
     const dispatcher = createMainBrainMcpDispatcher({
-      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {}, markBackgroundDispatch: () => { accepted++; } }),
+      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {}, markBackgroundDispatch: (_id?: string, published?: boolean) => { accepted++; announced = !!published; } }),
       redact: (s) => s,
       memoryRecall: async () => [],
       memoryRetain: async () => ({ stored: true }),
       historySearch: async () => [],
-      dispatchTicketForModel: async () => ({
+      dispatchTicketForModel: async (args: { notice?: string }) => ({
+        ...(args.notice === "我会先核对资料。" && { notice: "published" }),
         ticket: { id: "T-0001", status: returnInline ? "ready" : "running" },
         ...(returnInline ? { inlineDelivery: { summary: "done" } } : {}),
       }),
@@ -1159,6 +1163,12 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(inlineRes.background_running).toBeUndefined();
     expect(accepted).toBe(1);
     expect(inlineRes.inline_delivery).toEqual({ summary: "done" });
+
+    returnInline = false;
+    const args = { goal: "Review", notice: "我会先核对资料。" };
+    expect(validateMainBrainToolArguments("kulo_dispatch", args)).toBe(true);
+    expect(await dispatcher({ ...base, name: "kulo_dispatch", args })).toMatchObject({ notice: "published" });
+    expect(announced).toBe(true);
 
     // kulo_tasks(status) marks ready as completed, expands summary to 2000 chars
     const stRes = await dispatcher({ ...base, name: "kulo_tasks", args: { action: "status", task_id: "T-0001" } }) as { tickets: Array<Record<string, unknown>> };

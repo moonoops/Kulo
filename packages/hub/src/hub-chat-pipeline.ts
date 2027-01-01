@@ -45,6 +45,7 @@ import { answeredWorkspaceTurn, groupContext } from "./workspace-publication.js"
 import { WorkspaceSessions } from "./workspace-sessions.js";
 import { needsLane, registerWorkspaceRun } from "./workspace-run-state.js";
 import { workspaceTopic } from "./workspace-topic.js";
+import { assertWorkspaceVoiceEnabled } from "./workspace-system-agents.js";
 import { WorkspaceInbox } from "./workspace-inbox.js";
 import { captureWorkspaceEffort, independentWorkspaceRequests, planWorkspaceMessage, routeWorkspaceMessage, workspaceAtEffort, workspaceNames, workspaceRoute } from "./workspace-routing.js";
 import { workspaceDirectories } from "./workspace-rules.js";
@@ -58,7 +59,7 @@ export type ChatDraft = CAD.ChatDeliveryDraft & {
   workspaceReceivedId?: number; parallel?: true;
   passages?: S.WorkspacePassage[];
   assignment?: AssignmentDraft;
-  voiceRawText?: string; voiceReply?: VoiceReplyRoute;
+  voiceRawText?: string; voiceReply?: VoiceReplyRoute; voiceTarget?: P.VoiceCallTargetSelection;
   workspaceAuthor?: P.WorkspaceAuthor;
   workspaceGroup?: true;
   remaining?: string[];
@@ -86,7 +87,7 @@ export type MessageSubmissionOptions = WorkspaceReference & {
   topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp";
   seenSpeechIds?: number[]; attachments?: Att[]; replyTo?: Reply; principalId?: string; source?: ChatMessageSource;
   voiceDelegation?: boolean; targetDeviceId?: string; deliveryIntent?: DR.DeliveryIntent;
-  expectedProjectScope?: string | null; voiceUIContext?: string; voiceRawText?: string; voiceReply?: VoiceReplyRoute;
+  expectedProjectScope?: string | null; voiceUIContext?: string; voiceRawText?: string; voiceReply?: VoiceReplyRoute; voiceTarget?: P.VoiceCallTargetSelection;
 };
 export const userDisplayEntry = (
   text: string, attachments: Att[],
@@ -122,7 +123,6 @@ export interface HubChatPipelineDeps {
   pruneCompactionBaseline: (cid: ConvId, c: Ctx, f: boolean) => Promise<unknown>;
   resolveWorkspaceAgent?: (assistant: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
   completeBackgroundJson?: Parameters<typeof routeWorkspaceMessage>[2];
-  prepareRoutingReview?: (tx: D.Tx, topicId: string, conversationId: number) => Promise<import("./main-review.js").MainReview | undefined>;
   mainBrainRunner?: MainBrainPort; getMainBrainRunner?: () => MainBrainPort | undefined;
 }
 
@@ -222,6 +222,7 @@ export class HubChatPipeline {
         ?.some(t => t.id === ticket.id)) return "busy" as const;
     }
     const author = workspaceAuthor(speaker);
+    if (batch) { if (m.groupVoice) batch.groupVoice = true; else delete batch.groupVoice; }
     if (batch && DR.sameDeliveryValue(batch.author, author) && DR.sameDeliveryValue(topic.assistant, speaker.assistant)) return;
     const project = await chatProjectScope(tx, topic, undefined, undefined);
     const handover = await this.#configureWorkspace(tx, state, topic, author, speaker.assistant, project, false);
@@ -336,6 +337,7 @@ export class HubChatPipeline {
     const { projectScope, rep, sources, fallback, assistantRevision, route, replyAuthor, names, question, pending, binding } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const topic = assertTopic(st, c.topicId, { expectedCid: cid });
+      if (o.voiceDelegation) assertWorkspaceVoiceEnabled(st, topic, o.voiceTarget);
       const projectScope = await chatProjectScope(tx, topic, o.targetDeviceId?.trim(), o.expectedProjectScope);
       const rep = reqId ? await tx.submissionByRequest(c.conversation.id, reqId) : undefined;
       const assistantRevision = topic.assistantRevision ?? 0;
@@ -355,7 +357,10 @@ export class HubChatPipeline {
     }, ctx);
     if (rep) return this.#handleRepeated(c, rep, reqId!, content, o, ctx, intent);
     content = (await cm.processText(content, { requestId: reqId ? `chat:${c.topicId}:${reqId}` : undefined, replyText: o.replyTo?.text })).text;
-    const selection = route && planWorkspaceMessage(route, content, replyAuthor, o);
+    // The authenticated call, never a mention in its transcript or frame, identifies the recipient.
+    const selection = route && (o.voiceDelegation && !route.direct
+      ? { recipients: route.members.filter(m => m.id === o.voiceTarget?.targetAgentId), body: content, request: readWorkspaceRequest(content, []) }
+      : planWorkspaceMessage(route, content, replyAuthor, o));
     const request = selection?.request ?? readWorkspaceRequest(content, names);
     const first = selection?.recipients[0];
     const assistant = first?.assistant ?? fallback;
@@ -393,7 +398,7 @@ export class HubChatPipeline {
       workspaceGroup: route && !route.direct && request.mentions.length ? true as const : undefined,
       remaining: selection?.recipients.slice(1).map(m => m.id),
       remainingEfforts: selection && selection.recipients.length > 1 ? selection.recipients.slice(1).map(captureWorkspaceEffort) : undefined,
-      voiceDelegation: o.voiceDelegation, voiceRawText, voiceReply: o.voiceDelegation ? o.voiceReply : undefined,
+      voiceDelegation: o.voiceDelegation, voiceRawText, voiceReply: o.voiceDelegation ? o.voiceReply : undefined, voiceTarget: o.voiceDelegation ? o.voiceTarget : undefined,
       receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
     });
     if (continuing) return this.#continueWorkspaceTicket(c, question, draft, ctx);
@@ -561,6 +566,7 @@ export class HubChatPipeline {
       const t = st.topics?.[c.topicId];
       let handover;
       if (t) {
+        if (d.voiceDelegation) assertWorkspaceVoiceEnabled(st, t, d.voiceTarget);
         if (d.workspaceAuthor) {
           const previous = st.workspaceReplies?.[String(cid)];
           if (previous?.remaining.length && !d.workspaceReceivedId && !c.live.runFailure) fail(409, "workspace_busy", "请等待其他成员回复结束。");
@@ -605,6 +611,7 @@ export class HubChatPipeline {
       if (d.workspaceAuthor) {
         st.workspaceReplies ??= {};
         st.workspaceReplies[String(cid)] = {
+          ...(d.voiceTarget?.targetAgentId || (queued && st.workspaceReplies[String(cid)]?.groupVoice) ? { groupVoice: true as const } : {}),
           author: d.workspaceAuthor, remaining: d.remaining ?? [], revision: d.assistantRevision ?? 0, sourceSubmissionId: Number(subId), cursor: 0,
           ...(d.remainingEfforts && { remainingEfforts: d.remainingEfforts }),
           ...(d.remaining?.length && d.passages && { passages: d.passages }),

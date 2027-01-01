@@ -8,8 +8,8 @@ import {
   KULO_VERSION, isClusterTopology, isValidSpkiSha256,
   type ClusterConflictBackupNotice, type ClusterLocalStatusView, type ClusterSyncAvailableNotification,
   type ClusterSyncStatus, type ClusterTopology, type DeviceChatInvitation, type DeviceInterconnectionView,
-  type DevicePeerConfig, type DeviceUpdateMode, type HeadlessReleaseReceipt, type RemoteDeviceUpdateRequest,
-  type RemoteDeviceUpdateResult, type RemoteDeviceUpdateStatusReport,
+  type DevicePeerConfig, type DeviceUpdateMode, type HeadlessReleaseReceipt, type PersonalBotsWorkspaceSnapshot,
+  type RemoteDeviceUpdateRequest, type RemoteDeviceUpdateResult, type RemoteDeviceUpdateStatusReport,
 } from "@kulo/protocol";
 import { KuloEnvAgent } from "./agent.js";
 import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, ID_RE, isLoopbackSocket } from "./cluster-security.js";
@@ -29,6 +29,8 @@ import {
   startAfterRes, tryServeLocalWebAsset, upgradeChecks, verifyPeerSharedUi,
 } from "./peer-http-helpers.js";
 import { createPeerSecureRouteSync, getHubScope, PeerMediaSessionStore, proxyPeerHttpRequest, retainPairedPeerPin } from "./peer-media-session.js";
+import { tryHandlePeerMuseBleRoute, type PeerMuseBleHubApi, type PeerMuseBlePairingBridge } from "./peer-muse-ble.js";
+export type { PeerMuseBleHubApi, PeerMuseBlePairingBridge } from "./peer-muse-ble.js";
 import { PeerOfflineCache, type PeerOfflineCacheKeyStore } from "./peer-offline-cache.js";
 import { PeerOfflinePrefetcher } from "./peer-offline-prefetch.js";
 import { buildOfflineSnapshotResponse } from "./peer-offline-query.js";
@@ -92,6 +94,7 @@ export interface StartDevicePeerOptions {
   macInventoryHash?: string;
   offlineCacheKeyStore?: PeerOfflineCacheKeyStore;
   offlineCacheDir?: string;
+  museBlePairing?: PeerMuseBlePairingBridge;
   onRemoteUpdate?: (
     request: RemoteDeviceUpdateRequest,
     ctx: {
@@ -108,6 +111,7 @@ export async function startDevicePeer(cfgVal: DevicePeerConfig, options: StartDe
   try {
     return await listenDevicePeer(cfg, cfgPath, owner, options);
   } catch (e) {
+    options.museBlePairing?.close();
     owner.close();
     throw e;
   }
@@ -339,6 +343,7 @@ async function listenDevicePeer(
     const next = ep.eligibleTarget(o, id, id ? undefined : st.act.spkiSHA256);
     if (!next || (o === st.hub.origin && next.nodeId === st.act.nodeId && next.spkiSHA256 === st.act.spkiSHA256)) return;
     installRoute(next, true);
+    opts.museBlePairing?.close();
     media.invalidateAll();
     prefetcher.reset();
     if (!st.cfg.cluster) offlineCache.invalidateAll("hub_switched");
@@ -427,6 +432,48 @@ async function listenDevicePeer(
   };
 
   const fetchHub = (u: URL, ms: number) => fetchPeerHub(u, { method: "GET", redirect: "error", headers: { authorization: `Bearer ${st.cfg.clientToken}` }, signal: AbortSignal.timeout(ms) }, st.act.spkiSHA256, st.act.nodeId);
+  const museBleHubApi: PeerMuseBleHubApi = {
+    async getPersonalBots() {
+      let up: Response;
+      try {
+        up = await fetchHub(new URL("/api/remote-agents/bots", st.hub), 8_000);
+      } catch {
+        throw httpErr(`无法连接主脑 ${st.hub.origin}，请确认主脑在线后重试。`, 503, "hub_unreachable");
+      }
+      if (!up.ok) throw httpErr(`无法读取主脑个人助理状态（HTTP ${up.status}）。`, up.status === 401 || up.status === 403 ? up.status : 502);
+      return await up.json() as PersonalBotsWorkspaceSnapshot;
+    },
+    async commitMusePairing(accountId, patch) {
+      let up: Response;
+      try {
+        up = await fetchPeerHub(
+          new URL(`/api/remote-agents/bots/${encodeURIComponent(accountId)}`, st.hub),
+          {
+            method: "PATCH",
+            redirect: "error",
+            headers: {
+              authorization: `Bearer ${st.cfg.clientToken}`,
+              "content-type": "application/json",
+              origin: st.hub.origin,
+            },
+            body: JSON.stringify(patch),
+            signal: AbortSignal.timeout(15_000),
+          },
+          st.act.spkiSHA256,
+          st.act.nodeId,
+        );
+      } catch {
+        throw httpErr(`无法连接主脑 ${st.hub.origin} 保存配对凭据。`, 503, "hub_unreachable");
+      }
+      if (!up.ok) {
+        const detail = await up.json().catch(() => undefined) as { error?: unknown } | undefined;
+        const msg = typeof detail?.error === "string" && detail.error.trim()
+          ? detail.error.trim()
+          : `主脑保存配对凭据失败（HTTP ${up.status}）。`;
+        throw httpErr(msg, up.status >= 400 && up.status < 600 ? up.status : 502);
+      }
+    },
+  };
   const ok = (res: http.ServerResponse, b: unknown) => jsonReply(res, 200, b);
   const deny = (res: http.ServerResponse, s: number, error: string) => jsonReply(res, s, { error });
   const runAsync = (res: http.ServerResponse, fn: () => Promise<void>, fb: string, onlyClient = false) => {
@@ -467,6 +514,7 @@ async function listenDevicePeer(
       if (!roles.canLeave) return deny(res, 409, "不支持在线退出主机。");
       try {
         const ch = roles.leave(st.cfg, reqTxId(req));
+        opts.museBlePairing?.close();
         media.invalidateAll();
         prefetcher.reset();
         offlineCache.invalidateAll("left_hub");
@@ -478,6 +526,7 @@ async function listenDevicePeer(
       if ([`http://127.0.0.1:${st.port}`, `http://localhost:${st.port}`].includes(input.hubUrl)) throw httpErr("无法接入本机入口。", 400);
       const checkTasks = async () => { if (!force && agent.hasActiveExecution) throw httpErr("本机正在执行任务。", 409, "local_tasks_running"); };
       const ch = roles.join(input, checkTasks, reqTxId(req), rootDir ?? st.cfg.rootDir, { config: st.cfg, isSameHub: () => isSameHub(input) });
+      opts.museBlePairing?.close();
       media.invalidateAll();
       prefetcher.reset();
       offlineCache.invalidateAll("joined_new_hub");
@@ -538,6 +587,7 @@ async function listenDevicePeer(
     }
     const handler = deviceApi[`${method} ${pathname}`];
     if (handler) return handler(req, res, target);
+    if (localAuth && opts.museBlePairing && tryHandlePeerMuseBleRoute(req, res, pathname, opts.museBlePairing, museBleHubApi)) return;
     proxyPeerHttpRequest({
       request: req, response: res, target, activeHub: st.hub, clientToken: st.cfg.clientToken, httpAgent: st.httpAgent,
       httpsAgent: st.httpsRoute.agent, pinnedHttpsRoute: st.httpsRoute,
@@ -746,6 +796,7 @@ async function listenDevicePeer(
   };
   const closePeer = () => (st.closing ??= (async () => {
     st.closed = true;
+    opts.museBlePairing?.close();
     sec.cancel();
     media.invalidateAll();
     prefetcher.close();

@@ -144,7 +144,7 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
 // Native sessions cache MCP schemas and descriptions, including action-specific input rules.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 23;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 25;
 export const MCP_MAX_IMAGE_BLOCKS = 4;
 export const MCP_MAX_IMAGE_RAW_BYTES = 4 * 1024 * 1024;
 export const MCP_MAX_IMAGE_BASE64_BYTES = Math.ceil((MCP_MAX_IMAGE_RAW_BYTES * 4) / 3) + 64;
@@ -380,6 +380,7 @@ export interface CapabilityArbitrationInput {
   promptCapabilities?: { image?: boolean; audio?: boolean };
   nativeWebSearch?: boolean;
   nativeBrowser?: boolean;
+  kuloWebFetchOnly?: true;
   host: {
     browserEnabled: boolean; desktopEnabled: boolean; androidOnline: boolean;
     memoryEnabled: boolean; hasConnections: boolean; allowCollab: boolean; hasSkills: boolean; customizationEnabled?: boolean;
@@ -487,6 +488,7 @@ export function deriveConnectedExternalClients(
 }
 
 export const EXTERNAL_AGENT_QUOTA_CAPABILITY = "external-agent-quota" as const;
+export const EXTERNAL_AGENT_WEB_FETCH_ONLY_CAPABILITY = "external-web-fetch-only-v1" as const;
 export const EXTERNAL_AGENT_REPORT_FILE_CAPABILITY = "external-report-file-v1" as const;
 export const EXTERNAL_AGENT_REPORT_FILE_CHUNK_BYTES = 256 * 1024;
 export const EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES = 25 * 1024 * 1024;
@@ -586,10 +588,10 @@ export interface StagedWorkspaceDiffSummary {
 export interface StagedWorkspaceDiffDetail extends StagedWorkspaceDiffSummary { diff: string; filteredPath?: string }
 export interface StagedWorkspaceApplyResult { appliedAdded: string[]; appliedModified: string[]; appliedDeleted: string[]; cleanedUp: boolean }
 
-export interface ExternalAgentPendingReportFile { originalPath: string; snapshotPath: string; name?: string; mimeType?: string; caption?: string; size: number; sha256: string }
+export interface ExternalAgentPendingReportFile { public?: boolean; originalPath: string; snapshotPath: string; name?: string; mimeType?: string; caption?: string; size: number; sha256: string }
 export interface ExternalAgentPendingReport {
   reportId: string; state: "progress" | "blocked" | "ready" | "failed"; summary: string;
-  deliverable?: string; question?: string; files?: ExternalAgentPendingReportFile[]; at: number;
+  publicText?: string; deliverable?: string; question?: string; files?: ExternalAgentPendingReportFile[]; at: number;
 }
 /** Host observations, independent of model text and the bounded event history.
  * A native prompt receipt is not a receipt for a background task. */
@@ -631,7 +633,7 @@ export type ExternalAgentRequest =
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
   | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
-  | { operation: "run"; workspaceEpoch?: number; checkpointParentRequestId?: string; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
+  | { operation: "run"; workspaceEpoch?: number; checkpointParentRequestId?: string; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; kuloWebFetchOnly?: true; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
   | { operation: "read_report_file"; runId: string; taskId: string; runEpoch: number; reportId: string; fileIndex: number; offset: number }
   | { operation: "diff"; taskId: string; filePath?: string }

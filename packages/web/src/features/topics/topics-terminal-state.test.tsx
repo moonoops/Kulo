@@ -29,6 +29,21 @@ describe("AgentProfileCard, AgentTerminal, and layout CSS", () => {
       mainChatSelected={mainChatSelected} onAgentClick={vi.fn()} onOpenCallTopic={vi.fn()} />,
   );
 
+  it("limits Kulo's avatar activity to its own conversation while keeping connection and notice labels", () => {
+    mockVoice(null);
+    const view = (working: boolean, connected = true) => ssr(
+      <at.AgentTerminal agentName="Kulo" connected={connected} working={working} assistantNotice="attention"
+        activityScope="group" tickets={[ticket({ originTopicId: "group" }),
+          ticket({ id: "assignment", role: "", originTopicId: undefined, chatWork: {
+            topicId: "group", memberId: "a", conversationId: 2, runEpoch: 1, startedAt: 1,
+          } })]} entries={[]} live={live({ busy: true })}
+        onAgentClick={vi.fn()} onOpenCallTopic={vi.fn()} />,
+    );
+    has(view(false), ['data-state="idle"'], ['data-working="true"', "正在工作"]);
+    has(view(true), ['data-working="true"', 'aria-label="Kulo 主会话，有待处理事项，正在工作"', "在线", "kulo-topic-attention"]);
+    has(view(true, false), ["重连中"], ['data-working="true"', "正在工作"]);
+  });
+
   it("renders identity card, offline main chat, call states, layered grid CSS", () => {
     const card = ssr(
       <at.AgentProfileCard agentName="Kulo" connected activity={{ state: "idle", label: "等待任务" }} selected onOpenChat={vi.fn()} />,

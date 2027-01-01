@@ -6,10 +6,11 @@ import { setLanguage } from "../../kulo-i18n";
 import { transitionSettingsLayout as trans } from "./settings-transition";
 import { TopicContextMenu } from "./topic-context-menu";
 import { useSettingsRailCollapsed } from "./use-workbench-state";
+import { clampPaneSize as clampW, stepPaneSize } from "./pane-resizer";
 import {
-  clampRailWidth as clampW, computeRightRailBounds as bounds, defaultSettingsRailWidth as defW, parseRailWidthPreference as parseW, readSettingsRailWidth as readW,
-  RESIZE_KEYBOARD_LARGE_STEP as LARGE, RESIZE_KEYBOARD_STEP as STEP, SETTINGS_RAIL_MAX_WIDTH as MAX, SETTINGS_RAIL_MIN_WIDTH as MIN, SETTINGS_RAIL_WIDTH_STORAGE_KEY as KEY,
-  stepRailWidth as stepW, writeSettingsRailWidth as writeW, } from "./workbench-shell";
+  computeRightRailBounds as bounds, defaultSettingsRailWidth as defW, navigationBounds, parseRailWidthPreference as parseW, readSettingsRailWidth as readW,
+  SETTINGS_RAIL_MAX_WIDTH as MAX, SETTINGS_RAIL_MIN_WIDTH as MIN, SETTINGS_RAIL_WIDTH_STORAGE_KEY as KEY,
+  writeSettingsRailWidth as writeW, } from "./workbench-shell";
 
 void isValidElement;
 const flush = vi.hoisted(() => vi.fn((fn: () => void) => fn()));
@@ -42,18 +43,19 @@ it("TopicContextMenu ACP & rail resize", () => {
   ok(txt("zh-CN", { tokens: 42_000, source: "usage", window: 200_000, softLimit: 0, warnLimit: 0 } as never),
     ["当前占用", "约 42k", "模型窗口", "200k", "归档并开始新对话"], ["整理阈值", "整理上下文"]);
   ([[1060, true, 412], [1060, false, 670], [1440, true, 792], [1440, false, MAX], [1920, true, MAX], [600, true, 320]] as const)
-    .forEach(([w, l, max]) => eq(bounds({ workbenchWidth: w, leftVisible: l }), { min: 320, max }));
+    .forEach(([w, l, max]) => eq(bounds({ workbenchWidth: w, leftWidth: l ? 248 : 0 }), { min: 320, max }));
   ([[1060, 412, 340], [1280, 632, 358], [1600, 912, 400], [1600, 350, 350]] as const)
     .forEach(([w, m, e]) => eq(defW(w, { min: 320, max: m }), e));
   eq([parseW(560.4), parseW(120), parseW(2400)], [560, MIN, MAX]);
   [null, undefined, "", "500", 0, -200, NaN, Infinity, {}].forEach((v) => eq(parseW(v), null));
   const b = { min: 320, max: 792 };
+  const STEP = 24, LARGE = 64;
   ([["ArrowLeft", false, undefined, 400 + STEP], ["ArrowLeft", true, undefined, 400 + LARGE],
     ["ArrowRight", false, undefined, 400 - STEP], ["ArrowRight", true, undefined, 400 - LARGE],
     ["Home", false, undefined, 792], ["End", false, undefined, 320], ["Enter", false, undefined, "reset"],
     ["Escape", false, undefined, null], ["ArrowLeft", false, true, 400 - STEP],
     ["ArrowRight", false, true, 400 + STEP], ["Home", false, true, 320], ["End", false, true, 792],
-  ] as const).forEach(([k, sh, rtl, e]) => eq(stepW(400, k, sh, b, rtl), e));
+  ] as const).forEach(([k, sh, rtl, e]) => eq(stepPaneSize(400, k, sh, b, "end", rtl), e));
   const b7 = { min: 320, max: 700 };
   eq([clampW(500.6, b7), clampW(100, b7), clampW(900, b7)], [501, 320, 700]);
   const s = new Map<string, string>();
@@ -74,6 +76,15 @@ it("TopicContextMenu ACP & rail resize", () => {
     writeW(null);
     return true;
   })()], [null, true]);
+});
+
+it("reserves room for the main pane with either or both sidebars open", () => {
+  eq(navigationBounds(840, 0), { min: 216, max: 450 });
+  eq(navigationBounds(1440, 320), { min: 216, max: 480 });
+  const leftWidth = navigationBounds(1060, 320).max;
+  eq(leftWidth, 340);
+  eq(bounds({ workbenchWidth: 1060, leftWidth }), { min: 320, max: 320 });
+  eq(bounds({ workbenchWidth: 1440, leftWidth: 480 }), { min: 320, max: 560 });
 });
 
 it.each(["Macintosh; Intel Mac OS X", "X11; Linux x86_64"])("defaults the settings chat to closed on %s and remembers subsequent toggles", (platform) => {

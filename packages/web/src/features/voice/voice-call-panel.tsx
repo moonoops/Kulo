@@ -7,6 +7,7 @@ import { CallStatusIcon } from "./call-status-icon";
 import { LiveControls, WatchStatus } from "./live-controls";
 import { liveCostLabel } from "./live-tools";
 import type { ActiveVoiceCall } from "./use-voice-call";
+import { callTitle } from "./voice-call-target";
 import { isFailedVoiceCall } from "./voice-call-error-banner";
 import { useVoiceWorkspace } from "./voice-context";
 import type { VideoSource } from "./voice-webrtc";
@@ -94,14 +95,17 @@ export function VoiceShareBanner() {
     minimize?.();
     return expand;
   }, [active, minimize, expand]);
-  if (!voice || !call || call.state === "ended" || !source) return null;
+  if (!voice || !call || call.state === "ended" || (!source && !call.target.callee)) return null;
   return (
     <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-2 py-1">
       <span role="status" className="inline-flex min-w-0 items-center gap-2 text-sm">
-        <KuloIcon name={source === "camera" ? "video" : "screen-share"} size={16} />{sharingLabel(source)}
+        {source ? <KuloIcon name={source === "camera" ? "video" : "screen-share"} size={16} />
+          : <CallStatusIcon state={call.state} muted={call.muted} size={16} />}
+        {call.target.callee && <span className="truncate" title={callTitle(call.target)}>{callTitle(call.target)}</span>}
+        <span className="shrink-0">{source ? sharingLabel(source) : voiceCallStatus(call)}</span>
       </span>
-      <Button size="sm" variant="secondary" className="shrink-0" isDisabled={call.video?.busy}
-        onPress={() => voice.call.toggleVideo(source)}>{stopLabel(source)}</Button>
+      {source && <Button size="sm" variant="secondary" className="shrink-0" isDisabled={call.video?.busy}
+        onPress={() => voice.call.toggleVideo(source)}>{stopLabel(source)}</Button>}
       {call.live && call.video?.stream && <WatchStatus live={call.live} stream={call.video.stream} />}
     </div>
   );
@@ -118,7 +122,8 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
   const closeRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<HTMLSpanElement>(null);
   const ended = call?.state === "ended";
-  const targetTitle = call?.target.title;
+  const targetTitle = call && callTitle(call.target);
+  const peer = call?.target.callee?.name ?? agentName;
 
   useEffect(() => {
     if (call?.startedAt === undefined || ended) return;
@@ -152,21 +157,21 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
     : video?.busy ? tr("正在准备画面", "Preparing video") : null;
   const error = call.error ?? video?.error;
   const cost = !ended && liveCostLabel(call.live?.usage);
-  const topic = <><CallStatusIcon state={call.state} muted={call.muted} size={16} /><span ref={titleRef} className="min-w-0 truncate">{call.target.title}</span></>;
+  const topic = <><CallStatusIcon state={call.state} muted={call.muted} size={16} /><span ref={titleRef} className="min-w-0 truncate">{targetTitle}</span></>;
 
   return (
-    <section className="kulo-voice-call flex w-full min-w-0 flex-col gap-2.5 p-3 text-foreground" data-live={!!call.live || undefined} role="region" aria-label={tr(`与${agentName}的通话`, `Call with ${agentName}`)}>
+    <section className="kulo-voice-call flex w-full min-w-0 flex-col gap-2.5 p-3 text-foreground" data-live={!!call.live || undefined} role="region" aria-label={tr(`与${peer}的通话`, `Call with ${peer}`)}>
       <div className="flex w-full min-w-0 items-center gap-2">
         {onOpenChat ? (
           <Tooltip delay={450} isDisabled={!titleTruncated}>
             <Button
               variant="ghost" size="sm" className="kulo-voice-call-topic"
-              aria-label={tr(`返回通话话题：${call.target.title}`, `Return to call topic: ${call.target.title}`)}
+              aria-label={tr(`返回通话话题：${targetTitle}`, `Return to call topic: ${targetTitle}`)}
               onHoverStart={syncTitleTruncated} onFocus={syncTitleTruncated} onPress={onOpenChat}
             >
               {topic}
             </Button>
-            <Tooltip.Content placement="top" className="max-w-[232px] break-words">{call.target.title}</Tooltip.Content>
+            <Tooltip.Content placement="top" className="max-w-[232px] break-words">{targetTitle}</Tooltip.Content>
           </Tooltip>
         ) : <span className="kulo-voice-call-topic">{topic}</span>}
         {call.startedAt !== undefined && (
@@ -188,7 +193,7 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
         {ended ? (
           <>
             {call.permissionRequired && <CallButton label={tr("检查麦克风权限", "Check microphone permissions")} onPress={() => requestSystemPermissionHelp({ kind: "microphone" })}><KuloIcon name="key" /></CallButton>}
-            <CallButton label={tr("重新通话", "Call again")} variant="primary" disabled={retryDisabled} onPress={onRetry}><KuloIcon name="refresh" /></CallButton>
+            {!call.reselect && <CallButton label={tr("重新通话", "Call again")} variant="primary" disabled={retryDisabled} onPress={onRetry}><KuloIcon name="refresh" /></CallButton>}
             <CallButton buttonRef={closeRef} label={tr("关闭通话", "Close call")} onPress={onHangup}><KuloIcon name="close" /></CallButton>
           </>
         ) : (
@@ -214,7 +219,7 @@ export function VoiceCallPanel({ call, agentName = "Kulo", hideConnectionStatus 
           </>
         )}
       </div>
-      {call.live && !ended && <LiveControls call={call} live={call.live} agentName={agentName} onToggleCaptions={voice?.call.toggleCaptions} />}
+      {call.live && !ended && <LiveControls call={call} live={call.live} agentName={peer} onToggleCaptions={voice?.call.toggleCaptions} />}
     </section>
   );
 }

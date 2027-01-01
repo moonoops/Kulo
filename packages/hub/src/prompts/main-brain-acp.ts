@@ -7,6 +7,7 @@ import {
   type MainBrainPosture, type ProjectView,
 } from "@kulo/protocol";
 import { resolveEffectiveMainBrainPosture } from "../main-brain-posture.js";
+import { allowsNativeSearch, DEFAULT_HINTS_BY_KIND } from "../execution-capabilities.js";
 import { memberIdentity, memberPolicy } from "./member-policy.js";
 import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
 import {
@@ -36,7 +37,8 @@ export const MAIN_BRAIN_PINNED_SECTION_MARKER = "<!-- kulo:pinned -->" as const;
 export interface MainBrainPromptContext {
   conversationId?: number | string;
   agentName?: string; userName?: string; nowMs?: number; language?: string;
-  kind?: ExternalAgentKind; posture?: MainBrainPosture; enabledMcpTools?: readonly string[];
+  kind?: ExternalAgentKind; posture?: MainBrainPosture; enabledMcpTools?: readonly string[]; kuloWebFetchOnly?: true;
+  nativeWebSearch?: boolean; nativeBrowser?: boolean;
   executionTrustMode?: ExecutionTrustMode; speech?: boolean; scoped?: boolean; workspaceMemberId?: string; historyEnabled?: boolean;
   identityDocuments?: ReadonlyArray<{ file: IdentityFile | string; text: string }>;
   envs?: readonly EnvNodeDescriptor[]; localEnvId?: string; projects?: readonly ProjectView[];
@@ -250,8 +252,12 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
   const posture: MainBrainPosture = ctx.posture ?? (ctx.kind ? resolveEffectiveMainBrainPosture(ctx.kind) : "isolated_brain");
   const tools = ctx.enabledMcpTools !== undefined ? [...new Set(ctx.enabledMcpTools)] : [...DEFAULT_LISTED_MCP_TOOLS];
   const toolSet = new Set(tools);
-  const mcpList = tools.join(isEn ? "," : "、");
-  const webTool = !toolSet.has("kulo_web") ? nativeWebSearchToolName(ctx.kind) : undefined;
+  const mcpList = tools.map(name => name === "kulo_web" && ctx.kuloWebFetchOnly
+    ? (isEn ? "kulo_web (fetch only)" : "kulo_web（仅 fetch）") : name).join(isEn ? "," : "、");
+  const kind = ctx.kind ?? "antigravity";
+  const nativeSearch = allowsNativeSearch(kind, posture) && (ctx.nativeWebSearch ?? DEFAULT_HINTS_BY_KIND[kind]?.nativeWebSearch);
+  const nativeBrowser = !toolSet.has("kulo_browser") && (ctx.nativeBrowser ?? DEFAULT_HINTS_BY_KIND[kind]?.nativeBrowser);
+  const webTool = nativeSearch && (ctx.kuloWebFetchOnly || !toolSet.has("kulo_web")) ? nativeWebSearchToolName(ctx.kind) : undefined;
   const sandboxed = posture === "federated_os" && ctx.executionTrustMode !== "trusted";
   const shell = ctx.kind === "antigravity" ? "run_command" : "shell";
   if (isEn) {
@@ -259,7 +265,7 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
       sandboxed
         ? `federated_os (sandboxed). Read/write via workspace file tools, no ${shell}`
         : posture === "federated_os"
-        ? `federated_os (local files/terminal${!toolSet.has("kulo_browser") ? "/native-browser" : ""})`
+        ? `federated_os (local files/terminal${nativeBrowser ? "/native-browser" : ""})`
         : `isolated_brain (no local files/terminal). No ${shell}`,
     ];
     if (webTool) parts.push(`native web search (${webTool})`);
@@ -270,7 +276,7 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
     sandboxed
       ? `federated_os（沙箱，仅原生文件工具读写，禁 ${shell}）`
       : posture === "federated_os"
-      ? `federated_os（本机文件/终端${!toolSet.has("kulo_browser") ? "/原生浏览器" : ""}）`
+      ? `federated_os（本机文件/终端${nativeBrowser ? "/原生浏览器" : ""}）`
       : `isolated_brain（无本机文件/终端）。禁 ${shell}`,
   ];
   if (webTool) parts.push(`原生联网搜索（${webTool}）`);

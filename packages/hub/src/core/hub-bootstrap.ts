@@ -8,6 +8,7 @@ import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../cluster-sync-extras.js";
 import { quarantineReplicaMemory } from "../native-memory-scope.js";
 import { MainBrainStateDoc } from "../main-brain-state.js";
 import { applySettingsWithPrimary, legacyAssistant, migrateWorkspaceModels } from "../topic-assistant.js";
+import { migrateGroupRoles } from "../workspace-group-migration.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -688,6 +689,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
         doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
       }
       S.ensureDefaultRootTopic(stateDoc, doc.presentation.agentName);
+      await migrateGroupRoles(tx, stateDoc, doc, config.stateDir);
       const bindings = await tx.doc(MainBrainStateDoc);
       for (const [cid, binding] of Object.entries(bindings.sessions ?? {})) {
         const topic = stateDoc.topics?.[stateDoc.conversationToTopic?.[cid] ?? ""];

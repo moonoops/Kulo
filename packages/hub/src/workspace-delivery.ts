@@ -18,7 +18,9 @@ export async function publishStoppedMemberTask(tx: Tx, st: KuloDurableState, tic
   if (isInternalAssignment(ticket) || !m || m.scope === "private") return;
   const source = await workspaceTicketSource(tx, st, ticket);
   if (!source) return;
-  await finishWorkspaceRequestIfIdle(tx, st, source.groupCid, source.sourceEntryId, m.authorId, "已停止");
+  const summary = ticket.ownerStoppedByMembers ? "用户已停止本轮全部成员工作，无需等待或重试"
+    : ticket.userStop ? "用户已主动停止该任务，无需等待或重试" : "已停止";
+  await finishWorkspaceRequestIfIdle(tx, st, source.groupCid, source.sourceEntryId, m.authorId, summary);
 }
 
 /** Publish progress once. Only explicit subscribers may be resumed. */

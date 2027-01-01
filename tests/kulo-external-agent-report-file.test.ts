@@ -43,6 +43,22 @@ async function local(root: string) {
 }
 
 describe("offline external report file RPC", () => {
+  it("carries the public selection through the offline outbox without broadening another file's grant", () => {
+    const { root, st } = fixture();
+    const dir = path.join(root, ".kulo-env", "external-agents");
+    writeFile(path.join(st.cwd, "final.txt"), "public");
+    writeFile(path.join(st.cwd, "notes.txt"), "private");
+    const args = { state: "ready", summary: "review only", public_text: "share",
+      files: [{ path: "final.txt", public: true, caption: "final" }, { path: "notes.txt" }] };
+    const { entry } = buildOfflineReport(st, dir, args, () => false, x => x);
+    expect(entry.publicText).toBe("share");
+    expect(entry.files?.map(f => f.public)).toEqual([true, undefined]);
+    const response = { type: "run", run: { ...st.run, pendingReports: [entry] } };
+    expect(isExternalAgentResponse(response)).toBe(true);
+    expect(() => buildOfflineReport(st, dir, { ...args, state: "blocked" }, () => false, x => x)).toThrow();
+    expect(() => buildOfflineReport(st, dir, { ...args, public_text: "a".repeat(4001) }, () => false, x => x)).toThrow();
+  });
+
   it("reads a pending snapshot after restart using only its run and report identity", async () => {
     const { root, bytes, request } = fixture();
     const env = await local(root);

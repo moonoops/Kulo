@@ -218,7 +218,7 @@ export type UploadMaterialization = string | {
   ticketId: string; androidDeviceId: string; runEpoch: number; conversationId: number;
 };
 export function canReadTicketUpload(
-  scope: TicketReviewScope, record: { id: string; referenceScopes?: readonly string[]; ownerId?: string; internalOnly?: boolean },
+  scope: TicketReviewScope, record: { id: string; sha256?: string; referenceScopes?: readonly string[]; ownerId?: string; internalOnly?: boolean },
   personal = true, materializing?: UploadMaterialization,
 ): boolean | undefined {
   const phone = typeof materializing === "object" ? materializing : undefined;
@@ -261,6 +261,17 @@ export function canReadTicketUpload(
       && t.status === "running" && !t.finalRelay && record.ownerId === `agent:${t.workerConversationId}`
       && ownRecordValue(scope.state.workerArtifacts, t.id)?.some((a) => a.id === record.id)
       && originStatus(scope, t) === "active" && !ticketResultReview(scope, t) && !pendingTicketResult(t)) continue;
+    // Public originals, including an older version after a revision, are
+    // readable through the committed group grant. Never unlock sibling files.
+    const r = t?.executionRoute;
+    if (t && r?.kind === "assignment" && r.delivery && r.destination && !record.internalOnly && record.sha256 &&
+        r.postedFiles?.some(f => f.id === record.id && f.digest === record.sha256 && f.entryId > 0) &&
+        record.referenceScopes?.includes(`conversation:${r.destination.groupCid}`)) {
+      const topic = scope.state.topics?.[t.originTopicId!];
+      if (!topic || topic.conversationId !== r.destination.groupCid || topic.deletedAt != null ||
+          !matchesWorkerProjectGrant(scope.projects, t)) return false;
+      continue;
+    }
     if (!t || !attached || pendingTicketResult(t)) return false;
     if (t.executionRoute?.kind === "assignment" &&
       (record.internalOnly || !selectedAssignmentAsset(scope, t, record.id))) return false;

@@ -11,6 +11,7 @@ import {
   DEFAULT_USER_AVATAR, getUserProfilePreferences, isUserAvatarValue, saveUserProfilePreferences,
 } from "../../components/user-profile-preferences";
 import { errMsg, kuloRest, readStored, writeStored, type AssistantWorkspaceView, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
+import { topicCallTarget } from "../voice/voice-call-target";
 import type { PreviewableImage } from "../../kulo-composer";
 import { getLanguage, hasStoredLanguage, setLanguage, translate as t } from "../../kulo-i18n";
 import { useWorkspaceSnapshot } from "../../lib/async-hooks";
@@ -360,7 +361,9 @@ export function useTicketProjection(
   const originId = detail?.ticket.originTopicId ?? "root";
   const originTopic = ctx.topics.find((tp) => tp.id === originId);
   const callProjId = detail?.ticket.projectId ?? originTopic?.projectId;
-  const voiceTarget = { topicId: originId, title: originTopic?.master ? ctx.mainChatTitle : originTopic?.title || t("原始话题", "Original topic"), ...(callProjId ? { projectId: callProjId } : {}) };
+  const voiceTarget = detail?.ticket && (originId === "root" || originTopic)
+    ? topicCallTarget(originTopic, originId, originTopic?.master ? ctx.mainChatTitle : originTopic?.title || t("原始话题", "Original topic"), callProjId)
+    : undefined;
 
   const project = (id: string, nextTitle?: string) => runGuarded(() => {
     if (!pid && chatScrollRef.current) retRef.current = { topicId: ctx.activeTopicId, top: chatScrollRef.current.scrollTop, requested: false };

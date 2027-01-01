@@ -9,6 +9,7 @@ export default defineConfig({
     alias: [
       { find: /^@kulo\/env\/local-instance$/, replacement: path.join(rootDir, "packages/env/src/local-instance.ts") },
       { find: /^@kulo\/hub\/cluster-lifecycle$/, replacement: path.join(rootDir, "packages/hub/src/cluster-lifecycle.ts") },
+      { find: /^@kulo\/hub\/muse-ble$/, replacement: path.join(rootDir, "packages/hub/src/muse-ble.ts") },
       { find: /^@kulo\/edge-core\/test-fixtures$/, replacement: path.join(rootDir, "packages/edge-core/test/fixtures.ts") },
       { find: /^@kulo\/edge-core\/node$/, replacement: path.join(rootDir, "packages/edge-core/src/node/index.ts") },
       { find: /^@kulo\/edge-core$/, replacement: path.join(rootDir, "packages/edge-core/src/index.ts") },

@@ -3,6 +3,7 @@ import * as P from "@kulo/protocol";
 import { canonicalFingerprint as digest } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
+import { userStoppedAssignment } from "./execution-wait-guard.js";
 import { getMainBrainBinding } from "./main-brain-state.js";
 import { authorityEpoch, contextAuthorityStampInTx } from "./native-memory-scope.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -84,12 +85,14 @@ export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
   return checkedOwnerKey(tx, t, memberTicketInScope);
 }
 
-/** An earlier assignment is never eligible for routing, publication or
+/** An earlier or user-stopped assignment is never eligible for routing, publication or
  * recovery. Check only whether the owner may retain what it already read. */
 export async function priorAssignmentGrantCurrent(tx: ReadTx, owner: Ticket, t: Ticket): Promise<boolean> {
   const parent = owner.executionRoute, child = t.executionRoute;
   if (parent?.kind !== "own" || child?.kind !== "assignment" || child.parentId !== owner.id ||
-      child.revision >= parent.revision || !(child.inspected || child.accepted || child.history?.length)) return false;
+      child.revision > parent.revision || !(child.inspected || child.accepted || child.history?.length)) return false;
+  if (child.revision === parent.revision &&
+      (owner.runEpoch !== child.parentEpoch || !userStoppedAssignment(await tx.doc(KuloStateDoc), t))) return false;
   return !!await checkedOwnerKey(tx, t, memberTicketGrantInScope);
 }
 

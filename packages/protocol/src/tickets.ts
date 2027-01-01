@@ -161,6 +161,8 @@ export type TicketRunHealthStuckKind = "doom_loop" | "judge_stuck";
 
 export interface WorkerReportRecord {
   state: WorkerReportState; summary: string; deliverable?: string; attachments?: ChatAttachment[];
+  /** Only member-selected public material. Original bytes stay in the upload store. */
+  publicSubmission?: { text?: string; files: { id: string; digest: string; caption?: string }[] };
   overflowAsset?: OverflowReportAsset; readOnlyViolation?: import("./external-agents.js").ReadOnlyViolationSummary;
   question?: string; options?: string[];
   proposedFacts?: Array<{ title?: string; content: string; category?: string }>;
@@ -240,14 +242,24 @@ export interface TicketDelegation {
 export type ExecutionRoute = {
   version: 1; kind: "own"; sourceEntryIds: number[]; revision: number;
   /** Last same-owner correction, independent of the run's mixed system/resume text. Hub only. */
-  amendment?: { revision: number; conversationId: number; text: string };
+  amendment?: { revision: number; conversationId: number; text: string; sourceEntryId?: number };
   requiredMemberIds: string[]; excludedMemberIds?: string[]; selfOnly?: boolean;
-  sequential?: boolean; waitForMembers?: boolean;
+  sequential?: boolean; waitForMembers?: boolean; reviewIds?: string[];
+  notices?: Partial<Record<"dispatch" | "review", { operation: string; revision: number; at: number; entryId: number; text: string }>>;
   /** A named member handles the device or project. The coordinator is read-only. */
   assignmentScope?: { readOnly: boolean; androidDeviceIds?: string[] };
 } | {
   version: 1; kind: "assignment"; parentId: string; parentEpoch: number; revision: number;
+  delivery?: "on_ready" | "on_accept";
+  destination?: { groupCid: number; sourceEntryId: number; projectScope: string | null; audience: string };
+  publication?: { key: string; entryId: number; publishedAt: number; digest: string };
+  deliveryError?: string;
+  /** Retain the grants of previously published originals across member revisions. */
+  postedFiles?: { id: string; digest: string; entryId: number }[];
   receipt?: { runEpoch: number; key: string; receivedAt: number; deliveredAt?: number };
+  /** Selected upstream outputs only. A reference locates bytes, never grants upload access. */
+  inputs?: Array<{ ref: string; taskId: string; runEpoch: number; key: string } &
+    ({ assetId: string; field?: never } | { field: "deliverable"; assetId?: never })>;
   inspected?: { runEpoch: number; key: string };
   accepted?: { runEpoch: number; key: string; at: number; feedback: string };
   history?: { runEpoch: number; key: string; at: number; feedback: string; evidence?: string; outcome: "revise" | "accept" }[];
@@ -260,6 +272,10 @@ export interface ExecutionContextGrant {
 }
 
 export interface TicketRecord {
+  /** The coordinator was retired because all its assignments were cancelled. */
+  ownerStoppedByMembers?: { runEpoch: number; at: number };
+  /** Durable user decision for the run *before* stop advanced its epoch. Hub only. */
+  userStop?: { actor: "user"; reason: "user_requested"; at: number; runEpoch: number; commandId?: string; ownerNotifiedAt?: number };
   executionRoute?: ExecutionRoute;
   /** Dynamic reads cannot mutate the immutable executor binding. */
   executionContextGrant?: ExecutionContextGrant;
@@ -276,6 +292,7 @@ export interface TicketRecord {
     thinkingLevelLabel?: string;
     authorThinkingLevelLabel?: string;
     instructions: string; mode: "self" | "delegated"; scope: "private" | "topic" | "item";
+    groupVoice?: true;
     previewOnly?: true;
     sourceEntryId?: number; ruleVersions?: number[]; grantKey: string;
     steps?: string[]; prerequisites?: { ticketId: string; runEpoch: number; key: string }[];
@@ -329,7 +346,13 @@ export interface TicketRecord {
 }
 
 export type TicketResultReview = { state: "unread" | "read"; key: string } | { state: "stopped" | "unavailable" };
+/** Public chat identity and the precise run shown by a work indicator. */
+export interface ChatWork {
+  stopBlocked?: "delegating";
+  topicId: string; conversationId: number; memberId: string; runEpoch: number; startedAt: number;
+}
 export interface TicketCardView {
+  chatWork?: ChatWork;
   quietWarning?: string;
   handoff?: TicketHandoffView;
   verificationVerdict?: VerificationVerdict;

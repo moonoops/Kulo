@@ -1,5 +1,6 @@
 import {
-  ARTIFACT_PREVIEW_CAPABILITY, EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, MODEL_TIMEOUTS,
+  ARTIFACT_PREVIEW_CAPABILITY, EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY,
+  EXTERNAL_AGENT_WEB_FETCH_ONLY_CAPABILITY, MODEL_TIMEOUTS,
   isEffectiveExternalReadOnly, isHubRemoteAgentBinding, isPersonalExternalAgentKind,
   type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentRequest,
   type ExternalMemoryMode, type ExternalWorkspaceMode, type KuloLanguage, type TicketRecord,
@@ -55,6 +56,7 @@ export function isLightweightStandaloneExternalTask(params: {
 }
 
 export interface MaterializedExternalAttachment {
+  source?: { task_id: string; member_id: string };
   id?: string; name: string; mimeType: string; path: string; size?: number; sha256?: string;
 }
 
@@ -77,6 +79,7 @@ export interface ExternalAgentPromptInput {
   taskTools?: boolean;
   livingSummary?: string;
   enabledMcpTools?: readonly string[];
+  kuloWebFetchOnly?: true;
 }
 
 export interface BuiltExternalAgentPrompt {
@@ -225,6 +228,13 @@ function artifactHint(ticket: Readonly<TicketRecord>, tools?: readonly string[])
     (ticket.projectId && ticket.scratchDir ? ' For scratch drafts set root="scratch". No fallback between directories.' : "");
 }
 
+function nativeFileHint(ticket: Readonly<TicketRecord>, kind = ticket.externalExecution?.binding.kind) {
+  if (isHubRemoteAgentBinding(ticket.externalExecution?.binding) || ticket.memberExecution?.previewOnly ||
+      ticket.executionDomain === "android" || !(ticket.workspaceDir || ticket.scratchDir) ||
+      !kind || !["antigravity", "codex", "claude-code", "pi"].includes(kind)) return;
+  return "Prefer available native read, search and diff on authorized files. Prepared inputs are read-only. Never bypass a denial.";
+}
+
 function capDeveloperInstructions(sections: Array<string | undefined>): string {
   const combined = sections.filter(Boolean).join("\n\n");
   return combined.length <= DEVELOPER_INSTRUCTIONS_MAX
@@ -240,7 +250,7 @@ function executionIdentity(ticket: Readonly<TicketRecord>, tools?: readonly stri
     const own = route.kind === "own" && member.mode === "self" && member.memberId === member.authorId && member.memberId === ticket.role;
     const coordinate = own && member.memberId === "kulo" && !route.selfOnly && !member.previewOnly && !!tools?.includes("kulo_work");
     const context = !!tools?.includes(own ? "kulo_context" : "kulo_context_recall");
-    return `Act as ${JSON.stringify(member.name)} within scope. ${executionRoleGuide(coordinate, context, own)}`;
+    return `Act as ${JSON.stringify(member.name)} within scope. ${executionRoleGuide(coordinate, context, own, route.kind === "assignment" ? route.delivery : undefined)}`;
   }
   const delivery = member.mode === "self" ? "Report your results to the originating conversation."
     : member.scope === "private" ? "Report through Kulo. Kulo handles all user questions and final delivery."
@@ -259,7 +269,7 @@ function buildDeveloperInstructions(params: {
   ticket: Readonly<TicketRecord>; bindingKind?: ExternalAgentKind; instructions?: string;
   workspaceMode: ExternalWorkspaceMode; projectName?: string; localEnvId?: string;
   allowSubagents: boolean; memoryEnabled: boolean; memoryMode?: ExternalMemoryMode;
-  hasConnections: boolean; taskTools: boolean; lightweight: boolean; enabledMcpTools?: readonly string[];
+  hasConnections: boolean; taskTools: boolean; lightweight: boolean; enabledMcpTools?: readonly string[]; kuloWebFetchOnly?: true;
 }): string {
   const {
     ticket, bindingKind, instructions, workspaceMode, projectName, localEnvId,
@@ -271,6 +281,7 @@ function buildDeveloperInstructions(params: {
     return capDeveloperInstructions([
       executionIdentity(ticket),
       effectiveReadOnly ? "Read-only mode: reply directly without modifying files." : "Reply with your findings or answer.",
+      params.kuloWebFetchOnly && enabledMcpTools?.includes("kulo_web") ? "Use native search. kulo_web allows fetch only." : undefined,
       resultGuide(false),
       rolePrompt && !isDefaultExternalAgentRolePrompt(rolePrompt) ? rolePrompt : undefined,
       formatCrossDeviceGuard(ticket, localEnvId, "external_plain"),
@@ -290,7 +301,7 @@ function buildDeveloperInstructions(params: {
         ...(enabledMcpTools.includes("kulo_desktop") ? ["`kulo_desktop`"] : []),
         ...(enabledMcpTools.includes("kulo_android") ? ["`kulo_android`"] : []),
         ...(enabledMcpTools.includes("kulo_skill") ? ["`kulo_skill`"] : []),
-        ...(enabledMcpTools.includes("kulo_web") ? ["`kulo_web`"] : []),
+        ...(enabledMcpTools.includes("kulo_web") ? [params.kuloWebFetchOnly ? "`kulo_web` (fetch only, use native search)" : "`kulo_web`"] : []),
         ...(!ticket.memberExecution && enabledMcpTools.includes("kulo_living_summary") ? ["`kulo_living_summary`"] : []),
       ]
     : [];
@@ -305,6 +316,7 @@ function buildDeveloperInstructions(params: {
     executionIdentity(ticket, taskTools ? enabledMcpTools : undefined),
     rolePrompt,
     buildWorkspaceSection(ticket, workspaceMode, projectName),
+    nativeFileHint(ticket, bindingKind),
     artifactHint(ticket, taskTools && !effectiveReadOnly ? enabledMcpTools : undefined),
     formatCrossDeviceGuard(ticket, localEnvId, taskTools ? "external_tools" : "external_plain"),
     reportingLines.join("\n"),
@@ -333,7 +345,10 @@ function resolveExternalFlags(input: {
 
 function formatAttachmentBlock(materialized: ReadonlyArray<MaterializedExternalAttachment>): string {
   if (!materialized.length) return "";
-  return xmlTag("attachments", materialized.map((i) => `- ${escapeXmlContent(i.name)} (${escapeXmlContent(i.mimeType)}): ${i.path}`).join("\n"), undefined, false);
+  return xmlTag("attachments", materialized.map((i) => {
+    const source = i.source ? "from " + escapeXmlContent(i.source.member_id) + " (" + escapeXmlContent(i.source.task_id) + ") " : "";
+    return `- ${source}${escapeXmlContent(i.name)} (${escapeXmlContent(i.mimeType)}): ${escapeXmlContent(i.path)}`;
+  }).join("\n"), undefined, false);
 }
 
 export function buildExternalAgentPrompt(params: ExternalAgentPromptInput): BuiltExternalAgentPrompt {
@@ -350,7 +365,7 @@ export function buildExternalAgentPrompt(params: ExternalAgentPromptInput): Buil
     allowSubagents: flags.effectiveAllowSubagents, memoryEnabled: flags.effectiveMemoryEnabled,
     memoryMode: flags.effectiveMemoryEnabled ? memoryMode : undefined,
     hasConnections: flags.effectiveHasConnections, taskTools: flags.effectiveTaskTools, lightweight: flags.lightweight,
-    enabledMcpTools,
+    enabledMcpTools, kuloWebFetchOnly: params.kuloWebFetchOnly,
   }));
   const budgeted = taskContext(ticket, { reviewContext, boardContext, recalledMemory: ticket.memberExecution ? undefined : recalledMemory, memoryEnabled: flags.effectiveMemoryEnabled });
   const cleanLivingSummary = ticket.memberExecution ? undefined : livingSummary?.replace(/\0/g, "").trim();
@@ -420,7 +435,7 @@ export function formatExternalAgentFollowUpPrompt(params: {
   const footer = `Stay in scope${ro}. ${resultGuide(report)}` + (report ? " Submit once: ready, files=[{path}]." : "");
   const { amended, title } = executionInput(ticket);
   return [`[Follow-up on Ticket ${ticket.id}${title ? ": " + title : ""}]`,
-    amended && CORRECTION_PRIORITY, followUp, formatAttachmentBlock(materialized),
+    amended && CORRECTION_PRIORITY, followUp, formatAttachmentBlock(materialized), materialized.length ? nativeFileHint(ticket) : undefined,
     executionIdentity(ticket, taskTools ? params.enabledMcpTools : undefined),
     artifactHint(ticket, taskTools ? params.enabledMcpTools : undefined), footer].filter(Boolean).join("\n\n");
 }
@@ -448,7 +463,7 @@ export function buildExternalAgentRunRequest(params: {
   followUpText?: string; projectName?: string; recalledMemory?: string; boardContext?: string; reviewContext?: string;
   materialized: ReadonlyArray<MaterializedExternalAttachment>; localEnvId?: string; hasConnections: boolean;
   memoryEnabled: boolean; memoryMode?: ExternalMemoryMode | "none"; envCapabilities?: readonly string[]; timeoutMs?: number;
-  livingSummary?: string; skillBundlePaths?: readonly string[]; enabledMcpTools?: readonly string[];
+  livingSummary?: string; skillBundlePaths?: readonly string[]; enabledMcpTools?: readonly string[]; kuloWebFetchOnly?: true;
   browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; fallbackCwd?: string;
 }): Extract<ExternalAgentRequest, { operation: "run" }> {
   const external = params.ticket.externalExecution!;
@@ -470,10 +485,12 @@ export function buildExternalAgentRunRequest(params: {
   const hasHistoricalChildren = !params.ticket.memberExecution && !!Object.keys(external.children ?? {}).length;
   const enabledMcpTools = params.enabledMcpTools?.filter(name =>
     !["kulo_agents", "kulo_collab_call", "kulo_request_collaboration"].includes(name)
+    && (name !== "kulo_web" || !params.kuloWebFetchOnly || params.envCapabilities?.includes(EXTERNAL_AGENT_WEB_FETCH_ONLY_CAPABILITY))
     && (name !== "kulo_artifact" || (flags.effectiveTaskTools && !effectiveReadOnly && !params.ticket.memberExecution?.previewOnly
       && params.envCapabilities?.includes(ARTIFACT_PREVIEW_CAPABILITY)))
     && (name !== "kulo_child_task" || hasHistoricalChildren)
     && (!params.ticket.memberExecution || !["kulo_memory_recall", "kulo_memory_ingest", "kulo_living_summary"].includes(name)));
+  const kuloWebFetchOnly = enabledMcpTools?.includes("kulo_web") ? params.kuloWebFetchOnly : undefined;
   const cleanLivingSummary = !params.ticket.memberExecution && params.ticket.projectId ? params.livingSummary?.replace(/\0/g, "").trim() || undefined : undefined;
   const built = buildExternalAgentPrompt(compact({
     ticket: params.ticket, bindingKind: external.binding.kind, instructions: external.instructions, workspaceMode,
@@ -482,7 +499,7 @@ export function buildExternalAgentRunRequest(params: {
     localEnvId: params.localEnvId, allowSubagents: flags.effectiveAllowSubagents, memoryEnabled: flags.effectiveMemoryEnabled,
     memoryMode: flags.effectiveMemoryEnabled && requestedMemoryMode !== "none" ? requestedMemoryMode : undefined,
     hasConnections: flags.effectiveHasConnections, taskTools: flags.effectiveTaskTools,
-    livingSummary: cleanLivingSummary, enabledMcpTools,
+    livingSummary: cleanLivingSummary, enabledMcpTools, kuloWebFetchOnly,
   }));
   const prompt = params.isResumingNativeSession
     ? formatExternalAgentFollowUpPrompt({ ticket: params.ticket, followUp: params.followUpText!.trim(), materialized: params.materialized, taskTools: flags.effectiveTaskTools, enabledMcpTools })
@@ -504,7 +521,7 @@ export function buildExternalAgentRunRequest(params: {
     memoryMode: wireMemoryMode, projectId: params.ticket.projectId, directoryId: params.ticket.directoryId,
     grantRevision: params.ticket.grantRevision, timeoutMs: params.timeoutMs ?? MODEL_TIMEOUTS.workerMs,
     skillBundlePaths: params.skillBundlePaths?.length ? [...params.skillBundlePaths] : undefined,
-    enabledMcpTools: enabledMcpTools ? [...enabledMcpTools] : undefined,
+    enabledMcpTools: enabledMcpTools ? [...enabledMcpTools] : undefined, kuloWebFetchOnly,
     browserPoolEnabled: params.browserPoolEnabled,
     desktopEnabled: params.desktopEnabled,
     androidAvailable: params.androidAvailable,

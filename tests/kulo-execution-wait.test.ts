@@ -322,7 +322,21 @@ describe("execution receipt isolation", () => {
     expect((await read()).tickets.P).toMatchObject({status: "waiting", waiting: {reason}, runEpoch: 1,
       latestReport: {state: "blocked", question: "需要确认"}});
   });
-  it("waits for the last parallel result once, even when one fails and is replayed first", async () => {
+  it.each([true, false])("interrupts the barrier only for a requested early review (%s)", async early => {
+    const { run, read, edit } = await fixture(true);
+    await edit(st => {
+      const route = st.tickets.P!.executionRoute;
+      if (route?.kind === "own") route.reviewIds = [early ? "C" : "D"];
+    });
+    await run("P", 16);
+    await run();
+    const first = await read();
+    expect(first.tickets.P!.runEpoch).toBe(early ? 2 : 1);
+    expect(first.tickets.P!.status).toBe(early ? "queued" : "waiting");
+    await run("D", 18);
+    expect((await read()).tickets.P!.runEpoch).toBe(2);
+  });
+  it("wakes once on a failure while another member continues, including duplicate deliveries", async () => {
     const { h, run, read, edit, onInlineCandidateSettled } = await fixture(true);
     await edit(st => {
       st.tickets.P!.deliveryClaim = "inline_waiting";
@@ -333,7 +347,7 @@ describe("execution receipt isolation", () => {
     await run("D", 18);
     await run("D", 18);
     const first = await read();
-    expect(first.tickets.P).toMatchObject({ status: "waiting", runEpoch: 1, deliveryClaim: "escalated" });
+    expect(first.tickets.P).toMatchObject({ status: "queued", runEpoch: 2, deliveryClaim: "escalated" });
     expect(first.tickets.D!.status).toBe("failed");
     expect(first.tickets.D!.recovery).toBeUndefined();
     expect(first.tickets.D!.finalRelay).toBeUndefined();
@@ -349,9 +363,11 @@ describe("execution receipt isolation", () => {
     const input = JSON.stringify(task!.input);
     expect(input).toMatch(/inspect/);
     expect(input).toMatch(/failed/);
-    expect(input).toMatch(/ready/);
+    expect(input).toMatch(/pending/);
     expect(input).not.toMatch(/private detail|internal result/);
-    for (const id of ["C", "D"]) expect(st.tickets[id]!.executionRoute).toMatchObject({ parentEpoch: 2, receipt: { deliveredAt: 100 } });
+    expect(st.tickets.D!.executionRoute).toMatchObject({ parentEpoch: 2, receipt: { deliveredAt: 100 } });
+    expect(st.tickets.C!.executionRoute).toMatchObject({ parentEpoch: 2, receipt: { receivedAt: 100 } });
+    expect(st.tickets.C!.executionRoute).not.toHaveProperty("receipt.deliveredAt");
     expect(incompleteAssignment(st, p)).toContain("尚未通过验收");
     expect(onInlineCandidateSettled).toHaveBeenCalledTimes(1);
     expect(onInlineCandidateSettled).toHaveBeenCalledWith("P");

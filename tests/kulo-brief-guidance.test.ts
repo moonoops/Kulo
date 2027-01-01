@@ -106,7 +106,7 @@ describe("advertised MCP tools and corrections", () => {
         expect.soft(text).not.toContain(worker ? "kulo_present" : "kulo_task_report");
       }
       const args = worker ? { state: "ready", summary: "x".repeat(4001) }
-        : { action: "inspect_asset", asset_id: "current", limit: 24_001 };
+        : { action: "inspect_asset", asset_id: "current", limit: 131_073 };
       const failure = await rpc("tools/call", { name, arguments: args });
       expect(failure.structuredContent).toMatchObject({ side_effect: false });
       expect(handler).not.toHaveBeenCalled();

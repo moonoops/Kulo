@@ -33,6 +33,8 @@ export interface ChatDeliveryMetadata {
 // authority and selection metadata needed for resumption enter the queue.
 export type GroupInput = ChatDeliveryMetadata & {
   efforts?: import("./state.js").WorkspaceReplyEffort[];
+  routingAuthority?: string;
+  passages?: import("./state.js").WorkspacePassage[];
   parallel?: true; entryId: number; binding: string; requestKey: string; selected: string[];
 };
 

@@ -19,7 +19,7 @@ import type { RunHealthController } from "./run-health-extension.js";
 import { KuloStateDoc } from "./state.js";
 import { toolOutputArchive } from "./tool-output-archive.js";
 import { healthToolTurnStart, healthToolUnavailable } from "./tools-health.js";
-import { localBatchReads, type LocalBatchHost } from "./tools-history.js";
+import { localBatchReads, mcpBatchArchiveRead, type LocalBatchHost } from "./tools-history.js";
 import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
 import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
 
@@ -127,7 +127,7 @@ function clip(value: unknown, budget: number, depth = 0): unknown {
 
 function bounded(value: unknown, inlineTextBytes?: number) {
   const originalBytes = bytes(value), full = { ok: true, value, truncated: false, originalBytes };
-  const budget = Math.min(MAX_OUT, inlineTextBytes ?? MAX_OUT);
+  const budget = inlineTextBytes === undefined ? MAX_OUT : mcpTextBudget(inlineTextBytes);
   if (bytes(full) <= budget) return full;
   if (inlineTextBytes !== undefined) {
     // A sandbox can return arbitrary JSON, including nested status and range
@@ -150,8 +150,8 @@ function bounded(value: unknown, inlineTextBytes?: number) {
     ...(Array.isArray(part) && Array.isArray(value) ? { originalItems: value.length, nextOffset: part.length } : {}) };
 }
 
-function descriptor(name: string) {
-  const tool = { name, inputSchema: localBatchReads[name]!.parameters };
+function descriptor(name: string, spec = localBatchReads[name]!) {
+  const tool = { name, inputSchema: spec.parameters };
   return { ...tool, description: renderToolSignature(tool, { inputMaxChars: 420 }) };
 }
 const description = [
@@ -172,6 +172,7 @@ export async function runBatchRead(input: unknown, access: BatchAccess, inlineTe
   const done = (result: unknown) => ({ result, privacy });
   if (!valid(input) || !input.code.trim() || input.code.includes("\0") || Buffer.byteLength(input.code) > 16 * KiB) return done(badInput);
   const sources = input.sources ?? [ARCHIVE];
+  const source = (name: string) => name === ARCHIVE && inlineTextBytes !== undefined ? mcpBatchArchiveRead : localBatchReads[name]!;
   // A calculation inherits only the foreground tool grant. Keep its authority
   // checks separate from the (empty) set of capabilities exposed to QuickJS.
   const grants = sources.length ? sources : [TOOL];
@@ -195,7 +196,7 @@ export async function runBatchRead(input: unknown, access: BatchAccess, inlineTe
       if (calls > 16) { flood = true; stop.abort(); }
       return limit;
     }
-    const spec = localBatchReads[name]!;
+    const spec = source(name);
     let args: Record<string, unknown>;
     try {
       args = assertSafeObject(raw, name);
@@ -237,7 +238,7 @@ export async function runBatchRead(input: unknown, access: BatchAccess, inlineTe
     }
     for (const name of grants) if (!await authorize(name)) return denied;
     const tools: CodemodeTool[] = sources.map(name => ({
-      ...descriptor(name), execute: (args, { signal }) => execute(name, args, signal),
+      ...descriptor(name, source(name)), execute: (args, { signal }) => execute(name, args, signal),
     }));
     sandbox = new CodemodeSandbox({ tools, acquireWorker, memoryLimitBytes: 32 * MAX_INPUT, timeoutMs: WALL_MS });
     const result = await sandbox.execute(input.code, { signal, store: {} });

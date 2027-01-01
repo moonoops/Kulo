@@ -1,13 +1,13 @@
 import type * as P from "@kulo/protocol";
 import {
-  ARTIFACT_PREVIEW_CAPABILITY, externalClientConnectionId, hasWorkerBasicOrFullIsolationCaps,
+  ARTIFACT_PREVIEW_CAPABILITY, EXTERNAL_AGENT_WEB_FETCH_ONLY_CAPABILITY, externalClientConnectionId, hasWorkerBasicOrFullIsolationCaps,
   hasWorkerStrictNetworkIsolationCaps, isEffectiveExternalReadOnly,
 } from "@kulo/protocol";
 import { executionBindingValid } from "./execution-wait-guard.js";
 import { isSystemSpecialist } from "./workspace-system-agents.js";
 
 export interface MainBrainToolSelection {
-  envId: string; kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints;
+  envId: string; kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints; scoped?: boolean;
 }
 
 type Ticket = Readonly<P.TicketRecord>;
@@ -19,6 +19,11 @@ interface ExecutionCapability {
   chat: "all" | "direct" | "task";
   mcp?: McpName;
   suppress?: (input: P.CapabilityArbitrationInput) => string | undefined;
+}
+
+export function allowsNativeSearch(kind: P.CapabilityArbitrationInput["kind"], posture: P.MainBrainPosture,
+  scope: P.CapabilityArbitrationInput["scope"] = "main") {
+  return scope !== "main" || posture === "federated_os" || kind === "antigravity" || kind === "hermes";
 }
 
 // One entry per shared capability. MCP can expose several Pi operations through
@@ -41,8 +46,8 @@ export const executionCapabilities: readonly ExecutionCapability[] = [
   { builtin: ["kulo_skill_materialize"], chat: "task" },
   {
     builtin: ["web_fetch", "web_search"], mcp: "kulo_web", chat: "all",
-    suppress: i => i.nativeWebSearch && !(i.scope === "main" && i.posture === "isolated_brain"
-      && i.kind !== "antigravity" && i.kind !== "hermes") ? "native_web_search" : undefined,
+    suppress: i => !i.kuloWebFetchOnly && i.nativeWebSearch && allowsNativeSearch(i.kind, i.posture, i.scope)
+      ? "native_web_search" : undefined,
   },
 ];
 
@@ -97,12 +102,31 @@ export const DEFAULT_HINTS_BY_KIND: Partial<Record<P.ExternalAgentKind, P.AgentC
   dsh: { nativeWebSearch: false, imageInput: false, nativeBrowser: false },
 };
 
+// The isolated agy launcher allows search_web only. Codex chat has no native
+// search grant, Claude workers already have WebFetch, and Pi has no web tools.
+// Older Envs cannot restrict a combined tool to fetch, so keep it suppressed.
+export function webFetchOnly(kind: P.ExternalAgentKind | undefined, hints: P.AgentCapabilityHints | undefined,
+  caps: readonly string[] | undefined, scope: "main" | "member" | "worker"): true | undefined {
+  if (scope === "member" || (kind !== "antigravity" && !(scope === "worker" && kind === "codex"))) return;
+  const effective = hints ?? DEFAULT_HINTS_BY_KIND[kind];
+  if (effective?.nativeWebSearch && effective.httpMcp !== false && caps?.includes(EXTERNAL_AGENT_WEB_FETCH_ONLY_CAPABILITY)) return true;
+}
+
 export function externalWorkerHints(binding: P.ExternalAgentBinding | undefined,
-  clients: Readonly<Record<string, P.ExternalClientConnection>>) {
+  clients: Readonly<Record<string, P.ExternalClientConnection>>, clientId?: string) {
   if (!binding) return;
-  const client = clients[externalClientConnectionId(binding)]
-    ?? Object.values(clients).find(c => c.kind === binding.kind && c.envId === binding.envId);
-  return client?.capabilityHints ?? DEFAULT_HINTS_BY_KIND[binding.kind];
+  const matches = (c: P.ExternalClientConnection) => c.kind === binding.kind && c.envId === binding.envId && c.agentRef === binding.agentRef;
+  const key = externalClientConnectionId(binding);
+  const client = clientId ? clients[clientId] : clients[key] ?? Object.values(clients).find(matches);
+  const defaults = DEFAULT_HINTS_BY_KIND[binding.kind];
+  if (!client) return defaults;
+  if (matches(client)) return client.capabilityHints ?? defaults;
+  // Older keyed records may only contain hints. Honor an explicit opt-out
+  // without borrowing a different member's positive capabilities.
+  if (client === clients[key] && !client.kind && !client.envId && !client.agentRef) {
+    return client.capabilityHints?.imageInput === false ? { ...defaults, imageInput: false } : defaults;
+  }
+  return { ...defaults, imageInput: false };
 }
 
 function hasComputerGrant(t: Ticket) {

@@ -8,7 +8,7 @@ import type { InferenceReceipt } from "./background-observation.js";
 import { groupLink, groupOutcome } from "./conversation-links.js";
 import { canonicalFingerprint as fingerprint } from "./capability-helpers.js";
 import * as CAD from "./chat-attachment-deliveries.js";
-import { activeMember } from "./workspace-run-state.js";
+import { activeMember, needsLane } from "./workspace-run-state.js";
 import { chatWorkspaceMentions, KuloUserEntry, WorkspaceReceived, type GroupInput } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
@@ -22,8 +22,8 @@ import { cloneDurable as clone } from "./ticket-card-view.js";
 import { assistantConflict } from "./topic-assistant.js";
 import { prepareWorkspaceAssignment, priorAssignmentCategories } from "./workspace-assignment.js";
 import { greetingOnly } from "./workspace-assignment-intent.js";
-import { memberGrantKey } from "./workspace-binding.js";
-import { WORKSPACE_INTERRUPTED, workspaceAuthor, workspaceTurnId } from "./workspace-context.js";
+import { workspaceInboxBinding } from "./workspace-inbox-binding.js";
+import { WORKSPACE_INTERRUPTED, workspaceAnchor, workspaceAuthor, workspaceTurnId } from "./workspace-context.js";
 import { captureWorkspaceEffort, planWorkspaceMessage, routeWorkspaceMessage, workspaceAtEffort, type Route, type WorkspacePlan } from "./workspace-routing.js";
 import { workspaceDirectories } from "./workspace-rules.js";
 import { routedPassages, workspaceRoutingBatch, workspaceRoutingEvidence } from "./workspace-routing-evidence.js";
@@ -38,6 +38,10 @@ type Hooks = {
   submit(c: Cache, draft: ChatDraft): Promise<unknown>;
 };
 type Job = { input: GroupInput; controller: AbortController; cache: Cache; routing?: InferenceReceipt; authority?: string };
+
+// Only a race at local admission can be retried on the next queue wake.
+// An identically named provider error must not restart inference.
+class AdmissionBusy extends ProjectError {}
 
 // Keep the authorization for a decision stable across reads and model calls.
 // New messages do not revoke it. Neither transcript excerpts nor queries are
@@ -63,8 +67,6 @@ function failureMessage(error: unknown) {
     case "assistant_model_input_length": return "消息超过潜意识模型的输入上限，请缩短内容或用 @ 点名。";
     case "assistant_model_output_length": return "潜意识模型的选人结果被截断，请用 @ 点名需要回复的成员。";
     case "assistant_model_invalid_response": return "潜意识模型返回了无效的成员信息，请重新发送或用 @ 点名。";
-    case "workspace_review_invalid_response": return "主模型复核未返回有效成员，请重新发送或用 @ 点名。";
-    case "workspace_review_failed": return "主模型复核失败，请重新发送或用 @ 点名。";
     case "assistant_model_request_failed": return "潜意识模型请求失败，请重新发送或用 @ 点名。";
     case "topic_assistant_unavailable":
     case "model_not_selected": return "成员的模型不可用，请检查 Agent 设置后重新发送。";
@@ -92,6 +94,7 @@ export class WorkspaceInbox {
   readonly #d: HubChatPipelineDeps;
   readonly #hooks: Hooks;
   readonly #pending = new Set<number>();
+  readonly #routing = new Map<number, Job>();
   readonly #active = new Map<number, Job>();
   #closed = false;
 
@@ -101,9 +104,7 @@ export class WorkspaceInbox {
   }
 
   binding(st: Readonly<State>, route: Route) {
-    const cfg = this.#d.settingsStore.get();
-    return fingerprint([route.revision, route.adminId, route.members.map(({ id, name, assistant }) =>
-      [id, name, assistant, st.workspaceAgents?.[id]?.bindingRevision, memberGrantKey(assistant, cfg.externalClients, cfg.model)])]);
+    return workspaceInboxBinding(st, route, this.#d.settingsStore.get());
   }
 
   async #check(tx: D.Tx, st: State, d: CAD.ChatDeliveryDraft, binding: string, efforts?: GroupInput["efforts"]) {
@@ -175,14 +176,14 @@ export class WorkspaceInbox {
     const cid = d.conversationId;
     const job = this.#active.get(cid);
     if (!job || job.controller.signal.aborted || job.input.entryId !== d.workspaceReceivedId) throw assistantConflict();
-    if (busy) throw new ProjectError(409, "workspace_busy", "已有成员正在回复。");
+    if (busy) throw new AdmissionBusy(409, "workspace_busy", "已有成员正在回复。");
     await this.#check(tx, st, d, job.input.binding, job.input.efforts);
     if (job.authority && job.authority !== await routingAuthority(tx, st, cid)) throw assistantConflict();
     await consumeInput(tx, st, job);
   }
 
   overlay(cid: number, live: P.LiveStreamState): P.LiveStreamState {
-    const job = this.#active.get(cid);
+    const job = this.#routing.get(cid) ?? this.#active.get(cid);
     if (!job || live.busy) return live;
     return { ...live, busy: true, author: undefined, runFailure: undefined, workspaceTurnId: workspaceTurnId(cid, job.input.entryId) };
   }
@@ -190,25 +191,51 @@ export class WorkspaceInbox {
   kick(tid: string, cid: number) {
     if (this.#closed || !this.#pending.has(cid)) return;
     void this.#d.delivery.queueChat(tid, async () => {
-      if (this.#closed || this.#active.has(cid) || !this.#pending.has(cid)) return;
+      if (this.#closed || !this.#pending.has(cid)) return;
       const cache = await this.#d.topics.resolveWatchedTopic(tid, BG);
-      const input = await this.#d.harness.commit(async tx => {
+      const inputs = await this.#d.harness.commit(async tx => {
         const st = await tx.doc(S.KuloStateDoc);
         const queue = st.workspaceInbox?.[String(cid)];
-        if (!queue?.length) return null;
-        const head = queue.find(row => !row.selected.some(id => activeMember(st, cid, id)));
-        if (!head) return;
-        if (head.topicId !== tid || Number(cache.conversation.id) !== cid) return null;
-        if (!head.parallel && ((st.workspaceReplies?.[String(cid)]?.remaining.length && !cache.live.runFailure) || await this.#hooks.busy(tx, cid))) return;
-        return clone(head);
+        if (!queue?.length || Number(cache.conversation.id) !== cid) return null;
+        // A single wake (including restart) can start both a selection and a known recipient.
+        const ready: GroupInput[] = [];
+        const routing = this.#routing.get(cid);
+        const unknown = !routing && queue.find(row => !row.selected.length);
+        if (unknown && unknown.topicId === tid) ready.push(clone(unknown));
+        if (this.#active.has(cid) || !queue.some(row => row.selected.length)) return ready;
+        const batch = cache.live.runFailure ? undefined : st.workspaceReplies?.[cid];
+        // Keep the order of receipts already waiting when a batch was admitted.
+        // A new direct question to a member who has not started speaking is independent.
+        const admitted = batch?.remaining.length
+          ? (await tx.submission(batch.sourceSubmissionId as D.SubmissionId))?.entry : undefined;
+        const waiting = new Set<string>();
+        const busy = !!batch?.remaining.length || await this.#hooks.busy(tx, cid);
+        for (const row of queue) {
+          if (!row.selected.length) continue;
+          const blocked = row.selected.some(id => waiting.has(id) || activeMember(st, cid, id) ||
+            (admitted && row.entryId < admitted && batch?.remaining.includes(id)));
+          if (blocked || row.entryId === routing?.input.entryId || (busy && row.selected.length > 1)) {
+            // Later messages to one of these members must not overtake an ordered group turn.
+            for (const id of row.selected) waiting.add(id);
+            continue;
+          }
+          if (row.topicId !== tid) return null;
+          const next = clone(row);
+          if (next.selected.length === 1 && (busy || needsLane(st, cid, next.selected[0]!))) next.parallel = true;
+          ready.push(next);
+          break;
+        }
+        return ready;
       }, BG);
-      if (input === null) this.#pending.delete(cid);
-      if (!input || this.#closed) return;
-      const job = { input, cache, controller: new AbortController() };
-      this.#active.set(cid, job);
+      if (inputs === null) this.#pending.delete(cid);
+      if (!inputs?.length || this.#closed || !this.#pending.has(cid)) return;
+      for (const input of inputs) {
+        const job = { input, cache, controller: new AbortController() };
+        (input.selected.length ? this.#active : this.#routing).set(cid, job);
+        // Neither the topic lock nor the originating socket owns inference.
+        setImmediate(() => void this.#run(job).catch(() => this.#warn()));
+      }
       this.#d.topics.refreshContent(cache);
-      // Neither the topic lock nor the originating socket owns inference.
-      setImmediate(() => void this.#run(job).catch(() => this.#warn()));
     }).catch(() => this.#warn());
   }
 
@@ -224,13 +251,14 @@ export class WorkspaceInbox {
       signal.throwIfAborted();
       const redact = (s: string) => this.#d.connectionManager.redact(s);
       const project = input.projectScope ?? null;
-      const { draft, route, plan, scope, review } = await harness.commit(async tx => {
+      const { draft, route, plan, scope } = await harness.commit(async tx => {
         const st = await tx.doc(S.KuloStateDoc);
         const entry = await tx.entry(entryId as D.EntryId);
         if (!entry || entry.conversationId !== cid || !(WorkspaceReceived.is(entry) || input.parallel && KuloUserEntry.is(entry)) ||
           !st.workspaceInbox?.[String(cid)]?.some(i => i.entryId === entryId)) throw assistantConflict();
         const draft = compact({ ...input, content: entry.data.text, replyTo: entry.data.replyTo, workspaceReceivedId: entryId });
         const route = await this.#check(tx, st, draft, input.binding, input.efforts);
+        if (input.routingAuthority && input.routingAuthority !== await routingAuthority(tx, st, cid)) throw assistantConflict();
         const plan = planWorkspaceMessage(route, draft.content, undefined, {
           workspaceMentions: chatWorkspaceMentions(entry.data, draft.content),
         });
@@ -245,11 +273,9 @@ export class WorkspaceInbox {
           context: await workspaceRoutingEvidence(tx, st, cid, project, entryId, redact),
           searchable: historySearchEnabled(await tx.doc(BuiltinMemoryDoc)),
         } : undefined;
-        const review = scope && route.members.some(m => m.id === "kulo")
-          ? await this.#d.prepareRoutingReview?.(tx, topicId, cid) : undefined;
-        return { ...clone({ draft, route, plan, scope }), review };
+        return clone({ draft, route, plan, scope });
       }, BG);
-      job.authority = scope?.authority;
+      job.authority = scope?.authority ?? input.routingAuthority;
       const checked = (batch?: readonly BackgroundQuery[]) => harness.commit(async tx => {
         signal.throwIfAborted();
         const st = await tx.doc(S.KuloStateDoc);
@@ -258,11 +284,28 @@ export class WorkspaceInbox {
         if (job.authority !== await routingAuthority(tx, st, cid)) throw assistantConflict();
         return batch ? workspaceRoutingBatch(tx, st, cid, project, entryId, redact, batch) : [];
       }, BG);
-      let passages: S.WorkspacePassage[] | undefined;
+      let passages = input.passages;
       const { recipients, request } = await routeWorkspaceMessage(route, plan, this.#d.completeBackgroundJson, signal,
         input.requestId, async () => { await checked(); }, receipt => { job.routing = receipt; },
-        scope && { review, context: scope.context, evidence: { sources: scope.searchable && scope.context ? ["history", "work"] : [], queryBatch: checked },
+        scope && { context: scope.context, evidence: { sources: scope.searchable && scope.context ? ["history", "work"] : [], queryBatch: checked },
           onEvidence: rows => { passages = routedPassages(rows); } });
+      if (scope) {
+        // Commit the decision before competing for admission. A busy member or a restart
+        // may delay execution but never triggers another model call for a decided row.
+        await delivery.queueChat(topicId, () => harness.commit(async tx => {
+          signal.throwIfAborted();
+          const st = await tx.doc(S.KuloStateDoc);
+          const row = st.workspaceInbox?.[String(cid)]?.find(i => i.entryId === entryId);
+          if (!row || row.selected.length || scope.authority !== await routingAuthority(tx, st, cid)) throw assistantConflict();
+          await this.#check(tx, st, draft, input.binding, input.efforts);
+          row.selected = recipients.map(m => m.id);
+          row.routingAuthority = scope.authority;
+          // Only public offsets. Even an empty list pins context to the original receipt.
+          row.passages = passages ?? [];
+          if (job.routing) (await groupLink(tx, cid, entryId)).routing = job.routing;
+        }, BG));
+        return;
+      }
       for (const member of recipients) {
         signal.throwIfAborted();
         await this.#hooks.validate(member);
@@ -283,14 +326,15 @@ export class WorkspaceInbox {
       });
     } catch (error) {
       if (signal.aborted || this.#closed) return;
-      if (asRecord(error)?.code !== "workspace_busy") {
+      if (!(error instanceof AdmissionBusy)) {
         await delivery.queueChat(topicId, async () => {
           if (!signal.aborted) await this.#settle(job, failureMessage(error), BG, undefined, "routing_failed");
         });
       }
     } finally {
-      if (this.#active.get(cid) === job) {
-        this.#active.delete(cid);
+      const jobs = input.selected.length ? this.#active : this.#routing;
+      if (jobs.get(cid) === job) {
+        jobs.delete(cid);
         topics.refreshContent(cache);
         this.kick(topicId, cid);
       }
@@ -306,20 +350,30 @@ export class WorkspaceInbox {
       for (const member of job.input.selected.length ? job.input.selected : [undefined]) {
         await groupOutcome(tx, cid, entryId, member, undefined, reason);
       }
-      await tx.appendEntry(cache.conversation.id, { kind: WORKSPACE_INTERRUPTED, data: { text, createdAt: Date.now(), workspaceReceivedId: entryId } });
+      // Only retire controls for an idle, older turn. A delayed failure may
+      // otherwise erase the author and stop token of an unrelated live reply.
+      const concurrent = await this.#hooks.busy(tx, cid) || st.workspaceReplies?.[cid]?.remaining.length ||
+        ((await workspaceAnchor(tx, cache.conversation.id))?.id ?? 0) > entryId;
+      await tx.appendEntry(cache.conversation.id, { kind: WORKSPACE_INTERRUPTED, data: {
+        text, createdAt: Date.now(), [concurrent ? "workspaceSourceEntryId" : "workspaceReceivedId"]: entryId,
+      } });
       await DR.writeDeliveryReceipt(tx, intent, { topicId, conversationId: cid });
     }, ctx);
   }
 
   async abort(cache: Cache, intent: DR.DeliveryIntent | undefined, ctx: Context) {
     const cid = Number(cache.conversation.id);
-    const job = this.#active.get(cid);
-    if (!job || cache.live.workspaceTurnId !== workspaceTurnId(cid, job.input.entryId)) return false;
-    if (intent && intent.expectedWorkspaceTurnId !== cache.live.workspaceTurnId) {
+    // An addressed member may have become the visible turn since the user
+    // clicked stop. Match the exact pending decision, never its replacement.
+    const pending = [this.#routing.get(cid), this.#active.get(cid)];
+    const find = (id?: string) => pending.find(job => job && workspaceTurnId(cid, job.input.entryId) === id);
+    const job = find(intent ? intent.expectedWorkspaceTurnId : cache.live.workspaceTurnId);
+    if (!job) {
+      if (!find(cache.live.workspaceTurnId)) return false;
       throw new ProjectError(409, "workspace_turn_changed", "当前回复已更改，请刷新对话后重试。");
     }
     await this.#settle(job, "已停止分拣，消息已保留。", ctx, intent);
-    this.#active.delete(cid);
+    (job.input.selected.length ? this.#active : this.#routing).delete(cid);
     job.controller.abort();
     this.#d.topics.refreshContent(cache);
     this.kick(cache.topicId, cid);
@@ -354,9 +408,10 @@ export class WorkspaceInbox {
 
   cancel(cid: number) {
     this.#pending.delete(cid);
-    const job = this.#active.get(cid);
-    this.#active.delete(cid);
-    job?.controller.abort();
+    for (const jobs of [this.#routing, this.#active]) {
+      jobs.get(cid)?.controller.abort();
+      jobs.delete(cid);
+    }
   }
 
   close() {

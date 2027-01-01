@@ -8,6 +8,7 @@ import * as P from "@kulo/protocol";
 import { assertExactWorkerAccess } from "./agent-routing.js";
 import { foregroundTicket } from "./assistant-ticket-access.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS } from "./builtin-memory-entries.js";
+import { chatWorkForTicket } from "./chat-work.js";
 import { compact } from "./core/validation.js";
 import { writeExecutionFile } from "./execution-files.js";
 import { executionBindingValid, executionRouteCurrent, isInternalAssignment, isLegacyExecution } from "./execution-wait-guard.js";
@@ -232,14 +233,26 @@ export class TicketBoardProjection {
         this.#dirty = undefined;
         return true;
       }
-      const [field, id] = op[1];
-      if (field === "conversationToTopic" || field === "conversationToTicket" ||
-          (field === "topics" && (op[1].length <= 2 || ["projectId", "conversationId", "deletedAt", "archived", "archivedFromRoot"].includes(String(op[1][2]))))) {
+      const [field, id, key] = op[1];
+      if (field === "conversationToTopic" || field === "conversationToTicket" || field === "conversationToSubagent" ||
+          field === "workspaceLanes" || (field === "workspaceReplies" && (!key || key === "author")) ||
+          (field === "workspaceAgents" && (!key || ["id", "topicId", "enabled"].includes(String(key)))) ||
+          (field === "topics" && (!key || ["id", "projectId", "conversationId", "deletedAt", "archived", "archivedFromRoot",
+            "collaboration", "assistantRevision", "draft"].includes(String(key))))) {
         this.#dirty = undefined;
         return true;
       }
       if (field === "tickets" && typeof id === "string") {
         this.#dirty?.add(id);
+        // A delegated run can change its owner's stop action without updating
+        // the owner. Recheck both sides if the child moved or was removed.
+        if (!key || ["id", "status", "cleanupPending", "parentTicketId", "executionRoute", "originConversationId", "originTopicId"].includes(String(key))) {
+          for (const state of [this.#lastProjected, this.#state]) {
+            const child = S.ownRecordValue(state?.tickets, id);
+            if (child?.parentTicketId) this.#dirty?.add(child.parentTicketId);
+            if (child?.executionRoute?.kind === "assignment") this.#dirty?.add(child.executionRoute.parentId);
+          }
+        }
         changed = true;
       } else if (field === "subagents") {
         const pid = typeof id === "string" ? (this.#state?.subagents?.[id]?.ticketId ?? this.#lastProjected?.subagents?.[id]?.ticketId) : undefined;
@@ -249,7 +262,13 @@ export class TicketBoardProjection {
         }
         this.#dirty?.add(pid);
         changed = true;
-      } else if (field === "slots") changed = true;
+      } else if (field === "slots") {
+        // A slot can be reclaimed independently of the worker record.
+        for (const state of [this.#lastProjected, this.#state]) {
+          for (const holder of state?.slots.holders ?? []) this.#dirty?.add(holder);
+        }
+        changed = true;
+      }
     }
     return changed;
   }
@@ -286,14 +305,17 @@ export class TicketBoardProjection {
           continue;
         }
         const review = ticketResultReview({ state: st, projects: this.#projects, settings: this.#settings }, t);
+        const accessible = !review && !pendingTicketResult(t);
         const card = isInternalAssignment(t)
-          ? assignmentCard(t, !review && !pendingTicketResult(t) && foregroundTicket(st, t))
-          : review || pendingTicketResult(t) ? safeTicketCard(t, review)
+          ? assignmentCard(t, accessible && foregroundTicket(st, t))
+          : !accessible ? safeTicketCard(t, review)
           : redactCredentialData(S.toTicketCardView(t, roles, clients, subSums.get(id)), redact);
         if (!card) {
           if (this.#cards.has(id)) removed.push(id);
           continue;
         }
+        const work = accessible && chatWorkForTicket(st, t);
+        if (work) card.chatWork = work;
         if (!isDeepStrictEqual(this.#cards.get(id), card)) upsert.push(card);
       }
       const now = currentRedactionRev();

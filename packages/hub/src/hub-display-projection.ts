@@ -350,7 +350,8 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       vScopes.set(id, isStr(d.projectScope) && d.projectScope ? d.projectScope : null);
       note(formatVoiceCallSummaryText({ durationMs, video: fields.video }), {
         voiceCallId: callId || undefined, createdAt: at ?? num(d.endedAt),
-        voiceSummary: compact({ callId, callGroupId, durationMs, turnCount, hasActivity, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), ...fields }),
+        voiceSummary: compact({ callId, callGroupId, targetAgentId: d.targetAgentId, targetAgentName: d.targetAgentName,
+          durationMs, turnCount, hasActivity, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), ...fields }),
       });
     } else if (ContentPublicationEntry.is(e)) {
       if (isPrivateVoicePublication(voice)) continue;

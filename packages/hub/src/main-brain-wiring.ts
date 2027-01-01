@@ -181,6 +181,9 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
     if (turn.enabledTools && !turn.enabledTools.includes(inv.name)) {
       fail("workspace_scope_denied", "本轮未授权该工具。");
     }
+    if (turn.kuloWebFetchOnly && inv.name === "kulo_web" && (!isRecord(inv.args) || inv.args.action !== "fetch")) {
+      fail("workspace_scope_denied", "本轮的 kulo_web 只允许 fetch。");
+    }
     if ((inv.name === "kulo_messages" || inv.name === "kulo_life" || inv.name === "kulo_schedule") &&
       deps.privateConnectionChat && !await deps.privateConnectionChat(turn.conversationId)) {
       fail("workspace_scope_denied", "当前会话未授权该工具。");
@@ -233,7 +236,8 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
     const callId = () => canonicalFingerprint([originTurn, inv.name, inv.callId ?? inv.args]);
     switch (inv.name as MainBrainMcpToolName) {
       case "kulo_memory": {
-        const result = await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。"));
+        const result = await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS,
+          () => fail("main_brain_memory_secret", "禁止写入凭据明文。"), mcpTextBudget(inv.inlineTextBytes));
         if (inv.args.action !== "retain") await turn.assertScope?.();
         return result;
       }
@@ -243,7 +247,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         }
         const a = argsObj(inv.args, [
           "goal", "target_device", "target_scope", "project_id", "context_entry_ids", "task_kind", "read_only",
-          "workspace_mode", "inline_wait_ms",
+          "workspace_mode", "inline_wait_ms", "notice",
           "scope", "context_summary", "acceptance", "attachments", "execute_at", "repeat_every_seconds", "preference_ids",
         ]);
         const contextEntryIds = a.context_entry_ids;
@@ -277,7 +281,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         const context = optText(a.context_summary, "补充背景", 16_000);
         const taskKind = taskKindRaw && taskKindRaw !== "general" ? taskKindRaw as AgentTaskKind : undefined;
         const envelope = (out: DispatchTicketModelOutcome) => compact({
-          task_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
+          task_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery, notice: out.notice,
           blocked_by_pending_merge: out.blockedByPendingMerge,
         });
         const fitsInline = (out: DispatchTicketModelOutcome) => {
@@ -287,7 +291,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         };
         const out = await deps.dispatchTicketForModel(compact({
           commandId: `main-brain:${turn.conversationId}:${callId()}`, implicitCommand: true,
-          checkpointParentRequestId: inv.runId,
+          checkpointParentRequestId: inv.runId, notice: optText(a.notice, "接手说明", 160),
           title: goal.split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").trim().slice(0, 60) || "后台任务",
           goal, scope: scope ? redact(scope) : "", contextSummary: context ? redact(context) : undefined,
           acceptance: acc ? redact(acc) : undefined, // Prior Env versions can replay a previously admitted command.
@@ -301,12 +305,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         }), BACKGROUND_CONTEXT, fitsInline);
         const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
           && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
-        if (backgroundRunning && !out.ticket.schedule) turn.markBackgroundDispatch?.(out.ticket.id);
+        if (backgroundRunning && !out.ticket.schedule) turn.markBackgroundDispatch?.(out.ticket.id, out.notice === "published" || out.notice === "duplicate");
         return compact({
           ...envelope(out),
           ...(backgroundRunning ? {
             background_running: true,
-            next_action: out.ticket.quietWarning ? "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。" : BACKGROUND_TASK_HINT,
+            next_action: out.ticket.quietWarning ? "请向用户说明 quietWarning 中的时段冲突，不能保证响铃。可调整提醒或免打扰时段。" : out.notice === "published" || out.notice === "duplicate" ? "The notice was delivered. End this turn without repeating it." : BACKGROUND_TASK_HINT,
           } : {}),
         });
       }

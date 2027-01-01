@@ -63,7 +63,7 @@ describe("Antigravity 1.6 structured MCP permission", () => {
       ["kulo_tool_output_read", { file_path: ["file"] }],
       ["kulo_tool_output_read", { file_path: "file", start_line: 5, end_line: 3 }],
       ["kulo_tool_output_read", { conversation_id: 1 }],
-      ["kulo_tool_output_read", { tool_call_id: "a", archive_id: "b", max_bytes: 65537 }],
+      ["kulo_tool_output_read", { tool_call_id: "a", archive_id: "b", max_bytes: 131073 }],
       ["kulo_life", { action: "status", params_json: "{}" }],
       ["kulo_dispatch", { task: "work", member_id: "other" }],
       ["kulo_dispatch", { goal: "work", member_id: "other" }],
@@ -155,14 +155,14 @@ describe("Antigravity 1.6 structured MCP permission", () => {
     expect(check({ offset: 3 }, { length: 200 })).toMatchObject({ allow: true, choiceId: once.id });
     expect(check({}, { maxChars: 1 })).toMatchObject({ allow: true, choiceId: once.id });
     expect(check({ offset: 3 }, { maxChars: 6000 })).toMatchObject({ allow: true, choiceId: once.id });
-    for (const extra of [{ ref: "bad" }, { maxChars: 0 }, { maxChars: 6001 }, { maxChars: 2.5 }, { maxChars: "5" },
+    for (const extra of [{ ref: "bad" }, { maxChars: 0 }, { maxChars: 131073 }, { maxChars: 2.5 }, { maxChars: "5" },
       { offset: -1 }, { offset: Number.MAX_SAFE_INTEGER + 1 }, { action: "retain" }, { extra: true },
       { limit: 1 }, { length: 1 }, { max_chars: 1 }, { source_ref: ref }]) {
       expect(check(extra, { maxChars: 10 })).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
     }
-    expect(check({}, { length: 6001 })).toMatchObject({ allow: false, choiceId: reject.id });
+    expect(check({}, { length: 131073 })).toMatchObject({ allow: false, choiceId: reject.id });
     expect(check({ length: 40 })).toMatchObject({ allow: false, choiceId: reject.id });
-    for (const args of [{ ref: "other" }, { limit: -1 }, { limit: 6001 }, { command: "stop" },
+    for (const args of [{ ref: "other" }, { limit: -1 }, { limit: 131073 }, { command: "stop" },
       { action: "retain" }, { content: "not a read" }, { max_chars: 5 }, { offset: "1" }]) {
       expect(check(args)).toMatchObject({ allow: false, choiceId: reject.id });
     }

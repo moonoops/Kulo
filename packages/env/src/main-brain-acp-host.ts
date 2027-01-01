@@ -2,19 +2,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  mainBrainPostureForKind, EXTERNAL_CHAT_KINDS, MAIN_BRAIN_SUPPORTED_KINDS as PRIMARY_KINDS,
+  MAIN_BRAIN_TOOL_SURFACE_VERSION, mainBrainPostureForKind, EXTERNAL_CHAT_KINDS, MAIN_BRAIN_SUPPORTED_KINDS as PRIMARY_KINDS,
   type ExecutionTrustMode, type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture, type MainBrainRunOptions,
 } from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.js";
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
 import { beginShadowWriter } from "./shadow-checkpoints.js";
+import { knownMcpClient, launchMcpClient, McpDelivery } from "./mcp-delivery.js";
+import { checkPrivateAgyHooks, prepareAgyMcpHook } from "./agy-mcp-hook.js";
 import { connectClaude } from "./external-agent-claude.js";
 import { getAcpFlavor } from "./external-agent-acp.js";
 import { connectAcp, connectCodex, connectPi, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { BAD_JSON, CTRL_RE, FORBIDDEN, ignore, isObj, parseJson, sha256 } from "./external-agent-rpc.js";
 import {
-  startMainBrainMcp,
+  MAIN_BRAIN_MCP_SERVER_NAME, startMainBrainMcp,
   type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import {
@@ -117,7 +119,10 @@ export function ensureMainBrainIsolationDirs(
   const cG = canon(geminiDir);
   const uG = canon(path.join(homeDir, ".gemini"));
   if (within(cG, uG) || within(uG, cG)) throw isoErr("gemini dir overlaps ~/.gemini");
-  const agentMdPath = path.join(ensurePrivateDir(path.join(workspaceDir, ".agents", "agents", safe)), "agent.md");
+  const agents = ensurePrivateDir(path.join(workspaceDir, ".agents"));
+  checkPrivateAgyHooks(workspaceDir);
+  const definitions = ensurePrivateDir(path.join(agents, "agents"));
+  const agentMdPath = path.join(ensurePrivateDir(path.join(definitions, safe)), "agent.md");
   const md = renderMainBrainAgentMarkdown(safe);
   if (!fs.existsSync(agentMdPath) || fs.readFileSync(agentMdPath, "utf8") !== md) fs.writeFileSync(agentMdPath, md, { mode: 0o600 });
   const cfgDir = ensurePrivateDir(path.join(geminiDir, "config"));
@@ -288,6 +293,13 @@ export async function beginMainBrainShadowWriter(
   });
 }
 
+// ACP initialization has no session or MCP mount yet. Keep the prewarmed
+// process compatible with the first authorized turn of the same adapter.
+export function managedAgyIsolationKey(base: string, version?: string) {
+  return knownMcpClient({ kind: "antigravity", version })
+    ? sha256(JSON.stringify([base, version, MAIN_BRAIN_TOOL_SURFACE_VERSION])) : base;
+}
+
 export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
   stateDir: string;
   kind: ExternalAgentKind;
@@ -436,7 +448,13 @@ export async function launchMainBrainAcpTurn(
     livingSummary ? `# Living Summary\n${livingSummary}` : undefined,
     prep.skillIndexPrompt,
   ].filter(Boolean).join("\n\n") || undefined;
+  const client = enabledTools?.length === 0 ? undefined : await launchMcpClient(req, o.executable);
+  const hook = client === "antigravity" && prep.posture === "isolated_brain" && prep.dirs.geminiDir
+    ? prepareAgyMcpHook({ ...prep.dirs, serverName: MAIN_BRAIN_MCP_SERVER_NAME }) : undefined;
+  const isolationKey = hook ? managedAgyIsolationKey(prep.warmIsolationKey, req.binding.version) : prep.warmIsolationKey;
+  const delivery = client ? new McpDelivery(client, hook) : undefined;
   const mcpOpts: MainBrainMcpOptions = {
+    delivery, kuloWebFetchOnly: req.kuloWebFetchOnly,
     runId: req.requestId, taskId: req.taskId, runEpoch: Math.max(1, req.runEpoch), cwd: prep.dirs.workspaceDir,
     conversationId: mb.conversationId, turnToken: mb.turnToken, redact, scopedChat: !!mb.memberId,
     handler: (inv) => { assertWorkspace?.(); return toolHandler(inv); },
@@ -446,7 +464,7 @@ export async function launchMainBrainAcpTurn(
     },
     ...(enabledTools ? { enabledTools } : {}),
   };
-  const mcp = await startMainBrainMcp(mcpOpts);
+  const mcp = await startMainBrainMcp(mcpOpts).catch(err => { delivery?.close(); throw err; });
 
   const st = { isoFail: undefined as Error | undefined, active: undefined as ExternalDriver | undefined };
   const failIso = (err: Error) => {
@@ -474,6 +492,11 @@ export async function launchMainBrainAcpTurn(
   const hermesHome = prep.warmEnv?.HERMES_HOME ?? (process.env.HERMES_HOME?.trim() || path.join(homeDir ?? os.homedir(), ".hermes"));
   const ctx: ExternalDriverContext = {
     ...driverBase,
+    managedMcp: mcp,
+    contextUsage: (usage, scope) => {
+      delivery?.updateContext(usage);
+      o.contextUsage?.(usage, scope);
+    },
     activity: (label, source) => {
       if (source === "runaway_guard" && label) mcp.queueRunawayReminder(label);
       o.activity?.(label, source);
@@ -509,7 +532,7 @@ export async function launchMainBrainAcpTurn(
     warmEnv: prep.warmEnv,
     warmPosture: prep.posture,
     warmIsolationKey: req.workspaceEpoch
-      ? sha256(JSON.stringify([prep.warmIsolationKey, mb.conversationId, req.workspaceEpoch])) : prep.warmIsolationKey,
+      ? sha256(JSON.stringify([isolationKey, mb.conversationId, req.workspaceEpoch])) : isolationKey,
     // A pooled process outlives its grant, even when the next cwd string matches.
     warmPool: !req.projectId && kind !== "codex" && kind !== "claude-code" && kind !== "pi" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
     systemPromptMetaAppend: kind === "antigravity"

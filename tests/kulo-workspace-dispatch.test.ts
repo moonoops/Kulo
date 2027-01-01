@@ -38,7 +38,7 @@ async function workspace(hub: Hub) {
   const coder = await collab.saveAgent({ name: "Coder", avatar: "game", instructions: "coder-specific-identity", memory: "coder-personal-memory", assistant: api });
   const designer = await collab.saveAgent({ name: "Designer", avatar: "rabbit", instructions: "designer-specific-identity", memory: "designer-personal-memory" });
   const members = [coder.id, designer.id];
-  const topic = await collab.saveTopic({ title: "产品", note: "shared-topic-instructions", adminId: designer.id, members });
+  const topic = await collab.saveTopic({ title: "产品", note: "shared-topic-instructions", members });
   const item = await collab.saveTopic({ title: "界面", parentId: topic.id });
   return { coder, designer, topic, item };
 }
@@ -103,11 +103,12 @@ describe("workspace participant dispatch", () => {
     expect(denied).not.toContain(designer.id);
   });
 
-  it("resolves mentions first, then author, manager or dedicated router without broadening the audience", async () => {
+  it("resolves mentions first, then author or dedicated router, ignoring legacy roles without broadening the audience", async () => {
     const complete = vi.fn(async () => '{"id":"d"}');
     const [coder, designer] = [group.members[0]!, group.members[1]!];
     const route = async (text: string, author?: string, adminId?: string, ...members: P.WorkspaceAuthor[]) => {
-      const selection = await chooseWorkspaceMembers({ ...group, adminId }, text, author ? { id: author, name: "" } : undefined,
+      const legacy = { ...group, adminId };
+      const selection = await chooseWorkspaceMembers(legacy, text, author ? { id: author, name: "" } : undefined,
         complete, undefined, members.length ? picked(text, ...members) : {});
       return selection.recipients.map(m => m.id);
     };
@@ -119,11 +120,11 @@ describe("workspace participant dispatch", () => {
     expect(await route(waiting, undefined, undefined, designer)).toEqual(["d"]);
     expect(await route(waiting, undefined, undefined, designer, coder)).toEqual(["d", "c"]);
     expect(await route("@所有人，各自回答一次", "d", "c")).toEqual(["d"]);
-    expect(await route("@all @all", undefined, "c")).toEqual(["c"]);
+    expect(await route("@all @all", undefined, "c")).toEqual(["d"]);
     expect(await route("me@Coder.com，`@Coder`", "d", "c")).toEqual(["d"]);
     expect(await route("> @Coder 请回复\n“@Coder” 和 @scope/package", "d", "c")).toEqual(["d"]);
     expect(await route("＠Ｃｏｄｅｒ，请看看", "d")).toEqual(["d"]);
-    expect(await route("请回复", undefined, "c")).toEqual(["c"]);
+    expect(await route("请回复", undefined, "c")).toEqual(["d"]);
     expect(await route("联系人说，别在群里@我。", "d", "c")).toEqual(["d"]);
     expect(await route("@Coder 确认后在群里@他们。", "d", "d", coder)).toEqual(["c"]);
     for (const text of ["@Kulo 你好", "@Unknown 你好", "@Coder @Unknown 一起看", "请让@未知成员处理",
@@ -135,9 +136,9 @@ describe("workspace participant dispatch", () => {
     await expect(route("@Coder @Unknown 一起看", "d", "c", coder, { id: "unknown", name: "Unknown" }))
       .rejects.toMatchObject({ code: "workspace_mention_changed" });
     await expect(route("你说呢", "former")).rejects.toMatchObject({ code: "workspace_mention_required" });
-    expect(complete).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledTimes(2);
     expect(await route("请评价一下布局")).toEqual(["d"]);
-    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(3);
     expect(JSON.stringify(complete.mock.calls)).not.toContain("test-model");
     complete.mockResolvedValueOnce('{"id":"kulo"}');
     await expect(route("请帮忙")).rejects.toMatchObject({ code: "assistant_model_invalid_response" });
@@ -163,6 +164,7 @@ describe("workspace participant dispatch", () => {
     expect(prompts[0]).not.toContain("in this conversation only");
     expect(prompts[0]).not.toContain("unless shared here");
     expect(prompts[0]).not.toContain("shared-topic-instructions");
+    vi.spyOn(hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValueOnce(JSON.stringify({ id: designer.id }));
     await hub.sendUserMessage("普通讨论", { topicId: item.id, requestId: randomUUID() }, BG);
     const manager = (await waitReplies(hub, item.id, 1)).at(-1)!;
     expect(manager.author?.id).toBe(designer.id);
@@ -282,13 +284,14 @@ describe("workspace participant dispatch", () => {
 
   it("keeps call startup scoped even before the first text turn and after another member replies", async () => {
     const { hub } = await createHubFixture({ respond: () => textTurn("好的") });
-    const { coder, item } = await workspace(hub);
+    const { coder, item, designer } = await workspace(hub);
     const builtinMemoryRecall = vi.fn(async () => ({ privateText: "outside-private", sharedText: "outside-project" }));
     const call = async (tid: string) => {
       const state = await hub.harness.snapshot(KuloStateDoc, BG);
       const target = await resolveBoundVoiceConversation(hub.harness, state!.topics![tid]!.conversationId, false, BG);
       return createVoiceContext({
         conversation: target!.conversation, harness: hub.harness, state, agentName: "Kulo",
+        voiceTarget: tid === item.id ? { targetAgentId: designer.id, expectedWorkspaceRevision: state!.topics![tid]!.collaboration!.revision } : undefined,
         redact: text => text, connectedApps: ["outside-connected-app"], builtinMemoryRecall,
       }, BG);
     };
@@ -344,7 +347,7 @@ describe("workspace participant dispatch", () => {
       ...root, name: "小酷", avatar: "shiba", instructions: "primary-instructions", memory: "private-primary",
     });
     await hub.refreshWorkspaceSettings();
-    const t = await hub.collaboration.saveTopic({ title: "共同话题", members: ["kulo"], adminId: "kulo", note: "shared-notes" });
+    const t = await hub.collaboration.saveTopic({ title: "共同话题", members: ["kulo"], note: "shared-notes" });
     await hub.sendUserMessage("仅限主会话", { requestId: randomUUID() }, BG);
     await waitReplies(hub, "root", 1);
     await hub.sendUserMessage("说说你的看法", { topicId: t.id, requestId: randomUUID() }, BG);

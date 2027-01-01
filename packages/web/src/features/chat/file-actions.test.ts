@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatAttachment } from "@kulo/protocol";
-import { constrainPreviewPan, constrainPreviewScale, fitPreviewScale, previewPanLimits } from "./asset-preview";
+import { constrainPreviewPan, constrainPreviewScale, fitPreviewScale, previewPanLimits, zoomPreviewAtPoint } from "./asset-preview";
 import {
-  BinaryPreviewLimitError, downloadFileAsset, fileAssetUrl, filePreviewKind, isOfficePreviewKind,
+  BinaryPreviewLimitError, downloadFileAsset, extractUploadAssetId, fileAssetUrl, filePreviewKind, isOfficePreviewKind,
   isOversizedOfficeFile, isPreviewableFile, MAX_OFFICE_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES,
   openFileInDefaultApp, openHtmlInBrowser, prepareHtmlPreview, readBinaryPreview, readFileAsset, readTextPreview,
+  resolveImageFileName, saveBlobAs, saveImageAsset,
 } from "./file-actions";
 import { resetPdfPageScroll } from "./office-preview-shell";
 import { PdfBinaryDataFactory } from "./pdf-preview";
@@ -152,5 +153,57 @@ describe("chat file actions, classification & preview utilities", () => {
     expect([page.scrollTop, page.scrollLeft, preview.scrollTop, preview.scrollLeft]).toEqual([0, 0, 0, 0]);
     expect(closest).toHaveBeenCalledExactlyOnceWith(".kulo-artifact-live-preview");
     expect(() => resetPdfPageScroll(null, 3, 2)).not.toThrow();
+    expect(zoomPreviewAtPoint({ x: 0, y: 0 }, { width: 1000, height: 2000 }, { width: 1000, height: 800 }, 0.35, 1, { x: 0, y: -250 })).toEqual({
+      x: 0, y: expect.closeTo(464.2857, 3),
+    });
+  });
+
+  it("saves images across desktop uploads, file picker, blob URLs, and external URLs", async () => {
+    expect([
+      extractUploadAssetId("/api/uploads/img_1?variant=thumb"),
+      extractUploadAssetId("https://example.test/api/uploads/img_1"),
+      resolveImageFileName("客厅截图", "image/jpeg"),
+      resolveImageFileName("diagram.png", "image/jpeg"),
+      resolveImageFileName("photo", undefined, "https://cdn.test/a/b.webp?v=1"),
+    ]).toEqual(["img_1", undefined, "客厅截图.jpg", "diagram.png", "photo.webp"]);
+
+    // Desktop upload URL without explicit ChatAttachment still routes through native saveFile.
+    const saveFile = vi.fn().mockResolvedValue("saved");
+    vi.stubGlobal("window", { kuloDesktop: { saveFile } });
+    await expect(saveImageAsset({ src: "/api/uploads/pic_9", name: "photo.png" })).resolves.toBe("saved");
+    expect(saveFile).toHaveBeenCalledExactlyOnceWith("pic_9");
+
+    // Browser Save As picker writes the blob and treats user cancellation cleanly.
+    const write = vi.fn().mockResolvedValue(undefined);
+    const close = vi.fn().mockResolvedValue(undefined);
+    const showSaveFilePicker = vi.fn()
+      .mockResolvedValueOnce({ createWritable: async () => ({ write, close }) })
+      .mockRejectedValueOnce(Object.assign(new Error("canceled"), { name: "AbortError" }));
+    vi.stubGlobal("window", { showSaveFilePicker });
+    const png = new Blob(["png"], { type: "image/png" });
+    await expect(saveBlobAs(png, "shot.png")).resolves.toBe("saved");
+    expect(showSaveFilePicker).toHaveBeenCalledWith({ suggestedName: "shot.png", types: [{ accept: { "image/png": [".png"] } }] });
+    expect([write.mock.calls.length, close.mock.calls.length]).toEqual([1, 1]);
+    await expect(saveBlobAs(png, "shot.png")).resolves.toBe("canceled");
+
+    // Blob URL (Office embedded image) and CORS-blocked external URL fall back cleanly.
+    vi.useFakeTimers();
+    const anchor = { href: "", download: "", target: "", rel: "", click: vi.fn(), remove: vi.fn() };
+    const revoke = vi.fn();
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", { createElement: () => anchor, body: { append: vi.fn() } });
+    vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:saved"), revokeObjectURL: revoke });
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response("img", { headers: { "content-type": "image/webp" } }))
+      .mockRejectedValueOnce(new TypeError("CORS")));
+    await expect(saveImageAsset({ src: "blob:https://kulo.test/embedded", name: "插图" })).resolves.toBe("saved");
+    expect([anchor.download, anchor.click.mock.calls.length]).toEqual(["插图.webp", 1]);
+    vi.runAllTimers();
+    expect(revoke).toHaveBeenCalledWith("blob:saved");
+
+    await expect(saveImageAsset({ src: "https://cdn.example.test/pic.jpg", name: "外链图" })).resolves.toBe("saved");
+    expect([anchor.href, anchor.download, anchor.target, anchor.click.mock.calls.length]).toEqual([
+      "https://cdn.example.test/pic.jpg", "外链图.jpg", "_blank", 2,
+    ]);
   });
 });

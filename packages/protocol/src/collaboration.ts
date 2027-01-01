@@ -152,6 +152,7 @@ export interface TopicCollaboration {
   revision: number;
   /** Read-only mirror for direct conversations on clients without settings access. */
   enabled?: boolean;
+  /** @deprecated Read only while migrating pre-removal Hub data. Never projected or used to select a member. */
   adminId?: string;
   parentId?: string;
   done?: boolean;
@@ -177,7 +178,6 @@ export interface CollaborationTopicInput {
   done?: boolean;
   avatar?: string | null;
   note?: string;
-  adminId?: string | null;
   directories?: CollaborationDirectory[];
 }
 

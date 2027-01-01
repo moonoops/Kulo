@@ -258,6 +258,7 @@ export async function requeueTicketRunInTx(
   // Retire the prior receipt even when a revision must wait for the device.
   if (t.executionRoute?.kind === "assignment") {
     delete t.executionRoute.receipt;
+    delete t.executionRoute.deliveryError;
     delete t.executionRoute.inspected;
     delete t.executionRoute.accepted;
   }

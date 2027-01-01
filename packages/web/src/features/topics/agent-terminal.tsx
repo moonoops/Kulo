@@ -1,5 +1,5 @@
 import { KuloIcon } from "../../kulo-icon";
-import { useEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { CatAvatar } from "../../components/cat-avatar";
@@ -16,6 +16,7 @@ import { hasSidebarVoiceCall, VoiceCallPanel } from "../voice/voice-call-panel";
 import { useVoiceWorkspace, type VoiceWorkspace } from "../voice/voice-context";
 import type { AgentTerminalEntry } from "./agent-terminal-state";
 import { focusEl, isRunningTask } from "./use-topic-activity";
+import { WorkAvatar } from "./work-avatar";
 import "./agent-terminal.css";
 
 export type AgentProfileActivity = { state: CatState; label: string; detail?: string; tone?: "success" | "danger"; eventId?: string; eventAt?: number };
@@ -25,6 +26,7 @@ export type CompanionCompletionObservation = { eventId?: string; reset: boolean 
 type Act = AgentProfileActivity;
 type Comp = AgentProfileCompletion;
 type Snap = CompanionCompletionSnapshot;
+const NO_ENTRIES: readonly AgentTerminalEntry[] = [];
 const ACTIVE = new Set<P.TicketStatus>(["queued", "running", "pausing", "waiting", "blocked"]);
 const mk = (state: CatState, label: string, detail?: string, tone?: "success" | "danger"): Act =>
   ({ state, label, ...(detail ? { detail } : {}), ...(tone ? { tone } : {}) });
@@ -135,6 +137,7 @@ export function useAgentCompanion(p: Snap & { voice: VoiceWorkspace | null }) {
 }
 export function AgentProfileCard(p: {
   assistantNotice?: "attention" | "unread";
+  working?: boolean;
   agentName: string; connected: boolean; activity: Act; selected?: boolean;
   callView?: "audio" | "video";
   settings?: P.KuloSettingsView | null; onSettingsUpdated?: (next: P.KuloSettingsView) => void;
@@ -151,16 +154,20 @@ export function AgentProfileCard(p: {
     setKey((v) => v + 1);
     p.onOpenChat();
   };
-  const portrait = <CatAvatar state={p.activity.state} appearance={isCatAppearance(avatar) ? avatar : appearance} animated={animated}
-    className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} />;
+  const working = on && p.working;
+  const chatLabel = p.assistantNotice === "attention" ? t(`${name} 主会话，有待处理事项`, `${name} main chat, needs attention`)
+    : p.assistantNotice ? t(`${name} 主会话，有新消息`, `${name} main chat, unread`) : t(`${name} 主会话`, `${name} main chat`);
+  const portrait = <WorkAvatar working={working}>
+    <CatAvatar state={p.activity.state} appearance={isCatAppearance(avatar) ? avatar : appearance} animated={animated && !working}
+      className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} />
+  </WorkAvatar>;
   return (
     <div className="kulo-agent-profile-header" data-call-view={p.callView}>
       {main ? <Button isIconOnly variant="ghost" className="kulo-cat-picker-trigger" onPress={() => editAgent(main.id)}
         aria-label={t(`${name} 设置`, `${name} settings`)}>{portrait}</Button>
         : <CatPicker connected={on} settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}>{portrait}</CatPicker>}
       <Button ref={p.buttonRef} variant="ghost" className="kulo-agent-profile-overview"
-        aria-label={p.assistantNotice === "attention" ? t(`${name} 主会话，有待处理事项`, `${name} main chat, needs attention`)
-          : p.assistantNotice ? t(`${name} 主会话，有新消息`, `${name} main chat, unread`) : t(`${name} 主会话`, `${name} main chat`)} aria-current={p.selected ? "page" : undefined} onPress={open}>
+        aria-label={working ? t(`${chatLabel}，正在工作`, `${chatLabel}, working`) : chatLabel} aria-current={p.selected ? "page" : undefined} onPress={open}>
         <span className="flex w-full min-w-0 flex-1 flex-col items-start gap-1">
           <span className="flex w-full min-w-0 items-center justify-between gap-2">
             <span className="flex min-w-0 items-center gap-2">
@@ -179,6 +186,7 @@ export function AgentProfileCard(p: {
   );
 }
 export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
+  working?: boolean;
   agentName: string; tickets?: readonly P.TicketCardView[]; activityScope?: string; mainChatSelected?: boolean; assistantNotice?: "attention" | "unread";
   settings?: P.KuloSettingsView | null; onSettingsUpdated?: (next: P.KuloSettingsView) => void;
   onAgentClick: () => void; onOpenCallTopic: (topicId: string) => void; onCallClosed?: () => void;
@@ -194,12 +202,16 @@ export function AgentTerminal(p: Omit<Snap, "scope" | "tickets"> & {
     if (prev.current && !sc && !call) focusEl(chatRef.current);
     prev.current = !!sc;
   }, [!!sc, !!call]);
-  const comp = useAgentCompanion({ scope: p.activityScope ?? "root", connected: on, entries, live, tickets, voice });
+  // The stream follows the selected chat, while the portrait always represents Kulo's private chat.
+  const root = !p.activityScope || p.activityScope === "root";
+  const rootTickets = useMemo(() => tickets.filter(tk => (tk.chatWork?.topicId ?? tk.originTopicId) === "root"), [tickets]);
+  const comp = useAgentCompanion({ scope: p.activityScope ?? "root", connected: on,
+    entries: root ? entries : NO_ENTRIES, live: root ? live : undefined, tickets: rootTickets, voice });
   const callView = !sc || sc.state === "ended" ? undefined : sc.video?.source || sc.video?.pending ? "video" : "audio";
   const off = !on || !!(voice?.loading || voice?.recordingActive);
   return (
     <section className="kulo-agent-profile" data-calling={!!sc} aria-label={t(`${name} 主会话与通话`, `${name} main chat and call`)}>
-      <AgentProfileCard {...comp} assistantNotice={p.assistantNotice} callView={callView} buttonRef={chatRef} agentName={name} connected={on}
+      <AgentProfileCard {...comp} working={p.working} assistantNotice={p.assistantNotice} callView={callView} buttonRef={chatRef} agentName={name} connected={on}
         settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}
         selected={p.mainChatSelected} onOpenChat={p.onAgentClick} />
       {sc && voice && (

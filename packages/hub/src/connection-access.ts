@@ -11,7 +11,7 @@ type Manager = Pick<KuloConnections, "getConnectionRecord">;
 
 // A chat's tool transport (including ACP main_brain) says nothing about its
 // speaker. Match the actual live conversation and its stored member instead.
-export function connectionSpeaker(st: State, cid: number, voice = false) {
+export function connectionSpeaker(st: State, cid: number, voice = false, targetAgentId?: string) {
   const key = String(cid), tid = st?.conversationToTopic?.[key];
   if (st?.conversationToTicket?.[key] || st?.conversationToSubagent?.[key]) return;
   if (voice && st?.workspaceLanes?.[key]) return;
@@ -21,7 +21,7 @@ export function connectionSpeaker(st: State, cid: number, voice = false) {
   const scope = topic.collaboration;
   if (scope?.enabled === false) return;
   const actor = !scope ? "kulo" : scope.kind === "direct" ? scope.members.length === 1 ? scope.members[0] : undefined
-    : voice ? scope.adminId ?? (scope.members.length === 1 ? scope.members[0] : undefined)
+    : voice ? targetAgentId
     : st?.workspaceReplies?.[key]?.author.id ?? (scope.members.length === 1 ? scope.members[0] : undefined);
   if (!actor || (scope && !scope.members.includes(actor))) return;
   const agent = st?.workspaceAgents?.[actor];
@@ -39,19 +39,20 @@ export function connectionSpeaker(st: State, cid: number, voice = false) {
   return actor;
 }
 
-export function privateConnectionChat(st: State, cid: number, voice = false) {
-  const speaker = connectionSpeaker(st, cid, voice);
+export function privateConnectionChat(st: State, cid: number, voice = false, targetAgentId?: string) {
+  const speaker = connectionSpeaker(st, cid, voice, targetAgentId);
   if (speaker !== "kulo" && speaker !== "orchestrator") return false;
   const tid = st?.conversationToTopic?.[String(cid)], topic = tid ? st?.topics?.[tid] : undefined;
+  if (st?.workspaceReplies?.[String(cid)]?.groupVoice) return false;
   // A shared transcript is readable by every invited member. Do not place
   // private tool outputs or account labels directly in that transcript.
-  return !topic?.collaboration || topic.collaboration.members.length === 1;
+  return !topic?.collaboration || (topic.collaboration.members.length === 1 && (!voice || topic.collaboration.kind === "direct"));
 }
 
 // Member execution must also pass the durable grant / binding checks at the
 // call site. No implicit inheritance via subagents, legacy roles or previews.
 export function privateConnectionExecutor(m?: Member) {
-  return !!m && m.version === 1 && m.mode === "self" && m.memberId === "kulo" && m.authorId === "kulo" && !m.previewOnly &&
+  return !!m && m.version === 1 && m.mode === "self" && m.memberId === "kulo" && m.authorId === "kulo" && !m.previewOnly && !m.groupVoice &&
     !!m.grantKey && (!m.assistant.mainBrain || P.isKuloMainBrainProvider(m.assistant.mainBrain.provider));
 }
 

@@ -1,3 +1,4 @@
+import { callTitle } from "./voice-call-target";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { redactSecrets, supportsWebRtcLiveVideo, supportsWsLiveVideo, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
@@ -156,7 +157,7 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
   return (
     <VoiceContext.Provider value={value}>
       {children}
-      {call.call && live?.frame && <LiveFrameDialog key={live.frame.id} live={live} frame={live.frame} topic={call.call.target.title} />}
+      {call.call && live?.frame && <LiveFrameDialog key={live.frame.id} live={live} frame={live.frame} topic={callTitle(call.call.target)} />}
     </VoiceContext.Provider>
   );
 }

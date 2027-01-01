@@ -1,6 +1,9 @@
 import path from "node:path";
 import { authorizedParent, bindDispatchIdentity, bindOwnRoute, ownRequest, ownRoute, type AssignmentSource } from "./execution-handoff.js";
+import { bindExecutionInputs } from "./execution-inputs.js";
+import { publishExecutionNotice, type NoticeOutcome } from "./execution-notice.js";
 import { executionAction } from "./execution-actions.js";
+import { inlineStopNotice } from "./execution-inline-stop.js";
 import { resumedDuringInlineWait } from "./execution-wait-guard.js";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
@@ -29,6 +32,7 @@ import { reconcileTopicRoutingTarget } from "./env-routing-policy.js";
 import { WORKSPACE_REPLY, workspaceTopic } from "./workspace-context.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { assignmentInputs, registerPostTurnSettlementHost } from "./workspace-workflow.js";
+import { assignmentDestination } from "./assignment-publication.js";
 import { assertWorkspaceDispatchOrder } from "./workspace-assignment.js";
 import type { HubRuntimeGates, InlineDispatchWaiters, LiveSettingsStore, TurnContextReader } from "./hub-kernel-ports.js";
 import { assertProjectBinding, KuloProjects, KuloProjectsDoc } from "./projects.js";
@@ -117,7 +121,7 @@ function resolveRootTicket(st: Readonly<S.KuloDurableState> | undefined, id: str
   return t;
 }
 
-type DispatchResult = { card: P.TicketCardView };
+type DispatchResult = { card: P.TicketCardView; notice?: NoticeOutcome };
 
 export class TicketDispatchService {
   readonly #d: TicketDispatchServiceDeps;
@@ -225,7 +229,8 @@ export class TicketDispatchService {
     const getEnv = (id: string) => d.envManager.getEnvDescriptor(id);
     const checkReplayModel = (t: Readonly<P.TicketRecord>, current: Pick<typeof cfg, "roles" | "externalClients">) => {
       const r = t.executionRoute;
-      if (r?.kind === "assignment" ? r.parentId !== assignment?.parentId || r.revision !== assignment.revision : assignment) fail(409, "dispatch_command_conflict", "该任务的执行来源不同。");
+      if (r?.kind === "assignment" ? r.parentId !== assignment?.parentId || r.revision !== assignment.revision ||
+          !isDeepStrictEqual(r.inputs?.map(i => i.ref), assignment.inputs) || r.delivery !== assignment.delivery : assignment) fail(409, "dispatch_command_conflict", "该任务的执行来源不同。");
       if (t.delegation && t.delegation.fingerprint !== fingerprint) fail(409, "dispatch_command_conflict", "该委托编号已用于其他内容，请核对原任务。");
       if (t.connectionIds?.length && S.isTicketUnfinished(t)) {
         assignmentConnections(d.connectionManager, t.connectionIds, t.memberExecution, t.connectionRevisions ?? {}, privateConnectionChat(st0, originConvId));
@@ -433,7 +438,7 @@ export class TicketDispatchService {
     const originConv = await d.harness.conversation(originConvId as ConversationId, ctx);
     if (!originConv || Number(originConv.id) !== originConvId) fail(404, "topic_deleted", "原会话已失效。");
     const discardedStaged: P.TicketRecord[] = [];
-    type AdmitOut = { quietWarning?: string; ticket: P.TicketRecord };
+    type AdmitOut = { notice?: NoticeOutcome; quietWarning?: string; ticket: P.TicketRecord };
     const outcome = await originConv.commit<AdmitOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const curSet = await tx.doc(SettingsAssistantDoc);
@@ -637,9 +642,17 @@ export class TicketDispatchService {
             created.memberExecution?.mode !== "delegated" || created.schedule) fail(403, "invalid_assignment", "成员任务超出原授权。");
         if (S.executionWriteConflict(st, parent, created)) fail(409, "assignment_write_conflict", "工作目录或设备正由另一执行者占用，请改为只读检查。");
         created.executionRoute = { version: 1, kind: "assignment", parentId: parent.id, parentEpoch: parent.runEpoch, revision: assignment.revision };
+        if (assignment.inputs) created.executionRoute.inputs = await bindExecutionInputs(tx, d.uploads, parent, created, assignment.inputs);
+        if (assignment.delivery) {
+          const destination = await assignmentDestination(tx, st, parent, created, assignment.delivery);
+          if (!destination) fail(403, "invalid_assignment_delivery", "当前授权不允许成员向原群公开交付，请保留内部交接。");
+          Object.assign(created.executionRoute, { delivery: assignment.delivery, destination });
+        }
       } else if (route) {
         await bindOwnRoute(tx, created, route, p.contextEntryIds, this.#redact, requestedReadOnly);
       }
+      const notice = p.notice !== undefined && modelDispatch && !assignment
+        ? await publishExecutionNotice(tx, created, "dispatch", p.notice, this.#redact) : undefined;
       const worker = await tx.createConversation({ ownership: { kind: "ownerless" } });
       const taskId = await tx.createTask(
         d.workerOps.workerTicketTask,
@@ -654,7 +667,7 @@ export class TicketDispatchService {
       st.commandIndex[created.commandId] = created.id;
       st.conversationToTicket[String(worker.id)] = created.id;
       TD.setTicketExecModeInTx(st, created.id, created.runEpoch, effExecMode);
-      return compact({ ticket: created, quietWarning });
+      return compact({ ticket: created, quietWarning, notice });
     }, ctx);
 
     const admitted = outcome.ticket;
@@ -666,7 +679,7 @@ export class TicketDispatchService {
     await d.runtimeGates.broadcastTickets(ctx);
     const card = S.toTicketCardView(admitted, roles, clients);
     if (outcome.quietWarning) card.quietWarning = outcome.quietWarning;
-    return { card };
+    return compact({ card, notice: outcome.notice });
   }
 
   async #resolveToolTaskAssistantId(toolTaskId: number, ctx: Context, throwOnInvalid: boolean) {
@@ -708,6 +721,8 @@ export class TicketDispatchService {
     const card = dispatched.card;
     const initSt = await d.harness.snapshot(S.KuloStateDoc, ctx);
     const initT = initSt?.tickets[card.id];
+    const notice = dispatched.notice ?? (params.notice === undefined ? undefined :
+      initT?.executionRoute?.kind === "own" && initT.executionRoute.notices?.dispatch ? "duplicate" : "suppressed");
     const isMainBrainExternal = Boolean(initT?.externalExecution && params.originTurn);
     const waitMs = initT?.externalExecution && !params.originTurn
       ? 0
@@ -719,7 +734,7 @@ export class TicketDispatchService {
     const claimed = initT?.deliveryClaim === "claimed_inline" && initT.inlineResult;
     const shouldWait = initT?.deliveryClaim === "inline_waiting" && waitMs > 0;
     if (!claimed && !shouldWait && !card.latestReport) {
-      return compact({ ticket: card, blockedByPendingMerge: TD.findPendingMergeBlocker(initSt, initT) });
+      return compact({ ticket: card, notice, blockedByPendingMerge: TD.findPendingMergeBlocker(initSt, initT) });
     }
     if (shouldWait) await d.inlineWaiters.wait({
       ticketId: card.id, timeoutMs: waitMs, abortSignal: ctx.abortSignal, isClosed: () => d.runtimeGates.isClosed(),
@@ -738,6 +753,10 @@ export class TicketDispatchService {
       const st = await tx.doc(S.KuloStateDoc);
       const cur = st.tickets[card.id];
       const origin = params.originTurn?.conversationId ?? params.originConversationId ?? Number(d.getRootConversation().id);
+      if (shouldWait && cur && initT && (cur.status === "stopped" || cur.status === "closed")) {
+        const ticket = await inlineStopNotice(tx, initT, cur, origin);
+        if (ticket) return { ticket, escalatedNow: false };
+      }
       if (!cur || cur.originConversationId !== origin || (cur.runEpoch !== initT?.runEpoch && !resumedDuringInlineWait(st, initT, cur))) {
         fail(409, "ticket_relay_expired", "本次回传已失效，请查看原任务状态。");
       }
@@ -767,7 +786,7 @@ export class TicketDispatchService {
     }, withoutAbortSignal(ctx));
     if (out.escalatedNow && !d.runtimeGates.isClosed()) await d.runtimeGates.broadcastTickets(withoutAbortSignal(ctx));
     return compact({
-      ticket: out.ticket, inlineDelivery: out.inlineDelivery,
+      ticket: out.ticket, notice, inlineDelivery: out.inlineDelivery,
       blockedByPendingMerge: out.inlineDelivery ? undefined : out.blockedByPendingMerge,
     });
   }

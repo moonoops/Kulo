@@ -38,6 +38,8 @@ import { CollaborationContext } from "./features/collaboration/context";
 import { useWorkspaceCollaboration, useHistoryRail, workspaceComposerSetup } from "./features/collaboration/workspace";
 import { ConversationHistoryPanel } from "./features/chat/conversation-history-panel";
 import { TopicsSidebar } from "./features/topics/topics-sidebar";
+import { useChatWork } from "./features/chat/chat-work";
+import { WorkingMembers } from "./features/chat/working-members";
 import { useTopicActivity } from "./features/topics/use-topic-activity";
 import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
 import { hasSidebarVoiceCall, VoiceShareBanner } from "./features/voice/voice-call-panel";
@@ -162,6 +164,7 @@ function AppShell() {
   // Only visible outcomes may mark a conversation unread. Keep real chat activity unchanged.
   const { states: topicActivity, localReadAt, deferredTopicId } = useTopicActivity({ ...hub, tickets: activityTickets }, s.topics, s.activeTopicId,
     currentChat && !sheet && !conv.showToBottom && !conv.locating, chatScrollRef);
+  const work = useChatWork(hub, s.topics, topicId, workspace.value.agents, topicActivity);
   useKuloNotifications(hub, { agentName, onOpenTopic: conv.openFromNotify, localReadAt, deferredTopicId });
   const [historyWidth, setHistoryWidth] = useState(410);
   useWorkbenchShortcuts({
@@ -317,12 +320,12 @@ function AppShell() {
                 {conv.showToBottom && !s.viewingHistory && (
                   <Button isIconOnly variant="secondary" size="sm" className="kulo-jump-to-latest absolute -top-9 right-6" aria-label={t("回到最新消息", "Jump to latest")} onPress={conv.toLatest}><KuloIcon name="chevron-down" size={18} /></Button>
                 )}
+                <WorkingMembers key={composerKey} {...work.pills} />
                 {workspace.historyOnly ?? (s.activeTopic?.archived && !s.activeTopic.master ? (
                   <ArchivedTopicBar topicTitle={conv.activeTitle} connected={connected} onRestore={() => conv.patchTopic(s.activeTopic!.id, { archived: false })} />
                 ) : (
                   <KuloComposer
                     {...sharedComposer} chatEfforts deviceJoin={s.deviceJoin} allowAttachments={!s.deviceJoin} conversationKey={composerKey}
-                    voiceCallTarget={{ topicId: s.activeTopicId, title: conv.activeTitle, ...(s.activeTopic?.projectId ? { projectId: s.activeTopic.projectId } : {}) }}
                     onResolveVoiceCallTarget={conv.voiceTarget} onAbort={conv.abort} busy={ml.live.busy}
                   />
                 ))}
@@ -374,7 +377,7 @@ function AppShell() {
               settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} onSelectSettingsPage={ws.selectPage} onSelectSettingsModule={ws.selectModule}
               onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
               onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId} projectedTicketId={pid}
-              tickets={tickets} topicActivity={topicActivity} envs={envs} settings={settings} onSettingsUpdated={ws.acceptSettings}
+              tickets={tickets} topicActivity={work.activity} envs={envs} settings={settings} onSettingsUpdated={ws.acceptSettings}
               onSelectTopic={(id) => { setActivePersonalBotId(null); conv.openTopic(id); }}
               onPatchTopic={conv.patchTopic} onDeleteTopic={conv.deleteTopic}
               onSearchConversations={openAllSearch}

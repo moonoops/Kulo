@@ -14,6 +14,7 @@ import { SidebarReorderList } from "./sidebar-reorder-list";
 import { TopicAvatar } from "./topic-avatar";
 import { ErrAlert, icon, TopicRow, type TopicRowProps } from "./topic-row";
 import { mergeSavedTopic } from "./topic-tree";
+import { WorkAvatar } from "./work-avatar";
 import "./topic-navigation.css";
 
 const sidebarAvatarSize = 32;
@@ -30,18 +31,23 @@ export function AgentNavigation({ agents, activeId, activity, notices, scope, bo
   const order = useSidebarOrder("agents", scope);
   const rows = agents.map((agent) => {
     const selected = activeId === agent.topicId;
-    const unread = activity?.[agent.topicId]?.unread;
+    const state = activity?.[agent.topicId];
+    const unread = state?.unread;
+    const working = connected && state?.working;
     const notice = notices?.get(agent.topicId);
     const failed = !!notice?.failureCount;
     const waiting = !!notice?.attentionCount;
+    const label = failed ? t(`${agent.name}，有任务失败`, `${agent.name}, failed task`)
+      : waiting ? t(`${agent.name}，有待处理事项`, `${agent.name}, needs attention`)
+      : unread ? t(`${agent.name}，有新进度`, `${agent.name}, new progress`) : agent.name;
     return { id: `agent:${agent.id}`, label: agent.name, content: (
       <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true" data-selected={selected || undefined}>
         <Button variant="ghost" className="kulo-personal-bot-select" onPress={() => openTopic(agent.topicId)}
           aria-current={selected ? "page" : undefined}
-          aria-label={failed ? t(`${agent.name}，有任务失败`, `${agent.name}, failed task`)
-            : waiting ? t(`${agent.name}，有待处理事项`, `${agent.name}, needs attention`)
-            : unread ? t(`${agent.name}，有新进度`, `${agent.name}, new progress`) : agent.name}>
-          <WorkspaceAvatar agentId={agent.id} avatar={agent.avatar} size={sidebarAvatarSize} name={agent.name} />
+          aria-label={working ? t(`${label}，正在工作`, `${label}, working`) : label}>
+          <WorkAvatar working={working}>
+            <WorkspaceAvatar agentId={agent.id} avatar={agent.avatar} size={sidebarAvatarSize} name={agent.name} />
+          </WorkAvatar>
           <span className="min-w-0 flex-1 truncate text-left" title={agent.name}>{agent.name}</span>
           {failed ? icon("error", 12, "kulo-topic-failure") : waiting ? icon("schedule", 14, "kulo-topic-attention") : unread && <span className="kulo-topic-unread" />}
         </Button>
@@ -60,7 +66,7 @@ export function AgentNavigation({ agents, activeId, activity, notices, scope, bo
   }
   if (!rows.length) return null;
   return <SidebarReorderList label={t("Agent 列表", "Agents")} rows={applySidebarOrder(rows, order.ids)} onReorder={order.save}
-    className="kulo-personal-bot-sidebar scrollbar max-h-[35%] min-h-0 overflow-y-auto" />;
+    className="kulo-personal-bot-sidebar scrollbar min-h-0 flex-auto overflow-y-auto" />;
 }
 
 type TreeRowProps = TopicRowProps & {
@@ -98,9 +104,12 @@ export const TopicTreeRow = memo(function TopicTreeRow({
       {icon(expanded ? "chevron-down" : "chevron-right", 14)}
     </Button>
   ) : <span className="kulo-topic-disclosure" aria-hidden="true" />;
-  const portrait = !item && <TopicAvatar title={topic.title} avatar={c?.avatar} members={c?.members ?? ["kulo"]} agents={agents} size={sidebarAvatarSize} />;
+  const activity = !connected && row.activity?.working ? { ...row.activity, working: false, running: false } : row.activity;
+  const portrait = !item && <WorkAvatar working={activity?.working}>
+    <TopicAvatar title={topic.title} avatar={c?.avatar} members={c?.members ?? ["kulo"]} agents={agents} size={36} />
+  </WorkAvatar>;
   return <>
-    <TopicRow {...row} control={control} portrait={portrait} onEdit={() => editTopic(topic.id)}
+    <TopicRow {...row} activity={activity} control={control} portrait={portrait} onEdit={() => editTopic(topic.id)}
       onAddItem={item || topic.draft ? undefined : () => editTopic(undefined, topic.id)} />
     {changeDone.error && <ErrAlert msg={changeDone.error} />}
   </>;

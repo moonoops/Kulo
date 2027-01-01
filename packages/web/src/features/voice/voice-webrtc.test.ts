@@ -2,7 +2,7 @@ import "react";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deferred, renderWithHooks, resetReactHarness } from "../../../test/helpers/react-harness";
-import { useVoiceCall, type VoiceCallMode } from "./use-voice-call";
+import { useVoiceCall, type VoiceCallMode, type VoiceCallTarget } from "./use-voice-call";
 import type { CallUiSelection } from "./live-tools";
 import * as capture from "./live-frame";
 import { voiceApi } from "./voice-api";
@@ -32,6 +32,10 @@ class Stream {
 
 const sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 110\r\na=rtpmap:110 H264/90000\r\n";
 const tick = () => vi.advanceTimersByTimeAsync(0);
+const selected = { topicId: "test", title: "Test", groupRevision: 3, callee: { id: "neon", name: "Neon" } };
+const verified = { topicId: "test", targetAgentId: "neon", targetAgentName: "Neon" };
+const selectedSession = { id: "a", wsPath: "/socket", transport: "webrtc" as const, inputSampleRate: 24000, outputSampleRate: 24000,
+  callGroupId: "group-a", ...verified };
 function setup(guard = true, live = false) {
   vi.useFakeTimers();
   const mic = new Track("audio"), camera = new Track(), screen = new Track(), remote = new Track("audio");
@@ -88,8 +92,8 @@ function setup(guard = true, live = false) {
   const checkTarget = vi.fn();
   const target = { topicId: "test", title: "Test", checkTarget: guard ? checkTarget : undefined };
   const render = (ui?: CallUiSelection) => renderWithHooks(() => useVoiceCall("client", () => {}, true, ui));
-  const start = async (mode?: VoiceCallMode) => {
-    await render().start(target, mode);
+  const start = async (mode?: VoiceCallMode, destination: VoiceCallTarget = target) => {
+    await render().start(destination, mode);
     ws.onopen?.();
     await tick();
   };
@@ -115,6 +119,51 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("group call binding", () => {
+  it("blocks unselected group calls before acquiring a microphone", async () => {
+    const c = setup();
+    await c.render().start({ ...selected, callee: undefined });
+    expect(c.getUserMedia).not.toHaveBeenCalled();
+    expect(c.createCall).not.toHaveBeenCalled();
+  });
+
+  it.each([{ targetAgentId: "another" }, { topicId: "other" }, { targetAgentId: undefined }])(
+    "does not send media or retry with an unverified session (%j)", async mismatch => {
+      const c = setup();
+      c.createCall.mockResolvedValue({ ...selectedSession, ...mismatch });
+      await c.start("video", selected);
+      expect(c.createCall.mock.calls[0]?.[0]).toMatchObject({ topicId: "test", targetAgentId: "neon", expectedWorkspaceRevision: 3 });
+      expect(c.closeCall).toHaveBeenCalledWith("a", "client");
+      expect(c.mic.stop).toHaveBeenCalledOnce();
+      expect(c.cameraCapture).not.toHaveBeenCalled();
+      expect(c.peer.addTrack).not.toHaveBeenCalled();
+      expect(c.sent).toEqual([]);
+      expect(c.render().call).toMatchObject({ state: "ended", reselect: true });
+      await c.render().retry();
+      expect(c.createCall).toHaveBeenCalledOnce();
+    });
+
+  it("retains a selected member on permission recovery and reconnect, then stops when revoked", async () => {
+    const c = setup();
+    c.getUserMedia.mockRejectedValueOnce(new DOMException("denied", "NotAllowedError"));
+    c.createCall.mockResolvedValue(selectedSession);
+    await c.start("audio", selected);
+    expect(c.render().call?.permissionRequired).toBe("microphone");
+    expect(c.createCall).not.toHaveBeenCalled();
+    await c.render().retry();
+    expect(c.createCall.mock.calls[0]?.[0]).toMatchObject({ targetAgentId: "neon", expectedWorkspaceRevision: 3 });
+    c.ws.onclose?.();
+    c.mic.readyState = "live";
+    await c.render().retry();
+    expect(c.createCall.mock.calls[1]?.[0]).toMatchObject({ targetAgentId: "neon", expectedWorkspaceRevision: 3,
+      resumeCallId: "a", callGroupId: "group-a" });
+    c.hub({ type: "error", code: "voice_target_changed", message: "removed" });
+    expect(c.render().call).toMatchObject({ state: "ended", reselect: true });
+    await c.render().retry();
+    expect(c.createCall).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("GPT-Live voice and video", () => {
@@ -874,14 +923,14 @@ describe("GPT-Live voice and video", () => {
     c.createCall
       .mockResolvedValueOnce({
         id: "call-rtc", wsPath: "/socket-rtc", transport: "webrtc", inputSampleRate: 24000, outputSampleRate: 24000,
-        liveTools: true, callGroupId: "grp-fallback", iceServers,
+        liveTools: true, callGroupId: "grp-fallback", iceServers, ...verified,
       })
       .mockResolvedValueOnce({
         id: "call-ws", wsPath: "/socket-ws", inputSampleRate: 24000, outputSampleRate: 24000,
-        callGroupId: "grp-fallback", audioCodec: "pcm16",
+        callGroupId: "grp-fallback", audioCodec: "pcm16", ...verified,
       });
 
-    await c.start("video");
+    await c.start("video", selected);
     expect(rtcConfigs).toEqual([{ iceServers }]);
     c.negotiate();
 
@@ -899,7 +948,7 @@ describe("GPT-Live voice and video", () => {
     await tick();
 
     expect(c.createCall).toHaveBeenCalledTimes(2);
-    expect(c.createCall.mock.calls[1]![0]).toMatchObject({ webrtc: false, callGroupId: "grp-fallback" });
+    expect(c.createCall.mock.calls[1]![0]).toMatchObject({ webrtc: false, callGroupId: "grp-fallback", targetAgentId: "neon", expectedWorkspaceRevision: 3 });
     expect(c.render().call?.notice).toBe("实时视频链路不可用，已切换为语音通话");
     expect(c.render().call?.video).toBeUndefined();
 

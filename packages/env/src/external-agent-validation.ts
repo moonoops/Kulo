@@ -42,14 +42,14 @@ const okDiff = H({
 });
 const okReportFile = H({
   originalPath: S(4096), snapshotPath: S(4096), name: OS(240), mimeType: OS(120),
-  caption: OS(500), size: I(0, P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES), sha256: shaStr,
+  public: OB, caption: OS(500), size: I(0, P.EXTERNAL_AGENT_REPORT_FILE_MAX_BYTES), sha256: shaStr,
 });
 const okProposedFact = H({
   title: O(noNull(240)), content: noNull(8000), category: O(noNull(64)),
 }, true);
 const okReport = H({
   reportId: isSafeId, state: E("progress blocked ready failed"), summary: S(4000),
-  deliverable: O(S(60_000, 0)), question: O(S(2000, 0)), files: O(L(16, okReportFile)),
+  publicText: O(noNull(4000)), deliverable: O(S(60_000, 0)), question: O(S(2000, 0)), files: O(L(16, okReportFile)),
   proposedFacts: O(L(16, okProposedFact)), at: F(),
 });
 const okAttach = H({
@@ -134,7 +134,7 @@ const REQ_SPECS: Record<string, R.Pred> = {
     grantRevision: O(I(1)), timeoutMs: I(1000, 86_400_000),
     mcpServers: O((v) => Array.isArray(v) && v.length === 0), mainBrain: O(okMainBrain),
     skillBundlePaths: O(L(64, safeBundlePath)), enabledMcpTools: O(L(32, E(ALL_MCP_TOOL_NAMES))),
-    browserPoolEnabled: OB, desktopEnabled: OB, androidAvailable: OB, livingSummary: O(noNull(64_000, 0)),
+    kuloWebFetchOnly: O(v => v === true), browserPoolEnabled: OB, desktopEnabled: OB, androidAvailable: OB, livingSummary: O(noNull(64_000, 0)),
   }),
 };
 export const isExternalAgentRequest = (v: unknown): v is P.ExternalAgentRequest =>

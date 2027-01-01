@@ -48,7 +48,7 @@ describe("built-in preference capture from chat", () => {
   it("ignores old scoped sources before ranking, validating plans or injecting preferences", async () => {
     const { hub, say, get, md } = await setup();
     const peer = await hub.collaboration.saveAgent({ name: "Memo", instructions: "", memory: "", assistant: null });
-    const group = await hub.collaboration.saveTopic({ title: "周末", members: ["kulo", peer.id], adminId: "kulo" });
+    const group = await hub.collaboration.saveTopic({ title: "周末", members: ["kulo", peer.id] });
     const item = await hub.collaboration.saveTopic({ title: "餐饮", parentId: group.id });
     await say("记住我喝咖啡不加糖");
     const cid = (await hub.getTopicView(peer.topicId, BG)).conversationId;

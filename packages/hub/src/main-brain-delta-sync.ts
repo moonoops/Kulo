@@ -74,9 +74,10 @@ export class EmptyMainBrainResponse extends Error {
 
 /** A verified acceptance is progress only. Never infer completion from an empty ACP turn. */
 export function backgroundDispatchReceipt(events: ExternalAgentRun["events"], language: string | undefined,
-  dispatchedInput?: number, latestInput?: number): string {
+  dispatchedInput?: number, latestInput?: number, announcedInput?: number): string {
   const empty = new EmptyMainBrainResponse(events);
   if (empty.blocked || dispatchedInput === undefined || dispatchedInput !== latestInput) throw empty;
+  if (announcedInput === dispatchedInput) return "";
   return isEnLang(language) ? "Kulo accepted the background task. The result is still pending." : "后台已接收任务，结果待确认。";
 }
 
@@ -333,7 +334,7 @@ export function extractMainBrainEntryPlainText(
       ? entry.data.createdAt : fallbackTs;
     const medium = entry.data.video === true ? "视频通话" : entry.data.video === false ? "语音通话" : "通话";
     return compact({
-      role: `${voiceTranscriptSpeaker(entry.data.role, options?.scoped)}（${medium}）`,
+      role: `${voiceTranscriptSpeaker(entry.data.role, options?.scoped, entry.data.targetAgentName)}（${medium}）`,
       isUser: entry.data.role === "user",
       text,
       createdAt,

@@ -131,7 +131,7 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
     ...(options.inspectAsset ? [defineTool({
       name: "kulo_inspect_asset", replay: "safe",
       description:
-        "Inspect an image or text page as needed via asset_id, ticket_id + path or env_id + path. For more text use offset=nextOffset. Metadata alone cannot verify content. Send only on request via kulo_publish_asset.",
+        "Inspect an image or text page as needed via asset_id, ticket_id + path or env_id + path. limit is a ceiling. Continue with offset=nextOffset. Metadata alone cannot verify content. Send only on request via kulo_publish_asset.",
       parameters: toolObj({ ...ASSET_REF, offset: opt(int({ minimum: 0 })), limit: opt(int({ minimum: 1, maximum: 24000 })) }),
       execute: (args, api, context) => tryRun(async () =>
         options.inspectAsset!(compact({ ...assetInput(args), offset: args.offset, limit: args.limit }), api, context),

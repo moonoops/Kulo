@@ -377,7 +377,10 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(enIsoStatic).toContain("isolated_brain (no local files/terminal)");
     expect(enIsoStatic).toContain(`native web search (${nativeWebSearchToolName("antigravity")})`);
     expect(zhIsoStatic).toContain("isolated_brain（无本机文件/终端）");
-    expect(zhIsoStatic).toContain(`原生联网搜索（${nativeWebSearchToolName("claude-code")}）`);
+    expect(zhIsoStatic).not.toMatch(/原生联网搜索|WebSearch/);
+    expect(buildMainBrainStaticPrompt({
+      language: "zh", kind: "antigravity", posture: "isolated_brain", enabledMcpTools: ["kulo_web"], kuloWebFetchOnly: true,
+    })).toContain("原生联网搜索（search_web）");
     expect(enFedStatic).toContain(`native web search (${nativeWebSearchToolName("hermes")})`);
   });
 

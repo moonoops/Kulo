@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Conversation, ConversationId, Cursor, Harness, JsonObject } from "@earendil-works/pi-durable";
-import { redactSecrets, type TicketRecord, type VoiceCallEvent, type VoiceCallTranscriptTurn } from "@kulo/protocol";
+import { redactSecrets, type TicketRecord, type VoiceCallMember, type VoiceCallTranscriptTurn } from "@kulo/protocol";
+import type { Transcript } from "./voice-call-contract.js";
 import { compact } from "./core/validation.js";
 import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, workerRelayKey } from "./scheduler-relay.js";
 import { KuloStateDoc } from "./state.js";
@@ -40,7 +41,7 @@ export function buildVoiceCallSummaryData(
   input: {
     callId: string; callGroupId?: string; durationMs: number; turnCount: number; playback?: VoiceCallSummaryInput["playback"];
     delegatedTicketIds?: readonly string[]; startedAt: number; endedAt: number;
-  } & VoiceBriefInput,
+  } & VoiceBriefInput & VoiceCallMember,
   redact: (text: string) => string,
 ): VoiceCallSummaryData {
   const delegatedTicketIds = [...new Set(
@@ -50,6 +51,8 @@ export function buildVoiceCallSummaryData(
   const callGroupId = typeof input.callGroupId === "string" ? cleanId(input.callGroupId, redact, 240) : "";
   return {
     callId: cleanId(input.callId, redact, 240) || "voice_call",
+    ...(input.targetAgentId && { targetAgentId: input.targetAgentId }),
+    ...(input.targetAgentName && { targetAgentName: cleanId(input.targetAgentName, redact, 160) }),
     ...(callGroupId ? { callGroupId } : {}),
     durationMs: clampInt(input.durationMs),
     ...(input.playback ? { playback: input.playback } : {}),
@@ -69,7 +72,7 @@ export async function resolveBoundVoiceConversation(
 }
 export async function persistVoiceTranscript(
   deps: {
-    target: ResolvedVoiceConversation; event: Extract<VoiceCallEvent, { type: "transcript" }>; callId: string;
+    target: ResolvedVoiceConversation; event: Transcript; callId: string;
     callGroupId?: string; projectScope?: string | null; video?: boolean;
     processUserText: (text: string) => Promise<string>; redact: (text: string) => string;
     refreshConversation: (conversationId: number) => void;
@@ -85,10 +88,11 @@ export async function persistVoiceTranscript(
   const cleanGroupId = typeof deps.callGroupId === "string" ? cleanId(deps.callGroupId, deps.redact, 240) : "";
   const data: VoiceTranscriptData = compact({
     callId: deps.redact(redactSecrets(callId)), callGroupId: cleanGroupId || undefined,
+    targetAgentId: ev.targetAgentId, targetAgentName: ev.targetAgentName && cleanId(ev.targetAgentName, deps.redact, 160),
     role: ev.role, text, createdAt, video: deps.video, itemId: ev.id || undefined, incomplete: ev.incomplete ? true : undefined,
   });
   const medium = deps.video ? "视频通话" : "语音通话";
-  const speaker = voiceTranscriptSpeaker(ev.role, target.topicId !== "root");
+  const speaker = voiceTranscriptSpeaker(ev.role, target.topicId !== "root", data.targetAgentName);
   const evidence = voiceTranscriptEvidence(ev.role);
   await target.conversation.submit({
     type: "write",
@@ -108,11 +112,16 @@ export async function persistVoiceCallSummary(
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<void> {
   const st = await deps.harness.snapshot(KuloStateDoc, ctx);
-  const fromState = deps.input.hadDelegations && st?.tickets
+  const candidates = deps.input.hadDelegations && st?.tickets
     ? Object.values(st.tickets).filter((t) => t.originConversationId === deps.target.conversationId
       && t.createdAt >= deps.input.startedAt && t.createdAt <= deps.input.endedAt)
-      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((t) => t.id)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
     : [];
+  const fromState = deps.input.targetAgentId && candidates.length ? await deps.harness.commit(async tx => {
+    const ids: string[] = [];
+    for (const t of candidates) if ((await ticketVoiceRoute(tx, t))?.callId === deps.input.callId) ids.push(t.id);
+    return ids;
+  }, ctx) : candidates.map(t => t.id);
   const data = buildVoiceCallSummaryData({
     ...deps.input, topicId: deps.target.topicId, delegatedTicketIds: [...deps.input.delegatedTicketIds, ...fromState],
   }, deps.redact);
@@ -145,6 +154,7 @@ export async function readVoiceCallTranscriptTurns(
           callId: cid,
           turn: compact({
             id: typeof e.data.itemId === "string" && e.data.itemId ? e.data.itemId : undefined,
+            targetAgentId: e.data.targetAgentId, targetAgentName: e.data.targetAgentName,
             role: e.data.role === "assistant" ? ("assistant" as const) : ("user" as const), text,
             createdAt: typeof e.data.createdAt === "number" && Number.isFinite(e.data.createdAt) ? e.data.createdAt : undefined,
             incomplete: e.data.incomplete === true ? (true as const) : undefined,

@@ -1,5 +1,31 @@
 @reference "../../kulo.css";
 
+.kulo-sidebar-lists { min-height: 0; }
+.kulo-sidebar-lists[data-split] {
+  --kulo-split-height: 17px;
+  --kulo-topics-min-height: var(--kulo-call-min-height, 96px);
+  min-height: calc(var(--kulo-nav-entry-height) + var(--kulo-split-height) + var(--kulo-topics-min-height));
+}
+.kulo-sidebar[data-call="live"] { --kulo-call-min-height: 128px; }
+.kulo-sidebar[data-call="video"] { --kulo-call-min-height: 160px; }
+.kulo-sidebar-agents { min-height: var(--kulo-nav-entry-height); }
+.kulo-sidebar-topics { min-height: var(--kulo-topics-min-height, var(--kulo-call-min-height, 0px)); }
+.kulo-sidebar-lists[data-resizing="true"] { user-select: none; }
+.kulo-sidebar-resizer {
+  display: grid; place-items: center; flex: none; height: var(--kulo-split-height);
+  cursor: row-resize; touch-action: none; user-select: none;
+}
+.kulo-sidebar-resizer::before, .kulo-sidebar-resizer::after {
+  content: ""; grid-area: 1 / 1; border-radius: 999px;
+}
+.kulo-sidebar-resizer::before { width: 100%; height: 1px; background: var(--separator); }
+.kulo-sidebar-resizer::after { width: 56px; height: 3px; }
+.kulo-sidebar-resizer:hover::after { background: color-mix(in oklab, var(--foreground) 40%, transparent); }
+.kulo-sidebar-resizer[data-resizing="true"]::after { width: 72px; background: color-mix(in oklab, var(--foreground) 56%, transparent); }
+.kulo-sidebar-resizer:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 5px; }
+.kulo-sidebar-resizer:focus-visible::after { background: var(--focus); }
+.kulo-sidebar-resizer[aria-disabled] { pointer-events: none; }
+
 .kulo-sidebar-order { display: flex; flex-direction: column; gap: 2px; flex: none; }
 .kulo-sidebar-entry { position: relative; min-width: 0; }
 .kulo-sidebar-entry[data-movable] :is(.kulo-personal-bot-select, .kulo-topic-select) { cursor: grab; }
@@ -59,6 +85,8 @@
 .kulo-topic-tree .kulo-topic-state-slot:empty { display: none; }
 
 @media (pointer: coarse) {
+  .kulo-sidebar[data-call="live"] { --kulo-call-min-height: 160px; }
+  .kulo-sidebar-lists[data-split] { --kulo-split-height: 44px; --kulo-topics-min-height: var(--kulo-call-min-height, 112px); }
   .kulo-topic-tree .kulo-topic-row { --kulo-topic-action-size: 44px; }
   .kulo-topic-tree .kulo-topic-disclosure { height: 44px; }
 }

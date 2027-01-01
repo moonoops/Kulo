@@ -226,7 +226,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
           decisionOptionId: m.decisionOptionId, commandId: m.commandId ?? `steer-${randomUUID()}`, principalId: pid,
         }, c, intent);
       } else if (m.type === "ticket.retry") await this.retryTicket(id, c, m.commandId, intent);
-      else if (m.type === "ticket.stop") await this.stopTicket(id, m.reason, c, m.commandId, undefined, intent);
+      else if (m.type === "ticket.stop") await this.stopTicket(id, m.reason, c, m.commandId, { client: { chatWork: m.chatWork } }, intent);
       else if (m.type === "ticket.close") {
         await this.closeTicket({
           ticketId: id, commandId: m.commandId ?? `close-${randomUUID()}`, reason: m.reason, kind: m.kind, replacementTicketId: m.replacementTicketId,

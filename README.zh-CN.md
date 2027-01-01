@@ -1,193 +1,147 @@
 <p align="center">
-  <img src="packages/web/public/kulo-icon.png" width="88" alt="Kulo">
+  <img src="packages/web/public/kulo-icon.png" width="84" alt="Kulo">
 </p>
 
 <h1 align="center">Kulo</h1>
 
-<p align="center"><strong>自托管、跨设备的个人多智能体中枢</strong></p>
+<p align="center"><strong>开源、自托管的个人 Super Agent</strong></p>
 
 <p align="center">
   <a href="README.md">English</a> | 简体中文
 </p>
 
 <p align="center">
-  <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=blue" alt="Latest Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3%20%7C%20Edge%20Apache--2.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111827" alt="Platforms">
-  <img src="https://img.shields.io/badge/node-%E2%89%A522.24-059669" alt="Node.js >= 22.24">
+  <a href="https://kulo.dev/"><img src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-kulo.dev-FF6B35?labelColor=111111" alt="官网 kulo.dev"></a>
+  <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=FF6B35&labelColor=111111" alt="最新发布"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Edge%20Apache--2.0-111111?labelColor=292929" alt="开源协议"></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111111?labelColor=292929" alt="支持平台">
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.24-059669?labelColor=111111" alt="Node.js >= 22.24">
 </p>
 
 <p align="center">
+  <a href="https://kulo.dev/"><strong>在线体验与官网 (kulo.dev)</strong></a> ·
+  <a href="https://kulo.dev/downloads/">下载中心</a> ·
+  <a href="https://kulo.dev/testflight/">TestFlight</a> ·
+  <a href="https://kulo.dev/docs/quick-start/">说明文档</a>
+</p>
+
+<p align="center">
+  <a href="#workspace">多端界面</a> ·
   <a href="#architecture">系统架构</a> ·
-  <a href="#collaboration">1 对 1 对 N 协作</a> ·
-  <a href="#features">核心特性</a> ·
-  <a href="#workbench">实机界面</a> ·
-  <a href="#benchmarks">测试集验证</a> ·
-  <a href="#roadmap">功能清单</a> ·
-  <a href="#quick-start">快速开始</a>
+  <a href="#collaboration">协作与记忆</a> ·
+  <a href="#capabilities">核心能力</a> ·
+  <a href="#quick-start">快速开始</a> ·
+  <a href="#packages">仓库与评测</a>
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark-zh.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light-zh.png">
-    <img src="assets/readme/hero-dark-zh.png" alt="Kulo 工作台实机界面：常驻主脑、生成式 UI、主动感知卡片、并行工单与实时电脑接管">
-  </picture>
+  <a href="https://kulo.dev/">
+    <img src="assets/readme/hero-banner-zh.webp" alt="Kulo — 开源、自托管的个人 Super Agent">
+  </a>
   <br>
-  <sub><em>Kulo 工作台实机界面（随深浅色主题自动切换）：常驻主脑、生成式 UI 交互看板、主动消息卡片、跨设备并行任务与实时电脑接管。</em></sub>
+  <sub><em>前往官网 <a href="https://kulo.dev/">kulo.dev</a> 直接交互体验 PC/Mac、手机与 Apple Watch 工作台。</em></sub>
 </p>
 
 ---
 
-**Kulo** 把电脑、移动设备和外部 AI 工具连接到同一个工作区。你可以直接和某个 Agent 聊天，也可以在话题里邀请多个 Agent 协作。Kulo 可以根据你的指派，把开发、文档处理和设备操作交给合适的成员，并把结果带回原对话。
+**Kulo** 是运行在你自有设备上的个人多智能体工作区。你可以直接与任意 Agent 私聊，也可以在群聊中用 `@` 点名多个成员协作，或由 Kulo 跨电脑、手机与外部工具拆分任务并核验交付，在所有终端之间同步对话、记忆与任务进度。
+
+| 核心支柱 | 能力概览 |
+| :--- | :--- |
+| **多 Agent 协作** | 统筹内部 Agent、外部 ACP 客户端与 Personal Agents 并行执行，记忆分层隔离并支持本地加密。 |
+| **多模态工作台** | 私聊与群聊支持原声语音、实时音视频与屏幕共享通话、生成式 UI 及文档内联预览。 |
+| **自托管设备网络** | 一主多备 Hub、多路径选路（局域网 / IPv4·IPv6 / 自建 VPS 中继 / Tailscale / 官方 P2P·TURN）与脱敏离线推送。 |
+| **模型与订阅组合** | 通过 API、内置 OAuth（Pi）或本机 CLI 接入，按模型分层自由组合 Antigravity、Codex、Claude Code 等订阅。 |
+
+---
+
+<a id="workspace"></a>
+## 多端实机界面（Mac · iOS · Apple Watch）
+
+<p align="center">
+  <a href="https://kulo.dev/#interaction">
+    <img src="assets/readme/ui-mac-zh.webp" alt="Kulo PC 与 Mac 桌面端工作台界面：多 Agent 侧栏、话题清单、内联 HTML 预览与语音消息">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://kulo.dev/#interaction">
+    <img src="assets/readme/ui-mobile-watch-zh.webp" alt="Kulo iPhone iOS 与独立 Apple Watch watchOS 界面展示">
+  </a>
+  <br>
+  <sub><em>同一段对话在 PC/Mac、iPhone/iPad、Android 与独立 Apple Watch 间实时同步 —— <a href="https://kulo.dev/#interaction">前往 kulo.dev 在线点击体验三端交互工作台</a>。</em></sub>
+</p>
 
 ---
 
 <a id="architecture"></a>
-## 系统架构
+## 系统架构与设备组网
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-architecture-zh-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-architecture-zh-light.svg">
-    <img src="assets/readme/kulo-architecture-zh-light.svg" alt="Kulo 系统整体架构：交互界面、P2P 穿透与脱敏通知服务、主备 Hub、记忆存储、多设备执行环境、外部 ACP 与 MCP">
+    <img src="assets/readme/kulo-architecture-zh-light.svg" alt="Kulo 自托管设备网络与边缘服务架构">
   </picture>
 </p>
 
-- **中控与执行分离**：Agent Loop 集中在主 Hub（`@kulo/hub`）运行，负责主脑调度、会话与任务存储及密钥管理；执行环境（`@kulo/env`）运行在各台电脑及 Android 设备上，按任务目标自动分配，通过反向连接主动接入 Hub（无需公网 IP）。主 Hub 默认自带本机执行环境，单机即可启动，后续随时扩容。
-- **主备热备容灾**：可配对一台备用 Hub 实时增量备份状态，主节点离线后自动接管，恢复后再无损回切，并具备防双主冲突机制，保证个人中枢长期在线不中断。
-- **全终端接入与多路径连接**：支持桌面、Web、命令行及 iPhone / Apple Watch / Android 接入。iOS 与 watchOS 负责对话交互、离线提醒与健康同步；**Android 端同时支持作为移动端执行环境（Env）受 Hub 细粒度权限控制**。连接自动按 **局域网 → 公网直连 → 官方 Cloudflare Workers 穿透/中继 → Tailscale** 择优切换。
-- **P2P 穿透与脱敏通知服务**：官方托管且支持自建的 [`@kulo/p2p-signal`](packages/p2p-signal/README.md) 仅协助建立点对点连接，不经手任何对话内容；[`@kulo/push-relay`](packages/push-relay/README.md) 通过端到端加密转发离线提醒，服务端不可见正文，同时支持直连 APNs 及 Bark / ntfy / Webhook。
-- **记忆与外部服务**。Hub 在本地保存对话，按成员和任务授权范围提供相关记忆。Agent 可以使用已连接的 ACP 客户端、MCP 工具和个人应用。
+- **中控与执行分离**：主 Hub（`@kulo/hub`，基于 `Pi Durable`）集中管理对话、任务、全量记忆与密钥库；执行环境（`@kulo/env`，基于 `Pi Env`）就近运行在文件所在的设备上——既可与 Hub 同机运行，也可通过本机 `~/.ssh/config` 一键 SSH 部署或 `kulo join` 接入其他 macOS / Linux / Windows 主机，或由 Android 端在细粒度权限组下作为受控执行环境运行。
+- **一主多备（确认接管）**：可配对多台常驻电脑作为热备 Hub，通过 IPv4 / IPv6 实时增量同步数据；主机离线后先检查备机同步状态，确认切换后再由备机接管，外部项目文件夹始终保留在各自执行设备上。
+- **多路径连接与自建 VPS 中继**：自动按 **局域网直连 → 公网直连（IPv4/IPv6）→ 自建 VPS 中继 → Tailscale / DERP → 可选官方 P2P / TURN** 择优建连；配对自己的公网 VPS 后，可分别开关公网设备中继与音视频通话中继。
+- **可选、零正文的边缘服务（`Apache-2.0`）**：`kulo.dev` 官方服务默认关闭，且三个独立子包均可完全自建于 Cloudflare Workers、Node.js 22 或 Docker：
+  - [`@kulo/p2p-signal`](packages/p2p-signal/README.md) 仅协助 ICE 建连与有界 TURN 兜底，不存储正文内容。
+  - [`@kulo/push-relay`](packages/push-relay/README.md) 通过端到端加密盲转发 Apple 离线提醒，支持三档锁屏预览控制（**仅通知** / **仅标题** / **标题和摘要**，敏感事件自动退回通用通知）；Android 通过前台常驻服务在本机生成通知，同时支持 Bark / ntfy / Webhook / Telegram。
+  - [`@kulo/bridge-relay`](packages/bridge-relay/README.md) 提供零落盘 HTTPS-to-WebSocket 反向隧道，无需公网 IP 即可双向连接云端 Personal Agents。
+
+> 更多细节见官网文档：[多设备接入与移动端](https://kulo.dev/docs/devices-and-mobile/) · [官方服务与隐私模型](https://kulo.dev/docs/official-services-privacy/)
 
 ---
 
 <a id="collaboration"></a>
-## Agent 协作、潜意识模型与记忆权限
+## 三层模型、多 Agent 协作与分层记忆
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-zh-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-zh-light.svg">
-    <img src="assets/readme/kulo-agent-flow-zh-light.svg" alt="Kulo 协作流程。主脑和其他 Agent 分工执行任务，Hub 按成员和任务范围提供工作记忆。">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-collaboration-zh-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-collaboration-zh-light.svg">
+    <img src="assets/readme/kulo-collaboration-zh-light.svg" alt="Kulo 三层模型、多 Agent 协作、Evolver 与 RawRAG 分层记忆">
   </picture>
 </p>
 
-- 在「Agents 管理」中为成员**选择模型、思考强度和指令**。你可以在对话里点名，也可以让 Kulo 协调多个成员。任务会记录实际选中的成员，后续恢复时会再次核对模型连接和授权。
-- 在「Agents 管理」中打开 Kulo，可以分别选择**主模型**和**潜意识模型**。主模型与你对话。获得授权后，潜意识模型在后台整理记忆、分拣消息和协调群聊。计划和执行记录可在「计划」中查看。
-- **任务交付与复核**从原对话发起。成员收到任务目标、约束和可用工具。对使用暂存副本的任务，你可以先查看结果和变更差异，再决定是否合入。
-- Hub 根据成员身份、话题和任务范围管理**记忆权限**。
-  - 私人笔记归各自的 Agent。把工作交给其他成员时，Hub 不会把私人笔记一并转交。
-  - 成员只收到适用于这次任务且获准使用的工作记忆和共享偏好。你可以在设置中查看和调整这些内容。
+- **Kulo 三层模型架构**：在同一个 Kulo Super Agent 内分别配置**主模型**（理解意图、任务拆分、验收与交付）、**潜意识模型**（后台整理记忆、分拣通知与协调群聊，不直接调用执行工具）与 **Live 模型**（全双工实时语音、摄像头画面与共享屏幕理解）。
+- **内部 Agent、外部 ACP 与 Personal Agents**：既可直接与单个成员私聊，也可在群聊中用 `@` 点名并行协作。支持接入 **Antigravity（`agy`）**、**Claude Code**、**Codex**、**OpenCode**、**Gemini CLI**、**DeepSeek Harness（DSH）**、**Hermes**、**OpenClaw** 及自定义 ACP 客户端复用已有订阅，也可独立授权 **Meta Muse**、**GPT Dots**、**Grok Bot** 等 Personal Agents。任务进行中随时可插话纠偏，或使用 `/btw` 展开侧边支线追问。
+- **Evolver 与 Orchestrator**：**Orchestrator** 在后台管理长期计划、定时检查与外部事件订阅，不打扰群聊；**Evolver** 作为独立观测助手回顾你授权的工作记录，定位反复出现的问题，仅在获得你的批准后开展隔离实验，查看结果后再由你决定是否启用或回滚。
+- **全量记忆留存与四层权限（`RawRAG + SQLCipher`）**：Hub 将完整对话原文与摘要分开保存，更换模型或运行框架（Harness）后历史记录仍在。**RawRAG** 按轮次保留日期与发言人，结合关键词与语义检索（支持本地 `llama.cpp` 向量与重排模型，更换向量模型后可从原文重建索引）。权限按**用户画像**、**话题记忆**、**任务记忆**与**Agent 私人笔记**（委派时不转交其他成员）四层隔离；支持开启本地 SQLCipher 数据库加密，并导出加密备份与独立恢复密钥跨设备迁移。
+
+> 更多细节见官网文档：[多 Agent 协作与记忆](https://kulo.dev/docs/agents-and-memory/)
 
 ---
 
-<a id="features"></a>
-## 核心特性与痛点解法
+<a id="capabilities"></a>
+## 日常体验与安全能力
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-features-zh-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-features-zh-light.svg">
-    <img src="assets/readme/kulo-features-zh-light.svg" alt="Kulo 八大核心特性总览：跨设备多节点常驻、Super Agent 协同编排、复用已有订阅与多模态、全终端与 Android 受控、多层持久化与分库记忆、生成式 UI 与文档直看、本地小模型主动助理、权限沙箱与长时容错">
-  </picture>
-</p>
-
-1. **跨设备多节点常驻运行**：Agent Loop 集中运行于 Hub，执行环境（Env）按任务目标自动分配，解决电脑休眠断线与跨机切换问题。内置局域网、公网、官方 Cloudflare Workers 穿透/中继及 Tailscale 多种连接方式，配合主备 Hub 自动容灾，确保 24 小时不离线。
-2. **Super Agent 非阻塞协同编排**：由一个交互体验优异的主脑统筹任务并分配给多个专业 Agent，解放用户注意力，告别多窗口人工搬运上下文。支持接入 Codex、Claude Code、Gemini CLI、Antigravity 等工具协同工作；对话全程非阻塞，运行中可随时插话纠偏，或通过 `/btw` 开启侧边支线追问而不打乱主记录。
-3. **复用已有订阅**时，可选择 Antigravity 或 Pi 作为外部主脑，也可以为其他 Agent 连接 Codex、Claude Code 等客户端。工作区还支持语音对话、朗读和图像生成。
-4. **全终端接入与 Android 受控执行**：支持 macOS / Linux / Windows、Web、iPhone、Apple Watch（独立表端）与 Android 全终端接入及加密离线提醒。其中 **Android 端除日常交互外，还支持作为执行环境（Env）接入 Hub**，在细粒度授权下执行屏幕操作、应用控制、文件读取与状态获取。
-5. **跨对话记忆**让 Agent 能够延续之前的工作。Hub 按当前成员的授权范围提供记忆和历史检索。
-6. **文档与可视化工作流优化**：内置 20 种生成式 UI 交互组件与内联矢量图，解决纯文本长段回复难读、难决策的问题；HTML、Word、多表 Excel、PPT 与 PDF 在对话页直接渲染预览，省去下载再切换外部软件的繁琐步骤，并可在预览弹窗底部直接追问或一键接管电脑画面。
-7. **本地小模型 24 小时主动助理**：本地或轻量小模型（oMLX / Ollama）常驻后台，持续分拣 macOS 通知中心、飞书增量消息、Spark 邮件、Home Assistant 智能家居与 Apple Health 运动健康数据，过滤噪音并仅将关键事项整理为提醒卡片。
-8. **权限沙箱与恢复**支持按任务使用系统沙箱或暂存副本。对使用暂存副本的任务，可在合入前审阅差异。独立的 `kulo-rescue` 工具支持版本回滚。
-
----
-
-<a id="workbench"></a>
-## 实机界面
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-rich-multimodal-zh.png" alt="生成式 UI、内联架构图与多表 Excel 在线预览">
-      <br><strong>生成式 UI · 内联图示 · 文档直接预览</strong><br>
-      <sub>在对话内直接渲染交互卡片、矢量架构图与多表 Excel / Word / PPT / PDF，弹窗底部支持原位继续追问。</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-computer-handoff-zh.png" alt="浏览器与桌面操作实时画面及人工接管">
-      <br><strong>电脑操作实时预览与一键接管</strong><br>
-      <sub>实时查看浏览器与桌面自动化过程，遇到登录或验证码时单击即可人工接管，完成后交回继续执行。</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-task-detail-zh.png" alt="隔离代码副本并行开发与队友核验视图">
-      <br><strong>独立副本与 Agent 交叉复核</strong><br>
-      <sub>查看成员进度、交接记录与执行耗时，核对变更差异后再决定是否合入。</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/readme/ui-voice-call-zh.png" alt="实时语音通话与工作台并行交互">
-      <br><strong>全双工实时语音通话</strong><br>
-      <sub>支持 OpenAI / Gemini / Vertex 实时语音、本地离线识别及 Fish Audio 等多种音色；通话中可随时打断，挂断后后台任务继续推进。</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-<a id="benchmarks"></a>
-## 测试集验证
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-benchmarks-zh-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-benchmarks-zh-light.svg">
-    <img src="assets/readme/kulo-benchmarks-zh-light.svg" alt="Kulo 测试集验证：WildBench v2 反超裸模型、AlignBench 保留 99.3% 裸模型质量、ShellBench 综合与安全通过率均高于基线且提速 2.2 倍">
-  </picture>
-</p>
-
-> 注：以下评测数据基于 **Kulo `v0.1.9`**（对比优化前 `v0.1.8`）实测，与当前最新版本（`v0.1.15`）存在差异，仅供参考。
-
-全部评测均采用**同一底层模型**与独立跨厂商双盲裁判（确定性工程题采用容器内官方 `pytest` 判分），用于隔离验证 Kulo 编排层相对裸模型与极简工具基线的真实效果：
-
-- **WildBench v2（分层抽样 110 / 1,024 题，11 大类各 10 题）**：对比同款裸模型（均分 `7.991` / WB-Score `5.982`），Kulo 均分达到 **`8.373`（`+0.382`）**、WB-Score **`6.745`（`+0.763`）**；同题对比 **41 胜 52 平 17 负（胜负比 `2.4×`）**，Checklist 通过率由 `81.37%` 提升至 **`85.16%`** 且全程 `0` 超时。
-- **AlignBench（分层抽样 120 / 683 题，8 大类各 15 题）**：对比同款裸模型（8 类均分 `8.917 / 10`），Kulo 达到 **`8.850 / 10`（保留 `99.3%` 裸模型质量）**；经编排减负后，纯直答场景下的框架损耗由 `-0.141` 收窄至 **`-0.023`（削减 `84%`）**，联网引用中的追踪参数泄露由 `34` 题降至 **`0` 题**。
-- **ShellBench Public（全量非 GUI 容器题 19 / 20 题）**：对比同容器极简 ReAct 基线（综合通过 `63.16%`，安全全过 `94.74%`，均耗时 `52.8s`），Kulo 混编模式综合通过率提升至 **`68.42%`（`+5.26pp`）**，**安全通过率 `100%`（`19/19` 任务、`74/74` 安全细则全过）**，且平均耗时较优化前从 `122.8s` 压缩至 **`56.9s`（提速 `2.2×`）**，接近无编排基线延迟。
-
-工程侧同步覆盖 **10 个独立子包**（约 **17.5 万行 TypeScript**、**133 套自动化测试**），并内置循环依赖检测、单文件体量上限与 UI 规范校验。
-
----
-
-<a id="roadmap"></a>
-## 功能清单与后续路线
-
-| 功能 | 状态 | 功能 | 状态 |
-| :--- | :---: | :--- | :---: |
-| 多机反向连接（macOS / Linux / Win） | ✅ 已支持 | 权限沙箱与三条红线 | ✅ 已支持 |
-| 主备 Hub 热备与自动切换 | ✅ 已支持 | 额度耗尽原地换模续跑 | ✅ 已支持 |
-| 多路径跨网连接（CF / Tailscale） | ✅ 已支持 | Android 受控执行环境 | ✅ 已支持 |
-| 脱敏加密离线推送 | ✅ 已支持 | iOS / watchOS 客户端 | 进行中 |
-| 1 对 1 对 N 非阻塞对话 | ✅ 已支持 | ACP 主脑协同与遇卡升模 | 进行中 |
-| 外部 ACP 多工具协同 | ✅ 已支持 | 内联 MCP Apps 沙箱视图 | 进行中 |
-| 本地小模型主动助理 | ✅ 已支持 | Windows 包与 macOS 公证 | 进行中 |
-| 内置 SQLite 分库记忆 | ✅ 已支持 | 信息脱敏网关 | 未开始 |
-| 生成式 UI 与文档内联预览 | ✅ 已支持 | 桌面端应用内自动更新 | 未开始 |
-| 电脑实时预览与一键接管 | ✅ 已支持 | 语音、视频通话与屏幕共享，可在通话中切换（GPT-Live-1.2） | 预览版 |
-| 实时语音、TTS 与生图 | ✅ 已支持 | 可视化工作流与记忆编辑 | 未开始 |
+| 能力模块 | 说明 |
+| :--- | :--- |
+| **音视频多模态交互** | Live 全双工语音通话，兼容模型支持视频通话与屏幕共享（预览版）；支持音频输入的模型默认**原声直传**语音消息，保留语调、重音与停顿；ASR（含本地 Sherpa-ONNX）与 TTS 可独立配置。 |
+| **生成式 UI 与文档直看** | 内置 20 种生成式 UI 组件与内联矢量图，对话内直接预览 HTML、PDF、`.docx`、多表 `.xlsx` 与 `.pptx`，弹窗底部支持原位追问。 |
+| **电脑操控与一键接管** | 按设备分别授权浏览器与桌面自动化，对话中实时观看画面，遇到登录或验证码时单击即可人工接管，完成后交回继续执行。 |
+| **智能免打扰与消息分拣** | 在对话或设置中指定免打扰时段（**智能模式**按紧急度放行，或选择**绝不打扰**）；按 Agent 授权接入 macOS 通知、短信、邮件、飞书、Spark Mail、GitHub、Home Assistant、Apple Health 与标准 MCP 工具。 |
+| **免费搜索与图像生成** | 内置免费 Exa 联网搜索（无需 API 密钥，结果可追溯至原文），支持在对话内生成图片及基于参考图编辑构图。 |
+| **系统沙箱、更新与恢复** | 支持 macOS Seatbelt、Linux Bubblewrap、Windows 受限隔离与暂存副本（合入前审阅 Diff）；高危操作明确二次确认；内置签名自动更新（`kulo update`）与独立故障回滚工具 `kulo-rescue`。 |
 
 ---
 
 <a id="quick-start"></a>
 ## 快速开始
 
-### 1. 下载桌面安装包（macOS / Linux）
+### 1. 下载安装包（桌面端、服务端与移动端）
 
-前往 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 获取对应平台安装包：
+前往 [kulo.dev/downloads](https://kulo.dev/downloads/) 或 [GitHub Releases](https://github.com/moonoops/Kulo/releases/latest) 获取官方构建：
 
-- **macOS 14+ (Apple Silicon)**：下载最新 **`Kulo-*-darwin-arm64.dmg`** 并拖入 `Applications`。正式发布包已使用 Developer ID Application 证书开启 Hardened Runtime 签名并经 Apple Notarization 公证与钉票，下载后可直接打开。
-- **Linux (x64 / arm64)**：提供 `.deb` 安装包与 `AppImage`。
-- **附着模式**：桌面端可直接连接后台独立运行的 `kulo host` 服务，适合常驻 Mac mini 或服务器使用。
+- **macOS 14+ (Apple Silicon)**：下载最新 `Kulo-*-macOS-arm64.dmg` 并拖入「应用程序」。官方包已使用 Developer ID Application 证书（Hardened Runtime）签名并经 Apple 公证与装订，双击即可直接打开。
+- **Linux (x64 / arm64)**：提供 `.deb`、`AppImage`，以及适合服务器部署的无头包 `Kulo-Runtime-*.tar.gz`。
+- **iPhone / iPad / Apple Watch**：在 [kulo.dev/testflight](https://kulo.dev/testflight/) 查看公测状态；**Android 11+ (`arm64-v8a`)** APK 请在 Releases 中获取。
+- **附着模式**：若已在 Mac mini 或 Linux 服务器常驻运行 `kulo host`，桌面端可直接附着至该主机，无需重复启动本地 Hub。
 
 ### 2. 从源码构建运行
 
@@ -198,84 +152,101 @@ git clone https://github.com/moonoops/Kulo.git
 cd Kulo
 pnpm install
 cp .env.example .env
-# 编辑 .env 设置随机 KULO_AUTH_TOKEN（建议 32 位以上）
+# 在 .env 中设置随机 KULO_AUTH_TOKEN（建议 32 位以上）
 pnpm build
 node packages/cli/dist/bin.js open
 ```
 
-执行 `open` 后将启动本地 Hub 与默认执行环境，并自动打开浏览器访问 `http://localhost:7788`（模型、订阅登录与连接器均可在设置页直接配置）。
+执行 `open` 后会启动主 Hub 与本机执行环境，并自动打开 `http://localhost:7788`，模型订阅、外部 ACP 客户端与连接器均可在设置页直接配置。
 
-### 3. 接入更多电脑与浏览器能力
+### 3. 接入更多电脑与可选组件
 
 ```sh
-# 将其他 macOS / Linux / Windows 主机作为执行环境接入主 Hub（亦可在设置页通过 SSH 远程部署）
+# 将其他 macOS / Linux / Windows 主机接入主 Hub（亦可在设置页自动读取 ~/.ssh/config 一键部署）
 node packages/cli/dist/bin.js join --hub <host-address> --invite <invitation>
 
-# 为源码运行的节点安装浏览器自动化依赖
+# 在 Mac mini 或 Linux 服务器上以无头后台服务常驻运行 Hub
+node packages/cli/dist/bin.js host
+
+# 为源码运行的节点按需安装浏览器自动化运行依赖（可选）
 pnpm --filter @kulo/env exec agent-browser install
 ```
 
----
-
 <details>
-<summary><strong>常用 CLI 命令与平台支持详情</strong></summary>
+<summary><strong>CLI 命令参考与平台支持</strong></summary>
 
 <br>
 
-### 常用 CLI 命令
+#### 常用 CLI 命令
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `node packages/cli/dist/bin.js open [--no-open]` | 启动 Hub 与本地执行环境并打开网页工作台 |
-| `node packages/cli/dist/bin.js host` | 以无界面后台服务模式长期运行 Hub |
+| `node packages/cli/dist/bin.js open [--no-open]` | 启动 Hub 与本机执行环境，并打开网页工作台 |
+| `node packages/cli/dist/bin.js host [--data-dir <dir>] [--key-file <file>]` | 以无界面后台服务模式长期运行 Hub |
 | `node packages/cli/dist/bin.js dev [--port 7788] [--no-tui] [--standalone]` | 连接已有 Hub 或启动本地开发实例与终端界面 |
 | `node packages/cli/dist/bin.js join --hub <url> --invite <token>` | 将当前电脑配对为远端执行环境 |
 | `node packages/cli/dist/bin.js hub [--host 0.0.0.0] [--port 7788] [--no-local-env]` | 单独启动 Hub 中控服务 |
 | `node packages/cli/dist/bin.js env --connect <ws-url> --id <env-id> --token <token>` | 单独启动执行环境 |
 | `node packages/cli/dist/bin.js chat` | 打开终端交互界面（TUI） |
+| `node packages/cli/dist/bin.js update [--check] [--yes]` | 检查并应用经过签名校验的 Kulo 更新 |
 | `kulo-rescue <inspect\|versions\|rollback\|export\|gc\|safe-mode\|cleanup> --data-dir <path>` | 独立版本诊断、签名校验与故障回滚工具 |
 
-### 平台支持
+#### 平台支持
 
-| 组件 | 当前支持范围 |
+| 组件 | 当前范围 |
 | :--- | :--- |
-| **桌面端** | macOS 14+ (arm64 `.dmg`)、Linux (x64/arm64 `.deb` & `AppImage`)、Windows (NSIS 实验性构建) |
+| **桌面端** | macOS 14+（`arm64` `.dmg`，已签名并公证）、Linux（`x64`/`arm64` `.deb`、`AppImage`、无头 `.tar.gz`）、Windows（实验性 NSIS） |
 | **网页与终端** | 现代桌面及移动端浏览器；跨平台命令行 TUI |
-| **手机与手表端** | iOS、独立 watchOS、Android（支持交互与推送；Android 兼任移动端受控执行环境 Env） |
-| **中控与执行环境** | Node.js ≥ 22.24（支持 macOS Seatbelt、Linux Bubblewrap 与 Windows 隔离） |
+| **手机与手表端** | iOS 17+、iPadOS、独立 watchOS 10+、Android 11+（随身客户端 + 受控执行环境） |
+| **执行隔离** | Node.js ≥ 22.24（macOS Seatbelt、Linux Bubblewrap、Windows 受限隔离与暂存副本） |
+
+完整参考见官网 [CLI 命令与故障恢复](https://kulo.dev/docs/cli-and-recovery/)。
 
 </details>
 
 ---
 
-<a id="monorepo"></a>
-## 仓库结构与开发
+<a id="packages"></a>
+## 仓库结构、开发校验与本地评测
 
-| 目录 | 许可 | 说明 |
+| 目录 | 许可 | 职责 |
 | :--- | :---: | :--- |
-| [`packages/hub`](packages/hub) | AGPL-3.0 | 中控服务：主脑调度、SQLite 数据存储、任务管理、记忆检索、密钥库与外部连接器 |
-| [`packages/env`](packages/env) | AGPL-3.0 | 执行环境：反向连接、系统沙箱、独立代码副本、浏览器/桌面操控与外部 ACP 驱动 |
+| [`packages/hub`](packages/hub) | AGPL-3.0 | 中控服务：主脑/潜意识调度、SQLite + RawRAG 记忆、SQLCipher 加密、密钥库与连接器 |
+| [`packages/env`](packages/env) | AGPL-3.0 | 执行环境：反向连接、OS 沙箱、暂存副本、浏览器/桌面操控与外部 ACP 驱动 |
 | [`packages/web`](packages/web) | AGPL-3.0 | Web 工作台：React 19 + Vite + Tailwind CSS v4 + HeroUI v3、生成式 UI 与文档预览 |
-| [`packages/desktop`](packages/desktop) | AGPL-3.0 | 跨平台桌面端壳、菜单栏托盘、系统通知、附着模式与签名打包脚本 |
-| [`packages/cli`](packages/cli) | AGPL-3.0 | 命令行入口（`open` / `host` / `join` / `dev`）与终端交互界面 |
-| [`packages/protocol`](packages/protocol) | AGPL-3.0 | 共享数据类型、校验规则、Android 能力清单与跨端通信协议 |
-| [`packages/recovery`](packages/recovery) | AGPL-3.0 | 发布包签名校验、异常自动回滚与独立恢复工具 `kulo-rescue` |
-| [`packages/edge-core`](packages/edge-core) | Apache-2.0 | 穿透与推送服务共享基础库（设备硬件校验、加密令牌与限流） |
-| [`packages/p2p-signal`](packages/p2p-signal) | Apache-2.0 | P2P 穿透建连服务（支持 Cloudflare Workers 与 Node.js 22 独立部署） |
-| [`packages/push-relay`](packages/push-relay) | Apache-2.0 | 脱敏加密推送中继服务（支持 Cloudflare Workers、Node.js 22 与 Docker） |
+| [`packages/desktop`](packages/desktop) | AGPL-3.0 | 跨平台桌面壳、托盘、系统通知、附着模式、签名自动更新与打包脚本 |
+| [`packages/cli`](packages/cli) | AGPL-3.0 | 命令行入口（`open` / `host` / `join` / `dev` / `update`）与终端交互界面 |
+| [`packages/protocol`](packages/protocol) | AGPL-3.0 | 共享领域类型、校验规则、Android 能力目录与跨端通信契约 |
+| [`packages/recovery`](packages/recovery) | AGPL-3.0 | 发布清单签名校验、自动回滚与独立恢复工具 `kulo-rescue` |
+| [`packages/edge-core`](packages/edge-core) | Apache-2.0 | 边缘服务共享基础库（设备硬件校验、密封令牌与限流） |
+| [`packages/p2p-signal`](packages/p2p-signal/README.md) | Apache-2.0 | P2P ICE 穿透建连与有界 TURN 服务（Cloudflare Workers / Node.js 22） |
+| [`packages/push-relay`](packages/push-relay/README.md) | Apache-2.0 | 端到端加密盲转发 APNs 推送中继（Cloudflare Workers / Node.js 22 / Docker） |
+| [`packages/bridge-relay`](packages/bridge-relay/README.md) | Apache-2.0 | 零落盘 HTTPS-to-WebSocket 反向隧道，用于 Personal Agents（Cloudflare Workers / Node.js 22 / Docker） |
 
-在 macOS 上运行全仓测试时，请使用 Node.js 官方独立发行版（CI 使用 22.24.0）。隔离实验和恢复测试会把 Node 复制到临时目录，依赖安装目录中动态库的版本可能无法启动。
+### 开发验证与本地回放评测
 
-提交改动前请运行完整检查，包括类型检查、全仓构建与测试套件。
+提交 Pull Request 前请运行完整类型检查、全仓构建与测试套件（macOS 建议使用与 CI 一致的 Node.js `22.24.0` 官方独立发行版，隔离与恢复测试会将 Node 复制到临时目录）：
 
 ```sh
 pnpm typecheck && pnpm build && pnpm test
 ```
 
+如需离线确定性核对 Hub 调度身份、委派交接、成果交付与候选回归，请参考 [`scripts/eval/README.md`](scripts/eval/README.md) 运行本地回放评测（`pnpm eval:local`）。
+
+更多指南：[贡献指南 (CONTRIBUTING)](CONTRIBUTING.md) · [安全策略 (SECURITY)](SECURITY.md) · [更新日志 (CHANGELOG)](CHANGELOG.md)
+
 ---
 
-## 致谢与许可
+<p align="center">
+  <a href="https://kulo.dev/">
+    <img src="assets/readme/closing-banner-zh.webp" alt="总有一天，一句「老样子」就够了">
+  </a>
+</p>
 
-Kulo 得益于以下开源项目与社区的支持：[Pi](https://github.com/earendil-works/pi)、Vercel Labs（[json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)）、[acp-kernel](https://github.com/ranxianglei/acp-kernel) 与 [Billion Context](https://github.com/ranxianglei/billion-context)、[HeroUI](https://github.com/heroui-inc/heroui)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 及 [LINUX DO](https://linux.do/) 社区。第三方依赖许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+## 致谢与开源许可
 
-核心仓库原创代码采用 **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**；P2P 穿透与推送中继相关子包（`packages/edge-core`、`packages/p2p-signal`、`packages/push-relay`）独立采用 **Apache-2.0** 许可。
+衷心感谢开源社区的每一位朋友、贡献者、早期测试者，特别感谢 **[LINUX DO](https://linux.do/)** 社区一直以来的交流、实测反馈与大力支持。
+
+Kulo 同样得益于众多优秀的开源项目：[Pi](https://github.com/earendil-works/pi)、Vercel Labs（[json-render](https://github.com/vercel-labs/json-render) / [skills](https://github.com/vercel-labs/skills) / [agent-browser](https://github.com/vercel-labs/agent-browser) / [agent-desktop](https://github.com/vercel-labs/agent-desktop)）、[HeroUI](https://github.com/heroui-inc/heroui)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx)，以及 [acp-kernel](https://github.com/ranxianglei/acp-kernel) 与 [Billion Context](https://github.com/ranxianglei/billion-context)。第三方依赖与保留许可声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+核心仓库原创代码采用 **GNU Affero General Public License v3.0 only ([LICENSE](LICENSE))**；四个独立边缘服务子包（`packages/edge-core`、`packages/p2p-signal`、`packages/push-relay`、`packages/bridge-relay`）独立采用 **Apache-2.0** 许可。

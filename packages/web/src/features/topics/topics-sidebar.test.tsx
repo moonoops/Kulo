@@ -9,6 +9,7 @@ import { setLanguage } from "../../kulo-i18n";
 import { NEUTRAL_HEALTH_SUMMARY_EN, NEUTRAL_HEALTH_SUMMARY_ZH } from "../notifications/session-notification-format";
 import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import { CollaborationContext, type CollaborationContextValue } from "../collaboration/context";
+import { TopicAvatar } from "./topic-avatar";
 import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 import { TopicsSidebar } from "./topics-sidebar";
 
@@ -55,6 +56,49 @@ function renderList(topics: TopicSummary[], patch: Partial<ComponentProps<typeof
 const ids = (html: string) => Array.from(html.matchAll(/data-topic-id="([^"]+)"/g), (m) => m[1]);
 
 describe("TopicsSidebar navigation", () => {
+  const agents = ["Kulo", "Neon", "Astra", "Carbon", "Helium"].map(name => ({
+    id: name.toLowerCase(), name, topicId: name === "Kulo" ? "root" : `private-${name}`, instructions: "", memory: "", revision: 1,
+  }));
+  const members = agents.map(agent => agent.id);
+
+  it("keeps up to three faces and puts overflow dots inside the default topic avatar only", () => {
+    const render = (count: number, avatar?: string) => renderToStaticMarkup(
+      <TopicAvatar title="Group" agents={agents} members={members.slice(0, count)} avatar={avatar} size={36} />,
+    );
+    for (const n of [0, 1, 2, 3, 4, 5]) {
+      const html = render(n);
+      expect(html).toContain("kulo-topic-avatar-stack");
+      expect(html.match(/class="kulo-workspace-avatar"/g) ?? []).toHaveLength(Math.min(n, 3));
+      expect(html.includes("kulo-topic-avatar-more")).toBe(n > 3);
+    }
+    const custom = render(5, "gameboy-bot");
+    expect(custom).not.toContain("kulo-topic-avatar-stack");
+    expect(custom.match(/class="kulo-workspace-avatar"/g)).toHaveLength(1);
+  });
+
+  it("isolates work by conversation without losing notices or duplicating the execution indicator", () => {
+    const topics = ["one", "two"].map(id => topic(id, { collaboration: { kind: "topic", members, revision: 1 } }));
+    const active = { running: true, working: true, queued: false, unread: true };
+    const render = (topicActivity: Record<string, TopicRowActivity>, connected = true) =>
+      renderSidebar(topics, { connected, topicActivity }, { agents });
+    const group = render({ one: active });
+    expect(group.match(/data-working="true"/g)).toHaveLength(1);
+    expect(group).toMatch(/data-topic-id="one".*data-working="true".*aria-label="正在工作，有新进度".*data-notice="unread"/s);
+    expect(group).not.toContain("kulo-thinking-indicator");
+    expect(group).not.toContain("Neon，正在工作");
+    const both = render({ two: active, "private-Neon": active });
+    expect(both.match(/data-working="true"/g)).toHaveLength(2);
+    expect(both).toContain('aria-label="Neon，有新进度，正在工作"');
+    expect(render({ one: active, "private-Neon": active }, false)).not.toContain("正在工作");
+    const thinking = render({ one: { ...active, working: false } });
+    expect(thinking).not.toContain('data-working="true"');
+    expect(thinking).toContain("kulo-thinking-indicator--compact");
+    const item = topic("child", { collaboration: { kind: "item", parentId: "one", members, revision: 1 } });
+    const nested = renderSidebar([...topics, item], { connected: true, topicActivity: { child: active } }, { agents });
+    expect(nested).not.toContain('data-working="true"');
+    expect(nested).toContain("kulo-thinking-indicator--compact");
+  });
+
   it("restores each list independently for this Hub identity and keeps topic families together", () => {
     const stored = new Map([
       ["kulo:sidebar-order:agents:hub-a", JSON.stringify(["agent:neon", "agent:evolver"])],

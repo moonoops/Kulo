@@ -1,0 +1,261 @@
+@reference "../../kulo.css";
+
+.kulo-chat-preview-backdrop {
+  background: rgb(0 0 0 / 58%);
+}
+:root[data-theme="dark"] .kulo-chat-preview-backdrop {
+  background: rgb(0 0 0 / 76%);
+}
+
+.kulo-chat-preview-container {
+  min-width: 0;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+}
+
+.kulo-chat-preview-events {
+  display: contents;
+}
+
+.kulo-chat-preview-dialog.modal__dialog {
+  position: relative;
+  min-width: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.kulo-chat-preview-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  cursor: default;
+}
+
+.kulo-chat-preview-stage:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.kulo-chat-preview-stage[data-pannable] .kulo-chat-preview-image {
+  cursor: grab;
+}
+
+.kulo-chat-preview-stage[data-dragging],
+.kulo-chat-preview-stage[data-dragging] .kulo-chat-preview-image {
+  cursor: grabbing;
+}
+
+.kulo-chat-preview-image {
+  position: absolute;
+  inset-inline-start: 50%;
+  top: 50%;
+  display: block;
+  max-width: none;
+  max-height: none;
+  opacity: 0;
+  color-scheme: only light;
+  background: color-mix(in srgb, CanvasText 1%, Canvas);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 12%), 0 20px 64px rgb(0 0 0 / 48%);
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.kulo-chat-preview-stage[data-paper="dark"] .kulo-chat-preview-image {
+  color-scheme: only dark;
+}
+
+.kulo-chat-preview-image[data-ready] {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .kulo-chat-preview-image {
+    transition: opacity 140ms ease-out;
+  }
+  :root:not([data-reduce-motion="true"]) .kulo-chat-preview-image[data-ready][data-animate="true"] {
+    transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 140ms ease-out;
+  }
+}
+
+.kulo-chat-preview-pill,
+.kulo-chat-preview-toolbar,
+.kulo-chat-preview-status,
+.kulo-chat-preview-error {
+  background: color-mix(in oklab, var(--overlay) 86%, transparent);
+  color: var(--foreground);
+  border: 1px solid color-mix(in oklab, var(--foreground) 12%, transparent);
+  box-shadow: var(--kulo-dialog-shadow);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  backdrop-filter: blur(18px) saturate(1.2);
+}
+
+.kulo-chat-preview-topbar {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--kulo-space-3);
+  min-height: 56px;
+  padding: var(--kulo-space-3) var(--kulo-space-4);
+  pointer-events: none;
+}
+
+body:has(.kulo-workbench[data-native-titlebar="true"]) .kulo-chat-preview-topbar {
+  padding-inline-start: 88px;
+}
+
+.kulo-chat-preview-info {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--kulo-space-2);
+  min-width: 0;
+  max-width: min(520px, calc(100% - 56px));
+  min-height: 40px;
+  padding: var(--kulo-space-1) var(--kulo-space-3);
+  border-radius: 14px;
+  pointer-events: auto;
+}
+
+.kulo-chat-preview-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--kulo-text-body);
+  line-height: var(--kulo-leading-body);
+  font-weight: 500;
+}
+
+.kulo-chat-preview-meta {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.kulo-chat-preview-close-wrap {
+  flex-shrink: 0;
+  padding: var(--kulo-space-1);
+  border-radius: 14px;
+  pointer-events: auto;
+}
+
+.kulo-chat-preview-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--kulo-control-gap);
+  padding: var(--kulo-space-3) var(--kulo-space-4);
+  border-radius: 14px;
+  font-size: var(--kulo-text-body);
+  line-height: var(--kulo-leading-body);
+  color: var(--muted);
+}
+
+.kulo-chat-preview-dock {
+  position: absolute;
+  inset-block-end: max(var(--kulo-space-4), env(safe-area-inset-bottom));
+  inset-inline: var(--kulo-space-3);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--kulo-space-2);
+  pointer-events: none;
+}
+
+.kulo-chat-preview-toolbar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--kulo-space-1);
+  max-width: 100%;
+  padding: var(--kulo-space-1);
+  border-radius: 14px;
+  pointer-events: auto;
+}
+
+.kulo-chat-preview-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.kulo-chat-preview-divider {
+  width: 1px;
+  height: 18px;
+  margin-inline: 2px;
+  background: var(--separator);
+  flex-shrink: 0;
+}
+
+.kulo-chat-preview-scale-btn {
+  min-width: 56px;
+  padding-inline: var(--kulo-space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.kulo-chat-preview-save-btn {
+  padding-inline: var(--kulo-space-2);
+}
+
+.kulo-chat-preview-counter {
+  min-width: 40px;
+  padding-inline: var(--kulo-space-1);
+  color: var(--muted);
+  text-align: center;
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.kulo-chat-preview-error {
+  margin: 0;
+  max-width: min(440px, 100%);
+  padding: var(--kulo-space-2) var(--kulo-space-3);
+  border-radius: 12px;
+  color: var(--danger);
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+}
+
+@media (max-width: 520px) {
+  .kulo-chat-preview-topbar {
+    padding: var(--kulo-space-2) var(--kulo-space-3);
+  }
+  .kulo-chat-preview-meta,
+  .kulo-chat-preview-save-label,
+  .kulo-chat-preview-divider {
+    display: none;
+  }
+  .kulo-chat-preview-save-btn {
+    padding-inline: 0;
+    min-width: var(--kulo-control-height-compact);
+  }
+}
+
+@media (pointer: coarse) {
+  .kulo-chat-preview-dialog :is(.button, .close-button) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

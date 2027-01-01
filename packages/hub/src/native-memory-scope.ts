@@ -77,7 +77,7 @@ function stamp(
   // The first effort edit upgrades a legacy private root to direct Kulo.
   const members = topic?.id === "root" && (!scope || (scope.kind === "direct" && scope.members.length === 1
     && speaker === "kulo")) ? ["kulo"] : [scope, parent].map(c => c && [
-    c.kind, c.parentId, c.enabled !== false, c.adminId,
+    c.kind, c.parentId, c.enabled !== false, undefined, // Preserve the legacy tuple position for unaffected scopes.
     c.members, speaker && state?.workspaceAgents?.[speaker]?.enabled === false,
   ]);
   const health = assistant?.appleHealth;

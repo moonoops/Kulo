@@ -11,7 +11,7 @@ import { HUB_TEST_ADMIN_TOKEN } from "./hub-auth.js";
 import { openTestHub } from "./secure-hub.js";
 import type { KuloHubInitOptions } from "../../packages/hub/src/hub.js";
 
-const connector = fileURLToPath(new URL(
+export const connector = fileURLToPath(new URL(
   `../../packages/hub/native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url,
 ));
 export const hasWatchTestConnector = fs.existsSync(connector);
@@ -57,37 +57,41 @@ export async function openWatchTestHub({ enableLocalEnv = false, replies = [], v
     } });
     server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0, enableMcpAppSandboxProxy: false,
       mobileConnector: { binaryPath: connector, listen: "127.0.0.1:0", enableTailscale: false, systemTailscaleOrigins: [] } });
-    const hubUrl = server.url;
-    const admin = (pathname: string, method = "GET", body?: unknown) =>
-      fetch(new URL(pathname, hubUrl), init(method, body, HUB_TEST_ADMIN_TOKEN));
-    await json(await admin("/api/devices", "PATCH", { enabled: true }), 200);
-    await json(await admin("/api/mobile/cloud/p2p/config", "PUT", { enabled: false }), 200);
-    const seed = invitation(await json<MobileInvitation>(await admin("/api/mobile/invitations", "POST"), 201));
-    const lan = new URL(seed.candidates.find(candidate => candidate.route === "lan")!.origin);
-    const origin = `https://127.0.0.1:${lan.port}`;
-    const tls = (pathname: string, method = "GET", body?: unknown, token?: string, extraHeaders?: Record<string, string>) =>
-      pinnedFetch(new URL(pathname, origin), init(method, body, token, extraHeaders),
-        { expectedSpkiSHA256: seed.spkiSHA256, timeoutMs: 10_000 });
-    const pair = async (invite: MobileInvitationData, platform: "watchos" | "ios" | "android", deviceName: string) =>
-      json<MobilePairingProfile>(await tls("/api/mobile/pair", "POST", {
-        invitationId: invite.invitationId, invitationToken: invite.invitationToken,
-        attemptId: randomUUID(), installationId: randomUUID(), deviceName,
-        info: { hostname: platform, platform, arch: "arm64", release: "test", cpu: "test", memoryBytes: 0, ips: [] },
-      }), 200);
-    const phone = await pair(seed, "ios", "Test iPhone");
-    const child = invitation(await json<MobileInvitation>(await tls("/api/mobile/invitations", "POST",
-      { targetPlatform: "watchos", deviceNameHint: "Test Watch" }, phone.clientToken), 201));
-    const watch = await pair(child, "watchos", "Test Watch");
-    const request = async (pathname: string, method = "GET", body?: unknown, token = watch.clientToken, extraHeaders?: Record<string, string>) => {
-      const response = await tls(pathname, method, body, token, extraHeaders);
-      return { status: response.status, data: await response.text() };
-    };
-    const pairAndroid = async () => pair(invitation(await json<MobileInvitation>(
-      await admin("/api/mobile/invitations", "POST"), 201,
-    )), "android", "Test Android");
+    const { phone, watch, origin, admin, request, pairAndroid } = await pairWatchClients(server.url);
     return { hub, server, phone, watch, origin, admin, request, pairAndroid, provider, close };
   } catch (error) {
     await close();
     throw error;
   }
+}
+
+export async function pairWatchClients(hubUrl: string) {
+  const admin = (pathname: string, method = "GET", body?: unknown) =>
+    fetch(new URL(pathname, hubUrl), init(method, body, HUB_TEST_ADMIN_TOKEN));
+  await json(await admin("/api/devices", "PATCH", { enabled: true }), 200);
+  await json(await admin("/api/mobile/cloud/p2p/config", "PUT", { enabled: false }), 200);
+  const seed = invitation(await json<MobileInvitation>(await admin("/api/mobile/invitations", "POST"), 201));
+  const lan = new URL(seed.candidates.find(candidate => candidate.route === "lan")!.origin);
+  const origin = `https://127.0.0.1:${lan.port}`;
+  const tls = (pathname: string, method = "GET", body?: unknown, token?: string, extraHeaders?: Record<string, string>) =>
+    pinnedFetch(new URL(pathname, origin), init(method, body, token, extraHeaders),
+      { expectedSpkiSHA256: seed.spkiSHA256, timeoutMs: 10_000 });
+  const pair = async (invite: MobileInvitationData, platform: "watchos" | "ios" | "android", deviceName: string) =>
+    json<MobilePairingProfile>(await tls("/api/mobile/pair", "POST", {
+      invitationId: invite.invitationId, invitationToken: invite.invitationToken,
+      attemptId: randomUUID(), installationId: randomUUID(), deviceName,
+      info: { hostname: platform, platform, arch: "arm64", release: "test", cpu: "test", memoryBytes: 0, ips: [] },
+    }), 200);
+  const phone = await pair(seed, "ios", "Test iPhone");
+  const child = invitation(await json<MobileInvitation>(await tls("/api/mobile/invitations", "POST",
+    { targetPlatform: "watchos", deviceNameHint: "Test Watch" }, phone.clientToken), 201));
+  const watch = await pair(child, "watchos", "Test Watch");
+  const request = async (pathname: string, method = "GET", body?: unknown, token = watch.clientToken, extraHeaders?: Record<string, string>) => {
+    const response = await tls(pathname, method, body, token, extraHeaders);
+    return { status: response.status, data: await response.text() };
+  };
+  const pairAndroid = async () => pair(invitation(await json<MobileInvitation>(
+    await admin("/api/mobile/invitations", "POST"), 201,
+  )), "android", "Test Android");
+  return { phone, watch, origin, admin, request, pairAndroid };
 }

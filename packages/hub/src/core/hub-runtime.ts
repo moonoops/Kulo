@@ -128,7 +128,7 @@ export class HubRuntime {
   async stopTicket(
     id: string, reason: string | undefined, c = BG,
     cmdOrOrigin?: string | { conversationId: number; toolTaskId: number },
-    origin?: { conversationId: number; toolTaskId: number }, i?: DeliveryIntent,
+    origin?: import("../ticket-control-service.js").StopTicketOrigin, i?: DeliveryIntent,
   ) {
     return this._rt.ticketControl.stopTicket(id, reason, c, cmdOrOrigin, origin, i);
   }

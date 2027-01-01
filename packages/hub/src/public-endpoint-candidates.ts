@@ -89,10 +89,38 @@ function sharesSubnet(a: readonly string[], b: readonly string[], ifaces: os.Net
 
 export function independentVantage(env: P.EnvNodeDescriptor, local: P.InterconnectedDevice, localPubIps: string[], sshHost?: string) {
   const lan = (ips: readonly string[] = []) => ips.filter((ip) => P.classifyIpAddress(ip) === "lan");
-  const lLan = lan(local.info?.ips), rLan = lan(env.info?.ips), pPub = publicIps(env.publicIps);
+  const lLan = lan(local.info?.ips), rLan = lan(env.info?.ips);
+  const lPub = publicIps([...localPubIps, ...(local.info?.ips ?? [])]);
+  const pPub = publicIps([...(env.publicIps ?? []), ...(env.info?.ips ?? [])]);
   const ifaces = Object.values(os.networkInterfaces()).flatMap((e) => e ?? []);
-  return !sharesSubnet(lLan, rLan, ifaces) && !sharesSubnet(localPubIps, pPub, ifaces) &&
+  if (sharesSubnet(lPub, pPub, ifaces)) return false;
+  if (lPub.some((ip) => pPub.some((o) => isIP(ip) === isIP(o)))) return true;
+  return !sharesSubnet(lLan, rLan, ifaces) &&
     Boolean(sshHost || pPub.length || lLan.some((ip) => rLan.some((o) => isIP(ip) === isIP(o))));
+}
+
+/** True when a client IP (or probe-resolved IP) belongs to the Hub's local network/same IPv6 prefix
+ * or a non-public address space (LAN/link-local/Tailscale/CGNAT), so reaching the Hub from it does
+ * not prove external public reachability. Loopback is excluded for local test harnesses. */
+export function isLocalNetworkClientAddress(
+  rawIp: string | undefined,
+  localLanIps: readonly string[] = [],
+  localPubIps: readonly string[] = [],
+  origin?: string,
+): boolean {
+  if (!rawIp) return false;
+  const ip = P.normalizeIp(rawIp);
+  if (!ip || ip === "127.0.0.1" || ip === "::1") return false;
+  if (P.classifyIpAddress(ip) !== "public") return true;
+  let originHost: string | undefined;
+  if (origin) {
+    try { originHost = stripBrackets(new URL(origin).hostname); } catch { /* ignore */ }
+  }
+  const pubIps = [...new Set([...localPubIps, ...publicIps(localLanIps), ...(originHost && isIP(originHost) ? [originHost] : [])])];
+  const ifaces = Object.values(os.networkInterfaces()).flatMap((e) => e ?? []);
+  if (ip.includes(":")) return sharesSubnet(pubIps.filter((a) => a.includes(":")), [ip], ifaces);
+  const lanIps = localLanIps.filter((a) => P.classifyIpAddress(a) === "lan");
+  return sharesSubnet(lanIps, [ip], ifaces) || pubIps.includes(ip);
 }
 
 export function standbyMobileHubs(topo: P.ClusterTopology | undefined, pubOrigins: ReadonlyMap<string, string[]>): P.MobileClusterHubInfo[] {

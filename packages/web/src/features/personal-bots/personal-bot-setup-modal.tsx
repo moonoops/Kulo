@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Button, Separator, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
-import { AppModal, FoldSection, FormField, SelectField, StatusAlert, type SelectOption } from "../../components/ui-primitives";
+import { AppModal, FoldSection, FormField, StatusAlert } from "../../components/ui-primitives";
 import { errMsg } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
@@ -80,7 +80,6 @@ export function PersonalBotSetupModal({
   const [musePairingJson, setMusePairingJson] = useState("");
   const [museSdkToken, setMuseSdkToken] = useState("");
   const [museSessionIdDraft, setMuseSessionIdDraft] = useState<string>();
-  const [museBleMode, setMuseBleMode] = useState<P.MuseBleAdvertisementMode>("name-only");
   const [museBusy, setMuseBusy] = useState(false);
   const [museError, setMuseError] = useState<string | null>(null);
 
@@ -105,11 +104,6 @@ export function PersonalBotSetupModal({
     && (Boolean(musePairingJson.trim()) || Boolean(museSdkToken.trim()) || museSessionId.trim() !== savedMuseSessionId),
   );
   const museDirty = museAdvancedDirty;
-
-  const bleModeOptions: readonly SelectOption<P.MuseBleAdvertisementMode>[] = [
-    { value: "name-only", label: t("仅广播设备名（推荐）", "Name only (recommended)") },
-    { value: "name-and-service", label: t("同时广播名称与服务 UUID", "Name + Service UUID") },
-  ];
 
   const outboundBusy = webhookBusy || museBusy;
   const modalBusy = netBusy || outboundBusy;
@@ -320,7 +314,6 @@ export function PersonalBotSetupModal({
                 accountId={activeGuide.accountId}
                 liveGuideBot={liveGuideBot}
                 connected={connected}
-                advertisementMode={museBleMode}
                 museBusy={museBusy}
                 museError={museError}
                 onClearMuseSdk={clearMuseSdk}
@@ -453,14 +446,6 @@ export function PersonalBotSetupModal({
             )}
             {activeGuide.agentKind === "muse" && (
               <>
-                <SelectField
-                  label={t("蓝牙广播模式（可选）", "Bluetooth advertisement mode (optional)")}
-                  value={museBleMode}
-                  valueText={bleModeOptions.find((o) => o.value === museBleMode)?.label}
-                  options={bleModeOptions}
-                  onChange={setMuseBleMode}
-                  isDisabled={!connected || museBusy}
-                />
                 <FormField
                   label={t("手动导入配对凭据（pairing.json，备用）", "Manual pairing.json import (fallback)")}
                   value={musePairingJson}

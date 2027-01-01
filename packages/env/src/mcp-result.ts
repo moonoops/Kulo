@@ -1,4 +1,4 @@
-import { mcpOutcome, mcpReceipt } from "@kulo/protocol";
+import { MCP_ARCHIVE_LINE_WIDTH, mcpOutcome, mcpReceipt } from "@kulo/protocol";
 import { tryJson } from "./platform-fs.js";
 
 type Content = { type: string; text?: string };
@@ -44,13 +44,19 @@ export function fitToolReply(reply: ToolReply, budget: number): ToolReply {
   const row = value && typeof value === "object" ? value as Record<string, unknown> : undefined;
   // A trajectory warning can be triggered by the call itself. Preserve the
   // page contract only with a provable one-to-one source offset mapping.
-  if (row?.contentProvided === true && typeof row.text === "string" && typeof row.offset === "number"
+  if ((row?.contentProvided === true || row?.transcriptProvided === true) && typeof row.text === "string" && typeof row.offset === "number"
       && Number.isSafeInteger(row.offset) && row.offset >= 0 && !row.redacted &&
       row.offset + row.text.length === (row.nextOffset ?? row.totalLength)) {
     const start = row.offset;
     const page = prefixThatFits(row.text, room, part => JSON.stringify({
-      ...row, text: part, nextOffset: start + part.length, truncated: true,
+      ...row, text: part, ...(row.returnedLength !== undefined && { returnedLength: part.length }), nextOffset: start + part.length, truncated: true,
     }));
+    if (page) return short(page);
+  }
+  if ((row?.status === "ok" || row?.read_with === "kulo_tool_output_read") && typeof row.archive_id === "string" && typeof row.text === "string"
+      && typeof row.start_line === "number" && Number.isSafeInteger(row.start_line) && row.start_line > 0
+      && typeof row.end_line === "number" && Number.isSafeInteger(row.end_line) && row.end_line >= row.start_line) {
+    const page = fitArchivePage(row, row.text, row.start_line, row.end_line, room);
     if (page) return short(page);
   }
   const note = row?.contentProvided === false && typeof row.note === "string" ? row.note : undefined;
@@ -74,4 +80,36 @@ export function fitToolReply(reply: ToolReply, budget: number): ToolReply {
     structuredContent: preflight ?? { code: "receipt_too_large", truncated: true },
     content: size(warning) <= budget ? [{type: "text", text: warning}] : [],
   };
+}
+
+// The Hub already fits complete segments. When a later warning or a failed
+// restoration reduces the budget, expose only whole segments again. An
+// archive cursor counts virtual lines, not JS characters or UTF-8 bytes.
+function fitArchivePage(row: Record<string, unknown>, text: string, start: number, end: number, room: number) {
+  const boundaries: number[] = [];
+  let width = 0;
+  for (let i = 0; i < text.length;) {
+    const code = text.codePointAt(i)!;
+    if (code === 10) {
+      boundaries.push(++i);
+      width = 0;
+    } else if (code === 13 && text[i + 1] === "\n") {
+      i++;
+    } else {
+      if (width === MCP_ARCHIVE_LINE_WIDTH) { boundaries.push(i); width = 0; }
+      width++;
+      i += code > 0xffff ? 2 : 1;
+    }
+  }
+  if (width || boundaries.length < end - start + 1) boundaries.push(text.length);
+  if (boundaries.length !== end - start + 1) return;
+  let lo = 1, hi = boundaries.length - 1, best: string | undefined;
+  while (lo <= hi) {
+    const count = (lo + hi) >>> 1;
+    const value = JSON.stringify({ ...row, text: text.slice(0, boundaries[count - 1]),
+      end_line: start + count - 1, next_line: start + count, truncated: true });
+    if (size(value) > room) hi = count - 1;
+    else { best = value; lo = count + 1; }
+  }
+  return best;
 }

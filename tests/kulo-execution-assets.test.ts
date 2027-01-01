@@ -172,7 +172,7 @@ describe("assignment assets", () => {
 
   it("fits member pages in the actual reply and revalidates each continuation", async () => {
     const f = fixture();
-    const body = "回执 🐟".repeat(400);
+    const body = "回执 🐟".repeat(6000);
     const item = f.uploads.saveUpload({ name: "notes.txt", mimeType: "text/plain", bytes: Buffer.from(body), ownerId: "agent:12" });
     f.uploads.bindAttachments([item], "ticket:C", "agent:12");
     f.child.latestReport!.attachments = [item];
@@ -182,6 +182,10 @@ describe("assignment assets", () => {
     expect(page.nextOffset).toBeGreaterThan(0);
     expect(page.text).toBe(body.slice(0, page.nextOffset));
     expect(page).not.toHaveProperty("asset.url");
+    const whole = await f.inspect({ asset_id: item.id, limit: 131_072 }, false, 128 * 1024);
+    expect(whole).toMatchObject({ text: body, nextOffset: null, truncated: false });
+    expect(whole).not.toHaveProperty("asset.url");
+    await expect(f.inspect({ asset_id: item.id, limit: 131_073 }, false, 128 * 1024)).rejects.toMatchObject({ status: 400 });
     f.route.parentEpoch++;
     await expect(f.inspect({ asset_id: item.id, offset: page.nextOffset }, false, 700)).rejects.toMatchObject({ status: 403 });
   });

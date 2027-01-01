@@ -11,6 +11,7 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact } from "./core/validation.js";
 import { naturalHistorySearch } from "./history-relevance.js";
+import { historyReadLimit } from "./history-read-page.js";
 import { isSafeMemoryText, type MemoryCallerContext } from "./memory-helpers.js";
 import type { MainBrainToolArgHelpers } from "./main-brain-tools.js";
 import { KuloStateDoc } from "./state.js";
@@ -36,7 +37,7 @@ export interface MainBrainMemoryDeps {
   memoryRetain(input: MainBrainMemoryRetainInput): Promise<unknown>;
   historySearch(convId: number, query: string, opts?: MainBrainHistorySearchOptions, turnEntries?: readonly number[]): Promise<unknown>;
   historyRecent?(convId: number, beforeEntryId: number, limit?: number): Promise<unknown>;
-  historyRead?(convId: number, input: MemoryHistoryRead): Promise<unknown>;
+  historyRead?(convId: number, input: MemoryHistoryRead, inlineTextBytes?: number): Promise<unknown>;
   redact(t: string): string;
 }
 
@@ -60,7 +61,7 @@ const dateBounds = (a: Record<string, unknown>, h: MainBrainToolArgHelpers) => {
 /** Validates `kulo_memory` arguments and routes to the bound engine; the caller applies redaction/size caps to the result. */
 export async function dispatchMainBrainMemory(
   deps: MainBrainMemoryDeps, rawArgs: unknown, turn: MainBrainMemoryCaller & { inputEntryIds?: readonly number[] },
-  h: MainBrainToolArgHelpers, onSecret: () => never,
+  h: MainBrainToolArgHelpers, onSecret: () => never, inlineTextBytes?: number,
 ): Promise<unknown> {
   const a = h.argsObj(rawArgs, MAIN_BRAIN_MEMORY_FIELDS);
   const caller: MainBrainMemoryCaller = { conversationId: turn.conversationId, topicId: turn.topicId };
@@ -75,8 +76,9 @@ export async function dispatchMainBrainMemory(
     const ref = parseHistoryCitationRef(a.ref);
     if (!ref) return h.badArg("原话引用无效。");
     return deps.historyRead(caller.conversationId, compact({
-      ref, offset: h.optInt(a.offset, "offset", 0, Number.MAX_SAFE_INTEGER), limit: h.optInt(a.max_chars, "max_chars", 1, 6000),
-    }));
+      ref, offset: h.optInt(a.offset, "offset", 0, Number.MAX_SAFE_INTEGER),
+      limit: h.optInt(a.max_chars, "max_chars", 1, historyReadLimit(6000, inlineTextBytes)),
+    }), inlineTextBytes);
   }
   if (a.ref !== undefined || a.offset !== undefined || a.max_chars !== undefined || ((a.cursor !== undefined || a.mode !== undefined || a.sort !== undefined || a.role !== undefined) && a.action !== "history_search")) {
     return h.badArg("引用或分页参数不适用于此操作。");
@@ -179,7 +181,7 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
       return { engine: "builtin", ...res };
     },
     historyRecent: async (convId, beforeEntryId, limit) => d.authorizedHistory?.recent(convId, beforeEntryId, limit) ?? memOff,
-    historyRead: async (convId, input) => d.authorizedHistory?.read(convId, input) ?? memOff,
+    historyRead: async (convId, input, inlineTextBytes) => d.authorizedHistory?.read(convId, input, BG, inlineTextBytes) ?? memOff,
     historySearch: async (convId, query, o, turnEntries) => {
       const limit = o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default;
       if (d.authorizedHistory) {

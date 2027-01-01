@@ -129,29 +129,25 @@ describe("topic participants", () => {
       expect(qa('button[aria-label^="移除 "]').map(el => el.getAttribute("aria-label"))).toEqual(["移除 " + name]);
     });
 
-  it("preserves old memberships and admin on rename without offering the system coordinator as a new admin", async () => {
+  it("preserves old memberships on rename but ignores a legacy administrator", async () => {
     const calls = await open({ id: group.id });
     expect(named("移除 调度")).toBeTruthy();
-    const admins = q('button[aria-haspopup="listbox"]');
-    expect(admins.textContent).toContain("调度");
+    expect(qa('button[aria-haspopup="listbox"]')).toHaveLength(0);
     await dom.fill("名称", "Renamed");
     await click("保存");
-    expect(calls[0]?.body).toMatchObject({ members: ["kulo", "orchestrator"], adminId: "orchestrator" });
-    await press(admins);
-    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["无", "Kulo"]);
+    expect(calls[0]?.body).toMatchObject({ members: ["kulo", "orchestrator"] });
+    expect(calls[0]?.body).not.toHaveProperty("adminId");
   });
 
-  it("labels a disabled custom admin and retains their membership on unrelated edits", async () => {
+  it("labels a disabled member and retains their membership on unrelated edits", async () => {
     const calls = await open({ id: mixed.id });
     expect(named("移除 Neon").parentElement?.textContent).toContain("已停用");
     expect(named("移除 Kulo").parentElement?.textContent).not.toContain("已停用");
-    const admins = q('button[aria-haspopup="listbox"]');
-    expect(admins.textContent).toContain("Neon（已停用）");
+    expect(qa('button[aria-haspopup="listbox"]')).toHaveLength(0);
     await dom.fill("名称", "Renamed");
     await click("保存");
-    expect(calls[0]?.body).toMatchObject({ members: ["neon", "kulo"], adminId: "neon" });
-    await press(admins);
-    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["无", "Kulo"]);
+    expect(calls[0]?.body).toMatchObject({ members: ["neon", "kulo"] });
+    expect(calls[0]?.body).not.toHaveProperty("adminId");
   });
 
   it("allows removing a disabled member from an existing item but excludes them from new items", async () => {

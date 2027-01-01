@@ -5,13 +5,14 @@ import { isEffectiveExternalReadOnly, redactSensitiveText } from "@kulo/protocol
 import { evaluateInlineClaim, inlineDeliveryView } from "./android-delivery.js";
 import { reportArtifactPreviews } from "./artifact-evidence.js";
 import { isTextMime } from "./asset-publication.js";
-import { errCode, sha256 } from "./capability-helpers.js";
+import { assignmentDeliveries } from "./assignment-receipts.js";
+import { originalEvidence } from "./execution-original.js";
 import { chatRoutingData, KuloUserEntry } from "./chat-submissions.js";
 import { automaticRoute, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { ticketVoiceRoute, voiceReplyInstructions, type VoiceReplyRoute } from "./voice-delivery.js";
 import { compact } from "./core/validation.js";
 import { ownBriefTarget, ownExecutionBrief } from "./execution-brief.js";
-import { currentAmendment, currentAssignments, isInternalAssignment } from "./execution-wait-guard.js";
+import { assignmentWork, currentAmendment, isInternalAssignment } from "./execution-wait-guard.js";
 import { incompleteAssignment } from "./execution-wait.js";
 import { isDetachedOwner } from "./main-brain-state.js";
 import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
@@ -24,10 +25,8 @@ import {
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
-import { ticketResultReview, ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
-import { ProjectError } from "./projects.js";
-import { assertMediaSourcePolicy, conversationUploadScope } from "./upload-access.js";
-import { UploadError, type KuloUploadStore } from "./uploads.js";
+import { ticketResultReview, ticketReviewScope } from "./ticket-review.js";
+import type { KuloUploadStore } from "./uploads.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 import { workspaceAuthor, workspaceMember, workspaceTopic } from "./workspace-context.js";
 import { registerWorkspaceRun } from "./workspace-run-state.js";
@@ -44,44 +43,6 @@ import { injectEventToolsInTx } from "./tool-surface.js";
 import { computeDeliverableRevision, isVerificationAcceptedForCurrentTicket, workerRelayMember } from "./work-verification.js";
 
 type Ticket = Readonly<P.TicketRecord>;
-
-// The pending relay is intentionally not a public upload grant. Recheck the
-// selected producer and the original bytes without binding any new scope.
-function originalEvidence(
-  scope: TicketReviewScope, owner: Ticket, producer: Ticket, file: P.ChatAttachment | P.OverflowReportAsset,
-  uploads?: KuloUploadStore,
-) {
-  if (typeof uploads?.getUpload !== "function" || typeof uploads.readUploadBytes !== "function"
-    || owner.inputAttachmentIds?.includes(file.id) || producer.inputAttachmentIds?.includes(file.id)
-    || ticketResultReview(scope, producer)) return;
-  const source = `ticket:${producer.id}`, origin = `conversation:${owner.originConversationId}`;
-  const allowed = new Set([source, origin, `conversation:${producer.workerConversationId}`]);
-  try {
-    assertMediaSourcePolicy(scope, { ticketId: owner.id });
-    assertMediaSourcePolicy(scope, { ticketId: producer.id });
-    const loaded = uploads.getUpload(file.id), r = loaded?.record;
-    if (!loaded || !r || !r.sha256 || !r.size || r.internalKind || r.id !== file.id || r.size !== file.size || r.name !== file.name
-        || !r.referenceScopes?.includes(source) || r.referenceScopes.some(s => !allowed.has(s))) return;
-    if ("kind" in file) {
-      const device = producer.androidDeviceIds ?? (producer.executionDomain === "android" ? [producer.envId] : []);
-      if (!r.ownerId || !(r.ownerId === `agent:${producer.workerConversationId}` || device.includes(r.ownerId)
-          || producer.externalExecution && r.ownerId === `remote-agent:${producer.externalExecution.binding.kind}`)) return;
-      if (owner.id !== producer.id && !producer.latestReport?.attachments?.some(a => a.id === file.id &&
-          a.size === file.size && a.kind === file.kind && a.mimeType === file.mimeType)) return;
-      if (r.internalOnly || file.kind !== r.kind || file.mimeType !== r.mimeType ||
-          file.url !== "/api/uploads/" + encodeURIComponent(file.id)) return;
-    } else if (!r.internalOnly || r.mimeType !== "text/markdown" || r.ownerId !== `agent:${owner.workerConversationId}`) return;
-    assertMediaSourcePolicy(scope, { projectId: r.sourceProjectId });
-    const bytes = uploads.readUploadBytes(loaded);
-    if (bytes.length === r.size && sha256(bytes) === r.sha256) {
-      return { digest: r.sha256, inChat: r.referenceScopes.includes(origin) && conversationUploadScope(scope)(origin) };
-    }
-  } catch (error) {
-    if (error instanceof ProjectError || error instanceof UploadError ||
-        ["ENOENT", "EACCES", "EPERM", "ELOOP", "ENOTDIR", "EISDIR", "ESTALE"].includes(errCode(error))) return;
-    throw error;
-  }
-}
 
 async function publishedOriginals(tx: Tx, t: Ticket, digest: Map<string, string>) {
   const cid = t.originConversationId, source = t.memberExecution?.sourceEntryId;
@@ -120,7 +81,7 @@ export async function readOwnExecutionBrief(tx: Tx, t: Ticket, uploads?: KuloUpl
     && !e.data.workspaceAnswer && !chatRoutingData(e).requestId?.startsWith("kulo:"))
     ? redact(redactText ? entries.map(e => chatRoutingData(e).text ?? "").join("\n") : t.goal) : undefined;
   const membersCurrent = !incompleteAssignment(st, t);
-  const children = membersCurrent ? currentAssignments(st, t) : [];
+  const children = membersCurrent ? assignmentWork(st, t).remaining : [];
   const unavailable: string[] = [], inChat = new Map<string, string>();
   const textOriginals: { id: string; digest: string }[] = [];
   const report = t.latestReport;
@@ -136,11 +97,27 @@ export async function readOwnExecutionBrief(tx: Tx, t: Ticket, uploads?: KuloUpl
     }
     if (report.overflowAsset && !originalEvidence(scope, t, t, report.overflowAsset, uploads)) unavailable.push(report.overflowAsset.id);
   }
+  const posted: string[] = [];
+  const memberDeliveries: NonNullable<import("./execution-brief.js").ExecutionBrief["memberDeliveries"]> = [];
+  for (const { ticket, publication } of await assignmentDeliveries(tx, st, t)) {
+    const files = ticket.latestReport?.publicSubmission?.files ?? [];
+    let available = true;
+    if (publication) for (const file of files) {
+      const a = ticket.latestReport?.attachments?.find(a => a.id === file.id);
+      if (!a || originalEvidence(scope, t, ticket, a, uploads)?.digest !== file.digest) {
+        unavailable.push(file.id);
+        available = false;
+      } else posted.push(file.id);
+    }
+    memberDeliveries.push({ member: redact(ticket.memberExecution!.name), messageId: publication?.entryId,
+      files: files.length, state: !publication ? "pending" : available ? "published" : "unavailable" });
+  }
   const amendment = currentAmendment(t);
   const brief = ownExecutionBrief(st, t, {
     request, amendment: amendment && redact(amendment), membersCurrent, unavailable,
-    published: await publishedOriginals(tx, t, inChat), redact, language: (await tx.doc(KuloSettingsDoc)).presentation?.language,
+    published: [...posted, ...await publishedOriginals(tx, t, inChat)], redact, language: (await tx.doc(KuloSettingsDoc)).presentation?.language,
   });
+  if (brief && memberDeliveries.length) brief.memberDeliveries = memberDeliveries;
   if (brief?.originalsVerified && !brief.withholdAttachments && textOriginals.length) brief.textOriginals = textOriginals;
   return brief;
 }

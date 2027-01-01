@@ -31,3 +31,23 @@ Distributed under the [Apache-2.0 license](LICENSE), the relay runs independentl
 | `POST /v1/tunnels/register` | Verifies Ed25519 challenge signature and issues `{ routeId, tunnelToken, expiresAt }`. |
 | `GET /v1/tunnels/ws?routeId=<id>` | Upgrades an authenticated Hub (`X-Kulo-Tunnel-Token`) to the reverse WebSocket tunnel. |
 | `ANY /b/<routeId>/<subpath>` | Forwards allowed Personal Bridge subpaths (`mcp`, `webhook/<p>`, `artifacts/<t>`) over the active Hub tunnel. |
+
+## Cloudflare Workers Deployment
+
+```sh
+npx wrangler secret put BRIDGE_SEAL_KEYS
+npx wrangler deploy
+```
+
+## Node.js 22 & Docker
+
+```sh
+# Local Node.js 22 run from repository root
+pnpm --filter @kulo/bridge-relay build
+node packages/bridge-relay/dist/node/adapters/node-server.js
+
+# Or build the standalone container from packages/bridge-relay/
+docker build -t kulo-bridge-relay .
+```
+
+See also: [Kulo Repository](../../README.md) · [Official Services & Privacy](https://kulo.dev/en/docs/official-services-privacy/)

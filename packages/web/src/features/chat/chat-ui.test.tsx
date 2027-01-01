@@ -109,7 +109,7 @@ describe("KuloComposer voice call and device join actions", () => {
       [{ video: true }, [], [SEND], [["选择通话方式", [CTRL, 'aria-haspopup="true"'], [DIS]]]],
       [{ video: true, con: false }, [], [SEND], [["选择通话方式", [DIS], []]]],
       [{ video: true, ...A }, [], ["选择通话方式"], [[RET, [CTRL], [DIS]]]],
-      [{ video: true, cfg: false }, [], ["选择通话方式"], [["设置语音通话", [], [DIS]]]],
+      [{ video: true, cfg: false }, [], ["选择通话方式", CALL, "设置语音通话"], [["发送", [DIS], []]]],
       [{ tx: "草稿" }, ["草稿</textarea>"], [CALL], [["发送", [], [DIS]]]],
       [{ bsy: true, ...A }, [], [SEND, CALL], [["停止生成", [PRI], [DIS]]]],
       [{ tx: "下条", bsy: true, ...A }, ["下条</textarea>"], [CALL], [["停止生成", [CTRL], [DIS]], ["发送", [PRI], [DIS]]]],
@@ -117,7 +117,7 @@ describe("KuloComposer voice call and device join actions", () => {
       [{ av: false }, [], [CALL], [["发送", [DIS], []]]],
       [{ nm: true }, ["选择 AI", "kulo-composer-configure"], [CALL, SEND, "连接模型"], []],
       [{ wt: false }, [], [CALL], []],
-      [{ cfg: false }, [], [], [["设置语音通话", [], [DIS]]]],
+      [{ cfg: false }, [], [CALL, "设置语音通话"], [["发送", [DIS], []]]],
       [{ ...A, con: false, ld: true }, [], [], [[RET, [], [DIS]], ["语音输入", [DIS], []]]],
       [{ ...A, mut: true }, ["badge--warning"], ['aria-label="挂断通话"'], [[`${RET}（已静音）`, [], [DIS]]]],
       ...(["listening", "speaking", "working"] as const).map(

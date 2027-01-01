@@ -19,8 +19,9 @@ import {
   startExternalAgentMcp, type ExternalAgentMcpInvocation, type ExternalAgentMcpOptions, type ExternalAgentMcpServer,
   type MainBrainMcpInvocation, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
+import { launchMcpClient, McpDelivery } from "./mcp-delivery.js";
 import {
-  beginMainBrainShadowWriter, cleanupHermesGatewaysForEnv, hermesIsolatedHomePath, launchMainBrainAcpTurn, mainBrainStateDir,
+  beginMainBrainShadowWriter, cleanupHermesGatewaysForEnv, hermesIsolatedHomePath, launchMainBrainAcpTurn, mainBrainStateDir, managedAgyIsolationKey,
   prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture, resolveMainBrainWorkspace,
 } from "./main-brain-acp-host.js";
 import * as Q from "./external-agent-quota.js";
@@ -38,7 +39,7 @@ export { isExternalAgentRequest, isExternalAgentResponse };
 export type { ClaudeAuthStatusProbe } from "./external-agent-claude.js";
 export const EXTERNAL_AGENT_NODE_CAPABILITIES = [
   "external-agents", P.EXTERNAL_AGENT_QUOTA_CAPABILITY, P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, P.EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
-  P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY, P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
+  P.EXTERNAL_AGENT_WEB_FETCH_ONLY_CAPABILITY, P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY, P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
   P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY, P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, P.BACKSTAGE_REVIEW_COMPLETION_CAPABILITY,
   P.PI_COMPLETION_BUDGET_CAPABILITY, P.PI_COMPLETION_USAGE_CAPABILITY, P.EXTERNAL_AGENT_REPORT_FILE_CAPABILITY,
 ] as const;
@@ -425,7 +426,10 @@ export class ExternalAgentService {
       driver = launched.driver;
     } else {
       if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled || req.enabledMcpTools?.length || req.browserPoolEnabled || req.desktopEnabled || req.androidAvailable) && this.#s.handler && req.runEpoch >= 1) {
+        const client = await launchMcpClient(req, stored.executable);
+        if (expired()) return;
         const extMcpOpts: ExternalAgentMcpOptions = R.defined({
+          delivery: client ? new McpDelivery(client) : undefined, kuloWebFetchOnly: req.kuloWebFetchOnly,
           runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
           readOnly: req.readOnly || req.workspaceMode === "read_only", taskTools: req.taskTools,
           acceptsImages: () => live.imageInput !== false,
@@ -496,6 +500,7 @@ export class ExternalAgentService {
       overlapsProtected: this.#overlaps, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs,
       modelRequirement: req.modelRequirement, accountRefDir: this.rootDir,
       connectionCheck: req.taskId.startsWith("agent-setup-") && req.requestId === req.taskId + ":verify",
+      managedMcp: live.mcp,
       servers: live.mcp ? [live.mcp.server] : [],
       systemPromptMetaAppend: binding.kind === "antigravity" && !req.mainBrain ? live.mcp?.callGuide() : undefined,
       pipe: async (spec) => {
@@ -541,7 +546,11 @@ export class ExternalAgentService {
         run.latestQuota = m;
         void this.#p.flush(stored);
       },
-      contextUsage: (u, s) => this.#setScoped(live, s, "contextUsage", P.normalizeExternalContextUsage(u)),
+      contextUsage: (u, s) => {
+        const usage = P.normalizeExternalContextUsage(u);
+        if (usage) live.mcp?.delivery?.updateContext(usage);
+        this.#setScoped(live, s, "contextUsage", usage);
+      },
       tokenUsage: (u, sessionId) => this.#setScoped(live, { envId: binding.envId, sessionId, runEpoch }, "tokenUsage", P.addExternalAgentTokenUsage(run.tokenUsage, u)),
       sessionMode: (m, s) => this.#setScoped(live, s, "activeSessionMode", R.stripCtrl(this.#redact(m), 128) || undefined),
       compacted: () => { if (!isTerm(run.state) && !run.compacted) { run.compacted = true; this.#emitDelta(live, { compacted: true }); void this.#p.flush(stored); } },
@@ -782,6 +791,9 @@ export class ExternalAgentService {
         warmPipeFactory: this.#pipeFactory(kind, undefined, trustMode, blockedEnvNames),
         pipe: this.#pipeFactory(kind, undefined, trustMode, blockedEnvNames),
       }, prep);
+      if (prep?.posture === "isolated_brain" && kind === "antigravity") {
+        ctx.warmIsolationKey = managedAgyIsolationKey(prep.warmIsolationKey, req.binding.version);
+      }
       const res = await D.connectAcp(ctx, false);
       det.models = res.models;
       if (res.capabilityHints) Evidence.setWireHints(det, res.capabilityHints);
